@@ -2541,6 +2541,19 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(meta.eventId).toBe('transport-ask:sess-a:tu-1');
     });
 
+    it('projects a nonblocking question immediately and only once', () => {
+      const { provider, fireTool } = makeMockProvider();
+      wireProviderToRelay(provider);
+      const tool = { id: 'codex-async-question:q1', name: 'AskUserQuestion', status: 'complete' as const,
+        input: askInput, nonBlocking: true };
+      fireTool('sess-a', tool);
+      fireTool('sess-a', tool);
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(1);
+      expect(askCalls[0][2]).toMatchObject({ nonBlocking: true, toolUseId: tool.id, questions: askInput.questions });
+      expect(askCalls[0][2]).not.toHaveProperty('waitMs');
+    });
+
     it('does NOT emit at running (input not streamed yet) — avoids an empty card', () => {
       const { provider, fireTool } = makeMockProvider();
       wireProviderToRelay(provider);

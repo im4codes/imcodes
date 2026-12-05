@@ -11,7 +11,7 @@ import {
   normalizeCodexAsyncQuestions,
   type CodexUserInputQuestion,
   type CodexUserInputResponse,
-  type NormalizedCodexAsyncQuestion,
+  CODEX_ASYNC_QUESTION_PREFIX,
 } from '../../../shared/codex-user-input.js';
 import { createHash } from 'node:crypto';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
@@ -1202,8 +1202,8 @@ interface CodexSdkSessionState {
   compactCommandInFlight: boolean;
   currentMessageId: string | null;
   currentText: string;
-  pendingAgentMessageQuestions?: { id: string; questions: NormalizedCodexAsyncQuestion[] };
-  /** Id of an async agentMessage question card already published after turn completion. */
+  publishedAsyncQuestionIds: Set<string>;
+  /** Keep the most recent question thread resident until its next turn. */
   publishedAsyncQuestionId?: string;
   activeItemIds: Set<string>;
   activeToolItemIds: Set<string>;
@@ -3171,7 +3171,7 @@ export class CodexSdkProvider implements TransportProvider {
       compactCommandInFlight: false,
       currentMessageId: null,
       currentText: '',
-      pendingAgentMessageQuestions: undefined,
+      publishedAsyncQuestionIds: existing?.publishedAsyncQuestionIds ?? new Set(),
       publishedAsyncQuestionId: undefined,
       activeItemIds: new Set(),
       activeToolItemIds: new Set(),
@@ -3229,7 +3229,6 @@ export class CodexSdkProvider implements TransportProvider {
     // Mark ending synchronously before any await so concurrent sends and
     // in-flight ensureThreadLoaded calls see the closed state immediately.
     state.ending = true;
-    state.pendingAgentMessageQuestions = undefined;
     state.publishedAsyncQuestionId = undefined;
     this.questions.release(sessionId);
     this.clearActiveTurnLease(state);
@@ -3502,7 +3501,6 @@ export class CodexSdkProvider implements TransportProvider {
     state.activeItemIds.clear();
     state.activeToolItemIds.clear();
     state.activeCompactionItemIds.clear();
-    state.pendingAgentMessageQuestions = undefined;
   }
 
   private readonly confirmedCancelOperations = new Map<string, Promise<void>>();
@@ -4404,7 +4402,6 @@ export class CodexSdkProvider implements TransportProvider {
     // currently observable behaviour, and it is what the cancel/error-A then
     // zero-dispatch-B regressions actually hold.
     state.turnDelegationDispatches = [];
-    state.pendingAgentMessageQuestions = undefined;
     const channel = this.getChannelForSession(state);
     let channelGeneration = channel.generation;
     this.assertSessionStateActiveForSend(sessionId, state, channel, channelGeneration);
@@ -6232,7 +6229,6 @@ export class CodexSdkProvider implements TransportProvider {
       const sessionId = this.getSessionIdForThread(channel, threadId);
       const state = sessionId ? this.sessions.get(sessionId) : null;
       if (!sessionId || !state || state.cancelled || state.runningCompact) return;
-      state.pendingAgentMessageQuestions = undefined;
       const turnId = readParamTurnId(params);
       if (turnId && !this.isClosedCodexTurn(state, turnId)) state.runningTurnId = state.runningTurnId ?? turnId;
       this.recordStrongActivity(sessionId, state, turnId);
@@ -6422,14 +6418,7 @@ export class CodexSdkProvider implements TransportProvider {
             }
           }
           if (!closedTurn && !state.cancelled) {
-            const asyncQuestions = normalizeCodexAsyncQuestions(item.questions);
-            if (asyncQuestions.length > 0) {
-              const msgId = meaningfulString(item.id) ?? state.currentMessageId ?? `${sessionId}:agent-message`;
-              state.pendingAgentMessageQuestions = {
-                id: `${msgId}:questions`,
-                questions: asyncQuestions,
-              };
-            }
+            this.publishAsyncQuestions(sessionId, state, item);
           }
         }
       }
@@ -6627,19 +6616,11 @@ export class CodexSdkProvider implements TransportProvider {
           state.currentText = completedAgentMessage.text;
         }
       }
-      if (!state.pendingAgentMessageQuestions && Array.isArray(turn.items)) {
-        for (let index = turn.items.length - 1; index >= 0; index -= 1) {
-          const item = turn.items[index];
-          if (!isRecord(item) || item.type !== 'agentMessage') continue;
-          const asyncQuestions = normalizeCodexAsyncQuestions(item.questions);
-          if (asyncQuestions.length > 0) {
-            const msgId = meaningfulString(item.id) ?? state.currentMessageId ?? `${meaningfulString(turn.id) ?? 'turn'}:agent-message`;
-            state.pendingAgentMessageQuestions = {
-              id: `${msgId}:questions`,
-              questions: asyncQuestions,
-            };
+      if (Array.isArray(turn.items)) {
+        for (const item of turn.items) {
+          if (isRecord(item) && item.type === 'agentMessage') {
+            this.publishAsyncQuestions(sessionId, state, item);
           }
-          break;
         }
       }
 
@@ -6664,7 +6645,6 @@ export class CodexSdkProvider implements TransportProvider {
     // exactly the dispatches that belonged to ITS turn, and the clear that runs
     // in between cannot add to or subtract from what is reported here.
     const turnDelegationDispatches = state.turnDelegationDispatches ?? [];
-    const pendingAgentMessageQuestions = state.pendingAgentMessageQuestions;
     this.clearIdleSettleTimer(state);
     this.clearCompactTimers(state);
     state.runningCompact = false;
@@ -6726,27 +6706,32 @@ export class CodexSdkProvider implements TransportProvider {
           : {}),
       },
     };
-    const hasPendingAsyncQuestions = Boolean(
-      pendingAgentMessageQuestions
-      && pendingAgentMessageQuestions.questions.length > 0
-      && !state.cancelled
-      && !state.ending
-      && this.sessions.get(sessionId) === state,
-    );
-    if (hasPendingAsyncQuestions && pendingAgentMessageQuestions) {
-      state.publishedAsyncQuestionId = pendingAgentMessageQuestions.id;
-    }
     this.emitComplete(sessionId, completed);
-    // Emit async agentMessage questions AFTER onComplete so final assistant.text
-    // precedes ask.question in the timeline (required by findTrailingAskQuestion).
-    if (hasPendingAsyncQuestions && pendingAgentMessageQuestions) {
-      this.emitToolCall(sessionId, {
-        id: pendingAgentMessageQuestions.id,
-        name: INTERACTIVE_QUESTION_TOOL_NAME,
-        status: 'complete',
-        input: { questions: pendingAgentMessageQuestions.questions },
-      });
+  }
+
+  private publishAsyncQuestions(sessionId: string, state: CodexSdkSessionState, item: Record<string, unknown>): void {
+    if (state.cancelled || state.ending || this.sessions.get(sessionId) !== state) return;
+    if (item.delivery !== undefined && item.delivery !== null && item.delivery !== 'async') return;
+    const itemId = meaningfulString(item.id);
+    if (!itemId) return;
+    const questions = normalizeCodexAsyncQuestions(item.questions);
+    if (questions.length === 0) return;
+    const id = `${CODEX_ASYNC_QUESTION_PREFIX}${itemId}`;
+    if (state.publishedAsyncQuestionIds.has(id)) return;
+    state.publishedAsyncQuestionIds.add(id);
+    if (state.publishedAsyncQuestionIds.size > 512) {
+      const oldest = state.publishedAsyncQuestionIds.values().next().value;
+      if (oldest) state.publishedAsyncQuestionIds.delete(oldest);
     }
+    state.publishedAsyncQuestionId = id;
+    state.authRecoveryReplayUnsafe = true;
+    this.emitToolCall(sessionId, {
+      id,
+      name: INTERACTIVE_QUESTION_TOOL_NAME,
+      status: 'complete',
+      nonBlocking: true,
+      input: { questions },
+    });
   }
 
   private rememberCompletedTurn(state: CodexSdkSessionState, turnId?: string): void {
@@ -6790,7 +6775,6 @@ export class CodexSdkProvider implements TransportProvider {
     // The completion path snapshots the facts before calling this and reports
     // only that snapshot, so clearing here never blanks a legitimate turn.
     state.turnDelegationDispatches = [];
-    state.pendingAgentMessageQuestions = undefined;
   }
 
   private refreshActiveTurnLease(
@@ -8170,8 +8154,7 @@ export class CodexSdkProvider implements TransportProvider {
       return false;
     }
     if (
-      state.pendingAgentMessageQuestions
-      || state.publishedAsyncQuestionId
+      state.publishedAsyncQuestionId
       || this.questions.has(sessionId)
       || this.questionInputs.has(sessionId)
     ) {

@@ -267,7 +267,7 @@ import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIde
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
-import { isHumanUserMessage, type TrailingAskQuestion } from './find-pending-question.js';
+import { isHumanUserMessage, isNonBlockingAskQuestion, type TrailingAskQuestion } from './find-pending-question.js';
 import { ServerContextMenu, DeleteServerDialog, RenameServerDialog } from './components/ServerContextMenu.js';
 import { RepoPage, type RepoPageTabKey } from './pages/RepoPage.js';
 import { buildRepoCallbackTargetOptions, resolveFloatingRepoPanelScope } from './repo-callback-prefs.js';
@@ -4461,6 +4461,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Used to auto-dismiss a stale card once that session's model self-continues
   // and returns to idle, while ignoring an idle blip at the instant it pauses.
   const pendingQuestionAtMapRef = useRef<Map<string, number>>(new Map());
+  const notifiedAsyncQuestionsRef = useRef(new Set<string>());
   // Questions the user already answered/dismissed this session — so re-hydrating
   // from history (below) never re-pops a question they've dealt with.
   const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
@@ -6267,7 +6268,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetServerScopedOverlaysAndTargets = useCallback((preservePendingNavForServerId?: string | null) => {
     askAnswerTrackerRef.current?.dispose();
-    if (!preservePendingNavForServerId) dismissedQuestionsRef.current.clear();
+    if (!preservePendingNavForServerId) {
+      dismissedQuestionsRef.current.clear();
+      notifiedAsyncQuestionsRef.current.clear();
+    }
     pendingQuestionAtMapRef.current.clear();
     detectedModelsRef.current = new Map();
     subUsageBatcherRef.current?.cancel();
@@ -7310,7 +7314,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (dismissedQuestionsRef.current.get(selectedServerIdRef.current ?? '')?.has(cardKey)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
     setPendingQuestions((prev) => {
-      if (prev.some((p) => p.sessionName === sessionName || getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) === cardKey)) {
+      if (prev.some((p) => (!q.nonBlocking && !p.nonBlocking && p.sessionName === sessionName) || getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) === cardKey)) {
         return prev; // this session already has an active question showing — don't override
       }
       pendingQuestionAtMapRef.current.set(cardKey, Date.now());
@@ -7322,6 +7326,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(eventId ? { eventId } : {}),
           questions: normalizeAskQuestionsPayload(q.questions),
           ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
+          ...(q.nonBlocking ? { nonBlocking: true } : {}),
         },
       ];
     });
@@ -8243,9 +8248,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     ...(eventId ? { eventId } : {}),
                     questions: normalizedQuestions,
                     ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                    ...(isNonBlockingAskQuestion(event) ? { nonBlocking: true } : {}),
                   });
                   updatedExisting = true;
-                } else if (existing.sessionName === event.sessionId) {
+                } else if (!existing.nonBlocking && !isNonBlockingAskQuestion(event) && existing.sessionName === event.sessionId) {
                   pendingQuestionAtMapRef.current.delete(existingKey);
                 } else {
                   next.push(existing);
@@ -8259,37 +8265,50 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ...(eventId ? { eventId } : {}),
                   questions: normalizedQuestions,
                   ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                    ...(isNonBlockingAskQuestion(event) ? { nonBlocking: true } : {}),
                 });
               }
               return next;
             });
           }
-          const firstQuestion = normalizedQuestions
-            .map((item) => item.question.trim())
-            .find(Boolean) ?? '';
-          const localSub = subSessions.find(s => s.sessionName === event.sessionId);
-          const localMain = sessionsRef.current.find((s) => s.name === event.sessionId);
-          const label = localSub?.label || localMain?.label || undefined;
-          const parentLabel = localSub?.parentSession
-            ? sessionsRef.current.find((s) => s.name === localSub.parentSession)?.label
-            : undefined;
-          const agentType = localSub?.type || localMain?.agentType || undefined;
-          const displayProject = buildSessionToastLabel(event.sessionId, {
-            label,
-            parentLabel,
-            project: localMain?.project ?? localSub?.parentSession ?? event.sessionId,
-            agentType,
-          });
-          void watchProjectionStore.pushDurableEvent({
-            type: 'ask.question',
-            session: event.sessionId,
-            serverId: selectedServerId,
-            title: displayProject,
-            message: firstQuestion || 'Waiting for your answer',
-            ...(agentType ? { agentType } : {}),
-            ...(label ? { label } : {}),
-            ...(parentLabel ? { parentLabel } : {}),
-          });
+          const notificationKey = JSON.stringify([targetServerId, cardKey]);
+          const notified = notifiedAsyncQuestionsRef.current;
+          const nonBlocking = isNonBlockingAskQuestion(event);
+          if (!nonBlocking || (!isDismissed && !notified.has(notificationKey))) {
+            if (nonBlocking) {
+              notified.add(notificationKey);
+              if (notified.size > 512) {
+                const oldest = notified.values().next().value;
+                if (oldest) notified.delete(oldest);
+              }
+            }
+            const firstQuestion = normalizedQuestions
+              .map((item) => item.question.trim())
+              .find(Boolean) ?? '';
+            const localSub = subSessions.find(s => s.sessionName === event.sessionId);
+            const localMain = sessionsRef.current.find((s) => s.name === event.sessionId);
+            const label = localSub?.label || localMain?.label || undefined;
+            const parentLabel = localSub?.parentSession
+              ? sessionsRef.current.find((s) => s.name === localSub.parentSession)?.label
+              : undefined;
+            const agentType = localSub?.type || localMain?.agentType || undefined;
+            const displayProject = buildSessionToastLabel(event.sessionId, {
+              label,
+              parentLabel,
+              project: localMain?.project ?? localSub?.parentSession ?? event.sessionId,
+              agentType,
+            });
+            void watchProjectionStore.pushDurableEvent({
+              type: 'ask.question',
+              session: event.sessionId,
+              serverId: selectedServerId,
+              title: displayProject,
+              message: firstQuestion || 'Waiting for your answer',
+              ...(agentType ? { agentType } : {}),
+              ...(label ? { label } : {}),
+              ...(parentLabel ? { parentLabel } : {}),
+            });
+          }
         }
         // Auto-dismiss a stale question card only once the model's turn is
         // actually done (session idle). The SDK self-continues if the question
@@ -8302,7 +8321,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setPendingQuestions((prev) => {
             const next = prev.filter((pq) => {
               const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
-              const dismiss = shouldDismissPendingQuestion(
+              const dismiss = !pq.nonBlocking && shouldDismissPendingQuestion(
                 { sessionName: pq.sessionName, askedAt: pendingQuestionAtMapRef.current.get(cardKey) ?? 0 },
                 { sessionId: event.sessionId, sessionIdle: true },
                 now,

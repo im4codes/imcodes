@@ -63,6 +63,28 @@ describe('AskQuestionDialog', () => {
     cleanup();
   });
 
+  it('keeps a nonblocking card answerable after both legacy countdown phases without interrupting', async () => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+    const onSubmit = vi.fn();
+    try {
+      render(<AskQuestionDialog pending={{
+        ...makePending(), waitMs: 1000, nonBlocking: true,
+        questions: [{ question: 'Review?' }],
+      }} onDismiss={onDismiss} onSubmit={onSubmit} />);
+      await act(async () => vi.advanceTimersByTimeAsync(600_000));
+      expect(onDismiss).not.toHaveBeenCalled();
+      expect(screen.queryByText(/用此回答打断/)).toBeNull();
+      fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Later answer' } });
+      fireEvent.click(screen.getByRole('button', { name: '回答' }));
+      expect(onSubmit).toHaveBeenCalledOnce();
+      expect(onSubmit).toHaveBeenCalledWith('Later answer');
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it('localizes Auto Deliver handoff questions and hides machine reason codes', () => {
     render(<AskQuestionDialog pending={makePending()} onDismiss={vi.fn()} onSubmit={vi.fn()} />);
 

@@ -1036,7 +1036,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         timelineEmitter.emit(sessionName, 'ask.question', {
           toolUseId: tool.id,
           questions,
-          waitMs: ASK_QUESTION_WAIT_MS,
+          ...(tool.nonBlocking === true ? { nonBlocking: true } : { waitMs: ASK_QUESTION_WAIT_MS }),
         }, {
           source: 'daemon',
           confidence: 'high',

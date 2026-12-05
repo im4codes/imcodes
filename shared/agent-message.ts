@@ -156,6 +156,8 @@ export interface ToolCallEvent {
   name: string;
   /** Current execution status. */
   status: 'running' | 'complete' | 'error';
+  /** An interactive question that does not pause the current turn. */
+  nonBlocking?: boolean;
   /** Structured input passed to the tool. */
   input?: unknown;
   /** Raw text output from the tool (present after completion). */

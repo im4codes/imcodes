@@ -65,6 +65,23 @@ function makeTextEvent(
 }
 
 describe('ask.question timeline card in ChatView', () => {
+  it('keeps parallel nonblocking questions interactive after later text and explicit unrelated replies', () => {
+    const q1 = makeAskEvent('async-1', [{ question: 'Region?', options: [{ label: 'West' }] }], 'codex-async-question:1');
+    const q2 = makeAskEvent('async-2', [{ question: 'Language?' }], 'codex-async-question:2');
+    q1.payload.nonBlocking = true;
+    q2.payload.nonBlocking = true;
+    const onAskAnswer = vi.fn();
+    const later = makeTextEvent('assistant-3', 'assistant.text', 'Continuing work', false, q2.ts + 5_000);
+    const { container, rerender } = render(<ChatView events={[q1, q2, later]} loading={false} onAskAnswer={onAskAnswer} />);
+    expect(container.querySelectorAll('.ask-question-timeline-card-interactive')).toHaveLength(2);
+    const human = makeTextEvent('user-4', 'user.message', 'West');
+    human.payload.askToolUseId = q1.payload.toolUseId;
+    rerender(<ChatView events={[q1, q2, later, human]} loading={false} onAskAnswer={onAskAnswer} />);
+    const open = container.querySelectorAll('.ask-question-timeline-card-interactive');
+    expect(open).toHaveLength(1);
+    expect(open[0]?.textContent).toContain('Language?');
+  });
+
   it.each([
     { choice: false, draft: '', toolUseId: '' },
     { choice: false, draft: 'unsent text', toolUseId: '' },

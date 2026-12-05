@@ -24,7 +24,7 @@ import type { MachineListItem } from '../api/machines.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
-import { findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
+import { findPendingAsyncQuestions, findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { getLatestTransportActivityDetail } from '../transport-activity-status.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
@@ -390,6 +390,7 @@ export function SubSessionWindow({
   useEffect(() => {
     if (!active || !onPendingQuestion) return;
     onPendingQuestion(sub.sessionName, findTrailingAskQuestion(events));
+    for (const question of findPendingAsyncQuestions(events)) onPendingQuestion(sub.sessionName, question);
   }, [active, onPendingQuestion, sub.sessionName, events]);
   const historyStatus = timelineHistoryStatus ?? IDLE_HISTORY_STATUS;
   const quickData = useQuickData();

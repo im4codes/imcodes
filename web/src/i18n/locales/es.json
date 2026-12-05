@@ -329,6 +329,7 @@
     "retry": "Reintentar"
   },
   "askQuestion": {
+    "nonBlocking": "Esta pregunta no detiene el trabajo. Responde cuando quieras.",
     "waiting": "Esperando tu respuesta. El modelo continuará por sí solo en {{seconds}}s.",
     "fromTab": "Desde la pestaña",
     "fromSubSession": "Desde la subsesión",

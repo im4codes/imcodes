@@ -5,6 +5,7 @@ import {
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
+import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 
 export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
@@ -14,6 +15,7 @@ export interface TrailingAskQuestion {
   eventId?: string;
   questions: unknown[];
   waitMs?: number;
+  nonBlocking?: boolean;
 }
 
 interface MinimalEvent {
@@ -70,7 +72,7 @@ export function findTrailingAskQuestionWithBoundary(
   const trailingAssistantTextTs: number[] = [];
   for (let i = events.length - 1; i >= floor; i--) {
     const event = events[i];
-    if (event.hidden) continue;
+    if (event.hidden || isNonBlockingAskQuestion(event)) continue;
     if (event.type === 'tool.result') {
       const id = event.payload?.toolCallId ?? event.payload?.toolUseId ?? event.payload?.id;
       if ((typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isFinite(id))) {
@@ -127,6 +129,30 @@ export function findTrailingAskQuestion(events: readonly MinimalEvent[]): Traili
   return findTrailingAskQuestionWithBoundary(events).question;
 }
 
+export function isNonBlockingAskQuestion(event: MinimalEvent): boolean {
+  return event.type === 'ask.question' && (event.payload?.nonBlocking === true || isCodexAsyncQuestionId(event.payload?.toolUseId));
+}
+
+/** Async questions close only on an explicitly correlated answer. */
+export function findPendingAsyncQuestions(events: readonly MinimalEvent[]): TrailingAskQuestion[] {
+  const seen = new Set<string>();
+  const pending: TrailingAskQuestion[] = [];
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.hidden) continue;
+    if (!isNonBlockingAskQuestion(event)) continue;
+    const toolUseId = resolveAskQuestionEventToolUseId(event);
+    if (!toolUseId || seen.has(toolUseId)) continue;
+    const questions = normalizeAskQuestionsPayload(event.payload?.questions);
+    if (!questions.length) continue;
+    seen.add(toolUseId);
+    pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true });
+  }
+  if (pending.length === 0) return pending;
+  const answers = readExplicitAskAnswers(events);
+  return pending.reverse().filter(question => !answers.has(question.toolUseId));
+}
+
 function isAnyAskBoundaryEvent(event: MinimalEvent): boolean {
   return event.type === 'ask.question'
     || (event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool));
@@ -145,6 +171,17 @@ function readUserMessageAskToolUseId(payload: Record<string, unknown> | undefine
   if (typeof raw === 'string') return raw.trim();
   if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
   return '';
+}
+
+function readExplicitAskAnswers(events: readonly MinimalEvent[]): Map<string, string> {
+  const answers = new Map<string, string>();
+  for (const event of events) {
+    if (event.hidden || !isHumanUserMessage(event)) continue;
+    const id = readUserMessageAskToolUseId(event.payload);
+    const text = String(event.payload?.text ?? '').trim();
+    if (id && text && !answers.has(id)) answers.set(id, text);
+  }
+  return answers;
 }
 
 function readToolResultAnswerText(payload: Record<string, unknown> | undefined): string {
@@ -173,6 +210,7 @@ export function resolveAskQuestionAnswerMap(
   wasDismissed?: (eventId: string, toolUseId: string) => boolean,
 ): Map<string, string> {
   const answers = new Map<string, string>();
+  let explicitAsyncAnswers: Map<string, string> | undefined;
   for (let i = 0; i < events.length; i++) {
     const event = events[i];
     if (!event.eventId || !isAskTimelineEvent(event)) continue;
@@ -182,6 +220,13 @@ export function resolveAskQuestionAnswerMap(
     const byToolSubmitted = toolUseId ? submittedAskAnswers?.[toolUseId]?.trim() : '';
     if (directSubmitted || byToolSubmitted) {
       answers.set(event.eventId, (directSubmitted || byToolSubmitted)!);
+      continue;
+    }
+
+    if (isNonBlockingAskQuestion(event)) {
+      explicitAsyncAnswers ??= readExplicitAskAnswers(events);
+      const answer = explicitAsyncAnswers.get(toolUseId);
+      if (answer) answers.set(event.eventId, answer);
       continue;
     }
 

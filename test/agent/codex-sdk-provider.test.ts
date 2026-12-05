@@ -709,7 +709,7 @@ describe('CodexSdkProvider', () => {
       );
     });
 
-    it('normalizes AsyncUserInputQuestion[] and emits AskUserQuestion after onComplete for agentMessage.questions', async () => {
+    it('normalizes AsyncUserInputQuestion[] and publishes nonblocking agentMessage.questions immediately and deduplicates completion', async () => {
       expect(normalizeCodexAsyncQuestions([
         null,
         { title: '   ', options: ['a'] },
@@ -739,6 +739,7 @@ describe('CodexSdkProvider', () => {
           item: {
             id: 'msg-async-1',
             type: 'agentMessage',
+            delivery: 'async',
             text: 'Which target should we deploy?',
             questions: [
               { title: 'Target environment', options: ['staging', 'prod'] },
@@ -747,22 +748,34 @@ describe('CodexSdkProvider', () => {
           },
         },
       });
-      // Must remain buffered until turn completes (onComplete fires first).
-      expect(tools).toHaveLength(0);
+      expect(tools).toHaveLength(1);
+      expect(provider.hasPendingQuestion(sid)).toBe(false);
+      expect(order).toEqual(['tool:AskUserQuestion:codex-async-question:msg-async-1']);
 
       child.emits({
+        method: 'item/completed',
+        params: {
+          threadId: 'thread-1', turnId: 'turn-1',
+          item: { id: 'msg-async-1', type: 'agentMessage', delivery: 'async', text: 'Which target should we deploy?', questions: [{ title: 'Target environment' }] },
+        },
+      });
+      expect(tools).toHaveLength(1);
+      child.emits({
         method: 'turn/completed',
-        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } },
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [
+          { id: 'msg-async-1', type: 'agentMessage', delivery: 'async', text: 'Which target should we deploy?', questions: [{ title: 'Target environment' }] },
+        ], error: null } },
       });
       await waitForCondition(() => order.length >= 2);
 
       expect(order).toEqual([
+        'tool:AskUserQuestion:codex-async-question:msg-async-1',
         'complete:Which target should we deploy?',
-        'tool:AskUserQuestion:msg-async-1:questions',
       ]);
       expect(tools).toEqual([
         expect.objectContaining({
-          id: 'msg-async-1:questions',
+          id: 'codex-async-question:msg-async-1',
+          nonBlocking: true,
           name: 'AskUserQuestion',
           status: 'complete',
           input: {
@@ -774,7 +787,7 @@ describe('CodexSdkProvider', () => {
         }),
       ]);
 
-      // Interrupted/cancelled turn must NOT emit buffered agentMessage.questions, and next turn must not inherit them.
+      // Already-published async questions survive interruption; later turns do not republish them.
       await provider.send(sid, 'second turn');
       await waitForCondition(() => (provider as any).sessions.get(sid)?.runningTurnId === 'turn-1');
       tools.length = 0;
@@ -798,8 +811,10 @@ describe('CodexSdkProvider', () => {
         params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', items: [], error: null } },
       });
       await waitForCondition(() => (provider as any).sessions.get(sid)?.runningTurnId === undefined && errors.length >= 1);
-      expect(tools).toHaveLength(0);
-      expect(order).toHaveLength(0);
+      expect(tools).toHaveLength(1);
+      expect(order).toEqual(['tool:AskUserQuestion:codex-async-question:msg-async-2']);
+      tools.length = 0;
+      order.length = 0;
 
       await provider.send(sid, 'third turn');
       await waitForCondition(() => (provider as any).sessions.get(sid)?.runningTurnId === 'turn-1');
@@ -819,6 +834,26 @@ describe('CodexSdkProvider', () => {
       expect(order).toEqual(['complete:Done with no questions.']);
       expect(tools).toHaveLength(0);
     });
+    it('keeps distinct async items and recovers additional final-only items from older app-servers', async () => {
+      const { provider, sid, child } = await setupQuestion();
+      const tools: any[] = [];
+      provider.onToolCall((_sid, tool) => tools.push(tool));
+      const makeItem = (id: string) => ({ type: 'agentMessage', id, text: id, questions: [{ title: id }] });
+      const item1 = makeItem('q1');
+      const item2 = makeItem('q2');
+      const item3 = makeItem('q3');
+      for (const item of [item1, item2, item1]) {
+        child.emits({ method: 'item/completed', params: { threadId: 'thread-1', turnId: 'turn-1', item } });
+      }
+      expect(tools.map(tool => tool.id)).toEqual(['codex-async-question:q1', 'codex-async-question:q2']);
+      expect(provider.hasPendingQuestion(sid)).toBe(false);
+      child.emits({ method: 'turn/completed', params: { threadId: 'thread-1', turn: {
+        id: 'turn-1', status: 'completed', items: [item1, item2, item3], error: null,
+      } } });
+      await waitForCondition(() => tools.length === 3);
+      expect(tools.map(tool => tool.id)).toEqual(['codex-async-question:q1', 'codex-async-question:q2', 'codex-async-question:q3']);
+    });
+
   });
 
   beforeEach(() => {

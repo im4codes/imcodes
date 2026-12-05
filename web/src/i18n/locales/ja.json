@@ -329,6 +329,7 @@
     "retry": "再試行"
   },
   "askQuestion": {
+    "nonBlocking": "この質問で作業は停止しません。準備ができたら回答してください。",
     "waiting": "回答を待っています。モデルは {{seconds}} 秒後に自動で続行します。",
     "fromTab": "タブから",
     "fromSubSession": "サブセッションから",

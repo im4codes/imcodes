@@ -1218,6 +1218,75 @@ describe('handleWebCommand transport queue behavior', () => {
       resetSessionCommandDedupForTests();
     });
 
+    it.each(['queued', 'sent'] as const)('delivers multiple async answers with %s admission without cancelling the turn', async (admission) => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain', agentType: 'codex-sdk', runtimeType: 'transport',
+      });
+      const send = vi.fn(() => admission);
+      const cancel = vi.fn(async () => {});
+      const resolvePendingQuestion = vi.fn(() => 'mismatch');
+      getProviderMock.mockReturnValue({ id: 'codex-sdk', resolvePendingQuestion });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
+      const q1 = 'codex-async-question:q1';
+      const q2 = 'codex-async-question:q2';
+      recordSurfacedAskQuestionForTests('deck_transport_brain', q1, 'Pick region');
+      recordSurfacedAskQuestionForTests('deck_transport_brain', q2, 'Pick language');
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'sync-newer');
+      const reply = (toolUseId: string, commandId: string, answer: string) => {
+        handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', toolUseId, commandId, answer }, serverLink as any);
+      };
+      reply(q1, 'async-answer-1', 'region A');
+      await flushAsync();
+      reply(q1, 'async-answer-1', 'region A');
+      reply(q1, 'duplicate-answer-1', 'region B');
+      reply(q2, 'async-answer-2', 'language B');
+      await flushAsync();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0]).toEqual(['region A', 'async-answer-1', undefined, undefined,
+        expect.objectContaining({ deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND, timelineCommitted: true,
+          providerText: expect.stringContaining('Pick region') })]);
+      expect(send.mock.calls[1]).toEqual(['language B', 'async-answer-2', undefined, undefined,
+        expect.objectContaining({ deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND, timelineCommitted: true,
+          providerText: expect.stringContaining('Pick language') })]);
+      expect(cancel).not.toHaveBeenCalled();
+      expect(resolvePendingQuestion).not.toHaveBeenCalled();
+      expect(userMessageEmits().map(call => call[2].askToolUseId)).toEqual([q1, q2]);
+      expect(ackCalls('duplicate-answer-1')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED })]);
+    });
+
+    it('recovers an async question from the exact session history after reconnect and rejects stale or answered ids', async () => {
+      getSessionMock.mockReturnValue({ name: 'deck_transport_brain', agentType: 'codex-sdk', runtimeType: 'transport' });
+      const send = vi.fn(() => 'sent');
+      const cancel = vi.fn();
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
+      const q1 = 'codex-async-question:persisted';
+      const q2 = 'codex-async-question:closed';
+      const ask = (toolUseId: string) => ({ type: 'ask.question', payload: {
+        nonBlocking: true, toolUseId, questions: [{ question: 'Review?' }],
+      } });
+      const history = [ask(q1), ask(q2), { type: 'user.message', payload: { askToolUseId: q2, text: 'Done' } }];
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? history as any : []
+      ));
+      try {
+        for (const [sessionName, toolUseId, commandId] of [
+          ['deck_other_brain', q1, 'other-session-async-answer'],
+          ['deck_transport_brain', q2, 'closed-async-answer'],
+          ['deck_transport_brain', q1, 'reconnect-async-answer'],
+        ]) {
+          handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName, toolUseId, commandId, answer: 'Answer' }, serverLink as any);
+          await flushAsync();
+        }
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(cancel).not.toHaveBeenCalled();
+        expect(ackCalls('other-session-async-answer')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('closed-async-answer')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('reconnect-async-answer')).toEqual([expect.objectContaining({ status: 'accepted' })]);
+      } finally {
+        vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async () => []);
+      }
+    });
+
     it('resolves a paused question in place, records the answer in the timeline and acks the delivery', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });

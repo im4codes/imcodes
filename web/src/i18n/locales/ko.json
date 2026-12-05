@@ -329,6 +329,7 @@
     "retry": "다시 시도"
   },
   "askQuestion": {
+    "nonBlocking": "이 질문은 작업을 일시 중지하지 않습니다. 준비되면 답변하세요.",
     "waiting": "답변을 기다리는 중입니다. 모델은 {{seconds}}초 후 자동으로 계속합니다.",
     "fromTab": "탭에서",
     "fromSubSession": "하위 세션에서",

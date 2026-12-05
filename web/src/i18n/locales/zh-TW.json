@@ -329,6 +329,7 @@
     "retry": "重試"
   },
   "askQuestion": {
+    "nonBlocking": "此問題不會暫停工作，可稍後回答。",
     "waiting": "正在等待你的回答，模型會在 {{seconds}} 秒後自行繼續。",
     "fromTab": "來自標籤頁",
     "fromSubSession": "來自子工作階段",

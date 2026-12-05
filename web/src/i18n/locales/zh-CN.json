@@ -329,6 +329,7 @@
     "retry": "重试"
   },
   "askQuestion": {
+    "nonBlocking": "此问题不会暂停工作，可稍后回答。",
     "waiting": "正在等待你的回答，模型会在 {{seconds}} 秒后自行继续。",
     "fromTab": "来自标签页",
     "fromSubSession": "来自子会话",

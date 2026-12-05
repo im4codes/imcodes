@@ -186,6 +186,8 @@ import {
   ASK_ANSWER_DELIVERY,
   type AskAnswerDelivery,
 } from '../../shared/ask-answer.js';
+import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
+import { normalizeAskQuestionsPayload } from '../../shared/ask-question-normalize.js';
 import {
   AskAnswerLedger,
   computeAskAnswerFingerprint,
@@ -753,7 +755,11 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { type?: string; sessionId?: stri
   timelineEmitter.on((event) => {
     if (event.type === 'ask.question' && typeof event.sessionId === 'string') {
       const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
-      if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
+      if (tid && event.payload?.nonBlocking === true && isCodexAsyncQuestionId(tid)) {
+        askAnswerLedger.recordAsyncQuestion(
+          event.sessionId, tid, normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
+        );
+      } else if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
     }
   });
 }
@@ -9766,8 +9772,9 @@ export function resetAskAnswerLedgerForTests(): void {
 }
 
 /** Test seam: record a surfaced ask.question toolUseId when tests mock timelineEmitter.emit. */
-export function recordSurfacedAskQuestionForTests(sessionName: string, toolUseId: string): void {
-  askAnswerLedger.recordQuestion(sessionName, toolUseId);
+export function recordSurfacedAskQuestionForTests(sessionName: string, toolUseId: string, asyncPrompt?: string): void {
+  if (asyncPrompt !== undefined) askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, asyncPrompt);
+  else askAnswerLedger.recordQuestion(sessionName, toolUseId);
 }
 
 /**
@@ -9848,10 +9855,12 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   }
 
   if (toolUseId) {
-    const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
-    if (latestQuestionId && latestQuestionId !== toolUseId) {
-      fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-      return;
+    if (!isCodexAsyncQuestionId(toolUseId)) {
+      const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
+      if (latestQuestionId && latestQuestionId !== toolUseId) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
     }
     if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
       fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
@@ -9916,6 +9925,39 @@ async function deliverAskAnswer(
   const record = getSession(sessionName);
   const isTransportSession = record?.runtimeType === 'transport'
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
+  if (isCodexAsyncQuestionId(toolUseId)) {
+    if (!isTransportSession || record?.agentType !== 'codex-sdk') return 'question_mismatch';
+    if (!commandId) return 'delivery_failed';
+    if (!answer.trim()) return 'empty';
+    let prompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+    if (prompt === undefined) {
+      // A question remains answerable after the daemon reconnects/restarts. Bind
+      // to the exact persisted session and card, including previous answer echoes.
+      const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'user.message'], { limit: 5_000 });
+      const question = history.find(event => event.type === 'ask.question'
+        && event.payload.nonBlocking === true && event.payload.toolUseId === toolUseId);
+      if (!question) return 'question_mismatch';
+      if (history.some(event => event.type === 'user.message' && event.payload.askToolUseId === toolUseId)) {
+        return 'question_mismatch';
+      }
+      prompt = normalizeAskQuestionsPayload(question.payload.questions).map(q => q.question).join('\n');
+      askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, prompt);
+    }
+    const runtime = getTransportRuntime(sessionName);
+    if (!runtime?.providerSessionId) return 'delivery_failed';
+    const result = runtime.send(answer, commandId, undefined, undefined, {
+      ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+      ...authority.liveCommandAuthorities(),
+      providerText: `Answer to your earlier question(s):\n${prompt}\n\n${answer}`,
+      timelineCommitted: true,
+      // Ordinary native append respects synchronous-question fences and
+      // queues on unsupported/stale admission without cancelling any turn.
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+    });
+    emitTransportUserMessageEvent(sessionName, answer, { ...echoExtra, ...(commandId ? { clientMessageId: commandId } : {}) });
+    return result === 'sent' ? ASK_ANSWER_DELIVERY.SENT : ASK_ANSWER_DELIVERY.QUEUED;
+  }
+
   if (isTransportSession) {
     if (!answer.trim()) return 'empty';
     const runtime = getTransportRuntime(sessionName) as (ReturnType<typeof getTransportRuntime> & {

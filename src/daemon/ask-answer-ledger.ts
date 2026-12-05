@@ -51,6 +51,7 @@ export function computeAskAnswerFingerprint(input: {
 export class AskAnswerLedger {
   private readonly outcomes = new Map<string, TrackedCommandEntry>();
   private readonly answered = new Map<string, string>();
+  private readonly asyncQuestions = new Map<string, { prompt: string; answered?: boolean }>();
   private readonly latestQuestionBySession = new Map<string, string>();
 
   private static questionKey(sessionName: string, toolUseId: string): string {
@@ -85,6 +86,7 @@ export class AskAnswerLedger {
    */
   claimQuestion(sessionName: string, toolUseId: string, commandId: string): boolean {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.asyncQuestions.get(key)?.answered) return false;
     const holder = this.answered.get(key);
     if (holder !== undefined && holder !== commandId) return false;
     this.answered.set(key, commandId);
@@ -139,6 +141,10 @@ export class AskAnswerLedger {
       preserveClaim,
     });
     evictOldest(this.outcomes);
+    if (outcome.status === 'accepted' && toolUseId) {
+      const question = this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId));
+      if (question) question.answered = true;
+    }
     if (!preserveClaim && toolUseId) {
       this.releaseQuestionClaim(sessionName, toolUseId, commandId);
     }
@@ -153,6 +159,16 @@ export class AskAnswerLedger {
     evictOldest(this.latestQuestionBySession);
   }
 
+  recordAsyncQuestion(sessionName: string, toolUseId: string, prompt: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (!this.asyncQuestions.has(key)) this.asyncQuestions.set(key, { prompt });
+    evictOldest(this.asyncQuestions);
+  }
+
+  getAsyncQuestion(sessionName: string, toolUseId: string): string | undefined {
+    return this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId))?.prompt;
+  }
+
   getLatestQuestion(sessionName: string): string | undefined {
     return this.latestQuestionBySession.get(sessionName.trim());
   }
@@ -161,6 +177,7 @@ export class AskAnswerLedger {
     this.outcomes.clear();
     this.answered.clear();
     this.latestQuestionBySession.clear();
+    this.asyncQuestions.clear();
   }
 }
 

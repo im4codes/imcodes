@@ -4,6 +4,7 @@ import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { CRON_RUN_TIMELINE } from '@shared/cron-types.js';
 import {
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
+  findPendingAsyncQuestions,
   findTrailingAskQuestion,
   resolveAskQuestionAnswerMap,
 } from '../src/find-pending-question.js';
@@ -24,6 +25,18 @@ const ciCallback = {
     messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
   },
 };
+
+it('recovers every unresolved async question without treating other user messages as answers', () => {
+  const q1 = { ...ask({ nonBlocking: true, toolUseId: 'q1' }), eventId: 'async-1' };
+  const q2 = { ...ask({ nonBlocking: true, toolUseId: 'q2' }), eventId: 'async-2' };
+  const events = [q1, q2, q2, text(), state(), user()];
+  expect(findTrailingAskQuestion(events)).toBeNull();
+  expect(findPendingAsyncQuestions(events).map(q => q.toolUseId)).toEqual(['q1', 'q2']);
+  expect(resolveAskQuestionAnswerMap(events).size).toBe(0);
+  const answer = { ...user(), payload: { text: 'A', askToolUseId: 'q1' } };
+  expect(findPendingAsyncQuestions([...events, answer]).map(q => q.toolUseId)).toEqual(['q2']);
+  expect(resolveAskQuestionAnswerMap([...events, answer]).get('async-1')).toBe('A');
+});
 
 describe('non-human messages after an ask', () => {
   const question = { ...ask(), eventId: 'ask-1', ts: 1000 };

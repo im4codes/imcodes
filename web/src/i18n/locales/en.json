@@ -329,6 +329,7 @@
     "retry": "Retry"
   },
   "askQuestion": {
+    "nonBlocking": "This question does not pause work. Answer when you are ready.",
     "waiting": "Waiting for your answer. The model continues on its own in {{seconds}}s.",
     "fromTab": "From tab",
     "fromSubSession": "From sub-session",

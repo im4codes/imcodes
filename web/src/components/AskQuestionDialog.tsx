@@ -17,6 +17,7 @@ export interface PendingQuestion {
   questions: AskQuestionItem[];
   /** ms the model pauses for an answer before self-continuing (drives the countdown). */
   waitMs?: number;
+  nonBlocking?: boolean;
 }
 
 export interface AskQuestionDeckItem {
@@ -505,11 +506,12 @@ function AskQuestionCard({
     setNow(Date.now());
   }, [cardKey]);
   useEffect(() => {
+    if (pending.nonBlocking) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [pending.nonBlocking]);
   const elapsed = now - startedAtRef.current;
-  const expired = elapsed >= totalMs;
+  const expired = !pending.nonBlocking && elapsed >= totalMs;
   useEffect(() => {
     if (expired) onDismiss();
   }, [expired]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -618,7 +620,7 @@ function AskQuestionCard({
         </div>
       )}
       <div class={`ask-status ${inWaitPhase ? 'ask-status-waiting' : 'ask-status-retained'}`}>
-        {inWaitPhase
+        {pending.nonBlocking ? t('askQuestion.nonBlocking') : inWaitPhase
           ? t('askQuestion.waiting', {
             seconds: waitRemainSec,
             defaultValue: `Waiting for your answer — the model continues on its own in ${waitRemainSec}s`,
@@ -660,7 +662,7 @@ function AskQuestionCard({
           {t('askQuestion.dismiss', { defaultValue: 'Dismiss' })}
         </button>
         <button class="ask-btn-submit" onClick={() => onSubmit(buildAnswer())}>
-          {inWaitPhase
+          {pending.nonBlocking || inWaitPhase
             ? t('askQuestion.answer', { defaultValue: 'Answer' })
             : t('askQuestion.interrupt', { defaultValue: 'Interrupt with this' })}
         </button>

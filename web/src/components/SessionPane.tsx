@@ -15,7 +15,7 @@ import { StableSessionControls as SessionControls } from './StableSessionControl
 import { UsageFooter } from './UsageFooter.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
-import { findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
+import { findPendingAsyncQuestions, findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { recordCost } from '../cost-tracker.js';
@@ -281,6 +281,7 @@ export function SessionPane({
   useEffect(() => {
     if (!isActive || !onPendingQuestion) return;
     onPendingQuestion(sessionName, findTrailingAskQuestion(timelineEvents));
+    for (const question of findPendingAsyncQuestions(timelineEvents)) onPendingQuestion(sessionName, question);
   }, [isActive, onPendingQuestion, sessionName, timelineEvents]);
 
   // ── Quotes ────────────────────────────────────────────────────────────────

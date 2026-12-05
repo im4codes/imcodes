@@ -7200,6 +7200,49 @@ describe('App shell', () => {
       return ws;
     }
 
+    it('keeps multiple async cards for the same session after idle and replay, closing only the chosen card', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_sub_alpha_hidden');
+      const { App } = await importApp();
+      const { watchProjectionStore } = await import('../src/watch-projection.js');
+      render(<App />);
+      expect(await screen.findByText('session-tabs')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      const makeAsync = (id: string, question: string) => {
+        const toolUseId = 'codex-async-question:' + id;
+        const message = askEvent(toolUseId);
+        return { ...message, event: { ...message.event, payload: {
+          toolUseId, questions: [{ question }], nonBlocking: true,
+        } } };
+      };
+      const first = makeAsync('first', 'First optional question?');
+      const second = makeAsync('second', 'Second optional question?');
+      await act(async () => {
+        ws.emit(first);
+        ws.emit(second);
+        ws.emit(first);
+        ws.emit({ type: 'timeline.event', event: {
+          id: 'async-idle', ts: Date.now() + 10_000, sessionId: 'deck_alpha_brain',
+          type: 'session.state', payload: { state: 'idle' },
+        } });
+      });
+      expect(screen.getByText('First optional question?')).toBeTruthy();
+      expect(screen.getByText('Second optional question?')).toBeTruthy();
+      expect(vi.mocked(watchProjectionStore.pushDurableEvent).mock.calls
+        .filter(([event]) => event.type === 'ask.question' && event.message === 'First optional question?')).toHaveLength(1);
+      const firstCard = screen.getAllByTestId('ask-question-dialog')
+        .find(card => card.getAttribute('data-tool-use-id') === 'codex-async-question:first')!;
+      fireEvent.click(within(firstCard).getByText('ask-dismiss'));
+      expect(ws.askAnswer).not.toHaveBeenCalled();
+      expect(screen.queryByText('First optional question?')).toBeNull();
+      expect(screen.getByText('Second optional question?')).toBeTruthy();
+      await act(async () => ws.emit(first));
+      expect(screen.queryByText('First optional question?')).toBeNull();
+      fireEvent.click(screen.getByText('ask-submit'));
+      expect(ws.askAnswer).toHaveBeenCalledExactlyOnceWith('deck_alpha_brain', 'answer', { toolUseId: 'codex-async-question:second' });
+    }, 20_000);
+
     it('keeps the card open when the answer could not leave the browser', async () => {
       const ws = await openQuestion('toolu_offline');
       ws.askAnswer.mockReturnValue({ ok: false, reason: 'not_connected' });
