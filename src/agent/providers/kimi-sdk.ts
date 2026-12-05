@@ -1774,7 +1774,8 @@ export class KimiSdkProvider implements TransportProvider {
       );
       // Emit and finalize completed non-subagent PLANNER_RESPONSE text steps immediately
       // while promptInFlight stays open across long tool loops, schedule timers, or steering.
-      if ((state.promptInFlight || row.tool_calls?.length) && !hasSubagentToolCall) {
+      if ((state.promptInFlight || row.tool_calls?.length) && !hasSubagentToolCall
+        && !(state.promptInFlight && state.agyForeground?.suppressUnownedContinuationRow(row))) {
         const preserveForegroundBuffer = Boolean(!claimedByForeground && state.agyReactive && state.promptInFlight);
         this.emitAgyTranscriptStepText(sessionId, state, row, preserveForegroundBuffer);
       }
@@ -3211,6 +3212,12 @@ export class KimiSdkProvider implements TransportProvider {
       this.assertCurrentSession(sessionId, state, undefined, generation);
       await this.checkSessionCompaction(sessionId);
       this.assertCurrentSession(sessionId, state, undefined, generation);
+      if (state.agyForeground?.hasInteractiveContinuation()) {
+        // Process already-written input/peer boundaries before taking the new
+        // prompt cursor, including a read from a just-rotated transcript.
+        await state.agyBridges?.get(state.acpSessionId!)?.flush();
+        this.assertCurrentSession(sessionId, state, undefined, generation);
+      }
       // Re-materialize outbound payload synchronously right before prompt construction so any
       // revocation/actor shift during async session readiness/compaction drops protected identity.
       const outboundRebuilder = getTurnPayloadSystemPromptRebuilder(payload);
@@ -3277,7 +3284,7 @@ export class KimiSdkProvider implements TransportProvider {
           generation,
           promptText,
           false,
-          undefined,
+          state.agyBridges?.get(state.acpSessionId!)?.currentCursor(),
           companionAliases,
         );
       }
@@ -3341,6 +3348,13 @@ export class KimiSdkProvider implements TransportProvider {
       this.assertCurrentSession(sessionId,state);
       if (!state.activePromptGenerations?.has(generation)) return;
       let attributedRow: AgyTranscriptRow | undefined;
+      if (owner && !owner.authoritative && state.activePromptGenerations.size === 1
+        && result.stopReason !== 'cancelled' && !compactControl) {
+        // A question may settle while ACP is still the text authority, then
+        // its absorbed answer can invoke a native subagent. Remember the
+        // native interactive boundary without changing ACP's output path.
+        owner.settle(owner.resolveAggregateGeneration(generation));
+      }
       if (owner?.authoritative
         && state.activePromptGenerations.size === 1
         && result.stopReason !== 'cancelled'

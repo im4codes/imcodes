@@ -490,6 +490,37 @@ describe('AG native ACP', () => {
     await new Promise(r=>setTimeout(r,200));
     expect(done).toHaveBeenCalledTimes(1);
   });
+  it.each(['cross-turn-ask-absorption','cross-turn-ask-absorption-native-handoff'])('cross-turn ask_question completes chained prompts after the previous RPC fully settled (%s)', async(scenario)=>{
+    const {provider,requests}=await setup(scenario);
+    const id=await route(provider),done=vi.fn(),errors=vi.fn();provider.onComplete(done);provider.onError(errors);
+    const {AgyForegroundOwnership}=await import('../../src/agent/agy-foreground-ownership.js');
+    const state=(provider as any).sessions.get(id);
+    state.agyForeground=new AgyForegroundOwnership(100);
+    for (const [i, input, expected] of [[1,'ask','Question one'],[2,'answer one','Question two'],[3,'answer two','Final answer']] as const) {
+      await provider.send(id,input);
+      await vi.waitFor(()=>expect(done).toHaveBeenCalledTimes(i),{timeout:2000});
+      expect(done.mock.calls[i-1][1].content).toBe(expected);
+      expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
+      expect(state.agyForeground.authoritative).toBe(i > 1 || !scenario.endsWith('native-handoff'));
+      expect(errors).not.toHaveBeenCalled();
+    }
+    expect((await requests()).filter(r=>r.method==='session/prompt')).toHaveLength(3);
+  });
+  it('cross-turn ask_question rejects foreign input and does not publish its native output as the answer', async()=>{
+    const {provider}=await setup('cross-turn-ask-absorption-foreign');
+    const id=await route(provider),done=vi.fn(),errors=vi.fn(),deltas=vi.fn();provider.onComplete(done);provider.onError(errors);provider.onDelta(deltas);
+    const {AgyForegroundOwnership}=await import('../../src/agent/agy-foreground-ownership.js');
+    const state=(provider as any).sessions.get(id);
+    state.agyForeground=new AgyForegroundOwnership(100);
+    await provider.send(id,'ask');
+    await vi.waitFor(()=>expect(done).toHaveBeenCalledTimes(1),{timeout:2000});
+    await provider.send(id,'answer');
+    await vi.waitFor(()=>expect(errors).toHaveBeenCalledTimes(1),{timeout:2000});
+    expect(errors.mock.calls[0][1].message).toContain('could not be attributed');
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(deltas.mock.calls.some(([,d])=>d.delta==='FOREIGN OUTPUT')).toBe(false);
+    expect(provider.getSessionDiagnostics(id)?.promptInFlight).toBe(false);
+  });
   it('does not time out on a final ask_question tool response with empty content',async()=>{
     const {provider,root}=await setup('native-child-no-owned-output');const id=await route(provider),done=vi.fn(),errors=vi.fn();provider.onComplete(done);provider.onError(errors);
     await provider.send(id,'launch');

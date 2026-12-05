@@ -321,6 +321,24 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         },180);
         return;
       }
+      if (scenario.startsWith('cross-turn-ask-absorption')) {
+        const dir=`${process.env.HOME}/.gemini/antigravity-cli/brain/${p.sessionId}/.system_generated/logs`;fs.mkdirSync(dir,{recursive:true});
+        const file=dir+'/transcript_full.jsonl';
+        const row=(step_index,type,content,extra={})=>JSON.stringify({step_index,type,content,status:'DONE',source:type==='USER_INPUT'?'USER_EXPLICIT':'MODEL',...extra})+'\n';
+        const question=(step,content)=>row(step,'PLANNER_RESPONSE',content,{tool_calls:[{name:'ask_question'}]});
+        const pass=state.bridgePass=(state.bridgePass||0)+1;
+        const handoff=scenario==='cross-turn-ask-absorption-native-handoff';
+        if(pass===1){
+          fs.writeFileSync(file,row(15680,'USER_INPUT',text)+(handoff?'':row(15681,'PLANNER_RESPONSE','',{tool_calls:[{name:'invoke_subagent'}]})+row(15682,'GENERIC','child started'))+question(15683,'Question one')+row(15684,'GENERIC','',{status:'RUNNING'})+row(15685,'USER_INPUT','prior queued input'));
+        }else if(pass===2 && scenario==='cross-turn-ask-absorption-foreign'){
+          fs.appendFileSync(file,row(15686,'USER_INPUT','foreign prompt')+row(15687,'PLANNER_RESPONSE','FOREIGN OUTPUT'));
+        }else if(pass===2){
+          fs.appendFileSync(file,row(15684,'GENERIC','A1: '+text)+row(15686,'PLANNER_RESPONSE','',{tool_calls:[{name:handoff?'invoke_subagent':'read_file'}]})+row(15687,'GENERIC','tool complete')+question(15688,'Question two')+row(15689,'GENERIC','',{status:'RUNNING'}));
+        }else{
+          fs.appendFileSync(file,row(15689,'GENERIC','A1: '+text)+row(15690,'PLANNER_RESPONSE','Final answer'));
+        }
+        ok(req.id,{stopReason:'end_turn',usage:{inputTokens:100,outputTokens:2}});return;
+      }
       if (scenario.startsWith('native-child-')) {
         const dir = `${process.env.HOME}/.gemini/antigravity-cli/brain/${p.sessionId}/.system_generated/logs`;
         fs.mkdirSync(dir,{recursive:true});
