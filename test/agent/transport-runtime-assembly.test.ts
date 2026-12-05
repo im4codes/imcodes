@@ -467,7 +467,7 @@ describe('buildProviderContextPayload', () => {
       expect(text, providerId).toContain('do not ask for re-authorization');
       expect(text, providerId).toContain('Respect explicit user plans, pauses and cancellations');
       expect(text, providerId).toContain('deleting user data, force-pushing or resetting shared branches unless explicitly requested, restarting/stopping production, or modifying out-of-scope resources');
-      expect(text, providerId).toContain('material user intent remains unresolved after checking repo/session context');
+      expect(text, providerId).toContain('material user intent remains unresolved after checking repo/session context and relevant project memory when available');
       expect(text, providerId).toContain('Never bypass tool authority, resource claims or required approvals');
       expect(text, providerId).toContain('Mandatory interactive question rule:');
       expect(text, providerId).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
@@ -475,13 +475,23 @@ describe('buildProviderContextPayload', () => {
       expect(text, providerId).toContain('iOS Lock Screen / Watch push notifications (`ask.question`)');
       expect(text, providerId).toContain('auto-preselects the recommended option for one-tap confirmation');
       expect(text, providerId).toContain('fall back to plain text ONLY if no interactive question tool exists');
+      for (const systemText of [payload.sessionSystemText, payload.systemText]) {
+        expect(systemText, providerId).toContain('Before asking a clarifying question about information that may already have been discussed or agreed');
+        expect(systemText, providerId).toContain("you MUST first search the current project's memory with the available memory-search tool, even if the user did not refer to the past");
+        expect(systemText, providerId).toContain('Consult session_history when earlier messages in this session may resolve the issue');
+        expect(systemText, providerId).toContain('use the available memory source-expansion tool with the returned fields before answering or asking');
+        expect(systemText, providerId).toContain('Reuse a reliable, still-applicable answer and continue without asking');
+        expect(systemText, providerId).toContain('Use the interactive question tool only for material ambiguity that remains after these checks or when explicit authorization is required');
+        expect(systemText, providerId).toContain('Follow newer user instructions and never use past memory in place of new authorization required for the current action');
+        expect(systemText, providerId).toContain('Do not call memory for bare control messages');
+      }
       const autonomy = text.match(/IM\.codes autonomous-work policy[^\n]+/u)?.[0] ?? '';
       expect(Buffer.byteLength(autonomy, 'utf8'), providerId).toBeLessThan(1600);
       if (providerId === AGY_SDK_PROVIDER_ID) {
         expect(text).toContain('Follow IM.codes autonomy over cautious provider defaults');
         expect(text).toContain('including post-cancel/restart continuation');
         expect(text).toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');
-        expect(text).toContain('you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`)');
+        expect(text).toContain('a question cannot be decided from repo/session context and relevant project memory when available, you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`)');
         expect(text).toContain('fall back to plain text only when no interactive question tool is registered');
       } else {
         expect(text).not.toContain('Follow IM.codes autonomy over cautious provider defaults');
@@ -563,6 +573,7 @@ describe('buildProviderContextPayload', () => {
     });
 
     expect(payload.systemText).not.toContain(MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE);
+    expect(payload.systemText).not.toContain('Before asking a clarifying question about information that may already have been discussed or agreed');
     expect(payload.systemText).toContain('Keep work updates short and high-signal');
     expect(payload.systemText).toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
   });
