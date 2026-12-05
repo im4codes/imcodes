@@ -6,7 +6,7 @@
  * highlight reset + search filtering within the active group, and shared
  * browser-local memory reuse (`imcodes.web.machine-group.v1`).
  */
-import { render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
+import { act, render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MachineListItem } from '../src/api/machines.js';
 import type { UseQuickDataResult } from '../src/components/QuickInputPanel.js';
@@ -121,8 +121,13 @@ function typeInto(editor: HTMLElement, text: string) {
 }
 
 afterEach(() => {
-  vi.useRealTimers();
   cleanup();
+  if (vi.isFakeTimers()) {
+    // Drain pending jsdom rAF (~16.7ms) / Preact fallback (~35ms) while fake timers are still active
+    // so jsdom's animation-frame refcount returns to 0 before restoring real timers.
+    vi.advanceTimersByTime(50);
+    vi.useRealTimers();
+  }
   localStorage.clear();
   sessionStorage.clear();
   activeMachines = groupedMachines;
@@ -1196,6 +1201,31 @@ describe('Target Machine button & pinned entries', () => {
     }
   });
 
+  async function openTargetMachineMenu(targetBtn: HTMLButtonElement): Promise<HTMLElement> {
+    const addDocListenerSpy = vi.spyOn(document, 'addEventListener');
+    try {
+      await act(async () => {
+        fireEvent.click(targetBtn);
+      });
+      const menuEl = await waitFor(() => {
+        const el = document.body.querySelector('[data-testid="target-machine-menu"]') as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      // Confirm Preact's after-paint useEffect has registered the document dismiss/Escape listeners.
+      await waitFor(() => {
+        const registered = new Set(addDocListenerSpy.mock.calls.map(([type]) => type));
+        expect(registered.has('pointerdown')).toBe(true);
+        expect(registered.has('touchstart')).toBe(true);
+        expect(registered.has('mousedown')).toBe(true);
+        expect(registered.has('keydown')).toBe(true);
+      });
+      return menuEl;
+    } finally {
+      addDocListenerSpy.mockRestore();
+    }
+  }
+
   it('dismisses target-machine-menu when clicking or tapping outside while keeping inside taps and button toggle intact', async () => {
     activeMachines = groupedMachines;
     const { container } = renderControls({ serverId: 'srv-host-1' });
@@ -1205,17 +1235,7 @@ describe('Target Machine button & pinned entries', () => {
     const outsideBlank = document.createElement('div');
     document.body.appendChild(outsideBlank);
     try {
-      const openMenu = async () => {
-        fireEvent.click(targetBtn);
-        const menuEl = await waitFor(() => {
-          const el = document.body.querySelector('[data-testid="target-machine-menu"]') as HTMLElement | null;
-          expect(el).not.toBeNull();
-          return el!;
-        });
-        // Wait one frame so Preact's after-paint useEffect attaches document outside-pointer listeners.
-        await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
-        return menuEl;
-      };
+      const openMenu = () => openTargetMachineMenu(targetBtn);
 
       // 1. Tapping inside header and group tabs keeps the menu open.
       let menu = await openMenu();
@@ -1258,6 +1278,48 @@ describe('Target Machine button & pinned entries', () => {
       // 6. Escape continues to close and return focus to trigger button.
       menu = await openMenu();
       expect(menu).not.toBeNull();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+      expect(document.activeElement).toBe(targetBtn);
+    } finally {
+      outsideBlank.remove();
+    }
+  });
+
+  it('queues a pending frame under fake timers before afterEach teardown without wedging later menus', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderControls({ serverId: 'srv-host-1' });
+    window.requestAnimationFrame(() => {});
+  });
+
+  it('keeps target-machine-menu outside dismiss, inside taps, and rAF responsive after fake-timer teardown', async () => {
+    const rafStatus = await Promise.race([
+      new Promise<'fired'>((resolve) => window.requestAnimationFrame(() => resolve('fired'))),
+      new Promise<'wedged'>((resolve) => setTimeout(() => resolve('wedged'), 250)),
+    ]);
+    expect(rafStatus).toBe('fired');
+
+    activeMachines = groupedMachines;
+    const { container } = renderControls({ serverId: 'srv-host-1' });
+    const targetBtn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+    expect(targetBtn).not.toBeNull();
+
+    const outsideBlank = document.createElement('div');
+    document.body.appendChild(outsideBlank);
+    try {
+      const menu = await openTargetMachineMenu(targetBtn);
+      const header = menu.querySelector('.target-machine-menu-header') as HTMLElement;
+      fireEvent(header, new Event('pointerdown', { bubbles: true }));
+      expect(document.body.querySelector('[data-testid="target-machine-menu"]')).not.toBeNull();
+
+      fireEvent(outsideBlank, new Event('pointerdown', { bubbles: true }));
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+
+      await openTargetMachineMenu(targetBtn);
+      fireEvent.touchStart(document.body);
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+
+      await openTargetMachineMenu(targetBtn);
       fireEvent.keyDown(document, { key: 'Escape' });
       await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
       expect(document.activeElement).toBe(targetBtn);
