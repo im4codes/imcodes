@@ -1,7 +1,12 @@
 import type { AccountsListResponse, CompanionTokensResponse, SwitchAccountResponse } from '@shared/multi-account.js';
-import { apiFetch, fetchCompanionTokens as fetchCompanionTokensFromApi, syncWebCookieUserMarker } from '../api.js';
+import {
+  apiFetch,
+  fetchCompanionTokens as fetchCompanionTokensFromApi,
+  mergeCompanionCloudDocOwners,
+  syncWebCookieUserMarker,
+} from '../api.js';
 
-export { syncWebCookieUserMarker };
+export { mergeCompanionCloudDocOwners, syncWebCookieUserMarker };
 
 export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
   return apiFetch<AccountsListResponse>('/api/auth/accounts', { skipAuthExpired: true });

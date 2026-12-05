@@ -9,14 +9,12 @@ import {
   deleteCloudDocFolderApi,
   deleteRecentDocumentApi,
   downloadCloudDocApi,
-  fetchAuthAccounts,
   generateCloudDocFolderSummariesApi,
   generateCloudDocSummaryApi,
   listCloudDocSharesApi,
   listCloudDocTeamsApi,
   listCloudDocsApi,
   listRecentDocumentsApi,
-  mergeCompanionCloudDocOwners,
   recordRecentDocumentApi,
   revokeCloudDocShareApi,
   updateCloudDocApi,
@@ -24,6 +22,7 @@ import {
   uploadCloudDocApi,
   upsertCloudDocShareApi,
 } from '../api.js';
+import { fetchAuthAccounts, mergeCompanionCloudDocOwners } from '../api/multi-account.js';
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
   CLOUD_DOC_AI_SUMMARY_MAX_CHARS,
@@ -513,6 +512,8 @@ export function CloudDocsPanel({
   const [standalonePrimaryBadge, setStandalonePrimaryBadge] = useState<string | null>(null);
   const [activeAccountUserId, setActiveAccountUserId] = useState<string | null>(null);
   const effectiveCompanions = companionAccounts ?? standaloneCompanions;
+  const effectiveCompanionsRef = useRef(effectiveCompanions);
+  effectiveCompanionsRef.current = effectiveCompanions;
   const effectiveActiveAccountUserId = useMemo(
     () => (activeAccountUserId && effectiveCompanions.some((c) => c.userId === activeAccountUserId)
       ? activeAccountUserId
@@ -521,6 +522,26 @@ export function CloudDocsPanel({
   );
   const effectiveActiveAccountRef = useRef<string | null>(null);
   effectiveActiveAccountRef.current = effectiveActiveAccountUserId;
+  const accountScopeOpt = useCallback(
+    (uid: string | null): { accountUserId: string | null } | Record<string, never> => (
+      uid !== null || effectiveCompanionsRef.current.length > 0 ? { accountUserId: uid } : {}
+    ),
+    [],
+  );
+  const accountScopeArgs = useCallback(
+    (uid: string | null): [{ accountUserId: string | null }] | [] => (
+      uid !== null || effectiveCompanionsRef.current.length > 0 ? [{ accountUserId: uid }] : []
+    ),
+    [],
+  );
+  const signalOrScope = useCallback(
+    (uid: string | null, signal?: AbortSignal): AbortSignal | { signal?: AbortSignal; accountUserId: string | null } | undefined => (
+      uid !== null || effectiveCompanionsRef.current.length > 0
+        ? { ...(signal ? { signal } : {}), accountUserId: uid }
+        : signal
+    ),
+    [],
+  );
   const prevActiveAccountScopeRef = useRef<string | null>(effectiveActiveAccountUserId);
   const [activeTab, setActiveTab] = useState<CloudDocsTab>(initialTab);
   const [viewMode, setViewMode] = useState<CloudDocsViewMode>('list');
@@ -655,7 +676,7 @@ export function CloudDocsPanel({
         mimeType: previewTarget.mimeType,
         openMode: info.mode,
         openedWithOnlyOffice: true,
-      }, { accountUserId: effectiveActiveAccountRef.current }).catch(() => {});
+      }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
       return;
     }
     if (!isMarkdownFilePath(previewTarget.path, previewTarget.mimeType)) return;
@@ -671,8 +692,8 @@ export function CloudDocsPanel({
       mimeType: previewTarget.mimeType,
       openMode: info.mode,
       openedWithOnlyOffice: true,
-    }, { accountUserId: effectiveActiveAccountRef.current }).catch(() => {});
-  }, [previewTarget]);
+    }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
+  }, [accountScopeArgs, previewTarget]);
 
   const [openMenu, setOpenMenu] = useState<MenuTarget | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -1027,9 +1048,9 @@ export function CloudDocsPanel({
     const promise = (async (): Promise<CloudDocItem[] | null> => {
       try {
         const [cloudRes, recentRes, teamsRes] = await Promise.all([
-          listCloudDocsApi({ allFolders: true, signal: controller.signal, accountUserId: targetAccountUserId }),
-          listRecentDocumentsApi({ signal: controller.signal, accountUserId: targetAccountUserId }),
-          listCloudDocTeamsApi({ signal: controller.signal, accountUserId: targetAccountUserId }).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
+          listCloudDocsApi({ allFolders: true, signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }),
+          listRecentDocumentsApi({ signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }),
+          listCloudDocTeamsApi({ signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
         ]);
         if (
           controller.signal.aborted
@@ -1051,7 +1072,7 @@ export function CloudDocsPanel({
             ...(cloudRes.sharedFolders ?? []).map((f): [string, string] => [f.id, targetAccountUserId]),
           ];
           mergeCompanionCloudDocOwners(docOwnerEntries, folderOwnerEntries);
-        } else {
+        } else if (effectiveCompanionsRef.current.length > 0) {
           const primaryDocClear: Array<[string, string]> = cloudRes.docs.map((d) => [d.id, '']);
           const primaryFolderClear: Array<[string, string]> = cloudRes.folders.map((f) => [f.id, '']);
           mergeCompanionCloudDocOwners(primaryDocClear, primaryFolderClear);
@@ -1078,13 +1099,6 @@ export function CloudDocsPanel({
         }
         if (err instanceof DOMException && err.name === 'AbortError') return null;
         docsHydratedRef.current = false;
-        authoritativeDocsRef.current = [];
-        setFolders([]);
-        setDocs([]);
-        setSharedFolders([]);
-        setSharedDocs([]);
-        setRecentItems([]);
-        setTeams([]);
         const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : String(err));
         setError(msg || tRef.current('cloud_docs.errors.load_failed', 'Failed to load documents'));
         return null;
@@ -1099,7 +1113,7 @@ export function CloudDocsPanel({
     })();
     activeLoadPromiseRef.current = promise;
     return promise;
-  }, [effectiveActiveAccountUserId, isCurrentAccountView]);
+  }, [accountScopeOpt, effectiveActiveAccountUserId, isCurrentAccountView]);
 
   const handleSelectAccountView = useCallback((nextAccountUserId: string | null) => {
     const normalized = nextAccountUserId?.trim() || null;
@@ -1326,7 +1340,7 @@ export function CloudDocsPanel({
     try {
       await createCloudDocFolderApi(
         { name: trimmed, parentId: currentFolderId },
-        { accountUserId: targetAccountUserId },
+        ...accountScopeArgs(targetAccountUserId),
       );
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setNewFolderName('');
@@ -1381,7 +1395,7 @@ export function CloudDocsPanel({
         type,
         name: uniqueName,
         folderId: targetFolderId,
-      }, { accountUserId: targetAccountUserId });
+      }, ...accountScopeArgs(targetAccountUserId));
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (res?.doc) {
         if (targetAccountUserId) {
@@ -1430,7 +1444,7 @@ export function CloudDocsPanel({
     try {
       const res = await uploadCloudDocApi(file, {
         folderId: targetFolderId,
-        accountUserId: targetAccountUserId,
+        ...accountScopeOpt(targetAccountUserId),
       });
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (activeTab !== 'my_docs') {
@@ -1489,14 +1503,14 @@ export function CloudDocsPanel({
         await updateCloudDocFolderApi(
           renamingTarget.id,
           { name: trimmed },
-          { accountUserId: targetAccountUserId },
+          ...accountScopeArgs(targetAccountUserId),
         );
       } else {
         const aiSummaryChanged = renamingTarget.aiSummary !== renamingTarget.initialAiSummary;
         const res = await updateCloudDocApi(renamingTarget.id, {
           name: trimmed,
           ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
-        }, { accountUserId: targetAccountUserId });
+        }, ...accountScopeArgs(targetAccountUserId));
         if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
         applyDocsProjection((prev) =>
           prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? {
@@ -1558,7 +1572,7 @@ export function CloudDocsPanel({
       const res = await updateCloudDocFolderApi(
         folder.id,
         { aiIndexMode: nextMode },
-        { accountUserId: targetAccountUserId },
+        ...accountScopeArgs(targetAccountUserId),
       );
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setFolders((prev) => prev.map((f) => (f.id === folder.id ? (res?.folder ?? { ...f, aiIndexMode: nextMode }) : f)));
@@ -1585,7 +1599,7 @@ export function CloudDocsPanel({
       const res = await updateCloudDocApi(
         doc.id,
         { aiIndexMode: nextMode },
-        { accountUserId: targetAccountUserId },
+        ...accountScopeArgs(targetAccountUserId),
       );
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       applyDocsProjection((prev) =>
@@ -1750,7 +1764,7 @@ export function CloudDocsPanel({
       return next;
     });
     try {
-      const res = await generateCloudDocSummaryApi(docId, { accountUserId: targetAccountUserId });
+      const res = await generateCloudDocSummaryApi(docId, ...accountScopeArgs(targetAccountUserId));
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (res.doc) {
         mergeUpdatedSummaryDocs([res.doc], scope);
@@ -1817,7 +1831,7 @@ export function CloudDocsPanel({
       const res = await generateCloudDocFolderSummariesApi(
         folderId,
         cursor,
-        { accountUserId: targetAccountUserId },
+        ...accountScopeArgs(targetAccountUserId),
       );
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (res.truncated && res.nextCursor) {
@@ -1973,7 +1987,7 @@ export function CloudDocsPanel({
         const res = await updateCloudDocApi(
           docId,
           { name: currentIntent.name },
-          { accountUserId: targetAccountUserId },
+          ...accountScopeArgs(targetAccountUserId),
         );
         if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
         const finalName = res?.doc?.name || currentIntent.name;
@@ -2045,7 +2059,7 @@ export function CloudDocsPanel({
       const res = await updateCloudDocApi(
         movingDocId,
         { folderId: nextFolderId },
-        { accountUserId: targetAccountUserId },
+        ...accountScopeArgs(targetAccountUserId),
       );
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       applyDocsProjection((prev) =>
@@ -2072,14 +2086,14 @@ export function CloudDocsPanel({
     setError(null);
     try {
       if (confirmDelete.kind === 'folder') {
-        await deleteCloudDocFolderApi(confirmDelete.id, { accountUserId: targetAccountUserId });
+        await deleteCloudDocFolderApi(confirmDelete.id, ...accountScopeArgs(targetAccountUserId));
         if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
         invalidateDocsAuthority(scope);
         if (currentFolderId === confirmDelete.id) {
           setCurrentFolderId(null);
         }
       } else {
-        await deleteCloudDocApi(confirmDelete.id, { accountUserId: targetAccountUserId });
+        await deleteCloudDocApi(confirmDelete.id, ...accountScopeArgs(targetAccountUserId));
         if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
         applyDocsProjection((prev) => prev.filter((d) => d.id !== confirmDelete.id), scope);
       }
@@ -2100,7 +2114,7 @@ export function CloudDocsPanel({
     setBusy(true);
     setError(null);
     try {
-      await deleteRecentDocumentApi(recentId, { accountUserId: targetAccountUserId });
+      await deleteRecentDocumentApi(recentId, ...accountScopeArgs(targetAccountUserId));
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       if (recentBlockedNotice?.id === recentId) {
         setRecentBlockedNotice(null);
@@ -2207,7 +2221,7 @@ export function CloudDocsPanel({
     const targetAccountUserId = effectiveActiveAccountRef.current;
     const viewGen = accountViewGenRef.current;
     try {
-      await downloadCloudDocApi(docId, filename, { accountUserId: targetAccountUserId });
+      await downloadCloudDocApi(docId, filename, ...accountScopeArgs(targetAccountUserId));
     } catch (err: unknown) {
       if (isFileUploadCanceled(err)) return;
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
@@ -2233,8 +2247,8 @@ export function CloudDocsPanel({
     setError(null);
     try {
       const [sharesRes, teamsRes] = await Promise.all([
-        listCloudDocSharesApi(kind, id, { signal: controller.signal, accountUserId: targetAccountUserId }),
-        listCloudDocTeamsApi({ signal: controller.signal, accountUserId: targetAccountUserId }).catch(() => ({ teams })),
+        listCloudDocSharesApi(kind, id, signalOrScope(targetAccountUserId, controller.signal)),
+        listCloudDocTeamsApi({ signal: controller.signal, ...accountScopeOpt(targetAccountUserId) }).catch(() => ({ teams })),
       ]);
       if (!isCurrentShareTarget(seq, kind, id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller.signal.aborted) return;
       setShareList(sharesRes.shares);
@@ -2280,13 +2294,13 @@ export function CloudDocsPanel({
           role: shareRole,
           allowDownload: shareAllowDownload,
         },
-        { signal: controller?.signal, accountUserId: targetAccountUserId },
+        signalOrScope(targetAccountUserId, controller?.signal),
       );
       if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       const res = await listCloudDocSharesApi(
         target.kind,
         target.id,
-        { signal: controller?.signal, accountUserId: targetAccountUserId },
+        signalOrScope(targetAccountUserId, controller?.signal),
       );
       if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       setShareList(res.shares);
@@ -2314,7 +2328,7 @@ export function CloudDocsPanel({
     try {
       await revokeCloudDocShareApi(
         shareId,
-        { signal: controller?.signal, accountUserId: targetAccountUserId },
+        signalOrScope(targetAccountUserId, controller?.signal),
       );
       if (!isCurrentShareTarget(seq, target.kind, target.id) || !isCurrentAccountView(viewGen, targetAccountUserId) || controller?.signal.aborted) return;
       setShareList((prev) => prev.filter((s) => s.id !== shareId));
