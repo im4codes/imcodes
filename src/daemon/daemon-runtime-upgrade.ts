@@ -1091,6 +1091,7 @@ function buildServiceLaunchConfig(input: {
   systemdUnitPath?: string;
   systemdUnitName?: string;
   launchAgentPath?: string;
+  launchAgentIsolationPath?: string;
   windowsTask?: string;
   vbsPath?: string;
   launchTargetSpec: ServiceLaunchTargetSpec;
@@ -1126,11 +1127,21 @@ function buildServiceLaunchConfig(input: {
   }
 
   if (input.platform === 'darwin') {
+    const svcPaths = resolvePosixDaemonServicePaths({ ...input.env, HOME: input.homeDir, IMCODES_HOME: input.stateDir });
+    const launchAgentsDir = join(input.homeDir, 'Library', 'LaunchAgents');
+    const primary = join(launchAgentsDir, svcPaths.launchAgentLabel + '.plist');
+    const legacy = join(launchAgentsDir, 'cc.imcodes.daemon.plist');
+    // A possible launchd-managed parent still requires isolated handoff even
+    // when ownership of the config cannot be established. This hint never
+    // grants permission to edit/restart that plist.
+    const launchAgentIsolationPath = existsSync(primary) ? primary
+      : !svcPaths.scoped && existsSync(legacy) ? legacy : undefined;
     const launchAgentPath = selectManagedMacosLaunchAgent({ home: input.homeDir, stateDir: input.stateDir });
     return {
       targetNodePath,
       targetEntryPath,
       launchAgentPath,
+      launchAgentIsolationPath,
       launchTargetSpec: launchAgentPath ? {
         kind: 'launchd',
         filePath: launchAgentPath,
@@ -1611,7 +1622,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
         restartCommand: input.restartCommand,
         systemdUnitPath: launchCfg.systemdUnitPath,
         systemdUnitName: launchCfg.systemdUnitName,
-        launchAgentPath: launchCfg.launchAgentPath,
+        launchAgentPath: launchCfg.launchAgentIsolationPath ?? launchCfg.launchAgentPath,
         requireIsolatedHost: input.requireIsolatedHost,
       });
 
