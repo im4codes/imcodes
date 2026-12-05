@@ -18,6 +18,7 @@ import { buildBashSharpRepair } from './sharp-repair-script.js';
 import { resolvePosixDaemonServicePaths } from './posix-daemon-service.js';
 import { shellQuote } from './shell-quote.js';
 import { RECOVERY_SERVICE_UNIT, RECOVERY_TIMER_UNIT } from './systemd-unit.js';
+import { isScopedImcodesHome } from './windows-daemon-lock.js';
 import { POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE, buildPosixUpgradeLayoutRecoveryScript } from './posix-upgrade-layout-recovery.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -128,6 +129,10 @@ export function buildPosixUpgradeScript(params: PosixUpgradeScriptParams): strin
   const oldDaemonPid = params.oldDaemonPid ?? '';
   const imcodesStateDir = () => params.stateDir;
   const servicePaths = resolvePosixDaemonServicePaths();
+  // Use the same canonical state-home identity as the daemon lock and service
+  // resolution. The passed stateDir is authoritative; a scoped launch chain
+  // must also never install or refresh the shared recovery timer.
+  const recoveryScoped = servicePaths.scoped || isScopedImcodesHome(params.stateDir);
   const systemdUnitName = servicePaths.systemdUnitName;
   const launchAgentFilename = `${servicePaths.launchAgentLabel}.plist`;
   return `#!/bin/bash
@@ -653,10 +658,10 @@ NEW_LAUNCH_AGENT_CLI="$GLOBAL_ROOT/imcodes/dist/src/util/macos-launch-agent-cli.
 # Only repair recovery for the default Linux service. Use the *live* package's
 # renderer and installer, not the staged copy (which may be discarded).
 repair_recovery_timer() {
-  if [ "$SKIP_LAUNCH_CHAIN" = "1" ] || [ "${servicePaths.scoped ? 1 : 0}" = "1" ] || [ "$(uname)" != "Linux" ]; then
+  if [ "$SKIP_LAUNCH_CHAIN" = "1" ] || [ "${recoveryScoped ? 1 : 0}" = "1" ] || [ "$(uname)" != "Linux" ]; then
     return 0
   fi
-  if [ "$IMCODES_STATE_DIR" != "$HOME/.imcodes" ] || [ ! -f "$HOME/.config/systemd/user/imcodes.service" ]; then
+  if [ ! -f "$HOME/.config/systemd/user/imcodes.service" ]; then
     return 0
   fi
   # A same-named custom unit is not an enrolled default IM.codes daemon.

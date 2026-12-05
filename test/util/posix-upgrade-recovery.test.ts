@@ -76,15 +76,16 @@ function shipLive() {
   }
 }
 
-function run(current: string, target: string, env: Record<string, string> = {}, scoped = false, rollback = false) {
+function run(current: string, target: string, env: Record<string, string> = {}, scoped = false, rollback = false, passedStateDir?: string) {
   const scriptDir = join(f.root, 'scratch', 'run-' + Math.random().toString(36).slice(2));
   mkdirSync(scriptDir);
   const logFile = join(scriptDir, 'upgrade.log');
   const installer = join(scriptDir, 'staged-package-install.mjs');
   copyFileSync(resolveStagedInstallerPath(), installer);
-  const stateDir = scoped ? join(f.root, 'scoped') : f.stateDir;
+  const ambientStateDir = scoped ? join(f.root, 'scoped') : f.stateDir;
+  const stateDir = passedStateDir ?? ambientStateDir;
   if (rollback) writeFileSync(join(stateDir, 'daemon.pid'), String(process.pid));
-  vi.stubEnv('IMCODES_HOME', stateDir);
+  vi.stubEnv('IMCODES_HOME', ambientStateDir);
   vi.stubEnv('IMCODES_DEFAULT_HOME', f.home);
   const script = buildPosixUpgradeScript({
     logFile, scriptDir, statusFile: join(scriptDir, 'status.json'), registryArg: '',
@@ -127,6 +128,20 @@ unix('POSIX upgrade recovery timer repair', () => {
     expect(run('1.0.0', '1.0.0')).toContain('[recovery] recovery timer installation/repair OK');
     expect(existsSync(enabled)).toBe(true);
     expect(readFileSync(calls, 'utf8')).not.toContain('restart');
+  }, 60_000);
+
+  it('accepts the same resolved default state directory without comparing its spelling to HOME', () => {
+    shipLive();
+    expect(run('1.0.0', '1.0.0', {}, false, false, f.stateDir + '/.')).toContain('[recovery] recovery timer installation/repair OK');
+    expect(existsSync(active)).toBe(true);
+    expect(readFileSync(calls, 'utf8')).not.toContain('restart');
+  }, 60_000);
+
+  it('skips a passed scoped state directory even when the ambient environment selects the default', () => {
+    shipLive();
+    run('1.0.0', '1.0.0', {}, false, false, join(f.root, 'other-state'));
+    expect(existsSync(join(units, 'imcodes-recovery.timer'))).toBe(false);
+    expect(existsSync(enabled)).toBe(false);
   }, 60_000);
 
   it('does not install from a discarded stage when the live package is too old', () => {
