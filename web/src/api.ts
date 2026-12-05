@@ -40,7 +40,7 @@ import {
 import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_PHASE, R2_RELAY_ERROR, type R2RelayProgress, type R2RelayReady } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
 import { isServerR2RelayEnabled, readFileRelayMode, setFileRelayUser } from './r2-relay-preference.js';
-import { executeResumableR2Upload, hasSavedR2MultipartUpload, type R2ResumableUploadDeps } from './r2-resumable-upload.js';
+import { executeResumableR2Upload, hasSavedR2MultipartUpload, type R2ResumableUploadDeps, type R2UploadPhase } from './r2-resumable-upload.js';
 import {
   registerVoiceHotwordsSyncClient,
   setVoiceHotwordsAuthScope,
@@ -5078,7 +5078,7 @@ async function runR2StepWithLifecycleRecovery<T>(
 
 export async function tryUploadR2File(serverId: string, file: File, onProgress?: (pct: number) => void,
   clientUploadId?: string, signal?: AbortSignal, sessionName?: string, destinationDirectory?: string,
-  options?: Pick<R2ResumableUploadDeps, 'partStallTimeoutMs' | 'fetchTimeoutMs' | 'commitStallTimeoutMs' | 'retryBaseDelayMs'> & { allowServerR2?: boolean },
+  options?: Pick<R2ResumableUploadDeps, 'partStallTimeoutMs' | 'fetchTimeoutMs' | 'commitStallTimeoutMs' | 'retryBaseDelayMs'> & { allowServerR2?: boolean; onPhase?: (phase: R2UploadPhase) => void },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> {
   const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
   if (!allowed || destinationDirectory) return null;
@@ -5088,6 +5088,7 @@ export async function tryUploadR2File(serverId: string, file: File, onProgress?:
     serverId,
     file,
     onProgress,
+    onPhase: options?.onPhase,
     clientUploadId,
     signal,
     sessionName,

@@ -2442,6 +2442,13 @@
     "attachments_collapse": "收合",
     "attachments_collapse_title": "收合 {{total}} 個附件",
     "direct_required_large": "此檔案需要直連；伺服器中轉回退上限為 {{max}}MB",
+    "phase": {
+      "preparing": "正在準備檔案…",
+      "staging": "正在取得中轉憑證…",
+      "uploading": "正在上傳到中轉…",
+      "committing": "正在交付到裝置…",
+      "waiting": "正在等待連線…"
+    },
     "transport": {
       "connecting": "P2P 連線中",
       "direct": "P2P 直連上傳中",

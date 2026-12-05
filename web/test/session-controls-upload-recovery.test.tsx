@@ -223,6 +223,44 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     (globalThis as { Capacitor?: unknown }).Capacitor = prevCapacitor;
   });
 
+  it('labels relay preparation and transport phases, and cancels before a stalled storage open can send', async () => {
+    setServerR2RelayEnabled(true);
+    const activeSession = makeSession('relay-phase');
+    render(<SessionControls ws={makeWs() as never} connected activeSession={activeSession}
+      quickData={makeQuickData() as never} serverId="srv-1" />);
+    const openRequest = {} as IDBOpenDBRequest;
+    vi.stubGlobal('indexedDB', { open: () => openRequest });
+    resetPendingUploadStoreForTests();
+    await chooseR2File(new File(['fixture'], 'fixture.png', { type: 'image/png' }));
+    expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.preparing');
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel fixture.png' }));
+    await act(async () => {
+      openRequest.onblocked?.call(openRequest, new Event('blocked') as IDBVersionChangeEvent);
+    });
+    await waitFor(() => expect(screen.queryByTestId('composer-upload-row')).toBeNull());
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    resetPendingUploadStoreForTests();
+    let finish!: (value: unknown) => void;
+    directMocks.uploadFileWithDirectFallback.mockImplementation((options) => {
+      options.onR2Phase?.('staging');
+      return new Promise(resolve => { finish = resolve; });
+    });
+    await chooseR2File(new File(['other'], 'other.png', { type: 'image/png' }));
+    await waitFor(() => expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.staging'));
+    const options = directMocks.uploadFileWithDirectFallback.mock.calls[0][0];
+    expect(options.preferRelay).toBe(true);
+    await act(async () => options.onR2Phase?.('uploading'));
+    expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.uploading');
+    await act(async () => options.onR2Phase?.('committing'));
+    expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.committing');
+    await act(async () => finish({ ok: true, attachment: { id: 'done', daemonPath: '/tmp/fixture.png' } }));
+    await waitFor(() => expect(screen.queryByTestId('composer-upload-row')).toBeNull());
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledOnce();
+  });
+
   it('starts a waiting R2 upload exactly once on native-only foreground resume', async () => {
     const { appStateChange, dispose } = await installTestNativeAppState();
     setServerR2RelayEnabled(true);

@@ -119,6 +119,41 @@ describe('R2 user routing and progress', () => {
     expect(send).toHaveBeenCalledWith(file); expect(headers).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls[1]![0]).toContain('/r2-relay/uploads/ticket/commit');
   });
+  it('uses real loaded bytes without a computable total and keeps the PUT alive until commit', async () => {
+    vi.useFakeTimers();
+    try {
+      saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+      fetchMock.mockResolvedValueOnce(Response.json({ id: 'ticket', url: 'https://r2.example/signed-put' }))
+        .mockResolvedValueOnce(Response.json({ ok: true, attachment: { id: 'attachment' } }));
+      const abort = vi.fn();
+      class Xhr {
+        status = 200;
+        upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+        onload?: () => void;
+        open() {}
+        abort = abort;
+        send() {
+          setTimeout(() => this.upload.onprogress?.({ lengthComputable: false, loaded: 3, total: 0 }), 80);
+          setTimeout(() => this.upload.onprogress?.({ lengthComputable: false, loaded: 6, total: 0 }), 160);
+          setTimeout(() => this.onload?.(), 220);
+        }
+      }
+      vi.stubGlobal('XMLHttpRequest', Xhr);
+      const progress = vi.fn();
+      const phases = vi.fn();
+      const pending = tryUploadR2File('srv', new File(['0123456789'], 'fixture.png'),
+        progress, 'cid', undefined, undefined, undefined, { partStallTimeoutMs: 100, onPhase: phases });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(abort).not.toHaveBeenCalled();
+      await expect(pending).resolves.toMatchObject({ attachment: { id: 'attachment' } });
+      expect(progress.mock.calls.flat()).toEqual([15, 30, 50, 100]);
+      expect(phases.mock.calls.flat()).toEqual(['staging', 'uploading', 'committing']);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps default native-browser handoff working with a signal on older WebViews without AbortSignal.any', async () => {
     const original = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
     Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined });

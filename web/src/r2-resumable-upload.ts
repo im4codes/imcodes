@@ -40,10 +40,13 @@ export interface R2ResumableUploadDeps {
   retryBaseDelayMs?: number;
 }
 
+export type R2UploadPhase = 'staging' | 'uploading' | 'committing';
+
 export interface R2ResumableUploadParams {
   serverId: string;
   file: File;
   onProgress?: (pct: number) => void;
+  onPhase?: (phase: R2UploadPhase) => void;
   clientUploadId?: string;
   signal?: AbortSignal;
   sessionName?: string;
@@ -308,12 +311,12 @@ function uploadBlobViaXhr(
     xhr.open('PUT', url); // no app credentials or authorization headers on the R2 request
     if (xhr.upload) {
       xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const loaded = Math.min(body.size, Math.max(0, event.loaded));
-          if (loaded > lastLoaded) {
-            lastLoaded = loaded;
-            armWatchdog();
-          }
+        // The Blob size is already known even when WebKit cannot report a
+        // computable total. Actual increasing loaded bytes still mean progress.
+        const loaded = Math.min(body.size, Math.max(0, event.loaded));
+        if (loaded > lastLoaded) {
+          lastLoaded = loaded;
+          armWatchdog();
           onBytes(loaded);
         }
       };
@@ -460,7 +463,7 @@ async function consumeCommitResponse<TAttachment>(
 export async function executeResumableR2Upload<TAttachment>(
   params: R2ResumableUploadParams,
 ): Promise<{ ok: boolean; attachment: TAttachment } | null> {
-  const { serverId, file, onProgress, clientUploadId, signal, sessionName, destinationDirectory, deps } = params;
+  const { serverId, file, onProgress, onPhase, clientUploadId, signal, sessionName, destinationDirectory, deps } = params;
   throwIfAborted(signal);
   const stallTimeoutMs = deps.partStallTimeoutMs ?? R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS;
   const fetchTimeoutMs = deps.fetchTimeoutMs ?? 30_000;
@@ -536,10 +539,12 @@ export async function executeResumableR2Upload<TAttachment>(
 
   let stage: R2RelayUploadStageResponse | null = null;
   try {
+    onPhase?.('staging');
     stage = await stageUpload(savedResumeId);
     if (!stage) return null;
     throwIfAborted(signal);
 
+    onPhase?.('uploading');
     if (stage.mode !== R2_RELAY_UPLOAD_MODE.MULTIPART) {
       let currentStage = stage;
       await runWithR2TransientRetry(deps, signal, R2_RELAY_LIMITS.PART_MAX_RETRIES, true, async (attempt, prevErr) => {
@@ -711,6 +716,7 @@ export async function executeResumableR2Upload<TAttachment>(
 
       for (let repairAttempt = 0; repairAttempt < 3; repairAttempt++) {
         try {
+          onPhase?.('committing');
           const committed = await commitUpload(multipartStage.id);
           clearSavedR2UploadId(storageKey);
           emitProgress(100);
@@ -718,6 +724,7 @@ export async function executeResumableR2Upload<TAttachment>(
         } catch (err) {
           if (err instanceof IncompletePartsError && repairAttempt < 2) {
             for (const missingPart of err.missingParts) partBytes.set(missingPart, 0);
+            onPhase?.('uploading');
             await uploadPartList(err.missingParts);
             continue;
           }
@@ -731,6 +738,7 @@ export async function executeResumableR2Upload<TAttachment>(
     }
 
     emitProgress(50);
+    onPhase?.('committing');
     const result = await commitUpload(stage.id);
     emitProgress(100);
     return result;

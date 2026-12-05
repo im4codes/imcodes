@@ -1,5 +1,5 @@
 import { getFileRelayUser, isFileRelaySelected, isServerR2RelayEnabled } from './r2-relay-preference.js';
-import { hasSavedR2MultipartUpload } from './r2-resumable-upload.js';
+import { hasSavedR2MultipartUpload, type R2UploadPhase } from './r2-resumable-upload.js';
 import { R2_RELAY_ERROR, FILE_RELAY_MODE, type R2RelayProgress } from '@shared/r2-relay.js';
 import {
   directFileTransferAttemptBindingMatches,
@@ -2778,6 +2778,7 @@ export function uploadFileWithDirectFallback(options: {
   clientUploadId?: string;
   onProgress?: (pct: number) => void;
   onMode?: (mode: FileUploadTransportMode) => void;
+  onR2Phase?: (phase: R2UploadPhase | undefined) => void;
   signal?: AbortSignal;
   destinationDirectory?: string;
   preferRelay?: boolean;
@@ -2804,15 +2805,17 @@ export function uploadFileWithDirectFallback(options: {
           options.signal,
           options.sessionName,
           options.destinationDirectory,
-          { allowServerR2: true },
+          { allowServerR2: true, ...(options.onR2Phase ? { onPhase: options.onR2Phase } : {}) },
         );
         if (relayResult) {
           clearResumableUploadIdentity(storageKey, clientUploadId);
           return relayResult;
         }
+        options.onR2Phase?.(undefined);
         return null;
       } catch (error) {
         if (preferR2First || isR2FallbackTerminalError(error, options.signal)) throw error;
+        options.onR2Phase?.(undefined);
         return null;
       }
     };

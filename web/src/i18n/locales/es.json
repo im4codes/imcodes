@@ -2442,6 +2442,13 @@
     "attachments_collapse": "Contraer",
     "attachments_collapse_title": "Contraer {{total}} adjuntos",
     "direct_required_large": "Este archivo requiere conexión directa; el relevo del servidor está limitado a {{max}}MB",
+    "phase": {
+      "preparing": "Preparando archivo…",
+      "staging": "Solicitando acceso al relé…",
+      "uploading": "Enviando al relé…",
+      "committing": "Entregando al dispositivo…",
+      "waiting": "Esperando conexión…"
+    },
     "transport": {
       "connecting": "Conectando P2P",
       "direct": "Subida directa P2P",

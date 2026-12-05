@@ -2442,6 +2442,13 @@
     "attachments_collapse": "折りたたむ",
     "attachments_collapse_title": "{{total}} 件の添付を折りたたむ",
     "direct_required_large": "このファイルには直接接続が必要です。サーバー中継は最大 {{max}}MB です",
+    "phase": {
+      "preparing": "ファイルを準備中…",
+      "staging": "中継チケットを取得中…",
+      "uploading": "中継先に送信中…",
+      "committing": "デバイスに転送中…",
+      "waiting": "接続を待機中…"
+    },
     "transport": {
       "connecting": "P2P 接続中",
       "direct": "P2P 直接アップロード中",

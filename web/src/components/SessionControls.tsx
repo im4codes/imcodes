@@ -1,3 +1,4 @@
+import type { R2UploadPhase } from '../r2-resumable-upload.js';
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useImperativeHandle } from 'preact/hooks';
 import { createPortal, forwardRef, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -2546,6 +2547,7 @@ type ComposerUploadItem = {
   autoRetryCount?: number;
   /** True when hydrated/queued while disconnected or suspended, waiting to start transport on reconnect/resume. */
   waitingForConnection?: boolean;
+  phase?: 'preparing' | R2UploadPhase;
   /** True when initiated from the dedicated R2 Relay Upload action and preserved across queues/retries. */
   preferRelay?: boolean;
 };
@@ -10908,6 +10910,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           name: entry.file.name || 'file',
           progress: 0,
           status: 'uploading' as const,
+          phase: 'preparing' as const,
           transport: entry.preferRelay ? FILE_UPLOAD_TRANSPORT_MODE.RELAY : FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
           totalBytes: entry.file.size,
           startedAt: now,
@@ -10940,6 +10943,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const uploadedAttachments = await Promise.all(prepared.map(async (entry): Promise<ComposerAttachmentRecord | null> => {
       const { file: initialFile, clientUploadId, fromPersistedStore, autoRetryCount, preferRelay, item: uploadItem } = entry;
       let effectiveFile = initialFile;
+      let phase: ComposerUploadItem['phase'] = 'preparing';
+      const setPhase = (next: ComposerUploadItem['phase']) => {
+        phase = next;
+        updateComposerUploadItem(uploadKey, uploadItem.id, { phase: next });
+      };
       const attemptStartEpoch = getComposerUploadWakeEpoch();
       const abortController = new AbortController();
       const persistAbortController = new AbortController();
@@ -10975,6 +10983,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
         }
 
+        setPhase(undefined);
         if (
           !connectedRef.current
           || isUploadEnvironmentSuspended()
@@ -11000,6 +11009,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onMode: (transport) => {
             updateComposerUploadTransport(uploadKey, uploadItem.id, transport);
           },
+          onR2Phase: setPhase,
           signal: abortController.signal,
         });
         const daemonPath = typeof result.attachment?.daemonPath === 'string'
@@ -11061,7 +11071,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           settledUploadIds.push(uploadItem.id);
           return null;
         }
-        console.error('[upload] failed:', err);
+        console.error('[upload] failed', { phase: phase ?? 'transport' });
         const body = err instanceof Error ? err.message : String(err);
         let errorMessage: string;
         let retryable = true;
@@ -13866,6 +13876,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 </div>
                 <span data-testid="composer-upload-progress" class="composer-upload-progress-value">{item.progress}%</span>
                 <div data-testid="composer-upload-stats" class="composer-upload-stats">
+                  {item.phase && <span data-testid="composer-upload-phase">{t(`upload.phase.${item.phase}`)}</span>}
+                  {item.waitingForConnection && <span>{t('upload.phase.waiting')}</span>}
                   <span>{t('upload.transferred', {
                     transferred: formatTransferBytes(transferredBytes),
                     total: formatTransferBytes(item.totalBytes),

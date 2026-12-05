@@ -2442,6 +2442,13 @@
     "attachments_collapse": "접기",
     "attachments_collapse_title": "첨부 {{total}}개 접기",
     "direct_required_large": "이 파일은 직접 연결이 필요합니다. 서버 릴레이는 최대 {{max}}MB입니다",
+    "phase": {
+      "preparing": "파일 준비 중…",
+      "staging": "릴레이 티켓 요청 중…",
+      "uploading": "릴레이로 전송 중…",
+      "committing": "기기로 전달 중…",
+      "waiting": "연결 대기 중…"
+    },
     "transport": {
       "connecting": "P2P 연결 중",
       "direct": "P2P 직접 업로드 중",

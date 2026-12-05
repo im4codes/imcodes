@@ -2442,6 +2442,13 @@
     "attachments_collapse": "Show fewer",
     "attachments_collapse_title": "Collapse {{total}} attachments",
     "direct_required_large": "This file requires a direct connection; relay fallback is limited to {{max}}MB",
+    "phase": {
+      "preparing": "Preparing file…",
+      "staging": "Requesting relay ticket…",
+      "uploading": "Sending to relay…",
+      "committing": "Delivering to device…",
+      "waiting": "Waiting for connection…"
+    },
     "transport": {
       "connecting": "Connecting P2P",
       "direct": "P2P direct upload",
