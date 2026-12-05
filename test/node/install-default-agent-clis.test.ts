@@ -627,13 +627,38 @@ describe('install-default-agent-clis', () => {
     const codexTgz = buildTarGz([{ name: 'package/vendor/x86_64-unknown-linux-musl/bin/codex', content: '#!/bin/sh\necho "0.172.0"\n', mode: 0o755 }]);
     const claudeTgz = buildTarGz([{ name: 'package/claude', content: '#!/bin/sh\necho "2.1.332"\n', mode: 0o755 }]);
 
+    // Keep the AGY manifest request pending while the real mirror serves all
+    // three siblings. Release the OpenCode metadata only after AGY arrives,
+    // so a serial installer cannot accidentally satisfy the concurrency test.
+    const deadAgySockets: ServerResponse[] = [];
+    const servedTarballs = new Set<string>();
+    let releaseOpenCodeMetadata: (() => void) | undefined;
+    let disconnectedAgyAfterMirror = false;
+    const disconnectBlockedAgy = () => {
+      if (servedTarballs.size !== 3) return;
+      for (const res of deadAgySockets) {
+        if (res.destroyed) continue;
+        disconnectedAgyAfterMirror = true;
+        res.destroy();
+      }
+    };
+    const serveTarball = (name: string, res: ServerResponse, body: Buffer) => {
+      res.end(body);
+      servedTarballs.add(name);
+      disconnectBlockedAgy();
+    };
+
     const mirrorSrv = await startMockServer((req, res) => {
       if (req.url === `/${encodeURIComponent(ocPkg)}/latest`) {
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ version: '2.4.2', dist: { tarball: `${mirrorSrv.url}/oc.tgz`, integrity: sriSha512(ocTgz) } }));
+        const reply = () => {
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ version: '2.4.2', dist: { tarball: `${mirrorSrv.url}/oc.tgz`, integrity: sriSha512(ocTgz) } }));
+        };
+        if (deadAgySockets.length > 0) reply();
+        else releaseOpenCodeMetadata = reply;
         return;
       }
-      if (req.url === '/oc.tgz') { res.end(ocTgz); return; }
+      if (req.url === '/oc.tgz') { serveTarball('opencode', res, ocTgz); return; }
       if (req.url === '/@openai%2Fcodex/latest') {
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ version: '0.172.0', optionalDependencies: { [`@openai/codex-${codexSuffix}`]: `npm:@openai/codex@${codexSubVer}` } }));
@@ -644,13 +669,13 @@ describe('install-default-agent-clis', () => {
         res.end(JSON.stringify({ version: codexSubVer, dist: { tarball: `${mirrorSrv.url}/codex.tgz`, integrity: sriSha512(codexTgz) } }));
         return;
       }
-      if (req.url === '/codex.tgz') { res.end(codexTgz); return; }
+      if (req.url === '/codex.tgz') { serveTarball('codex', res, codexTgz); return; }
       if (req.url === `/${claudePkg.startsWith('@') ? `@${encodeURIComponent(claudePkg.slice(1))}` : encodeURIComponent(claudePkg)}/latest`) {
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ version: '2.1.332', dist: { tarball: `${mirrorSrv.url}/claude.tgz`, integrity: sriSha512(claudeTgz) } }));
         return;
       }
-      if (req.url === '/claude.tgz') { res.end(claudeTgz); return; }
+      if (req.url === '/claude.tgz') { serveTarball('claude', res, claudeTgz); return; }
       res.statusCode = 404;
       res.end();
     });
@@ -659,10 +684,14 @@ describe('install-default-agent-clis', () => {
       res.statusCode = 502;
       res.end('blocked');
     });
-    const deadAgySockets: ServerResponse[] = [];
     const blockedAgy = await startMockServer((req, res) => {
       if (req.url === `/manifests/${agyPlatform}.json`) {
         deadAgySockets.push(res);
+        releaseOpenCodeMetadata?.();
+        releaseOpenCodeMetadata = undefined;
+        // Fail only this real socket, once the healthy mirror has responded.
+        // The independent hanging-server case above exercises actual timeouts.
+        disconnectBlockedAgy();
         return;
       }
       res.statusCode = 504;
@@ -676,13 +705,14 @@ describe('install-default-agent-clis', () => {
         env: { PATH: '' },
         registries: [downOfficial.url, mirrorSrv.url],
         agyManifestBaseUrls: [blockedAgy.url],
-        metadataTimeoutMs: 120,
       });
 
       expect(results.opencode?.status).toBe('installed');
       expect(results.codex?.status).toBe('installed');
       expect(results.claude?.status).toBe('installed');
       expect(results.agy?.status).toBe('failed');
+      expect(disconnectedAgyAfterMirror).toBe(true);
+      expect(servedTarballs).toEqual(new Set(['opencode', 'codex', 'claude']));
       expect(existsSync(join(home, '.opencode', 'bin', 'opencode'))).toBe(true);
       expect(existsSync(join(home, '.codex', 'bin', 'codex'))).toBe(true);
       expect(existsSync(join(home, '.local', 'bin', 'claude'))).toBe(true);
