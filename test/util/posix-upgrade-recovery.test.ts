@@ -9,7 +9,7 @@ import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFixture, destroyFixture, type Fixture } from '../helpers/posix-upgrade-fixture.js';
 import { buildPosixUpgradeScript, resolveStagedInstallerPath } from '../../src/util/posix-upgrade-script.js';
-import { renderRecoveryExecStart } from '../../src/util/systemd-unit.js';
+import { renderRecoveryExecStart, renderRecoveryService, renderRecoveryTimer } from '../../src/util/systemd-unit.js';
 
 let f: Fixture;
 let units: string;
@@ -76,7 +76,7 @@ function shipLive() {
   }
 }
 
-function run(current: string, target: string, env: Record<string, string> = {}, scoped = false, rollback = false, passedStateDir?: string) {
+function run(current: string, target: string, env: Record<string, string> = {}, scoped = false, rollback = false, passedStateDir?: string, launchAgentPath?: string) {
   const scriptDir = join(f.root, 'scratch', 'run-' + Math.random().toString(36).slice(2));
   mkdirSync(scriptDir);
   const logFile = join(scriptDir, 'upgrade.log');
@@ -91,7 +91,7 @@ function run(current: string, target: string, env: Record<string, string> = {}, 
     logFile, scriptDir, statusFile: join(scriptDir, 'status.json'), registryArg: '',
     pkgSpec: 'imcodes@' + target, targetVer: target, currentVer: current,
     oldDaemonPid: rollback ? process.pid : null, nodeBin: join(f.nodeDir, 'node'), nodeDir: f.nodeDir,
-    stateDir, restartCmd: 'echo restart >> "$CALLS"', cleanupAfterSec: 3600,
+    stateDir, launchAgentPath, restartCmd: 'echo restart >> "$CALLS"', cleanupAfterSec: 3600,
     atomicInstallerPath: installer, timing: { settleSec: 0, healthFirstWaitSec: 0, healthExtendedWaitSec: 0 },
     allowDowngrade: true,
   }).replace(/repair_cli_wrappers\(\) \{[\s\S]*?\n\}\n/, 'repair_cli_wrappers() { return 0; }\n');
@@ -121,6 +121,57 @@ unix('POSIX upgrade recovery timer repair', () => {
     expect(run('2.0.0', '2.0.0')).toContain('upgrade complete (no-op)');
     const repeated = readFileSync(calls, 'utf8').slice(before.length);
     expect(repeated).not.toMatch(/restart|daemon-reload|enable --now/);
+  }, 60_000);
+
+  it('preserves the custom timer schedule across both upgrade and same-version repair', () => {
+    shipLive();
+    const timer = renderRecoveryTimer().replace('OnUnitActiveSec=120', 'OnUnitActiveSec=900');
+    const timerPath = join(units, 'imcodes-recovery.timer');
+    writeFileSync(timerPath, timer);
+    writeFileSync(join(units, 'imcodes-recovery.service'), renderRecoveryService(
+      renderRecoveryExecStart(join(f.nodeDir, 'node'), entry(f.livePackage))));
+    writeFileSync(enabled, ''); writeFileSync(active, '');
+    run('1.0.0', '2.0.0', { FAKE_RECOVERY_UTIL: util });
+    expect(readFileSync(timerPath, 'utf8')).toBe(timer);
+    const before = readFileSync(calls, 'utf8');
+    expect(run('2.0.0', '2.0.0')).toContain('upgrade complete (no-op)');
+    expect(readFileSync(timerPath, 'utf8')).toBe(timer);
+    expect(readFileSync(calls, 'utf8').slice(before.length)).not.toMatch(/restart|daemon-reload|enable --now/);
+  }, 60_000);
+
+  it('repairs a missing recovery service without rewriting or re-enabling its healthy timer', () => {
+    shipLive();
+    const timer = renderRecoveryTimer().replace('OnUnitActiveSec=120', 'OnUnitActiveSec=300');
+    writeFileSync(join(units, 'imcodes-recovery.timer'), timer);
+    writeFileSync(enabled, ''); writeFileSync(active, '');
+    run('1.0.0', '1.0.0');
+    expect(readFileSync(join(units, 'imcodes-recovery.timer'), 'utf8')).toBe(timer);
+    expect(existsSync(join(units, 'imcodes-recovery.service'))).toBe(true);
+    expect(readFileSync(calls, 'utf8')).not.toContain('enable --now');
+  }, 60_000);
+
+  it('does not re-enable an explicitly disabled existing timer', () => {
+    shipLive();
+    const timer = renderRecoveryTimer();
+    writeFileSync(join(units, 'imcodes-recovery.timer'), timer);
+    expect(run('1.0.0', '1.0.0')).toContain('timer explicitly disabled');
+    expect(readFileSync(join(units, 'imcodes-recovery.timer'), 'utf8')).toBe(timer);
+    expect(existsSync(enabled)).toBe(false);
+  }, 60_000);
+
+  it('same-version Darwin repair uses the selected legacy plist and reloads only after a changed repair', () => {
+    const plist = join(f.home, 'Library/LaunchAgents/cc.imcodes.daemon.plist');
+    mkdirSync(join(plist, '..'), { recursive: true });
+    writeFileSync(plist, 'stale');
+    const helper = join(f.livePackage, 'dist/src/util/macos-launch-agent-cli.js');
+    mkdirSync(join(helper, '..'), { recursive: true });
+    writeFileSync(helper, `import('node:fs').then(fs => { const p = process.argv[process.argv.indexOf('--plist')+1]; const changed=fs.readFileSync(p,'utf8')==='stale'; if(changed) fs.writeFileSync(p,'fixed'); console.log(JSON.stringify({changed})); });`);
+    expect(run('1.0.0', '1.0.0', { FAKE_OS: 'Darwin' }, false, false, f.stateDir, plist)).toContain('upgrade complete (no-op)');
+    expect(readFileSync(plist, 'utf8')).toBe('fixed');
+    expect(readFileSync(calls, 'utf8')).toContain('restart');
+    const before = readFileSync(calls, 'utf8');
+    run('1.0.0', '1.0.0', { FAKE_OS: 'Darwin' }, false, false, f.stateDir, plist);
+    expect(readFileSync(calls, 'utf8').slice(before.length)).not.toContain('restart');
   }, 60_000);
 
   it('repairs the missing timer using a sound live package even if the discarded stage lacks support', () => {

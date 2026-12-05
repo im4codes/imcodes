@@ -48,6 +48,7 @@ import { execFileOffMain } from '../util/exec-helper.js';
 import { fetchAndVerifyControlledNodeArtifactWithOriginFallback } from '../util/external-artifact-fetch.js';
 import { imcodesStateDir, imcodesStateDirForHome, IMCODES_HOME_ENV } from '../util/imcodes-state-dir.js';
 import { renderSystemdExecStart } from '../util/launch-target.js';
+import { selectManagedMacosLaunchAgent } from '../util/macos-launch-agent.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
 import { imcodesHomeHash } from '../util/windows-daemon-lock.js';
 import { windowsTaskName } from '../util/windows-daemon-watchdog.mjs';
@@ -1125,27 +1126,16 @@ function buildServiceLaunchConfig(input: {
   }
 
   if (input.platform === 'darwin') {
-    const svcPaths = resolvePosixDaemonServicePaths({
-      ...input.env,
-      HOME: input.homeDir,
-      IMCODES_HOME: input.stateDir,
-    });
-    const launchAgentsDir = join(input.homeDir, 'Library', 'LaunchAgents');
-    const primaryPlist = join(launchAgentsDir, `${svcPaths.launchAgentLabel}.plist`);
-    const legacyPlist = join(launchAgentsDir, 'cc.imcodes.daemon.plist');
-    const launchAgentPath =
-      !svcPaths.scoped && !existsSync(primaryPlist) && existsSync(legacyPlist)
-        ? legacyPlist
-        : primaryPlist;
+    const launchAgentPath = selectManagedMacosLaunchAgent({ home: input.homeDir, stateDir: input.stateDir });
     return {
       targetNodePath,
       targetEntryPath,
       launchAgentPath,
-      launchTargetSpec: {
+      launchTargetSpec: launchAgentPath ? {
         kind: 'launchd',
         filePath: launchAgentPath,
         programArguments: [targetNodePath, targetEntryPath, 'start', '--foreground'],
-      },
+      } : { kind: 'none' },
     };
   }
 

@@ -306,6 +306,7 @@ import { copyFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { ensureImcDir, imcSubDir } from '../util/imc-dir.js';
 import { launchWindowsUpgrade } from '../util/windows-upgrade-script.js';
+import { selectManagedMacosLaunchAgent } from '../util/macos-launch-agent.js';
 import { buildPosixRestartCommand, launchPosixUpgrade } from '../util/posix-upgrade-script.js';
 import {
   parsePosixUpgradeFailureStatus,
@@ -11611,8 +11612,9 @@ async function handleDaemonUpgrade(
   // We always restart regardless of whether npm install succeeded, so the daemon
   // is never left permanently dead.
   let restartCmd: string;
+  const launchAgentPath = process.platform === 'darwin' ? selectManagedMacosLaunchAgent({ home: homedir(), stateDir: imcodesStateDir() }) ?? null : null;
   if (process.platform === 'linux' || process.platform === 'darwin') {
-    restartCmd = buildPosixRestartCommand({ platform: process.platform, home: homedir(), stateDir: imcodesStateDir() });
+    restartCmd = buildPosixRestartCommand({ platform: process.platform, home: homedir(), stateDir: imcodesStateDir(), launchAgentPath });
   } else if (process.platform === 'win32') {
     // Windows: the Node.js runner (never a cmd.exe batch: paren-counting, timeout
     // needing stdin, codepage trouble with non-ASCII paths). The launcher is shared
@@ -11729,6 +11731,7 @@ async function handleDaemonUpgrade(
     nodeBin,
     nodeDir,
     stateDir: imcodesStateDir(),
+    launchAgentPath,
     restartCmd,
     cleanupAfterSec: CLEANUP_AFTER_SEC,
     ...(r2Tarball.ok ? { fallbackPkgSpec, expectedBytes: r2Tarball.expectedBytes } : {}),

@@ -9,6 +9,7 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, s
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { launchWindowsUpgrade } from '../util/windows-upgrade-script.js';
+import { selectManagedMacosLaunchAgent } from '../util/macos-launch-agent.js';
 import { buildPosixRestartCommand, launchPosixUpgrade, type PosixUpgradeScriptParams } from '../util/posix-upgrade-script.js';
 import { isLocalTarballPkgSpec, resolveAndDownloadDaemonR2Tarball } from '../util/daemon-r2-tarball.js';
 
@@ -106,6 +107,7 @@ export async function runDetachedPosixUpgrade(input: DetachedUpgradeInput, deps:
       write(`R2 package unavailable (${r2.reason}); falling back to npm (${input.pkgSpec}).`);
     }
   }
+  const launchAgentPath = input.platform === 'darwin' ? selectManagedMacosLaunchAgent({ home: input.home, stateDir: input.stateDir }) ?? null : null;
   const started = launch({
     ...(scriptDir ? { scriptDir } : {}),
     registryArg: input.registry ? `--registry ${input.registry}` : '',
@@ -116,7 +118,8 @@ export async function runDetachedPosixUpgrade(input: DetachedUpgradeInput, deps:
     nodeBin,
     nodeDir: dirname(nodeBin),
     stateDir: input.stateDir,
-    restartCmd: buildPosixRestartCommand({ platform: input.platform, home: input.home, stateDir: input.stateDir }),
+    launchAgentPath,
+    restartCmd: buildPosixRestartCommand({ platform: input.platform, home: input.home, stateDir: input.stateDir, launchAgentPath }),
     cleanupAfterSec: 24 * 60 * 60,
     // Someone asked for exactly this version: an older one is not a mistake to refuse.
     allowDowngrade: true,
