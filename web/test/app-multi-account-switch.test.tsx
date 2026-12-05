@@ -32,11 +32,14 @@ const {
   pushRegisterMock: vi.fn(async () => undefined),
   pushListenerRemoveMock: vi.fn(async () => undefined),
   wsInstances: [] as Array<{
+    serverId: string | undefined;
+    accountUserId: string | null | undefined;
     disconnected: boolean;
     connected: boolean;
     connectionAttemptInFlight: boolean;
     connect: ReturnType<typeof vi.fn>;
     disconnect: ReturnType<typeof vi.fn>;
+    getExplicitAccountUserId: () => string | null | undefined;
     onMessage: ReturnType<typeof vi.fn>;
     emitMessage: (msg: Record<string, unknown>) => void;
     messageHandlers: Array<(msg: Record<string, unknown>) => void>;
@@ -114,12 +117,15 @@ vi.mock('../src/native.js', () => ({
 
 vi.mock('../src/ws-client.js', () => ({
   WsClient: class MockWsClient {
+    serverId: string | undefined;
+    accountUserId: string | null | undefined;
     disconnected = false;
     connected = true;
     connectionAttemptInFlight = false;
     messageHandlers: Array<(msg: Record<string, unknown>) => void> = [];
     connect = vi.fn(() => { this.disconnected = false; this.connected = true; });
     disconnect = vi.fn(() => { this.disconnected = true; this.connected = false; });
+    getExplicitAccountUserId = () => this.accountUserId;
     onMessage = vi.fn((fn: (msg: Record<string, unknown>) => void) => {
       this.messageHandlers.push(fn);
       return () => {
@@ -141,7 +147,9 @@ vi.mock('../src/ws-client.js', () => ({
     emitMessage = (msg: Record<string, unknown>) => {
       for (const fn of [...this.messageHandlers]) fn(msg);
     };
-    constructor() {
+    constructor(_baseUrl?: string, serverId?: string, options?: { accountUserId?: string | null }) {
+      this.serverId = serverId;
+      this.accountUserId = options?.accountUserId;
       wsInstances.push(this);
     }
   },
@@ -960,5 +968,129 @@ describe('App multi-account switching & isolation (Round 2 causal counterexample
 
     unsubStatus();
     window.removeEventListener('deck:navigate', navSpy);
+  });
+
+  it('App keeps selected overlapping companion shared scope fail-closed during revocation without reconnecting WS as Primary (Round 3 P0 #A)', async () => {
+    nativeState.isNative = false;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: 'http://localhost' }));
+
+    let companionPresent = true;
+    const primaryLeakUrls: string[] = [];
+
+    fetchMock.mockImplementation(async (url: string, req: { method: string; headers: Record<string, string> }) => {
+      const path = new URL(url, 'http://localhost').pathname;
+      const auth = req.headers['authorization'] ?? '';
+      const expectedUser = req.headers['x-imcodes-expected-user-id'] ?? '';
+      if (path === '/api/auth/user/me') {
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/auth/accounts') {
+        return makeJsonResponse({
+          accounts: companionPresent
+            ? [
+                { userId: 'user-a', username: 'alice', displayName: 'Alice', isActive: true },
+                { userId: 'user-b', username: 'bob', displayName: 'Bob Ent', isActive: false },
+              ]
+            : [{ userId: 'user-a', username: 'alice', displayName: 'Alice', isActive: true }],
+          companionAccounts: companionPresent
+            ? [{ userId: 'user-b', username: 'bob', displayName: 'Bob Ent', source: 'slot', badgeLabel: 'Acme' }]
+            : [],
+          maxAccounts: 5,
+        });
+      }
+      if (path === '/api/auth/logout') {
+        companionPresent = false;
+        return makeJsonResponse({ ok: true, remainingAccounts: 1 });
+      }
+      if (path === '/api/auth/companion-tokens') {
+        return makeJsonResponse({
+          tokens: companionPresent
+            ? { 'user-b': { userId: 'user-b', token: 'tok-user-b', expiresAt: Date.now() + 300_000, source: 'plugin' } }
+            : {},
+        });
+      }
+      if (path === '/api/server') {
+        if (auth === 'Bearer tok-user-b') {
+          return makeJsonResponse({ servers: [] });
+        }
+        return makeJsonResponse({
+          servers: [{ id: 'srv-overlap', name: 'Primary Overlap', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }],
+        });
+      }
+      if (path === '/api/shares') {
+        if (auth === 'Bearer tok-user-b') {
+          return makeJsonResponse({
+            shares: [{
+              id: 'sh_ent_overlap',
+              serverId: 'srv-overlap',
+              serverName: 'Ent Overlap',
+              role: 'participant',
+              status: 'active',
+              target: { kind: 'main', serverId: 'srv-overlap', sessionName: 'deck_ent_brain' },
+              targetLabel: 'deck_ent_brain',
+            }],
+          });
+        }
+        return makeJsonResponse({ shares: [] });
+      }
+      if (path === '/api/shares/open') {
+        expect(auth).toBe('Bearer tok-user-b');
+        expect(expectedUser).toBe('user-b');
+        return makeJsonResponse({
+          server: { id: 'srv-overlap', name: 'Ent Overlap', status: 'active' },
+          target: { kind: 'main', serverId: 'srv-overlap', sessionName: 'deck_ent_brain' },
+          coverage: { effectiveRole: 'participant' },
+          sessions: [{
+            sessionName: 'deck_ent_brain',
+            title: 'Ent Brain',
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+          }],
+          subSessions: [],
+        });
+      }
+      if (path.startsWith('/api/server/srv-overlap/') && !auth && expectedUser === 'user-a') {
+        primaryLeakUrls.push(path);
+      }
+      return makeJsonResponse({ servers: [], sessions: [], subSessions: [], machines: [] });
+    });
+
+    const { App } = await import('../src/app.js');
+    const apiMod = await import('../src/api.js');
+    render(<App />);
+
+    // Wait for initial Primary auto-entry + companion shared entry badge, then open sh_ent_overlap
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-overlap' && w.accountUserId === null)).toBe(true);
+    });
+    const badgeEl = await waitFor(() => screen.getByTestId('shared-entry-account-badge-sh_ent_overlap'));
+    primaryLeakUrls.length = 0;
+    const wsBeforeOpen = wsInstances.length;
+    fireEvent.click(badgeEl.closest('button')!);
+
+    await waitFor(() => {
+      const openedWs = wsInstances.slice(wsBeforeOpen).find((w) => w.serverId === 'srv-overlap' && w.accountUserId === 'user-b');
+      expect(openedWs).toBeTruthy();
+    });
+    expect(apiMod.getSelectedServerAccountScope()).toMatchObject({
+      serverId: 'srv-overlap',
+      accountUserId: 'user-b',
+    });
+
+    // Revoke companion user-b cleanly via AccountSwitcher sign-out + accounts refresh
+    const wsBeforeRevoke = wsInstances.length;
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('sign-out-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('sign-out-account-user-b')[0]!);
+
+    // Companion view must exit cleanly WITHOUT mounting any Primary (accountUserId: null) WsClient or leaking primary HTTP requests for srv-overlap
+    await waitFor(() => {
+      expect(apiMod.getSelectedServerAccountScope()).toBeNull();
+    });
+    const postRevokePrimaryWs = wsInstances.slice(wsBeforeRevoke).filter(
+      (w) => w.serverId === 'srv-overlap' && w.accountUserId === null,
+    );
+    expect(postRevokePrimaryWs).toEqual([]);
+    expect(primaryLeakUrls).toEqual([]);
   });
 });

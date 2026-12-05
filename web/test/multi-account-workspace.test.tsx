@@ -727,4 +727,220 @@ describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & Clou
       expect(screen.queryByText('Secret Ent Plan.docx')).toBeNull();
     });
   });
+
+  it('Round 3 P0 #A: invalidating selected companion scope fails closed for implicit requests until explicit switch or close', async () => {
+    const primarySeen: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const auth = headers.get('Authorization');
+      const expected = headers.get('X-IMCodes-Expected-User-Id');
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return jsonResponse({ tokens: {} });
+      }
+      if (!auth && expected === 'user_a') {
+        primarySeen.push(url);
+      }
+      if (url.includes('/api/server/srv_overlap/')) {
+        return jsonResponse({ ok: true, events: [], hasMore: false, epoch: 1, seenAuth: auth, seenExpected: expected });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const api = await import('../src/api.js');
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_a');
+    api.setCompanionTokenEntries({
+      user_b: { userId: 'user_b', token: 'tok_b_sel', expiresAt: Date.now() + 300_000, source: 'plugin' },
+    });
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+
+    // Healthy selected companion routes with Bearer tok_b_sel
+    const okRes = await api.apiFetch<{ seenAuth: string; seenExpected: string }>('/api/server/srv_overlap/sessions');
+    expect(okRes).toEqual({ ok: true, events: [], hasMore: false, epoch: 1, seenAuth: 'Bearer tok_b_sel', seenExpected: 'user_b' });
+
+    // Companion removed/revoked -> clearCompanionAccountState keeps selected scope bound & invalidated (never null/Primary!)
+    api.clearCompanionAccountState('user_b');
+    expect(api.getSelectedServerAccountScope()).toEqual({
+      serverId: 'srv_overlap',
+      accountUserId: 'user_b',
+      invalidated: true,
+    });
+
+    // Implicit requests depending on the selected scope fail closed (401), never hitting primary A
+    await expect(api.apiFetch('/api/server/srv_overlap/sessions')).rejects.toMatchObject({ status: 401 });
+    await expect(api.sendSessionViaHttp('srv_overlap', { sessionName: 's1', text: 'nope' })).rejects.toMatchObject({ status: 401 });
+    await expect(api.fetchTimelineHistoryHttp('srv_overlap', 's1', { limit: 10 })).rejects.toMatchObject({ status: 401 });
+    expect(primarySeen).toEqual([]);
+
+    // Explicit switch to Primary A restores primary routing
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: null });
+    expect(api.getSelectedServerAccountScope()).toEqual({ serverId: 'srv_overlap', accountUserId: null });
+    await api.apiFetch('/api/server/srv_overlap/sessions');
+    expect(primarySeen).toHaveLength(1);
+  });
+
+  it('Round 3 P0 #B: CloudDocsPanel isolates delayed blank create & upload results/errors across manual switch and automatic companion exit', async () => {
+    let resolveBlankCreate!: (r: Response) => void;
+    let rejectBlankCreate!: (err: unknown) => void;
+    let resolveEntUpload!: (r: Response) => void;
+    let rejectEntUpload!: (err: unknown) => void;
+    let blankMode: 'resolve' | 'reject' = 'resolve';
+    let uploadMode: 'resolve' | 'reject' = 'resolve';
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const authHeader = headers.get('Authorization');
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return jsonResponse({
+          tokens: {
+            user_ent: { userId: 'user_ent', token: 'tok_ent_docs', expiresAt: Date.now() + 300_000, source: 'plugin' },
+          },
+        });
+      }
+      if (url.includes('/api/cloud-docs/teams')) return jsonResponse({ teams: [] });
+      if (url.includes('/api/recent-documents')) return jsonResponse({ items: [] });
+      if (url.endsWith('/api/cloud-docs/blank')) {
+        if (blankMode === 'resolve') {
+          return await new Promise<Response>((resolve) => { resolveBlankCreate = resolve; });
+        }
+        return await new Promise<Response>((_resolve, reject) => { rejectBlankCreate = reject; });
+      }
+      if (url.endsWith('/api/cloud-docs/files')) {
+        if (uploadMode === 'resolve') {
+          return await new Promise<Response>((resolve) => { resolveEntUpload = resolve; });
+        }
+        return await new Promise<Response>((_resolve, reject) => { rejectEntUpload = reject; });
+      }
+      if (url.includes('/api/cloud-docs')) {
+        if (authHeader === 'Bearer tok_ent_docs') {
+          return jsonResponse({
+            folders: [],
+            docs: [
+              { id: 'doc_ent', name: 'Secret Ent Plan.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', sizeBytes: 100, updatedAt: Date.now(), createdAt: Date.now() },
+            ],
+          });
+        }
+        return jsonResponse({
+          folders: [],
+          docs: [
+            { id: 'doc_home', name: 'Home Plan.md', mimeType: 'text/markdown', sizeBytes: 50, updatedAt: Date.now(), createdAt: Date.now() },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const api = await import('../src/api.js');
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_home');
+
+    const { CloudDocsPanel } = await import('../src/components/CloudDocsPanel.js');
+    const companions = [
+      { userId: 'user_ent', username: 'ent', displayName: 'Acme Corp', source: 'plugin' as const, badgeLabel: 'Acme Corp' },
+    ];
+    const { container, rerender } = render(
+      <CloudDocsPanel
+        initialTab="my_docs"
+        companionAccounts={companions}
+        primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+
+    // 1a. Start blank doc creation in Primary -> manually switch to Acme Corp while request is in flight -> resolve stale Primary create
+    blankMode = 'resolve';
+    fireEvent.click(screen.getByTestId('cloud-docs-new-docx-btn'));
+    await waitFor(() => expect(typeof resolveBlankCreate).toBe('function'));
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+    await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+
+    resolveBlankCreate(jsonResponse({
+      doc: {
+        id: 'doc_home_late',
+        name: 'Late Home.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 10,
+        updatedAt: Date.now(),
+        createdAt: Date.now(),
+      },
+    }));
+    await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+    expect(screen.queryByText('Late Home.docx')).toBeNull();
+    expect(screen.queryByTestId('onlyoffice-preview-container')).toBeNull();
+    expect(api.getCloudDocAccountUserId('doc_home_late')).toBeNull();
+
+    // 1b. Failed delayed blank create from Primary must NOT plant an error banner into Acme Corp view
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-primary'));
+    await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+    blankMode = 'reject';
+    fireEvent.click(screen.getByTestId('cloud-docs-new-docx-btn'));
+    await waitFor(() => expect(typeof rejectBlankCreate).toBe('function'));
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+    await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+    rejectBlankCreate(new Error('stale_home_create_failed'));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByText(/stale_home_create_failed/)).toBeNull();
+
+    // 2a. Start file upload in Companion Acme Corp -> trigger automatic companion exit -> resolve stale companion upload
+    uploadMode = 'resolve';
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const f1 = new File(['hello'], 'Late Ent Upload.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    Object.defineProperty(fileInput, 'files', { value: [f1], configurable: true });
+    fireEvent(fileInput, new Event('change', { bubbles: true }));
+    await waitFor(() => expect(typeof resolveEntUpload).toBe('function'));
+
+    rerender(
+      <CloudDocsPanel
+        initialTab="my_docs"
+        companionAccounts={[]}
+        primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+    resolveEntUpload(jsonResponse({
+      doc: {
+        id: 'doc_ent_late_upload',
+        name: 'Late Ent Upload.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 5,
+        updatedAt: Date.now(),
+        createdAt: Date.now(),
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByText('Late Ent Upload.docx')).toBeNull();
+
+    // 2b. Rejected delayed upload from Companion across automatic exit must NOT surface stale error in Primary
+    rerender(
+      <CloudDocsPanel
+        initialTab="my_docs"
+        companionAccounts={companions}
+        primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+    await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+
+    uploadMode = 'reject';
+    const f2 = new File(['hello'], 'Fail Ent Upload.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    Object.defineProperty(fileInput, 'files', { value: [f2], configurable: true });
+    fireEvent(fileInput, new Event('change', { bubbles: true }));
+    await waitFor(() => expect(typeof rejectEntUpload).toBe('function'));
+
+    rerender(
+      <CloudDocsPanel
+        initialTab="my_docs"
+        companionAccounts={[]}
+        primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+    rejectEntUpload(new Error('stale_ent_upload_failed'));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByText(/stale_ent_upload_failed/)).toBeNull();
+  });
 });

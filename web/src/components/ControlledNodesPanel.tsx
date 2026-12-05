@@ -16,6 +16,7 @@ import {
   beginControlledNodeDesktopDownload,
   getAuthIdentityEpoch,
   getControlledNodeAccountUserId,
+  getSelectedServerAccountScope,
   getServerAccountUserId,
   listControlledNodeRemoteInstallLinks,
   listMintableDesks,
@@ -248,10 +249,12 @@ export function ControlledNodesPanel({
   const machineScopeArgs = useCallback((serverId: string): [{ accountUserId: string | null }] | [] => {
     const matched = machines.find((m) => m.serverId === serverId);
     if (matched?.accountUserId) return [{ accountUserId: matched.accountUserId }];
+    const activeScope = getSelectedServerAccountScope();
     if (
       (companionMachines && companionMachines.length > 0)
       || getControlledNodeAccountUserId(serverId) !== null
       || getServerAccountUserId(serverId) !== null
+      || (activeScope?.serverId === serverId && Boolean(activeScope.accountUserId))
     ) {
       return [{ accountUserId: null }];
     }

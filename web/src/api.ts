@@ -240,7 +240,11 @@ const _cloudDocAccountOwners = new Map<string, string>();
 const _cloudDocFolderAccountOwners = new Map<string, string>();
 const _companionUserEpochs = new Map<string, number>();
 let _companionStateEpoch = 1;
-let _activeServerScope: { serverId: string; accountUserId: string | null } | null = null;
+let _activeServerScope: {
+  serverId: string;
+  accountUserId: string | null;
+  invalidatedCompanionUserId?: string | null;
+} | null = null;
 const COMPANION_TOKEN_REFRESH_SKEW_MS = 30_000;
 const CLOUD_DOCS_COLLECTION_SEGMENTS = new Set([
   'teams',
@@ -271,11 +275,17 @@ export function setSelectedServerAccountScope(
   _activeServerScope = {
     serverId: scope.serverId.trim(),
     accountUserId: normalizedUser && normalizedUser === _expectedUserId ? null : normalizedUser,
+    invalidatedCompanionUserId: null,
   };
 }
 
-export function getSelectedServerAccountScope(): { serverId: string; accountUserId: string | null } | null {
-  return _activeServerScope ? { ..._activeServerScope } : null;
+export function getSelectedServerAccountScope(): { serverId: string; accountUserId: string | null; invalidated?: boolean } | null {
+  if (!_activeServerScope) return null;
+  return {
+    serverId: _activeServerScope.serverId,
+    accountUserId: _activeServerScope.accountUserId,
+    ...( _activeServerScope.invalidatedCompanionUserId ? { invalidated: true } : {} ),
+  };
 }
 
 export function clearCompanionAccountState(userId?: string): void {
@@ -288,14 +298,27 @@ export function clearCompanionAccountState(userId?: string): void {
     removeOwnerEntriesForUser(_controlledNodeAccountOwners, clean);
     removeOwnerEntriesForUser(_cloudDocAccountOwners, clean);
     removeOwnerEntriesForUser(_cloudDocFolderAccountOwners, clean);
+    // Keep the selected companion scope bound as invalidated so implicit
+    // requests fail closed instead of silently falling back to the primary
+    // account before the view switches or closes cleanly.
     if (_activeServerScope?.accountUserId === clean) {
-      _activeServerScope = null;
+      _activeServerScope = {
+        serverId: _activeServerScope.serverId,
+        accountUserId: clean,
+        invalidatedCompanionUserId: clean,
+      };
     }
     return;
   }
   _companionStateEpoch += 1;
   _companionUserEpochs.clear();
-  _activeServerScope = null;
+  if (_activeServerScope?.accountUserId) {
+    _activeServerScope = {
+      serverId: _activeServerScope.serverId,
+      accountUserId: _activeServerScope.accountUserId,
+      invalidatedCompanionUserId: _activeServerScope.accountUserId,
+    };
+  }
   _companionTokens.clear();
   _companionTokenPromises.clear();
   _serverAccountOwners.clear();
@@ -1777,6 +1800,12 @@ async function apiFetchCompanion<T>(
   primaryExpectedUserId: string | null,
   startAuthEpoch: number,
 ): Promise<T> {
+  if (
+    opts.accountUserId === undefined
+    && _activeServerScope?.invalidatedCompanionUserId === targetCompanionUserId
+  ) {
+    throw new ApiError(401, 'companion_token_unavailable');
+  }
   const startCompanionEpoch = _companionStateEpoch;
   const startUserEpoch = _companionUserEpochs.get(targetCompanionUserId) ?? 0;
   const token = await resolveValidCompanionToken(targetCompanionUserId, opts.signal);

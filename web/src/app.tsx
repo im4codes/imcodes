@@ -1531,6 +1531,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       writeHashState(null, null, null);
     }
     setSelectedServerId(preserveSharedRoute ? sharedRoute.serverId : null);
+    setSelectedServerAccountScopeState(null);
+    setSelectedServerAccountScope(null);
     setSelectedServerName(null);
     setSelectedShareTarget(null);
     setSelectedSharedEntryId(preserveSharedRoute ? sharedRoute.sharedEntryId : null);
@@ -1992,6 +1994,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (sharedHashRestorePending || sharedDiscoveryRetryPending) return;
     if (selectedShareTarget) return;
     if (!shouldResetSelectedServer(selectedServerId, servers, serversLoaded)) return;
+    setSelectedServerAccountScopeState(null);
+    setSelectedServerAccountScope(null);
     setSelectedServerId(null);
     setSelectedServerName(null);
     setSessionsLoaded(true);
@@ -2006,10 +2010,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let cleanup = () => {};
     void onWatchCommand((command) => {
       if (command.action === 'switchServer') {
+        const nextAccountUserId = ownedServerIdsRef.current.has(command.serverId)
+          ? null
+          : (serversRef.current.find((s) => s.id === command.serverId)?.accountUserId ?? null);
+        const nextScope = { serverId: command.serverId, accountUserId: nextAccountUserId };
+        setSelectedServerAccountScopeState(nextScope);
+        setSelectedServerAccountScope(nextScope);
         setSelectedServerId((prev) => (prev === command.serverId ? prev : command.serverId));
         return;
       }
       if (command.action === 'openSession') {
+        const nextAccountUserId = ownedServerIdsRef.current.has(command.serverId)
+          ? null
+          : (serversRef.current.find((s) => s.id === command.serverId)?.accountUserId ?? null);
+        const nextScope = { serverId: command.serverId, accountUserId: nextAccountUserId };
+        setSelectedServerAccountScopeState(nextScope);
+        setSelectedServerAccountScope(nextScope);
         setSelectedServerId(command.serverId);
         navigateToSessionRef.current(command.sessionName);
         return;
@@ -2720,6 +2736,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         autoEntryRunRef.current++;
         setManualDashboard(true);
         selectedServerIdRef.current = null;
+        setSelectedServerAccountScopeState(null);
+        setSelectedServerAccountScope(null);
         setSelectedServerId(null);
         setSelectedServerName(null);
         localStorage.removeItem('rcc_server');
@@ -4489,11 +4507,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
   }, []);
 
+  const prevLoadedCompanionIdsRef = useRef<Set<string>>(new Set());
   const loadCompanionWorkspaces = useCallback(async (companionsList: CompanionAccountInfo[]) => {
     const seq = ++companionLoadSeqRef.current;
     const startAuthGen = authMutationGenerationRef.current;
     const expectedUserId = authRef.current?.userId ?? null;
     const expectedBaseUrl = authRef.current?.baseUrl ?? null;
+    const currentCompanionIds = new Set(companionsList.map((c) => c.userId));
+    for (const prevId of prevLoadedCompanionIdsRef.current) {
+      if (!expectedUserId || !currentCompanionIds.has(prevId)) {
+        clearCompanionAccountState(prevId);
+      }
+    }
+    prevLoadedCompanionIdsRef.current = expectedUserId ? currentCompanionIds : new Set();
     const isStaleCompanionLoad = () => (
       !appMountedRef.current
       || companionLoadSeqRef.current !== seq
@@ -5908,6 +5934,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       localStorage.setItem('rcc_server', selection.serverId);
       if (server?.name) localStorage.setItem('rcc_server_name', server.name);
       else localStorage.removeItem('rcc_server_name');
+      const nextScope = { serverId: selection.serverId, accountUserId: server?.accountUserId ?? null };
+      setSelectedServerAccountScopeState(nextScope);
+      setSelectedServerAccountScope(nextScope);
       setSelectedServerId(selection.serverId);
       setSelectedServerName(server?.name ?? null);
       // Automatic entry: whatever it lands on is a fallback, never recorded as
@@ -6639,6 +6668,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
     selectedServerIdRef.current = null;
+    setSelectedServerAccountScopeState(null);
+    setSelectedServerAccountScope(null);
     setSelectedServerId(null);
     setSelectedServerName(null);
     setSessions([]);
@@ -6740,7 +6771,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         : null;
     setOpeningSharedEntryId(entry.id);
     setSharedEntriesError(null);
-    setSelectedServerAccountScope({ serverId: entry.serverId, accountUserId: entry.accountUserId ?? null });
     try {
       const opened = await openSharedEntry(entry.target, {
         signal: abortController.signal,
@@ -6834,7 +6864,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       rememberSharedTab(entry);
       setManualDashboard(false);
       dashboardReturnWorkspaceRef.current = null;
-      setSelectedServerAccountScope({ serverId: opened.server.id, accountUserId: entry.accountUserId ?? null });
+      const openedScope = { serverId: opened.server.id, accountUserId: entry.accountUserId ?? null };
+      setSelectedServerAccountScopeState(openedScope);
+      setSelectedServerAccountScope(openedScope);
       selectedServerIdRef.current = opened.server.id;
       setSelectedServerId(opened.server.id);
       setSelectedServerName(opened.server.name);
@@ -8028,8 +8060,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Provider status (hoisted to app level so it's always listening — dialogs mount later)
   const { isProviderConnected, getRemoteSessions, refreshSessions } = useProviderStatus(wsRef.current);
 
+  const [selectedServerAccountScopeState, setSelectedServerAccountScopeState] = useState<{
+    serverId: string;
+    accountUserId: string | null;
+  } | null>(null);
+
   const selectedServerAccountUserId = useMemo(() => {
     if (!selectedServerId) return null;
+    if (selectedServerAccountScopeState && selectedServerAccountScopeState.serverId === selectedServerId) {
+      return selectedServerAccountScopeState.accountUserId;
+    }
     if (selectedShareTarget) {
       const matchedShare = sharedEntries.find((entry) => (
         (selectedSharedEntryId && entry.id === selectedSharedEntryId)
@@ -8040,43 +8080,42 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (ownedServerIdsRef.current.has(selectedServerId)) return null;
     const matchedServer = servers.find((server) => server.id === selectedServerId);
     return matchedServer?.accountUserId ?? null;
-  }, [selectedServerId, selectedShareTarget, selectedSharedEntryId, servers, sharedEntries]);
+  }, [selectedServerId, selectedServerAccountScopeState, selectedShareTarget, selectedSharedEntryId, servers, sharedEntries]);
 
-  const activeCompanionViewRef = useRef<{ serverId: string; accountUserId: string; sharedEntryId: string | null } | null>(null);
-  if (selectedServerId && selectedServerAccountUserId) {
-    activeCompanionViewRef.current = {
-      serverId: selectedServerId,
-      accountUserId: selectedServerAccountUserId,
-      sharedEntryId: selectedSharedEntryId,
-    };
-  } else if (!selectedServerId || (ownedServerIdsRef.current.has(selectedServerId) && !selectedShareTarget)) {
-    activeCompanionViewRef.current = null;
-  }
+  const selectedCompanionInvalidated = Boolean(
+    selectedServerId
+    && selectedServerAccountUserId
+    && !companionAccounts.some((c) => c.userId === selectedServerAccountUserId),
+  );
 
   useLayoutEffect(() => {
-    setSelectedServerAccountScope(
-      selectedServerId ? { serverId: selectedServerId, accountUserId: selectedServerAccountUserId } : null,
-    );
-  }, [selectedServerId, selectedServerAccountUserId]);
+    if (!selectedServerId) {
+      setSelectedServerAccountScope(null);
+      return;
+    }
+    if (selectedCompanionInvalidated && selectedServerAccountUserId) {
+      clearCompanionAccountState(selectedServerAccountUserId);
+      return;
+    }
+    setSelectedServerAccountScope({ serverId: selectedServerId, accountUserId: selectedServerAccountUserId });
+  }, [selectedServerId, selectedServerAccountUserId, selectedCompanionInvalidated]);
 
   useEffect(() => {
-    const activeCompanion = activeCompanionViewRef.current;
-    if (!activeCompanion) return;
-    const companionStillPresent = companionAccounts.some((c) => c.userId === activeCompanion.accountUserId);
-    if (companionStillPresent) return;
-    activeCompanionViewRef.current = null;
-    setSelectedServerAccountScope(null);
+    if (!selectedCompanionInvalidated || !selectedServerAccountUserId) return;
+    clearCompanionAccountState(selectedServerAccountUserId);
     setSelectedShareTarget(null);
     setSelectedShareCoverageRole(null);
     setSelectedSharedEntryId(null);
     setSelectedServerId(null);
     selectedServerIdRef.current = null;
+    setSelectedServerAccountScopeState(null);
+    setSelectedServerAccountScope(null);
     setManualDashboard(true);
-  }, [companionAccounts]);
+  }, [selectedCompanionInvalidated, selectedServerAccountUserId]);
 
   // Set up WebSocket only when a server is selected
   useEffect(() => {
-    if (!auth || !selectedServerId || sharedHashRestorePending) return;
+    if (!auth || !selectedServerId || sharedHashRestorePending || selectedCompanionInvalidated) return;
 
     const targetServerId = selectedServerId;
     const wsOwnedEpoch = ownedServerEpochRef.current;
@@ -9779,7 +9818,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       for (const timer of resubscribeTimersRef.current) clearTimeout(timer);
       resubscribeTimersRef.current.clear();
     };
-  }, [auth, selectedServerId, selectedShareTarget, selectedServerAccountUserId, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
+  }, [auth, selectedServerId, selectedShareTarget, selectedServerAccountUserId, selectedCompanionInvalidated, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
 
   // Subscribe to terminal streams for process-backed sessions when connected.
   // Transport/SDK sessions have no PTY stream; their timeline updates are
@@ -10175,6 +10214,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     incognitoActiveSessionByServerRef.current.clear();
     incognitoMainSessionsByServerRef.current.clear();
     manualStoppedMainSessionsRef.current.clear();
+    setSelectedServerAccountScopeState(null);
+    setSelectedServerAccountScope(null);
     setSelectedServerId(null);
     setSelectedShareTarget(null);
     setSelectedSharedEntryId(null);
@@ -10654,7 +10695,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const targetAccountUserId = ownedServerIdsRef.current.has(serverId)
       ? null
       : (serversRef.current.find((server) => server.id === serverId)?.accountUserId ?? null);
-    setSelectedServerAccountScope({ serverId, accountUserId: targetAccountUserId });
+    const nextScope = { serverId, accountUserId: targetAccountUserId };
+    setSelectedServerAccountScopeState(nextScope);
+    setSelectedServerAccountScope(nextScope);
     selectedServerIdRef.current = serverId;
     setSelectedServerId(serverId);
     setSelectedServerName(serverName ?? null);
@@ -10853,6 +10896,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearSharedTabRestoreMarker();
       setSelectedShareTarget(null);
       setSelectedSharedEntryId(null);
+      setSelectedServerAccountScopeState(null);
+      setSelectedServerAccountScope(null);
       setSelectedServerId(null);
       setSelectedServerName(null);
       setActiveSession(null);
@@ -10938,6 +10983,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           sessionName: route.sessionName,
           sharedEntryId: null,
         };
+        const nextScope = { serverId: ownedServer.id, accountUserId: null };
+        setSelectedServerAccountScopeState(nextScope);
+        setSelectedServerAccountScope(nextScope);
         selectedServerIdRef.current = ownedServer.id;
         setSelectedServerId(ownedServer.id);
         setSelectedServerName(ownedServer.name ?? null);
@@ -11657,6 +11705,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_session');
     clearSharedTabRestoreMarker();
     selectedServerIdRef.current = null;
+    setSelectedServerAccountScopeState(null);
+    setSelectedServerAccountScope(null);
     setSelectedServerId(null);
     setSelectedServerName(null);
     setSelectedShareTarget(null);
