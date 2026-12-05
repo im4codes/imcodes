@@ -1787,6 +1787,19 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       ws.emitMessage({ type: 'voice.session.end', sessionId: startFrame.sessionId });
       await stopPromise;
       expect(removeRawListener).toHaveBeenCalled();
+      if (fast) {
+        markNativeRawPcmPermissionKnownGranted(true);
+        startRawPcmCapture.mockRejectedValueOnce(new Error('Microphone permission denied'));
+        streamingBridge.checkPermissions.mockClear();
+        const onError = vi.fn();
+        expect(primeRemoteVoiceCapture({ allowPrompt: false, onError })).toBe(true);
+        await waitFor(() => expect(onError).toHaveBeenCalledWith(expect.stringMatching(/permission denied/i), true));
+        expect(isNativeRawPcmPermissionKnownGranted()).toBe(false);
+        expect(streamingBridge.checkPermissions).not.toHaveBeenCalled();
+        expect(streamingBridge.requestPermissions).not.toHaveBeenCalled();
+        expect(ordinaryStart).not.toHaveBeenCalled();
+        expect(fake.getUserMedia).not.toHaveBeenCalled();
+      }
     } finally {
       acknowledgeListener();
       delete (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;

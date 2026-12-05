@@ -5406,7 +5406,12 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     dispatchPointer(input, 'pointerdown', 180, 500, 2);
     expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(175);
-    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    if (outcome === 'dropping' && voiceMock.startListening.mock.calls.length === 2) {
+      // The drop may have completed while the new press was being confirmed.
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'first final tail' }));
+    } else {
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    }
     if (outcome === 'cancel') {
       dispatchPointer(input, 'pointercancel', 180, 500, 2);
       expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalled();
@@ -5419,6 +5424,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(310);
     expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'first final tail' }));
     if (outcome !== 'cancel') {
+      expect(ws.sendSessionCommand.mock.invocationCallOrder[0]).toBeLessThan(voiceMock.startListening.mock.invocationCallOrder[1]!);
       expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
       expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
       voiceMock.partialHandler?.('second phrase');
