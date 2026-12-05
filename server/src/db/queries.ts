@@ -9,7 +9,7 @@ import type {
   ShareTarget,
 } from '../../../shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
-import { NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
+import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
 import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
 import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
@@ -51,6 +51,8 @@ export interface DbServer {
   name: string;
   token_hash: string;
   last_heartbeat_at: number | null;
+  last_online_at: number | null;
+  last_offline_at: number | null;
   status: string;
   daemon_version: string | null;
   shared_context_runtime_config?: Record<string, unknown> | string | null;
@@ -670,13 +672,13 @@ export async function createServer(
       boundWithKeyId: keyId ?? null,
       createdAt: now,
     });
-    return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
+    return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, last_online_at: null, last_offline_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
   }
   await db.execute(
     'INSERT INTO servers (id, user_id, name, token_hash, status, created_at, bound_with_key_id, node_role) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
     [id, userId, name, tokenHash, 'offline', now, keyId ?? null, nodeRole],
   );
-  return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
+  return { id, user_id: userId, team_id: null, name, token_hash: tokenHash, last_heartbeat_at: null, last_online_at: null, last_offline_at: null, status: 'offline', daemon_version: null, bound_with_key_id: keyId ?? null, created_at: now };
 }
 
 export async function getServerById(db: Database, id: string): Promise<DbServer | null> {
@@ -804,35 +806,41 @@ export async function updateServerHeartbeat(
   runtimeArch?: string | null,
 ): Promise<void> {
   const heartbeatAt = Date.now();
-  // COALESCE preserves older capabilities/arch; guarding with
-  // last_heartbeat_at <= $1 ensures a delayed heartbeat write from an older
-  // pod/socket never overwrites a newer pod's fresher heartbeat or metadata.
-  if (controlledCapabilities !== undefined) {
-    await db.execute(
-      `UPDATE servers
-          SET last_heartbeat_at = $1, status = $2, daemon_version = COALESCE($3, daemon_version),
-              controlled_capabilities = $4::jsonb, arch = COALESCE($6, arch)
-        WHERE id = $5 AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $1)`,
-      [
-        heartbeatAt, 'online', daemonVersion ?? null,
-        JSON.stringify(controlledCapabilities), id, runtimeArch ?? null,
-      ],
-    );
-  } else if (daemonVersion) {
-    await db.execute(
-      'UPDATE servers SET last_heartbeat_at = $1, status = $2, daemon_version = $3 WHERE id = $4 AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $1)',
-      [heartbeatAt, 'online', daemonVersion, id],
-    );
-  } else {
-    await db.execute(
-      'UPDATE servers SET last_heartbeat_at = $1, status = $2 WHERE id = $3 AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $1)',
-      [heartbeatAt, 'online', id],
-    );
-  }
+  const staleCutoff = heartbeatAt - MACHINE_PRESENCE_STALENESS_MS;
+  // All assignment expressions read the old row. A fresh heartbeat keeps
+  // the start of the current online period; a gap at the presence boundary
+  // starts a new period, even if the slower offline cron has not run yet.
+  // COALESCE keeps metadata from older peers, and the existing heartbeat
+  // guard prevents a delayed older-pod write from replacing newer state.
+  await db.execute(
+    `UPDATE servers SET last_heartbeat_at = $1, status = $2,
+         last_online_at = CASE
+           WHEN status IS DISTINCT FROM $2 OR last_online_at IS NULL
+             OR last_heartbeat_at IS NULL OR last_heartbeat_at <= $7
+           THEN $1 ELSE last_online_at END,
+         daemon_version = COALESCE($3, daemon_version),
+         controlled_capabilities = COALESCE($4::jsonb, controlled_capabilities),
+         arch = COALESCE($6, arch)
+       WHERE id = $5 AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $1)`,
+    [
+      heartbeatAt, 'online',
+      controlledCapabilities !== undefined ? daemonVersion ?? null : daemonVersion || null,
+      controlledCapabilities !== undefined ? JSON.stringify(controlledCapabilities) : null,
+      id, controlledCapabilities !== undefined ? runtimeArch ?? null : null, staleCutoff,
+    ],
+  );
 }
 
-export async function updateServerStatus(db: Database, id: string, status: string): Promise<void> {
-  await db.execute('UPDATE servers SET status = $1 WHERE id = $2', [status, id]);
+export async function updateServerStatus(db: Database, id: string, status: string, nowMs = Date.now()): Promise<void> {
+  await db.execute(
+    `UPDATE servers SET status = $1,
+         last_offline_at = CASE WHEN $1 = 'offline' AND status = 'online'
+           THEN $3 ELSE last_offline_at END,
+         last_online_at = CASE WHEN $1 = 'online' AND (status IS DISTINCT FROM 'online' OR last_online_at IS NULL)
+           THEN $3 ELSE last_online_at END
+       WHERE id = $2`,
+    [status, id, nowMs],
+  );
 }
 
 export async function updateProviderStatus(db: Database, serverId: string, providerId: string, connected: boolean): Promise<void> {

@@ -103,6 +103,24 @@ describe('controlled-node access-role normalization', () => {
     ]);
   });
 
+  it('preserves browser presence timestamps and safely omits malformed/legacy values', async () => {
+    apiFetch.mockResolvedValueOnce({ machines: withNodeIds([
+      { serverId: 'fresh', online: true, boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 15 },
+      { serverId: 'offline', online: false, boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 30 },
+      { serverId: 'invalid', online: true, boundAtMs: '10', onlineSinceMs: NaN, lastOfflineAtMs: Infinity },
+      { serverId: 'legacy', online: false },
+    ]) });
+    const [fresh, offline, invalid, legacy] = await listControllableMachines();
+    expect(fresh).toMatchObject({ boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 15 });
+    expect(offline).toMatchObject({ boundAtMs: 10, lastOfflineAtMs: 30 });
+    expect(offline).not.toHaveProperty('onlineSinceMs');
+    for (const item of [invalid, legacy]) {
+      expect(item).not.toHaveProperty('boundAtMs');
+      expect(item).not.toHaveProperty('onlineSinceMs');
+      expect(item).not.toHaveProperty('lastOfflineAtMs');
+    }
+  });
+
   it('preserves valid shared roles, defaults an old-server omission to owner, and fails malformed roles closed', async () => {
     apiFetch.mockResolvedValueOnce({
       machines: withNodeIds([

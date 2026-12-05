@@ -95,41 +95,6 @@ export const machinesRoutes = new Hono<{
   Variables: { userId: string; role: string; nodeRole?: string; authServerId?: string };
 }>();
 
-interface ControlledRow {
-  id: string;
-  user_id: string;
-  node_id: string | null;
-  team_ids: string[] | null;
-  team_names: string[] | null;
-  ref_name: string | null;
-  display_name: string | null;
-  status: string | null;
-  last_heartbeat_at: number | null;
-  exec_enabled: boolean;
-  os: string | null;
-  arch?: string | null;
-  abi_profile?: unknown;
-  daemon_version: string | null;
-  auto_unlock_configured: boolean;
-  controlled_upgrade_status: string | null;
-  controlled_upgrade_target_version: string | null;
-  controlled_upgrade_reason: string | null;
-  controlled_worker_refresh_attempt_id: string | null;
-  controlled_worker_refresh_phase: string | null;
-  controlled_worker_refresh_installed_version: string | null;
-  controlled_worker_refresh_target_version: string | null;
-  controlled_worker_refresh_artifact_sha256: string | null;
-  controlled_worker_refresh_reason: string | null;
-  controlled_worker_refresh_recorded_at: number | null;
-  host_server_id: string | null;
-  remote_desktop_host_id: string | null;
-  access_role: MachineAccessRole;
-  access_source: MachineAccessSource | null;
-  exec_granted: boolean;
-  can_rename?: boolean;
-  controlled_capabilities: unknown;
-}
-
 /**
  * Shared access-scoped controlled-machine query + DTO mapping (F1: presence is
  * read from the DB `status`/`last_heartbeat_at`, NOT per-pod WsBridge). Both the
@@ -152,6 +117,10 @@ export async function listControlledMachines(
   canExecute: boolean;
   /** Browser-only live role hint; absent on legacy peers and daemon DTOs. */
   canRename?: boolean;
+  /** Browser-only presence timestamps. The daemon list allowlist excludes these. */
+  boundAtMs?: number;
+  onlineSinceMs?: number;
+  lastOfflineAtMs?: number;
   execGranted: boolean;
   accessSource?: MachineAccessSource;
   remoteDesktopHostId?: string;
@@ -161,7 +130,7 @@ export async function listControlledMachines(
   hostServerId?: string;
 })[]; overLimit: boolean }> {
   const sourceFilter = options?.sourceServerId ? { excludePrivateOnSourceServerId: options.sourceServerId } : undefined;
-  const rows: ControlledRow[] = delegatedActorUserId
+  const rows = delegatedActorUserId
     ? [...(await listActorOperableMachineAccess(db, delegatedActorUserId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, options?.sourceServerId)).values()]
     : await listAccessibleControlledMachines(db, userId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, false, sourceFilter);
   // The bound is on the authenticated actual actor's fleet, not the source owner's.
@@ -195,6 +164,12 @@ export async function listControlledMachines(
     const online = r.status === 'online'
       && typeof r.last_heartbeat_at === 'number'
       && nowMs - r.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS;
+    const onlineSinceMs = online ? r.last_online_at ?? r.last_heartbeat_at : undefined;
+    const lastOfflineAtMs = online
+      ? r.last_offline_at
+      : r.status === 'online'
+        ? r.last_heartbeat_at ?? r.last_offline_at
+        : r.last_offline_at ?? r.last_heartbeat_at;
     const capabilities = validateControlledNodeCapabilities(r.controlled_capabilities);
     // Only a parseable release is echoed back: the string arrives from the node
     // itself, so this keeps arbitrary reported text out of every consumer.
@@ -292,6 +267,9 @@ export async function listControlledMachines(
       ...(capabilities.ok && capabilities.value.length > 0 ? { capabilities: capabilities.value } : {}),
       ...(canonicalMachineOs(r.os) ? { os: canonicalMachineOs(r.os) } : {}),
       ...(typeof r.last_heartbeat_at === 'number' ? { lastSeenMs: r.last_heartbeat_at } : {}),
+      ...(typeof r.created_at === 'number' && Number.isFinite(r.created_at) ? { boundAtMs: r.created_at } : {}),
+      ...(typeof onlineSinceMs === 'number' && Number.isFinite(onlineSinceMs) ? { onlineSinceMs } : {}),
+      ...(typeof lastOfflineAtMs === 'number' && Number.isFinite(lastOfflineAtMs) ? { lastOfflineAtMs } : {}),
       ...(daemonVersion ? { daemonVersion } : {}),
       // The comparison stays here: only the Server knows its release target,
       // and a browser must not have to guess what "current" means.

@@ -6643,6 +6643,27 @@ html.native-ios-mac .chat-dl-btn {
   min-width: 0;
   margin-top: 6px;
 }
+.controlled-nodes-machine-presence {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
+  margin: 8px 0 0;
+  min-width: 0;
+}
+.controlled-nodes-machine-presence > div { min-width: 0; }
+.controlled-nodes-machine-presence dt {
+  color: #94a3b8;
+  font-size: 10px;
+  line-height: 1.35;
+}
+.controlled-nodes-machine-presence dd {
+  margin: 1px 0 0;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .controlled-nodes-machine-meta code {
   overflow: hidden;
   padding: 2px 6px;

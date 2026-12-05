@@ -45,7 +45,8 @@ import {
 } from '@shared/remote-desktop-platform.js';
 
 const translate = (key: string, options?: Record<string, string>) =>
-  key === 'controlled_nodes.artifact_meta' && options?.detail ? options.detail : key;
+  key === 'controlled_nodes.artifact_meta' && options?.detail ? options.detail
+    : key.startsWith('controlled_nodes.presence_') && options?.value ? `${key}:${options.value}` : key;
 const testI18n = { language: 'en', changeLanguage: vi.fn() };
 vi.mock('react-i18next', () => ({
   // Keep these references stable across renders. A new `t` function on every
@@ -866,6 +867,57 @@ describe('ControlledNodesPanel (12.3)', () => {
     fireEvent.click(toggle!);
     await waitFor(() => expect(setMachineExecEnabled).toHaveBeenCalledWith('srv1', true));
     expect(refetch).toHaveBeenCalled();
+  });
+
+  it('renders bound time and mutually exclusive active durations, including missing and future timestamps', async () => {
+    vi.useFakeTimers();
+    const now = Date.UTC(2026, 11, 5, 4);
+    vi.setSystemTime(now);
+    try {
+      const bound = now - 3 * 86400_000;
+      const priorOffline = now - 2 * 86400_000;
+      machines = [
+        machine({ serverId: 'online', displayName: 'Online node', boundAtMs: bound, onlineSinceMs: now - 59_000, lastOfflineAtMs: priorOffline }),
+        machine({ serverId: 'offline', displayName: 'Offline node', online: false, boundAtMs: bound, lastOfflineAtMs: now - 3660_000 }),
+        machine({ serverId: 'first', displayName: 'First connection', boundAtMs: bound, onlineSinceMs: now + 50_000 }),
+        machine({ serverId: 'never', displayName: 'Never connected', online: false, boundAtMs: bound }),
+      ];
+      const rendered = render(<ControlledNodesPanel />);
+      const values = () => [...rendered.container.querySelectorAll('.controlled-nodes-machine-presence')].map(row =>
+        [...row.querySelectorAll('dd')].map(dd => dd.textContent),
+      );
+      const formatter = new Intl.DateTimeFormat('en', { dateStyle: 'short', timeStyle: 'short' });
+      const expectedDate = formatter.format(bound);
+      expect(values()).toEqual([
+        [expectedDate, 'controlled_nodes.presence_less_minute', formatter.format(priorOffline), '—'],
+        [expectedDate, '—', formatter.format(now - 3660_000), 'controlled_nodes.presence_hours:1 controlled_nodes.presence_minutes:1'],
+        [expectedDate, 'controlled_nodes.presence_less_minute', '—', '—'],
+        [expectedDate, '—', '—', '—'],
+      ]);
+      expect([...rendered.container.querySelectorAll('.controlled-nodes-machine-presence dt')].slice(0, 4).map(dt => dt.textContent)).toEqual([
+        'controlled_nodes.bound_time', 'controlled_nodes.online_duration', 'controlled_nodes.last_offline_time', 'controlled_nodes.offline_duration',
+      ]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(values()[0][1]).toBe('controlled_nodes.presence_minutes:1');
+      fireEvent.click(rendered.container.querySelector('[data-testid="controlled-nodes-tab-install"]')!);
+      expect(values()).toEqual([]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      fireEvent.click(rendered.container.querySelector('[data-testid="controlled-nodes-tab-machines"]')!);
+      expect(values()[0][1]).toBe('controlled_nodes.presence_minutes:3');
+      rendered.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('formats compact presence duration boundaries without negative or invalid values', async () => {
+    const { formatPresenceDuration } = await import('../src/components/ControlledNodesPanel.js');
+    expect(formatPresenceDuration(-10, translate)).toBe('controlled_nodes.presence_less_minute');
+    expect(formatPresenceDuration(0, translate)).toBe('controlled_nodes.presence_less_minute');
+    expect(formatPresenceDuration(60_000, translate)).toBe('controlled_nodes.presence_minutes:1');
+    expect(formatPresenceDuration(7200_000, translate)).toBe('controlled_nodes.presence_hours:2');
+    expect(formatPresenceDuration(25 * 3600_000, translate)).toBe('controlled_nodes.presence_days:1 controlled_nodes.presence_hours:1');
+    expect(formatPresenceDuration(NaN, translate)).toBe('—');
   });
 
   it('keeps only Remote Desktop and one menu trigger visible on a mobile owner card', async () => {

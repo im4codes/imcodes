@@ -8,7 +8,8 @@ import logger from '../util/logger.js';
 const HEARTBEAT_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 export async function healthCheckCron(env: Env): Promise<void> {
-  const cutoff = Date.now() - HEARTBEAT_TIMEOUT_MS;
+  const now = Date.now();
+  const cutoff = now - HEARTBEAT_TIMEOUT_MS;
 
   const staleServers = await env.DB.query<{ id: string; name: string; user_id: string; last_heartbeat_at: number | null }>(
     "SELECT id, name, user_id, last_heartbeat_at FROM servers WHERE status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $1)",
@@ -18,8 +19,8 @@ export async function healthCheckCron(env: Env): Promise<void> {
   let markedOffline = 0;
   for (const server of staleServers) {
     const result = await env.DB.execute(
-      "UPDATE servers SET status = 'offline' WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
-      [server.id, cutoff],
+      "UPDATE servers SET status = 'offline', last_offline_at = COALESCE(last_heartbeat_at, $3) WHERE id = $1 AND status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < $2)",
+      [server.id, cutoff, now],
     );
     const changes = (result as { changes?: number } | undefined)?.changes ?? 1;
     if (changes <= 0) continue;

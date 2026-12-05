@@ -95,6 +95,9 @@ export interface MachineListItem {
   os?: string;
   online: boolean;
   lastSeenMs?: number;
+  boundAtMs?: number;
+  onlineSinceMs?: number;
+  lastOfflineAtMs?: number;
   execEnabled: boolean;
   accessRole?: MachineAccessRole;
   /** Browser-only label management. Legacy absence never grants a non-owner authority. */
@@ -398,6 +401,12 @@ function normalizeMachine(raw: unknown): MachineListItem | null {
     ...(typeof raw.lastSeenMs === 'number' && Number.isFinite(raw.lastSeenMs) && raw.lastSeenMs >= 0
       ? { lastSeenMs: raw.lastSeenMs }
       : {}),
+    ...(typeof raw.boundAtMs === 'number' && Number.isFinite(raw.boundAtMs) && raw.boundAtMs >= 0
+      ? { boundAtMs: raw.boundAtMs } : {}),
+    ...(raw.online === true && typeof raw.onlineSinceMs === 'number' && Number.isFinite(raw.onlineSinceMs) && raw.onlineSinceMs >= 0
+      ? { onlineSinceMs: raw.onlineSinceMs } : {}),
+    ...(typeof raw.lastOfflineAtMs === 'number' && Number.isFinite(raw.lastOfflineAtMs) && raw.lastOfflineAtMs >= 0
+      ? { lastOfflineAtMs: raw.lastOfflineAtMs } : {}),
     execEnabled: raw.execEnabled === true,
     // Old Servers return owned machines only and omit this field. A present but
     // malformed role fails closed in the UI; Server-side action checks remain

@@ -167,6 +167,8 @@ function makeStatefulServersDb(options: {
     name: string;
     status: string;
     last_heartbeat_at: number | null;
+    last_online_at: number | null;
+    last_offline_at: number | null;
     connected_providers: Record<string, boolean>;
     auditLogs: number;
   };
@@ -184,6 +186,8 @@ function makeStatefulServersDb(options: {
     name: 'srv-node',
     status: 'offline' as string,
     last_heartbeat_at: null as number | null,
+    last_online_at: null as number | null,
+    last_offline_at: null as number | null,
     connected_providers: {} as Record<string, boolean>,
     auditLogs: 0,
   };
@@ -219,15 +223,22 @@ function makeStatefulServersDb(options: {
         ) {
           return { changes: 0 };
         }
+        if (sql.includes('last_online_at = CASE') && (
+          row.status !== 'online' || row.last_online_at === null
+          || row.last_heartbeat_at === null || row.last_heartbeat_at <= Number(params[6])
+        )) row.last_online_at = incomingHb;
         row.last_heartbeat_at = incomingHb;
         row.status = String(params[1]);
         return { changes: 1 };
       }
-      if (sql.includes('UPDATE servers SET status = $1 WHERE id = $2')) {
+      if (sql.includes('UPDATE servers SET status = $1')) {
+        if (params[0] === 'offline' && row.status === 'online' && sql.includes('last_offline_at = CASE')) {
+          row.last_offline_at = Number(params[2]);
+        }
         row.status = String(params[0]);
         return { changes: 1 };
       }
-      if (sql.includes("UPDATE servers SET status = 'offline' WHERE id = $1")) {
+      if (sql.includes("UPDATE servers SET status = 'offline'")) {
         if (options.onCronOfflineExecute) {
           await options.onCronOfflineExecute();
         }
@@ -237,6 +248,7 @@ function makeStatefulServersDb(options: {
             return { changes: 0 };
           }
         }
+        if (sql.includes('last_offline_at = COALESCE')) row.last_offline_at = row.last_heartbeat_at ?? Number(params[2]);
         row.status = 'offline';
         return { changes: 1 };
       }
@@ -930,6 +942,8 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     // Pod A's 1012 rebalance close & delayed heartbeat must NOT overwrite Pod B's online status, fresher heartbeat, or providers.
     expect(dbA.row.status).toBe('online');
     expect(dbA.row.last_heartbeat_at).toBe(7_050);
+    expect(dbA.row.last_online_at).toBe(7_050);
+    expect(dbA.row.last_offline_at).toBeNull();
     expect(dbA.row.connected_providers).toEqual({ 'claude-code': true });
     expect(notifySpy.mock.calls.some(([, sid, online]) => sid === serverId && online === false)).toBe(false);
 
@@ -962,6 +976,8 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     expect(dbA.row.last_heartbeat_at).toBe(620_000);
     expect(dbA.row.connected_providers).toEqual({ 'claude-code': true });
     expect(dbA.row.auditLogs).toBe(0);
+    expect(dbA.row.last_online_at).toBe(620_000);
+    expect(dbA.row.last_offline_at).toBeNull();
 
     // 5. Un-reconnected 1012 close: if a server closed via 1012 never reconnects anywhere,
     // healthCheckCron marks it offline once its heartbeat expires (> 10 minutes) and writes 1 audit record.
@@ -969,11 +985,14 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     expect(bridgeCronB.rebalanceDaemonConnection(5_000, 'pod-c', nowMs)).toBe(true);
     await flushAsync();
     expect(dbA.row.status).toBe('online'); // not prematurely marked offline by rebalance close
+    expect(dbA.row.last_online_at).toBe(620_000);
+    expect(dbA.row.last_offline_at).toBeNull();
 
     nowMs += 10 * 60 * 1000 + 1; // past HEARTBEAT_TIMEOUT_MS (10 minutes)
     await healthCheckCron({ DB: dbB } as unknown as Env);
     expect(dbA.row.status).toBe('offline');
     expect(dbA.row.auditLogs).toBe(1);
+    expect(dbA.row.last_offline_at).toBe(620_000);
 
     // 5. Normal non-rebalance socket close still marks status offline, clears providers, and emits global offline notify immediately.
     WsBridge.getAll().delete(serverId);
@@ -992,6 +1011,7 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     await flushAsync();
     expect(bridgeC.isDaemonConnected()).toBe(false);
     expect(dbA.row.status).toBe('offline');
+    expect(dbA.row.last_offline_at).toBe(nowMs);
     expect(dbA.row.connected_providers).toEqual({});
     expect(notifySpy.mock.calls.some(([, sid, online]) => sid === serverId && online === false)).toBe(true);
   });

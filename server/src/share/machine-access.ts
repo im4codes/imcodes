@@ -25,6 +25,9 @@ export interface ControlledMachineAccessRow {
   display_name: string | null;
   status: string | null;
   last_heartbeat_at: number | null;
+  created_at: number;
+  last_online_at: number | null;
+  last_offline_at: number | null;
   exec_enabled: boolean;
   os: string | null;
   arch: string | null;
@@ -156,7 +159,7 @@ function buildControlledMachineAccessSelect(options?: {
     : machineGroupMembershipSql('$1', true);
   return `
   SELECT s.id, s.user_id, s.node_id, s.ref_name, s.display_name, s.status, s.node_role, s.host_server_id,
-         s.last_heartbeat_at, s.exec_enabled, s.os, s.arch, s.abi_profile, s.daemon_version, s.revoked_at,
+         s.last_heartbeat_at, s.created_at, s.last_online_at, s.last_offline_at, s.exec_enabled, s.os, s.arch, s.abi_profile, s.daemon_version, s.revoked_at,
          s.auto_unlock_configured, s.controlled_capabilities,
          s.controlled_upgrade_status, s.controlled_upgrade_target_version, s.controlled_upgrade_reason,
          s.controlled_worker_refresh_attempt_id, s.controlled_worker_refresh_phase,

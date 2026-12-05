@@ -346,10 +346,17 @@ describe('controlled-node version reporting', () => {
       [controlledId, JSON.stringify([REMOTE_DESKTOP_CAPABILITY])],
     );
 
+    const now = Date.now();
+    const heartbeat = now - 1000;
+    await db.execute("UPDATE servers SET status = 'online', last_heartbeat_at = $2, last_online_at = $3, last_offline_at = $4 WHERE id = $1", [controlledId, heartbeat, heartbeat - 1000, heartbeat - 2000]);
+
     const browser = await (await app.request('/api/machines', { headers: webAuth(ownerId) })).json() as {
       machines: { serverId: string; remoteDesktopHostId?: string }[];
     };
     const browserMachine = browser.machines.find((machine) => machine.serverId === controlledId);
+    expect(browserMachine).toMatchObject({
+      boundAtMs: expect.any(Number), onlineSinceMs: heartbeat - 1000, lastOfflineAtMs: heartbeat - 2000,
+    });
     expect(browserMachine?.remoteDesktopHostId).toMatch(/^[0-9a-f-]{36}$/);
     expect(await db.queryOne<{ public_id: string }>(
       `SELECT public_id FROM remote_desktop_public_ids
@@ -362,6 +369,11 @@ describe('controlled-node version reporting', () => {
     })).json() as { machines: Record<string, unknown>[] };
     expect(daemon.machines.find((machine) => machine.serverId === controlledId))
       .not.toHaveProperty('remoteDesktopHostId');
+    const daemonMachine = daemon.machines.find((machine) => machine.serverId === controlledId);
+    expect(daemonMachine).toBeDefined();
+    for (const key of ['boundAtMs', 'onlineSinceMs', 'lastOfflineAtMs']) {
+      expect(daemonMachine).not.toHaveProperty(key);
+    }
   });
 
   it('shows a parseable node version to browsers, flags stale ones, and hides both from daemons', async () => {

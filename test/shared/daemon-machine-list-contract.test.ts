@@ -39,6 +39,9 @@ describe('daemon machine-list contract', () => {
       teamNames: ['Group One'],
       capabilities: ['x'],
       remoteDesktopHostId: 'rd',
+      boundAtMs: 100,
+      onlineSinceMs: 200,
+      lastOfflineAtMs: 150,
       someFutureFieldNobodyHasWrittenYet: 'boom',
     });
     expect(Object.keys(picked).sort()).toEqual([

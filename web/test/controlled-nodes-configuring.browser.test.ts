@@ -82,7 +82,7 @@ describe('ControlledNodesPanel narrow mobile Chromium visibility while configuri
                 }
                 export function useTranslation() {
                   return {
-                    t: (k) => lookup(en, k),
+                    t: (k, options) => Object.entries(options ?? {}).reduce((text, [key, value]) => text.replaceAll('{{' + key + '}}', String(value)), lookup(en, k)),
                     i18n: { language: 'en' },
                   };
                 }
@@ -155,7 +155,9 @@ describe('ControlledNodesPanel narrow mobile Chromium visibility while configuri
         accessRole: 'owner',
         daemonVersion: '2026.8.4000-dev.1',
         capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
-        createdAt: 1,
+        boundAtMs: Date.now() - 86_400_000,
+        onlineSinceMs: Date.now() - 3_660_000,
+        lastOfflineAtMs: Date.now() - 7_200_000,
         lastSeenAt: 1,
       };
 
@@ -218,6 +220,25 @@ describe('ControlledNodesPanel narrow mobile Chromium visibility while configuri
           expect(box.x).toBeGreaterThanOrEqual(bounds!.x);
           expect(box.x + box.width).toBeLessThanOrEqual(bounds!.x + bounds!.width);
         }
+      }
+      const presence = page.locator('.controlled-nodes-machine-presence');
+      expect(await presence.locator('dt').allTextContents()).toEqual([
+        'Bound time', 'Online duration', 'Last offline time', 'Offline duration',
+      ]);
+      expect(await presence.locator('dd').nth(3).textContent()).toBe('—');
+      expect(await presence.locator('dd').nth(1).textContent()).toMatch(/^1 hr 1 min$/);
+      for (const width of [360, 390, 480, 1280]) {
+        await page.setViewportSize({ width, height: 667 });
+        const row = await presence.evaluate((el) => {
+          const bounds = el.getBoundingClientRect();
+          const card = el.closest('.controlled-nodes-machine-info')!.getBoundingClientRect();
+          return {
+            insideCard: bounds.left >= card.left && bounds.right <= card.right,
+            noOverflow: el.scrollWidth <= el.clientWidth,
+            metricsFit: [...el.querySelectorAll('dd,dt')].every(metric => metric.scrollWidth <= metric.clientWidth),
+          };
+        });
+        expect(row).toEqual({ insideCard: true, noOverflow: true, metricsFit: true });
       }
     } finally {
       await browser.close();

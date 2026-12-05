@@ -123,6 +123,34 @@ function formatExpiryTime(expiresAt: number, locale: string): string {
   }
 }
 
+const PRESENCE_DURATION_REFRESH_MS = 30_000;
+
+export function formatPresenceDuration(
+  ms: number,
+  t: (key: string, opts?: Record<string, string>) => string,
+): string {
+  if (!Number.isFinite(ms)) return '—';
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  if (minutes === 0) return t('controlled_nodes.presence_less_minute');
+  const days = Math.floor(minutes / (24 * 60));
+  const hours = Math.floor(minutes / 60) % 24;
+  if (days > 0) {
+    const dayText = t('controlled_nodes.presence_days', { value: String(days) });
+    return hours > 0 ? `${dayText} ${t('controlled_nodes.presence_hours', { value: String(hours) })}` : dayText;
+  }
+  if (hours > 0) {
+    const hourText = t('controlled_nodes.presence_hours', { value: String(hours) });
+    const remainder = minutes % 60;
+    return remainder > 0 ? `${hourText} ${t('controlled_nodes.presence_minutes', { value: String(remainder) })}` : hourText;
+  }
+  return t('controlled_nodes.presence_minutes', { value: String(minutes) });
+}
+
+function formatPresenceTimestamp(value: number | undefined, formatter: Intl.DateTimeFormat): string {
+  if (value === undefined || !Number.isFinite(new Date(value).getTime())) return '—';
+  return formatter.format(value);
+}
+
 function artifactMetaLine(
   artifact: ControlledNodeArtifactMetadata | undefined,
   t: (key: string, opts?: Record<string, string>) => string,
@@ -207,6 +235,28 @@ export function ControlledNodesPanel({
   // reach, the groups you share them through, and how to add a new one. Three
   // separate tasks, so three tabs.
   const [tab, setTab] = useState<ControlledNodesInitialTab>(() => initialTab ?? 'machines');
+  const [presenceNow, setPresenceNow] = useState(() => Date.now());
+  const presenceDateFormatter = useMemo(() => {
+    const options: Intl.DateTimeFormatOptions = { dateStyle: 'short', timeStyle: 'short' };
+    try {
+      return new Intl.DateTimeFormat(i18n.language, options);
+    } catch {
+      return new Intl.DateTimeFormat(undefined, options);
+    }
+  }, [i18n.language]);
+  useEffect(() => {
+    if (tab !== 'machines') return;
+    const updateWhenVisible = () => {
+      if (document.visibilityState === 'visible') setPresenceNow(Date.now());
+    };
+    updateWhenVisible();
+    const timer = window.setInterval(updateWhenVisible, PRESENCE_DURATION_REFRESH_MS);
+    document.addEventListener('visibilitychange', updateWhenVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', updateWhenVisible);
+    };
+  }, [tab]);
   const initialTabSyncRef = useRef<{ tab: ControlledNodesInitialTab | undefined; nonce: number | undefined }>({
     tab: initialTab,
     nonce: initialTabNonce,
@@ -1684,6 +1734,26 @@ export function ControlledNodesPanel({
                     >{t('remote_desktop.configuring')}</span>
                   )}
                 </div>
+                <dl class="controlled-nodes-machine-presence">
+                  <div>
+                    <dt>{t('controlled_nodes.bound_time')}</dt>
+                    <dd>{formatPresenceTimestamp(m.boundAtMs, presenceDateFormatter)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('controlled_nodes.online_duration')}</dt>
+                    <dd>{m.online && m.onlineSinceMs !== undefined
+                      ? formatPresenceDuration(presenceNow - m.onlineSinceMs, t) : '—'}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('controlled_nodes.last_offline_time')}</dt>
+                    <dd>{formatPresenceTimestamp(m.lastOfflineAtMs, presenceDateFormatter)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('controlled_nodes.offline_duration')}</dt>
+                    <dd>{!m.online && m.lastOfflineAtMs !== undefined
+                      ? formatPresenceDuration(presenceNow - m.lastOfflineAtMs, t) : '—'}</dd>
+                  </div>
+                </dl>
                 <RemoteDesktopReadiness capabilities={m.capabilities} compact />
               </div>
               <div class={`controlled-nodes-machine-actions ${mobileActions ? `is-mobile is-${machineAccessRole(m)}` : `is-desktop is-${machineAccessRole(m)}`}`}>
