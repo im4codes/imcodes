@@ -268,9 +268,15 @@ export function probeHookPort(port: number, timeoutMs = 250): Promise<boolean> {
   });
 }
 
+export const DEFAULT_HOOK_IDENTITY_TIMEOUT_MS = 3_000;
+export const DEFAULT_HOOK_IDENTITY_RETRY_DELAYS_MS: readonly number[] = [250, 500];
+
 /** Ask the listener who it is. Returns null when nothing answers or the answer
  *  is not a valid identity payload (e.g. an older daemon without the route). */
-export function fetchHookIdentity(port: number, timeoutMs = 1000): Promise<HookIdentityResponse | null> {
+export function fetchHookIdentity(
+  port: number,
+  timeoutMs = DEFAULT_HOOK_IDENTITY_TIMEOUT_MS,
+): Promise<HookIdentityResponse | null> {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (value: HookIdentityResponse | null): void => {
@@ -1102,9 +1108,13 @@ export interface ResolveHookPortDeps {
   readState?: (home: string) => HookAuthorityState;
   /** forwarded to `readHookAuthorityState` when `readState` is not overridden */
   readFile?: (path: string) => AuthorityFileRead;
-  fetchIdentity?: (port: number) => Promise<HookIdentityResponse | null>;
+  fetchIdentity?: (port: number, timeoutMs?: number) => Promise<HookIdentityResponse | null>;
   probeListener?: (port: number) => Promise<boolean>;
   probeLiveness?: (pid: number) => ProcessLiveness;
+  /** Timeout per `/hook-identity` probe when using default `fetchHookIdentity`. */
+  identityTimeoutMs?: number;
+  /** Bounded backoff delays (ms) between retries when `/hook-identity` returns null while owner PID remains authoritative. */
+  retryDelaysMs?: readonly number[];
 }
 
 /**
@@ -1122,7 +1132,10 @@ export async function resolveHookAuthority(
   const home = deps.home ?? imcodesHomeDir();
   const readState = deps.readState
     ?? ((target: string) => readHookAuthorityState(target, deps.readFile ? { readFile: deps.readFile } : {}));
-  const fetchIdentity = deps.fetchIdentity ?? ((port: number) => fetchHookIdentity(port));
+  const identityTimeoutMs = deps.identityTimeoutMs ?? DEFAULT_HOOK_IDENTITY_TIMEOUT_MS;
+  const fetchIdentity = deps.fetchIdentity ?? ((port: number) => fetchHookIdentity(port, identityTimeoutMs));
+  const retryDelaysMs = deps.retryDelaysMs
+    ?? (deps.fetchIdentity ? [0, 0] : DEFAULT_HOOK_IDENTITY_RETRY_DELAYS_MS);
   const probeListener = deps.probeListener ?? ((port: number) => probeHookPort(port));
   const probeLiveness = deps.probeLiveness ?? probeProcessLiveness;
 
@@ -1167,35 +1180,44 @@ export async function resolveHookAuthority(
   }
 
   const { record } = state;
-  const identity = await fetchIdentity(record.port);
-  if (identity && sameHookAuthorityOwner(identity, record)) {
-    if (identity.port !== record.port) {
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    const identity = await fetchIdentity(record.port);
+    if (identity && sameHookAuthorityOwner(identity, record)) {
+      if (identity.port !== record.port) {
+        return {
+          ok: false,
+          reason: HOOK_AUTHORITY_ERROR.staleHookAuthority,
+          detail: `owner reports port ${identity.port}, record says ${record.port}`,
+        };
+      }
+      return { ok: true, port: record.port, owner: { pid: record.pid, startToken: record.startToken } };
+    }
+
+    if (identity) {
       return {
         ok: false,
         reason: HOOK_AUTHORITY_ERROR.staleHookAuthority,
-        detail: `owner reports port ${identity.port}, record says ${record.port}`,
+        detail: `port ${record.port} is owned by pid ${identity.pid}, record says pid ${record.pid}`,
       };
     }
-    return { ok: true, port: record.port, owner: { pid: record.pid, startToken: record.startToken } };
-  }
 
-  if (identity) {
-    return {
-      ok: false,
-      reason: HOOK_AUTHORITY_ERROR.staleHookAuthority,
-      detail: `port ${record.port} is owned by pid ${identity.pid}, record says pid ${record.pid}`,
-    };
-  }
+    // Nobody answered the identity route. If the recorded owner is provably gone
+    // the record is stale — never wait or retry; if it is (or may be) alive,
+    // retry boundedly across transient daemon event-loop stalls before failing closed.
+    if (!ownerRemainsAuthoritative(record, probeLiveness(record.pid))) {
+      return {
+        ok: false,
+        reason: HOOK_AUTHORITY_ERROR.staleHookAuthority,
+        detail: `recorded owner pid ${record.pid} is gone`,
+      };
+    }
 
-  // Nobody answered the identity route. If the recorded owner is provably gone
-  // the record is stale; if it is (or may be) alive, the endpoint is merely
-  // unavailable right now — never invalidate a live daemon's record.
-  if (!ownerRemainsAuthoritative(record, probeLiveness(record.pid))) {
-    return {
-      ok: false,
-      reason: HOOK_AUTHORITY_ERROR.staleHookAuthority,
-      detail: `recorded owner pid ${record.pid} is gone`,
-    };
+    if (attempt < retryDelaysMs.length) {
+      const delayMs = Math.max(0, retryDelaysMs[attempt] ?? 0);
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
   }
   return {
     ok: false,

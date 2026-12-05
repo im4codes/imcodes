@@ -71,7 +71,21 @@ export async function resolveDaemonServerAuthHeaders(
   return daemonServerAuthHeaders({ ...credentials, sharedMachineAuthority }, options.extraHeaders);
 }
 
-export async function postHookSend(
+export const SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS = 10_000;
+export const DEFAULT_TRANSIENT_HOOK_RETRY_DELAYS_MS: readonly number[] = [250, 500];
+
+const TRANSIENT_HOOK_ERROR_CODES = new Set(['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'EPIPE']);
+
+function isTransientHookTransportError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err instanceof HookRateLimitError) return false;
+  if (typeof (err as { statusCode?: unknown }).statusCode === 'number') return false;
+  if (err.message.startsWith('hook request timed out after ')) return true;
+  const code = (err as NodeJS.ErrnoException).code;
+  return typeof code === 'string' && TRANSIENT_HOOK_ERROR_CODES.has(code);
+}
+
+function postHookSendOnce(
   port: number,
   body: Record<string, unknown>,
   hookPath = '/send',
@@ -83,6 +97,7 @@ export async function postHookSend(
   const data = JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = http.request({
+      agent: false,
       hostname: '127.0.0.1',
       port,
       path: hookPath,
@@ -137,6 +152,36 @@ export async function postHookSend(
     req.write(data);
     req.end();
   });
+}
+
+export async function postHookSend(
+  port: number,
+  body: Record<string, unknown>,
+  hookPath = '/send',
+  senderSessionName?: string,
+  timeoutMs?: number,
+  acceptStructuredError = false,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { retryDelaysMs?: readonly number[]; retryTransientTransport?: boolean },
+): Promise<Record<string, unknown>> {
+  const retryDelaysMs = options?.retryDelaysMs
+    ?? (options?.retryTransientTransport || hookPath === SHARED_MACHINE_AUTHORITY_HOOK_PATH
+      ? DEFAULT_TRANSIENT_HOOK_RETRY_DELAYS_MS
+      : []);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await postHookSendOnce(port, body, hookPath, senderSessionName, timeoutMs, acceptStructuredError, env);
+    } catch (err) {
+      if (attempt >= retryDelaysMs.length || !isTransientHookTransportError(err)) {
+        throw err;
+      }
+      const rawDelay = Math.max(0, retryDelaysMs[attempt] ?? 0);
+      const delayMs = timeoutMs && timeoutMs > 0 ? Math.min(rawDelay, timeoutMs) : rawDelay;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
 }
 
 async function readSessionRecordForHome(
@@ -324,7 +369,7 @@ function resolveSessionAuthorityPostHook(
     resourceOwner: effectiveOwner,
     callerSessionName: callerName,
     hookPath: SHARED_MACHINE_AUTHORITY_HOOK_PATH,
-    timeoutMs: 2_000,
+    timeoutMs: SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
     staleRuntimeError: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
     rejectStopped: true,
     env,

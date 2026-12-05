@@ -739,4 +739,71 @@ describe('hook endpoint authority against a real listener', () => {
     expect(hookPortFilePath(home)).not.toBe(hookPortFilePath());
     expect(hookAuthoritySidecarPath(home)).not.toBe(hookAuthoritySidecarPath());
   });
+
+  it('survives >1s event-loop stalls via increased default timeout and recovers from transient /hook-identity timeouts over real HTTP', async () => {
+    const home = tempHome();
+    const owner = currentDaemonProcessIdentity();
+    let requestCount = 0;
+    const slowServer = http.createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== HOOK_IDENTITY_HOOK_PATH) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      requestCount += 1;
+      const attempt = requestCount;
+      const delayMs = attempt <= 2 ? 250 : 10;
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        const addr = slowServer.address();
+        const port = addr && typeof addr !== 'string' ? addr.port : 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: 1, port, pid: owner.pid, startToken: owner.startToken }));
+      }, delayMs);
+    });
+    servers.push(slowServer);
+    await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
+    const addr = slowServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+    const published = await publishHookAuthority(addr.port, {
+      home,
+      owner,
+      allowGlobalWriteInTests: true,
+    });
+    expect(published.published).toBe(true);
+
+    // 1. Short per-probe timeout fails twice cleanly at 100ms, recovers on 3rd attempt via built-in retry
+    const recovered = await resolveHookAuthority({
+      home,
+      identityTimeoutMs: 100,
+      retryDelaysMs: [10, 10],
+    });
+    expect(recovered).toMatchObject({ ok: true, port: addr.port });
+    expect(requestCount).toBe(3);
+
+    // 2. A >1s stall (1.2s) succeeds on the FIRST attempt using the new 3000ms default timeout!
+    requestCount = 0;
+    const slowOnceServer = http.createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== HOOK_IDENTITY_HOOK_PATH) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      requestCount += 1;
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: 1, port: addr2.port, pid: owner.pid, startToken: owner.startToken }));
+      }, 1_200);
+    });
+    servers.push(slowOnceServer);
+    const slowHome = tempHome();
+    await new Promise<void>((resolve) => slowOnceServer.listen(0, '127.0.0.1', resolve));
+    const addr2 = slowOnceServer.address();
+    if (!addr2 || typeof addr2 === 'string') throw new Error('expected TCP port');
+    await publishHookAuthority(addr2.port, { home: slowHome, owner, allowGlobalWriteInTests: true });
+    const firstTryOk = await resolveHookAuthority({ home: slowHome });
+    expect(firstTryOk).toMatchObject({ ok: true, port: addr2.port });
+    expect(requestCount).toBe(1);
+  });
 });

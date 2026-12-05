@@ -19,6 +19,7 @@ import {
   createSessionCronAuthorityLoader,
   createSessionSharedMachineAuthorityLoader,
   createSessionTurnAuthorityStateLoader,
+  SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
   postHookSend,
   sharedMachineAuthorityFromHookResponse,
 } from './shared-machine-authority.js';
@@ -702,7 +703,7 @@ export function mergeDefaultToolDeps(
       callerSessionName: caller.sessionName,
       requireHookPort,
       hookPath: SHARED_MACHINE_AUTHORITY_HOOK_PATH,
-      timeoutMs: 2_000,
+      timeoutMs: SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
       staleRuntimeError: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
       rejectStopped: true,
       env: initialBridgeEnv,

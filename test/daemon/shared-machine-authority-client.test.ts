@@ -1,10 +1,22 @@
+import http from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import { execRemote } from '../../src/daemon/machine-exec-client.js';
 import { computerUseCall } from '../../src/daemon/computer-use-client.js';
 import { encodeMachineExecHttpEnvelope } from '../../shared/remote-exec.js';
 import { encodeComputerUseHttpEnvelope } from '../../shared/computer-use.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from '../../src/daemon/shared-machine-authority.js';
+import {
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+} from '../../shared/shared-machine-authority.js';
+import { HOOK_AUTHORITY_ERROR } from '../../shared/hook-authority.js';
+import { HookAuthorityUnavailableError } from '../../src/daemon/hook-port.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
+  createSessionSharedMachineAuthorityLoader,
+  postHookSend,
+  resolveDaemonServerAuthHeaders,
+} from '../../src/daemon/shared-machine-authority.js';
 
 describe('resolve daemon server auth headers', () => {
   const credentials = { serverId: 'bound-server', token: 'daemon-token' };
@@ -76,5 +88,138 @@ describe('daemon shared machine authority clients', () => {
     });
     expect(fetchImpl.mock.calls[0]![1]!.headers)
       .toMatchObject({ [SHARED_MACHINE_AUTHORITY_HEADER]: 'signed-authority' });
+  });
+
+  it('tolerates >2s /shared-machine-authority stalls, retries transient timeouts safely, and keeps 403/409/unavailable fail-closed', async () => {
+    expect(SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS).toBeGreaterThanOrEqual(10_000);
+
+    // 1. A >2s stall (2.3s) finishes cleanly without timing out under the relaxed 10s budget
+    const slowAuthorityServer = http.createServer((req, res) => {
+      if (req.method !== 'POST' || req.url !== SHARED_MACHINE_AUTHORITY_HOOK_PATH) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, required: true, authority: 'sma.after-stall' }));
+      }, 2_300);
+    });
+    await new Promise<void>((resolve) => slowAuthorityServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = slowAuthorityServer.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected port');
+      const load = createSessionSharedMachineAuthorityLoader({
+        callerSessionName: 'deck_sub_worker',
+        resourceOwner: { sessionName: 'deck_sub_worker', sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        requireHookPort: async () => addr.port,
+      });
+      await expect(load()).resolves.toBe('sma.after-stall');
+    } finally {
+      await new Promise<void>((resolve, reject) => slowAuthorityServer.close((e) => (e ? reject(e) : resolve())));
+    }
+
+    // 2. Short-timeout transient retry recovers on /shared-machine-authority, NEVER retries HTTP 403/409,
+    // and NEVER retries non-idempotent /send requests
+    let mode: 'timeout_then_ok' | 'http_403' | 'http_409' | 'slow_send' = 'timeout_then_ok';
+    let hits = 0;
+    const retryServer = http.createServer((req, res) => {
+      hits += 1;
+      if (mode === 'timeout_then_ok') {
+        const current = hits;
+        setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, required: true, authority: `sma.attempt.${current}` }));
+        }, current === 1 ? 250 : 10);
+        return;
+      }
+      if (mode === 'http_403') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'shared_machine_authority_unavailable' }));
+        return;
+      }
+      if (mode === 'http_409') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'stale_runtime' }));
+        return;
+      }
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      }, 250);
+    });
+    await new Promise<void>((resolve) => retryServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = retryServer.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected port');
+
+      hits = 0;
+      mode = 'timeout_then_ok';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        100,
+      )).resolves.toEqual({ ok: true, required: true, authority: 'sma.attempt.2' });
+      expect(hits).toBe(2);
+
+      hits = 0;
+      mode = 'http_403';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        100,
+      )).rejects.toThrow('shared_machine_authority_unavailable');
+      expect(hits).toBe(1);
+
+      hits = 0;
+      mode = 'http_409';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        100,
+      )).rejects.toThrow('stale_runtime');
+      expect(hits).toBe(1);
+
+      hits = 0;
+      mode = 'slow_send';
+      await expect(postHookSend(
+        addr.port,
+        { from: 'a', to: 'b', message: 'hi' },
+        '/send',
+        'deck_sub_worker',
+        80,
+      )).rejects.toThrow('hook request timed out after 80ms');
+      expect(hits).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => retryServer.close((e) => (e ? reject(e) : resolve())));
+    }
+
+    // 3. HookAuthorityUnavailableError preserves daemon_hook_unavailable cause and never degrades to null
+    const hookErr = new HookAuthorityUnavailableError(
+      HOOK_AUTHORITY_ERROR.hookUnavailable,
+      SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+      'recorded owner pid 13065 did not answer /hook-identity',
+    );
+    const loadUnavailable = createSessionSharedMachineAuthorityLoader({
+      callerSessionName: 'deck_sub_worker',
+      resourceOwner: { sessionName: 'deck_sub_worker', sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+      requireHookPort: async () => { throw hookErr; },
+    });
+    await expect(resolveDaemonServerAuthHeaders(
+      { serverId: 'bound-server', token: 'daemon-token' },
+      { loadSharedMachineAuthority: loadUnavailable },
+    )).rejects.toMatchObject({
+      code: 'shared_machine_authority_unavailable',
+      cause: hookErr,
+    });
   });
 });
