@@ -51,10 +51,13 @@ import {
   CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
   getDaemonCliControlRuntimeStatus,
   isDaemonCliControlEnabled,
+  isDaemonHostShared,
+  isUnsharedHostCliBypassActive,
   refreshDaemonCliControlState,
   resetDaemonCliControlState,
   setDaemonCliControlEnabled,
 } from '../../src/daemon/cli-control-state.js';
+import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { dispatchHookSend } from '../../src/daemon/send-tool.js';
 import { clearQueues, startHookServer } from '../../src/daemon/hook-server.js';
 import { createMemoryMcpHttpHandler } from '../../src/daemon/memory-mcp-http.js';
@@ -375,5 +378,26 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
     });
     await handler.closeAll();
+  });
+
+  it('handles WS CLI_CONTROL_POLICY command sharedHost forward/backward compatibility safely', async () => {
+    const { handleWebCommand } = await import('../../src/daemon/command-handler.js');
+    const mockLink = { trySend: () => true, isConnected: () => true } as never;
+
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false, sharedHost: false }, mockLink);
+    expect(isDaemonHostShared()).toBe(false);
+    expect(isUnsharedHostCliBypassActive()).toBe(true);
+    expect(getDaemonCliControlRuntimeStatus()).toBe('disabled');
+
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false, sharedHost: true }, mockLink);
+    expect(isDaemonHostShared()).toBe(true);
+    expect(isUnsharedHostCliBypassActive()).toBe(false);
+
+    // Legacy server omitting sharedHost must default fail-closed to sharedHost=true
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false, sharedHost: false }, mockLink);
+    expect(isUnsharedHostCliBypassActive()).toBe(true);
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false }, mockLink);
+    expect(isDaemonHostShared()).toBe(true);
+    expect(isUnsharedHostCliBypassActive()).toBe(false);
   });
 });

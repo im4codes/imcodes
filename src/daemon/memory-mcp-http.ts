@@ -28,6 +28,7 @@ import { readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
   isCliControlExternalTurnBypassable,
   verifyCliControlExternalTurnBypassable,
+  type CliControlVerifyResult,
 } from './cli-control-state.js';
 import { listSessions } from '../store/session-store.js';
 import type { SessionResourceOwner } from './session-resource-registry.js';
@@ -62,7 +63,7 @@ export interface MemoryMcpHttpHandlerOptions {
   sweepIntervalMs?: number;
   maxSessions?: number;
   now?: () => number;
-  verifyCliControl?: () => Promise<boolean>;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
 }
 
 export interface MemoryMcpHttpHandler {

@@ -275,6 +275,9 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
   if (invite.kind === 'invalid') return c.json({ error: 'invalid_or_expired_invite' }, 400);
   if (invite.kind === 'handled') return c.json(invite.body, invite.status as 200);
 
+  await import('./server.js')
+    .then(({ syncTeamMachineGroupsCliControlPolicyLive }) => syncTeamMachineGroupsCliControlPolicyLive(c.env.DB, invite.team_id))
+    .catch(() => {});
   await logAudit({ userId, action: 'team.joined', details: { teamId: invite.team_id, via: 'invite' } }, c.env.DB);
   return c.json({ ok: true, teamId: invite.team_id, role: invite.role });
 });
@@ -339,6 +342,9 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
   if (invite.kind === 'invalid') return c.json({ error: 'invalid_or_expired_invite' }, 400);
   if (invite.kind === 'handled') return c.json(invite.body, invite.status as 200);
 
+  await import('./server.js')
+    .then(({ syncTeamMachineGroupsCliControlPolicyLive }) => syncTeamMachineGroupsCliControlPolicyLive(c.env.DB, teamId!))
+    .catch(() => {});
   await logAudit({ userId, action: 'team.joined', details: { teamId, via: 'invite' } }, c.env.DB);
   return c.json({ ok: true, role: invite.role });
 });
@@ -605,6 +611,9 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
   if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
 
   if (txResult.created) {
+    await import('./server.js')
+      .then(({ syncTeamMachineGroupsCliControlPolicyLive }) => syncTeamMachineGroupsCliControlPolicyLive(c.env.DB, teamId!))
+      .catch(() => {});
     await logAudit({ userId, action: 'team.member_add', details: { teamId, memberId: txResult.member.user_id, role } }, c.env.DB);
   }
   return c.json({ ok: true, member: txResult.member }, txResult.created ? 201 : 200);

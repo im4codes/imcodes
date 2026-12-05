@@ -20,6 +20,8 @@ export interface SenderParticipantTurn {
   authority: string | null;
   /** True only when resolved purely from an unconflicted external CLI (`imcodes send`) turn. */
   pureExternalCli?: boolean;
+  /** Explicitly `false` only when provenance proves zero real shared human collaborators on this turn/tree. */
+  hasHumanParticipant?: boolean;
 }
 
 export const AMBIGUOUS_PARTICIPANT_ACTOR = AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
@@ -44,6 +46,7 @@ export function readSenderParticipantTurn(senderSessionName: string | null | und
     actorUserId: resolved.actorUserId ?? AMBIGUOUS_PARTICIPANT_ACTOR,
     authority: resolved.authority,
     ...(resolved.pureExternalCli === true ? { pureExternalCli: true } : {}),
+    ...(resolved.hasHumanParticipant === false && !resolved.pureExternalCli ? { hasHumanParticipant: false } : {}),
   };
 }
 

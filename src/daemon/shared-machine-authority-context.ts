@@ -45,6 +45,10 @@ export interface TreeSessionActorBinding {
   actorUserId: string | null;
 }
 
+function bindingHasHumanParticipant(actor: TreeSessionActorBinding | undefined): boolean {
+  return Boolean(actor && actor.kind === 'participant' && actor.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER);
+}
+
 const MAX_SUPERSEDED_HASHES_PER_TREE = 64;
 
 function recordSupersededHash(set: Set<string>, tokenHash: string | null | undefined): void {
@@ -65,6 +69,7 @@ export interface TreeAuthorityState {
   actorUserId: string | null;
   authority: string | null;
   pureExternalCli?: boolean;
+  hasHumanParticipant?: boolean;
   tokenHash: string | null;
   tokenIssueSeq: number;
   linkGeneration?: number;
@@ -298,6 +303,7 @@ export interface SdkTurnOriginSummary {
   authority: string | null;
   authorityIssueSeq: number | null;
   pureExternalCli?: boolean;
+  hasHumanParticipant?: boolean;
   /**
    * Non-callable SHA-256 hashes of every valid token in `origins` that is not the active authority:
    * - when `state === 'mixed'`: all valid tokens across conflicting/unstamped entries so every one is revoked;
@@ -382,6 +388,10 @@ export function summarizeSdkTurnOrigins(origins: ReadonlyArray<SdkTurnOriginInpu
         revokeTokenHashes: allTokenHashes.filter((hash) => hash !== liveHash),
       };
     }
+    const hasHumanParticipant = origins.some(
+      (entry) => entry.sharedActor?.effectiveActorRole === 'participant'
+        && entry.sharedActor.actorUserId?.trim() !== IMCODES_EXTERNAL_CLI_SENDER,
+    );
     const pureExternalCli = !hasOwnerEntry
       && actors.length === 1
       && actors[0] === IMCODES_EXTERNAL_CLI_SENDER
@@ -395,7 +405,11 @@ export function summarizeSdkTurnOrigins(origins: ReadonlyArray<SdkTurnOriginInpu
       actorUserId: actors.length === 1 ? actors[0]! : AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
       authority: null,
       authorityIssueSeq: null,
-      ...(pureExternalCli ? { pureExternalCli: true } : {}),
+      ...(pureExternalCli
+        ? { pureExternalCli: true }
+        : !hasHumanParticipant
+          ? { hasHumanParticipant: false }
+          : {}),
       revokeTokenHashes: allTokenHashes,
     };
   }
@@ -436,6 +450,7 @@ export function bindSdkTurnOriginsAuthority(
       markActive: true,
       conflict: !summary.pureExternalCli,
       ...(summary.pureExternalCli ? { pureExternalCli: true } : {}),
+      ...(summary.pureExternalCli || summary.hasHumanParticipant === false ? { hasHumanParticipant: false } : {}),
       conflictRevokeHashes: summary.revokeTokenHashes,
     });
   }
@@ -555,6 +570,7 @@ export function bindTreeTurnAuthority(
     supersededHashes?: ReadonlyArray<string>;
     issueSeq?: number;
     pureExternalCli?: boolean;
+    hasHumanParticipant?: boolean;
   } = {},
 ): number {
   const now = opts.now ?? Date.now();
@@ -579,6 +595,14 @@ export function bindTreeTurnAuthority(
         kind: 'owner',
         actorUserId: null,
       };
+  const incomingSessionActor: TreeSessionActorBinding = normalizedIncoming.kind === 'participant'
+    && !normalizedIncoming.actorUserId
+    && opts.hasHumanParticipant === false
+    ? { kind: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER }
+    : normalizedIncoming;
+  const incomingHasHumanParticipant = normalizedIncoming.kind === 'participant'
+    && normalizedIncoming.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER
+    && opts.hasHumanParticipant !== false;
 
   const incomingHash = incomingAuthority ? sha256Hex(incomingAuthority) : null;
   const incomingInvalidParticipant = normalizedIncoming.kind === 'participant'
@@ -607,13 +631,22 @@ export function bindTreeTurnAuthority(
     );
     const existingMixedSticky = existing.kind === 'mixed' && (otherActiveExists || existing.activeSessions.has(sessionName));
     const conflictsWithOther = otherActiveExists && hasOtherActiveConflictingSession(existing, sessionName, normalizedIncoming);
+    const incomingIsStaleSuperseded = Boolean(incomingHash && existing.supersededTokenHashes.has(incomingHash));
+    const canRecoverNonHumanMixedToOwner = !explicitConflict
+      && !incomingIsStaleSuperseded
+      && normalizedIncoming.kind === 'owner'
+      && Boolean(incomingAuthority)
+      && existing.kind === 'mixed'
+      && existing.hasHumanParticipant !== true
+      && !conflictsWithOther
+      && (!existing.activeSessions.has(sessionName) || currentActorOnSameSession?.kind === 'owner');
 
-    if (explicitConflict || incomingInvalidParticipant || existingMixedSticky || conflictsWithOther || sameSessionConflict) {
+    if (explicitConflict || incomingInvalidParticipant || (existingMixedSticky && !canRecoverNonHumanMixedToOwner) || conflictsWithOther || sameSessionConflict) {
       const generation = ++globalTreeGeneration;
       const activeSessions = existing.activeSessions;
       if (markActive) activeSessions.add(sessionName);
       const sessionActors = existing.sessionActors;
-      sessionActors.set(sessionName, normalizedIncoming);
+      sessionActors.set(sessionName, incomingSessionActor);
       flushConflictRevokeHashes(
         rootSessionName,
         existing.supersededTokenHashes,
@@ -633,6 +666,11 @@ export function bindTreeTurnAuthority(
         && !conflictsWithOther
         && !sameSessionConflict
         && ![...sessionActors.values()].some((a) => a.kind !== 'participant' || a.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER);
+      const nextMixedHasHumanParticipant = !preservePureExternalCli && (
+        incomingHasHumanParticipant
+        || [...sessionActors.values()].some(bindingHasHumanParticipant)
+        || (existing.hasHumanParticipant === true && (otherActiveExists || existing.activeSessions.has(sessionName)))
+      );
       const nextMixedActor = preservePureExternalCli
         ? IMCODES_EXTERNAL_CLI_SENDER
         : normalizedIncoming.kind === 'participant'
@@ -649,6 +687,7 @@ export function bindTreeTurnAuthority(
         actorUserId: nextMixedActor,
         authority: null,
         ...(preservePureExternalCli ? { pureExternalCli: true } : {}),
+        hasHumanParticipant: nextMixedHasHumanParticipant,
         tokenHash: null,
         tokenIssueSeq: Math.max(existing.tokenIssueSeq, incomingIssueSeq),
         linkGeneration: currentLinkGeneration,
@@ -728,7 +767,7 @@ export function bindTreeTurnAuthority(
     );
   }
   if (markActive) activeSessions.add(sessionName);
-  sessionActors.set(sessionName, normalizedIncoming);
+  sessionActors.set(sessionName, incomingSessionActor);
 
   if (explicitConflict || incomingInvalidParticipant || (incomingHash && supersededTokenHashes.has(incomingHash))) {
     const generation = ++globalTreeGeneration;
@@ -750,6 +789,12 @@ export function bindTreeTurnAuthority(
       && normalizedIncoming.kind === 'participant'
       && normalizedIncoming.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
       && ![...sessionActors.values()].some((a) => a.kind !== 'participant' || a.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER);
+    const otherActiveAfterAdd = [...activeSessions].some((name) => name !== sessionName);
+    const freshMixedHasHumanParticipant = !freshPureExternalCli && (
+      incomingHasHumanParticipant
+      || [...sessionActors.values()].some(bindingHasHumanParticipant)
+      || Boolean(existing?.hasHumanParticipant && (otherActiveAfterAdd || existing.activeSessions.has(sessionName)))
+    );
     const mixedActor = freshPureExternalCli
       ? IMCODES_EXTERNAL_CLI_SENDER
       : (normalizedIncoming.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
@@ -764,6 +809,7 @@ export function bindTreeTurnAuthority(
       actorUserId: mixedActor,
       authority: null,
       ...(freshPureExternalCli ? { pureExternalCli: true } : {}),
+      hasHumanParticipant: freshMixedHasHumanParticipant,
       tokenHash: null,
       tokenIssueSeq: Math.max(existing?.tokenIssueSeq ?? 0, incomingIssueSeq),
       linkGeneration: currentLinkGeneration,
@@ -784,6 +830,7 @@ export function bindTreeTurnAuthority(
       kind: 'participant',
       actorUserId: normalizedIncoming.actorUserId,
       authority: incomingAuthority,
+      hasHumanParticipant: incomingHasHumanParticipant,
       tokenHash: sha256Hex(incomingAuthority!),
       tokenIssueSeq: incomingIssueSeq,
       linkGeneration: currentLinkGeneration,
@@ -803,6 +850,7 @@ export function bindTreeTurnAuthority(
     kind: 'owner',
     actorUserId: null,
     authority: incomingAuthority,
+    hasHumanParticipant: false,
     tokenHash: incomingAuthority ? sha256Hex(incomingAuthority) : null,
     tokenIssueSeq: incomingIssueSeq,
     linkGeneration: currentLinkGeneration,
@@ -855,6 +903,7 @@ export function readActiveTreeAuthorityForSession(
   rootSessionName: string;
   generation: number;
   pureExternalCli?: boolean;
+  hasHumanParticipant?: boolean;
   activeSessionCount: number;
 } | null {
   const rootSessionName = resolveDaemonRootSessionName(sessionName);
@@ -867,6 +916,7 @@ export function readActiveTreeAuthorityForSession(
     rootSessionName: entry.rootSessionName,
     generation: entry.generation,
     ...(entry.pureExternalCli ? { pureExternalCli: true } : {}),
+    ...(entry.hasHumanParticipant !== undefined ? { hasHumanParticipant: entry.hasHumanParticipant } : {}),
     activeSessionCount: entry.activeSessions.size,
   };
 }
@@ -973,13 +1023,17 @@ export function bindProcessSharedMachineActivity(
     && !priorWindowAuthorityHash
     && !priorWindowOwnerAuthorityHash
     && !incomingAuthorityHash;
+  const windowHasHumanParticipant = [...window.participants].some((id) => id !== IMCODES_EXTERNAL_CLI_SENDER);
   const hasConflictInWindow = window.participants.size > 0 && (window.owner || window.participants.size > 1 || !window.authority);
   const conflictRevokeHashes = hasConflictInWindow
     ? [...new Set([priorWindowAuthorityHash, priorWindowOwnerAuthorityHash, incomingAuthorityHash].filter((hash): hash is string => Boolean(hash)))]
     : undefined;
   if (startsTurn || activity.authority || hasConflictInWindow) {
     const treeActivity: SharedMachineActivity = hasConflictInWindow && !pureExternalCliWindow
-      ? { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: '' }
+      ? {
+          kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+          actorUserId: !windowHasHumanParticipant ? IMCODES_EXTERNAL_CLI_SENDER : '',
+        }
       : activity;
     window.treeGeneration = bindTreeTurnAuthority(sessionName, treeActivity, {
       now,
@@ -989,6 +1043,7 @@ export function bindProcessSharedMachineActivity(
         ? {
             conflict: !pureExternalCliWindow,
             ...(pureExternalCliWindow ? { pureExternalCli: true } : {}),
+            ...(!windowHasHumanParticipant ? { hasHumanParticipant: false } : {}),
             conflictRevokeHashes,
           }
         : {}),
@@ -1273,13 +1328,14 @@ export interface CanonicalTurnAuthorityResolution {
   actorUserId: string | null;
   authority: string | null;
   pureExternalCli?: boolean;
+  hasHumanParticipant?: boolean;
 }
 
 export const AMBIGUOUS_TREE_PARTICIPANT_ACTOR = 'participant';
 
 type LocalTurnAuthorityView =
   | { state: 'none' }
-  | { state: 'mixed'; actorUserId: string; pureExternalCli?: boolean }
+  | { state: 'mixed'; actorUserId: string; pureExternalCli?: boolean; hasHumanParticipant?: boolean }
   | {
       state: 'participant';
       actorUserId: string | null;
@@ -1310,6 +1366,7 @@ function readLocalTurnAuthorityView(input: {
           state: 'mixed',
           actorUserId: summary.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
           ...(summary.pureExternalCli ? { pureExternalCli: true } : {}),
+          ...(summary.pureExternalCli || summary.hasHumanParticipant === false ? { hasHumanParticipant: false } : {}),
         };
       }
       if (summary.state === 'participant') {
@@ -1358,18 +1415,26 @@ function readLocalTurnAuthorityView(input: {
     if (localRequired) {
       if (!localSharedAuth || actors.length > 1) {
         const entries = rt.activeDispatchEntries ?? [];
+        const allEntriesExternalCli = entries.length > 0 && entries.every(
+          (entry) => entry.sharedActor?.effectiveActorRole === 'participant'
+            && entry.sharedActor.actorUserId?.trim() === IMCODES_EXTERNAL_CLI_SENDER,
+        );
+        const noHumanInEntries = entries.length > 0 && entries.every(
+          (entry) => entry.sharedActor?.effectiveActorRole !== 'participant'
+            || entry.sharedActor.actorUserId?.trim() === IMCODES_EXTERNAL_CLI_SENDER,
+        ) && entries.some(
+          (entry) => entry.sharedActor?.effectiveActorRole === 'participant'
+            && entry.sharedActor.actorUserId?.trim() === IMCODES_EXTERNAL_CLI_SENDER,
+        );
         const pureExternalCli = !localSharedAuth
           && !localOwnerAuth
           && !rt.sending
-          && entries.length > 0
-          && entries.every(
-            (entry) => entry.sharedActor?.effectiveActorRole === 'participant'
-              && entry.sharedActor.actorUserId?.trim() === IMCODES_EXTERNAL_CLI_SENDER,
-          );
+          && allEntriesExternalCli;
         return {
           state: 'mixed',
           actorUserId: singleActor ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
           ...(pureExternalCli ? { pureExternalCli: true } : {}),
+          ...(pureExternalCli || noHumanInEntries ? { hasHumanParticipant: false } : {}),
         };
       }
       return {
@@ -1408,6 +1473,7 @@ function readLocalTurnAuthorityView(input: {
     const actors = [...window.participants];
     const singleActor = actors.length === 1 ? actors[0]! : AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
     if (window.owner || window.participants.size > 1 || !window.authority) {
+      const hasHumanParticipant = [...window.participants].some((id) => id !== IMCODES_EXTERNAL_CLI_SENDER);
       const pureExternalCli = window.participants.size === 1
         && window.participants.has(IMCODES_EXTERNAL_CLI_SENDER)
         && !window.owner
@@ -1416,6 +1482,7 @@ function readLocalTurnAuthorityView(input: {
         state: 'mixed',
         actorUserId: singleActor,
         ...(pureExternalCli ? { pureExternalCli: true } : {}),
+        ...(!hasHumanParticipant ? { hasHumanParticipant: false } : {}),
       };
     }
     return {
@@ -1458,11 +1525,19 @@ export function resolveCanonicalTurnAuthority(input: {
   });
 
   const tree = readActiveTreeAuthorityForSession(input.sessionName);
+  const treeHasHumanParticipant = Boolean(
+    tree
+    && (
+      (tree.kind === 'participant' && tree.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER)
+      || (tree.kind === 'mixed' && !tree.pureExternalCli && tree.hasHumanParticipant !== false)
+    ),
+  );
   if (local.state === 'mixed') {
     const pureExternalCli = Boolean(
       local.pureExternalCli
       && (!tree || (tree.kind === 'mixed' && tree.pureExternalCli === true)),
     );
+    const hasHumanParticipant = local.hasHumanParticipant !== false || treeHasHumanParticipant;
     const nonPureActor = local.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
       ? AMBIGUOUS_TREE_PARTICIPANT_ACTOR
       : local.actorUserId;
@@ -1471,7 +1546,11 @@ export function resolveCanonicalTurnAuthority(input: {
       isParticipantScoped: true,
       actorUserId: pureExternalCli ? IMCODES_EXTERNAL_CLI_SENDER : nonPureActor,
       authority: null,
-      ...(pureExternalCli ? { pureExternalCli: true } : {}),
+      ...(pureExternalCli
+        ? { pureExternalCli: true }
+        : !hasHumanParticipant
+          ? { hasHumanParticipant: false }
+          : {}),
     };
   }
 
@@ -1482,6 +1561,8 @@ export function resolveCanonicalTurnAuthority(input: {
         && tree.pureExternalCli === true
         && local.state === 'none',
       );
+      const localHasHumanParticipant = local.state === 'participant' && local.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER;
+      const hasHumanParticipant = treeHasHumanParticipant || localHasHumanParticipant;
       const rawActor = tree.actorUserId ?? (local.state === 'participant' ? local.actorUserId : null) ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
       const safeActor = pureExternalCli
         ? IMCODES_EXTERNAL_CLI_SENDER
@@ -1491,7 +1572,11 @@ export function resolveCanonicalTurnAuthority(input: {
         isParticipantScoped: true,
         actorUserId: safeActor,
         authority: null,
-        ...(pureExternalCli ? { pureExternalCli: true } : {}),
+        ...(pureExternalCli
+          ? { pureExternalCli: true }
+          : !hasHumanParticipant
+            ? { hasHumanParticipant: false }
+            : {}),
       };
     }
 
@@ -1599,6 +1684,7 @@ export function resolveSessionEffectiveSharedMachineAuthority(input: {
   actorUserId?: string | null;
   authority: string | null;
   pureExternalCli?: boolean;
+  hasHumanParticipant?: boolean;
 } {
   const resolved = resolveCanonicalTurnAuthority({
     sessionName: input.sessionName,
@@ -1613,6 +1699,9 @@ export function resolveSessionEffectiveSharedMachineAuthority(input: {
     ...(resolved.actorKind ? { actorKind: resolved.actorKind } : {}),
     ...(resolved.actorUserId ? { actorUserId: resolved.actorUserId } : {}),
     ...(resolved.pureExternalCli ? { pureExternalCli: true } : {}),
+    ...(resolved.required && resolved.hasHumanParticipant === false && !resolved.pureExternalCli
+      ? { hasHumanParticipant: false }
+      : {}),
     authority: resolved.authority,
   };
 }

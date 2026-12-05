@@ -26,4 +26,5 @@ export interface HostCliControlDaemonPolicyResponse {
   ok: boolean;
   serverId: string;
   enabled: boolean;
+  sharedHost?: boolean;
 }

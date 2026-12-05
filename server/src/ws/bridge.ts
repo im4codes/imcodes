@@ -77,6 +77,7 @@ import {
   type LiveCompanionConnectionEntry,
 } from '../security/companion-ws.js';
 import { isEffectiveTeamMembershipPluginActive } from '../security/effective-team-membership.js';
+import { isSharedOrContributedServer } from '../security/server-share-boundary.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import type { CliControlRuntimeStatus } from '../../../shared/cli-control.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../../shared/terminal-protocol.js';
@@ -6836,10 +6837,13 @@ export class WsBridge {
           const authUserId = server.user_id;
           postAuthTasks.push((async () => {
             try {
-              const cliRow = await db.queryOne<{ cli_control_enabled?: boolean | null; revoked_at?: number | null }>(
-                'SELECT COALESCE(cli_control_enabled, FALSE) AS cli_control_enabled, revoked_at FROM servers WHERE id = $1 LIMIT 1',
-                [this.serverId],
-              );
+              const [cliRow, sharedHost] = await Promise.all([
+                db.queryOne<{ cli_control_enabled?: boolean | null; revoked_at?: number | null }>(
+                  'SELECT COALESCE(cli_control_enabled, FALSE) AS cli_control_enabled, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+                  [this.serverId],
+                ),
+                isSharedOrContributedServer(db, this.serverId),
+              ]);
               if (!isCurrentAuthConnection()) return;
               const cliEnabled = Boolean(cliRow && cliRow.revoked_at == null && cliRow.cli_control_enabled === true);
               this.cliControlRuntimeStatus = cliEnabled ? 'unconfirmed' : 'disabled';
@@ -6847,6 +6851,7 @@ export class WsBridge {
               this.sendToDaemon(JSON.stringify({
                 type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
                 enabled: cliEnabled,
+                sharedHost,
               }));
             } catch (err) {
               logger.warn({ err, serverId: this.serverId }, 'failed to push CLI control policy on daemon auth');

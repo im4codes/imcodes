@@ -2033,4 +2033,113 @@ describe('daemon unified main-tree turn authority', () => {
     expect(retriedB.every((e) => e.sharedActor?.actorUserId === 'user-p1')).toBe(true);
     clearResend(sessB.name);
   });
+
+  it('recovers owner authority cleanly from non-human external-CLI sticky mixed once external turn settles while staying fail-closed for human participants or active external turns', async () => {
+    const { hasActiveSharedParticipantTurnInSessions } = await import('../../src/daemon/cli-control-state.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../shared/imcodes-send.js');
+    setActiveServerLink({
+      send: (msg) => { sentFrames.push(msg as Record<string, unknown>); },
+      trySend: (msg) => { sentFrames.push(msg as Record<string, unknown>); return true; },
+      isConnected: () => true,
+      getConnectionGeneration: () => 88,
+    });
+
+    const brain = seed({ name: 'deck_ext_rec_brain', projectName: 'ext-rec', role: 'brain', runtimeType: 'transport', agentType: 'codex-sdk', state: 'running' });
+    const sub = seed({ name: 'deck_sub_ext_rec_w1', projectName: 'ext-rec', role: 'w1', parentSession: brain.name, runtimeType: 'transport', agentType: 'codex-sdk', state: 'running' });
+    const tokO1 = 'trg_ext_o1_111111111111111111111';
+    const tokO2 = 'trg_ext_o2_222222222222222222222';
+    const tokO3 = 'trg_ext_o3_333333333333333333333';
+    const tokP1 = 'trg_ext_p1_444444444444444444444';
+
+    // 1. Brain & sub start active owner turns
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO1 });
+    bindTreeTurnAuthority(sub.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO1 });
+
+    // 2. Brain gets local __external_cli__ mixed callback while sub remains running as owner
+    bindSdkTurnOriginsAuthority(brain.name, [
+      { ownerMachineAuthority: tokO1 },
+      { sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER } },
+    ]);
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({
+      kind: 'mixed',
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+      hasHumanParticipant: false,
+    });
+    // Must NOT misclassify local owner+__external_cli__ as a remote human collaborator blocking unrelated /send!
+    expect(hasActiveSharedParticipantTurnInSessions([brain, sub], readSenderParticipantTurn)).toBe(false);
+
+    // During mixed turn, replay of revoked tokO1 CANNOT recover owner
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO1 });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({ kind: 'mixed', authority: null });
+
+    // 3. Brain settles its external CLI turn while sub remains active as owner -> fresh authenticated Owner turn cleanly recovers kind:'owner' with tokO2!
+    upsertSession({ ...brain, state: 'idle' });
+    markTreeSessionIdle(brain.name);
+    await flushMicrotasks();
+    expect(readActiveTreeAuthorityForSession(sub.name)).toMatchObject({ kind: 'mixed', hasHumanParticipant: false });
+
+    upsertSession({ ...brain, state: 'running' });
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO2 });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({
+      kind: 'owner',
+      actorUserId: null,
+      authority: tokO2,
+      hasHumanParticipant: false,
+    });
+    expect(readSenderParticipantTurn(brain.name)).toBeNull();
+    expect(readSenderOwnerMachineAuthority(brain.name)).toBe(tokO2);
+
+    // 4. Negative check A: if ANOTHER active session in tree STILL has an unsettled external-CLI turn, incoming tokO3 stays mixed!
+    bindTreeTurnAuthority(sub.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+    });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({ kind: 'mixed', hasHumanParticipant: false });
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO3 });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({ kind: 'mixed', authority: null });
+
+    // Once sub's external CLI settles too: already-revoked tokO3 MUST stay blocked, while fresh tokO3Fresh recovers cleanly
+    upsertSession({ ...sub, state: 'idle' });
+    markTreeSessionIdle(sub.name);
+    await flushMicrotasks();
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO3 });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({ kind: 'mixed', authority: null });
+    const tokO3Fresh = 'trg_ext_o3_fresh_6666666666666666';
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO3Fresh });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({ kind: 'owner', authority: tokO3Fresh });
+
+    // 5. Negative check B: REAL human collaborator user-p1 stays 100% fail-closed & sticky until entire tree settles!
+    upsertSession({ ...sub, state: 'running' });
+    bindTreeTurnAuthority(sub.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
+      authority: tokP1,
+    });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({
+      kind: 'mixed',
+      actorUserId: 'user-p1',
+      authority: null,
+      hasHumanParticipant: true,
+    });
+    expect(hasActiveSharedParticipantTurnInSessions([brain, sub], readSenderParticipantTurn)).toBe(true);
+
+    // Even after sub goes idle while brain is still active from mixed human epoch, human taint stays fail-closed!
+    upsertSession({ ...sub, state: 'idle' });
+    markTreeSessionIdle(sub.name);
+    await flushMicrotasks();
+    const tokO4 = 'trg_ext_o4_555555555555555555555';
+    sentFrames.length = 0;
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO4 });
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({
+      kind: 'mixed',
+      authority: null,
+      hasHumanParticipant: true,
+    });
+    expect(sentFrames).toContainEqual({
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: brain.name,
+      tokenHash: sha256(tokO4),
+    });
+  });
 });

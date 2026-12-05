@@ -2895,7 +2895,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       });
       break;
     case DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY:
-      setDaemonCliControlEnabled(cmd.enabled === true);
+      setDaemonCliControlEnabled(cmd.enabled === true, {
+        ...(typeof cmd.sharedHost === 'boolean' ? { sharedHost: cmd.sharedHost } : {}),
+      });
       break;
     case DAEMON_COMMAND_TYPES.DAEMON_UPGRADE:
       try {

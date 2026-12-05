@@ -52,10 +52,13 @@ import {
   CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
   getDaemonCliControlRuntimeStatus,
   isDaemonCliControlEnabled,
+  isDaemonHostShared,
+  isUnsharedHostCliBypassActive,
   refreshDaemonCliControlState,
   resetDaemonCliControlState,
   setDaemonCliControlEnabled,
   verifyDaemonCliControlEnabledForExternalTurn,
+  type CliControlVerifyResult,
 } from '../../src/daemon/cli-control-state.js';
 import { clearQueues, closeHookServer, startHookServer } from '../../src/daemon/hook-server.js';
 import { MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from '../../src/daemon/memory-mcp-http.js';
@@ -162,7 +165,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       contextNamespace: { scope: 'user_private', userId: 'owner-1' },
     });
 
-    let verifyImpl: () => Promise<boolean> = async () => true;
+    let verifyImpl: () => Promise<CliControlVerifyResult> = async () => true;
     const mcpCalls: Array<{ sessionName: string | null; userId: string; tool: string }> = [];
     const { server, port } = await startHookServer(() => {}, {
       authorityHome,
@@ -453,5 +456,184 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     expect(getDaemonCliControlRuntimeStatus(staleAt + 22_000)).toBe('active');
     expect(isDaemonCliControlEnabled(staleAt + 22_000)).toBe(true);
     expect(emitted).toContainEqual({ type: DAEMON_MSG.CLI_CONTROL_STATUS, status: 'active' });
+  });
+
+  it('allows personal unshared devices (sharedHost=false) to run external CLI & local non-human mixed turns while tightening immediately on sharedHost=true or human participation', async () => {
+    const authorityHome = mkdtempSync(join(tmpdir(), 'cli-ctrl-sharedhost-e2e-'));
+    cleanups.push(async () => {
+      rmSync(authorityHome, { recursive: true, force: true });
+    });
+
+    sessionsMap.set('deck_main', {
+      name: 'deck_main',
+      projectName: 'proj',
+      projectDir: '/tmp/proj',
+      state: 'running',
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+      hookCredential: 'cred-main',
+      contextNamespace: { scope: 'user_private', userId: 'owner-1' },
+    });
+    sessionsMap.set('deck_sub', {
+      name: 'deck_sub',
+      projectName: 'proj',
+      projectDir: '/tmp/proj',
+      parentSession: 'deck_main',
+      state: 'running',
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+      hookCredential: 'cred-sub',
+      contextNamespace: { scope: 'user_private', userId: 'owner-1' },
+    });
+
+    let verifyResult: CliControlVerifyResult = { enabled: false, sharedHost: false };
+    const { server, port } = await startHookServer(() => {}, {
+      authorityHome,
+      bindListener: listenEphemeral,
+      memoryMcpServerId: 'srv-local',
+      verifyCliControl: async () => verifyResult,
+      invokeMemoryMcpTool: async (caller, tool) => ({ status: 'ok', userId: caller.userId, tool }),
+    });
+    cleanups.unshift(async () => {
+      await closeHookServer(server).catch(() => {});
+    });
+
+    const mainTransport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
+      requestInit: {
+        headers: {
+          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_main',
+          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-main',
+          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-main',
+        },
+      },
+    });
+    const mainClient = new Client({ name: 'e2e-unshared-main', version: '1' });
+    await mainClient.connect(mainTransport);
+    cleanups.unshift(async () => {
+      await mainClient.close().catch(() => {});
+    });
+
+    // 1. Before any server confirmation: default fail-closed (sharedHost=true)
+    expect(isDaemonHostShared()).toBe(true);
+    expect(isUnsharedHostCliBypassActive()).toBe(false);
+    bindSdkTurnOriginsAuthority('deck_main', [{
+      sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    }]);
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+    }, 'deck_main', 'cred-main')).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+
+    // 2. Old server omits sharedHost in refresh/policy -> keeps fail-closed default sharedHost=true
+    await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: false }), { status: 200 }),
+    });
+    expect(isDaemonHostShared()).toBe(true);
+    expect(isUnsharedHostCliBypassActive()).toBe(false);
+
+    // 3. Authoritative server confirms sharedHost=false (cli_control_enabled stays false / 'disabled')
+    setDaemonCliControlEnabled(false, { sharedHost: false });
+    expect(isDaemonHostShared()).toBe(false);
+    expect(getDaemonCliControlRuntimeStatus()).toBe('disabled');
+    expect(isUnsharedHostCliBypassActive()).toBe(true);
+
+    // Pure external CLI bypasses cleanly with 200 & MCP owner tools succeed
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+    }, 'deck_main', 'cred-main')).toEqual({
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
+    });
+    expect(await mainClient.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      arguments: { text: 'unshared host allowed' },
+    })).toMatchObject({ structuredContent: { status: 'ok', userId: 'owner-1' } });
+
+    // Local non-human mixed turn (owner + __external_cli__ callback) also bypasses cleanly on confirmed unshared host
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindSdkTurnOriginsAuthority('deck_main', [
+      { ownerMachineAuthority: 'tok-owner-1' },
+      { sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER } },
+    ]);
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+    }, 'deck_main', 'cred-main')).toEqual({
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
+    });
+    // And non-human mixed state does NOT block external /send on unrelated sessions
+    const nonHumanExternalSend = await postJson(port, '/send', {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_missing',
+      message: 'probe',
+    });
+    expect(nonHumanExternalSend.status).toBe(404);
+
+    // 4. Even when sharedHost=false, ANY real human collaborator active on tree fails closed immediately!
+    bindProcessSharedMachineActivity(
+      'deck_sub',
+      { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-1', authority: 'sma.human.1' },
+    );
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+    }, 'deck_main', 'cred-main')).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+    expect(await postJson(port, '/send', {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_missing',
+      message: 'blocked probe',
+    })).toEqual({
+      status: 403,
+      body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+    });
+    expect(await mainClient.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      arguments: { text: 'blocked during human turn' },
+    })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+
+    // 5. Server dynamically flips host to sharedHost=true (or live check detects share added) -> fails closed immediately!
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindSdkTurnOriginsAuthority('deck_main', [{
+      sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    }]);
+    verifyResult = { enabled: false, sharedHost: true };
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+    }, 'deck_main', 'cred-main')).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+    expect(isDaemonHostShared()).toBe(true);
+    expect(isUnsharedHostCliBypassActive()).toBe(false);
+
+    // 6. Refresh TTL check: when sharedHost=false refreshes cleanly via /cli-control/daemon -> recovers; HTTP failure -> fails closed!
+    await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: false, sharedHost: false }), { status: 200 }),
+      now: () => 10_000,
+    });
+    expect(isUnsharedHostCliBypassActive(10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS)).toBe(true);
+    expect(isUnsharedHostCliBypassActive(10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(false);
+    expect(await verifyDaemonCliControlEnabledForExternalTurn({
+      now: () => 10_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 2,
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: false, sharedHost: false }), { status: 200 }),
+    })).toBe(true);
+    expect(await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => { throw new Error('offline'); },
+    })).toBe(false);
+    expect(isUnsharedHostCliBypassActive()).toBe(false);
   });
 });

@@ -139,7 +139,14 @@ function resolveTaskPairDeliveryAuthority(
 ): SessionDispatchActorOption | undefined {
   const liveTree = readActiveTreeAuthorityForSession(target);
   const resolved = getTaskPairStore().getPrivateAuthorityForDelivery(target, taskId, bindings, authorityBindings);
-  if (liveTree?.kind === 'mixed' || (liveTree?.kind === 'participant' && !liveTree.authority)) {
+  const blockLiveTreeAsParticipant = Boolean(
+    liveTree
+    && (
+      (liveTree.kind === 'participant' && !liveTree.authority)
+      || (liveTree.kind === 'mixed' && !(liveTree.hasHumanParticipant === false && resolved?.kind === 'owner'))
+    ),
+  );
+  if (blockLiveTreeAsParticipant && liveTree) {
     return {
       sharedActor: buildTaskPairParticipantActor(
         target,

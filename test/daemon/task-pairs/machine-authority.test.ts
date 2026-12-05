@@ -750,4 +750,52 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     expect(migrated.getPrivateAuthority(PROJECT, 'tsk_old_done')).toBeUndefined();
     expect(getResendEntries(BRAIN)).toEqual([]);
   });
+
+  it('keeps owner pair delivery free of participant poisoning during non-human external-CLI mixed tree while blocking real human participant trees', async () => {
+    const ownerJwt = 'eyJ.owner.nonhuman.mixed';
+    const partJwt = 'eyJ.human.participant.lock';
+    const { bindTreeTurnAuthority } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'idle' }));
+    mocks.sessions.set(EXEC, sessionRecord(EXEC, 'w1', { parentSession: BRAIN, state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    mocks.runtimes.set(EXEC, makeMockTransportRuntime(EXEC, capturedSends));
+
+    const store = getTaskPairStore();
+    store.savePair(PROJECT, {
+      taskId: 'tsk_owner_nonhuman_mix',
+      title: 'Owner pair with external callback',
+      brain: BRAIN,
+      executor: EXEC,
+      auditor: 'none',
+      status: 'working',
+      round: 1,
+      flags: [],
+      flagSides: {},
+      blocking: [],
+      previousAuditors: [],
+      capCounts: {},
+      resourceClaims: [],
+      createdAt: 30,
+      updatedAt: 30,
+    });
+    store.recordPrivateAuthority(PROJECT, 'tsk_owner_nonhuman_mix', { kind: 'owner', authority: ownerJwt });
+
+    // Simulate active owner executor + local __external_cli__ mixed tree (NO human collaborator)
+    bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: ownerJwt });
+    bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+
+    capturedSends.length = 0;
+    await sendTaskPairMessage(BRAIN, 'tsk_owner_nonhuman_mix', 'brain-done', 'Worker finished');
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBe(ownerJwt);
+    expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
+
+    // Contrast: real human collaborator on tree MUST still force queued participant delivery with NO ownerMachineAuthority
+    bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-p1', authority: partJwt });
+    capturedSends.length = 0;
+    await sendTaskPairMessage(BRAIN, 'tsk_owner_nonhuman_mix', 'brain-done', 'Blocked by real human', 'human-scope');
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
+    expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({ effectiveActorRole: 'participant', actorUserId: 'human-p1' });
+  });
 });

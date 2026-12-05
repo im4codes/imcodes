@@ -24,6 +24,7 @@ import {
 import { resolveServerMembershipRole, resolveServerRole } from '../security/authorization.js';
 import { resolveControlledMachineManagementAccess } from '../share/machine-access.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
+import { expandTeamWithAncestors, isTeamHierarchyPluginActive } from '../security/effective-team-membership.js';
 import {
   computeDefaultCliControlTeamIdsForServers,
   isHostCliControlEnabled,
@@ -422,16 +423,20 @@ export async function deliverCliControlPolicyPushLocally(
   const bridge = findBridge(notification.serverId);
   if (!bridge) return false;
   try {
-    const ctx = await resolveHostCliControlContext(db, {
-      serverId: notification.serverId,
-      ownerUserId: notification.userId,
-    });
+    const [ctx, sharedHost] = await Promise.all([
+      resolveHostCliControlContext(db, {
+        serverId: notification.serverId,
+        ownerUserId: notification.userId,
+      }),
+      isSharedOrContributedServer(db, notification.serverId),
+    ]);
     const enabled = ctx?.enabled === true;
     const sent = await sendCliControlPolicyLiveToBridge(
       bridge,
       JSON.stringify({
         type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
         enabled,
+        sharedHost,
       }),
     );
     if (sent) {
@@ -459,9 +464,11 @@ export async function publishLatestCliControlPolicy(
     rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCliControlPolicyPush'>;
   },
 ): Promise<void> {
+  const sharedHost = await isSharedOrContributedServer(db, serverId);
   const payload = JSON.stringify({
     type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
     enabled,
+    sharedHost,
   });
   const lookup = options?.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
   const localBridge = lookup ? lookup(serverId) : undefined;
@@ -474,9 +481,57 @@ export async function publishLatestCliControlPolicy(
       ?.setCliControlRuntimeStatus?.(enabled ? 'unconfirmed' : 'disabled');
   }
   const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
-  if ((!sentLocally || !enabled) && rebalancer.isPgListening()) {
+  if ((!sentLocally || !enabled || sharedHost) && rebalancer.isPgListening()) {
     await rebalancer.publishCliControlPolicyPush(db, { userId, serverId });
   }
+}
+
+export async function syncServerCliControlPolicyLive(
+  db: Env['DB'],
+  serverId: string,
+  options?: {
+    findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+    rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCliControlPolicyPush'>;
+  },
+): Promise<void> {
+  if (!serverId || typeof (db as { queryOne?: unknown })?.queryOne !== 'function') return;
+  const row = await db.queryOne<{
+    user_id?: string | null;
+    cli_control_enabled?: boolean | null;
+    revoked_at?: number | null;
+  }>(
+    `SELECT user_id, COALESCE(cli_control_enabled, FALSE) AS cli_control_enabled, revoked_at
+       FROM servers
+      WHERE id = $1
+        AND COALESCE(node_role, 'full') <> 'controlled'
+      LIMIT 1`,
+    [serverId],
+  ).catch(() => null);
+  const ownerUserId = row?.user_id?.trim() ?? '';
+  if (!ownerUserId || row?.revoked_at != null) return;
+  const enabled = row?.cli_control_enabled === true;
+  await publishLatestCliControlPolicy(db, serverId, ownerUserId, enabled, options);
+}
+
+export async function syncTeamMachineGroupsCliControlPolicyLive(
+  db: Env['DB'],
+  teamId: string,
+  options?: {
+    findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+    rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCliControlPolicyPush'>;
+  },
+): Promise<void> {
+  if (!teamId || typeof (db as { query?: unknown })?.query !== 'function') return;
+  const teamIds = isTeamHierarchyPluginActive()
+    ? await expandTeamWithAncestors(db, [teamId]).catch(() => [teamId])
+    : [teamId];
+  const rows = await db.query<{ server_id?: string }>(
+    'SELECT DISTINCT server_id FROM machine_groups WHERE team_id = ANY($1::text[])',
+    [teamIds],
+  ).catch(() => []);
+  const serverIds = [...new Set(rows.map((r) => r.server_id?.trim() ?? '').filter(Boolean))];
+  if (serverIds.length === 0) return;
+  await Promise.all(serverIds.map((sid) => syncServerCliControlPolicyLive(db, sid, options).catch(() => {})));
 }
 
 async function publishLatestSharedContextRuntimeConfig(
@@ -996,29 +1051,32 @@ serverRoutes.get(`/:id/${CLI_CONTROL_DAEMON_SUBPATH}`, async (c) => {
   }
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: false, denyParticipant: true });
   if (denied) return denied;
-  const row = await c.env.DB.queryOne<{
-    cli_control_enabled?: boolean | null;
-    revoked_at?: number | null;
-    owner_status?: string | null;
-  }>(
-    `SELECT COALESCE(s.cli_control_enabled, FALSE) AS cli_control_enabled,
-            s.revoked_at,
-            u.status AS owner_status
-       FROM servers s
-       JOIN users u ON u.id = s.user_id
-      WHERE s.id = $1
-        AND s.user_id = $2
-        AND COALESCE(s.node_role, 'full') <> 'controlled'
-      LIMIT 1`,
-    [serverId, authed.auth.userId],
-  );
+  const [row, sharedHost] = await Promise.all([
+    c.env.DB.queryOne<{
+      cli_control_enabled?: boolean | null;
+      revoked_at?: number | null;
+      owner_status?: string | null;
+    }>(
+      `SELECT COALESCE(s.cli_control_enabled, FALSE) AS cli_control_enabled,
+              s.revoked_at,
+              u.status AS owner_status
+         FROM servers s
+         JOIN users u ON u.id = s.user_id
+        WHERE s.id = $1
+          AND s.user_id = $2
+          AND COALESCE(s.node_role, 'full') <> 'controlled'
+        LIMIT 1`,
+      [serverId, authed.auth.userId],
+    ),
+    isSharedOrContributedServer(c.env.DB, serverId),
+  ]);
   const enabled = Boolean(
     row
     && row.revoked_at == null
     && isUserStatusActive(row.owner_status)
     && row.cli_control_enabled === true,
   );
-  return c.json({ ok: true, serverId, enabled });
+  return c.json({ ok: true, serverId, enabled, sharedHost });
 });
 
 // GET /api/server/:id/my-private-device-policy — read caller's own self-protection toggle on a host

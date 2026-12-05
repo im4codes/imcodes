@@ -133,6 +133,15 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
     ...(revalidateStandard
       ? targets.map((serverId) => WsBridge.find(serverId)?.revalidateStandardBrowserSockets(scope.actorId, db))
       : []),
+    ...(targets.length > 0
+      ? [
+          import('../routes/server.js')
+            .then(({ syncServerCliControlPolicyLive }) => Promise.all(
+              targets.map((serverId) => syncServerCliControlPolicyLive(db, serverId).catch(() => {})),
+            ))
+            .catch(() => {}),
+        ]
+      : []),
     ...sharedContextInvalidations,
     globalTaskHub.handleMachineGroupInvalidation(db, scope),
   ]);

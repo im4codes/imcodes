@@ -29,19 +29,36 @@ let cliControlPolicyEnabled = false;
 let cliControlConfirmationFailed = false;
 let cliControlGeneration = 0;
 let cliControlConfirmedAt = 0;
+let sharedHostPolicy = true;
+let sharedHostConfirmationFailed = false;
+let sharedHostConfirmedAt = 0;
 let lastReportedStatus: CliControlRuntimeStatus = 'disabled';
 let inflightRefresh: { gen: number; promise: Promise<boolean> } | null = null;
 
+function isTimestampWithinLeaseTtl(confirmedAt: number, now: number): boolean {
+  return confirmedAt > 0
+    && now - confirmedAt <= CLI_CONTROL_POSITIVE_CACHE_TTL_MS
+    && now >= confirmedAt - 60_000;
+}
+
 function isWithinLeaseTtl(now: number): boolean {
-  return cliControlConfirmedAt > 0
-    && now - cliControlConfirmedAt <= CLI_CONTROL_POSITIVE_CACHE_TTL_MS
-    && now >= cliControlConfirmedAt - 60_000;
+  return isTimestampWithinLeaseTtl(cliControlConfirmedAt, now);
 }
 
 export function getDaemonCliControlRuntimeStatus(now = Date.now()): CliControlRuntimeStatus {
   if (!cliControlPolicyEnabled) return 'disabled';
   if (cliControlConfirmationFailed) return 'unconfirmed';
   return isWithinLeaseTtl(now) ? 'active' : 'stale';
+}
+
+export function isDaemonHostShared(): boolean {
+  return sharedHostPolicy;
+}
+
+export function isUnsharedHostCliBypassActive(now = Date.now()): boolean {
+  return sharedHostPolicy === false
+    && !sharedHostConfirmationFailed
+    && isTimestampWithinLeaseTtl(sharedHostConfirmedAt, now);
 }
 
 function publishCliControlStatusIfChanged(now = Date.now(), force = false): void {
@@ -66,7 +83,10 @@ export function isDaemonCliControlEnabled(now = Date.now()): boolean {
   return status === 'active';
 }
 
-export function setDaemonCliControlEnabled(enabled: boolean, options?: { now?: number }): void {
+export function setDaemonCliControlEnabled(
+  enabled: boolean,
+  options?: { now?: number; sharedHost?: boolean },
+): void {
   cliControlGeneration += 1;
   inflightRefresh = null;
   const now = options?.now ?? Date.now();
@@ -79,6 +99,15 @@ export function setDaemonCliControlEnabled(enabled: boolean, options?: { now?: n
     cliControlConfirmationFailed = false;
     cliControlConfirmedAt = 0;
   }
+  if (options?.sharedHost === false) {
+    sharedHostPolicy = false;
+    sharedHostConfirmationFailed = false;
+    sharedHostConfirmedAt = now;
+  } else {
+    sharedHostPolicy = true;
+    sharedHostConfirmationFailed = false;
+    sharedHostConfirmedAt = 0;
+  }
   publishCliControlStatusIfChanged(now, true);
 }
 
@@ -88,6 +117,9 @@ export function resetDaemonCliControlState(): void {
   cliControlPolicyEnabled = false;
   cliControlConfirmationFailed = false;
   cliControlConfirmedAt = 0;
+  sharedHostPolicy = true;
+  sharedHostConfirmationFailed = false;
+  sharedHostConfirmedAt = 0;
   lastReportedStatus = 'disabled';
 }
 
@@ -110,6 +142,9 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
         cliControlPolicyEnabled = false;
         cliControlConfirmationFailed = false;
         cliControlConfirmedAt = 0;
+        sharedHostPolicy = true;
+        sharedHostConfirmationFailed = false;
+        sharedHostConfirmedAt = 0;
         publishCliControlStatusIfChanged(now);
       }
       return false;
@@ -119,6 +154,8 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
       if (cliControlGeneration === startGen) {
         cliControlConfirmationFailed = cliControlPolicyEnabled;
         cliControlConfirmedAt = 0;
+        sharedHostConfirmationFailed = !sharedHostPolicy;
+        sharedHostConfirmedAt = 0;
         publishCliControlStatusIfChanged(now);
       }
       return false;
@@ -143,20 +180,39 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
       if (!res.ok) {
         return markUnconfirmed();
       }
-      const data = await res.json().catch(() => null) as { ok?: unknown; serverId?: unknown; enabled?: unknown } | null;
+      const data = await res.json().catch(() => null) as {
+        ok?: unknown;
+        serverId?: unknown;
+        enabled?: unknown;
+        sharedHost?: unknown;
+      } | null;
       if (cliControlGeneration !== startGen) {
         return isDaemonCliControlEnabled(nowFn());
       }
       if (data?.ok === true && data.serverId === creds.serverId && typeof data.enabled === 'boolean') {
+        const now = nowFn();
+        const nextSharedHost = data.sharedHost === false ? false : true;
+        if (!nextSharedHost) {
+          sharedHostPolicy = false;
+          sharedHostConfirmationFailed = false;
+          sharedHostConfirmedAt = now;
+        } else {
+          sharedHostPolicy = true;
+          sharedHostConfirmationFailed = false;
+          sharedHostConfirmedAt = 0;
+        }
         if (data.enabled) {
-          const now = nowFn();
           cliControlPolicyEnabled = true;
           cliControlConfirmationFailed = false;
           cliControlConfirmedAt = now;
           publishCliControlStatusIfChanged(now);
           return true;
         }
-        return revokePolicy();
+        cliControlPolicyEnabled = false;
+        cliControlConfirmationFailed = false;
+        cliControlConfirmedAt = 0;
+        publishCliControlStatusIfChanged(now);
+        return false;
       }
       return markUnconfirmed();
     } catch {
@@ -174,65 +230,107 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
   return promise;
 }
 
+export type CliControlVerifyResult = boolean | { enabled: boolean; sharedHost?: boolean };
+
 export type CliControlVerifyOptions = CliControlRefreshOptions & {
-  verifyCliControl?: () => Promise<boolean>;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
 };
 
 /**
  * Re-verify authoritative server state before allowing a sensitive external-CLI action.
- * - If policy is `'disabled'` or previously entered `'unconfirmed'` (failed verification),
- *   fails closed immediately until explicitly re-confirmed by the server/user or reconnect.
- * - If policy is `'active'` or `'stale'` (expired cache from normal idle), re-confirms live
- *   with the server so normal idle recovers seamlessly when policy remains enabled.
+ * - If both CLI control policy is `'disabled'`/`'unconfirmed'` AND host is shared/unconfirmed
+ *   (`sharedHost !== false` or confirmation failed), fails closed immediately until explicitly
+ *   re-confirmed by the server/user or reconnect.
+ * - If CLI control is `'active'`/`'stale'`, OR server previously confirmed an unshared host
+ *   (`sharedHost === false` without confirmation failure), re-confirms live with the server
+ *   so personal unshared hosts work seamlessly and any new share immediately tightens control.
  */
 export async function verifyDaemonCliControlEnabledForExternalTurn(
   options?: CliControlVerifyOptions,
 ): Promise<boolean> {
   const nowFn = options?.now ?? Date.now;
   const status = getDaemonCliControlRuntimeStatus(nowFn());
-  if (status === 'disabled' || status === 'unconfirmed') {
+  const cliControlEligible = status !== 'disabled' && status !== 'unconfirmed';
+  const unsharedEligible = sharedHostPolicy === false && !sharedHostConfirmationFailed;
+  if (!cliControlEligible && !unsharedEligible) {
     return false;
   }
   if (options?.verifyCliControl) {
     const startGen = cliControlGeneration;
-    let ok = false;
+    let raw: CliControlVerifyResult = false;
     let threw = false;
     try {
-      ok = (await options.verifyCliControl()) === true;
+      raw = await options.verifyCliControl();
     } catch {
       threw = true;
-      ok = false;
+      raw = false;
     }
     const now = nowFn();
     if (cliControlGeneration === startGen) {
-      if (ok) {
-        cliControlPolicyEnabled = true;
-        cliControlConfirmationFailed = false;
-        cliControlConfirmedAt = now;
-      } else if (threw) {
+      if (threw) {
         cliControlConfirmationFailed = cliControlPolicyEnabled;
         cliControlConfirmedAt = 0;
+        sharedHostConfirmationFailed = !sharedHostPolicy;
+        sharedHostConfirmedAt = 0;
+      } else if (typeof raw === 'object' && raw !== null) {
+        const nextEnabled = raw.enabled === true;
+        const nextSharedHost = raw.sharedHost === false ? false : true;
+        if (nextEnabled) {
+          cliControlPolicyEnabled = true;
+          cliControlConfirmationFailed = false;
+          cliControlConfirmedAt = now;
+        } else {
+          cliControlPolicyEnabled = false;
+          cliControlConfirmationFailed = false;
+          cliControlConfirmedAt = 0;
+        }
+        if (!nextSharedHost) {
+          sharedHostPolicy = false;
+          sharedHostConfirmationFailed = false;
+          sharedHostConfirmedAt = now;
+        } else {
+          sharedHostPolicy = true;
+          sharedHostConfirmationFailed = false;
+          sharedHostConfirmedAt = 0;
+        }
       } else {
-        cliControlPolicyEnabled = false;
-        cliControlConfirmationFailed = false;
-        cliControlConfirmedAt = 0;
+        const ok = raw === true;
+        if (ok) {
+          cliControlPolicyEnabled = true;
+          cliControlConfirmationFailed = false;
+          cliControlConfirmedAt = now;
+        } else {
+          cliControlPolicyEnabled = false;
+          cliControlConfirmationFailed = false;
+          cliControlConfirmedAt = 0;
+        }
+        if (unsharedEligible) {
+          sharedHostPolicy = false;
+          sharedHostConfirmationFailed = false;
+          sharedHostConfirmedAt = now;
+        }
       }
       publishCliControlStatusIfChanged(now);
     }
-    return ok && isDaemonCliControlEnabled(nowFn());
+    const checkNow = nowFn();
+    return isDaemonCliControlEnabled(checkNow) || isUnsharedHostCliBypassActive(checkNow);
   }
-  return refreshDaemonCliControlState(options);
+  await refreshDaemonCliControlState(options);
+  const checkNow = nowFn();
+  return isDaemonCliControlEnabled(checkNow) || isUnsharedHostCliBypassActive(checkNow);
 }
 
 export type TurnParticipantSummary = {
   actorUserId?: string | null;
   authority?: string | null;
   pureExternalCli?: boolean;
+  hasHumanParticipant?: boolean;
 } | null;
 
 /**
  * True when any active (non-stopped) managed session currently has a real
- * shared-session human collaborator turn (never counting `IMCODES_EXTERNAL_CLI_SENDER`).
+ * shared-session human collaborator turn (never counting `IMCODES_EXTERNAL_CLI_SENDER`
+ * or pure local external-CLI mixed states flagged with `hasHumanParticipant === false`).
  */
 export function hasActiveSharedParticipantTurnInSessions(
   sessions: ReadonlyArray<{ name: string; state?: string | null }>,
@@ -241,7 +339,9 @@ export function hasActiveSharedParticipantTurnInSessions(
   return sessions.some((session) => {
     if (session.state === 'stopped') return false;
     const turn = readTurn(session.name);
-    return turn !== null && turn.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER;
+    return turn !== null
+      && turn.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER
+      && turn.hasHumanParticipant !== false;
   });
 }
 
@@ -255,9 +355,12 @@ function isPureExternalCliTurnSummary(turn: TurnParticipantSummary | undefined):
 }
 
 /**
- * Synchronous check: true only when a strictly proven pure external-CLI turn
- * (`pureExternalCli === true`, un-tokened `IMCODES_EXTERNAL_CLI_SENDER`) has an active
- * non-expired CLI-control authorization and no real shared participant turn is active.
+ * Synchronous check: true when no real shared human collaborator turn is active AND
+ * either:
+ * - a strictly proven pure external-CLI turn (`pureExternalCli === true`) is authorized by
+ *   `cli_control_enabled` or an explicitly confirmed unshared host (`sharedHost === false`), OR
+ * - a local non-human mixed turn (`hasHumanParticipant === false`) runs on a confirmed
+ *   unshared host (`sharedHost === false`).
  */
 export function isCliControlExternalTurnBypassable(
   turn: TurnParticipantSummary | undefined,
@@ -265,11 +368,13 @@ export function isCliControlExternalTurnBypassable(
   readTurn: (sessionName: string) => TurnParticipantSummary,
   options?: { now?: number },
 ): boolean {
-  return Boolean(
-    isPureExternalCliTurnSummary(turn)
-    && isDaemonCliControlEnabled(options?.now)
-    && !hasActiveSharedParticipantTurnInSessions(sessions, readTurn),
-  );
+  if (!turn || turn.authority) return false;
+  if (hasActiveSharedParticipantTurnInSessions(sessions, readTurn)) return false;
+  const now = options?.now ?? Date.now();
+  if (isPureExternalCliTurnSummary(turn)) {
+    return isDaemonCliControlEnabled(now) || isUnsharedHostCliBypassActive(now);
+  }
+  return turn.hasHumanParticipant === false && isUnsharedHostCliBypassActive(now);
 }
 
 /**
@@ -288,8 +393,16 @@ export async function verifyCliControlExternalTurnBypassable(
   const readCurrentSessions = () => (typeof getSessions === 'function' ? getSessions() : getSessions);
   const initialTurn = readCurrentTurn();
   const initialSessions = readCurrentSessions();
+  const initialEligible = Boolean(
+    initialTurn
+    && !initialTurn.authority
+    && (
+      isPureExternalCliTurnSummary(initialTurn)
+      || (initialTurn.hasHumanParticipant === false && sharedHostPolicy === false && !sharedHostConfirmationFailed)
+    ),
+  );
   if (
-    !isPureExternalCliTurnSummary(initialTurn)
+    !initialEligible
     || hasActiveSharedParticipantTurnInSessions(initialSessions, readTurn)
   ) {
     return false;

@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
-import { serverRoutes, deliverCliControlPolicyPushLocally } from '../src/routes/server.js';
+import { serverRoutes, deliverCliControlPolicyPushLocally, syncServerCliControlPolicyLive, syncTeamMachineGroupsCliControlPolicyLive } from '../src/routes/server.js';
 import { machinesRoutes } from '../src/routes/machines.js';
 import { DaemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { createPortForwardRoutes } from '../src/routes/port-forward.js';
@@ -122,6 +122,11 @@ function createMockDb() {
         const ids = new Set((params[0] as string[]) ?? []);
         const role = String(params[1]);
         return [...servers.values()].filter((s) => ids.has(s.id) && s.node_role === role).map((s) => ({ id: s.id })) as T[];
+      }
+      if (normalized.includes('FROM servers s WHERE s.user_id = $1') || normalized.includes('SELECT DISTINCT server_id FROM machine_groups WHERE team_id = ANY($1::text[])')) {
+        const teamIds = new Set((params[0] as string[]) ?? []);
+        const ids = [...new Set(machineGroups.filter((g) => teamIds.has(g.team_id)).map((g) => g.server_id))];
+        return ids.map((server_id) => ({ server_id })) as T[];
       }
       // isSharedOrContributedServer
       if (normalized.includes('AS shared')) {
@@ -261,6 +266,12 @@ function createMockDb() {
       if (normalized.includes('FROM users WHERE id = $1')) {
         const u = users.get(String(params[0]));
         return (u ? { id: u.id, status: u.status, role: 'user', sessions_valid_after: 0 } : null) as T | null;
+      }
+      if (normalized.includes('SELECT user_id, COALESCE(cli_control_enabled, FALSE) AS cli_control_enabled, revoked_at FROM servers WHERE id = $1')) {
+        const srv = servers.get(String(params[0]));
+        return (srv && srv.node_role !== NODE_ROLE.CONTROLLED
+          ? { user_id: srv.user_id, cli_control_enabled: srv.cli_control_enabled, revoked_at: srv.revoked_at }
+          : null) as T | null;
       }
       // daemon-auth.ts lookup by id + token_hash
       if (normalized.includes('FROM servers WHERE id = $1 AND token_hash = $2')) {
@@ -429,6 +440,7 @@ describe('host CLI control & group authorization', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     __setLoadedEnterpriseServerPluginForTests(null);
     WsBridge.disposeAll();
   });
@@ -564,6 +576,7 @@ describe('host CLI control & group authorization', () => {
     expect(sendSpy).toHaveBeenCalledWith(JSON.stringify({
       type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
       enabled: true,
+      sharedHost: false,
     }));
 
     // Read-only daemon endpoint returns authoritative enabled state even on shared host without turn header
@@ -572,7 +585,7 @@ describe('host CLI control & group authorization', () => {
       headers: daemonHeaders('host-1', 'tok-host-1'),
     });
     expect(daemonGet.status).toBe(200);
-    await expect(daemonGet.json()).resolves.toEqual({ ok: true, serverId: 'host-1', enabled: true });
+    await expect(daemonGet.json()).resolves.toEqual({ ok: true, serverId: 'host-1', enabled: true, sharedHost: false });
 
     // GET /api/server returns cliControl fields for owner
     const listRes = await app.request('/api/server', { headers: webHeaders('owner-1') });
@@ -895,6 +908,7 @@ describe('host CLI control & group authorization', () => {
     expect(JSON.parse(deliveredFrames[0]!)).toEqual({
       type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
       enabled: false,
+      sharedHost: false,
     });
   });
 
@@ -987,6 +1001,7 @@ describe('host CLI control & group authorization', () => {
     expect(sentFrames.map((f) => JSON.parse(f))).toContainEqual({
       type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
       enabled: true,
+      sharedHost: false,
     });
 
     // If bridge has null (missing status) or disconnected -> conservative 'unconfirmed'
@@ -1007,5 +1022,109 @@ describe('host CLI control & group authorization', () => {
     );
     await expect((await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders })).json())
       .resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'active' });
+  });
+
+  it('syncs accurate sharedHost across /cli-control/daemon, share changes, and group membership pushes without polluting cli_control_enabled', async () => {
+    const state = createMockDb();
+    state.teams.set('team-ext', { id: 'team-ext', name: 'Shared Team' });
+    state.teamMembers.push(
+      { team_id: 'team-ext', user_id: 'owner-1', role: 'owner' },
+      { team_id: 'team-ext', user_id: 'teammate-1', role: 'member' },
+    );
+    state.addServer({ id: 'host-dyn', user_id: 'owner-1', cli_control_enabled: false, cli_control_runtime_status: 'disabled' });
+
+    const pushedFrames: Array<Record<string, unknown>> = [];
+    const bridge = WsBridge.get('host-dyn');
+    let bridgeStatus: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null = 'disabled';
+    (bridge as unknown as {
+      isDaemonConnected: () => boolean;
+      getCliControlRuntimeStatus: () => 'disabled' | 'active' | 'stale' | 'unconfirmed' | null;
+      setCliControlRuntimeStatus: (s: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null) => void;
+      sendToDaemon: (m: string) => boolean;
+    }).isDaemonConnected = () => true;
+    (bridge as unknown as { getCliControlRuntimeStatus: () => 'disabled' | 'active' | 'stale' | 'unconfirmed' | null }).getCliControlRuntimeStatus = () => bridgeStatus;
+    (bridge as unknown as { setCliControlRuntimeStatus: (s: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null) => void }).setCliControlRuntimeStatus = (s) => {
+      bridgeStatus = s;
+    };
+    (bridge as unknown as { sendToDaemon: (m: string) => boolean }).sendToDaemon = (msg) => {
+      pushedFrames.push(JSON.parse(msg) as Record<string, unknown>);
+      return true;
+    };
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    // 1. Private unshared host: enabled=false, sharedHost=false, UI runtimeStatus remains 'disabled'
+    const getPrivateDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
+      method: 'GET',
+      headers: daemonHeaders('host-dyn', 'tok-host-dyn'),
+    });
+    expect(getPrivateDaemon.status).toBe(200);
+    await expect(getPrivateDaemon.json()).resolves.toEqual({
+      ok: true,
+      serverId: 'host-dyn',
+      enabled: false,
+      sharedHost: false,
+    });
+
+    // 2. Host is shared directly (server_shares created) -> live sync pushes sharedHost=true while enabled stays false!
+    state.serverShares.push({
+      server_id: 'host-dyn',
+      target_user_id: 'outsider-1',
+      role: 'participant',
+      exec_granted: false,
+      revoked_at: null,
+      expires_at: null,
+    });
+    await syncServerCliControlPolicyLive(state.db, 'host-dyn');
+    expect(pushedFrames.at(-1)).toEqual({
+      type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+      enabled: false,
+      sharedHost: true,
+    });
+    expect(bridgeStatus).toBe('disabled');
+    const getSharedDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
+      method: 'GET',
+      headers: daemonHeaders('host-dyn', 'tok-host-dyn'),
+    });
+    await expect(getSharedDaemon.json()).resolves.toEqual({
+      ok: true,
+      serverId: 'host-dyn',
+      enabled: false,
+      sharedHost: true,
+    });
+
+    // 3. Direct share revoked -> live sync pushes sharedHost=false again
+    state.serverShares[0]!.revoked_at = Date.now();
+    await syncServerCliControlPolicyLive(state.db, 'host-dyn');
+    expect(pushedFrames.at(-1)).toEqual({
+      type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+      enabled: false,
+      sharedHost: false,
+    });
+
+    // 4. Machine joined team with non-owner member -> syncTeamMachineGroupsCliControlPolicyLive pushes sharedHost=true!
+    state.machineGroups.push({ server_id: 'host-dyn', team_id: 'team-ext' });
+    await syncTeamMachineGroupsCliControlPolicyLive(state.db, 'team-ext');
+    expect(pushedFrames.at(-1)).toEqual({
+      type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+      enabled: false,
+      sharedHost: true,
+    });
+
+    // Owner UI cli-control toggle state remained unpolluted (enabled:false, runtimeStatus:'disabled')
+    const uiRes = await app.request('/api/server/host-dyn/cli-control', {
+      headers: webHeaders('owner-1'),
+    });
+    expect(uiRes.status).toBe(200);
+    await expect(uiRes.json()).resolves.toMatchObject({
+      ok: true,
+      enabled: false,
+      runtimeStatus: 'disabled',
+    });
   });
 });

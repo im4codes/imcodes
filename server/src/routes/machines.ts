@@ -583,6 +583,9 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
     ip,
     details: { serverId, teamId },
   }, c.env.DB).catch(() => {});
+  await import('./server.js')
+    .then(({ syncServerCliControlPolicyLive }) => syncServerCliControlPolicyLive(c.env.DB, serverId))
+    .catch(() => {});
   return c.json({ ok: true, teamId, member });
 });
 

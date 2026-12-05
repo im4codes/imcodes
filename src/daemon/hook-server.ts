@@ -46,6 +46,7 @@ import {
   hasActiveSharedParticipantTurnInSessions,
   isCliControlExternalTurnBypassable,
   verifyCliControlExternalTurnBypassable,
+  type CliControlVerifyResult,
 } from './cli-control-state.js';
 import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
 import { dispatchHookSend } from './send-tool.js';
@@ -417,7 +418,7 @@ function hasActiveSharedParticipantTurn(sessions = listSessions()): boolean {
 
 async function readEffectiveHookParticipantTurn(
   sessionName: string,
-  verifyCliControl?: () => Promise<boolean>,
+  verifyCliControl?: () => Promise<CliControlVerifyResult>,
 ) {
   const turn = readSenderParticipantTurn(sessionName);
   if (!turn) return null;
@@ -450,7 +451,7 @@ async function resolveSharedMachineAuthorityWithBypass(params: {
   sessionName: string;
   expectedInstanceId: string;
   expectedRuntimeEpoch: string;
-  verifyCliControl?: () => Promise<boolean>;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
 }) {
   const initialLive = await resolveLiveSessionSharedMachineAuthority({
     sessionName: params.sessionName,
@@ -464,8 +465,10 @@ async function resolveSharedMachineAuthorityWithBypass(params: {
   if (
     live.resolved.required
     && !live.resolved.authority
-    && live.resolved.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
-    && live.resolved.pureExternalCli === true
+    && (
+      (live.resolved.actorUserId === IMCODES_EXTERNAL_CLI_SENDER && live.resolved.pureExternalCli === true)
+      || live.resolved.hasHumanParticipant === false
+    )
   ) {
     const confirmed = await verifyCliControlExternalTurnBypassable(
       () => readSenderParticipantTurn(live.session.name),
@@ -487,7 +490,8 @@ async function resolveSharedMachineAuthorityWithBypass(params: {
         {
           actorUserId: live.resolved.actorUserId,
           authority: live.resolved.authority,
-          pureExternalCli: live.resolved.pureExternalCli === true,
+          ...(live.resolved.pureExternalCli === true ? { pureExternalCli: true } : {}),
+          ...(live.resolved.hasHumanParticipant === false ? { hasHumanParticipant: false } : {}),
         },
         listSessions(),
         readSenderParticipantTurn,
@@ -1156,7 +1160,7 @@ export interface HookServerOptions {
   listSessionModels?: (sessionName: string) => Promise<import('../../shared/session-model-control.js').SessionModelListResult>;
   switchSessionModel?: (sessionName: string, model?: string, thinking?: string) => Promise<import('../../shared/session-model-control.js').SessionModelSwitchResult | import('../../shared/session-model-control.js').SessionThinkingSwitchResult>;
   /** Test seam for live host CLI-control authoritative verification without touching local config files. */
-  verifyCliControl?: () => Promise<boolean>;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
 }
 
 async function resolveLiveSessionSharedMachineAuthority(params: {
@@ -1197,7 +1201,7 @@ async function resolveLiveSessionSharedMachineAuthority(params: {
 
 function createDaemonSessionSharedMachineAuthorityLoader(
   caller: McpRuntimeCaller,
-  verifyCliControl?: () => Promise<boolean>,
+  verifyCliControl?: () => Promise<CliControlVerifyResult>,
 ): () => Promise<string | null> {
   const sessionName = caller.sessionName?.trim() ?? '';
   const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
@@ -1248,7 +1252,7 @@ export async function invokeDaemonMemoryMcpTool(
   caller: McpRuntimeCaller,
   tool: MemoryMcpDaemonToolName,
   input?: unknown,
-  opts?: { verifyCliControl?: () => Promise<boolean> },
+  opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<Record<string, unknown>> {
   const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl);
   const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
@@ -1267,7 +1271,7 @@ async function invokeDaemonExecutionPoolMcpTool(
   caller: McpRuntimeCaller,
   tool: ExecutionPoolMcpToolName,
   input?: unknown,
-  opts?: { verifyCliControl?: () => Promise<boolean> },
+  opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<Record<string, unknown>> {
   const [
     { createExecutionPoolMcpToolHandlers },
