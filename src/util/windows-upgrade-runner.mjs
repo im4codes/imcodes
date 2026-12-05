@@ -60,7 +60,10 @@ import {
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseWatchdogProcessListing, windowsTaskName } from './windows-daemon-watchdog.mjs';
+import {
+  parseWatchdogProcessListing, windowsTaskName, inspectWindowsDaemonTask,
+  hasManagedWindowsLauncher, hasManagedWindowsStartup,
+} from './windows-daemon-watchdog.mjs';
 
 // IMCODES_HOME is already the state directory.  Otherwise honor an explicit
 // HOME override before falling back to the platform homedir; this keeps
@@ -533,27 +536,52 @@ function waitForNewDaemon(killedPids, ms) {
 function relaunchDaemon(shim, stepLabel) {
   trace(7, `pre-repair-watchdog${stepLabel}`);
   log(`regenerating launch chain via repair-watchdog${stepLabel}`);
+  let needsLegacyLaunch = false;
+  let launchRequested = false;
   try {
-    const r = spawnCmdShim(shim, ['repair-watchdog'], {
+    // An older repair-watchdog unconditionally rewrites the task. Commander
+    // rejects this new option before entering that old action, including
+    // when a failed switch rolls back to an old package.
+    const r = spawnCmdShim(shim, ['repair-watchdog', '--preserve-registration'], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', windowsHide: true, timeout: FAST_CMD_TIMEOUT_MS,
     });
     if (r.status !== 0) log(`repair-watchdog exit ${r.status}: ${(r.stderr || '').trim()}`);
     trace(7, `post-repair-watchdog${stepLabel}`, `exit=${r.status}`);
+    launchRequested = r.status === 0;
+    needsLegacyLaunch = r.status !== 0 && /unknown option ['"]--preserve-registration['"]/i.test(r.stderr || '');
   } catch (e) {
     log(`repair-watchdog warning: ${e?.message ?? e}`);
   }
-  // Never spawn VBS directly: that creates an unmanaged watchdog Task Scheduler cannot observe or recover.
   trace(8, `pre-scheduled-task-launch${stepLabel}`);
-  log(`starting new watchdog via Task Scheduler${stepLabel}`);
+  // A supported repair command owns its complete launch path. Never bypass
+  // a refusal or failed task start with an unconditional schtasks /Run.
+  if (!needsLegacyLaunch || process.platform !== 'win32') return launchRequested;
+  const vbs = join(IMCODES_HOME, 'daemon-launcher.vbs');
+  const { status } = inspectWindowsDaemonTask(DAEMON_TASK, vbs);
+  if (status === 'missing' && hasManagedWindowsStartup(IMCODES_HOME, DEFAULT_STATE_DIR, DAEMON_TASK)
+    && hasManagedWindowsLauncher(IMCODES_HOME)) {
+    log(`launching existing Startup fallback${stepLabel}`);
+    const child = spawn('wscript.exe', [vbs], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (error) => log(`Startup fallback launch failed: ${error.message}`));
+    child.unref();
+    return !!child.pid;
+  }
+  if (status !== 'healthy' && status !== 'legacy' && status !== 'custom') {
+    log(`previous watchdog registration preserved (${status}); no scheduled launch attempted`);
+    return false;
+  }
+  log(`starting existing watchdog via Task Scheduler${stepLabel}`);
   try {
     const taskStart = spawnSync('schtasks', ['/Run', '/TN', DAEMON_TASK], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', windowsHide: true, timeout: FAST_CMD_TIMEOUT_MS,
     });
     trace(8, `post-scheduled-task-launch${stepLabel}`, `exit=${taskStart.status}`);
     if (taskStart.status !== 0) log(`scheduled task start warning [exit ${taskStart.status}]: ${(taskStart.stderr || '').trim()}`);
+    return taskStart.status === 0;
   } catch (e) {
     log(`scheduled task start warning: ${e?.message ?? e}`);
     trace(8, `scheduled-task-launch-failed${stepLabel}`);
+    return false;
   }
 }
 
@@ -720,11 +748,11 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
 
   const restartPrevious = (why) => {
     log(`${why} — relaunching the previous version`);
-    relaunchDaemon(shim, ' [previous version]');
+    const launchRequested = relaunchDaemon(shim, ' [previous version]');
     // The watchdog parks on upgrade.lock: release it so the relaunched daemon can actually start.
     clearLock();
     const pid = waitForNewDaemon(killed, 45_000);
-    log(pid ? `previous version is running again: PID ${pid}` : 'WARNING: no live daemon after relaunching the previous version — the watchdog will keep retrying');
+    log(pid ? `previous version is running again: PID ${pid}` : 'WARNING: no live daemon after relaunching the previous version' + (launchRequested ? '; watchdog launch requested' : '; watchdog launch not confirmed'));
   };
 
   trace(9, 'pre-switch');
@@ -788,7 +816,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
     return false;
   }
 
-  relaunchDaemon(shim, '');
+  const launchRequested = relaunchDaemon(shim, '');
 
   // Step 9: release the lock now -- the watchdog exits :wait_loop and launches the new daemon as soon as the
   // lock is gone, and the health check below needs that daemon. (The `finally` clears it again if a throw skips this.)
@@ -809,7 +837,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
     rollBack('the daemon did not come back on the new package');
     return false;
   } else {
-    log('health check: no daemon was running before, none is expected (the watchdog will start one)');
+    log('health check: no daemon was running before; ' + (launchRequested ? 'watchdog launch requested' : 'watchdog launch not confirmed'));
     trace(10, 'health-check-skipped');
   }
 

@@ -1378,20 +1378,27 @@ program
   .command('repair-watchdog')
   .alias('r')
   .description('Regenerate Windows daemon watchdog files and (re)start the watchdog (alias: r)')
+  .option('--preserve-registration', 'Preserve an existing watchdog registration during upgrade')
   .action(async () => {
     if (process.platform !== 'win32') {
       console.log('This command is only needed on Windows.');
       return;
     }
     const { regenerateAllArtifacts } = await import('./util/windows-launch-artifacts.js');
-    await regenerateAllArtifacts();
+    const result = await regenerateAllArtifacts();
+    if (!result.launchMode) {
+      console.error(`Watchdog registration was not repaired (${result.registration}). Existing startup policy was preserved.`);
+      process.exitCode = 1;
+      return;
+    }
     // Use the single reusable ensureDaemonRunning() that handles every
     // edge case (orphan daemons, crash-loop watchdogs, stale PID files).
     const { ensureDaemonRunning } = await import('./util/windows-daemon.js');
-    if (ensureDaemonRunning(process.pid)) {
+    if (ensureDaemonRunning(process.pid, result.launchMode)) {
       console.log('Watchdog files regenerated and daemon restarted.');
     } else {
-      console.log('Watchdog files regenerated. Daemon will start on next login (Startup shortcut).');
+      console.error(`Watchdog registration status: ${result.registration}. Daemon restart could not be confirmed.`);
+      process.exitCode = 1;
     }
   });
 

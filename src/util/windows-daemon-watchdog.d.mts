@@ -26,3 +26,14 @@ export function windowsTaskName(
   stateHome: string,
   defaultHome?: string,
 ): string;
+
+export type WindowsDaemonTaskStatus = 'healthy' | 'legacy' | 'custom' | 'disabled' | 'foreign' | 'missing' | 'unavailable' | 'manual';
+export interface WindowsDaemonTaskInspection {
+  status: WindowsDaemonTaskStatus;
+  xml?: string;
+}
+export function classifyWindowsDaemonTask(registration: unknown, vbsPath: string, systemRoot?: string): WindowsDaemonTaskStatus;
+export function inspectWindowsDaemonTask(taskName: string, vbsPath: string, run?: (script: string) => string): WindowsDaemonTaskInspection;
+export function repairWindowsLegacyDaemonTask(taskName: string, inspection: WindowsDaemonTaskInspection, run?: (script: string) => string): boolean;
+export function hasManagedWindowsLauncher(stateHome: string): boolean;
+export function hasManagedWindowsStartup(stateHome: string, defaultHome: string, taskName: string): boolean;
