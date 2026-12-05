@@ -425,6 +425,10 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
   let openSockets: WebSocket[] = [];
   let pluginAllowedPairs: Set<string>;
   let pluginHookOverride: ((db: Database, parentUserId: string, targetUserId: string, now: number) => Promise<boolean>) | null;
+  let srvSeq = 0;
+  let srvBId = 'srv_b';
+  let srvCtrlBId = 'srv_ctrl_b';
+  let srvSharedId = 'srv_shared';
 
   beforeEach(async () => {
     clearTcpTunnelTicketsForTests();
@@ -435,6 +439,10 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
     openSockets = [];
     pluginAllowedPairs = new Set(['parent_a->user_b', 'parent_d->user_b']);
     pluginHookOverride = null;
+    srvSeq += 1;
+    srvBId = `srv_b_${srvSeq}`;
+    srvCtrlBId = `srv_ctrl_b_${srvSeq}`;
+    srvSharedId = `srv_shared_${srvSeq}`;
 
     state.users.set('parent_a', {
       id: 'parent_a', username: 'parenta', display_name: 'Parent A',
@@ -453,20 +461,20 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       status: 'active', sessions_valid_after: 1_000, password_must_change: false, is_admin: false, role: 'member',
     });
 
-    state.servers.set('srv_b', {
-      id: 'srv_b', user_id: 'user_b', name: 'B Host',
+    state.servers.set(srvBId, {
+      id: srvBId, user_id: 'user_b', name: 'B Host',
       token_hash: sha256Hex(DAEMON_TOKEN_B), node_role: 'full', revoked_at: null,
     });
-    state.servers.set('srv_ctrl_b', {
-      id: 'srv_ctrl_b', user_id: 'user_b', name: 'B Ctrl',
+    state.servers.set(srvCtrlBId, {
+      id: srvCtrlBId, user_id: 'user_b', name: 'B Ctrl',
       token_hash: sha256Hex(DAEMON_TOKEN_CTRL_B), node_role: 'controlled', revoked_at: null,
     });
-    state.servers.set('srv_shared', {
-      id: 'srv_shared', user_id: 'owner_x', name: 'Shared Host',
+    state.servers.set(srvSharedId, {
+      id: srvSharedId, user_id: 'owner_x', name: 'Shared Host',
       token_hash: sha256Hex('daemon-shared'), node_role: 'full', revoked_at: null,
     });
     state.shares.set('share_b', {
-      id: 'share_b', serverId: 'srv_shared', targetUserId: 'user_b',
+      id: 'share_b', serverId: srvSharedId, targetUserId: 'user_b',
       role: 'viewer', revokedAt: null, expiresAt: null,
     });
 
@@ -568,19 +576,19 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       'Content-Type': 'application/json',
     };
     const [wsRes, rdRes, gtRes, voiceRes, tcpRes, docRes, shareRes] = await Promise.all([
-      fetch(`${baseUrl}/api/auth/ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ serverId: 'srv_b' }) }),
-      fetch(`${baseUrl}/api/auth/ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ serverId: 'srv_ctrl_b' }) }),
+      fetch(`${baseUrl}/api/auth/ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ serverId: srvBId }) }),
+      fetch(`${baseUrl}/api/auth/ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ serverId: srvCtrlBId }) }),
       fetch(`${baseUrl}/api/global-tasks/ws-ticket`, { method: 'POST', headers }),
       fetch(`${baseUrl}/api/voice/ws-ticket`, { method: 'POST', headers }),
-      fetch(`${baseUrl}/api/server/srv_b/tcp-tunnel/ticket`, { method: 'POST', headers, body: JSON.stringify({ port: 8080 }) }),
-      fetch(`${baseUrl}/api/onlyoffice/doc-ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ serverId: 'srv_b', path: '/notes.docx' }) }),
-      fetch(`${baseUrl}/api/shares/ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ target: { kind: 'server', serverId: 'srv_shared' } }) }),
+      fetch(`${baseUrl}/api/server/${srvBId}/tcp-tunnel/ticket`, { method: 'POST', headers, body: JSON.stringify({ port: 8080 }) }),
+      fetch(`${baseUrl}/api/onlyoffice/doc-ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ serverId: srvBId, path: '/notes.docx' }) }),
+      fetch(`${baseUrl}/api/shares/ws-ticket`, { method: 'POST', headers, body: JSON.stringify({ target: { kind: 'server', serverId: srvSharedId } }) }),
     ]);
     return { wsRes, rdRes, gtRes, voiceRes, tcpRes, docRes, shareRes };
   }
 
   it('preserves companion provenance across all 6 WS ticket routes while leaving normal tickets unchanged, and rejects when plugin/slot missing', async () => {
-    await connectAuthenticatedDaemon(baseWsUrl, 'srv_b', DAEMON_TOKEN_B, openSockets);
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
     const compToken = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin' });
     const nativeToken = signNativeUserJwt('user_b');
 
@@ -640,13 +648,13 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
         [EXPECTED_USER_ID_HEADER]: 'user_b',
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ serverId: 'srv_b' }),
+      body: JSON.stringify({ serverId: srvBId }),
     });
     expect([401, 403]).toContain(noPluginRes.status);
   });
 
   it('re-verifies companion authorization at every WS upgrade path, rejects unconsumed pre-unbind tickets and malformed companion tickets', async () => {
-    await connectAuthenticatedDaemon(baseWsUrl, 'srv_b', DAEMON_TOKEN_B, openSockets);
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
 
     const compToken = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin' });
     const mintedWhileAllowed = await mintTickets(compToken, 'user_b');
@@ -662,12 +670,12 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
     pluginAllowedPairs.delete('parent_a->user_b');
 
     const upgradeAttempts: Array<[string, Promise<WsConnectResult>]> = [
-      ['server-ws', openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(wsTicket)}`, openSockets)],
-      ['remote-desktop-ws', openWs(`${baseWsUrl}${REMOTE_DESKTOP_SIGNALING_PATH}?${REMOTE_DESKTOP_SERVER_ID_QUERY}=srv_ctrl_b&ticket=${encodeURIComponent(rdTicket)}`, openSockets)],
-      ['share-ws', openWs(`${baseWsUrl}/api/server/srv_shared/ws?ticket=${encodeURIComponent(shareTicket)}`, openSockets)],
+      ['server-ws', openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(wsTicket)}`, openSockets)],
+      ['remote-desktop-ws', openWs(`${baseWsUrl}${REMOTE_DESKTOP_SIGNALING_PATH}?${REMOTE_DESKTOP_SERVER_ID_QUERY}=${srvCtrlBId}&ticket=${encodeURIComponent(rdTicket)}`, openSockets)],
+      ['share-ws', openWs(`${baseWsUrl}/api/server/${srvSharedId}/ws?ticket=${encodeURIComponent(shareTicket)}`, openSockets)],
       ['global-tasks-ws', openWs(`${baseWsUrl}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(gtTicket)}`, openSockets)],
       ['voice-ws', openWs(`${baseWsUrl}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(voiceTicket)}`, openSockets)],
-      ['tcp-tunnel-ws', openWs(`${baseWsUrl}/api/server/srv_b/tcp-tunnel?ticket=${encodeURIComponent(tcpTicket)}`, openSockets)],
+      ['tcp-tunnel-ws', openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(tcpTicket)}`, openSockets)],
       ['doc-ws', openWs(`${baseWsUrl}${ONLYOFFICE_DOC_WS_PATH}?ticket=${encodeURIComponent(docTicket)}`, openSockets)],
     ];
 
@@ -690,7 +698,7 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
     const slotMint = await mintTickets(slotCompToken, 'user_b');
     const slotWsTicket = ((await slotMint.wsRes.json()) as { ticket: string }).ticket;
     state.refreshTokens.get('rt_a_slot_b')!.used_at = Date.now();
-    const slotRejected = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(slotWsTicket)}`, openSockets);
+    const slotRejected = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(slotWsTicket)}`, openSockets);
     expect(slotRejected.opened).toBe(false);
     if (!slotRejected.opened && slotRejected.statusCode !== undefined) {
       expect([401, 403]).toContain(slotRejected.statusCode);
@@ -700,13 +708,13 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
     // Boundary 2: Malformed / tampered companion tickets (missing source, missing slotFamilyHash, self-parent) MUST fail closed
     const nowSec = Math.floor(Date.now() / 1000);
     const malformedTickets = [
-      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: 'srv_b', jti: randomHex(8), iat: nowSec, sva: 1000, parentSub: 'parent_a' }, SIGNING_KEY, 60),
-      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: 'srv_b', jti: randomHex(8), iat: nowSec, sva: 1000, companionParentUserId: 'parent_a', source: 'slot' }, SIGNING_KEY, 60),
-      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: 'srv_b', jti: randomHex(8), iat: nowSec, sva: 1000, companionParentUserId: 'user_b', source: 'plugin' }, SIGNING_KEY, 60),
-      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: 'srv_b', jti: randomHex(8), iat: nowSec, sva: 1000, companionParentUserId: 'parent_a', source: 'unknown_kind' }, SIGNING_KEY, 60),
+      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: srvBId, jti: randomHex(8), iat: nowSec, sva: 1000, parentSub: 'parent_a' }, SIGNING_KEY, 60),
+      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: srvBId, jti: randomHex(8), iat: nowSec, sva: 1000, companionParentUserId: 'parent_a', source: 'slot' }, SIGNING_KEY, 60),
+      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: srvBId, jti: randomHex(8), iat: nowSec, sva: 1000, companionParentUserId: 'user_b', source: 'plugin' }, SIGNING_KEY, 60),
+      signJwt({ sub: 'user_b', type: 'ws-ticket', sid: srvBId, jti: randomHex(8), iat: nowSec, sva: 1000, companionParentUserId: 'parent_a', source: 'unknown_kind' }, SIGNING_KEY, 60),
     ];
     for (const bad of malformedTickets) {
-      const r = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(bad)}`, openSockets);
+      const r = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(bad)}`, openSockets);
       expect(r.opened).toBe(false);
       if (!r.opened && r.statusCode !== undefined) expect([401, 403]).toContain(r.statusCode);
     }
@@ -720,7 +728,7 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
     const malformedDocToken = 'malformed-doc-ticket-1';
     state.docWsTickets.set(sha256Hex(malformedDocToken), {
       claims_json: JSON.stringify({
-        serverId: 'srv_b',
+        serverId: srvBId,
         path: '/notes.docx',
         userId: 'user_b',
         companionParentUserId: 'parent_a',
@@ -734,7 +742,7 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
   });
 
   it('prevents concurrent unbind during async handshake from leaving an active companion socket via pod epoch race protection', async () => {
-    await connectAuthenticatedDaemon(baseWsUrl, 'srv_b', DAEMON_TOKEN_B, openSockets);
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
 
     const compToken = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin' });
     const mint1 = await mintTickets(compToken, 'user_b');
@@ -759,15 +767,15 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       }
       return pluginAllowedPairs.has(`${parentUserId}->${targetUserId}`);
     };
-    const racedWs = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(wsTicket)}`, openSockets);
+    const racedWs = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(wsTicket)}`, openSockets);
     expect(racedWs.opened).toBe(false);
-    expect(WsBridge.get('srv_b').browserCount).toBe(0);
+    expect(WsBridge.get(srvBId).browserCount).toBe(0);
 
     // Race test 2: Always stale true inside plugin hook while revokeCompanionWsSessions bumps epoch mid-upgrade on global-tasks, tcp-tunnel, and doc-ws
     pluginAllowedPairs.add('parent_a->user_b');
     for (const [label, url] of [
       ['global-tasks', `${baseWsUrl}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(gtTicket)}`],
-      ['tcp-tunnel', `${baseWsUrl}/api/server/srv_b/tcp-tunnel?ticket=${encodeURIComponent(tcpTicket)}`],
+      ['tcp-tunnel', `${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(tcpTicket)}`],
       ['doc-ws', `${baseWsUrl}${ONLYOFFICE_DOC_WS_PATH}?ticket=${encodeURIComponent(docTicket)}`],
     ] as const) {
       pluginHookOverride = async (_db, parentUserId, targetUserId) => {
@@ -786,12 +794,12 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       }
     }
     expect(globalTaskHub.hasLiveUserSocket('user_b')).toBe(false);
-    expect(WsBridge.get('srv_b').getActiveTcpTunnelSessionCount()).toBe(0);
+    expect(WsBridge.get(srvBId).getActiveTcpTunnelSessionCount()).toBe(0);
   });
 
   it('selectively disconnects only (parentUserId, targetUserId) companion WS locally & via PG NOTIFY without harming native or sibling sessions', async () => {
-    const daemonB = await connectAuthenticatedDaemon(baseWsUrl, 'srv_b', DAEMON_TOKEN_B, openSockets);
-    await connectAuthenticatedDaemon(baseWsUrl, 'srv_ctrl_b', DAEMON_TOKEN_CTRL_B, openSockets);
+    const daemonB = await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
+    await connectAuthenticatedDaemon(baseWsUrl, srvCtrlBId, DAEMON_TOKEN_CTRL_B, openSockets);
 
     const tokParentA = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin' });
     const tokParentD = signCompanionJwt({ parentUserId: 'parent_d', targetUserId: 'user_b', source: 'plugin' });
@@ -818,12 +826,12 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       const shareT = ((await m.shareRes.json()) as { ticket: string }).ticket;
 
       const conns = {
-        ws: await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(wsT)}`, openSockets),
-        rd: await openWs(`${baseWsUrl}${REMOTE_DESKTOP_SIGNALING_PATH}?${REMOTE_DESKTOP_SERVER_ID_QUERY}=srv_ctrl_b&ticket=${encodeURIComponent(rdT)}`, openSockets),
-        share: await openWs(`${baseWsUrl}/api/server/srv_shared/ws?ticket=${encodeURIComponent(shareT)}`, openSockets),
+        ws: await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(wsT)}`, openSockets),
+        rd: await openWs(`${baseWsUrl}${REMOTE_DESKTOP_SIGNALING_PATH}?${REMOTE_DESKTOP_SERVER_ID_QUERY}=${srvCtrlBId}&ticket=${encodeURIComponent(rdT)}`, openSockets),
+        share: await openWs(`${baseWsUrl}/api/server/${srvSharedId}/ws?ticket=${encodeURIComponent(shareT)}`, openSockets),
         gt: await openWs(`${baseWsUrl}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(gtT)}`, openSockets),
         voice: await openWs(`${baseWsUrl}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(voiceT)}`, openSockets),
-        tcp: await openWs(`${baseWsUrl}/api/server/srv_b/tcp-tunnel?ticket=${encodeURIComponent(tcpT)}`, openSockets),
+        tcp: await openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(tcpT)}`, openSockets),
         doc: await openWs(`${baseWsUrl}${ONLYOFFICE_DOC_WS_PATH}?ticket=${encodeURIComponent(docT)}`, openSockets),
       };
       for (const [k, res] of Object.entries(conns)) {
@@ -916,7 +924,7 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
   });
 
   it('POST /api/auth/logout revokes only matching slot-family companion WS and periodic watch has zero overhead without companion sockets', async () => {
-    await connectAuthenticatedDaemon(baseWsUrl, 'srv_b', DAEMON_TOKEN_B, openSockets);
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
 
     // 1. Open TWO distinct 'slot' companion sockets (fam_slot_b_1 from this browser, fam_slot_b_2 from another browser),
     //    ONE 'plugin' companion socket (parent_a -> user_b), and ONE native user_b socket.
@@ -938,10 +946,10 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       mintTickets(nativeToken, 'user_b'),
     ]);
 
-    const cSlot1 = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(((await tSlot1.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
-    const cSlot2 = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(((await tSlot2.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
-    const cPlugin = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(((await tPlugin.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
-    const cNative = await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(((await tNative.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cSlot1 = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await tSlot1.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cSlot2 = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await tSlot2.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cPlugin = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await tPlugin.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cNative = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await tNative.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
 
     expect(cSlot1.opened && cSlot2.opened && cPlugin.opened && cNative.opened).toBe(true);
     if (!cSlot1.opened || !cSlot2.opened || !cPlugin.opened || !cNative.opened) return;
@@ -995,7 +1003,7 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
   });
 
   it('rejects companion upgrades on parent disable/password-change/session-reset, malformed share tickets, and revalidates companion TCP tunnels', async () => {
-    await connectAuthenticatedDaemon(baseWsUrl, 'srv_b', DAEMON_TOKEN_B, openSockets);
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
 
     const nowSec = Math.floor(Date.now() / 1000);
     const compToken = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin', parentIat: nowSec });
@@ -1015,17 +1023,17 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
 
     // Parent disabled -> pre-minted companion ws-ticket fails
     state.users.get('parent_a')!.status = 'disabled';
-    expect((await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(wsTicketA1)}`, openSockets)).opened).toBe(false);
+    expect((await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(wsTicketA1)}`, openSockets)).opened).toBe(false);
     state.users.get('parent_a')!.status = 'active';
 
     // Parent password_must_change -> pre-minted companion ws-ticket fails
     state.users.get('parent_a')!.password_must_change = true;
-    expect((await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(wsTicketA2)}`, openSockets)).opened).toBe(false);
+    expect((await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(wsTicketA2)}`, openSockets)).opened).toBe(false);
     state.users.get('parent_a')!.password_must_change = false;
 
     // Parent session reset after parentIat -> pre-minted companion ws-ticket fails
     state.users.get('parent_a')!.sessions_valid_after = (nowSec + 60) * 1000;
-    expect((await openWs(`${baseWsUrl}/api/server/srv_b/ws?ticket=${encodeURIComponent(wsTicketA3)}`, openSockets)).opened).toBe(false);
+    expect((await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(wsTicketA3)}`, openSockets)).opened).toBe(false);
     state.users.get('parent_a')!.sessions_valid_after = 1_000;
 
     // Malformed share-ws-ticket (partial companion claims: parentSub without source) fails closed
@@ -1033,10 +1041,10 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       type: 'share-ws-ticket',
       sub: 'user_b',
       jti: randomHex(12),
-      serverId: 'srv_shared',
-      target: { kind: 'server', serverId: 'srv_shared' },
+      serverId: srvSharedId,
+      target: { kind: 'server', serverId: srvSharedId },
       snapshot: {
-        target: { kind: 'server', serverId: 'srv_shared' },
+        target: { kind: 'server', serverId: srvSharedId },
         effectiveRole: 'viewer',
         historyCutoffAt: 0,
         nextCoverageRecheckAt: null,
@@ -1049,16 +1057,16 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       sva: 1_000,
       parentSub: 'parent_a',
     }, SIGNING_KEY, 30);
-    expect((await openWs(`${baseWsUrl}/api/server/srv_shared/ws?ticket=${encodeURIComponent(badShareJwt)}`, openSockets)).opened).toBe(false);
+    expect((await openWs(`${baseWsUrl}/api/server/${srvSharedId}/ws?ticket=${encodeURIComponent(badShareJwt)}`, openSockets)).opened).toBe(false);
 
     // TCP tunnel revalidation evicts companion tunnel when plugin unbinds while keeping native tunnel open
-    const tcpCompRes = await openWs(`${baseWsUrl}/api/server/srv_b/tcp-tunnel?ticket=${encodeURIComponent(((await mintA.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
-    const tcpNativeRes = await openWs(`${baseWsUrl}/api/server/srv_b/tcp-tunnel?ticket=${encodeURIComponent(((await mintB.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const tcpCompRes = await openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(((await mintA.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const tcpNativeRes = await openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(((await mintB.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
     expect(tcpCompRes.opened && tcpNativeRes.opened).toBe(true);
     if (!tcpCompRes.opened || !tcpNativeRes.opened) return;
 
     pluginAllowedPairs.delete('parent_a->user_b');
-    const revalidatedClosed = await WsBridge.get('srv_b').revalidateTcpTunnelSessions(undefined, state.db);
+    const revalidatedClosed = await WsBridge.get(srvBId).revalidateTcpTunnelSessions(undefined, state.db);
     expect(revalidatedClosed).toBe(1);
     expect(await tcpCompRes.closedPromise).toEqual({
       code: ACCOUNT_WS_CLOSE_CODE,
