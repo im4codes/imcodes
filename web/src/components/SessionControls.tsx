@@ -2730,6 +2730,9 @@ function getComposerUploadWakeEpoch(): string {
 }
 
 export function resetPendingUploadRecoveryForTests(): void {
+  // Real uploads intentionally survive unmount; test teardown must cancel
+  // outstanding persistence before forgetting its controller.
+  for (const controller of composerUploadAbortControllers.values()) controller.abort();
   recoveredPendingUploadIds.clear();
   composerUploadClientIds.clear();
   composerUploadRetryFiles.clear();

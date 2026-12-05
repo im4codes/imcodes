@@ -12,6 +12,7 @@ import {
   persistPendingUploadFile,
   resetPendingUploadStoreForTests,
 } from '../src/pending-upload-store.js';
+import * as pendingUploadStore from '../src/pending-upload-store.js';
 import type { SessionInfo } from '../src/types.js';
 
 const { directMocks, stableT, stableI18n } = vi.hoisted(() => ({
@@ -188,14 +189,30 @@ async function chooseR2File(file: File) {
   });
 }
 
+// Wait for the actual lifecycle transition, not repeated accessible-role
+// queries over the large composer DOM while IndexedDB is still persisting.
+function waitForUploadState(
+  key: string,
+  matches: (uploads: ReturnType<typeof __composerUploadProgressForTests.getSnapshot>['uploads']) => boolean,
+): Promise<void> {
+  if (matches(__composerUploadProgressForTests.getSnapshot(key).uploads)) return Promise.resolve();
+  return new Promise(resolve => {
+    const unsubscribe = __composerUploadProgressForTests.subscribe(key, ({ uploads }) => {
+      if (!matches(uploads)) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', () => {
   const prevCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
 
   beforeEach(async () => {
     localStorage.clear();
     sessionStorage.clear();
-    resetPendingUploadStoreForTests();
     resetPendingUploadRecoveryForTests();
+    resetPendingUploadStoreForTests();
     resetUploadLifecycleForTests();
     vi.stubGlobal('indexedDB', new IDBFactory());
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -212,8 +229,8 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     cleanup();
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
-    resetPendingUploadStoreForTests();
     resetPendingUploadRecoveryForTests();
+    resetPendingUploadStoreForTests();
     resetUploadLifecycleForTests();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -911,7 +928,11 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         serverId="srv-1"
       />,
     );
-    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await waitForUploadState('composer:session:sess-a', uploads => uploads.length === 0);
+    });
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+    expect(await listPendingUploadsForKey('composer:session:sess-a', 'srv-1')).toHaveLength(0);
   });
 
   it.each(['manual retry', 'online retry', 'dismiss'] as const)(
@@ -931,10 +952,14 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         },
       });
       const retried = Promise.withResolvers<ReturnType<typeof uploadResult>>();
+      const retryStarted = Promise.withResolvers<void>();
+      const session = makeSession('batch-' + recovery.replace(' ', '-'));
+      const key = 'composer:session:' + session.name;
       let failedFileAttempts = 0;
       directMocks.uploadFileWithDirectFallback.mockImplementation(async ({ file }: { file: File }) => {
         if (file.name === 'ready.txt') return uploadResult(file.name);
         if (++failedFileAttempts === 1) throw new Error('network error');
+        retryStarted.resolve();
         return retried.promise;
       });
       const ws = makeWs();
@@ -942,7 +967,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         <SessionControls
           ws={ws as never}
           connected={true}
-          activeSession={makeSession()}
+          activeSession={session}
           quickData={makeQuickData() as never}
           serverId="srv-1"
         />,
@@ -950,48 +975,67 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       const input = screen.getByRole('textbox');
       input.textContent = 'keep this draft';
       fireEvent.input(input);
-      fireEvent.paste(input, {
-        clipboardData: {
-          files: [new File(['a'], 'ready.txt'), new File(['b'], 'failed.txt')],
-          getData: () => '',
-        },
-      });
-
-      const retry = await screen.findByRole<HTMLButtonElement>('button', { name: 'Retry: failed.txt' });
-      const dismiss = screen.getByRole<HTMLButtonElement>('button', { name: 'upload.dismiss_failure: failed.txt' });
       const send = screen.getByRole<HTMLButtonElement>('button', { name: 'common.send' });
-      expect(retry.disabled).toBe(false);
-      expect(dismiss.disabled).toBe(false);
-      expect(send.disabled).toBe(true);
-      fireEvent.click(send);
-      fireEvent.keyDown(input, { key: 'Enter' });
-      expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-      expect(screen.getByText('upload.send_blocked_failed')).toBeTruthy();
-
-      if (recovery === 'dismiss') {
-        fireEvent.click(dismiss);
-      } else {
-        const observed: string[][] = [];
-        const unsubscribe = __composerUploadProgressForTests.subscribe('composer:session:my-session', ({ uploads }) => {
-          observed.push(uploads.filter((item) => item.name === 'failed.txt').map((item) => item.status));
+      try {
+        await act(async () => {
+          fireEvent.paste(input, {
+            clipboardData: {
+              files: [new File(['a'], 'ready.txt'), new File(['b'], 'failed.txt')],
+              getData: () => '',
+            },
+          });
+          await waitForUploadState(key, uploads =>
+            uploads.some(item => item.name === 'ready.txt' && item.status === 'done')
+            && uploads.some(item => item.name === 'failed.txt' && item.status === 'error'));
         });
-        try {
-          if (recovery === 'manual retry') fireEvent.click(retry);
-          else act(() => { window.dispatchEvent(new Event('online')); });
-          await waitFor(() => expect(failedFileAttempts).toBe(2));
-          expect(observed[0]).toEqual(['uploading']);
-          expect(observed.every((statuses) => statuses.includes('uploading'))).toBe(true);
-          expect(send.disabled).toBe(true);
-          fireEvent.keyDown(input, { key: 'Enter' });
-          expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
-          expect(screen.getByText('upload.uploading')).toBeTruthy();
-        } finally {
-          unsubscribe();
-          retried.resolve(uploadResult('failed.txt'));
+
+        const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry: failed.txt' });
+        const dismiss = screen.getByRole<HTMLButtonElement>('button', { name: 'upload.dismiss_failure: failed.txt' });
+        expect(retry.disabled).toBe(false);
+        expect(dismiss.disabled).toBe(false);
+        expect(send.disabled).toBe(true);
+        fireEvent.click(send);
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+        expect(screen.getByText('upload.send_blocked_failed')).toBeTruthy();
+
+        if (recovery === 'dismiss') {
+          fireEvent.click(dismiss);
+        } else {
+          const observed: string[][] = [];
+          const unsubscribe = __composerUploadProgressForTests.subscribe(key, ({ uploads }) => {
+            observed.push(uploads.filter((item) => item.name === 'failed.txt').map((item) => item.status));
+          });
+          try {
+            await act(async () => {
+              if (recovery === 'manual retry') fireEvent.click(retry);
+              else window.dispatchEvent(new Event('online'));
+              await retryStarted.promise;
+            });
+            expect(failedFileAttempts).toBe(2);
+            expect(observed[0]).toEqual(['uploading']);
+            expect(observed.every((statuses) => statuses.includes('uploading'))).toBe(true);
+            expect(send.disabled).toBe(true);
+            fireEvent.keyDown(input, { key: 'Enter' });
+            expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+            expect(screen.getByText('upload.uploading')).toBeTruthy();
+          } finally {
+            unsubscribe();
+          }
         }
+      } finally {
+        // Settle the deferred transport even if an earlier assertion fails.
+        await act(async () => { retried.resolve(uploadResult('failed.txt')); });
       }
 
-      await waitFor(() => expect(send.disabled).toBe(false));
+      await act(async () => {
+        await waitForUploadState(key, uploads => uploads.length === 0);
+      });
+      expect(send.disabled).toBe(false);
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls.map(([options]) => [options.sessionName, options.file.name]).sort()).toEqual(
+        (recovery === 'dismiss' ? ['failed.txt', 'ready.txt'] : ['failed.txt', 'failed.txt', 'ready.txt']).map(name => [session.name, name]),
+      );
+      expect(await listPendingUploadsForKey(key, 'srv-1')).toHaveLength(0);
       fireEvent.keyDown(input, { key: 'Enter' });
       const paths = recovery === 'dismiss' ? '#1:(/tmp/ready.txt)' : '#1:(/tmp/ready.txt) #2:(/tmp/failed.txt)';
       expect(ws.sendSessionCommandUrgent).toHaveBeenCalledExactlyOnceWith('send', expect.objectContaining({
@@ -999,6 +1043,49 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       }));
     },
   );
+
+  it('cancels late persistence during test teardown before it reaches the next transport mock', async () => {
+    const started = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<ArrayBuffer>();
+    const finished = Promise.withResolvers<void>();
+    const persist = pendingUploadStore.persistPendingUploadFile;
+    vi.spyOn(pendingUploadStore, 'persistPendingUploadFile').mockImplementation(async options => {
+      try {
+        return await persist(options);
+      } finally {
+        finished.resolve();
+      }
+    });
+    const file = new File(['delayed'], 'late.txt');
+    const chunk = file.slice();
+    Object.defineProperty(chunk, 'arrayBuffer', {
+      value: () => {
+        started.resolve();
+        return read.promise;
+      },
+    });
+    vi.spyOn(file, 'slice').mockReturnValue(chunk);
+    render(<SessionControls ws={makeWs() as never} connected activeSession={makeSession('late-persist')}
+      quickData={makeQuickData() as never} serverId="srv-1" />);
+    try {
+      await act(async () => {
+        fireEvent.paste(screen.getByRole('textbox'), {
+          clipboardData: { files: [file], getData: () => '' },
+        });
+        await started.promise;
+      });
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+      cleanup();
+      resetPendingUploadRecoveryForTests();
+    } finally {
+      await act(async () => {
+        read.resolve(new TextEncoder().encode('delayed').buffer);
+        await finished.promise;
+      });
+    }
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+    expect(await listPendingUploadsForKey('composer:session:late-persist', 'srv-1')).toHaveLength(0);
+  });
 
   it('updateComposerUploadProgress skips listener notification when progress and speedBps are unchanged', async () => {
     const { __composerUploadProgressForTests } = await import('../src/components/SessionControls.js');
@@ -1077,8 +1164,11 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         fireEvent(r2Input, new Event('change', { bubbles: true }));
       });
 
-      await waitFor(() => expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1));
-      await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(1));
+      await act(async () => {
+        await waitForUploadState('composer:session:r2-offline', uploads => uploads.some(item => item.waitingForConnection));
+      });
+      expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1);
+      expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(1);
       expect((await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1'))[0]?.meta.preferRelay).toBe(true);
       expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
 
@@ -1099,7 +1189,10 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       });
 
       // Manual retry of the failed item also preserves preferRelay: true
-      const retryBtn = await screen.findByRole('button', { name: 'Retry: offline-r2.bin' });
+      await act(async () => {
+        await waitForUploadState('composer:session:r2-offline', uploads => uploads.some(item => item.status === 'error'));
+      });
+      const retryBtn = screen.getByRole('button', { name: 'Retry: offline-r2.bin' });
       fireEvent.click(retryBtn);
       await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
       expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).toMatchObject({
