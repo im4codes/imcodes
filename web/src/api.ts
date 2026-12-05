@@ -385,6 +385,41 @@ export function getControlledNodeAccountUserId(nodeId: string): string | null {
   return owner && owner !== _expectedUserId ? owner : null;
 }
 
+/**
+ * Returns `true` when companion credentials, companion server/machine owners,
+ * or an active/invalidated companion server scope exist, meaning implicit
+ * `undefined` target requests could be hijacked away from the primary account.
+ */
+export function hasMultiAccountRoutingContext(): boolean {
+  return (
+    _companionTokens.size > 0
+    || _serverAccountOwners.size > 0
+    || _controlledNodeAccountOwners.size > 0
+    || Boolean(_activeServerScope?.accountUserId)
+    || Boolean(_activeServerScope?.invalidatedCompanionUserId)
+  );
+}
+
+/**
+ * Resolves explicit `{ accountUserId }` request options for a known server/machine target:
+ * - preserves explicit `accountUserId` (`null` or companion `userId`) whenever set;
+ * - in multi-account or residual/invalidated companion-scope contexts, pins
+ *   unannotated primary targets to `{ accountUserId: null }`;
+ * - returns `undefined` only in unambiguous single-account contexts to keep legacy call arity.
+ */
+export function resolveExplicitTargetAccountScope(
+  explicitAccountUserId?: string | null,
+  extraMultiAccountActive?: boolean,
+): { accountUserId: string | null } | undefined {
+  if (explicitAccountUserId !== undefined) {
+    return { accountUserId: explicitAccountUserId };
+  }
+  if (extraMultiAccountActive || hasMultiAccountRoutingContext()) {
+    return { accountUserId: null };
+  }
+  return undefined;
+}
+
 export function mergeCompanionCloudDocOwners(
   docEntries: Iterable<readonly [string, string]>,
   folderEntries: Iterable<readonly [string, string]> = [],

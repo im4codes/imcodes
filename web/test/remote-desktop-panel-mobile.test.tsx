@@ -228,6 +228,12 @@ vi.mock('../src/api.js', () => ({
   getApiBaseUrl: () => nativeOpenMocks.apiBaseUrl,
   getUserPref: fileApiMocks.getUserPref,
   saveUserPref: fileApiMocks.saveUserPref,
+  hasMultiAccountRoutingContext: () => false,
+  resolveExplicitTargetAccountScope: (explicitAccountUserId?: string | null, extraMultiAccountActive?: boolean) => (
+    explicitAccountUserId !== undefined
+      ? { accountUserId: explicitAccountUserId }
+      : (extraMultiAccountActive ? { accountUserId: null } : undefined)
+  ),
 }));
 
 vi.mock('../src/direct-file-transfer.js', () => {

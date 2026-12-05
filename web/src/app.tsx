@@ -456,6 +456,7 @@ import {
   getApiBaseUrl,
   clearCompanionAccountState,
   fetchCompanionTokens,
+  resolveExplicitTargetAccountScope,
   setCompanionControlledNodeOwners,
   setCompanionServerOwners,
   setSelectedServerAccountScope,
@@ -2650,11 +2651,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [auth]);
 
-  const serverAccountScope = useCallback((server: ServerInfo): { accountUserId?: string | null } => {
-    if (server.accountUserId !== undefined) return { accountUserId: server.accountUserId };
-    if (companionAccountsRef.current.length > 0) return { accountUserId: null };
-    return {};
-  }, []);
+  const serverAccountScope = useCallback((server: ServerInfo): { accountUserId: string | null } | Record<string, never> => (
+    resolveExplicitTargetAccountScope(
+      server.accountUserId,
+      companionAccountsRef.current.length > 0
+        || companionServersRef.current.length > 0
+        || Boolean(server.accountBadge),
+    ) ?? {}
+  ), []);
 
   const confirmRenameServer = useCallback(async (server: ServerInfo, name: string) => {
     const authGeneration = authMutationGenerationRef.current;

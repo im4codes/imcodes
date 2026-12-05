@@ -222,6 +222,12 @@ vi.mock('../src/api.js', () => {
     getServerAccountUserId: vi.fn(() => null),
     getControlledNodeAccountUserId: vi.fn(() => null),
     getCloudDocAccountUserId: vi.fn(() => null),
+    hasMultiAccountRoutingContext: vi.fn(() => false),
+    resolveExplicitTargetAccountScope: vi.fn((explicitAccountUserId?: string | null, extraMultiAccountActive?: boolean) => (
+      explicitAccountUserId !== undefined
+        ? { accountUserId: explicitAccountUserId }
+        : (extraMultiAccountActive ? { accountUserId: null } : undefined)
+    )),
     mergeCompanionCloudDocOwners: vi.fn(),
     syncWebCookieUserMarker: vi.fn(),
     listP2pRuns: (...args: unknown[]) => listP2pRunsMock(...args),

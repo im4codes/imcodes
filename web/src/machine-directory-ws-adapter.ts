@@ -1,5 +1,5 @@
 import { listMachineDirectories } from './api/machines.js';
-import { ApiError } from './api.js';
+import { ApiError, resolveExplicitTargetAccountScope } from './api.js';
 import type { FsListDirOptions, ServerMessage, WsClient } from './ws-client.js';
 
 type MessageListener = (message: ServerMessage) => void;
@@ -69,7 +69,7 @@ export class MachineDirectoryWsAdapter {
       path,
       controller.signal,
       query,
-      this.options.accountUserId !== undefined ? { accountUserId: this.options.accountUserId } : undefined,
+      resolveExplicitTargetAccountScope(this.options.accountUserId),
     ).then((result) => {
       this.emit({
         type: 'fs.ls_response',

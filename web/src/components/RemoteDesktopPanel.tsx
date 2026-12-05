@@ -45,7 +45,7 @@ import {
   stageLocalCssToClientPoint,
 } from '../remote-desktop-coords.js';
 import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
-import { downloadAttachment, getApiBaseUrl } from '../api.js';
+import { downloadAttachment, getApiBaseUrl, resolveExplicitTargetAccountScope } from '../api.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
@@ -823,12 +823,16 @@ export function RemoteDesktopPanel({
   // thousands of files sorts by what is really newest, not by the first 512
   // names). Without it the listing is plain and the browser works with it.
   const supportsDirectoryQuery = Boolean(machine.capabilities?.includes(FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY));
+  const machineAccountScope = resolveExplicitTargetAccountScope(
+    machine.accountUserId,
+    Boolean(machine.accountBadge),
+  );
   const machineDirectoryAdapter = useMemo(
     () => new MachineDirectoryWsAdapter(machine.serverId, {
       supportsQuery: supportsDirectoryQuery,
-      ...(machine.accountUserId !== undefined ? { accountUserId: machine.accountUserId } : {}),
+      ...(machineAccountScope ?? {}),
     }),
-    [machine.serverId, supportsDirectoryQuery, machine.accountUserId],
+    [machine.serverId, supportsDirectoryQuery, machine.accountUserId, machineAccountScope?.accountUserId],
   );
   const displayModeMenuRef = useRef<HTMLDivElement | null>(null);
   // Seeded from viewport's own (possibly restored) initial value, not the
@@ -3948,8 +3952,12 @@ export function RemoteDesktopPanel({
     setTransferError(null);
     let handedOffToBrowser = false;
     try {
-      const attachment = machine.accountUserId !== undefined
-        ? await createMachineFileHandle(machine.serverId, path, controller.signal, { accountUserId: machine.accountUserId })
+      const fetchAccountScope = resolveExplicitTargetAccountScope(
+        machine.accountUserId,
+        Boolean(machine.accountBadge),
+      );
+      const attachment = fetchAccountScope
+        ? await createMachineFileHandle(machine.serverId, path, controller.signal, fetchAccountScope)
         : await createMachineFileHandle(machine.serverId, path, controller.signal);
       if (transferWs) {
         await downloadPreviewWithDirectFallback({

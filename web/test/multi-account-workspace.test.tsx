@@ -1115,4 +1115,106 @@ describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & Clou
       vi.doUnmock('../src/components/OfficePreview.js');
     }
   });
+
+  it('pins unannotated primary server and machine targets to primary across active and invalidated companion scopes while preserving single-account arity', async () => {
+    const requests: Array<{ url: string; method: string; auth: string | null }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      requests.push({ url, method, auth: headers.get('Authorization') });
+      if (url.includes('/machine-directories')) {
+        return jsonResponse({ ok: true, resolvedPath: '/home/primary', entries: [] });
+      }
+      if (url.includes('/machine-file-handle')) {
+        return jsonResponse({ ok: true, attachment: { id: 'att-1' } });
+      }
+      return jsonResponse({ ok: true });
+    }));
+
+    const api = await import('../src/api.js');
+    const { MachineDirectoryWsAdapter } = await import('../src/machine-directory-ws-adapter.js');
+    const { createMachineFileHandle } = await import('../src/api/machines.js');
+
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_home');
+
+    // 1. True single-account context omits explicit accountUserId options (legacy arity).
+    expect(api.hasMultiAccountRoutingContext()).toBe(false);
+    expect(api.resolveExplicitTargetAccountScope(undefined, false)).toBeUndefined();
+
+    // 2. Active companion scope or ownership on overlapping serverId forces unannotated primary targets to { accountUserId: null }.
+    api.setCompanionTokenEntries([
+      { userId: 'user_b', token: 'tok_b', expiresAt: Date.now() + 60_000 },
+    ]);
+    api.setCompanionServerOwners([['srv_overlap', 'user_b']]);
+    api.setCompanionControlledNodeOwners([['srv_overlap', 'user_b']]);
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+
+    expect(api.hasMultiAccountRoutingContext()).toBe(true);
+    expect(api.resolveExplicitTargetAccountScope(undefined, false)).toEqual({ accountUserId: null });
+    expect(api.resolveExplicitTargetAccountScope('user_b', false)).toEqual({ accountUserId: 'user_b' });
+
+    // Primary server actions (rename/upgrade/delete shape) with resolved primary scope must NOT carry companion bearer token.
+    await api.apiFetch('/api/server/srv_overlap/name', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: 'Primary Box' }),
+      ...api.resolveExplicitTargetAccountScope(undefined, false),
+    });
+    await api.apiFetch('/api/server/srv_overlap/upgrade', {
+      method: 'POST',
+      body: JSON.stringify({ force: true }),
+      ...api.resolveExplicitTargetAccountScope(undefined, false),
+    });
+    await api.apiFetch('/api/server/srv_overlap', {
+      method: 'DELETE',
+      ...api.resolveExplicitTargetAccountScope(undefined, false),
+    });
+    await createMachineFileHandle(
+      'srv_overlap',
+      '/tmp/primary.txt',
+      undefined,
+      api.resolveExplicitTargetAccountScope(undefined, false),
+    );
+
+    // 3. Even if companion state is cleared/logged out leaving an invalidated _activeServerScope, unannotated primary stays pinned to primary (no fail-closed companion rejection).
+    api.clearCompanionAccountState('user_b');
+    expect(api.getSelectedServerAccountScope()).toEqual({
+      serverId: 'srv_overlap',
+      accountUserId: 'user_b',
+      invalidated: true,
+    });
+    expect(api.hasMultiAccountRoutingContext()).toBe(true);
+    expect(api.resolveExplicitTargetAccountScope(undefined, false)).toEqual({ accountUserId: null });
+
+    await createMachineFileHandle(
+      'srv_overlap',
+      '/tmp/after-clear.txt',
+      undefined,
+      api.resolveExplicitTargetAccountScope(undefined, false),
+    );
+
+    // 4. An adapter constructed in single-account mode still pins fsListDir to primary once multi-account scope activates.
+    api.setSelectedServerAccountScope(null);
+    const lateMultiAccountAdapter = new MachineDirectoryWsAdapter('srv_overlap', { supportsQuery: true });
+    api.setCompanionTokenEntries([
+      { userId: 'user_b', token: 'tok_b', expiresAt: Date.now() + 60_000 },
+    ]);
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+    lateMultiAccountAdapter.fsListDir('/home/primary');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // 5. Companion target remains pinned to user_b even when global _activeServerScope points to primary null.
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: null });
+    await createMachineFileHandle(
+      'srv_overlap',
+      '/tmp/companion.txt',
+      undefined,
+      api.resolveExplicitTargetAccountScope('user_b', false),
+    );
+
+    const primaryReqs = requests.slice(0, 6);
+    expect(primaryReqs.every((req) => req.auth === null)).toBe(true);
+    expect(requests.at(-1)?.auth).toBe('Bearer tok_b');
+  });
 });

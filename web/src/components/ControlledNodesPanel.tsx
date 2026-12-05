@@ -15,11 +15,9 @@ import {
   downloadControlledNodeExecutable,
   beginControlledNodeDesktopDownload,
   getAuthIdentityEpoch,
-  getControlledNodeAccountUserId,
-  getSelectedServerAccountScope,
-  getServerAccountUserId,
   listControlledNodeRemoteInstallLinks,
   listMintableDesks,
+  resolveExplicitTargetAccountScope,
   revokeControlledNodeRemoteInstallLink,
   subscribeAuthIdentityChange,
   updateControlledNodeTargetGroupRollout,
@@ -248,17 +246,11 @@ export function ControlledNodesPanel({
   }, [rawMachines, companionMachines, primaryAccountBadge]);
   const machineScopeArgs = useCallback((serverId: string): [{ accountUserId: string | null }] | [] => {
     const matched = machines.find((m) => m.serverId === serverId);
-    if (matched?.accountUserId) return [{ accountUserId: matched.accountUserId }];
-    const activeScope = getSelectedServerAccountScope();
-    if (
-      (companionMachines && companionMachines.length > 0)
-      || getControlledNodeAccountUserId(serverId) !== null
-      || getServerAccountUserId(serverId) !== null
-      || (activeScope?.serverId === serverId && Boolean(activeScope.accountUserId))
-    ) {
-      return [{ accountUserId: null }];
-    }
-    return [];
+    const scope = resolveExplicitTargetAccountScope(
+      matched?.accountUserId,
+      Boolean(companionMachines && companionMachines.length > 0),
+    );
+    return scope ? [scope] : [];
   }, [machines, companionMachines]);
   const onRefreshCompanionMachinesRef = useRef(onRefreshCompanionMachines);
   onRefreshCompanionMachinesRef.current = onRefreshCompanionMachines;
