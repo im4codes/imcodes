@@ -1460,6 +1460,10 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
 
   it('handles >100 docs with unchanged skip, empty prefix, cursor continuation to valid tail, concurrency peak 3, and strict 409 only when all processed are unavailable', async () => {
     const ctx = createFakeCloudDocsSummaryDb();
+    let page2Request: Promise<Response> | undefined;
+    let releaseTail!: () => void;
+    const tailGate = new Promise<void>((resolve) => { releaseTail = resolve; });
+    let holdTail = false;
     try {
       const storage = new LocalCloudDocStorage(ctx.storageDir);
       // 3 unchanged docs + 100 empty docs + 5 valid docs (sorted IDs: d_001..d_108)
@@ -1504,8 +1508,11 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       const runServerTextCompletion = vi.fn().mockImplementation(async (_db, input: { userPrompt: string }) => {
         active += 1;
         peak = Math.max(peak, active);
-        await new Promise((r) => setTimeout(r, 15));
-        active -= 1;
+        try {
+          if (holdTail) await tailGate;
+        } finally {
+          active -= 1;
+        }
         const m = /d_\d{3}/.exec(input.userPrompt)?.[0] ?? 'doc';
         return { text: `Summary for ${m}`, model: 'm1' };
       });
@@ -1539,11 +1546,24 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(runServerTextCompletion).not.toHaveBeenCalled();
 
       // Page 2 with cursor advances past empty prefix and summarizes the 5 tail docs with peak concurrency 3
-      const p2 = await ctx.app.request('/api/cloud-docs/generate-summaries', {
+      // Hold the first wave at the model until all three slots are occupied.
+      // Count real storage-read starts too: a fourth worker must not pass the
+      // upper bound merely because its asynchronous read is still pending.
+      const readStarts = vi.spyOn(LocalCloudDocStorage.prototype, 'read');
+      holdTail = true;
+      page2Request = Promise.resolve(ctx.app.request('/api/cloud-docs/generate-summaries', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
         body: JSON.stringify({ folderId: null, cursor: b1.nextCursor }),
-      });
+      }));
+      // A failed assertion must not strand the in-flight request or its mock.
+      void page2Request.catch(() => {});
+      await vi.waitFor(() => expect(active).toBeGreaterThanOrEqual(3), { timeout: 2000 });
+      expect(active).toBe(3);
+      expect(readStarts).toHaveBeenCalledTimes(3);
+      releaseTail();
+      const p2 = await page2Request;
+      readStarts.mockRestore();
       expect(p2.status).toBe(200);
       const b2 = (await p2.json()) as {
         completed: number;
@@ -1586,6 +1606,8 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(allUnavail.status).toBe(409);
       expect(await allUnavail.json()).toMatchObject({ error: 'compression_model_unavailable', unavailable: 1 });
     } finally {
+      releaseTail();
+      await page2Request?.catch(() => {});
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     }
   });
