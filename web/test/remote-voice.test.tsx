@@ -1687,10 +1687,14 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await handle!.stop(false);
   });
 
-  it('uses native StreamingSpeech raw PCM capture on Capacitor native shells, adopts pre-roll, drains tail on stop, and cleans up on abort', async () => {
+  it.each(['legacy', 'without-prompt'])('uses native StreamingSpeech raw PCM capture (%s), adopts pre-roll and drains tail', async (mode) => {
+    const fast = mode === 'without-prompt';
     vi.stubGlobal('Capacitor', {
       getPlatform: () => 'ios',
       isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      ...(fast ? { PluginHeaders: [{ name: 'StreamingSpeech', methods: [
+        { name: 'startRawPcmCapture' }, { name: 'stopRawPcmCapture' }, { name: 'startRawPcmCaptureWithoutPrompt' },
+      ] }] } : {}),
     });
     const fake = setupFakeWebAudio({ sampleRate: 16_000 });
     const removeRawListener = vi.fn(async () => {});
@@ -1702,28 +1706,40 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         level: 0.4,
       });
     });
+    let acknowledgeListener!: () => void;
+    const listenerAcknowledged = new Promise<void>((resolve) => { acknowledgeListener = resolve; });
     streamingBridge.addListener.mockImplementation(async (name: string, fn: (data: unknown) => void) => {
       streamingBridge.listeners[name] = fn;
+      if (fast && name === 'rawPcmChunk') await listenerAcknowledged;
       return { remove: name === 'rawPcmChunk' ? removeRawListener : vi.fn(async () => {}) };
     });
-    Object.assign(streamingBridge, { startRawPcmCapture, stopRawPcmCapture });
+    const ordinaryStart = fast ? vi.fn(async () => {}) : startRawPcmCapture;
+    Object.assign(streamingBridge, { startRawPcmCapture: ordinaryStart, stopRawPcmCapture,
+      ...(fast ? { startRawPcmCaptureWithoutPrompt: startRawPcmCapture } : {}),
+    });
 
     try {
       await probeRemoteMicPermission();
       expect(streamingBridge.checkPermissions).toHaveBeenCalled();
       expect(fake.getUserMedia).not.toHaveBeenCalled();
 
+      streamingBridge.checkPermissions.mockClear();
       // Pre-roll during prime adopts into session without opening getUserMedia or calling startRawPcmCapture twice.
       expect(primeRemoteVoiceCapture()).toBe(true);
       await vi.waitFor(() => {
         expect(startRawPcmCapture).toHaveBeenCalledTimes(1);
       });
+      if (fast) {
+        expect(streamingBridge.checkPermissions).not.toHaveBeenCalled();
+        expect(ordinaryStart).not.toHaveBeenCalled();
+      }
       const preRollPcm = new Int16Array([100, -100, 200, -200]);
       streamingBridge.listeners.rawPcmChunk?.({
         pcmBase64: encodeInt16PcmToBase64(preRollPcm),
         level: 0.25,
       });
 
+      acknowledgeListener();
       const levels: number[] = [];
       let handle: { stop: (abort?: boolean) => Promise<void> } | null = null;
       const sessionP = startRemoteVoiceSession({
@@ -1772,6 +1788,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await stopPromise;
       expect(removeRawListener).toHaveBeenCalled();
     } finally {
+      acknowledgeListener();
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
       delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
       delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
     }

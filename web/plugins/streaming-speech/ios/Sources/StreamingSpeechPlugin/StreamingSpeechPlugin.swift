@@ -718,6 +718,14 @@ final class SpeechCoordinator {
         lock.unlock()
     }
 
+    func preserveFirstSamples(owner: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if inboxOwner == owner {
+            inbox.preserveFirstSamples()
+        }
+    }
+
     func markStarted(owner: UInt64) {
         lock.lock()
         guard generation == owner, eventOwner == owner, startPendingOwner == owner else {
@@ -1090,9 +1098,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         CAPPluginMethod(name: "prewarm", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "performHaptic", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "start", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "startWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "transcribePcm", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "startRawPcmCapture", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "startRawPcmCaptureWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopRawPcmCapture", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "speak", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "playAudio", returnType: CAPPluginReturnPromise),
@@ -1592,6 +1602,14 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     @objc public func start(_ call: CAPPluginCall) {
+        startSpeech(call, requireGrantedPermission: false)
+    }
+
+    @objc public func startWithoutPrompt(_ call: CAPPluginCall) {
+        startSpeech(call, requireGrantedPermission: true)
+    }
+
+    private func startSpeech(_ call: CAPPluginCall, requireGrantedPermission: Bool) {
         let initialSamples: [Float]
         if let rawInitialPcm = call.getString("initialPcmBase64")?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawInitialPcm.isEmpty {
@@ -1609,6 +1627,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         DispatchQueue.main.async {
             guard UIApplication.shared.applicationState != .background else {
                 call.reject("Speech requires a foreground app"); return
+            }
+            if requireGrantedPermission && AVAudioSession.sharedInstance().recordPermission != .granted {
+                call.reject("Microphone permission denied"); return
             }
             guard self.modelAvailable else {
                 call.reject("Offline speech model missing"); return
@@ -1716,7 +1737,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     self.cancelTtsSessionReleaseOnAudioQueue()
                     try self.configureAudioSessionCategoryIfNeeded(session: session)
                     self.preferBuiltInMicIfAvailable(session: session)
-                    if !self.audioSessionActive {
+                    if self.audioSessionActive {
+                        self.coordinator.preserveFirstSamples(owner: owner)
+                    } else {
                         try session.setActive(true)
                         self.audioSessionActive = true
                         self.preferBuiltInMicIfAvailable(session: session)
@@ -1832,9 +1855,20 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     @objc public func startRawPcmCapture(_ call: CAPPluginCall) {
+        startRawPcmCapture(call, allowPrompt: true)
+    }
+
+    @objc public func startRawPcmCaptureWithoutPrompt(_ call: CAPPluginCall) {
+        startRawPcmCapture(call, allowPrompt: false)
+    }
+
+    private func startRawPcmCapture(_ call: CAPPluginCall, allowPrompt: Bool) {
         DispatchQueue.main.async {
             guard UIApplication.shared.applicationState != .background else {
                 call.reject("Speech requires a foreground app"); return
+            }
+            if !allowPrompt && AVAudioSession.sharedInstance().recordPermission != .granted {
+                call.reject("Microphone permission denied"); return
             }
             if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
                 self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
@@ -1967,7 +2001,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
 
             let permission = AVAudioSession.sharedInstance().recordPermission
-            if permission == .undetermined {
+            if allowPrompt && permission == .undetermined {
                 self.requestRecordPermission { [weak self] allowed in
                     guard let self = self else {
                         if let unsettled = startController.takePendingIfCurrent(token: startToken) {
@@ -3869,7 +3903,8 @@ struct SpeechWindow {
     static let punctuationPause = sampleRate * 4 / 10
     static let vadPause = sampleRate * 7 / 10
     static let onsetConfirmSamples = sampleRate * 15 / 100 // 150ms sustained low-level speech before locking window open
-    static let onsetClearSilenceSamples = sampleRate / 10 // 100ms unvoiced gap discards unconfirmed noise onset
+    static let onsetClearSilenceSamples = sampleRate / 5 // Keep an opening consonant over a short unvoiced gap.
+    static let shortOnsetMinVoicedSamples = sampleRate * 75 / 1000 // Three VAD frames, excluding isolated pops.
     static let onsetBypassRMS: Float = 0.05 // Normal handheld speech (>= -26 dBFS) opens window immediately without onset buffering
     static let minDecodeWindowRMS: Float = 0.0024 // Skip decoder call if no 200ms window reaches soft-speech energy (-52.4 dBFS)
     static let minDecodeNoiseMultiplier: Float = 1.75 // Require ~4.9 dB above adapted ambient noise floor
@@ -4045,33 +4080,31 @@ struct SpeechWindow {
         guard !input.isEmpty else { return }
         var remaining: ArraySlice<Float>
         if samples.isEmpty {
-            if !speech {
-                guard !pendingOnsetSamples.isEmpty else { return }
-                pendingOnsetSamples.append(contentsOf: input)
-                pendingOnsetSilenceSamples += input.count
-                pendingOnsetActiveSamples = max(0, pendingOnsetActiveSamples - input.count / 2)
-                if pendingOnsetSilenceSamples >= Self.onsetClearSilenceSamples || pendingOnsetActiveSamples == 0 {
-                    clearPendingOnset()
-                }
-                return
-            }
-            let silentEnd = min(input.count, max(0, trailingSilence))
-            let activeInChunk = activeSamples.map { min(input.count, max(0, $0)) } ?? max(0, input.count - silentEnd)
-            let bypassOnset = SpeechGain.rms(input) >= Self.onsetBypassRMS
+            if !speech && pendingOnsetSamples.isEmpty { return }
+            let silentEnd = speech ? min(input.count, max(0, trailingSilence)) : input.count
+            let activeInChunk = speech
+                ? (activeSamples.map { min(input.count, max(0, $0)) } ?? input.count - silentEnd)
+                : 0
+            let bypassOnset = speech && SpeechGain.rms(input) >= Self.onsetBypassRMS
             if pendingOnsetSamples.isEmpty && (bypassOnset || activeInChunk >= Self.onsetConfirmSamples) {
                 remaining = input[...]
             } else {
                 pendingOnsetSamples.append(contentsOf: input)
-                if activeInChunk > 0 {
-                    pendingOnsetActiveSamples += activeInChunk
-                    pendingOnsetSilenceSamples = silentEnd
-                } else {
-                    pendingOnsetSilenceSamples += input.count
-                }
+                pendingOnsetActiveSamples += activeInChunk
+                pendingOnsetSilenceSamples = activeInChunk > 0 ? silentEnd : pendingOnsetSilenceSamples + input.count
+                let gapEnded = pendingOnsetSilenceSamples >= Self.onsetClearSilenceSamples
                 let promoted = bypassOnset || pendingOnsetActiveSamples >= Self.onsetConfirmSamples
                 if !promoted {
-                    if pendingOnsetSilenceSamples >= Self.onsetClearSilenceSamples {
-                        clearPendingOnset()
+                    if gapEnded {
+                        if pendingOnsetActiveSamples < Self.shortOnsetMinVoicedSamples {
+                            clearPendingOnset()
+                        } else {
+                            // Keep a confirmed short syllable for finish(), without
+                            // accumulating unbounded silence while awaiting more speech.
+                            let excess = pendingOnsetSilenceSamples - Self.onsetClearSilenceSamples
+                            pendingOnsetSamples.removeLast(excess)
+                            pendingOnsetSilenceSamples -= excess
+                        }
                     }
                     return
                 }
@@ -4146,8 +4179,8 @@ struct SpeechWindow {
         decode: DecodeFn
     ) throws -> String {
         if samples.isEmpty && !pendingOnsetSamples.isEmpty {
-            if pendingOnsetActiveSamples >= Self.onsetConfirmSamples || SpeechGain.rms(pendingOnsetSamples) >= Self.onsetBypassRMS {
-                samples = pendingOnsetSamples
+            if pendingOnsetActiveSamples >= Self.shortOnsetMinVoicedSamples {
+                samples = Array(pendingOnsetSamples.dropLast(pendingOnsetSilenceSamples))
                 newSamples = samples.count
             }
             clearPendingOnset()
@@ -4202,7 +4235,7 @@ struct SpeechWindow {
         decodedSampleCount: Int? = nil
     ) throws {
         guard shouldContinue() else { throw Failure.cancelled }
-        guard Self.hasDecodableEnergy(in: audio, noiseFloorRMS: latestNoiseFloorRMS) else {
+        guard Self.hasDecodableEnergy(in: audio, count: decodedSampleCount, noiseFloorRMS: latestNoiseFloorRMS) else {
             partial = ""
             newSamples = 0
             return
@@ -4576,6 +4609,9 @@ struct SpeechInbox {
     enum Failure: Error { case overload }
     init(warmupSamples: Int = SpeechInbox.warmupSamples) {
         self.warmupRemaining = max(0, warmupSamples)
+    }
+    mutating func preserveFirstSamples() {
+        warmupRemaining = 0
     }
     mutating func offer(_ input: [Float]) throws -> Bool {
         let skip = min(warmupRemaining, input.count)

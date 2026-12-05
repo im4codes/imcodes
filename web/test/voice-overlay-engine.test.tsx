@@ -9,6 +9,7 @@ const bridges = vi.hoisted(() => {
     requestPermissions: vi.fn(),
     prewarm: vi.fn(),
     start: vi.fn(),
+    startWithoutPrompt: vi.fn(),
     stop: vi.fn(),
     addListener: vi.fn(),
     listeners: {} as Record<string, (data: unknown) => void>,
@@ -37,6 +38,9 @@ function resetBridge(bridge: typeof bridges.streaming) {
   bridge.start.mockReset().mockImplementation(async () => {
     bridge.listeners.listeningState?.({ status: 'started' });
   });
+  bridge.startWithoutPrompt.mockReset().mockImplementation(async () => {
+    bridge.listeners.listeningState?.({ status: 'started' });
+  });
   bridge.stop.mockReset().mockImplementation(async () => {
     bridge.listeners.listeningState?.({ status: 'stopped' });
   });
@@ -63,6 +67,42 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     await VoiceInput.stopListening({ abort: true });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('primes the mic on pointerdown before the hold threshold and cancels a moved press', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+    });
+    render(<VoiceOverlay open autoStartListening={false} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+    const mic = screen.getByLabelText('voice.voice_input');
+    const pointer = (type: string, x: number, id: number) => {
+      // jsdom lacks the handler properties Preact uses to normalize pointer event names.
+      const eventName = ('on' + type.toLowerCase()) in mic ? type.toLowerCase() : type;
+      const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: x, clientY: 100 });
+      Object.defineProperty(ev, 'pointerId', { value: id });
+      fireEvent(mic, ev);
+    };
+    const prime = vi.spyOn(VoiceInput, 'primeVoiceGesture');
+    pointer('PointerDown', 90, 1);
+    expect(prime).toHaveBeenCalledWith(expect.objectContaining({ deferAudioPause: true }));
+    await waitFor(() => expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(1), { timeout: 200 });
+    pointer('PointerMove', 150, 1);
+    await waitFor(() => expect(bridges.streaming.stop).toHaveBeenCalled());
+    expect(bridges.streaming.requestPermissions).not.toHaveBeenCalled();
+    expect(bridges.streaming.start).not.toHaveBeenCalled();
+
+    await VoiceInput.prewarm({ requestPermission: false });
+    pointer('PointerDown', 90, 2);
+    await waitFor(() => expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(2));
+    bridges.streaming.listeners.partialResults?.({ matches: ['opening phrase'] });
+    await waitFor(() => expect(document.querySelector('textarea')?.value).toBe('opening phrase'));
+    pointer('PointerUp', 90, 2);
+    expect(bridges.streaming.start).not.toHaveBeenCalled();
   });
 
   it('shows Apple-native label on iOS and System-native label on Android when StreamingSpeech is available', () => {

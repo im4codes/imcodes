@@ -3542,6 +3542,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     downAt: number;
     lastActivityAt: number;
     captureLost: boolean;
+    waitingForDrain: boolean;
   } | null>(null);
   const pendingMobileInitialEndFocusRef = useRef<{
     pointerId: number;
@@ -9717,6 +9718,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             && (!started || !tx.didStartRecording || tx.error !== null || stopRejected)
             && !tx.didStartRecording
             && mountedRef.current
+            && voiceHoldPointerRef.current === null
           ) {
             fallbackToComposerClick(tx.pointerType);
           }
@@ -9733,6 +9735,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           tx.settled = true;
           tx.phase = 'settled';
           closeVoiceHoldHud();
+          if (voiceHoldPointerRef.current) {
+            // The first hold is opening the overlay; the composer can no longer
+            // adopt a second pointer's speculative capture.
+            releaseVoiceHoldInteraction();
+            didPrimeVoiceGestureRef.current = false;
+            cancelVoiceInputGesturePrime();
+          }
           setVoiceOverlayInitialText(combined);
           setVoiceOverlayAutoStart(false);
           setVoiceOpen(true);
@@ -9810,31 +9819,41 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ptr = voiceHoldPointerRef.current;
     if (!ptr) return;
     if (event.pointerId !== undefined && event.pointerId !== ptr.id) return;
-    const tx = voiceHoldTxRef.current;
-    if (tx && (tx.settled || tx.phase === 'draining' || tx.phase === 'dropping' || tx.drainPromise !== null)) {
-      return;
-    }
     // Capture loss is non-terminal across pending/primed/starting/recording:
     // keep the hold timer, primed capture, and window pointerup/cancel tracking alive.
     ptr.captureLost = true;
   }, []);
 
   /** Transition a pending pointer press into active voice capture (shared by hold timer and slide promotion). */
-  const activateComposerVoiceHold = useCallback((
+  const activateComposerVoiceHold = useCallback(function activate(
     ptr: NonNullable<typeof voiceHoldPointerRef.current>,
     initialDx = 0,
     captureTarget?: EventTarget | null,
-  ) => {
+  ) {
+    if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
     clearVoiceHoldTimers();
+    const previous = voiceHoldTxRef.current;
+    if (didPrimeVoiceGestureRef.current && previous?.drainPromise) {
+      // Keep the new pre-roll and pointer independent of the previous transcript.
+      // A release or cancel invalidates this pointer before it can adopt the prime.
+      ptr.waitingForDrain = true;
+      const resume = () => {
+        ptr.waitingForDrain = false;
+        activate(ptr, ptr.slideIntentDx ?? initialDx, captureTarget);
+      };
+      void previous.drainPromise.then(resume, resume);
+      return;
+    }
     pendingMobileInitialEndFocusRef.current = null;
     didPrimeVoiceGestureRef.current = false;
     setComposerVoicePending(false);
-    if (!mountedRef.current || voiceHoldTxRef.current !== null) {
+    if (!mountedRef.current || inputDisabledRef.current || voiceOpenRef.current || previous !== null) {
       voiceHoldPointerRef.current = null;
       clearComposerVoiceWindowListeners();
-      if (mountedRef.current && !inputDisabledRef.current) {
+      if (mountedRef.current && !inputDisabledRef.current && !voiceOpenRef.current) {
         fallbackToComposerClick(ptr.pointerType);
       } else {
+        cancelVoiceInputGesturePrime();
         clearComposerVoiceTouchLock(
           divRef.current,
           inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
@@ -10222,12 +10241,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       downAt: now,
       lastActivityAt: now,
       captureLost: false,
+      waitingForDrain: false,
     };
     voiceHoldPointerRef.current = ptr;
     setComposerVoicePending(true);
     applyComposerVoiceTouchLock(el, false);
     attachComposerVoiceWindowListeners();
-    if (voiceHoldTxRef.current === null && shouldPrimeVoiceInputOnPointerDown()) {
+    const prior = voiceHoldTxRef.current;
+    if ((!prior || prior.phase === 'draining' || prior.phase === 'dropping')
+      && shouldPrimeVoiceInputOnPointerDown()) {
       didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
         deferAudioPause: true,
         projectKey: resolvedVoiceHotwordProjectKey,
@@ -10273,7 +10295,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ptr.lastActivityAt = Date.now();
     }
 
-    if (!tx) {
+    if (!tx || (ptr && tx.drainPromise !== null)) {
       if (!ptr) return;
       const dx = (event.clientX ?? 0) - ptr.startX;
       const dy = (event.clientY ?? 0) - ptr.startY;
@@ -10287,6 +10309,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // Never start mic capture inside the <=140ms tap protection window;
       // past 90ms recognize horizontal intent and promote once the tap guard clears.
       if (hasHorizontalSlideIntent && elapsed >= VOICE_HOLD_TAP_GUARD_MS) {
+        ptr.slideIntentDx = dx;
         if (event.cancelable) event.preventDefault();
         activateComposerVoiceHold(ptr, dx, divRef.current);
         return;
@@ -10297,7 +10320,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const remainingMs = Math.max(1, VOICE_HOLD_TAP_GUARD_MS - elapsed);
           voiceHoldSlideTimerRef.current = setTimeout(() => {
             voiceHoldSlideTimerRef.current = null;
-            if (voiceHoldPointerRef.current !== ptr || voiceHoldTxRef.current !== null) return;
             activateComposerVoiceHold(ptr, ptr.slideIntentDx ?? 0, divRef.current);
           }, remainingMs);
         }
@@ -10312,7 +10334,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const isStrongVerticalScroll =
           Math.abs(dy) >= VOICE_HOLD_SCROLL_ABORT_PX
           && Math.abs(dy) > Math.abs(dx) * 1.5;
-        resetVoiceHoldInteractionState();
+        if (tx) releaseVoiceHoldInteraction();
+        else resetVoiceHoldInteractionState();
         if (!isStrongVerticalScroll) {
           fallbackToComposerClick(ptr.pointerType);
         } else {
@@ -10337,6 +10360,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     activateComposerVoiceHold,
     fallbackToComposerClick,
     finalizeVoiceHold,
+    releaseVoiceHoldInteraction,
     resetVoiceHoldInteractionState,
     updateVoiceHoldZoneFromDx,
   ]);
@@ -10366,7 +10390,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     voiceHoldPointerRef.current = null;
     setComposerVoicePending(false);
 
-    if (voiceHoldTimerRef.current !== null || voiceHoldSlideTimerRef.current !== null || !tx) {
+    if (voiceHoldTimerRef.current !== null || voiceHoldSlideTimerRef.current !== null
+      || !tx || ptr?.waitingForDrain) {
       clearVoiceHoldTimers();
       clearComposerVoiceWindowListeners();
       // Any short release or pending pointercancel before active recording focuses typing immediately,
@@ -12220,9 +12245,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [voiceHoldReady]);
 
   useEffect(() => {
-    if (!voiceHoldReady || composerFocusedRef.current) return;
-    prewarmVoiceInput({ requestPermission: false });
-    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (!voiceHoldReady || typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (document.visibilityState === 'visible') {
+      prewarmVoiceInput({ requestPermission: false });
+    }
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
@@ -12232,7 +12258,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Keep foreground prime permissions fresh ahead of the 300s cache TTL so the first hold
     // after staying idle on screen still captures immediately at t=0.
     const refreshInterval = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && !composerFocusedRef.current) {
+      if (document.visibilityState === 'visible') {
         prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
       }
     }, 240_000);
@@ -12240,7 +12266,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.clearInterval(refreshInterval);
     };
-  }, [voiceHoldReady, composerFocused]);
+  }, [voiceHoldReady]);
 
   useEffect(() => {
     if ((!isMobileLayout && !isTouchMobileDevice) || typeof window === 'undefined' || typeof document === 'undefined') return;

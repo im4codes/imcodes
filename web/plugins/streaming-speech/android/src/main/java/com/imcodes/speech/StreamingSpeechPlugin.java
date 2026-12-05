@@ -339,9 +339,23 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void start(PluginCall call) {
+        start(call, true);
+    }
+
+    @PluginMethod
+    public void startWithoutPrompt(PluginCall call) {
+        start(call, false);
+    }
+
+    private void start(PluginCall call, boolean allowPrompt) {
+        final boolean granted = getPermissionState("speechRecognition") == PermissionState.GRANTED;
+        if (!allowPrompt && !granted) {
+            call.reject("Microphone permission denied");
+            return;
+        }
         final boolean started = ownership.beginSpeech(
             call,
-            getPermissionState("speechRecognition") == PermissionState.GRANTED,
+            granted,
             (token) -> beginLocked(call, token)
         );
         if (!started) {
@@ -580,9 +594,23 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void startRawPcmCapture(PluginCall call) {
+        startRawPcmCapture(call, true);
+    }
+
+    @PluginMethod
+    public void startRawPcmCaptureWithoutPrompt(PluginCall call) {
+        startRawPcmCapture(call, false);
+    }
+
+    private void startRawPcmCapture(PluginCall call, boolean allowPrompt) {
+        final boolean granted = getPermissionState("speechRecognition") == PermissionState.GRANTED;
+        if (!allowPrompt && !granted) {
+            call.reject("Microphone permission denied");
+            return;
+        }
         final boolean started = ownership.beginRawPcm(
             call,
-            getPermissionState("speechRecognition") == PermissionState.GRANTED,
+            granted,
             (token) -> beginRawPcmCaptureLocked(call, token)
         );
         if (!started) {

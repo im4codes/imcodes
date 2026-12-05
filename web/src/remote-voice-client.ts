@@ -19,6 +19,7 @@ import {
   isCapacitorUnimplementedError,
   markNativeRawPcmCaptureUnsupported,
   resetNativeRawPcmCaptureSupportForTesting,
+  supportsNativeRawPcmStartWithoutPrompt,
   type NativeRawPcmCapture,
 } from './voice-recognition-backend.js';
 
@@ -907,9 +908,23 @@ async function startNativeRawPcmCaptureWithTimeout(
   allowPrompt: boolean,
 ): Promise<boolean> {
   if (!shouldStart()) return false;
-  if (!allowPrompt && typeof nativeState.bridge.checkPermissions === 'function') {
+  const { bridge } = nativeState;
+  if (!allowPrompt && supportsNativeRawPcmStartWithoutPrompt(bridge)) {
+    // Register on the native bridge before starting, without waiting for the
+    // listener handle acknowledgement to come back to JavaScript.
+    const listener = bridge.addListener(STREAMING_SPEECH_RAW_PCM_EVENT, onChunk);
+    nativeState.listenerPromise = listener;
+    const start = bridge.startRawPcmCaptureWithoutPrompt!();
+    await withBoundedTimeout(
+      Promise.all([listener, start]),
+      REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS,
+      NATIVE_RAW_PCM_START_TIMEOUT_ERROR,
+    );
+    return true;
+  }
+  if (!allowPrompt && typeof bridge.checkPermissions === 'function') {
     const checked = await withBoundedTimeout(
-      nativeState.bridge.checkPermissions(),
+      bridge.checkPermissions(),
       REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS,
       NATIVE_RAW_PCM_START_TIMEOUT_ERROR,
     );

@@ -5361,6 +5361,75 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }
   });
 
+  it('refreshes the authorized voice cache during focused typing and primes the next hold', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(<SessionControls ws={ws} activeSession={makeSession()} quickData={makeQuickData()}
+      sessions={[]} subSessions={[]} serverId="srv-1" />);
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(80);
+    dispatchPointer(input, 'pointerup', 180);
+    expect(document.activeElement).toBe(input);
+    voiceMock.prewarm.mockClear();
+    await vi.advanceTimersByTimeAsync(301_000);
+    expect(voiceMock.prewarm).toHaveBeenCalledWith({ requestPermission: false, forceRefresh: true });
+    input.blur();
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+    dispatchPointer(input, 'pointerdown', 180, 500, 90);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    dispatchPointer(input, 'pointercancel', 180, 500, 90);
+  });
+
+  it.each(['cancel', 'complete', 'dropping'])('primes the next pointer immediately while the previous voice drains (%s)', async (outcome) => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(<SessionControls ws={ws} activeSession={makeSession()} quickData={makeQuickData()}
+      sessions={[]} subSessions={[]} serverId="srv-1" />);
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+    let completeStop!: () => void;
+    voiceMock.stopListening.mockReturnValueOnce(new Promise<void>((resolve) => { completeStop = resolve; }));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(175);
+    const firstResult = voiceMock.partialHandler!;
+    firstResult('first');
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(0);
+
+    if (outcome === 'dropping') {
+      firstResult('first final tail');
+      completeStop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('dropping');
+    }
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 2);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(175);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    if (outcome === 'cancel') {
+      dispatchPointer(input, 'pointercancel', 180, 500, 2);
+      expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalled();
+    } else {
+      expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+    }
+
+    firstResult('first final tail');
+    completeStop();
+    await vi.advanceTimersByTimeAsync(310);
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'first final tail' }));
+    if (outcome !== 'cancel') {
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+      voiceMock.partialHandler?.('second phrase');
+      dispatchPointer(input, 'pointerup', 180, 500, 2);
+      await vi.advanceTimersByTimeAsync(310);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'second phrase' }));
+    } else {
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('primes capture immediately at t=0 on pointerdown when permitted, cancels cleanly on short tap/scroll without blocking focus, and skips priming when uncached', async () => {
     const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
     render(

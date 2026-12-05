@@ -24,6 +24,51 @@ final class SpeechGainTests: XCTestCase {
         return raw.map { $0 * scale }
     }
 
+    func testWarmInboxKeepsFirstTwentyMilliseconds() throws {
+        let opening = sineWave(count: SpeechInbox.warmupSamples, rms: 0.02)
+        var cold = SpeechInbox()
+        XCTAssertFalse(try cold.offer(opening))
+        var warm = SpeechInbox()
+        warm.preserveFirstSamples()
+        _ = try warm.offer(opening)
+        XCTAssertEqual(warm.pending.count, opening.count)
+    }
+
+    func testQuietShortWordSurvivesReleaseAndTrailingSilence() throws {
+        let opening = sineWave(count: 1600, rms: 0.003)
+        for silenceLength in [0, 16000] {
+            var window = SpeechWindow()
+            var decoded: [Float] = []
+            let decode: SpeechWindow.DecodeFn = { samples, _ in
+                decoded = samples
+                return ("word", [1])
+            }
+            try window.append(opening, speech: true, activeSamples: opening.count, decode: decode) { _ in }
+            if silenceLength > 0 {
+                try window.append(Array(repeating: 0, count: silenceLength), speech: false, activeSamples: 0, decode: decode) { _ in }
+            }
+            XCTAssertEqual(try window.finish(decode: decode), "word")
+            XCTAssertEqual(Array(decoded.prefix(opening.count)), opening)
+        }
+    }
+
+    func testOpeningConsonantSurvivesGapButIsolatedPopDoesNot() throws {
+        let first = sineWave(count: 800, rms: 0.012)
+        let continuation = sineWave(count: 1600, rms: 0.012)
+        let gap = [Float](repeating: 0, count: 1920)
+        var window = SpeechWindow()
+        let decode: SpeechWindow.DecodeFn = { _, _ in ("word", [1]) }
+        try window.append(first, speech: true, activeSamples: first.count, decode: decode) { _ in }
+        try window.append(gap, speech: false, activeSamples: 0, decode: decode) { _ in }
+        try window.append(continuation, speech: true, activeSamples: continuation.count, decode: decode) { _ in }
+        XCTAssertEqual(window.samples, first + gap + continuation)
+        XCTAssertEqual(try window.finish(decode: decode), "word")
+
+        var transient = SpeechWindow()
+        try transient.append(Array(first.prefix(400)), speech: true, activeSamples: 400, decode: decode) { _ in }
+        XCTAssertEqual(try transient.finish(decode: decode), "")
+    }
+
     func testQuietSpeechIsAmplifiedSafelyAndTriggersVAD() throws {
         var gain = SpeechGain()
         let quiet = sineWave(count: 1600, rms: 0.0025)

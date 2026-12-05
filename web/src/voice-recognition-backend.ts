@@ -78,6 +78,7 @@ export interface NativeRawPcmCapture {
   checkPermissions?: () => Promise<NativePermissionStatus>;
   requestPermissions?: () => Promise<NativePermissionStatus>;
   startRawPcmCapture: () => Promise<void>;
+  startRawPcmCaptureWithoutPrompt?: () => Promise<void>;
   stopRawPcmCapture: () => Promise<void>;
   addListener: (
     eventName: typeof STREAMING_SPEECH_RAW_PCM_EVENT,
@@ -112,6 +113,7 @@ export type NativeSpeechRecognition = Omit<
     initialPcmBase64?: string;
     hotwords?: string[];
   }) => Promise<{ matches?: string[] } | void>;
+  startWithoutPrompt?: NativeSpeechRecognition['start'];
   transcribePcm?: (options: { pcmBase64: string; language?: string; hotwords?: string[] }) => Promise<{ text?: string }>;
   prewarm?: () => Promise<void>;
   performHaptic?: (options?: { style?: HapticFeedbackStyle }) => Promise<void>;
@@ -259,6 +261,12 @@ type CapacitorBridgeGlobal = {
   PluginHeaders?: CapacitorPluginHeader[];
 };
 
+function hasAdvertisedNativeStartMethod(methodName: string): boolean {
+  const headers = (globalThis as { Capacitor?: CapacitorBridgeGlobal }).Capacitor?.PluginHeaders;
+  return headers?.some((header) => header.name === STREAMING_SPEECH_PLUGIN_NAME
+    && header.methods?.some((method) => method.name === methodName)) === true;
+}
+
 function hasNativePluginMethods(
   pluginName: string,
   candidate: Record<string, unknown>,
@@ -276,6 +284,17 @@ function hasNativePluginMethods(
     }
   }
   return methodNames.every((name) => typeof candidate[name] === 'function');
+}
+
+/** Old shells may prompt in start(), even if their cached permission was granted. */
+export function supportsNativeSpeechStartWithoutPrompt(recognition: NativeSpeechRecognition): boolean {
+  return recognition === StreamingSpeech
+    && hasAdvertisedNativeStartMethod('startWithoutPrompt');
+}
+
+export function supportsNativeRawPcmStartWithoutPrompt(capture: NativeRawPcmCapture): boolean {
+  return hasAdvertisedNativeStartMethod('startRawPcmCaptureWithoutPrompt')
+    && typeof capture.startRawPcmCaptureWithoutPrompt === 'function';
 }
 
 export function isCapacitorUnimplementedError(err: unknown): boolean {

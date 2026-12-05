@@ -21,6 +21,7 @@ import {
   isStreamingSpeechAvailable,
   openNativeAppSettings,
   setVoiceRecognitionEngine as persistVoiceRecognitionEngine,
+  supportsNativeSpeechStartWithoutPrompt,
   transcribeNativePcm,
   VOICE_ENGINE_STORAGE_KEY,
   type ActiveVoiceServiceInfo,
@@ -2141,6 +2142,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
   try {
     let attached = false;
     let initialPermCheckPromise: Promise<boolean> | null = null;
+    let primedListeners: Promise<boolean> | null = null;
     if (session.primed) {
       const primeReady = getPrimeReadyPrewarmCache(primaryRecognition);
       if (!primeReady) {
@@ -2155,8 +2157,14 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         recognizer: recognition,
         isFallback: Boolean(session.isFallback || recognition !== primaryRecognition),
       }));
-      initialPermCheckPromise = startSilentNativePermCheck(recognition);
-      attached = await attachSessionListeners(recognition, session);
+      if (supportsNativeSpeechStartWithoutPrompt(recognition)) {
+        // Queue every listener registration before start on the same bridge.
+        // Events can be handled as soon as they arrive, before the handles resolve.
+        primedListeners = attachSessionListeners(recognition, session);
+      } else {
+        initialPermCheckPromise = startSilentNativePermCheck(recognition);
+        attached = await attachSessionListeners(recognition, session);
+      }
     } else {
       // Only wait on an active in-flight prewarm (to avoid duplicate OS permission prompts);
       // never let a slow passive prewarm block an immediate mic press.
@@ -2316,7 +2324,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       }
     }
 
-    if (!attached || !isSessionStarting() || _nativeSession !== session) {
+    if ((!attached && !primedListeners) || !isSessionStarting() || _nativeSession !== session) {
       await cleanupSessionListeners(session);
       if (_nativeSession === session) _nativeSession = null;
       retireOwner(session.owner);
@@ -2339,6 +2347,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       target: NativeSpeechRecognition,
       opts: Record<string, unknown>,
       speculativePermCheckPromise: Promise<boolean> | null = null,
+      withoutPrompt = false,
     ): Promise<unknown> => {
       if (speculativePermCheckPromise !== null) {
         const permGranted = await speculativePermCheckPromise;
@@ -2384,7 +2393,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       session.startInvoked = true;
       session.startedHotwordsKey = serializeHotwordsTerms(canPassHotwords ? ownerHotwords : undefined);
       const startCall = withTimeout(
-        target.start(effectiveOpts),
+        withoutPrompt ? target.startWithoutPrompt!(effectiveOpts) : target.start(effectiveOpts),
         NATIVE_START_TIMEOUT_MS,
         'Speech recognition timed out',
       );
@@ -2420,7 +2429,18 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         : {}),
     };
     try {
-      await awaitSessionStartCall(recognition, initialStartOpts, initialPermCheckPromise);
+      const start = awaitSessionStartCall(recognition, initialStartOpts, initialPermCheckPromise, primedListeners !== null);
+      if (primedListeners) {
+        const verifyListeners = primedListeners.then((registered) => {
+          if (!registered) throw new SilentSpeculativeAbortError();
+        }).catch((err) => {
+          void stopRecognitionOnceIfOwned(session, recognition);
+          throw err;
+        });
+        await Promise.all([start, verifyListeners]);
+      } else {
+        await start;
+      }
     } catch (startErr) {
       if (startErr instanceof SilentSpeculativeAbortError) {
         throw startErr;

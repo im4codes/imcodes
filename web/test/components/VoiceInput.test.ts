@@ -22,6 +22,7 @@ const streamingApi = vi.hoisted(() => ({
   start: vi.fn(),
   stop: vi.fn(),
   performHaptic: vi.fn(),
+  startWithoutPrompt: vi.fn(),
 }));
 
 vi.mock('@capacitor/core', () => ({ registerPlugin: vi.fn(() => streamingApi) }));
@@ -82,11 +83,50 @@ beforeEach(async () => {
   streamingApi.start.mockReset().mockResolvedValue({});
   streamingApi.stop.mockReset().mockResolvedValue(undefined);
   streamingApi.performHaptic.mockReset().mockResolvedValue(undefined);
+  streamingApi.startWithoutPrompt.mockReset().mockResolvedValue({});
   localStorage.clear();
   VoiceInput = await import('../../src/components/VoiceInput.js');
 });
 
 describe('VoiceInput', () => {
+  it('opens the native prime before listener ACKs and retains early transcript without permission IPC', async () => {
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+    });
+    await VoiceInput.prewarm({ requestPermission: false });
+    streamingApi.checkPermissions.mockClear();
+    const listenerAck = deferred<{ remove: () => Promise<void> }>();
+    streamingApi.addListener.mockImplementation((eventName, handler) => {
+      listeners[eventName] = handler;
+      return listenerAck.promise;
+    });
+    streamingApi.startWithoutPrompt.mockImplementation(async () => {
+      listeners.partialResults?.({ matches: ['opening words'], isFinal: false });
+      return {};
+    });
+
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    expect(streamingApi.startWithoutPrompt).toHaveBeenCalledTimes(1);
+    expect(streamingApi.checkPermissions).not.toHaveBeenCalled();
+    expect(streamingApi.requestPermissions).not.toHaveBeenCalled();
+    listenerAck.resolve({ remove: async () => {} });
+    const onResult = vi.fn();
+    await expect(VoiceInput.startListening(onResult)).resolves.toBe(true);
+    expect(onResult).toHaveBeenCalledWith('opening words', false);
+    expect(streamingApi.start).not.toHaveBeenCalled();
+    await VoiceInput.stopListening({ abort: true });
+
+    // A stale grant cannot open permission UI: the new entrypoint rejects atomically.
+    await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+    streamingApi.startWithoutPrompt.mockRejectedValueOnce(new Error('Microphone permission denied'));
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false));
+    expect(streamingApi.requestPermissions).not.toHaveBeenCalled();
+    expect(streamingApi.start).not.toHaveBeenCalled();
+  });
+
   it('coalesces overlapping starts and routes partials to the latest caller', async () => {
     const started = deferred<Record<string, never>>();
     speechApi.start.mockReturnValueOnce(started.promise);

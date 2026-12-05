@@ -256,6 +256,7 @@ export function VoiceOverlay({
   const recognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heldRef = useRef(false);
+  const micGesturePrimedRef = useRef(false);
   const suppressMicClickRef = useRef(false);
   const lastMicTapRef = useRef<number | null>(null);
   const micPointerRef = useRef<number | null>(null);
@@ -459,6 +460,12 @@ export function VoiceOverlay({
     }
   }, []);
 
+  const cancelMicGesturePrime = useCallback(() => {
+    if (!micGesturePrimedRef.current) return;
+    micGesturePrimedRef.current = false;
+    VoiceInput.cancelVoiceGesturePrime();
+  }, []);
+
   useEffect(() => {
     const prewarmVoiceInput = () => {
       if (Object.prototype.hasOwnProperty.call(VoiceInput, 'prewarm')) {
@@ -580,6 +587,7 @@ export function VoiceOverlay({
       clearRecognizingTimer();
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
+      cancelMicGesturePrime();
       heldRef.current = false;
       lastMicTapRef.current = null;
       micPointerRef.current = null;
@@ -608,7 +616,7 @@ export function VoiceOverlay({
       // ref truthful; the next open initializes both ref and rendered state.
       listeningRef.current = false;
     };
-  }, [open, clearRestartTimer, setListeningState]);
+  }, [open, cancelMicGesturePrime, clearRestartTimer, setListeningState]);
 
   /** Stop current session and commit voice zone */
   const commitAndStop = useCallback((flush = false): Promise<boolean> => {
@@ -684,6 +692,7 @@ export function VoiceOverlay({
     if (!openRef.current || startingTokenRef.current !== null) return;
     const ta = taRef.current;
     if (!ta) return;
+    micGesturePrimedRef.current = false;
     const token = ++sessionTokenRef.current;
     startingTokenRef.current = token;
     setStarting(true);
@@ -1100,15 +1109,21 @@ export function VoiceOverlay({
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = null;
     if (heldRef.current) {
+      cancelMicGesturePrime();
       heldRef.current = false;
       suppressMicClickRef.current = true;
       lastMicTapRef.current = null;
       void commitAndStop(true);
-    } else if (cancelled) {
-      suppressMicClickRef.current = true;
-      lastMicTapRef.current = null;
+    } else {
+      // Short presses still toggle on click, with no speculative capture left
+      // behind if the click is suppressed, lost, or interpreted as double-tap send.
+      cancelMicGesturePrime();
+      if (cancelled) {
+        suppressMicClickRef.current = true;
+        lastMicTapRef.current = null;
+      }
     }
-  }, [commitAndStop]);
+  }, [cancelMicGesturePrime, commitAndStop]);
 
   const handleReviewSend = useCallback(async () => {
     const current = reviewRef.current;
@@ -1559,6 +1574,15 @@ export function VoiceOverlay({
             micStartRef.current = { x: event.clientX, y: event.clientY };
             suppressMicClickRef.current = false;
             event.currentTarget.setPointerCapture?.(event.pointerId);
+            if (!listeningRef.current && startingTokenRef.current === null && !pendingFlushRef.current
+              && Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')
+              && Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')
+              && VoiceInput.needsPointerDownGesturePrime()) {
+              micGesturePrimedRef.current = VoiceInput.primeVoiceGesture({
+                deferAudioPause: true,
+                projectKey: projectKey ?? null,
+              });
+            }
             holdTimerRef.current = setTimeout(() => {
               holdTimerRef.current = null;
               heldRef.current = true;
