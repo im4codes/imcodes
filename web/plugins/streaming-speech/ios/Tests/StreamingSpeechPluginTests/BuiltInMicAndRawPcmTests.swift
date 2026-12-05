@@ -2,6 +2,23 @@ import XCTest
 @testable import StreamingSpeechPlugin
 
 final class BuiltInMicAndRawPcmTests: XCTestCase {
+    private func assertSingleFinalDecode(
+        _ decodedInputs: [[Float]],
+        preserves pcm: [Float],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(decodedInputs.count, 1, "Expected one final decode", file: file, line: line)
+        guard let decoded = decodedInputs.last else { return }
+
+        // A final decode appends 200ms of silence at 16kHz, exactly once.
+        // These finite fixtures are below the soft limiter knee, so the
+        // unity-gain speech processing must preserve every original sample.
+        XCTAssertEqual(decoded.count, pcm.count + 3_200, file: file, line: line)
+        XCTAssertEqual(Array(decoded.prefix(pcm.count)), pcm, "PCM prefix must be unchanged and in order", file: file, line: line)
+        XCTAssertTrue(decoded.dropFirst(pcm.count).allSatisfy { $0 == 0 }, "Final padding must be entirely silent", file: file, line: line)
+    }
+
     func testBuiltInMicRoutePolicyPrefersBuiltInMicOverHeadsetAndBluetooth() {
         let inputs = [
             AudioInputCandidate(uid: "bt-hfp-airpods", portType: "BluetoothHFP"),
@@ -83,7 +100,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         ) { events.append($0) }
 
         let decodedBatchesLock = NSLock()
-        var capturedSamples: [Float] = []
+        var capturedDecodes: [[Float]] = []
         let initial = (0..<1600).map { Float($0 + 1) * 0.0001 }
         let live = (0..<800).map { Float(2000 + $0) * 0.0001 }
 
@@ -93,7 +110,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
                 SpeechCoordinator.Decoder(
                     decode: { samples, prefixTokens, _ in
                         decodedBatchesLock.lock()
-                        capturedSamples = samples
+                        capturedDecodes.append(samples)
                         decodedBatchesLock.unlock()
                         return ("hello world", prefixTokens)
                     },
@@ -108,17 +125,19 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         coordinator.offerSamples(live, owner: owner, onOverloadTeardown: {})
 
         let stopExp = expectation(description: "stop completes")
-        coordinator.endCapture(stopCompletion: { _ in stopExp.fulfill() }, stopAudio: {})
+        coordinator.endCapture(stopCompletion: { error in
+            XCTAssertNil(error)
+            stopExp.fulfill()
+        }, stopAudio: {})
         wait(for: [stopExp], timeout: 5.0)
 
         decodedBatchesLock.lock()
-        let decodedCount = capturedSamples.count
-        let firstVal = capturedSamples.first ?? 0
+        let decodedInputs = capturedDecodes
         decodedBatchesLock.unlock()
 
-        // No 320-sample warmup clipping; all initial + live samples decoded together in order.
-        XCTAssertEqual(decodedCount, initial.count + live.count)
-        XCTAssertGreaterThan(firstVal, 0)
+        // No 320-sample warmup clipping; all initial + live samples are in
+        // order before the final decoder-only silence.
+        assertSingleFinalDecode(decodedInputs, preserves: initial + live)
         XCTAssertTrue(events.contains(.final("hello world")))
     }
 
@@ -138,8 +157,7 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         )
 
         XCTAssertEqual(text, "transcribed prefill")
-        XCTAssertFalse(decodedInputs.isEmpty)
-        XCTAssertEqual(decodedInputs.last?.count, totalSamples)
+        assertSingleFinalDecode(decodedInputs, preserves: pcm)
     }
 
     func testRawPcmStartControllerRetainsCallAcrossOwnershipTakeAndPreventsDoubleSettle() {
