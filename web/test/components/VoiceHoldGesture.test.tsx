@@ -5822,11 +5822,17 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         });
         expect(expandedMetrics).toEqual({ width: 30, height: 30, centeredWithMic: true });
 
-        // Close expanded, wait for deferred focusComposerForTyping() timer to settle, blur to keep text without keyboard,
-        // verify compact Send stays enabled, tap compact Send -> sends and clears back to idle
+        // Wait for expansion's deferred focus, then blur before collapsing so
+        // the collapse's own deferred focus() must produce a real focus transition.
+        // Merely seeing an already-focused input doesn't prove that timer ran.
+        await page.waitForFunction(() => document.activeElement === document.querySelector('.controls-input'));
+        await page.locator('.controls-input').blur();
+        await page.waitForFunction(() => document.activeElement !== document.querySelector('.controls-input'));
         await page.click('.btn-input-expand-floating');
         await page.waitForFunction(() => !document.querySelector('.controls-composer-mobile-expanded') && document.activeElement === document.querySelector('.controls-input'));
-        await page.waitForTimeout(30);
+
+        // Now blur to keep the text without the keyboard, verify compact Send
+        // stays enabled, then send and clear back to idle.
         await page.evaluate(() => {
           (document.querySelector('.controls-input') as HTMLElement).blur();
         });
