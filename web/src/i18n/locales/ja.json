@@ -1359,7 +1359,9 @@
     "cli_control_scope_empty_warning": "グループが選択されていないため、グループ配下の制御ノードにはアクセスできません。",
     "cli_control_scope_solo": "所属グループがないため、自身の制御ノードのみ操作できます。",
     "cli_control_loading": "グループを読み込み中…",
-    "cli_control_save_failed": "CLI 制御設定の更新に失敗しました。"
+    "cli_control_save_failed": "CLI 制御設定の更新に失敗しました。",
+    "cli_control_stale_groups_warning": "選択済みグループのうち {{count}} 件は無効化されており、権限は付与されません。",
+    "cli_control_clear_stale_groups": "無効グループを削除"
   },
   "mobile_menu": {
     "home": "← ホーム",

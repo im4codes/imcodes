@@ -24085,6 +24085,16 @@ button.quick-agent-delegation-preset.active {
   color: #e2e8f0;
   cursor: pointer;
 }
+.dashboard-server-cli-stale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #fbbf24;
+}
 .dashboard-server-actions {
   display: flex;
   gap: 8px;

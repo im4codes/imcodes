@@ -124,16 +124,23 @@ export function DashboardPage({
     const enabledOwned = servers.filter((s) => s.isOwner !== false && s.cliControlEnabled === true);
     for (const s of enabledOwned) {
       const existing = cliControlStateByServer[s.id];
-      if (existing?.availableTeams !== undefined || existing?.loading) continue;
+      if (existing?.availableTeams !== undefined || existing?.loading || existing?.loadAttempted) continue;
       setCliControlStateByServer((prev) => ({
         ...prev,
-        [s.id]: { ...prev[s.id], loading: true, error: null },
+        [s.id]: { ...prev[s.id], loading: true, loadAttempted: true, error: null },
       }));
       void getServerCliControl(s.id)
         .then((res) => {
           setCliControlStateByServer((prev) => ({
             ...prev,
-            [s.id]: { ...prev[s.id], availableTeams: res.availableTeams, loading: false, error: null },
+            [s.id]: {
+              ...prev[s.id],
+              availableTeams: res.availableTeams,
+              hostHasBoundGroups: res.hostHasBoundGroups === true,
+              loading: false,
+              loadAttempted: true,
+              error: null,
+            },
           }));
           setServers((prev) => prev.map((srv) => (
             srv.id === s.id
@@ -149,7 +156,7 @@ export function DashboardPage({
         .catch(() => {
           setCliControlStateByServer((prev) => ({
             ...prev,
-            [s.id]: { ...prev[s.id], loading: false },
+            [s.id]: { ...prev[s.id], loading: false, loadAttempted: true, error: t('server.cli_control_save_failed') },
           }));
         });
     }
@@ -170,8 +177,10 @@ export function DashboardPage({
         [serverId]: {
           ...prev[serverId],
           availableTeams: res.availableTeams,
+          hostHasBoundGroups: res.hostHasBoundGroups === true,
           saving: false,
           loading: false,
+          loadAttempted: true,
           error: null,
         },
       }));

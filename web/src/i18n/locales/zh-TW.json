@@ -1359,7 +1359,9 @@
     "cli_control_scope_empty_warning": "未勾選任何分組——目前無法控制任何分組受控節點。",
     "cli_control_scope_solo": "目前帳號與機器無所屬分組，允許控制自身自有受控節點。",
     "cli_control_loading": "正在載入分組…",
-    "cli_control_save_failed": "更新 CLI 控制授權設定失敗，請重試。"
+    "cli_control_save_failed": "更新 CLI 控制授權設定失敗，請重試。",
+    "cli_control_stale_groups_warning": "有 {{count}} 個已儲存分組已失效，不再授予權限。",
+    "cli_control_clear_stale_groups": "清理失效分組"
   },
   "mobile_menu": {
     "home": "← 首頁",

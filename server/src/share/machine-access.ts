@@ -605,9 +605,10 @@ const HOST_CLI_CONTROLLED_MACHINE_SELECT = `
       ON rdhe.server_id = s.id
 `;
 
-function hostCliScopePredicate(
+export function hostCliScopePredicate(
   policy: Extract<HostCliControlPolicy, { enabled: true }>,
   teamIdsParam: string,
+  ownerUserParam = '$1',
 ): string {
   return policy.mode === 'teams'
     ? `EXISTS (
@@ -615,7 +616,7 @@ function hostCliScopePredicate(
           WHERE mg.server_id = s.id
             AND mg.team_id = ANY(${teamIdsParam}::text[])
        )`
-    : 's.user_id = $1';
+    : `s.user_id = ${ownerUserParam}`;
 }
 
 /**

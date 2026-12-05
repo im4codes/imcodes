@@ -1359,7 +1359,9 @@
     "cli_control_scope_empty_warning": "Группы не выбраны — управление узлами в группах запрещено.",
     "cli_control_scope_solo": "Нет назначенных групп — разрешено управление только собственными управляемыми узлами.",
     "cli_control_loading": "Загрузка групп…",
-    "cli_control_save_failed": "Не удалось обновить настройки управления CLI."
+    "cli_control_save_failed": "Не удалось обновить настройки управления CLI.",
+    "cli_control_stale_groups_warning": "{{count}} ранее выбранных групп больше не активны и будут удалены.",
+    "cli_control_clear_stale_groups": "Удалить неактивные группы"
   },
   "mobile_menu": {
     "home": "← Главная",

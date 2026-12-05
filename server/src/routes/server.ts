@@ -48,7 +48,9 @@ import { WsBridge } from '../ws/bridge.js';
 import {
   DaemonPodRebalancer,
   daemonPodRebalancer,
+  setDefaultCliControlPolicyPushHandler,
   setDefaultRuntimeConfigPushHandler,
+  type CliControlPolicyPodNotification,
   type RebalanceBridgeTarget,
   type RuntimeConfigPushPodNotification,
 } from '../ws/daemon-pod-rebalance.js';
@@ -392,6 +394,80 @@ export async function deliverSharedContextRuntimeConfigPushLocally(
 setDefaultRuntimeConfigPushHandler(async (db, notification, findBridge) => {
   await deliverSharedContextRuntimeConfigPushLocally(db, notification, findBridge);
 });
+
+async function sendCliControlPolicyLiveToBridge(
+  bridge: (RebalanceBridgeTarget & { isDaemonConnected?: () => boolean }) | undefined,
+  payload: string,
+): Promise<boolean> {
+  if (!bridge) return false;
+  if (bridge.isFullDaemonConnected?.()) {
+    if (typeof bridge.sendToDaemonLiveAsync === 'function') {
+      const sent = (await bridge.sendToDaemonLiveAsync(payload)) === true;
+      if (sent) return true;
+    }
+    return typeof bridge.sendToDaemon === 'function' ? bridge.sendToDaemon(payload) !== false : false;
+  }
+  if (bridge.isDaemonConnected?.() === true && typeof bridge.sendToDaemon === 'function') {
+    return bridge.sendToDaemon(payload) !== false;
+  }
+  return false;
+}
+
+export async function deliverCliControlPolicyPushLocally(
+  db: Env['DB'],
+  notification: Pick<CliControlPolicyPodNotification, 'userId' | 'serverId'>,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined = (id) => WsBridge.find(id),
+): Promise<boolean> {
+  const bridge = findBridge(notification.serverId);
+  if (!bridge) return false;
+  try {
+    const ctx = await resolveHostCliControlContext(db, {
+      serverId: notification.serverId,
+      ownerUserId: notification.userId,
+    });
+    const enabled = ctx?.enabled === true;
+    return await sendCliControlPolicyLiveToBridge(
+      bridge,
+      JSON.stringify({
+        type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+        enabled,
+      }),
+    );
+  } catch (err) {
+    logger.warn({ err, serverId: notification.serverId, userId: notification.userId }, 'Failed cross-pod CLI control policy push');
+    return false;
+  }
+}
+
+setDefaultCliControlPolicyPushHandler(async (db, notification, findBridge) => {
+  await deliverCliControlPolicyPushLocally(db, notification, findBridge);
+});
+
+export async function publishLatestCliControlPolicy(
+  db: Env['DB'],
+  serverId: string,
+  userId: string,
+  enabled: boolean,
+  options?: {
+    findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+    rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCliControlPolicyPush'>;
+  },
+): Promise<void> {
+  const payload = JSON.stringify({
+    type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+    enabled,
+  });
+  const lookup = options?.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
+  const localBridge = lookup ? lookup(serverId) : undefined;
+  let sentLocally = false;
+  try {
+    sentLocally = await sendCliControlPolicyLiveToBridge(localBridge, payload);
+  } catch { /* fallback to cross-pod / DB sync on reconnect */ }
+  const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
+  if ((!sentLocally || !enabled) && rebalancer.isPgListening()) {
+    await rebalancer.publishCliControlPolicyPush(db, { userId, serverId });
+  }
+}
 
 async function publishLatestSharedContextRuntimeConfig(
   db: Env['DB'],
@@ -763,6 +839,7 @@ serverRoutes.get('/:id/cli-control', requireAuth({ refuseDaemonCredential: true 
     teamIds: ctx.configuredTeamIds,
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
+    hostHasBoundGroups: ctx.hostHasBoundGroups,
   });
 });
 
@@ -785,7 +862,17 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
   }
 
   let nextTeamIds: string[] | null;
-  if (parsed.data.teamIds !== undefined) {
+  if (!parsed.data.enabled) {
+    // Disabling must ALWAYS succeed even if the user lost membership in previously selected groups;
+    // scrub any no-longer-effective group IDs instead of preserving or 403-blocking revocation.
+    if (parsed.data.teamIds !== undefined) {
+      nextTeamIds = normalizeCliControlTeamIds(parsed.data.teamIds).filter((teamId) => ctx.effectiveTeamSet.has(teamId));
+    } else if (ctx.configuredTeamIds !== null) {
+      nextTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
+    } else {
+      nextTeamIds = null;
+    }
+  } else if (parsed.data.teamIds !== undefined) {
     const requested = normalizeCliControlTeamIds(parsed.data.teamIds);
     for (const teamId of requested) {
       if (!ctx.effectiveTeamSet.has(teamId)) {
@@ -793,18 +880,12 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
       }
     }
     nextTeamIds = requested;
-  } else if (parsed.data.enabled) {
-    if (ctx.configuredTeamIds !== null) {
-      nextTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
-    } else if (ctx.defaultTeamIds.length > 0) {
-      nextTeamIds = ctx.defaultTeamIds;
-    } else if (ctx.hasAnyGroup) {
-      nextTeamIds = [];
-    } else {
-      nextTeamIds = null;
-    }
+  } else if (ctx.configuredTeamIds !== null) {
+    nextTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
+  } else if (ctx.hostHasBoundGroups || ctx.hasAnyGroup) {
+    nextTeamIds = ctx.defaultTeamIds;
   } else {
-    nextTeamIds = ctx.configuredTeamIds;
+    nextTeamIds = null;
   }
 
   const updateRes = await c.env.DB.execute(
@@ -830,15 +911,7 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     ip,
   }, c.env.DB);
 
-  try {
-    const bridge = WsBridge.find(serverId);
-    if (bridge?.isDaemonConnected()) {
-      bridge.sendToDaemon(JSON.stringify({
-        type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
-        enabled: parsed.data.enabled,
-      }));
-    }
-  } catch { /* daemon may be offline; authoritative DB state syncs on connect */ }
+  await publishLatestCliControlPolicy(c.env.DB, serverId, userId, parsed.data.enabled);
 
   const availableTeams = await buildAvailableCliControlTeams(c.env.DB, userId, ctx.memberships);
   return c.json({
@@ -848,6 +921,7 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     teamIds: nextTeamIds,
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
+    hostHasBoundGroups: ctx.hostHasBoundGroups,
   });
 });
 

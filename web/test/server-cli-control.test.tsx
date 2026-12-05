@@ -49,6 +49,8 @@ const REQUIRED_CLI_CONTROL_KEYS = [
   'cli_control_scope_solo',
   'cli_control_loading',
   'cli_control_save_failed',
+  'cli_control_stale_groups_warning',
+  'cli_control_clear_stale_groups',
 ] as const;
 
 describe('Web Server CLI control UI and 7-locale i18n', () => {
@@ -155,6 +157,86 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
         teamIds: ['dept-sub', 'dept-other'],
       });
     });
+  });
+
+  it('revokes cleanly without stale teamIds, strips invisible stale groups on edits, and never falls back to solo notice after losing groups', () => {
+    const onUpdate = vi.fn();
+    const { rerender } = render(
+      <ServerList
+        onSelectServer={vi.fn()}
+        onUpdateCliControl={onUpdate}
+        servers={[{
+          id: 'srv-stale',
+          name: 'Stale Host',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['team-lost', 'team-a'],
+        }]}
+        cliControlStateByServer={{
+          'srv-stale': {
+            availableTeams: [
+              { id: 'team-a', name: 'Alpha', role: 'owner' },
+              { id: 'team-b', name: 'Beta', role: 'member' },
+            ],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId('server-cli-control-stale-srv-stale')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('server-cli-control-team-srv-stale-team-b'));
+    expect(onUpdate).toHaveBeenLastCalledWith('srv-stale', true, ['team-a', 'team-b']);
+
+    fireEvent.click(screen.getByTestId('server-cli-control-clear-stale-srv-stale'));
+    expect(onUpdate).toHaveBeenLastCalledWith('srv-stale', true, ['team-a']);
+
+    fireEvent.click(screen.getByTestId('server-cli-control-toggle-srv-stale'));
+    expect(onUpdate).toHaveBeenLastCalledWith('srv-stale', false, undefined);
+
+    rerender(
+      <ServerList
+        onSelectServer={vi.fn()}
+        onUpdateCliControl={onUpdate}
+        servers={[{
+          id: 'srv-stale',
+          name: 'Stale Host',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['team-lost'],
+        }]}
+        cliControlStateByServer={{
+          'srv-stale': { availableTeams: [], hostHasBoundGroups: true },
+        }}
+      />,
+    );
+    expect(screen.queryByText('server.cli_control_scope_solo')).toBeNull();
+    expect(screen.getByText('server.cli_control_scope_empty_warning')).toBeTruthy();
+
+    rerender(
+      <ServerList
+        onSelectServer={vi.fn()}
+        onUpdateCliControl={onUpdate}
+        servers={[{
+          id: 'srv-err',
+          name: 'Err Host',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          cliControlEnabled: true,
+          cliControlTeamIds: null,
+        }]}
+        cliControlStateByServer={{
+          'srv-err': { error: 'Failed to load' },
+        }}
+      />,
+    );
+    expect(screen.queryByText('server.cli_control_scope_solo')).toBeNull();
+    expect(screen.getByRole('alert')).toBeTruthy();
   });
 
   it('shows empty-selection warning when user has groups with [] selected, and solo message when user has no groups', () => {

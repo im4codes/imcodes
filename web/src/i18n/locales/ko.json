@@ -1359,7 +1359,9 @@
     "cli_control_scope_empty_warning": "선택된 그룹이 없어 그룹 소속 제어 노드를 제어할 수 없습니다.",
     "cli_control_scope_solo": "소속된 그룹이 없어 본인 소유의 제어 노드만 제어할 수 있습니다.",
     "cli_control_loading": "그룹 불러오는 중…",
-    "cli_control_save_failed": "CLI 제어 설정 업데이트에 실패했습니다."
+    "cli_control_save_failed": "CLI 제어 설정 업데이트에 실패했습니다.",
+    "cli_control_stale_groups_warning": "이전에 선택한 {{count}}개 그룹이 더 이상 유효하지 않아 권한에서 제외됩니다.",
+    "cli_control_clear_stale_groups": "만료된 그룹 제거"
   },
   "mobile_menu": {
     "home": "← 홈",

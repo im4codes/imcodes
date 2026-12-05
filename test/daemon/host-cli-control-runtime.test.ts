@@ -48,6 +48,7 @@ vi.mock('../../src/util/logger.js', () => ({
 }));
 
 import {
+  CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
   isDaemonCliControlEnabled,
   refreshDaemonCliControlState,
   resetDaemonCliControlState,
@@ -55,9 +56,12 @@ import {
 } from '../../src/daemon/cli-control-state.js';
 import { dispatchHookSend } from '../../src/daemon/send-tool.js';
 import { clearQueues, startHookServer } from '../../src/daemon/hook-server.js';
+import { createMemoryMcpHttpHandler } from '../../src/daemon/memory-mcp-http.js';
 import {
   bindProcessSharedMachineActivity,
+  bindSdkTurnOriginsAuthority,
   clearProcessSharedMachineAuthoritiesForTests,
+  resolveSessionEffectiveSharedMachineAuthority,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
 
@@ -89,11 +93,14 @@ function postHook(port: number, path: string, body: unknown, sessionHeader?: str
 describe('daemon host CLI control runtime unlocking & participant isolation', () => {
   let server: http.Server;
   let port: number;
+  let authoritativeCliControl = false;
+  const verifyCliControl = vi.fn(async () => authoritativeCliControl);
   const invokeMemoryMcpTool = vi.fn(async () => ({ status: 'ok' }));
   const invokeExecutionPoolMcpTool = vi.fn(async () => ({ status: 'ok' }));
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    authoritativeCliControl = false;
     resetDaemonCliControlState();
     clearQueues();
     clearProcessSharedMachineAuthoritiesForTests();
@@ -109,6 +116,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     const started = await startHookServer(vi.fn(), {
       invokeMemoryMcpTool,
       invokeExecutionPoolMcpTool,
+      verifyCliControl,
     });
     server = started.server;
     port = started.port;
@@ -134,15 +142,41 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     resetDaemonCliControlState();
     expect(isDaemonCliControlEnabled()).toBe(false);
 
-    // Server ID mismatch in payload is rejected
+    // Server ID mismatch in payload fails closed back to false
+    setDaemonCliControlEnabled(true);
+    expect(isDaemonCliControlEnabled()).toBe(true);
     await refreshDaemonCliControlState({
       loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
       fetchImpl: async () => new Response(JSON.stringify({ ok: true, serverId: 'srv-other', enabled: true }), { status: 200 }),
     });
     expect(isDaemonCliControlEnabled()).toBe(false);
+
+    // Network/HTTP 500 failure immediately tightens previously positive cache to false (fail-closed)
+    setDaemonCliControlEnabled(true);
+    expect(isDaemonCliControlEnabled()).toBe(true);
+    const failedHttp = await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => new Response('upstream error', { status: 500 }),
+    });
+    expect(failedHttp).toBe(false);
+    expect(isDaemonCliControlEnabled()).toBe(false);
+
+    setDaemonCliControlEnabled(true);
+    const failedNet = await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
+    });
+    expect(failedNet).toBe(false);
+    expect(isDaemonCliControlEnabled()).toBe(false);
+
+    // Positive cache cannot stay valid past TTL without fresh server confirmation
+    setDaemonCliControlEnabled(true, { now: 1_000 });
+    expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS)).toBe(true);
+    expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(false);
+    expect(isDaemonCliControlEnabled(1_000)).toBe(false);
   });
 
-  it('unlocks external imcodes send and MCP authority hooks when enabled, while blocking real participant contamination', async () => {
+  it('unlocks external imcodes send and MCP authority hooks when enabled, preserves provenance across queuing/revocation, and blocks participant contamination', async () => {
     const target = {
       name: 'deck_main',
       projectName: 'proj',
@@ -166,7 +200,8 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
     });
 
-    // 2. Enabled: external send has NO participant taint (owner-level LLM turn)
+    // 2. Enabled: external send STILL preserves IMCODES_EXTERNAL_CLI_SENDER provenance across queuing & dispatch (never stripped to owner)
+    authoritativeCliControl = true;
     setDaemonCliControlEnabled(true);
     mockDispatchMessage.mockClear();
     await dispatchHookSend({
@@ -178,8 +213,9 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       listSessions: () => [target],
       getSession: () => null,
     });
-    const enabledDispatchOpts = mockDispatchMessage.mock.calls.at(-1)?.[2] as Record<string, unknown>;
-    expect(enabledDispatchOpts.sharedActor).toBeUndefined();
+    expect(mockDispatchMessage.mock.calls.at(-1)?.[2]).toMatchObject({
+      sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
+    });
 
     // 3. Even if session carries IMCODES_EXTERNAL_CLI_SENDER taint, hooks lift restriction when cliControlEnabled=true and no real participant is active
     participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null });
@@ -243,5 +279,100 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       status: 200,
       body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
     });
+
+    // 5. Revoking CLI control mid-turn (even on a previously allowed in-flight IMCODES_EXTERNAL_CLI_SENDER turn or comm error) immediately restricts
+    participantTurns.delete('deck_shared');
+    sessionsMap.delete('deck_shared');
+    authoritativeCliControl = true;
+    setDaemonCliControlEnabled(true);
+    expect((await postHook(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 'epoch-1',
+    }, 'deck_main')).status).toBe(200);
+
+    // Simulate server revocation or comms failure during authoritative check before next MCP call
+    authoritativeCliControl = false;
+    const revokedAuth = await postHook(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 'epoch-1',
+    }, 'deck_main');
+    expect(revokedAuth).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+    expect(isDaemonCliControlEnabled()).toBe(false);
+
+    const revokedPref = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 'epoch-1',
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      input: { text: 'post-revoke write' },
+    }, 'deck_main');
+    expect(revokedPref).toMatchObject({
+      status: 200,
+      body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
+    });
+  });
+
+  it('denies elevation when external CLI mixes with real participant or owner turn in same session or tree', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    sessionsMap.set('deck_tree_sub', {
+      name: 'deck_tree_sub',
+      projectName: 'proj',
+      state: 'running',
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+      ...({ parentSession: 'deck_main' } as Record<string, unknown>),
+    });
+    // Sub-session receives pure external CLI turn
+    bindSdkTurnOriginsAuthority('deck_tree_sub', [{
+      sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    }]);
+    const pureResolved = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: 'deck_tree_sub',
+      identity: { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
+    });
+    expect(pureResolved.pureExternalCli).toBe(true);
+
+    // Mixing with a real participant on the parent session drops pureExternalCli -> fail closed even if cliControl=true!
+    authoritativeCliControl = true;
+    setDaemonCliControlEnabled(true);
+    bindProcessSharedMachineActivity(
+      'deck_main',
+      { sessionInstanceId: 'inst-1', runtimeEpoch: 'epoch-1' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'real-part-9', authority: 'sma.part.9' },
+    );
+    const mixedResolved = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: 'deck_tree_sub',
+      identity: { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
+    });
+    expect(mixedResolved.pureExternalCli).toBeFalsy();
+    expect(mixedResolved.authority).toBeNull();
+  });
+
+  it('fails closed in HTTP MCP immediately when server CLI control check fails or returns revoked', async () => {
+    let allowServer = true;
+    const handler = createMemoryMcpHttpHandler({
+      port: () => port,
+      invokeMemoryMcpTool,
+      verifyCliControl: async () => allowServer,
+    });
+    expect(typeof handler.handleRequest).toBe('function');
+    // Verify verifyCliControl tightening affects live state directly
+    setDaemonCliControlEnabled(true);
+    allowServer = false;
+    authoritativeCliControl = false;
+    participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null });
+    const prefBlocked = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 'epoch-1',
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      input: { text: 'should block' },
+    }, 'deck_main');
+    expect(prefBlocked).toMatchObject({
+      status: 200,
+      body: { ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } },
+    });
+    await handler.closeAll();
   });
 });

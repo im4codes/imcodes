@@ -4,8 +4,9 @@ import { Hono } from 'hono';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
-import { serverRoutes } from '../src/routes/server.js';
+import { serverRoutes, deliverCliControlPolicyPushLocally } from '../src/routes/server.js';
 import { machinesRoutes } from '../src/routes/machines.js';
+import { DaemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { createPortForwardRoutes } from '../src/routes/port-forward.js';
 import { outboundRoutes } from '../src/routes/outbound.js';
 import { createCloudDocsRoutes } from '../src/routes/cloud-docs.js';
@@ -770,5 +771,113 @@ describe('host CLI control & group authorization', () => {
     });
     await scopeApp.request('/scope');
     expect(resolvedScope).toMatchObject({ ok: true, kind: 'owner_daemon', userId: 'owner-1' });
+  });
+
+  it('delivers cross-pod CLI control revocation via PG NOTIFY, keeps empty intersection fail-closed on bound hosts, and always allows revocation after losing group membership', async () => {
+    const state = createMockDb();
+    state.teams.set('team-lost', { id: 'team-lost', name: 'Lost Team' });
+    state.teams.set('team-other', { id: 'team-other', name: 'Other Team' });
+    // User is member of team-other ONLY, while host is bound in machine_groups to team-lost
+    state.teamMembers.push({ team_id: 'team-other', user_id: 'owner-1', role: 'owner' });
+    state.addServer({
+      id: 'host-bound',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_team_ids: ['team-lost'],
+    });
+    state.machineGroups.push({ server_id: 'host-bound', team_id: 'team-lost' });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    const ownerToken = signJwt({ sub: 'owner-1', role: 'user' }, JWT_KEY, 3600);
+    const ownerHeaders = { Authorization: `Bearer ${ownerToken}` };
+
+    // P0 #3: host bound to team-lost where intersection with user's effective teams is empty -> defaultTeamIds MUST be [] (not team-other!)
+    const listRes = await app.request('/api/server', { headers: ownerHeaders });
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json() as { servers: Array<{ id: string; defaultCliControlTeamIds?: string[] }> };
+    expect(listJson.servers.find((s) => s.id === 'host-bound')?.defaultCliControlTeamIds).toEqual([]);
+
+    const getRes = await app.request('/api/server/host-bound/cli-control', { headers: ownerHeaders });
+    expect(getRes.status).toBe(200);
+    await expect(getRes.json()).resolves.toMatchObject({
+      ok: true,
+      enabled: true,
+      teamIds: ['team-lost'],
+      defaultTeamIds: [],
+      hostHasBoundGroups: true,
+    });
+
+    // P0 #5: Revoking after losing group membership MUST succeed even when request carries stale teamIds,
+    // scrubbing stale IDs instead of 403 blocking revocation, while enabling with an unauthorized team STILL rejects 403.
+    const unauthorizedEnable = await app.request('/api/server/host-bound/cli-control', {
+      method: 'PATCH',
+      headers: { ...ownerHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, teamIds: ['team-lost'] }),
+    });
+    expect(unauthorizedEnable.status).toBe(403);
+
+    // P0 #2: Cross-pod revocation over PG NOTIFY -> Pod A sees DB disable, publishes NOTIFY, Pod B delivers CLI_CONTROL_POLICY enabled:false to bridge
+    const podANotifyCalls: Array<{ channel: string; payload: string }> = [];
+    const origQuery = state.db.query.bind(state.db);
+    vi.spyOn(state.db, 'query').mockImplementation(async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      if (sql.includes('pg_notify')) {
+        podANotifyCalls.push({ channel: String(params[0]), payload: String(params[1]) });
+        return [] as T[];
+      }
+      return origQuery<T>(sql, params);
+    });
+
+    const deliveredFrames: string[] = [];
+    const podB = new DaemonPodRebalancer({
+      podId: () => 'pod-b',
+      now: () => Date.now(),
+      findBridge: (sid) => (sid === 'host-bound' ? {
+        isFullDaemonConnected: () => true,
+        rebalanceDaemonConnection: () => false,
+        sendToDaemonLiveAsync: async (msg: string) => {
+          deliveredFrames.push(msg);
+          return true;
+        },
+      } : undefined),
+      deliverCliControlPolicyPush: async (db, notification, findBridge) => {
+        await deliverCliControlPolicyPushLocally(db, notification, findBridge);
+      },
+    });
+    (podB as unknown as { fullDb: Database }).fullDb = state.db;
+
+    const disableRes = await app.request('/api/server/host-bound/cli-control', {
+      method: 'PATCH',
+      headers: { ...ownerHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false, teamIds: ['team-lost'] }),
+    });
+    expect(disableRes.status).toBe(200);
+    await expect(disableRes.json()).resolves.toMatchObject({
+      ok: true,
+      enabled: false,
+      teamIds: [],
+      defaultTeamIds: [],
+      hostHasBoundGroups: true,
+    });
+
+    // Simulate PG NOTIFY from Pod A arriving at Pod B (with Pod A originPodId distinct from pod-b)
+    const notifyPayload = JSON.stringify({
+      originPodId: 'pod-a',
+      ts: Date.now(),
+      userId: 'owner-1',
+      serverId: 'host-bound',
+    });
+    const handled = await podB.handleCliControlPolicyPayload(notifyPayload);
+    expect(handled).toBe(true);
+    expect(deliveredFrames).toHaveLength(1);
+    expect(JSON.parse(deliveredFrames[0]!)).toEqual({
+      type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+      enabled: false,
+    });
   });
 });

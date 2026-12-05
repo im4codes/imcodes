@@ -4,6 +4,10 @@ import {
   sharesCommonMachineGroupWithSourceSql,
   sharesCommonMachineGroupWithTeamIdsSql,
 } from '../security/server-share-boundary.js';
+import { activeUserExistsSql } from '../security/user-status.js';
+import { hostCliScopePredicate } from '../share/machine-access.js';
+import type { HostCliControlPolicy } from '../share/host-cli-control.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import type {
   VerificationMachineKind,
   VerificationMachineProfile,
@@ -88,6 +92,39 @@ const EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL = (sourceParam: string, nonSoloTeam
   )
 `;
 
+function hostCliControlledTargetFilterSql(
+  params: unknown[],
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+): string {
+  if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) {
+    return `kind <> 'controlled_node'`;
+  }
+  const roleParam = `$${params.push(NODE_ROLE.CONTROLLED)}`;
+  const teamIdsParam = policy.mode === 'teams'
+    ? `$${params.push(policy.authorizedTeamIds)}`
+    : '$0';
+  const ownerParam = policy.mode === 'own_solo'
+    ? `$${params.push(policy.ownerUserId)}`
+    : '$0';
+  return `
+    (
+      kind <> 'controlled_node'
+      OR EXISTS (
+        SELECT 1
+          FROM servers s
+         WHERE s.revoked_at IS NULL
+           AND s.node_role = ${roleParam}
+           AND (
+             s.id = verification_machine_profiles.target
+             OR s.node_id = verification_machine_profiles.target
+           )
+           AND ${activeUserExistsSql('s.user_id')}
+           AND ${hostCliScopePredicate(policy, teamIdsParam, ownerParam)}
+      )
+    )
+  `;
+}
+
 export async function listVerificationMachinesPage(
   db: Database,
   userId: string,
@@ -96,6 +133,7 @@ export async function listVerificationMachinesPage(
     limit?: number;
     cursor?: VerificationMachineCursor | null;
     excludePrivateControlledOnSourceServerId?: string | null;
+    hostCliPolicy?: HostCliControlPolicy;
   },
 ): Promise<{ profiles: VerificationMachineProfile[]; nextCursor: VerificationMachineCursor | null }> {
   const limit = Math.max(
@@ -103,7 +141,10 @@ export async function listVerificationMachinesPage(
     Math.min(VERIFICATION_MACHINE_LIMITS.MAX_ITEMS, Math.trunc(options?.limit ?? VERIFICATION_MACHINE_LIMITS.MAX_ITEMS)),
   );
   const cursor = options?.cursor ?? null;
-  const sourceServerId = options?.excludePrivateControlledOnSourceServerId?.trim() || null;
+  const hostCliPolicy = options?.hostCliPolicy;
+  const sourceServerId = hostCliPolicy?.enabled
+    ? null
+    : (options?.excludePrivateControlledOnSourceServerId?.trim() || null);
   const nonSoloSourceTeamIds = sourceServerId
     ? await resolveNonSoloSourceMachineGroupTeamIds(db, sourceServerId, userId)
     : null;
@@ -115,9 +156,15 @@ export async function listVerificationMachinesPage(
     cursor?.scopeKey ?? '',
     cursor?.alias ?? '',
     cursor?.id ?? '',
-    sourceServerId,
   ];
-  const nonSoloTeamIdsParam = nonSoloSourceTeamIds !== null ? `$${params.push(nonSoloSourceTeamIds)}` : undefined;
+  let controlledFilterSql: string;
+  if (hostCliPolicy?.enabled) {
+    controlledFilterSql = hostCliControlledTargetFilterSql(params, hostCliPolicy);
+  } else {
+    const sourceParam = `$${params.push(sourceServerId)}`;
+    const nonSoloTeamIdsParam = nonSoloSourceTeamIds !== null ? `$${params.push(nonSoloSourceTeamIds)}` : undefined;
+    controlledFilterSql = EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL(sourceParam, nonSoloTeamIdsParam);
+  }
   const rows = await db.query<VerificationMachineRow>(
     `WITH listed AS (
        SELECT ${LIST_COLUMNS},
@@ -128,7 +175,7 @@ export async function listVerificationMachinesPage(
               END AS sort_bucket
          FROM verification_machine_profiles
         WHERE user_id = $1
-          AND ${EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL('$8', nonSoloTeamIdsParam)}
+          AND ${controlledFilterSql}
      )
      SELECT id, scope, scope_key, alias, kind, target, enabled, revision,
             created_at, updated_at, last_verified_at, last_verification_status, source,
@@ -157,7 +204,11 @@ export async function listVerificationMachines(
   db: Database,
   userId: string,
   projectKey?: string,
-  options?: { includeAllProjects?: boolean; excludePrivateControlledOnSourceServerId?: string | null },
+  options?: {
+    includeAllProjects?: boolean;
+    excludePrivateControlledOnSourceServerId?: string | null;
+    hostCliPolicy?: HostCliControlPolicy;
+  },
 ): Promise<VerificationMachineProfile[]> {
   if (options?.includeAllProjects === true) {
     const all: VerificationMachineProfile[] = [];
@@ -167,6 +218,7 @@ export async function listVerificationMachines(
         projectKey,
         cursor,
         excludePrivateControlledOnSourceServerId: options.excludePrivateControlledOnSourceServerId,
+        hostCliPolicy: options.hostCliPolicy,
       });
       all.push(...page.profiles);
       if (!page.nextCursor) break;
@@ -174,18 +226,28 @@ export async function listVerificationMachines(
     }
     return all;
   }
-  const sourceServerId = options?.excludePrivateControlledOnSourceServerId?.trim() || null;
+  const hostCliPolicy = options?.hostCliPolicy;
+  const sourceServerId = hostCliPolicy?.enabled
+    ? null
+    : (options?.excludePrivateControlledOnSourceServerId?.trim() || null);
   const nonSoloSourceTeamIds = sourceServerId
     ? await resolveNonSoloSourceMachineGroupTeamIds(db, sourceServerId, userId)
     : null;
-  const params: unknown[] = [userId, projectKey ?? null, VERIFICATION_MACHINE_LIMITS.MAX_ITEMS + 1, sourceServerId];
-  const nonSoloTeamIdsParam = nonSoloSourceTeamIds !== null ? `$${params.push(nonSoloSourceTeamIds)}` : undefined;
+  const params: unknown[] = [userId, projectKey ?? null, VERIFICATION_MACHINE_LIMITS.MAX_ITEMS + 1];
+  let controlledFilterSql: string;
+  if (hostCliPolicy?.enabled) {
+    controlledFilterSql = hostCliControlledTargetFilterSql(params, hostCliPolicy);
+  } else {
+    const sourceParam = `$${params.push(sourceServerId)}`;
+    const nonSoloTeamIdsParam = nonSoloSourceTeamIds !== null ? `$${params.push(nonSoloSourceTeamIds)}` : undefined;
+    controlledFilterSql = EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL(sourceParam, nonSoloTeamIdsParam);
+  }
   const rows = await db.query<VerificationMachineRow>(
     `SELECT ${LIST_COLUMNS}
        FROM verification_machine_profiles
       WHERE user_id = $1
         AND (scope = 'user' OR ($2::text IS NOT NULL AND scope = 'project' AND scope_key = $2))
-        AND ${EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL('$4', nonSoloTeamIdsParam)}
+        AND ${controlledFilterSql}
       ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END, alias ASC, id ASC
       LIMIT $3`,
     params,

@@ -16,6 +16,7 @@ export interface HostCliControlPolicyResponse {
   teamIds: string[] | null;
   defaultTeamIds: string[];
   availableTeams: CliControlTeamOption[];
+  hostHasBoundGroups?: boolean;
 }
 
 export interface HostCliControlDaemonPolicyResponse {

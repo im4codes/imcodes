@@ -6046,8 +6046,6 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
       ...(input.command ? { command: true } : {}),
     });
     try {
-      const canBypassExternalCliRestriction = isDaemonCliControlEnabled()
-        && !hasActiveSharedParticipantTurnInSessions(hookSessions, readSenderParticipantTurn);
       const actorOption = callerRecord
         ? buildSharedServerMemberSharedActorOption(
             {
@@ -6061,9 +6059,7 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
             messageId,
             now,
           )
-        : (canBypassExternalCliRestriction
-            ? {}
-            : buildExternalCliSharedActorOption(input.from, target, messageId, now));
+        : buildExternalCliSharedActorOption(input.from, target, messageId, now);
       const result = await d.dispatchMessage(target, message, {
         dispatchId,
         messageId,

@@ -13,12 +13,17 @@
  *   - project-scope isolation vs `includeAllProjects` listing, and per-user isolation
  */
 
+import { Hono } from 'hono';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
-import { createUser } from '../src/db/queries.js';
+import { createUser, createServer } from '../src/db/queries.js';
 import { upsertAlias } from '../src/db/alias-queries.js';
-import { randomHex } from '../src/security/crypto.js';
+import { randomHex, sha256Hex } from '../src/security/crypto.js';
+import { verificationMachineRoutes } from '../src/routes/verification-machines.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import type { Env } from '../src/env.js';
 import {
   deleteVerificationMachine,
   getVerificationMachine,
@@ -464,5 +469,159 @@ describe('verification-machine-queries (real PostgreSQL)', () => {
     expect(allAggregated).toHaveLength(108);
     expect(await listVerificationMachines(db, userId, 'repo-a')).toHaveLength(58); // 55 repo-a + 3 user
     expect(await listVerificationMachines(db, otherUser, undefined, { includeAllProjects: true })).toHaveLength(1);
+  });
+
+  it('enforces host CLI control group scope across list, paginated list, PUT edit, and DELETE on controlled profiles', async () => {
+    const ownerId = await freshUser();
+    const teamA = `team-vm-a-${randomHex(4)}`;
+    const teamB = `team-vm-b-${randomHex(4)}`;
+    const now = Date.now();
+    await db.execute("INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4), ($5, $6, $3, 'free', $4)", [
+      teamA, 'Team A', ownerId, now, teamB, 'Team B',
+    ]);
+    await db.execute(
+      'INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4), ($5, $2, $3, $4)',
+      [teamA, ownerId, 'owner', now, teamB],
+    );
+
+    const hostId = `srv-vm-host-${randomHex(4)}`;
+    const hostToken = `tok-vm-host-${randomHex(4)}`;
+    await createServer(db, hostId, ownerId, 'Host VM', sha256Hex(hostToken));
+    await db.execute(
+      'UPDATE servers SET cli_control_enabled = TRUE, cli_control_team_ids = $2 WHERE id = $1',
+      [hostId, [teamA]],
+    );
+
+    // Seed a shared tab so host is considered a shared host (daemon-scope must admit via cli_control_enabled)
+    const peerId = await freshUser();
+    await db.execute(
+      `INSERT INTO server_shares (id, server_id, target_user_id, role, created_by, created_at, updated_at)
+       VALUES ($1, $2, $3, 'participant', $4, $5, $5)`,
+      [`share-${randomHex(4)}`, hostId, peerId, ownerId, now],
+    );
+
+    const ctlIn = `srv-vm-ctl-in-${randomHex(4)}`;
+    const ctlOut = `srv-vm-ctl-out-${randomHex(4)}`;
+    const ctlPriv = `srv-vm-ctl-priv-${randomHex(4)}`;
+    const nodeIn = `71${String(Math.floor(10000000 + Math.random() * 89999999))}`;
+    const nodeOut = `72${String(Math.floor(10000000 + Math.random() * 89999999))}`;
+    const nodePriv = `73${String(Math.floor(10000000 + Math.random() * 89999999))}`;
+    await createServer(db, ctlIn, ownerId, 'Ctl In', sha256Hex('t-in'));
+    await createServer(db, ctlOut, ownerId, 'Ctl Out', sha256Hex('t-out'));
+    await createServer(db, ctlPriv, ownerId, 'Ctl Priv', sha256Hex('t-priv'));
+    await db.execute('UPDATE servers SET node_role = $2, node_id = $3, exec_enabled = TRUE WHERE id = $1', [ctlIn, NODE_ROLE.CONTROLLED, nodeIn]);
+    await db.execute('UPDATE servers SET node_role = $2, node_id = $3, exec_enabled = TRUE WHERE id = $1', [ctlOut, NODE_ROLE.CONTROLLED, nodeOut]);
+    await db.execute('UPDATE servers SET node_role = $2, node_id = $3, exec_enabled = TRUE WHERE id = $1', [ctlPriv, NODE_ROLE.CONTROLLED, nodePriv]);
+    await db.execute(
+      'INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3), ($4, $5, $3)',
+      [ctlIn, teamA, now, ctlOut, teamB],
+    );
+
+    const aliasId = randomHex(16);
+    await upsertAlias(db, {
+      id: aliasId,
+      userId: ownerId,
+      name: 'ssh-ok',
+      value: 'ssh user@127.0.0.1',
+      source: 'web',
+    }, TEST_ALIAS_ENCRYPTION_KEY);
+
+    const idIn = randomHex(16);
+    const idOut = randomHex(16);
+    const idPriv = randomHex(16);
+    const idSsh = randomHex(16);
+    await upsertVerificationMachine(db, { id: idIn, userId: ownerId, scope: 'user', scopeKey: '', alias: 'a-in', kind: 'controlled_node', target: nodeIn, enabled: true, source: 'web' });
+    await upsertVerificationMachine(db, { id: idOut, userId: ownerId, scope: 'user', scopeKey: '', alias: 'b-out', kind: 'controlled_node', target: nodeOut, enabled: true, source: 'web' });
+    await upsertVerificationMachine(db, { id: idPriv, userId: ownerId, scope: 'user', scopeKey: '', alias: 'c-priv', kind: 'controlled_node', target: nodePriv, enabled: true, source: 'web' });
+    await upsertVerificationMachine(db, { id: idSsh, userId: ownerId, scope: 'user', scopeKey: '', alias: 'd-ssh', kind: 'ssh', target: aliasId, enabled: true, source: 'web' });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = {
+        DB: db,
+        JWT_SIGNING_KEY: 'vm-int-secret',
+        BOT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef',
+        SERVER_URL: 'http://localhost',
+      } as unknown as Env;
+      await next();
+    });
+    app.route('/api/verification-machines', verificationMachineRoutes);
+    const daemonHeaders = {
+      [SERVER_ID_HEADER]: hostId,
+      Authorization: `Bearer ${hostToken}`,
+    };
+
+    // Unpaginated GET only includes idIn + idSsh (excludes idOut & idPriv)
+    const listRes = await app.request('/api/verification-machines', { headers: daemonHeaders });
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json() as { profiles: Array<{ id: string }> };
+    expect(listBody.profiles.map((p) => p.id)).toEqual([idIn, idSsh]);
+
+    // Paginated GET (limit=1) visits idIn -> nextCursor -> idSsh cleanly without leaking skipped out-of-group slots
+    const p1Res = await app.request('/api/verification-machines?includeAllProjects=1&limit=1', { headers: daemonHeaders });
+    expect(p1Res.status).toBe(200);
+    const p1 = await p1Res.json() as { profiles: Array<{ id: string }>; nextCursor?: string };
+    expect(p1.profiles.map((p) => p.id)).toEqual([idIn]);
+    expect(p1.nextCursor).toBeTruthy();
+
+    const p2Res = await app.request(`/api/verification-machines?includeAllProjects=1&limit=1&cursor=${encodeURIComponent(p1.nextCursor!)}`, { headers: daemonHeaders });
+    expect(p2Res.status).toBe(200);
+    const p2 = await p2Res.json() as { profiles: Array<{ id: string }>; nextCursor?: string };
+    expect(p2.profiles.map((p) => p.id)).toEqual([idSsh]);
+    expect(p2.nextCursor).toBeUndefined();
+
+    // PUT cannot edit an existing out-of-group controlled profile (even when changing target to ctlIn or SSH!)
+    const editOutRes = await app.request('/api/verification-machines', {
+      method: 'PUT',
+      headers: { ...daemonHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: idOut,
+        scope: 'user',
+        alias: 'hijack-out',
+        kind: 'controlled_node',
+        target: nodeIn,
+        enabled: true,
+      }),
+    });
+    expect(editOutRes.status).toBe(403);
+    await expect(editOutRes.json()).resolves.toMatchObject({ error: 'verification_machine_target_unauthorized' });
+
+    const editPrivRes = await app.request('/api/verification-machines', {
+      method: 'PUT',
+      headers: { ...daemonHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: idPriv,
+        scope: 'user',
+        alias: 'hijack-priv',
+        kind: 'ssh',
+        target: aliasId,
+        enabled: true,
+      }),
+    });
+    expect(editPrivRes.status).toBe(403);
+
+    // DELETE cannot remove out-of-group or ungrouped controlled profiles
+    const delOutRes = await app.request(`/api/verification-machines/${idOut}`, {
+      method: 'DELETE',
+      headers: daemonHeaders,
+    });
+    expect(delOutRes.status).toBe(403);
+    expect(await getVerificationMachine(db, ownerId, idOut)).not.toBeNull();
+
+    const delPrivRes = await app.request(`/api/verification-machines/${idPriv}`, {
+      method: 'DELETE',
+      headers: daemonHeaders,
+    });
+    expect(delPrivRes.status).toBe(403);
+    expect(await getVerificationMachine(db, ownerId, idPriv)).not.toBeNull();
+
+    // DELETE on in-group controlled profile succeeds cleanly
+    const delInRes = await app.request(`/api/verification-machines/${idIn}`, {
+      method: 'DELETE',
+      headers: daemonHeaders,
+    });
+    expect(delInRes.status).toBe(200);
+    await expect(delInRes.json()).resolves.toEqual({ deleted: true });
+    expect(await getVerificationMachine(db, ownerId, idIn)).toBeNull();
   });
 });

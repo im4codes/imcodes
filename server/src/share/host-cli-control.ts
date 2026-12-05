@@ -17,6 +17,7 @@ export interface HostCliControlContext {
   effectiveTeamSet: Set<string>;
   directUserTeamIds: string[];
   memberships: EffectiveTeamMembership[];
+  hostHasBoundGroups: boolean;
   hasAnyGroup: boolean;
 }
 
@@ -115,9 +116,13 @@ export async function resolveHostCliControlContext(
     [input.serverId],
   ));
   const rawHostTeamIds = normalizeCliControlTeamIds(hostGroupRows.map((row) => row.team_id));
+  const hostHasBoundGroups = rawHostTeamIds.length > 0;
   const hostGroupTeamIds = rawHostTeamIds.filter((teamId) => effectiveTeamSet.has(teamId));
-  const defaultTeamIds = hostGroupTeamIds.length > 0 ? hostGroupTeamIds : directUserTeamIds;
-  const hasAnyGroup = effectiveTeamIds.length > 0 || rawHostTeamIds.length > 0;
+  // Only fall back to user's direct teams when the host itself has NO bound groups.
+  // If the host is bound to groups whose intersection with effective memberships is empty,
+  // fail closed with [].
+  const defaultTeamIds = hostHasBoundGroups ? hostGroupTeamIds : directUserTeamIds;
+  const hasAnyGroup = effectiveTeamIds.length > 0 || hostHasBoundGroups;
   const configuredTeamIds = Array.isArray(serverRow.cli_control_team_ids)
     ? normalizeCliControlTeamIds(serverRow.cli_control_team_ids)
     : null;
@@ -132,6 +137,7 @@ export async function resolveHostCliControlContext(
     effectiveTeamSet,
     directUserTeamIds,
     memberships,
+    hostHasBoundGroups,
     hasAnyGroup,
   };
 }
@@ -162,8 +168,10 @@ export async function computeDefaultCliControlTeamIdsForServers(
     ),
   );
   const byServer = new Map<string, string[]>();
+  const serversWithBoundGroups = new Set<string>();
   for (const row of groupRows) {
     if (!row?.server_id || !row?.team_id) continue;
+    serversWithBoundGroups.add(row.server_id);
     if (!effectiveTeamSet.has(row.team_id)) continue;
     const list = byServer.get(row.server_id);
     if (list) {
@@ -173,8 +181,10 @@ export async function computeDefaultCliControlTeamIdsForServers(
     }
   }
   for (const serverId of ownedServerIds) {
-    const hostGroups = byServer.get(serverId);
-    result.set(serverId, hostGroups && hostGroups.length > 0 ? hostGroups : directUserTeamIds);
+    result.set(
+      serverId,
+      serversWithBoundGroups.has(serverId) ? (byServer.get(serverId) ?? []) : directUserTeamIds,
+    );
   }
   return result;
 }

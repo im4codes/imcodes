@@ -45,6 +45,7 @@ import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import {
   hasActiveSharedParticipantTurnInSessions,
   isCliControlExternalTurnBypassable,
+  verifyCliControlExternalTurnBypassable,
 } from './cli-control-state.js';
 import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
 import { dispatchHookSend } from './send-tool.js';
@@ -414,9 +415,19 @@ function hasActiveSharedParticipantTurn(sessions = listSessions()): boolean {
   return hasActiveSharedParticipantTurnInSessions(sessions, readSenderParticipantTurn);
 }
 
-function readEffectiveHookParticipantTurn(sessionName: string, sessions = listSessions()) {
+async function readEffectiveHookParticipantTurn(
+  sessionName: string,
+  verifyCliControl?: () => Promise<boolean>,
+) {
   const turn = readSenderParticipantTurn(sessionName);
-  return isCliControlExternalTurnBypassable(turn, sessions, readSenderParticipantTurn) ? null : turn;
+  if (!turn) return null;
+  const bypassable = await verifyCliControlExternalTurnBypassable(
+    turn,
+    listSessions(),
+    readSenderParticipantTurn,
+    verifyCliControl ? { verifyCliControl } : undefined,
+  );
+  return bypassable ? null : turn;
 }
 
 /**
@@ -1078,6 +1089,8 @@ export interface HookServerOptions {
   /** Test seams for the session model MCP tools. */
   listSessionModels?: (sessionName: string) => Promise<import('../../shared/session-model-control.js').SessionModelListResult>;
   switchSessionModel?: (sessionName: string, model?: string, thinking?: string) => Promise<import('../../shared/session-model-control.js').SessionModelSwitchResult | import('../../shared/session-model-control.js').SessionThinkingSwitchResult>;
+  /** Test seam for live host CLI-control authoritative verification without touching local config files. */
+  verifyCliControl?: () => Promise<boolean>;
 }
 
 async function resolveLiveSessionSharedMachineAuthority(params: {
@@ -1118,6 +1131,7 @@ async function resolveLiveSessionSharedMachineAuthority(params: {
 
 function createDaemonSessionSharedMachineAuthorityLoader(
   caller: McpRuntimeCaller,
+  verifyCliControl?: () => Promise<boolean>,
 ): () => Promise<string | null> {
   const sessionName = caller.sessionName?.trim() ?? '';
   const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
@@ -1145,10 +1159,17 @@ function createDaemonSessionSharedMachineAuthorityLoader(
       throw new Error('shared_machine_authority_unavailable');
     }
     const { resolved } = live;
-    const externalCliBypass = isCliControlExternalTurnBypassable(
-      resolved.required ? { actorUserId: resolved.actorUserId, authority: resolved.authority } : null,
+    const externalCliBypass = await verifyCliControlExternalTurnBypassable(
+      resolved.required
+        ? {
+            actorUserId: resolved.actorUserId,
+            authority: resolved.authority,
+            pureExternalCli: resolved.pureExternalCli === true,
+          }
+        : null,
       listSessions(),
       readSenderParticipantTurn,
+      verifyCliControl ? { verifyCliControl } : undefined,
     );
     if (resolved.required && !resolved.authority && !externalCliBypass) {
       throw new Error('shared_machine_authority_unavailable');
@@ -1172,8 +1193,9 @@ export async function invokeDaemonMemoryMcpTool(
   caller: McpRuntimeCaller,
   tool: MemoryMcpDaemonToolName,
   input?: unknown,
+  opts?: { verifyCliControl?: () => Promise<boolean> },
 ): Promise<Record<string, unknown>> {
-  const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller);
+  const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl);
   const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
     import('./memory-mcp-tools.js'),
     import('./task-pairs/legacy-tools.js'),
@@ -1190,6 +1212,7 @@ async function invokeDaemonExecutionPoolMcpTool(
   caller: McpRuntimeCaller,
   tool: ExecutionPoolMcpToolName,
   input?: unknown,
+  opts?: { verifyCliControl?: () => Promise<boolean> },
 ): Promise<Record<string, unknown>> {
   const [
     { createExecutionPoolMcpToolHandlers },
@@ -1203,7 +1226,9 @@ async function invokeDaemonExecutionPoolMcpTool(
     import('./sdk-execution-pool-probe.js'),
   ]);
   const supervisionDeps = createSupervisionMcpToolDeps();
-  const defaultsOptions = { loadSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityLoader(caller) };
+  const defaultsOptions = {
+    loadSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl),
+  };
   const handlers = createExecutionPoolMcpToolHandlers(caller, {
     getDefaults: async () => {
       await refreshSupervisorDefaultsCache(defaultsOptions);
@@ -1271,6 +1296,7 @@ export async function startHookServer(
           port: () => boundPort,
           memoryMcpServerId: options.memoryMcpServerId,
           invokeMemoryMcpTool: options.invokeMemoryMcpTool ?? invokeDaemonMemoryMcpTool,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (isTerminalCloseOrClosed()) {
           memoryMcpHttpClosed = true;
@@ -1462,7 +1488,7 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = readEffectiveHookParticipantTurn(session.name);
+        const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
         // Strictly user-personal preference writes stay isolated from shared-session participant turns;
         // memory read/write tools are scoped to the participant actor identity rather than owner-private storage,
         // while server, session, identity, history, pair, and send operations match owner parity.
@@ -1480,7 +1506,11 @@ export async function startHookServer(
         }
         const caller = scopeMemoryCallerForParticipantTurn(callerCtx.caller, participantTurn, body.tool);
         const invoke = options.invokeMemoryMcpTool ?? invokeDaemonMemoryMcpTool;
-        const result = await invoke(caller, body.tool, body.input);
+        const result = options.invokeMemoryMcpTool
+          ? await invoke(caller, body.tool, body.input)
+          : await invokeDaemonMemoryMcpTool(caller, body.tool, body.input, {
+              ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+            });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, result }));
       } catch (error) {
@@ -1534,7 +1564,7 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = readEffectiveHookParticipantTurn(session.name);
+        const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
         if (participantTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -1548,7 +1578,11 @@ export async function startHookServer(
           return;
         }
         const invoke = options.invokeExecutionPoolMcpTool ?? invokeDaemonExecutionPoolMcpTool;
-        const result = await invoke(callerCtx.caller, body.tool, body.input);
+        const result = options.invokeExecutionPoolMcpTool
+          ? await invoke(callerCtx.caller, body.tool, body.input)
+          : await invokeDaemonExecutionPoolMcpTool(callerCtx.caller, body.tool, body.input, {
+              ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
+            });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, result }));
       } catch (error) {
@@ -1602,7 +1636,7 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = readEffectiveHookParticipantTurn(session.name);
+        const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
         if (participantTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -1692,10 +1726,17 @@ export async function startHookServer(
           return;
         }
         const { session, resolved } = live;
-        const externalCliBypass = isCliControlExternalTurnBypassable(
-          resolved.required ? { actorUserId: resolved.actorUserId, authority: resolved.authority } : null,
+        const externalCliBypass = await verifyCliControlExternalTurnBypassable(
+          resolved.required
+            ? {
+                actorUserId: resolved.actorUserId,
+                authority: resolved.authority,
+                pureExternalCli: resolved.pureExternalCli === true,
+              }
+            : null,
           listSessions(),
           readSenderParticipantTurn,
+          options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
         );
         if (externalCliBypass) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1703,7 +1744,7 @@ export async function startHookServer(
           return;
         }
         if (resolved.required && !resolved.authority) {
-          const participantTurn = readEffectiveHookParticipantTurn(session.name);
+          const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
           if (
             body.purpose === SHARED_MACHINE_AUTHORITY_CRON_PURPOSE
             && participantTurn?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER

@@ -4,7 +4,9 @@ import type { CliControlTeamOption } from '../api.js';
 
 export interface ServerCliControlViewState {
   availableTeams?: CliControlTeamOption[];
+  hostHasBoundGroups?: boolean;
   loading?: boolean;
+  loadAttempted?: boolean;
   saving?: boolean;
   error?: string | null;
 }
@@ -63,7 +65,18 @@ export function ServerList({
           const cliState = cliControlStateByServer?.[s.id];
           const cliEnabled = s.cliControlEnabled === true;
           const availableTeams = cliState?.availableTeams ?? [];
-          const selectedTeamIds = s.cliControlTeamIds ?? s.defaultCliControlTeamIds ?? [];
+          const teamsLoaded = cliState?.availableTeams !== undefined;
+          const availableTeamIdSet = new Set(availableTeams.map((team) => team.id));
+          const rawSelectedTeamIds = s.cliControlTeamIds ?? s.defaultCliControlTeamIds ?? [];
+          const selectedTeamIds = teamsLoaded
+            ? rawSelectedTeamIds.filter((id) => availableTeamIdSet.has(id))
+            : rawSelectedTeamIds;
+          const staleTeamIds = teamsLoaded
+            ? (s.cliControlTeamIds ?? []).filter((id) => !availableTeamIdSet.has(id))
+            : [];
+          const hasEffectiveGroupScope = availableTeams.length > 0
+            || Array.isArray(s.cliControlTeamIds)
+            || cliState?.hostHasBoundGroups === true;
           const saving = cliState?.saving === true;
           const loadingTeams = cliState?.loading === true;
 
@@ -88,11 +101,12 @@ export function ServerList({
                       disabled={saving}
                       onChange={(e) => {
                         const nextEnabled = (e.currentTarget as HTMLInputElement).checked;
-                        void onUpdateCliControl(
-                          s.id,
-                          nextEnabled,
-                          Array.isArray(s.cliControlTeamIds) ? s.cliControlTeamIds : undefined,
-                        );
+                        const nextTeamIds = nextEnabled && Array.isArray(s.cliControlTeamIds)
+                          ? (teamsLoaded
+                              ? s.cliControlTeamIds.filter((id) => availableTeamIdSet.has(id))
+                              : s.cliControlTeamIds)
+                          : undefined;
+                        void onUpdateCliControl(s.id, nextEnabled, nextTeamIds);
                       }}
                     />
                     <span>{t('server.cli_control_toggle')}</span>
@@ -134,8 +148,28 @@ export function ServerList({
                               : t('server.cli_control_scope_empty_warning')}
                           </div>
                         </>
-                      ) : (
+                      ) : hasEffectiveGroupScope ? (
+                        <div class="dashboard-server-cli-scope is-warning">
+                          {t('server.cli_control_scope_empty_warning')}
+                        </div>
+                      ) : teamsLoaded && !cliState?.error ? (
                         <div class="dashboard-server-cli-scope">{t('server.cli_control_scope_solo')}</div>
+                      ) : null}
+                      {staleTeamIds.length > 0 && (
+                        <div class="dashboard-server-cli-stale" data-testid={`server-cli-control-stale-${s.id}`}>
+                          <span>{t('server.cli_control_stale_groups_warning', { count: staleTeamIds.length })}</span>
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-xs"
+                            data-testid={`server-cli-control-clear-stale-${s.id}`}
+                            disabled={saving}
+                            onClick={() => {
+                              void onUpdateCliControl(s.id, true, selectedTeamIds);
+                            }}
+                          >
+                            {t('server.cli_control_clear_stale_groups')}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}

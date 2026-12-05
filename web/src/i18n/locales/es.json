@@ -1359,7 +1359,9 @@
     "cli_control_scope_empty_warning": "No hay grupos seleccionados: no se permite controlar ningún nodo de grupo.",
     "cli_control_scope_solo": "Sin grupos asignados: se permite controlar tus propios nodos controlados.",
     "cli_control_loading": "Cargando grupos…",
-    "cli_control_save_failed": "No se pudo actualizar la configuración de control CLI."
+    "cli_control_save_failed": "No se pudo actualizar la configuración de control CLI.",
+    "cli_control_stale_groups_warning": "{{count}} grupo(s) seleccionados anteriormente ya no están activos y se eliminarán.",
+    "cli_control_clear_stale_groups": "Eliminar grupos inactivos"
   },
   "mobile_menu": {
     "home": "← Inicio",
