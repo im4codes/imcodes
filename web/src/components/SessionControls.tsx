@@ -9184,7 +9184,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
 
-  const clearVoiceHoldTimers = useCallback(() => {
+  const clearVoiceHoldTimers = useCallback((preserveDrop = false) => {
     if (voiceHoldTimerRef.current !== null) {
       clearTimeout(voiceHoldTimerRef.current);
       voiceHoldTimerRef.current = null;
@@ -9198,7 +9198,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearTimeout(voiceHoldRecognizingTimerRef.current);
       voiceHoldRecognizingTimerRef.current = null;
     }
-    clearVoiceHoldDropTimer();
+    if (!preserveDrop) clearVoiceHoldDropTimer();
   }, [clearVoiceHoldDropTimer, clearVoiceHoldStartTimeout]);
 
   const clearComposerVoiceWindowListeners = useCallback(() => {
@@ -9257,12 +9257,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }, durationMs);
   }, []);
 
-  const releaseVoiceHoldInteraction = useCallback(() => {
+  const releaseVoiceHoldInteraction = useCallback((preserveDrop = false) => {
     voiceHoldPointerRef.current = null;
     setComposerVoicePending(false);
     voiceHoldActiveRef.current = false;
     voiceHoldLiveAudioRef.current = false;
-    clearVoiceHoldTimers();
+    clearVoiceHoldTimers(preserveDrop);
     clearComposerVoiceWindowListeners();
     clearComposerVoiceTouchLock(
       divRef.current,
@@ -9831,8 +9831,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     captureTarget?: EventTarget | null,
   ) {
     if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
-    clearVoiceHoldTimers();
     const previous = voiceHoldTxRef.current;
+    clearVoiceHoldTimers(previous?.drainPromise != null);
     if (didPrimeVoiceGestureRef.current && previous?.drainPromise) {
       // Keep the new pre-roll and pointer independent of the previous transcript.
       // A release or cancel invalidates this pointer before it can adopt the prime.
@@ -10334,7 +10334,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const isStrongVerticalScroll =
           Math.abs(dy) >= VOICE_HOLD_SCROLL_ABORT_PX
           && Math.abs(dy) > Math.abs(dx) * 1.5;
-        if (tx) releaseVoiceHoldInteraction();
+        if (tx) releaseVoiceHoldInteraction(true);
         else resetVoiceHoldInteractionState();
         if (!isStrongVerticalScroll) {
           fallbackToComposerClick(ptr.pointerType);
@@ -10392,7 +10392,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     if (voiceHoldTimerRef.current !== null || voiceHoldSlideTimerRef.current !== null
       || !tx || ptr?.waitingForDrain) {
-      clearVoiceHoldTimers();
+      clearVoiceHoldTimers(tx?.drainPromise != null);
       clearComposerVoiceWindowListeners();
       // Any short release or pending pointercancel before active recording focuses typing immediately,
       // then cleans up any primed gesture after focus is in place.
