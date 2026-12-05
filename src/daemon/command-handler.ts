@@ -2142,6 +2142,13 @@ async function waitForPendingSessionRelaunch(sessionName: string): Promise<void>
   }
 }
 
+/** Test helper: wait until any active background relaunch/reset for `sessionName` settles. */
+export async function waitForPendingSessionRelaunchForTests(sessionName: string): Promise<void> {
+  while (pendingSessionRelaunches.has(sessionName)) {
+    await waitForPendingSessionRelaunch(sessionName);
+  }
+}
+
 function refreshQwenQuotaUsageLabels(serverLink?: ServerLink): void {
   const usageLabel = getQwenOAuthQuotaUsageLabel();
   for (const session of listSessions()) {
