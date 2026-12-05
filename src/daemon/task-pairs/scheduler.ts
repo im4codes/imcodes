@@ -2158,7 +2158,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
 
   #isUnusableCandidate(candidate: string, exclude: ReadonlySet<string>, exceptTaskId: string, dependsOn?: readonly string[]): boolean {
     const record = getSession(candidate);
-    if (record && isUnrecoverableAgySession({ ...record, hasLiveRuntime: Boolean(getTransportRuntime(candidate)?.providerSessionId) })) {
+    if (record && isUnrecoverableAgySession({ ...record, hasLiveRuntime: () => Boolean(getTransportRuntime(candidate)?.providerSessionId) })) {
       return true;
     }
     return exclude.has(candidate)

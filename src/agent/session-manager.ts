@@ -6249,6 +6249,7 @@ export async function ensureTransportRuntimeAvailable(
     rethrowOnAutoHandoffFailure?: boolean;
   } = {},
 ): Promise<TransportSessionRuntime | undefined> {
+  if (isNonDaemonProcess()) return undefined;
   const result = await ensureTransportRuntimeAvailableWithOutcome(sessionName, options);
   return result.runtime;
 }
@@ -6266,6 +6267,7 @@ export async function ensureTransportRuntimeForPendingResend(
     notifyIfPermanentlyUnbound?: boolean;
   } = {},
 ): Promise<void> {
+  if (isNonDaemonProcess()) return;
   try {
     const runtime = await ensureTransportRuntimeAvailable(sessionName, {
       bypassBackoff: options.bypassBackoff,

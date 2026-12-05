@@ -667,7 +667,7 @@ export function pairSessionNotLiveReason(
 ): string | undefined {
   if (!record) return 'the session does not exist';
   if (record.state === 'stopped' || record.state === 'error') return `the session is ${record.state}`;
-  if (isUnrecoverableAgySession({ ...record, hasLiveRuntime: hasLiveAgyRuntime(record) })) {
+  if (isUnrecoverableAgySession({ ...record, hasLiveRuntime: () => hasLiveAgyRuntime(record) })) {
     return 'the Antigravity session cannot auto-resume (use /handoff or Start over)';
   }
   if (record.runtimeType === 'transport' && !hasRuntime(record)) return 'the session has no running runtime';

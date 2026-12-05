@@ -283,7 +283,7 @@ export async function buildSubSessionSyncPayload(
     ...(incognito ? { incognito: true } : {}),
     sessionInstanceId: r.sessionInstanceId ?? null,
     runtimeEpoch: r.runtimeEpoch ?? null,
-    state: isUnrecoverableAgySession({ ...r, hasLiveRuntime: Boolean(getTransportRuntime(sessionName)?.providerSessionId) })
+    state: isUnrecoverableAgySession({ ...r, hasLiveRuntime: () => Boolean(getTransportRuntime(sessionName)?.providerSessionId) })
       ? 'error'
       : (r.state ?? null),
     sessionType: r.agentType,

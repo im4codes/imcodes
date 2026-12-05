@@ -188,7 +188,7 @@ function baseItem(s: SessionRecord): SessionListItem {
     agentVersion: s.agentVersion,
     state,
     error: state === 'error'
-      ? (s.error ?? (isUnrecoverableAgySession({ ...s, hasLiveRuntime: Boolean(getTransportRuntime(s.name)?.providerSessionId) })
+      ? (s.error ?? (isUnrecoverableAgySession({ ...s, hasLiveRuntime: () => Boolean(getTransportRuntime(s.name)?.providerSessionId) })
         ? AGY_UNRECOVERABLE_SESSION_MESSAGE
         : undefined))
       : undefined,

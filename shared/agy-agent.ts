@@ -247,7 +247,7 @@ export interface AgySessionRecoverabilityInput {
   providerId?: string | null;
   providerResumeId?: string | null;
   agyNativeSessionState?: AgyNativeSessionState | string | null;
-  hasLiveRuntime?: boolean;
+  hasLiveRuntime?: boolean | (() => boolean);
 }
 
 /**
@@ -259,12 +259,15 @@ export function isUnrecoverableAgySession(input: AgySessionRecoverabilityInput):
   if (input.agentType !== AGY_SDK_PROVIDER_ID && input.providerId !== AGY_SDK_PROVIDER_ID) {
     return false;
   }
-  if (input.hasLiveRuntime) return false;
   if (typeof input.providerResumeId === 'string' && input.providerResumeId.trim().length > 0) {
     return false;
   }
   if (input.agyNativeSessionState === AGY_NATIVE_SESSION_STATE.UNSTARTED) {
     return false;
   }
+  const hasLiveRuntime = typeof input.hasLiveRuntime === 'function'
+    ? input.hasLiveRuntime()
+    : input.hasLiveRuntime;
+  if (hasLiveRuntime) return false;
   return true;
 }

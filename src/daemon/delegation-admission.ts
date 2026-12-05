@@ -164,7 +164,7 @@ export function sessionDelegationState(
   s: SessionRecord,
   hasLiveRuntime?: (s: SessionRecord) => boolean,
 ): DelegationTargetInput['sessionState'] {
-  if (isUnrecoverableAgySession({ ...s, hasLiveRuntime: hasLiveRuntime?.(s) ?? false })) {
+  if (isUnrecoverableAgySession({ ...s, hasLiveRuntime: () => hasLiveRuntime?.(s) ?? false })) {
     return 'offline';
   }
   switch (s.state) {

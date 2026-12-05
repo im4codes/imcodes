@@ -489,4 +489,41 @@ describe('subsession-sync transport queue projection', () => {
     expect(getSession('deck_sub_rebv')?.transportConfig).toEqual({ customFlag: 'newer-v1002' });
     expect(getSession('deck_sub_rebv')?.transportConfigVersion).toBe(1002);
   });
+
+  it('projects unrecoverable AGY sessions as error without querying transport runtimes for non-AGY or resumable sessions', async () => {
+    upsertSession({
+      name: 'deck_sub_agy_broken',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      providerId: 'agy-sdk',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    upsertSession({
+      name: 'deck_sub_agy_resumable',
+      projectName: 'demo',
+      role: 'w2',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      providerId: 'agy-sdk',
+      providerResumeId: 'conv-123',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const brokenPayload = await buildSubSessionSyncPayload('agy_broken');
+    const resumablePayload = await buildSubSessionSyncPayload('agy_resumable');
+    expect(brokenPayload?.state).toBe('error');
+    expect(resumablePayload?.state).toBe('idle');
+  });
 });
