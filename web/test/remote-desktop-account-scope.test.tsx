@@ -358,4 +358,56 @@ describe('RemoteDesktopPanel multi-account target pinning and single-account ari
       { accountUserId: 'user_b' },
     );
   });
+
+  it('pins single-account primary fetch to explicit primary null if multi-account routing activates before destination picker resolves', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetchRequests.push({ url, auth: new Headers(init?.headers).get('Authorization') });
+      return jsonResponse({ ok: true, attachment: { id: 'att-midflight-multi' } });
+    }));
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_home');
+
+    const primaryMachine = {
+      serverId: 'srv_overlap',
+      refName: 'primary-box',
+      displayName: 'Primary Box',
+      online: true,
+      capabilities: [
+        REMOTE_DESKTOP_CAPABILITY,
+        FILE_TRANSFER_DIRECTORY_CAPABILITY,
+        FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY,
+        FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+      ],
+    };
+
+    let resolveDest!: (val: null) => void;
+    selectPreviewDownloadDestinationSpy.mockImplementationOnce(() => new Promise<null>((r) => { resolveDest = r; }));
+    const ws = { targetsServer: () => true } as any;
+    const view = render(<RemoteDesktopPanel machine={primaryMachine} ws={ws} onClose={vi.fn()} />);
+
+    // Start in unambiguous single-account context (resolved scope at start is undefined).
+    expect(api.hasMultiAccountRoutingContext()).toBe(false);
+    act(() => { (view.getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+    act(() => { (view.getByRole('button', { name: 'select-file' }) as HTMLButtonElement).click(); });
+    act(() => { (view.getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement).click(); });
+    await vi.waitFor(() => expect(selectPreviewDownloadDestinationSpy).toHaveBeenCalledTimes(1));
+
+    // Before the picker resolves, companion routing activates for the overlapping serverId and the panel rerenders as companion.
+    api.setCompanionTokenEntries([{ userId: 'user_b', token: 'tok_b', expiresAt: Date.now() + 60_000 }]);
+    api.setCompanionControlledNodeOwners([['srv_overlap', 'user_b']]);
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+    view.rerender(<RemoteDesktopPanel machine={{ ...primaryMachine, accountUserId: 'user_b' }} ws={ws} onClose={vi.fn()} />);
+
+    resolveDest(null);
+    await vi.waitFor(() => expect(createMachineFileHandleSpy).toHaveBeenCalledTimes(1));
+    expect(createMachineFileHandleSpy).toHaveBeenCalledWith(
+      'srv_overlap',
+      '/remote/dir/file.txt',
+      expect.any(AbortSignal),
+      { accountUserId: null },
+    );
+    expect(fetchRequests).toHaveLength(1);
+    expect(fetchRequests[0]?.auth).toBeNull();
+  });
 });

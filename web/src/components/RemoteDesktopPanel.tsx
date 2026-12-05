@@ -3926,10 +3926,12 @@ export function RemoteDesktopPanel({
   const fetchFile = async (requestedPath: string) => {
     const path = requestedPath.trim();
     if (!path) return;
-    // Capture account scope at initiation so deferred file-handle creation after
-    // awaiting a save-destination picker uses the machine owner active at start.
-    const fetchAccountScope = resolveExplicitTargetAccountScope(
-      machine.accountUserId,
+    // Capture initiation-time ownership before awaiting the destination picker so deferred
+    // file-handle creation keeps the initiating machine owner, while still re-evaluating
+    // unannotated primary targets at send time if multi-account routing activates mid-flight.
+    const initiatedAccountUserId = machine.accountUserId;
+    const initiatedAccountScope = resolveExplicitTargetAccountScope(
+      initiatedAccountUserId,
       Boolean(machine.accountBadge),
     );
     const transferWs = ws?.targetsServer(machine.serverId) ? ws : null;
@@ -3961,6 +3963,10 @@ export function RemoteDesktopPanel({
     setTransferError(null);
     let handedOffToBrowser = false;
     try {
+      const fetchAccountScope = resolveExplicitTargetAccountScope(
+        initiatedAccountUserId,
+        initiatedAccountScope !== undefined,
+      );
       const attachment = fetchAccountScope
         ? await createMachineFileHandle(machine.serverId, path, controller.signal, fetchAccountScope)
         : await createMachineFileHandle(machine.serverId, path, controller.signal);
