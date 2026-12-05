@@ -84,6 +84,21 @@ export function DashboardPage({
   const [activeTab, setActiveTab] = useState<DashboardTab>('devices');
   const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set(['devices']));
   const tabRefs = useRef<Partial<Record<DashboardTab, HTMLButtonElement | null>>>({});
+  const cliControlConfirmTimersRef = useRef<Record<string, number>>({});
+
+  const syncCliControlStateFromServers = (nextServers: ServerInfo[]) => {
+    setCliControlStateByServer((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const srv of nextServers) {
+        if (srv.cliControlRuntimeStatus !== undefined && prev[srv.id] && prev[srv.id].runtimeStatus !== srv.cliControlRuntimeStatus) {
+          next[srv.id] = { ...prev[srv.id], runtimeStatus: srv.cliControlRuntimeStatus };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
 
   const selectTab = (nextTab: DashboardTab) => {
     setActiveTab(nextTab);
@@ -96,8 +111,18 @@ export function DashboardPage({
   };
 
   useEffect(() => {
+    return () => {
+      for (const timer of Object.values(cliControlConfirmTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+      cliControlConfirmTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
     if (externalServers) {
       setServers(externalServers);
+      syncCliControlStateFromServers(externalServers);
     }
   }, [externalServers]);
 
@@ -108,6 +133,7 @@ export function DashboardPage({
         apiFetch<{ keys: KeyInfo[] }>('/api/auth/user/me/keys'),
       ]);
       setServers(serverRes.servers);
+      syncCliControlStateFromServers(serverRes.servers);
       onServersLoaded?.(serverRes.servers);
       setKeys(keyRes.keys);
     } catch (err) {
@@ -199,6 +225,40 @@ export function DashboardPage({
             }
           : srv
       )));
+      const prevTimer = cliControlConfirmTimersRef.current[serverId];
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+        delete cliControlConfirmTimersRef.current[serverId];
+      }
+      if (res.enabled && res.runtimeStatus !== 'active') {
+        cliControlConfirmTimersRef.current[serverId] = window.setTimeout(() => {
+          delete cliControlConfirmTimersRef.current[serverId];
+          void getServerCliControl(serverId)
+            .then((fresh) => {
+              setCliControlStateByServer((prev) => ({
+                ...prev,
+                [serverId]: {
+                  ...prev[serverId],
+                  availableTeams: fresh.availableTeams,
+                  hostHasBoundGroups: fresh.hostHasBoundGroups === true,
+                  runtimeStatus: fresh.runtimeStatus,
+                },
+              }));
+              setServers((prev) => prev.map((srv) => (
+                srv.id === serverId
+                  ? {
+                      ...srv,
+                      cliControlEnabled: fresh.enabled,
+                      cliControlTeamIds: fresh.teamIds,
+                      defaultCliControlTeamIds: fresh.defaultTeamIds,
+                      cliControlRuntimeStatus: fresh.runtimeStatus,
+                    }
+                  : srv
+              )));
+            })
+            .catch(() => {});
+        }, 450);
+      }
     } catch {
       setCliControlStateByServer((prev) => ({
         ...prev,

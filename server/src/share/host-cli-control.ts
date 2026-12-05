@@ -11,6 +11,8 @@ export interface HostCliControlContext {
   serverId: string;
   ownerUserId: string;
   enabled: boolean;
+  serverStatus?: string | null;
+  persistedRuntimeStatus?: string | null;
   configuredTeamIds: string[] | null;
   defaultTeamIds: string[];
   effectiveTeamIds: string[];
@@ -76,18 +78,25 @@ export async function resolveHostCliControlContext(
   const serverRow = await db.queryOne<{
     id: string;
     user_id: string;
+    status?: string | null;
     node_role?: string | null;
     revoked_at?: number | null;
     cli_control_enabled?: boolean | null;
     cli_control_team_ids?: string[] | null;
+    cli_control_runtime_status?: string | null;
     owner_status?: string | null;
   }>(
     `SELECT s.id,
             s.user_id,
+            s.status,
             s.node_role,
             s.revoked_at,
             COALESCE(s.cli_control_enabled, FALSE) AS cli_control_enabled,
             s.cli_control_team_ids,
+            COALESCE(
+              s.cli_control_runtime_status,
+              CASE WHEN COALESCE(s.cli_control_enabled, FALSE) THEN 'unconfirmed' ELSE 'disabled' END
+            ) AS cli_control_runtime_status,
             u.status AS owner_status
        FROM servers s
        JOIN users u ON u.id = s.user_id
@@ -131,6 +140,8 @@ export async function resolveHostCliControlContext(
     serverId: input.serverId,
     ownerUserId: input.ownerUserId,
     enabled: serverRow.cli_control_enabled === true,
+    serverStatus: serverRow.status ?? null,
+    persistedRuntimeStatus: serverRow.cli_control_runtime_status ?? null,
     configuredTeamIds,
     defaultTeamIds,
     effectiveTeamIds,

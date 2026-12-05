@@ -409,10 +409,12 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     expect(isDaemonCliControlEnabled(1_000)).toBe(true);
     expect(emitted).toContainEqual({ type: DAEMON_MSG.CLI_CONTROL_STATUS, status: 'active' });
 
-    // After 15s idle -> stale; sync check MUST fail closed, but live confirmation auto-recovers
+    // After 15s idle -> stale; sync check MUST fail closed and emit 'stale' once, while live confirmation auto-recovers
+    emitted.length = 0;
     const staleAt = 1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1;
     expect(getDaemonCliControlRuntimeStatus(staleAt)).toBe('stale');
     expect(isDaemonCliControlEnabled(staleAt)).toBe(false);
+    expect(emitted).toContainEqual({ type: DAEMON_MSG.CLI_CONTROL_STATUS, status: 'stale' });
 
     const recovered = await verifyDaemonCliControlEnabledForExternalTurn({
       now: () => staleAt,

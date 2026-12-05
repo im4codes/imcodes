@@ -44,9 +44,9 @@ export function getDaemonCliControlRuntimeStatus(now = Date.now()): CliControlRu
   return isWithinLeaseTtl(now) ? 'active' : 'stale';
 }
 
-function publishCliControlStatusIfChanged(now = Date.now()): void {
+function publishCliControlStatusIfChanged(now = Date.now(), force = false): void {
   const next = getDaemonCliControlRuntimeStatus(now);
-  if (next === lastReportedStatus) return;
+  if (!force && next === lastReportedStatus) return;
   lastReportedStatus = next;
   try {
     const link = getActiveServerLink();
@@ -59,7 +59,11 @@ function publishCliControlStatusIfChanged(now = Date.now()): void {
 }
 
 export function isDaemonCliControlEnabled(now = Date.now()): boolean {
-  return getDaemonCliControlRuntimeStatus(now) === 'active';
+  const status = getDaemonCliControlRuntimeStatus(now);
+  if (status === 'stale') {
+    publishCliControlStatusIfChanged(now);
+  }
+  return status === 'active';
 }
 
 export function setDaemonCliControlEnabled(enabled: boolean, options?: { now?: number }): void {
@@ -75,7 +79,7 @@ export function setDaemonCliControlEnabled(enabled: boolean, options?: { now?: n
     cliControlConfirmationFailed = false;
     cliControlConfirmedAt = 0;
   }
-  publishCliControlStatusIfChanged(now);
+  publishCliControlStatusIfChanged(now, true);
 }
 
 export function resetDaemonCliControlState(): void {

@@ -427,13 +427,18 @@ export async function deliverCliControlPolicyPushLocally(
       ownerUserId: notification.userId,
     });
     const enabled = ctx?.enabled === true;
-    return await sendCliControlPolicyLiveToBridge(
+    const sent = await sendCliControlPolicyLiveToBridge(
       bridge,
       JSON.stringify({
         type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
         enabled,
       }),
     );
+    if (sent) {
+      (bridge as { setCliControlRuntimeStatus?: (status: CliControlRuntimeStatus | null) => void })
+        .setCliControlRuntimeStatus?.(enabled ? 'unconfirmed' : 'disabled');
+    }
+    return sent;
   } catch (err) {
     logger.warn({ err, serverId: notification.serverId, userId: notification.userId }, 'Failed cross-pod CLI control policy push');
     return false;
@@ -466,7 +471,7 @@ export async function publishLatestCliControlPolicy(
   } catch { /* fallback to cross-pod / DB sync on reconnect */ }
   if (sentLocally) {
     (localBridge as { setCliControlRuntimeStatus?: (status: CliControlRuntimeStatus | null) => void } | undefined)
-      ?.setCliControlRuntimeStatus?.(enabled ? 'active' : 'disabled');
+      ?.setCliControlRuntimeStatus?.(enabled ? 'unconfirmed' : 'disabled');
   }
   const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
   if ((!sentLocally || !enabled) && rebalancer.isPgListening()) {
@@ -753,11 +758,35 @@ function buildRemoteMemoryResponse(
   };
 }
 
-function resolveCliControlRuntimeStatus(serverId: string, enabled: boolean): CliControlRuntimeStatus {
-  if (!enabled) return 'disabled';
-  const bridge = typeof WsBridge.find === 'function' ? WsBridge.find(serverId) : undefined;
-  const reported = bridge?.isDaemonConnected?.() ? bridge.getCliControlRuntimeStatus?.() : null;
-  return reported === 'unconfirmed' ? 'unconfirmed' : 'active';
+function normalizeCliControlRuntimeStatus(value: unknown): CliControlRuntimeStatus | null {
+  return value === 'disabled' || value === 'active' || value === 'stale' || value === 'unconfirmed'
+    ? value
+    : null;
+}
+
+function resolveCliControlRuntimeStatus(params: {
+  serverId: string;
+  enabled: boolean;
+  serverStatus?: string | null;
+  dbRuntimeStatus?: unknown;
+}): CliControlRuntimeStatus {
+  if (!params.enabled) return 'disabled';
+  const persisted = normalizeCliControlRuntimeStatus(params.dbRuntimeStatus);
+  const bridge = typeof WsBridge.find === 'function' ? WsBridge.find(params.serverId) : undefined;
+  if (bridge) {
+    if (!bridge.isDaemonConnected?.()) {
+      return 'unconfirmed';
+    }
+    const liveReported = normalizeCliControlRuntimeStatus(bridge.getCliControlRuntimeStatus?.());
+    if (liveReported) {
+      return liveReported;
+    }
+    return persisted === 'active' || persisted === 'stale' ? persisted : 'unconfirmed';
+  }
+  if (params.serverStatus === 'offline') {
+    return 'unconfirmed';
+  }
+  return persisted === 'active' || persisted === 'stale' ? persisted : 'unconfirmed';
 }
 
 // GET /api/server — list all servers accessible to the authenticated user
@@ -803,7 +832,12 @@ serverRoutes.get('/', requireAuth(), async (c) => {
             cliControlEnabled: s.cli_control_enabled === true,
             cliControlTeamIds: Array.isArray(s.cli_control_team_ids) ? s.cli_control_team_ids : null,
             defaultCliControlTeamIds: defaultCliTeamIdsByServer.get(s.id) ?? [],
-            cliControlRuntimeStatus: resolveCliControlRuntimeStatus(s.id, s.cli_control_enabled === true),
+            cliControlRuntimeStatus: resolveCliControlRuntimeStatus({
+              serverId: s.id,
+              enabled: s.cli_control_enabled === true,
+              serverStatus: s.status,
+              dbRuntimeStatus: s.cli_control_runtime_status,
+            }),
           }
         : {}),
     };
@@ -853,7 +887,12 @@ serverRoutes.get('/:id/cli-control', requireAuth({ refuseDaemonCredential: true 
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
     hostHasBoundGroups: ctx.hostHasBoundGroups,
-    runtimeStatus: resolveCliControlRuntimeStatus(serverId, ctx.enabled),
+    runtimeStatus: resolveCliControlRuntimeStatus({
+      serverId,
+      enabled: ctx.enabled,
+      serverStatus: ctx.serverStatus,
+      dbRuntimeStatus: ctx.persistedRuntimeStatus,
+    }),
   });
 });
 
@@ -902,15 +941,17 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     nextTeamIds = null;
   }
 
+  const nextPersistedStatus: CliControlRuntimeStatus = parsed.data.enabled ? 'unconfirmed' : 'disabled';
   const updateRes = await c.env.DB.execute(
     `UPDATE servers
         SET cli_control_enabled = $2,
-            cli_control_team_ids = $3
+            cli_control_team_ids = $3,
+            cli_control_runtime_status = $5
       WHERE id = $1
         AND user_id = $4
         AND COALESCE(node_role, 'full') <> 'controlled'
         AND revoked_at IS NULL`,
-    [serverId, parsed.data.enabled, nextTeamIds, userId],
+    [serverId, parsed.data.enabled, nextTeamIds, userId, nextPersistedStatus],
   );
   if (updateRes.changes === 0) {
     return c.json({ error: 'forbidden' }, 403);
@@ -936,7 +977,12 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
     hostHasBoundGroups: ctx.hostHasBoundGroups,
-    runtimeStatus: resolveCliControlRuntimeStatus(serverId, parsed.data.enabled),
+    runtimeStatus: resolveCliControlRuntimeStatus({
+      serverId,
+      enabled: parsed.data.enabled,
+      serverStatus: ctx.serverStatus,
+      dbRuntimeStatus: nextPersistedStatus,
+    }),
   });
 });
 

@@ -100,6 +100,7 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
         ok: true,
         serverId: 'srv-owned',
         enabled: true,
+        runtimeStatus: 'active',
         teamIds: ['dept-sub'],
         defaultTeamIds: ['dept-sub'],
         availableTeams: [
@@ -111,6 +112,7 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
         ok: true,
         serverId: 'srv-owned',
         enabled: true,
+        runtimeStatus: 'active',
         teamIds: ['dept-sub', 'dept-other'],
         defaultTeamIds: ['dept-sub'],
         availableTeams: [
@@ -306,6 +308,149 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     expect(screen.getByText('server.cli_control_needs_reconfirm_warning')).toBeTruthy();
     fireEvent.click(screen.getByTestId('server-cli-control-reconfirm-srv-1'));
     expect(onUpdate).toHaveBeenCalledWith('srv-1', true, ['t1']);
+
+    // Stale or missing runtimeStatus while enabled must also show warning (never assume active)
+    rerender(
+      <ServerList
+        onSelectServer={vi.fn()}
+        onUpdateCliControl={onUpdate}
+        servers={[{
+          id: 'srv-1',
+          name: 'Box',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['t1'],
+          cliControlRuntimeStatus: 'stale',
+        }]}
+        // Cached cliState still says 'active', but fresher server list item says 'stale' -> warning MUST show!
+        cliControlStateByServer={{
+          'srv-1': {
+            availableTeams: [{ id: 't1', name: 'Alpha', role: 'owner' }],
+            runtimeStatus: 'active',
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText('server.cli_control_needs_reconfirm_warning')).toBeTruthy();
+  });
+
+  it('DashboardPage updates cached runtimeStatus immediately when server list transitions between active and unconfirmed', async () => {
+    getServerCliControlMock.mockResolvedValue({
+      ok: true,
+      serverId: 'srv-dash',
+      enabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') {
+        return {
+          servers: [{
+            id: 'srv-dash',
+            name: 'Dash Host',
+            status: 'online',
+            lastHeartbeatAt: Date.now(),
+            createdAt: 1_700_000_000_000,
+            isOwner: true,
+            cliControlEnabled: true,
+            cliControlTeamIds: ['t1'],
+            cliControlRuntimeStatus: 'active',
+          }],
+        };
+      }
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    const { rerender } = render(
+      <DashboardPage
+        servers={[{
+          id: 'srv-dash',
+          name: 'Dash Host',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          isOwner: true,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['t1'],
+          cliControlRuntimeStatus: 'active',
+        }]}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    await screen.findByTestId('server-cli-control-team-srv-dash-t1');
+    expect(screen.queryByTestId('server-cli-control-reconfirm-srv-dash')).toBeNull();
+
+    // Parent server list refreshes with unconfirmed status -> DashboardPage must NOT stick to stale cached 'active'
+    rerender(
+      <DashboardPage
+        servers={[{
+          id: 'srv-dash',
+          name: 'Dash Host',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          isOwner: true,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['t1'],
+          cliControlRuntimeStatus: 'unconfirmed',
+        }]}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('server-cli-control-reconfirm-srv-dash')).toBeTruthy();
+
+    // And when fresh status becomes active again, warning clears cleanly
+    rerender(
+      <DashboardPage
+        servers={[{
+          id: 'srv-dash',
+          name: 'Dash Host',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          isOwner: true,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['t1'],
+          cliControlRuntimeStatus: 'active',
+        }]}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('server-cli-control-reconfirm-srv-dash')).toBeNull();
   });
 
   it('provides all CLI control translation keys across all 7 locales', () => {

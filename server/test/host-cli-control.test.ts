@@ -54,6 +54,7 @@ type MockServerRow = {
   host_server_id: string | null;
   cli_control_enabled: boolean;
   cli_control_team_ids: string[] | null;
+  cli_control_runtime_status?: string | null;
 };
 
 type MockUserRow = { id: string; status: 'active' | 'disabled' };
@@ -226,7 +227,12 @@ function createMockDb() {
         if (!srv) return null;
         const owner = users.get(srv.user_id);
         if (!owner) return null;
-        return { ...srv, owner_status: owner.status } as T;
+        return {
+          ...srv,
+          server_status: srv.status,
+          cli_control_runtime_status: srv.cli_control_runtime_status ?? (srv.cli_control_enabled ? 'unconfirmed' : 'disabled'),
+          owner_status: owner.status,
+        } as T;
       }
       // resolveServerRole / getServerById
       if (normalized.includes('SELECT * FROM servers WHERE id = $1')) {
@@ -338,12 +344,22 @@ function createMockDb() {
         const enabled = Boolean(params[1]);
         const teamIds = params[2] as string[] | null;
         const userId = String(params[3]);
+        const runtimeStatus = params[4] !== undefined ? String(params[4]) : (enabled ? 'unconfirmed' : 'disabled');
         const srv = servers.get(id);
         if (!srv || srv.user_id !== userId || srv.node_role === NODE_ROLE.CONTROLLED || srv.revoked_at != null) {
           return { changes: 0 };
         }
         srv.cli_control_enabled = enabled;
         srv.cli_control_team_ids = Array.isArray(teamIds) ? [...teamIds] : null;
+        srv.cli_control_runtime_status = runtimeStatus;
+        return { changes: 1 };
+      }
+      if (normalized.startsWith('UPDATE servers SET cli_control_runtime_status =')) {
+        const id = String(params[0]);
+        const status = String(params[1]);
+        const srv = servers.get(id);
+        if (!srv) return { changes: 0 };
+        srv.cli_control_runtime_status = srv.cli_control_enabled ? status : 'disabled';
         return { changes: 1 };
       }
       if (normalized.includes('INSERT INTO audit_log')) {
@@ -379,6 +395,7 @@ function createMockDb() {
       host_server_id: null,
       cli_control_enabled: false,
       cli_control_team_ids: null,
+      cli_control_runtime_status: 'disabled',
       ...partial,
     };
     servers.set(row.id, row);
@@ -881,7 +898,7 @@ describe('host CLI control & group authorization', () => {
     });
   });
 
-  it('surfaces daemon unconfirmed runtimeStatus in server/cli-control APIs and restores active on explicit Web UI re-confirm', async () => {
+  it('never optimistically reports active across pods, disconnected bridges, or unacknowledged pushes until daemon confirms', async () => {
     const state = createMockDb();
     state.teams.set('team-1', { id: 'team-1', name: 'Ops' });
     state.teamMembers.push({ team_id: 'team-1', user_id: 'owner-1', role: 'owner' });
@@ -890,14 +907,55 @@ describe('host CLI control & group authorization', () => {
       user_id: 'owner-1',
       cli_control_enabled: true,
       cli_control_team_ids: ['team-1'],
+      cli_control_runtime_status: 'unconfirmed',
     });
     state.machineGroups.push({ server_id: 'host-reconfirm', team_id: 'team-1' });
 
+    // Cross-pod Pod A (no local WsBridge on Pod A) reading DB state hosted by Pod B:
+    const origFind = WsBridge.find;
+    vi.spyOn(WsBridge, 'find').mockReturnValue(undefined);
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    const ownerToken = signJwt({ sub: 'owner-1', role: 'user' }, JWT_KEY, 3600);
+    const ownerHeaders = { Authorization: `Bearer ${ownerToken}` };
+
+    // 1. Cross-pod DB status = 'unconfirmed' (or 'disabled' / missing / server offline) MUST stay unconfirmed, NEVER 'active'!
+    for (const dbStatus of ['unconfirmed', 'disabled', null] as const) {
+      state.servers.get('host-reconfirm')!.cli_control_runtime_status = dbStatus;
+      const getRes = await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders });
+      expect(getRes.status).toBe(200);
+      await expect(getRes.json()).resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'unconfirmed' });
+
+      const listRes = await app.request('/api/server', { headers: ownerHeaders });
+      const listBody = await listRes.json() as { servers: Array<{ id: string; cliControlRuntimeStatus?: string }> };
+      expect(listBody.servers.find((s) => s.id === 'host-reconfirm')?.cliControlRuntimeStatus).toBe('unconfirmed');
+    }
+
+    // Cross-pod 'stale' reported by Pod B's daemon stays 'stale' (never turned into 'active')
+    state.servers.get('host-reconfirm')!.cli_control_runtime_status = 'stale';
+    await expect((await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders })).json())
+      .resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'stale' });
+
+    // Offline server cannot hold 'active' even if persisted status was previously 'active'
+    state.servers.get('host-reconfirm')!.cli_control_runtime_status = 'active';
+    state.servers.get('host-reconfirm')!.status = 'offline';
+    await expect((await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders })).json())
+      .resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'unconfirmed' });
+    state.servers.get('host-reconfirm')!.status = 'online';
+
+    // 2. Local bridge that sent CLI_CONTROL_POLICY MUST NOT prematurely report 'active' before daemon confirms!
     let bridgeStatus: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null = 'unconfirmed';
+    let bridgeConnected = true;
     const sentFrames: string[] = [];
     const mockBridge = {
-      isDaemonConnected: () => true,
-      isFullDaemonConnected: () => true,
+      isDaemonConnected: () => bridgeConnected,
+      isFullDaemonConnected: () => bridgeConnected,
       getLastHeartbeatAt: () => 0,
       getCliControlRuntimeStatus: () => bridgeStatus,
       setCliControlRuntimeStatus: (status: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null) => {
@@ -912,47 +970,42 @@ describe('host CLI control & group authorization', () => {
         return true;
       },
     };
-    const origFind = WsBridge.find;
     vi.spyOn(WsBridge, 'find').mockImplementation((id: string) => (id === 'host-reconfirm' ? mockBridge as never : origFind(id)));
 
-    const app = new Hono<{ Bindings: Env }>();
-    app.use('*', async (c, next) => {
-      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
-      await next();
-    });
-    app.route('/api/server', serverRoutes);
-
-    const ownerToken = signJwt({ sub: 'owner-1', role: 'user' }, JWT_KEY, 3600);
-    const ownerHeaders = { Authorization: `Bearer ${ownerToken}` };
-
-    const getRes = await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders });
-    expect(getRes.status).toBe(200);
-    await expect(getRes.json()).resolves.toMatchObject({
-      ok: true,
-      enabled: true,
-      runtimeStatus: 'unconfirmed',
-    });
-
-    const listRes = await app.request('/api/server', { headers: ownerHeaders });
-    expect(listRes.status).toBe(200);
-    const listBody = await listRes.json() as { servers: Array<{ id: string; cliControlRuntimeStatus?: string }> };
-    expect(listBody.servers.find((s) => s.id === 'host-reconfirm')?.cliControlRuntimeStatus).toBe('unconfirmed');
-
-    // Clicking Re-confirm sends PATCH { enabled: true } -> pushes CLI_CONTROL_POLICY & restores active
     const patchRes = await app.request('/api/server/host-reconfirm/cli-control', {
       method: 'PATCH',
       headers: { ...ownerHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: true, teamIds: ['team-1'] }),
     });
     expect(patchRes.status).toBe(200);
+    // Daemon has NOT sent DAEMON_MSG.CLI_CONTROL_STATUS 'active' yet -> PATCH MUST stay unconfirmed!
     await expect(patchRes.json()).resolves.toMatchObject({
       ok: true,
       enabled: true,
-      runtimeStatus: 'active',
+      runtimeStatus: 'unconfirmed',
     });
     expect(sentFrames.map((f) => JSON.parse(f))).toContainEqual({
       type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
       enabled: true,
     });
+
+    // If bridge has null (missing status) or disconnected -> conservative 'unconfirmed'
+    bridgeStatus = null;
+    await expect((await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders })).json())
+      .resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'unconfirmed' });
+    bridgeStatus = 'active';
+    bridgeConnected = false;
+    await expect((await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders })).json())
+      .resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'unconfirmed' });
+
+    // Once Pod B's WsBridge persists daemon confirmation ('active') into PG DB, cross-pod Pod A reflects 'active'!
+    bridgeConnected = true;
+    vi.spyOn(WsBridge, 'find').mockReturnValue(undefined);
+    await state.db.execute(
+      `UPDATE servers SET cli_control_runtime_status = CASE WHEN COALESCE(cli_control_enabled, FALSE) THEN $2 ELSE 'disabled' END WHERE id = $1`,
+      ['host-reconfirm', 'active'],
+    );
+    await expect((await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders })).json())
+      .resolves.toMatchObject({ ok: true, enabled: true, runtimeStatus: 'active' });
   });
 });

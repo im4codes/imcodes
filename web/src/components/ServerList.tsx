@@ -81,8 +81,8 @@ export function ServerList({
             || cliState?.hostHasBoundGroups === true;
           const saving = cliState?.saving === true;
           const loadingTeams = cliState?.loading === true;
-          const runtimeStatus = cliState?.runtimeStatus ?? s.cliControlRuntimeStatus;
-          const needsReconfirm = cliEnabled && runtimeStatus === 'unconfirmed';
+          const runtimeStatus = s.cliControlRuntimeStatus ?? cliState?.runtimeStatus;
+          const needsReconfirm = cliEnabled && runtimeStatus !== 'active';
 
           return (
             <div key={s.id} class="dashboard-server-card">
@@ -160,7 +160,7 @@ export function ServerList({
                         <div class="dashboard-server-cli-scope">{t('server.cli_control_scope_solo')}</div>
                       ) : null}
                       {needsReconfirm && (
-                        <div class="dashboard-server-cli-stale" data-testid={`server-cli-control-reconfirm-box-${s.id}`} role="alert">
+                        <div class="dashboard-server-cli-stale" data-testid={`server-cli-control-reconfirm-box-${s.id}`} role="status">
                           <span>{t('server.cli_control_needs_reconfirm_warning')}</span>
                           <button
                             type="button"

@@ -2376,6 +2376,21 @@ export class WsBridge {
     this.cliControlRuntimeStatus = status;
   }
 
+  private persistCliControlRuntimeStatus(status: CliControlRuntimeStatus): void {
+    if (!this.db || this.daemonNodeRole !== NODE_ROLE.FULL) return;
+    void this.db.execute(
+      `UPDATE servers
+          SET cli_control_runtime_status = CASE
+            WHEN COALESCE(cli_control_enabled, FALSE) THEN $2
+            ELSE 'disabled'
+          END
+        WHERE id = $1`,
+      [this.serverId, status],
+    ).catch((err) => {
+      logger.warn({ err, serverId: this.serverId, status }, 'Failed to persist CLI control runtime status');
+    });
+  }
+
   private remoteDesktopAuthorityReadyGeneration: number | null = null;
   private daemonVersion: string | null = null;
   private cliControlRuntimeStatus: CliControlRuntimeStatus | null = null;
@@ -6812,7 +6827,8 @@ export class WsBridge {
               );
               if (!isCurrentAuthConnection()) return;
               const cliEnabled = Boolean(cliRow && cliRow.revoked_at == null && cliRow.cli_control_enabled === true);
-              this.cliControlRuntimeStatus = cliEnabled ? 'active' : 'disabled';
+              this.cliControlRuntimeStatus = cliEnabled ? 'unconfirmed' : 'disabled';
+              this.persistCliControlRuntimeStatus(this.cliControlRuntimeStatus);
               this.sendToDaemon(JSON.stringify({
                 type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
                 enabled: cliEnabled,
@@ -7387,6 +7403,7 @@ export class WsBridge {
           )
         ) {
           this.cliControlRuntimeStatus = msg.status;
+          this.persistCliControlRuntimeStatus(msg.status);
         }
         return;
       }
@@ -7554,6 +7571,9 @@ export class WsBridge {
         this.upgradeBlockedSyncRequiredGeneration = null;
         this.upgradeBlockedSyncCompleteGeneration = null;
         this.cliControlRuntimeStatus = null;
+        if (!wasControlled) {
+          this.persistCliControlRuntimeStatus('unconfirmed');
+        }
         this.supportedSharedContextRuntimeBackends = null;
         this.recentTextBySession.clear();
         if (this.db) {
@@ -14849,6 +14869,7 @@ export class WsBridge {
       this.upgradeBlockedSyncRequiredGeneration = null;
       this.upgradeBlockedSyncCompleteGeneration = null;
       this.cliControlRuntimeStatus = null;
+      this.persistCliControlRuntimeStatus('unconfirmed');
       this.daemonP2pWorkflowCapabilities = null;
     this.pendingPreAuthDaemonHello = null;
       this.supportedSharedContextRuntimeBackends = null;
