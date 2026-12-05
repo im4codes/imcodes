@@ -1782,9 +1782,30 @@ async function relaunchFreshTransportConversation(record: SessionRecord): Promis
  * for the same session name (see `session-manager.ts`), so any message that
  * the caller enqueued right before invoking this helper is auto-delivered.
  */
-async function resumeTransportRuntimeAfterLoss(record: SessionRecord): Promise<void> {
+function isSameLogicalSessionInstance(
+  liveRecord: SessionRecord | undefined | null,
+  expectedInstanceId: string | undefined,
+  expectedCreatedAt: number | undefined,
+): liveRecord is SessionRecord {
+  if (!liveRecord) return false;
+  if (expectedInstanceId) {
+    return liveRecord.sessionInstanceId?.trim() === expectedInstanceId;
+  }
+  return !liveRecord.sessionInstanceId && liveRecord.createdAt === expectedCreatedAt;
+}
+
+async function resumeTransportRuntimeAfterLoss(
+  record: SessionRecord,
+  expectedOwner?: { expectedInstanceId?: string; expectedCreatedAt?: number },
+): Promise<void> {
   if (isIncognitoSession(record)) {
     throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
+  }
+  const expectedInstanceId = expectedOwner?.expectedInstanceId ?? record.sessionInstanceId?.trim();
+  const expectedCreatedAt = expectedOwner?.expectedCreatedAt ?? record.createdAt;
+  const preStopRecord = getSession(record.name);
+  if (!isSameLogicalSessionInstance(preStopRecord, expectedInstanceId, expectedCreatedAt)) {
+    throw new Error(`Session ${record.name} ownership changed before resume`);
   }
   const runtime = getTransportRuntime(record.name);
   let preservedQueue = false;
@@ -1801,15 +1822,24 @@ async function resumeTransportRuntimeAfterLoss(record: SessionRecord): Promise<v
   await (preservedQueue
     ? stopTransportRuntimeSession(record.name, { preserveTransportQueue: true })
     : stopTransportRuntimeSession(record.name)).catch(() => {});
-  const latest = getSession(record.name) ?? record;
+  const latest = getSession(record.name);
+  if (!isSameLogicalSessionInstance(latest, expectedInstanceId, expectedCreatedAt)) {
+    throw new Error(`Session ${record.name} ownership changed during resume`);
+  }
   if (isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false }) && !isIncognitoSession(latest)) {
     const sm = await import('../agent/session-manager.js');
     if (typeof sm.ensureTransportRuntimeAvailable === 'function') {
       await sm.ensureTransportRuntimeAvailable(latest.name, {
         bypassBackoff: true,
-        hasPendingInput: true,
+        expectedSessionInstanceId: expectedInstanceId,
+        expectedCreatedAt,
+        pendingInputInstanceId: expectedInstanceId,
         rethrowOnAutoHandoffFailure: true,
       });
+      const afterRecord = getSession(latest.name);
+      if (!isSameLogicalSessionInstance(afterRecord, expectedInstanceId, expectedCreatedAt)) {
+        throw new Error(`Session ${latest.name} ownership changed during recovery`);
+      }
       if (!getTransportRuntime(latest.name)?.providerSessionId) {
         throw new Error(AGY_UNRECOVERABLE_SESSION_MESSAGE);
       }
@@ -6365,6 +6395,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     });
     return;
   }
+  const capturedInstanceId = record.sessionInstanceId?.trim();
+  const capturedCreatedAt = record.createdAt;
 
   const preferenceServerId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
   const resolvedPreferenceUserId = preferenceUserIdForSend(cmd, record, preferenceServerId);
@@ -6553,10 +6585,16 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     });
     return;
   }
+  const liveBeforeTransportDispatch = getSession(sessionName);
+  if (!isSameLogicalSessionInstance(liveBeforeTransportDispatch, capturedInstanceId, capturedCreatedAt)) {
+    logger.warn({ sessionName, commandId: effectiveId }, 'handleSend: session replaced or deleted before transport dispatch');
+    emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+    return;
+  }
+  record = liveBeforeTransportDispatch;
   transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
-  record = getSession(sessionName) ?? record;
   if (!transportRuntime && isTransportSession) {
-    const currentEnqueueRecord = getSession(sessionName) ?? record;
+    const currentEnqueueRecord = record;
     const autoHandoffAgy = isUnrecoverableAgySession({ ...currentEnqueueRecord, hasLiveRuntime: false })
       && !isIncognitoSession(currentEnqueueRecord);
     // No runtime — provider is still (re)connecting. Queue the message for
@@ -6649,6 +6687,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     // The resend queue drains on successful relaunch in FIFO order.
     void runExclusiveSessionRelaunch(sessionName, async () => {
       try {
+        const liveForRelaunch = getSession(sessionName);
+        if (!isSameLogicalSessionInstance(liveForRelaunch, capturedInstanceId, capturedCreatedAt)) return;
         if (getTransportRuntime(sessionName)?.providerSessionId) {
           const sm = await import('../agent/session-manager.js');
           if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
@@ -6656,7 +6696,11 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
           }
           return;
         }
-        await resumeTransportRuntimeAfterLoss(getSession(sessionName) ?? currentEnqueueRecord);
+        await resumeTransportRuntimeAfterLoss(liveForRelaunch, {
+          expectedInstanceId: capturedInstanceId,
+          expectedCreatedAt: capturedCreatedAt,
+        });
+        if (!isSameLogicalSessionInstance(getSession(sessionName), capturedInstanceId, capturedCreatedAt)) return;
         if (getResendEntries(sessionName).length > 0 && getTransportRuntime(sessionName)?.providerSessionId) {
           const sm = await import('../agent/session-manager.js');
           if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
@@ -6666,7 +6710,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       } catch (err) {
         logger.error({ err, sessionName }, 'auto-resume after missing transport runtime failed');
         const resumeErr = describeTransportSendError(err);
-        const latestFailed = getSession(sessionName) ?? currentEnqueueRecord;
+        const latestFailed = getSession(sessionName);
+        if (!isSameLogicalSessionInstance(latestFailed, capturedInstanceId, capturedCreatedAt)) return;
         const payload = isUnrecoverableAgySession({ ...latestFailed, hasLiveRuntime: false })
           ? createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)
           : attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr });
@@ -6681,7 +6726,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
   if (transportRuntime && !transportRuntime.providerSessionId) {
-    const currentEnqueueRecord = getSession(sessionName) ?? record;
+    const currentEnqueueRecord = record;
     const autoHandoffAgy = !!currentEnqueueRecord
       && isUnrecoverableAgySession({ ...currentEnqueueRecord, hasLiveRuntime: false })
       && !isIncognitoSession(currentEnqueueRecord);
@@ -6766,6 +6811,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     if (currentEnqueueRecord) {
       void runExclusiveSessionRelaunch(sessionName, async () => {
         try {
+          const liveForRelaunch = getSession(sessionName);
+          if (!isSameLogicalSessionInstance(liveForRelaunch, capturedInstanceId, capturedCreatedAt)) return;
           if (getTransportRuntime(sessionName)?.providerSessionId) {
             const sm = await import('../agent/session-manager.js');
             if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
@@ -6773,7 +6820,11 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
             }
             return;
           }
-          await resumeTransportRuntimeAfterLoss(getSession(sessionName) ?? currentEnqueueRecord);
+          await resumeTransportRuntimeAfterLoss(liveForRelaunch, {
+            expectedInstanceId: capturedInstanceId,
+            expectedCreatedAt: capturedCreatedAt,
+          });
+          if (!isSameLogicalSessionInstance(getSession(sessionName), capturedInstanceId, capturedCreatedAt)) return;
           if (getResendEntries(sessionName).length > 0 && getTransportRuntime(sessionName)?.providerSessionId) {
             const sm = await import('../agent/session-manager.js');
             if (typeof sm.drainTransportResendQueueForDispatch === 'function') {
@@ -6783,7 +6834,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
         } catch (err) {
           logger.error({ err, sessionName }, 'auto-resume after provider-session-id loss failed');
           const resumeErr = describeTransportSendError(err);
-          const latestFailed = getSession(sessionName) ?? currentEnqueueRecord;
+          const latestFailed = getSession(sessionName);
+          if (!isSameLogicalSessionInstance(latestFailed, capturedInstanceId, capturedCreatedAt)) return;
           const payload = isUnrecoverableAgySession({ ...latestFailed, hasLiveRuntime: false })
             ? createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)
             : attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr });
@@ -6801,8 +6853,13 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   if (transportRuntime) {
     if (pendingSessionRelaunches.has(sessionName)) {
       await waitForPendingSessionRelaunch(sessionName);
+      const liveAfterRelaunch = getSession(sessionName);
+      if (!isSameLogicalSessionInstance(liveAfterRelaunch, capturedInstanceId, capturedCreatedAt)) {
+        emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+        return;
+      }
       transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
-      record = getSession(sessionName) ?? record;
+      record = liveAfterRelaunch;
     }
     // `/compact` is intentionally NOT handled as daemon-side compaction here.
     // The transport runtime/provider capability decides whether it is translated

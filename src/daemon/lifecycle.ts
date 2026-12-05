@@ -1,5 +1,6 @@
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
+import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
@@ -2900,7 +2901,14 @@ async function reconcileDurableTransportQueues(): Promise<void> {
         const decision = classifyQueueSweepCandidate({
           hasLiveRows: !!liveCandidate,
           hasBoundRuntime: !!runtime?.providerSessionId,
-          restorableSession: !!session && isTransportAgent(session.agentType) && !!session.providerSessionId,
+          restorableSession: !!session
+            && !isIncognitoSession(session)
+            && isTransportAgent(session.agentType)
+            && (Boolean(session.providerSessionId)
+              || Boolean(session.providerResumeId)
+              || Boolean(session.ccSessionId)
+              || Boolean(session.codexSessionId)
+              || session.agentType === AGY_SDK_PROVIDER_ID),
         });
         if (decision === 'rehydrate_bound_runtime') {
           const recovered = runtime!.rehydratePendingFromStore('durable-queue-sweep');
