@@ -943,4 +943,176 @@ describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & Clou
     await new Promise((r) => setTimeout(r, 30));
     expect(screen.queryByText(/stale_ent_upload_failed/)).toBeNull();
   });
+
+  it('Round 3 REWORK: masks and resets companion docs, preview, and dialogs on the very first frame of automatic companion exit', async () => {
+    const previewRenderCalls: Array<{ cloudDocId?: string; accountUserId?: string | null }> = [];
+    vi.doMock('../src/components/OfficePreview.js', () => ({
+      default: (props: { cloudDocId?: string; accountUserId?: string | null }) => {
+        previewRenderCalls.push({
+          cloudDocId: props.cloudDocId,
+          accountUserId: props.accountUserId ?? null,
+        });
+        return (
+          <div
+            data-testid="mock-office-preview"
+            data-doc={props.cloudDocId ?? ''}
+            data-account={props.accountUserId ?? 'primary'}
+          />
+        );
+      },
+    }));
+
+    let holdPrimaryDocs = false;
+    let resolvePrimaryDocs: ((r: Response) => void) | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const authHeader = headers.get('Authorization');
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return jsonResponse({
+          tokens: {
+            user_ent: { userId: 'user_ent', token: 'tok_ent_docs', expiresAt: Date.now() + 300_000, source: 'plugin' },
+          },
+        });
+      }
+      if (url.includes('/api/cloud-docs/teams')) return jsonResponse({ teams: [] });
+      if (url.includes('/api/recent-documents')) return jsonResponse({ items: [] });
+      if (url.includes('/api/cloud-docs')) {
+        if (authHeader === 'Bearer tok_ent_docs') {
+          return jsonResponse({
+            folders: [],
+            docs: [
+              { id: 'doc_ent', name: 'Secret Ent Plan.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', sizeBytes: 100, updatedAt: Date.now(), createdAt: Date.now() },
+            ],
+          });
+        }
+        if (holdPrimaryDocs) {
+          return await new Promise<Response>((resolve) => {
+            resolvePrimaryDocs = resolve;
+          });
+        }
+        return jsonResponse({
+          folders: [],
+          docs: [
+            { id: 'doc_home', name: 'Home Plan.md', mimeType: 'text/markdown', sizeBytes: 50, updatedAt: Date.now(), createdAt: Date.now() },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const api = await import('../src/api.js');
+      api.configure('https://app.example.com');
+      api.configureExpectedUserId('user_home');
+
+      const { CloudDocsPanel } = await import('../src/components/CloudDocsPanel.js');
+      const companions = [
+        { userId: 'user_ent', username: 'ent', displayName: 'Acme Corp', source: 'plugin' as const, badgeLabel: 'Acme Corp' },
+      ];
+      const { container, rerender } = render(
+        <CloudDocsPanel
+          initialTab="my_docs"
+          companionAccounts={companions}
+          primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+        />,
+      );
+      await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+
+      // Switch to Companion Acme Corp and open preview on doc_ent
+      fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+      await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+      fireEvent.click(screen.getByText('Secret Ent Plan.docx'));
+      await waitFor(() => expect(screen.getByTestId('mock-office-preview')).toBeTruthy());
+      expect(previewRenderCalls.every((c) => c.cloudDocId === 'doc_ent' && c.accountUserId === 'user_ent')).toBe(true);
+
+      // Hold Primary refreshData unresolved so we observe the exact transitional commit before final data arrives
+      holdPrimaryDocs = true;
+      resolvePrimaryDocs = null;
+      const domFrames: string[] = [];
+      const observer = new MutationObserver(() => {
+        domFrames.push(container.innerHTML);
+      });
+      observer.observe(container, { childList: true, subtree: true, attributes: true });
+
+      // Trigger automatic companion exit while doc_ent preview is open
+      rerender(
+        <CloudDocsPanel
+          initialTab="my_docs"
+          companionAccounts={[]}
+          primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+        />,
+      );
+      observer.disconnect();
+
+      // 1. Neither synchronous render nor any DOM commit frame may pass primary/null into old companion OfficePreview
+      expect(previewRenderCalls.some((c) => c.cloudDocId === 'doc_ent' && c.accountUserId === null)).toBe(false);
+      // 2. Immediately on first exit commit (before Primary resolves), preview & old companion doc are absent and loading is shown
+      expect(screen.queryByTestId('mock-office-preview')).toBeNull();
+      expect(screen.queryByTestId('cloud-docs-preview-header')).toBeNull();
+      expect(screen.queryByText('Secret Ent Plan.docx')).toBeNull();
+      expect(screen.getByTestId('cloud-docs-loading')).toBeTruthy();
+      expect(domFrames.some((html) => html.includes('data-account="primary"') && html.includes('doc_ent'))).toBe(false);
+      expect(domFrames.some((html) => html.includes('Secret Ent Plan.docx'))).toBe(false);
+
+      // Finish Primary load
+      await waitFor(() => expect(typeof resolvePrimaryDocs).toBe('function'));
+      resolvePrimaryDocs!(jsonResponse({
+        folders: [],
+        docs: [
+          { id: 'doc_home', name: 'Home Plan.md', mimeType: 'text/markdown', sizeBytes: 50, updatedAt: Date.now(), createdAt: Date.now() },
+        ],
+      }));
+      await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+
+      // Case 2: confirmDelete modal + row open on Companion Acme Corp -> automatic exit must hide modal & rows on first frame
+      holdPrimaryDocs = false;
+      rerender(
+        <CloudDocsPanel
+          initialTab="my_docs"
+          companionAccounts={companions}
+          primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+        />,
+      );
+      fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+      await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc_ent'));
+      fireEvent.click(screen.getByTestId('delete-cloud-doc-doc_ent'));
+      await waitFor(() => expect(screen.getByTestId('cloud-docs-delete-confirm')).toBeTruthy());
+
+      holdPrimaryDocs = true;
+      resolvePrimaryDocs = null;
+      const modalFrames: string[] = [];
+      const modalObserver = new MutationObserver(() => {
+        modalFrames.push(container.innerHTML);
+      });
+      modalObserver.observe(container, { childList: true, subtree: true, attributes: true });
+
+      rerender(
+        <CloudDocsPanel
+          initialTab="my_docs"
+          companionAccounts={[]}
+          primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+        />,
+      );
+      modalObserver.disconnect();
+
+      expect(screen.queryByTestId('cloud-docs-delete-confirm')).toBeNull();
+      expect(screen.queryByText('Secret Ent Plan.docx')).toBeNull();
+      expect(screen.getByTestId('cloud-docs-loading')).toBeTruthy();
+      expect(modalFrames.some((html) => html.includes('cloud-docs-delete-confirm') || html.includes('Secret Ent Plan.docx'))).toBe(false);
+
+      await waitFor(() => expect(typeof resolvePrimaryDocs).toBe('function'));
+      resolvePrimaryDocs!(jsonResponse({
+        folders: [],
+        docs: [
+          { id: 'doc_home', name: 'Home Plan.md', mimeType: 'text/markdown', sizeBytes: 50, updatedAt: Date.now(), createdAt: Date.now() },
+        ],
+      }));
+      await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+    } finally {
+      vi.doUnmock('../src/components/OfficePreview.js');
+    }
+  });
 });

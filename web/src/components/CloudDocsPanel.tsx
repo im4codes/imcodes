@@ -543,6 +543,7 @@ export function CloudDocsPanel({
     [],
   );
   const prevActiveAccountScopeRef = useRef<string | null>(effectiveActiveAccountUserId);
+  const isAccountScopeTransitionPending = prevActiveAccountScopeRef.current !== effectiveActiveAccountUserId;
   const [activeTab, setActiveTab] = useState<CloudDocsTab>(initialTab);
   const [viewMode, setViewMode] = useState<CloudDocsViewMode>('list');
   const [sortBy, setSortBy] = useState<CloudDocsSortBy>('updated');
@@ -996,6 +997,10 @@ export function CloudDocsPanel({
     shareAbortRef.current?.abort();
     shareAbortRef.current = null;
     shareTargetRef.current = null;
+    if (quoteNoticeTimerRef.current) {
+      clearTimeout(quoteNoticeTimerRef.current);
+      quoteNoticeTimerRef.current = null;
+    }
     if (savedStatusTimerRef.current) {
       clearTimeout(savedStatusTimerRef.current);
       savedStatusTimerRef.current = null;
@@ -1009,6 +1014,7 @@ export function CloudDocsPanel({
     titleSaveQueueRef.current.clear();
     docsHydratedRef.current = false;
     authoritativeDocsRef.current = [];
+    setLoading(true);
     setBusy(false);
     setGeneratingFolderId(null);
     setGeneratingDocIds(new Set());
@@ -1022,7 +1028,13 @@ export function CloudDocsPanel({
     setTeams([]);
     setCurrentFolderId(null);
     setSharedCurrentFolderId(null);
+    setNewFolderMode(false);
+    setNewFolderName('');
+    setMovingFolderTargetId('');
     setPreviewTarget(null);
+    setPreviewTitleDraft('');
+    setPreviewTitleStatus('idle');
+    setQuoteNotice(null);
     setShareTarget(null);
     setShareList([]);
     setContextMenu(null);
@@ -1124,7 +1136,7 @@ export function CloudDocsPanel({
     setActiveAccountUserId(normalized);
   }, [resetAccountScopedListsAndTransientState]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activeAccountUserId && effectiveActiveAccountUserId !== activeAccountUserId) {
       setActiveAccountUserId(null);
     }
@@ -1132,8 +1144,11 @@ export function CloudDocsPanel({
       prevActiveAccountScopeRef.current = effectiveActiveAccountUserId;
       resetAccountScopedListsAndTransientState();
     }
+  }, [activeAccountUserId, effectiveActiveAccountUserId, resetAccountScopedListsAndTransientState]);
+
+  useEffect(() => {
     void refreshData();
-  }, [activeAccountUserId, effectiveActiveAccountUserId, refreshData, resetAccountScopedListsAndTransientState]);
+  }, [refreshData]);
 
   useEffect(() => {
     if (!standalone) return;
@@ -1172,7 +1187,7 @@ export function CloudDocsPanel({
   const resolvedDocRequestKeyRef = useRef<string | null>(null);
   const refreshedDocRequestKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!pendingDocRequest || resolvedDocRequestKeyRef.current === pendingDocRequest.key || loading) return;
+    if (!pendingDocRequest || resolvedDocRequestKeyRef.current === pendingDocRequest.key || loading || isAccountScopeTransitionPending) return;
     const { key: requestKey, docId: targetDocId } = pendingDocRequest;
     const ownDoc = docs.find((d) => d.id === targetDocId);
     if (ownDoc) {
@@ -1211,7 +1226,7 @@ export function CloudDocsPanel({
     if (docsHydratedRef.current) {
       setError(tRef.current('cloud_docs.errors.doc_not_found', 'Document not found or inaccessible'));
     }
-  }, [pendingDocRequest, loading, docs, sharedDocs, openPreview, refreshData]);
+  }, [pendingDocRequest, loading, isAccountScopeTransitionPending, docs, sharedDocs, openPreview, refreshData]);
 
   const folderMap = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
 
@@ -2944,7 +2959,7 @@ export function CloudDocsPanel({
     );
   };
 
-  if (previewTarget) {
+  if (!isAccountScopeTransitionPending && previewTarget) {
     const targetName = previewTarget.kind === 'cloud_doc' ? previewTarget.name : previewTarget.title;
     const canRenameInPreview = previewTarget.kind === 'cloud_doc' && !previewTarget.readOnly && previewTarget.isOwner;
     const canShareInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.isOwner;
@@ -3092,7 +3107,7 @@ export function CloudDocsPanel({
             )}
           </div>
         </div>
-        {quoteNotice && (
+        {!isAccountScopeTransitionPending && quoteNotice && (
           <div
             class={`cloud-docs-banner${quoteNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
             data-testid="cloud-docs-quote-notice"
@@ -3101,7 +3116,7 @@ export function CloudDocsPanel({
             <button type="button" class="cloud-docs-link-btn" onClick={() => setQuoteNotice(null)}><CloseIcon /></button>
           </div>
         )}
-        {error && (
+        {!isAccountScopeTransitionPending && error && (
           <div class="cloud-docs-banner is-error" data-testid="cloud-docs-error">
             <span>{error}</span>
             <button type="button" class="cloud-docs-link-btn" onClick={() => setError(null)}><CloseIcon /></button>
@@ -3111,6 +3126,7 @@ export function CloudDocsPanel({
           <Suspense fallback={<div class="cloud-docs-loading">…</div>}>
             {previewTarget.kind === 'cloud_doc' ? (
               <OfficePreview
+                key={`${effectiveActiveAccountUserId ?? 'primary'}:${previewTarget.id}`}
                 cloudDocId={previewTarget.id}
                 mimeType={previewTarget.mimeType}
                 path={previewTarget.name}
@@ -3121,6 +3137,7 @@ export function CloudDocsPanel({
               />
             ) : (
               <OfficePreview
+                key={`${effectiveActiveAccountUserId ?? 'primary'}:${previewTarget.serverId}:${previewTarget.path}`}
                 serverId={previewTarget.serverId}
                 sessionName={previewTarget.sessionName ?? undefined}
                 mimeType={previewTarget.mimeType}
@@ -3357,7 +3374,7 @@ export function CloudDocsPanel({
             class="cloud-docs-icon-btn"
             data-testid="cloud-docs-refresh"
             onClick={() => void refreshData()}
-            disabled={loading || busy}
+            disabled={loading || busy || isAccountScopeTransitionPending}
             title={t('common.refresh', 'Refresh')}
             aria-label={t('common.refresh', 'Refresh')}
           >
@@ -3376,7 +3393,7 @@ export function CloudDocsPanel({
         </div>
       </div>
 
-      {quoteNotice && (
+      {!isAccountScopeTransitionPending && quoteNotice && (
         <div
           class={`cloud-docs-banner${quoteNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
           data-testid="cloud-docs-quote-notice"
@@ -3386,14 +3403,14 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {error && (
+      {!isAccountScopeTransitionPending && error && (
         <div class="cloud-docs-banner is-error" data-testid="cloud-docs-error">
           <span>{error}</span>
           <button type="button" class="cloud-docs-link-btn" onClick={() => setError(null)}><CloseIcon /></button>
         </div>
       )}
 
-      {summaryNotice && (
+      {!isAccountScopeTransitionPending && summaryNotice && (
         <div
           class={`cloud-docs-banner${summaryNotice.kind === 'error' ? ' is-error' : summaryNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
           data-testid="cloud-docs-summary-notice"
@@ -3403,7 +3420,7 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {recentBlockedNotice && (
+      {!isAccountScopeTransitionPending && recentBlockedNotice && (
         <div class="cloud-docs-banner is-warning" data-testid="cloud-docs-recent-blocked">
           <span>
             {recentBlockedNotice.accessReason === 'server_offline' || (recentBlockedNotice.sourceKind === 'server_file' && !recentBlockedNotice.serverOnline)
@@ -3448,7 +3465,7 @@ export function CloudDocsPanel({
                   class="cloud-docs-btn"
                   data-testid="cloud-docs-new-folder-btn"
                   onClick={() => setNewFolderMode((v) => !v)}
-                  disabled={busy}
+                  disabled={busy || isAccountScopeTransitionPending}
                 >
                   <FolderPlusIcon />
                   <span>{t('cloud_docs.actions.new_folder', 'New Folder')}</span>
@@ -3459,7 +3476,7 @@ export function CloudDocsPanel({
                 class="cloud-docs-btn is-primary"
                 data-testid="cloud-docs-upload-btn"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={busy}
+                disabled={busy || isAccountScopeTransitionPending}
               >
                 <UploadIcon />
                 <span>{t('cloud_docs.actions.upload', 'Upload')}</span>
@@ -3490,7 +3507,7 @@ export function CloudDocsPanel({
                   class={`cloud-docs-template-card is-${type}`}
                   data-testid={`cloud-docs-new-${type}-btn`}
                   onClick={() => void handleCreateBlankInstant(type)}
-                  disabled={busy}
+                  disabled={busy || isAccountScopeTransitionPending}
                   title={cardTitle}
                   aria-label={cardTitle}
                 >
@@ -3504,7 +3521,7 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {activeTab === 'my_docs' && (
+      {!isAccountScopeTransitionPending && activeTab === 'my_docs' && (
         <div class="cloud-docs-toolbar">
           <div class="cloud-docs-breadcrumbs">
             <button
@@ -3545,7 +3562,7 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {activeTab === 'my_docs' && newFolderMode && (
+      {!isAccountScopeTransitionPending && activeTab === 'my_docs' && newFolderMode && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleCreateFolder(e)}>
           <input
             type="text"
@@ -3564,7 +3581,7 @@ export function CloudDocsPanel({
         </form>
       )}
 
-      {renamingTarget && (
+      {!isAccountScopeTransitionPending && renamingTarget && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleRenameSubmit(e)}>
           <input
             type="text"
@@ -3615,7 +3632,7 @@ export function CloudDocsPanel({
         </form>
       )}
 
-      {movingDocId && (
+      {!isAccountScopeTransitionPending && movingDocId && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleMoveSubmit(e)}>
           <select
             class="cloud-docs-input"
@@ -3638,7 +3655,7 @@ export function CloudDocsPanel({
         </form>
       )}
 
-      {confirmDelete && (
+      {!isAccountScopeTransitionPending && confirmDelete && (
         <div class="cloud-docs-banner is-warning" data-testid="cloud-docs-delete-confirm">
           <span>
             {t('cloud_docs.confirm_delete', 'Delete "{{name}}"?', { name: confirmDelete.name })}
@@ -3657,26 +3674,30 @@ export function CloudDocsPanel({
       <div
         class={`cloud-docs-body${dragActive ? ' is-drag-over' : ''}`}
         data-testid="cloud-docs-canvas"
-        onContextMenu={(e) => openContextMenu(e as unknown as MouseEvent, { kind: 'canvas' })}
+        onContextMenu={(e) => {
+          if (!isAccountScopeTransitionPending) openContextMenu(e as unknown as MouseEvent, { kind: 'canvas' });
+        }}
         onScroll={() => { if (contextMenu) setContextMenu(null); }}
         onDragOver={(e) => {
-          if (activeTab === 'shared') return;
+          if (activeTab === 'shared' || isAccountScopeTransitionPending) return;
           e.preventDefault();
           if (!dragActive) setDragActive(true);
         }}
         onDragLeave={(e) => {
           if (e.currentTarget === e.target) setDragActive(false);
         }}
-        onDrop={(e) => handleDropUpload(e as unknown as DragEvent)}
+        onDrop={(e) => {
+          if (!isAccountScopeTransitionPending) handleDropUpload(e as unknown as DragEvent);
+        }}
       >
-        {dragActive && (
+        {!isAccountScopeTransitionPending && dragActive && (
           <div class="cloud-docs-drop-overlay" data-testid="cloud-docs-drop-overlay">
             <UploadIcon />
             <span>{t('cloud_docs.drop_hint', 'Drop supported Office or PDF file to upload')}</span>
           </div>
         )}
 
-        {loading ? (
+        {loading || isAccountScopeTransitionPending ? (
           <div class="cloud-docs-empty" data-testid="cloud-docs-loading">{t('common.loading', 'Loading...')}</div>
         ) : activeTab === 'recent' ? (
           visibleRecentItems.length === 0 ? (
@@ -4243,8 +4264,8 @@ export function CloudDocsPanel({
         )}
       </div>
 
-      {renderContextMenu()}
-      {renderShareModal()}
+      {!isAccountScopeTransitionPending && renderContextMenu()}
+      {!isAccountScopeTransitionPending && renderShareModal()}
     </div>
   );
 }
