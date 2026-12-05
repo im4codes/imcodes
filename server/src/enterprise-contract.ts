@@ -22,6 +22,7 @@ import type {
   EnterpriseDelegationReceipt,
 } from '../../shared/enterprise-delegation.js';
 import type { ContextModelConfig } from '../../shared/context-types.js';
+import type { CompanionAccountInfo } from '../../shared/multi-account.js';
 
 export type {
   EnterpriseDelegationPayload,
@@ -553,6 +554,16 @@ export interface EnterpriseServerPlugin {
     enterpriseId: string,
     userId: string,
   ) => Promise<EnterpriseSharedContextRoleResult>;
+  resolveCompanionAccounts?: (
+    db: Database,
+    primaryUserId: string,
+  ) => Promise<CompanionAccountInfo[]>;
+  canActAsCompanionAccount?: (
+    db: Database,
+    primaryUserId: string,
+    targetUserId: string,
+    now: number,
+  ) => Promise<boolean>;
   /** Return false for unknown paths; a claimed path must call accept or reject. */
   handleWsUpgrade?: (ctx: EnterpriseWsUpgradeContext) => Promise<boolean> | boolean;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;

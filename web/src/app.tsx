@@ -278,6 +278,7 @@ import { SettingsPage } from './pages/SettingsPage.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
 import {
+  resolveEnterpriseAccountBadge,
   resolveEnterprisePanelLabel,
   resolveEnterprisePanelTitle,
   type ControlledNodesInitialTab,
@@ -431,11 +432,37 @@ import {
 } from './onboarding.js';
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
-import { configure as configureApi, configureExpectedUserId, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh, refreshSessionIfStale, ApiError, configureApiKey, clearApiKey, fetchMe, getApiKey, normalizeLocalWebPreviewPath, listP2pRuns, discoverSharedEntries, openSharedEntry, SharedOpenTimeoutError, listManagedSharesForServer, updateMyServerPrivateDevicePolicy, type SharedEntrySummary, getApiBaseUrl } from './api.js';
+import {
+  configure as configureApi,
+  configureExpectedUserId,
+  apiFetch,
+  onAuthExpired,
+  startProactiveRefresh,
+  stopProactiveRefresh,
+  refreshSessionIfStale,
+  ApiError,
+  configureApiKey,
+  clearApiKey,
+  fetchMe,
+  getApiKey,
+  normalizeLocalWebPreviewPath,
+  listP2pRuns,
+  discoverSharedEntries,
+  openSharedEntry,
+  SharedOpenTimeoutError,
+  listManagedSharesForServer,
+  updateMyServerPrivateDevicePolicy,
+  type SharedEntrySummary,
+  getApiBaseUrl,
+  clearCompanionAccountState,
+  fetchCompanionTokens,
+  setCompanionControlledNodeOwners,
+  setCompanionServerOwners,
+} from './api.js';
 import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount, syncWebCookieUserMarker } from './api/multi-account.js';
 import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
 import { AccountSwitcher } from './components/AccountSwitcher.js';
-import { MAX_MULTI_ACCOUNTS, type SavedAccountInfo } from '@shared/multi-account.js';
+import { MAX_MULTI_ACCOUNTS, type CompanionAccountInfo, type SavedAccountInfo } from '@shared/multi-account.js';
 import { isNative, getServerUrl, clearServerUrl } from './native.js';
 import { recordPerfRender } from './perf-render-debug.js';
 import { isExpandedMobileViewport, isMobileDevice, subscribeDeviceLayoutChange } from './mobile-device.js';
@@ -945,6 +972,8 @@ interface ServerInfo {
   createdAt: number;
   isOwner?: boolean;
   blockMyPrivateDevices?: boolean;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 interface SharedReturnServer {
@@ -1183,6 +1212,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const remoteDesktopConnectionManager = remoteDesktopConnectionManagerRef.current;
   /** Server ids this account actually owns, sourced only from /api/server. */
   const ownedServerIdsRef = useRef<Set<string>>(new Set());
+  const primaryServersRef = useRef<ServerInfo[]>([]);
+  const companionServersRef = useRef<ServerInfo[]>([]);
+  const companionServerIdsRef = useRef<Set<string>>(new Set());
+  const primarySharedEntriesRef = useRef<SharedEntrySummary[]>([]);
+  const companionSharedEntriesRef = useRef<SharedEntrySummary[]>([]);
+  const [companionAccounts, setCompanionAccounts] = useState<CompanionAccountInfo[]>([]);
+  const companionAccountsRef = useRef<CompanionAccountInfo[]>([]);
+  companionAccountsRef.current = companionAccounts;
+  const [companionMachines, setCompanionMachines] = useState<MachineListItem[]>([]);
+  const companionLoadSeqRef = useRef(0);
+  const primaryAccountBadgeRef = useRef<string | null>(null);
   /** Settled baseline of owned server IDs after initial sync; null until first inventory arrives. */
   const knownOwnedServerIdsRef = useRef<Set<string> | null>(null);
   const queuedNewDeviceIdsRef = useRef<Set<string>>(new Set());
@@ -1434,8 +1474,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // expired identity is discarded before asynchronous credential cleanup.
     setAuth(null);
     authRef.current = null;
+    clearCompanionAccountState();
     setRenameServerTarget(null);
+    primarySharedEntriesRef.current = [];
+    companionSharedEntriesRef.current = [];
     setSharedEntries([]);
+    primaryServersRef.current = [];
+    companionServersRef.current = [];
+    companionServerIdsRef.current = new Set();
+    setCompanionAccounts([]);
+    setCompanionMachines([]);
     setServers([]);
     ownedServerIdsRef.current = new Set();
     sharedNavigationServerIdsRef.current = new Set();
@@ -1681,7 +1729,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const revokedSharedTargetsForServer = useMemo(() => {
     const revokedSessionNames = new Set<string>();
     const revokedSubSessionIds = new Set<string>();
-    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId) || !sharedEntriesLoaded) {
+    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId) || !sharedEntriesLoaded) {
       return { revokedSessionNames, revokedSubSessionIds };
     }
     const currentById = new Map<string, SharedEntrySummary>();
@@ -2669,6 +2717,49 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, [selectedServerId, trans]);
 
+  const mergeSharedEntryList = useCallback((
+    primaryEntries: readonly SharedEntrySummary[],
+    companionEntries: readonly SharedEntrySummary[],
+  ): SharedEntrySummary[] => {
+    const hasCompanions = companionAccountsRef.current.length > 0;
+    const primaryBadge = hasCompanions ? primaryAccountBadgeRef.current : null;
+    const merged: SharedEntrySummary[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of primaryEntries) {
+      if (seenIds.has(entry.id)) continue;
+      seenIds.add(entry.id);
+      merged.push(primaryBadge ? { ...entry, accountBadge: primaryBadge } : entry);
+    }
+    for (const entry of companionEntries) {
+      if (seenIds.has(entry.id)) continue;
+      seenIds.add(entry.id);
+      merged.push(entry);
+    }
+    return merged;
+  }, []);
+
+  const rebuildMergedServers = useCallback((options?: { requestStartedAt?: number }) => {
+    const hasCompanions = companionAccountsRef.current.length > 0;
+    const primaryBadge = hasCompanions ? primaryAccountBadgeRef.current : null;
+    const primaryList = primaryServersRef.current.map((s) => (
+      primaryBadge ? { ...s, accountBadge: primaryBadge } : s
+    ));
+    const ownedSet = ownedServerIdsRef.current;
+    const seenIds = new Set(primaryList.map((s) => s.id));
+    const companionList: ServerInfo[] = [];
+    const ownerPairs: Array<[string, string]> = [];
+    for (const s of companionServersRef.current) {
+      if (ownedSet.has(s.id) || seenIds.has(s.id) || !s.accountUserId) continue;
+      seenIds.add(s.id);
+      companionList.push(s);
+      ownerPairs.push([s.id, s.accountUserId]);
+    }
+    companionServerIdsRef.current = new Set(companionList.map((s) => s.id));
+    setCompanionServerOwners(ownerPairs);
+    const mergedIncoming = companionList.length > 0 ? [...primaryList, ...companionList] : primaryList;
+    setServers((previous) => mergeServerNavigation(mergedIncoming, previous, sharedNavigationServerIdsRef.current, options));
+  }, []);
+
   const applyServerInventory = useCallback((incoming: ServerInfo[], options?: { requestStartedAt?: number }) => {
     // Authoritative ownership, kept apart from `servers` on purpose.
     // `handleOpenSharedEntry` merges the shared server into `servers` so the
@@ -2679,6 +2770,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // nowhere else.
     const nextOwnedIds = new Set(incoming.map((server) => server.id));
     ownedServerIdsRef.current = nextOwnedIds;
+    primaryServersRef.current = incoming;
 
     if (knownOwnedServerIdsRef.current === null) {
       // Establish initial baseline once per session/auth context — never prompt on boot or refresh.
@@ -2714,8 +2806,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       knownOwnedServerIdsRef.current = new Set(nextOwnedIds);
     }
 
-    setServers((previous) => mergeServerNavigation(incoming, previous, sharedNavigationServerIdsRef.current, options));
-  }, []);
+    rebuildMergedServers(options);
+  }, [rebuildMergedServers]);
 
   const serverLoadSeqRef = useRef(0);
   const serverLoadAppliedSeqRef = useRef(0);
@@ -2866,6 +2958,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setDeniedSharedEntryIds(new Set());
       setSelectedShareCoverageRole(null);
       setSharedEntries([]);
+      primarySharedEntriesRef.current = [];
+      companionSharedEntriesRef.current = [];
       setSharedEntriesError(null);
       setSharedEntriesLoaded(false);
       setSharedEntriesLoading(false);
@@ -2888,6 +2982,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setDeniedSharedEntryIds(new Set());
       setSelectedShareCoverageRole(null);
       setSharedEntries([]);
+      primarySharedEntriesRef.current = [];
+      companionSharedEntriesRef.current = [];
     }
     if (!options?.silent) {
       deniedSharedEntryIdsRef.current = new Set();
@@ -2931,19 +3027,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sharedEntriesSuccessSeqRef.current += 1;
         setSharedEntriesSuccessSeq(sharedEntriesSuccessSeqRef.current);
 
-        const activeIds = new Set(entries.filter((entry) => entry.status === 'active').map((entry) => entry.serverId));
+        primarySharedEntriesRef.current = entries;
+        const mergedEntries = mergeSharedEntryList(entries, companionSharedEntriesRef.current);
+        const activeIds = new Set(mergedEntries.filter((entry) => entry.status === 'active').map((entry) => entry.serverId));
         sharedNavigationServerIdsRef.current = activeIds;
-        for (const entry of entries) {
+        for (const entry of mergedEntries) {
           if (entry.status === 'active') {
             observedActiveSharedEntryIdsRef.current.add(entry.id);
             observedSharedEntriesByIdRef.current.set(entry.id, entry);
           }
         }
-        setSharedEntries(entries);
+        setSharedEntries(mergedEntries);
 
         // Build mapping of freshest known heartbeat per serverId from active grants
         const grantMap = new Map<string, SharedEntrySummary>();
-        for (const entry of entries) {
+        for (const entry of mergedEntries) {
           if (entry.status === 'active' && typeof entry.lastHeartbeatAt === 'number') {
             const cur = grantMap.get(entry.serverId);
             if (!cur || (typeof cur.lastHeartbeatAt === 'number' && entry.lastHeartbeatAt > cur.lastHeartbeatAt)) {
@@ -2954,7 +3052,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
         // Update visited shared server heartbeat snapshots so leaving them >60s does not falsely grey them out
         setServers((previous) => previous.map((server) => {
-          if (ownedServerIdsRef.current.has(server.id)) return server;
+          if (ownedServerIdsRef.current.has(server.id) || companionServerIdsRef.current.has(server.id)) return server;
           const grant = grantMap.get(server.id);
           if (!grant || typeof grant.lastHeartbeatAt !== 'number') return server;
           const grantObservedAt = grant.statusObservedAt ?? grant.lastHeartbeatAt;
@@ -2972,7 +3070,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             };
           }
           return server;
-        }).filter((server) => ownedServerIdsRef.current.has(server.id) || activeIds.has(server.id)));
+        }).filter((server) => ownedServerIdsRef.current.has(server.id) || companionServerIdsRef.current.has(server.id) || activeIds.has(server.id)));
       } catch (err) {
         if (!isCurrentGeneration()) return;
         // On network failure during refresh: preserve existing entries; do not clear to []
@@ -3244,7 +3342,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const mergedMainSessions = useMemo(
     () => mergeSharedServerSessions({
       serverId: selectedServerId,
-      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      isOwnedServer: Boolean(selectedServerId && (ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId))),
       activeTarget: selectedShareTarget,
       activeCoverageRole: selectedShareCoverageRole,
       sharedEntries,
@@ -4347,16 +4445,154 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
   const [accountSwitchError, setAccountSwitchError] = useState<string | null>(null);
 
+  const primaryAccountBadge = useMemo(() => {
+    if (companionAccounts.length === 0 || !auth) return null;
+    const activePrimary: SavedAccountInfo = savedAccounts.find((a) => a.isActive || a.userId === auth.userId) ?? {
+      userId: auth.userId,
+      username: username ?? null,
+      displayName: userDisplayName ?? null,
+      isActive: true,
+      enterprise: currentUserMe?.enterprise ?? null,
+    };
+    return (
+      resolveEnterpriseAccountBadge(enterprisePlugin, activePrimary, trans)
+      || activePrimary.displayName?.trim()
+      || activePrimary.username?.trim()
+      || trans('account.primaryBadge', { defaultValue: 'Primary' })
+    );
+  }, [auth, companionAccounts.length, currentUserMe, savedAccounts, trans, userDisplayName, username]);
+  primaryAccountBadgeRef.current = primaryAccountBadge;
+
+  const resolveCompanionAccountBadge = useCallback((account: CompanionAccountInfo): string => {
+    return (
+      resolveEnterpriseAccountBadge(enterprisePlugin, account, transRef.current)
+      || account.badgeLabel?.trim()
+      || account.displayName?.trim()
+      || account.username?.trim()
+      || account.userId
+    );
+  }, []);
+
+  const loadCompanionWorkspaces = useCallback(async (companionsList: CompanionAccountInfo[]) => {
+    const seq = ++companionLoadSeqRef.current;
+    const expectedUserId = authRef.current?.userId ?? null;
+    if (!expectedUserId || companionsList.length === 0) {
+      companionServersRef.current = [];
+      companionSharedEntriesRef.current = [];
+      companionServerIdsRef.current = new Set();
+      setCompanionMachines([]);
+      setCompanionServerOwners([]);
+      setCompanionControlledNodeOwners([]);
+      rebuildMergedServers();
+      const merged = mergeSharedEntryList(primarySharedEntriesRef.current, []);
+      sharedNavigationServerIdsRef.current = new Set(merged.filter((e) => e.status === 'active').map((e) => e.serverId));
+      setSharedEntries(merged);
+      return;
+    }
+
+    await fetchCompanionTokens(companionsList.map((c) => c.userId)).catch(() => null);
+    if (companionLoadSeqRef.current !== seq || authRef.current?.userId !== expectedUserId) return;
+
+    const settled = await Promise.allSettled(
+      companionsList.map(async (account) => {
+        const badge = resolveCompanionAccountBadge(account);
+        const [srvRes, machRes, shareRes] = await Promise.all([
+          apiFetch<{ servers: ServerInfo[] }>('/api/server', { accountUserId: account.userId }).catch(() => null),
+          listControllableMachines({ accountUserId: account.userId }).catch(() => null),
+          discoverSharedEntries({ accountUserId: account.userId }).catch(() => null),
+        ]);
+        return { account, badge, srvRes, machRes, shareRes };
+      }),
+    );
+
+    if (companionLoadSeqRef.current !== seq || authRef.current?.userId !== expectedUserId) return;
+
+    const nextServers: ServerInfo[] = [];
+    const nextMachines: MachineListItem[] = [];
+    const nextShares: SharedEntrySummary[] = [];
+    for (const outcome of settled) {
+      if (outcome.status !== 'fulfilled') continue;
+      const { account, badge, srvRes, machRes, shareRes } = outcome.value;
+      if (Array.isArray(srvRes?.servers)) {
+        for (const srv of srvRes.servers) {
+          nextServers.push({
+            ...srv,
+            accountUserId: account.userId,
+            accountBadge: badge,
+          });
+        }
+      }
+      if (Array.isArray(machRes)) {
+        for (const machine of machRes) {
+          nextMachines.push({
+            ...machine,
+            accountUserId: account.userId,
+            accountBadge: badge,
+          });
+        }
+      }
+      if (Array.isArray(shareRes)) {
+        for (const entry of shareRes) {
+          nextShares.push({
+            ...entry,
+            accountUserId: account.userId,
+            accountBadge: badge,
+          });
+        }
+      }
+    }
+
+    companionServersRef.current = nextServers;
+    companionSharedEntriesRef.current = nextShares;
+
+    const primaryMachineServerIds = new Set(peekMachinesSnapshot().machines.map((m) => m.serverId));
+    const machineOwnerPairs: Array<[string, string]> = [];
+    const dedupedCompanionMachines: MachineListItem[] = [];
+    const seenCompanionMachineIds = new Set<string>();
+    for (const machine of nextMachines) {
+      if (primaryMachineServerIds.has(machine.serverId) || seenCompanionMachineIds.has(machine.serverId)) continue;
+      seenCompanionMachineIds.add(machine.serverId);
+      dedupedCompanionMachines.push(machine);
+      if (machine.accountUserId) {
+        machineOwnerPairs.push([machine.serverId, machine.accountUserId]);
+      }
+    }
+    setCompanionControlledNodeOwners(machineOwnerPairs);
+    setCompanionMachines(dedupedCompanionMachines);
+
+    rebuildMergedServers();
+    const mergedShares = mergeSharedEntryList(primarySharedEntriesRef.current, nextShares);
+    sharedNavigationServerIdsRef.current = new Set(mergedShares.filter((e) => e.status === 'active').map((e) => e.serverId));
+    for (const entry of mergedShares) {
+      if (entry.status === 'active') {
+        observedActiveSharedEntryIdsRef.current.add(entry.id);
+        observedSharedEntriesByIdRef.current.set(entry.id, entry);
+      }
+    }
+    setSharedEntries(mergedShares);
+  }, [mergeSharedEntryList, rebuildMergedServers, resolveCompanionAccountBadge]);
+
   const refreshSavedAccounts = useCallback(async () => {
+    const activeUserId = authRef.current?.userId ?? null;
     if (isNative()) {
       const targetUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
       if (!targetUrl) {
         setSavedAccounts([]);
+        setCompanionAccounts([]);
         return;
       }
       const list = await listSavedAccounts(targetUrl).catch(() => [] as SavedAccountInfo[]);
       setSavedAccounts(list);
       setMaxSavedAccounts(MAX_MULTI_ACCOUNTS);
+      if (activeUserId) {
+        const remoteRes = await fetchAuthAccounts().catch(() => null);
+        const companions = Array.isArray(remoteRes?.companionAccounts)
+          ? remoteRes.companionAccounts.filter((c) => c.userId && c.userId !== activeUserId)
+          : [];
+        setCompanionAccounts(companions);
+      } else {
+        setCompanionAccounts([]);
+      }
       return;
     }
     try {
@@ -4367,10 +4603,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setMaxSavedAccounts(res.maxAccounts);
         }
       }
+      const companions = Array.isArray(res?.companionAccounts)
+        ? res.companionAccounts.filter((c) => c.userId && c.userId !== activeUserId)
+        : [];
+      setCompanionAccounts(companions);
     } catch {
       // Ignore network/mock failures on auxiliary account slot lookup
     }
   }, []);
+
+  useEffect(() => {
+    if (!auth) {
+      void loadCompanionWorkspaces([]);
+      return;
+    }
+    void loadCompanionWorkspaces(companionAccounts);
+  }, [auth, companionAccounts, loadCompanionWorkspaces]);
 
   useEffect(() => {
     setAddAccountMode(false);
@@ -5876,7 +6124,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const mergedSubSessions = useMemo(
     () => mergeSharedServerSubSessions({
       serverId: selectedServerId,
-      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      isOwnedServer: Boolean(selectedServerId && (ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId))),
       activeTarget: selectedShareTarget,
       sharedEntries,
       activeEntryRevoked: activeSharedEntryConfirmedRevoked,
@@ -5891,7 +6139,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const directSharedSubSessions = useMemo(
     () => getDirectSharedSubSessions({
       serverId: selectedServerId,
-      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      isOwnedServer: Boolean(selectedServerId && (ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId))),
       activeTarget: selectedShareTarget,
       sessions: visibleMainSessions,
       subSessions: mergedSubSessions,
@@ -5902,7 +6150,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!selectedServerId) return visibleSubSessions;
     const isRestricted = isActiveRestrictedSharedServer({
       serverId: selectedServerId,
-      isOwnedServer: ownedServerIdsRef.current.has(selectedServerId),
+      isOwnedServer: ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId),
       activeTarget: selectedShareTarget,
     });
     if (!isRestricted) {
@@ -6244,7 +6492,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const computeSharedSubSessionStates = useCallback((mode: 'connection' | 'navigation') => (
     buildSharedServerSubSessionStates({
       serverId: selectedServerId,
-      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      isOwnedServer: Boolean(selectedServerId && (ownedServerIdsRef.current.has(selectedServerId) || companionServerIdsRef.current.has(selectedServerId))),
       activeTarget: selectedShareTarget,
       activeCoverageRole: selectedShareCoverageRole,
       authorizedScopedSubIds: scopedAuthorizedSubIds,
@@ -6466,7 +6714,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpeningSharedEntryId(entry.id);
     setSharedEntriesError(null);
     try {
-      const opened = await openSharedEntry(entry.target, { signal: abortController.signal });
+      const opened = await openSharedEntry(entry.target, {
+        signal: abortController.signal,
+        ...(entry.accountUserId ? { accountUserId: entry.accountUserId } : {}),
+      });
       if (openGeneration !== sharedOpenGenerationRef.current) return 'superseded';
       const openedHeartbeat = typeof opened.server.lastHeartbeatAt === 'number'
         && Number.isFinite(opened.server.lastHeartbeatAt)
@@ -6485,6 +6736,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         lastHeartbeatAt: openedHeartbeat,
         statusObservedAt: openedObservedAt,
         createdAt: Date.now(),
+        ...(entry.accountUserId ? { accountUserId: entry.accountUserId } : {}),
+        ...(entry.accountBadge ? { accountBadge: entry.accountBadge } : {}),
       };
       const mappedSessions: SessionInfo[] = opened.sessions.map((session) => {
         const parsed = parseMainSessionName(session.sessionName);
@@ -7739,6 +7992,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Provider status (hoisted to app level so it's always listening — dialogs mount later)
   const { isProviderConnected, getRemoteSessions, refreshSessions } = useProviderStatus(wsRef.current);
 
+  const selectedServerAccountUserId = useMemo(() => {
+    if (!selectedServerId) return null;
+    if (selectedShareTarget) {
+      const matchedShare = sharedEntries.find((entry) => (
+        (selectedSharedEntryId && entry.id === selectedSharedEntryId)
+        || (entry.serverId === selectedServerId && shareTargetsEqual(entry.target, selectedShareTarget))
+      ));
+      if (matchedShare?.accountUserId) return matchedShare.accountUserId;
+    }
+    const matchedServer = servers.find((server) => server.id === selectedServerId);
+    return matchedServer?.accountUserId ?? null;
+  }, [selectedServerId, selectedShareTarget, selectedSharedEntryId, servers, sharedEntries]);
+
   // Set up WebSocket only when a server is selected
   useEffect(() => {
     if (!auth || !selectedServerId || sharedHashRestorePending) return;
@@ -7750,7 +8016,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const isStaleSocket = () => (
       effectDisposed || wsRef.current !== ws || selectedServerIdRef.current !== targetServerId
     );
-    const ws = new WsClient(auth.baseUrl, targetServerId, { shareTarget: selectedShareTarget });
+    const ws = new WsClient(auth.baseUrl, targetServerId, {
+      shareTarget: selectedShareTarget,
+      accountUserId: selectedServerAccountUserId,
+    });
     wsRef.current = ws;
     let hasOpenedMainSocket = false;
     // Test-only, opt-in via an explicit query param: lets the identity-over-lease
@@ -9441,7 +9710,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       for (const timer of resubscribeTimersRef.current) clearTimeout(timer);
       resubscribeTimersRef.current.clear();
     };
-  }, [auth, selectedServerId, selectedShareTarget, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
+  }, [auth, selectedServerId, selectedShareTarget, selectedServerAccountUserId, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
 
   // Subscribe to terminal streams for process-backed sessions when connected.
   // Transport/SDK sessions have no PTY stream; their timeline updates are
@@ -9807,8 +10076,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    clearCompanionAccountState();
     setRenameServerTarget(null);
+    primarySharedEntriesRef.current = [];
+    companionSharedEntriesRef.current = [];
     setSharedEntries([]);
+    primaryServersRef.current = [];
+    companionServersRef.current = [];
+    companionServerIdsRef.current = new Set();
+    setCompanionAccounts([]);
+    setCompanionMachines([]);
     setServers([]);
     setServersLoaded(false);
     setServersSynced(false);
@@ -13602,6 +13879,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           </span>
         )}
         <span class="server-item-name">{s.name}</span>
+        {s.accountBadge && (
+          <span class="account-origin-badge" data-testid={`mobile-server-account-badge-${s.id}`}>
+            {s.accountBadge}
+          </span>
+        )}
         {inDrawer && (s.isSharedIn ? (
           <SharedStateIndicator variant="shared-in" iconOnly />
         ) : (
@@ -15308,6 +15590,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             initialTab={controlledNodesInitialTab}
             initialTabNonce={controlledNodesTabNonce}
             remoteDesktopManager={remoteDesktopConnectionManager}
+            companionMachines={companionMachines}
+            primaryAccountBadge={primaryAccountBadge}
+            onRefreshCompanionMachines={() => loadCompanionWorkspaces(companionAccountsRef.current)}
           />
         </FloatingPanel>
       )}
@@ -15341,6 +15626,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onQuoteDoc={handleQuoteCloudDoc}
             mainChat={cloudDocsMainChatContext}
             onRemoteDesktopClick={handleOpenRemoteDesktopRef}
+            companionAccounts={companionAccounts}
+            primaryAccount={auth && primaryAccountBadge ? { userId: auth.userId, badge: primaryAccountBadge } : null}
           />
         </FloatingPanel>
       )}

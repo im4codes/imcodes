@@ -24,6 +24,8 @@ export interface UnifiedServerItem extends ServerOrderEntry {
   server?: OnlineServerInfo;
   online: boolean;
   presence: SharedPresenceState;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 export interface ServerPresenceObservation {
@@ -184,7 +186,8 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
   // 2. Existing servers in inventory
   for (const server of servers) {
     const isOwned = ownedServerIds.has(server.id);
-    if (isOwned) {
+    const isCompanionOwned = !isOwned && Boolean(server.accountUserId);
+    if (isOwned || isCompanionOwned) {
       seenServerIds.add(server.id);
       const presence = classifyServerPresence(server, now);
       unifiedItems.push({
@@ -201,6 +204,8 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
         server,
         presence,
         online: presence === 'online',
+        ...(server.accountUserId ? { accountUserId: server.accountUserId } : {}),
+        ...(server.accountBadge ? { accountBadge: server.accountBadge } : {}),
       });
     } else {
       // Non-owned server in inventory: only project if an active grant exists,
@@ -232,6 +237,8 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
           },
           presence,
           online: presence === 'online',
+          ...(grant.accountUserId ? { accountUserId: grant.accountUserId } : {}),
+          ...(grant.accountBadge ? { accountBadge: grant.accountBadge } : {}),
         });
       }
     }
@@ -258,6 +265,8 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
       sharedEntry: grant,
       presence,
       online: presence === 'online',
+      ...(grant.accountUserId ? { accountUserId: grant.accountUserId } : {}),
+      ...(grant.accountBadge ? { accountBadge: grant.accountBadge } : {}),
     });
   }
 

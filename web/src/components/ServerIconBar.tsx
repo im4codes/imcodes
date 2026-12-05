@@ -19,6 +19,8 @@ interface ServerInfo {
   createdAt?: number;
   isSharedIn?: boolean;
   sharedEntry?: SharedEntrySummary;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 interface Props {
@@ -140,6 +142,15 @@ export function ServerIconBar({
         )}
         {!isSharedIn && pushEnabledServerIds && (
           <PushStatusBadge enabled={pushEnabledServerIds.has(server.id)} />
+        )}
+        {server.accountBadge && (
+          <span
+            class="server-icon-account-badge"
+            data-testid={`server-icon-account-badge-${server.id}`}
+            title={server.accountBadge}
+          >
+            {server.accountBadge}
+          </span>
         )}
         <span
           class={`server-icon-dot server-icon-dot-${presence}`}

@@ -119,6 +119,8 @@ export interface ServerInfo {
   name: string;
   online: boolean;
   lastSeen?: number;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 export type { TerminalDiff } from '../../src/shared/transport/terminal.js';

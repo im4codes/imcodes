@@ -1825,7 +1825,9 @@
     "saved_accounts_signin": "此服务器已保存的账号",
     "switch_error_disabled": "该账号已被禁用或需要先修改密码。",
     "switch_error_expired": "该账号登录凭证已过期，请重新登录。",
-    "switch_error_generic": "切换账号失败，请重试。"
+    "switch_error_generic": "切换账号失败，请重试。",
+    "primaryBadge": "主账号",
+    "switchView": "切换账号视图"
   },
   "voice": {
     "listening": "正在聆听...",
@@ -4544,6 +4546,7 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "install_primary_hint": "新安装的受控设备将绑定至当前主账号（{{account}}）。",
     "verification": {
       "title": "授权验证设备",
       "scope": "授权范围",

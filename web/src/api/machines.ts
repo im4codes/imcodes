@@ -142,6 +142,8 @@ export interface MachineListItem {
    */
   teamIds?: string[];
   teamNames?: string[];
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 /** Identifies one downloadable artifact in the canonical OS+arch matrix. */
@@ -478,8 +480,12 @@ function extractMachineList(res: unknown): MachineListItem[] {
  * swallow errors — the send path relies on distinguishing "loaded (empty)" from
  * "load failed" before attaching a marker resolution (fail-closed).
  */
-export async function listControllableMachines(): Promise<MachineListItem[]> {
-  const res = await apiFetch<unknown>(MACHINE_API_PATH);
+export async function listControllableMachines(
+  options?: { accountUserId?: string | null },
+): Promise<MachineListItem[]> {
+  const res = await apiFetch<unknown>(MACHINE_API_PATH, {
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+  });
   return extractMachineList(res);
 }
 

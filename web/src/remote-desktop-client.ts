@@ -52,7 +52,12 @@ import {
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { PendingWebRtcCandidates, toWebRtcIceServers } from '@shared/webrtc-connectivity.js';
 import type { RemoteDesktopBootstrapProof } from '@shared/remote-desktop-access.js';
-import { apiFetch, getApiBaseUrl } from './api.js';
+import {
+  apiFetch,
+  getApiBaseUrl,
+  getControlledNodeAccountUserId,
+  getServerAccountUserId,
+} from './api.js';
 import {
   REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT,
   recordRemoteDesktopBrowserDiagnostic,
@@ -270,10 +275,12 @@ function defaultGuestSocketUrl(serverId: string): string {
 }
 
 async function defaultFetchTicket(serverId: string, signal: AbortSignal): Promise<string> {
+  const accountUserId = getControlledNodeAccountUserId(serverId) ?? getServerAccountUserId(serverId);
   const result = await apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
     method: 'POST',
     body: JSON.stringify({ serverId }),
     signal,
+    ...(accountUserId ? { accountUserId } : {}),
   });
   if (!result || typeof result.ticket !== 'string' || result.ticket.length === 0) {
     throw new Error('remote_desktop_invalid_ticket');

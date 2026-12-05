@@ -1825,7 +1825,9 @@
     "saved_accounts_signin": "Saved accounts on this server",
     "switch_error_disabled": "Account is disabled or requires password change.",
     "switch_error_expired": "Saved session expired. Please sign in again.",
-    "switch_error_generic": "Failed to switch account. Please try again."
+    "switch_error_generic": "Failed to switch account. Please try again.",
+    "primaryBadge": "Primary",
+    "switchView": "Switch account view"
   },
   "voice": {
     "listening": "Listening...",
@@ -4544,6 +4546,7 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "install_primary_hint": "New installations bind to the current primary account ({{account}}).",
     "verification": {
       "title": "Verification machines",
       "scope": "Authorization scope",

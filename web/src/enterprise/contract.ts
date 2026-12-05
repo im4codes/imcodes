@@ -1,5 +1,6 @@
 import type { ComponentType } from 'preact';
 import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
+import type { CompanionAccountInfo, SavedAccountInfo } from '@shared/multi-account.js';
 
 export interface I18nRegistryLike {
   addResourceBundle(
@@ -30,7 +31,25 @@ export interface EnterpriseWebPlugin {
   readonly panelLabelKey?: string;
   registerI18n?: (i18n: I18nRegistryLike) => void;
   canAccessPanel?: (me: ClientUserMeResponse | null) => boolean;
+  resolveAccountBadge?: (
+    account: SavedAccountInfo | CompanionAccountInfo,
+    trans: (key: string, options?: { defaultValue?: string }) => string,
+  ) => string | null;
   EnterpriseConsole?: ComponentType<EnterpriseConsoleProps>;
+}
+
+export function resolveEnterpriseAccountBadge(
+  plugin: Pick<EnterpriseWebPlugin, 'resolveAccountBadge'>,
+  account: SavedAccountInfo | CompanionAccountInfo,
+  trans: (key: string, options?: { defaultValue?: string }) => string,
+): string | null {
+  const fromPlugin = plugin.resolveAccountBadge?.(account, trans)?.trim();
+  if (fromPlugin) return fromPlugin;
+  if ('badgeLabel' in account && typeof account.badgeLabel === 'string' && account.badgeLabel.trim()) {
+    return account.badgeLabel.trim();
+  }
+  const entName = account.enterprise?.enterpriseName?.trim();
+  return entName || null;
 }
 
 export function resolveEnterprisePanelLabel(

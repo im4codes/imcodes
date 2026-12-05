@@ -200,6 +200,9 @@ export interface ControlledNodesPanelProps {
   initialTab?: ControlledNodesInitialTab;
   initialTabNonce?: number;
   remoteDesktopManager?: RemoteDesktopConnectionManager;
+  companionMachines?: MachineListItem[];
+  primaryAccountBadge?: string | null;
+  onRefreshCompanionMachines?: () => Promise<void> | void;
 }
 
 const CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH = 640;
@@ -215,9 +218,33 @@ export function ControlledNodesPanel({
   initialTab,
   initialTabNonce,
   remoteDesktopManager,
+  companionMachines,
+  primaryAccountBadge,
+  onRefreshCompanionMachines,
 }: ControlledNodesPanelProps) {
   const { t, i18n } = useTranslation();
-  const { machines, loaded, loading, error, refetch } = useMachines();
+  const { machines: rawMachines, loaded, loading, error, refetch } = useMachines();
+  const machines = useMemo<MachineListItem[]>(() => {
+    if (!companionMachines || companionMachines.length === 0) return rawMachines;
+    const seenServerIds = new Set<string>();
+    const seenNodeIds = new Set<string>();
+    const out: MachineListItem[] = rawMachines.map((m) => {
+      seenServerIds.add(m.serverId);
+      if (m.nodeId) seenNodeIds.add(m.nodeId);
+      if (!primaryAccountBadge || m.accountBadge) return m;
+      return { ...m, accountBadge: primaryAccountBadge };
+    });
+    for (const m of companionMachines) {
+      if (seenServerIds.has(m.serverId)) continue;
+      if (m.nodeId && seenNodeIds.has(m.nodeId)) continue;
+      seenServerIds.add(m.serverId);
+      if (m.nodeId) seenNodeIds.add(m.nodeId);
+      out.push(m);
+    }
+    return out;
+  }, [rawMachines, companionMachines, primaryAccountBadge]);
+  const onRefreshCompanionMachinesRef = useRef(onRefreshCompanionMachines);
+  onRefreshCompanionMachinesRef.current = onRefreshCompanionMachines;
   const [savedRemoteDevices, setSavedRemoteDevices] = useState<SavedRemoteDesktopDevice[]>([]);
   const savedRemoteDesktopApi = useMemo(() => createRemoteDesktopAccessApi(), []);
 
@@ -647,7 +674,10 @@ export function ControlledNodesPanel({
 
   const refreshPresence = useCallback(async (): Promise<void> => {
     try {
-      await refetch();
+      await Promise.all([
+        refetch(),
+        Promise.resolve(onRefreshCompanionMachinesRef.current?.()).catch(() => undefined),
+      ]);
       if (presenceMountedRef.current) setPresenceRefreshFailed(false);
     } catch {
       // Keep the last known machine list visible and contain the rejection at
@@ -1682,6 +1712,11 @@ export function ControlledNodesPanel({
                   ) : (
                     <span class="controlled-nodes-machine-name">{m.displayName}</span>
                   )}
+                  {m.accountBadge && (
+                    <span class="account-origin-badge" data-testid={`controlled-node-account-badge-${m.serverId}`}>
+                      {m.accountBadge}
+                    </span>
+                  )}
                   <span class={`controlled-nodes-status ${m.online ? 'online' : isUpgradingRestart ? 'upgrading' : 'offline'}`}>
                     <i aria-hidden="true" />
                     {m.online ? t('controlled_nodes.online') : isUpgradingRestart ? t('controlled_nodes.status_upgrading') : t('controlled_nodes.offline')}
@@ -1880,6 +1915,11 @@ export function ControlledNodesPanel({
         <div class="controlled-nodes-section-heading">
           <h3>{t('controlled_nodes.add_title')}</h3>
         </div>
+        {companionMachines && companionMachines.length > 0 && primaryAccountBadge && (
+          <p class="controlled-nodes-muted controlled-nodes-install-account-hint" data-testid="controlled-nodes-install-account-hint">
+            {t('controlled_nodes.install_primary_hint', { account: primaryAccountBadge })}
+          </p>
+        )}
         {manageableGroups.length > 0 && (
           <div class="controlled-nodes-auto-group">
             <label class="controlled-nodes-auto-group-label" for="controlled-nodes-auto-group-select">

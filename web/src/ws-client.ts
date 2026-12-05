@@ -4,7 +4,7 @@
  */
 import type { TerminalDiff } from './types.js';
 import type { TransportPendingMessageEntry } from './transport-queue.js';
-import { apiFetch, ApiError } from './api.js';
+import { apiFetch, ApiError, getServerAccountUserId } from './api.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
 import { DAEMON_LIVENESS_MSG, DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
@@ -580,6 +580,7 @@ export class WsClient {
   private baseUrl: string;
   private serverId: string;
   private shareTarget: ShareTarget | null;
+  private accountUserId: string | null = null;
   private shareCoverageSnapshot: ShareAuthorizationSnapshot | null = null;
   private _connected = false;
   /**
@@ -734,10 +735,21 @@ export class WsClient {
    *  that reflow to every subscriber as raw PTY bytes. */
   private lastSentResize = new Map<string, string>();
 
-  constructor(baseUrl: string, serverId: string, options: { shareTarget?: ShareTarget | null } = {}) {
+  constructor(
+    baseUrl: string,
+    serverId: string,
+    options: { shareTarget?: ShareTarget | null; accountUserId?: string | null } = {},
+  ) {
     this.baseUrl = baseUrl;
     this.serverId = serverId;
     this.shareTarget = options.shareTarget ?? null;
+    this.accountUserId = typeof options.accountUserId === 'string'
+      ? (options.accountUserId.trim() || null)
+      : null;
+  }
+
+  getAccountUserId(): string | null {
+    return this.accountUserId ?? getServerAccountUserId(this.serverId);
   }
 
   get connected(): boolean {
@@ -2468,17 +2480,20 @@ export class WsClient {
         }, WS_TICKET_TIMEOUT_MS);
         this.wsTicketTimer = ticketTimer;
       });
+      const ticketAccountUserId = this.getAccountUserId();
       const data = await Promise.race<{ ticket: string; claims?: ShareScopedTicketClaims }>([
         this.shareTarget
           ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ target: this.shareTarget }),
             signal: ticketAbort.signal,
+            ...(ticketAccountUserId ? { accountUserId: ticketAccountUserId } : {}),
           })
           : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ serverId: this.serverId }),
             signal: ticketAbort.signal,
+            ...(ticketAccountUserId ? { accountUserId: ticketAccountUserId } : {}),
           }),
         ticketTimeout,
       ]);

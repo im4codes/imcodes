@@ -6,9 +6,37 @@
  * (a deny-list of ticket names drifted: a participant's machine-authority token, which the owner's daemon sees, was accepted as the
  * participant's login and could mint a permanent API key).
  */
-import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
+import {
+  ACCOUNT_SESSION_JWT_TYPE,
+  COMPANION_ACCOUNT_SESSION_JWT_TYPE,
+} from '../../../shared/auth-token-types.js';
+import type { CompanionAccountSource } from '../../../shared/multi-account.js';
+
+export interface CompanionAccountSessionJwtPayload extends Record<string, unknown> {
+  sub: string;
+  parentSub: string;
+  type: typeof COMPANION_ACCOUNT_SESSION_JWT_TYPE;
+  source: CompanionAccountSource;
+  slotFamilyHash?: string;
+  iat?: number;
+  parentIat?: number;
+}
 
 export function isAccountSessionJwt(payload: Record<string, unknown> | null | undefined): payload is Record<string, unknown> & { sub: string } {
   if (!payload || typeof payload.sub !== 'string' || !payload.sub) return false;
   return payload.type === undefined || payload.type === ACCOUNT_SESSION_JWT_TYPE;
+}
+
+export function isCompanionAccountSessionJwt(
+  payload: Record<string, unknown> | null | undefined,
+): payload is CompanionAccountSessionJwtPayload {
+  if (!payload || payload.type !== COMPANION_ACCOUNT_SESSION_JWT_TYPE) return false;
+  if (typeof payload.sub !== 'string' || !payload.sub) return false;
+  if (typeof payload.parentSub !== 'string' || !payload.parentSub) return false;
+  if (payload.sub === payload.parentSub) return false;
+  if (payload.source !== 'slot' && payload.source !== 'plugin') return false;
+  if (payload.source === 'slot' && (typeof payload.slotFamilyHash !== 'string' || !payload.slotFamilyHash)) {
+    return false;
+  }
+  return true;
 }

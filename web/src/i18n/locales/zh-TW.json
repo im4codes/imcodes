@@ -1825,7 +1825,9 @@
     "saved_accounts_signin": "此伺服器已儲存的帳號",
     "switch_error_disabled": "該帳號已被停用或需要先變更密碼。",
     "switch_error_expired": "該帳號登入憑證已過期，請重新登入。",
-    "switch_error_generic": "切換帳號失敗，請重試。"
+    "switch_error_generic": "切換帳號失敗，請重試。",
+    "primaryBadge": "主帳號",
+    "switchView": "切換帳號檢視"
   },
   "voice": {
     "listening": "正在聆聽...",
@@ -4544,6 +4546,7 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "install_primary_hint": "新安裝的受控裝置將綁定至目前主帳號（{{account}}）。",
     "verification": {
       "title": "授權驗證裝置",
       "scope": "授權範圍",

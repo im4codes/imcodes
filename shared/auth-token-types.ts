@@ -1,2 +1,8 @@
 /** `type` claim of the web login JWT (older login tokens carry no `type` at all). */
 export const ACCOUNT_SESSION_JWT_TYPE = 'web';
+
+/** `type` claim of a short-lived companion-account access JWT minted from an active interactive session. */
+export const COMPANION_ACCOUNT_SESSION_JWT_TYPE = 'companion_account_session';
+
+/** Lifetime of a minted companion-account access JWT (seconds). */
+export const COMPANION_ACCOUNT_TOKEN_TTL_SECONDS = 5 * 60;

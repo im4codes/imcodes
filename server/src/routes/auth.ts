@@ -43,7 +43,16 @@ import {
 } from './account-slots.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
-import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
+import {
+  ACCOUNT_SESSION_JWT_TYPE,
+  COMPANION_ACCOUNT_SESSION_JWT_TYPE,
+  COMPANION_ACCOUNT_TOKEN_TTL_SECONDS,
+} from '../../../shared/auth-token-types.js';
+import type {
+  CompanionAccountInfo,
+  CompanionAccountSource,
+  CompanionTokenEntry,
+} from '../../../shared/multi-account.js';
 import { validatePasswordComplexity, USERNAME_REGEX } from '../../../shared/password-rules.js';
 import { EMAIL_AUTH_PURPOSE } from '../../../shared/email-auth.js';
 import { EmailServiceError } from '../services/email.js';
@@ -1971,12 +1980,47 @@ authRoutes.post('/logout', async (c) => {
   return c.json({ ok: true, remainingAccounts: remaining.length });
 });
 
+async function resolveActiveSlotFamily(
+  db: Database,
+  slot: AccountCookieSlot,
+  now: number,
+): Promise<{ active: boolean; familyId: string | null; rotated: boolean }> {
+  const rt = await db.queryOne<{
+    user_id: string;
+    family_id?: string | null;
+    used_at?: number | null;
+    expires_at?: number;
+  }>(
+    'SELECT user_id, family_id, used_at, expires_at FROM refresh_tokens WHERE token_hash = $1',
+    [sha256Hex(slot.t)],
+  );
+  const isDocCollab = typeof rt?.family_id === 'string' && rt.family_id.startsWith('doc_collab:');
+  if (!rt || rt.user_id !== slot.u || isDocCollab) {
+    return { active: false, familyId: null, rotated: false };
+  }
+  if (rt.used_at === null && (rt.expires_at ?? 0) > now) {
+    return { active: true, familyId: rt.family_id ?? null, rotated: false };
+  }
+  if (rt.used_at !== null && rt.family_id) {
+    const successor = await db.queryOne<{ id: string }>(
+      'SELECT id FROM refresh_tokens WHERE family_id = $1 AND user_id = $2 AND used_at IS NULL AND expires_at > $3 LIMIT 1',
+      [rt.family_id, slot.u, now],
+    );
+    if (successor) {
+      return { active: true, familyId: rt.family_id, rotated: true };
+    }
+  }
+  return { active: false, familyId: null, rotated: false };
+}
+
 // GET /api/auth/accounts — list signed-in accounts on this browser (never exposes refresh tokens)
 authRoutes.get('/accounts', async (c) => {
   const db = c.env.DB;
   const isSecure = isSecureCookieRequest(c);
   const activeRes = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
-  const activeUserId = activeRes.auth && !activeRes.auth.serverId ? activeRes.auth.userId : null;
+  const activeUserId = activeRes.auth && !activeRes.auth.serverId && !activeRes.auth.companionParentUserId
+    ? activeRes.auth.userId
+    : null;
   const rawAccountsCookie = getCookie(c, COOKIE_ACCOUNTS);
   let slots = parseAccountSlotsCookie(rawAccountsCookie);
   const now = Date.now();
@@ -2009,33 +2053,9 @@ authRoutes.get('/accounts', async (c) => {
   }> = [];
 
   for (const slot of slots) {
-    const rt = await db.queryOne<{
-      user_id: string;
-      family_id?: string | null;
-      used_at?: number | null;
-      expires_at?: number;
-    }>(
-      'SELECT user_id, family_id, used_at, expires_at FROM refresh_tokens WHERE token_hash = $1',
-      [sha256Hex(slot.t)],
-    );
-    const isDocCollab = typeof rt?.family_id === 'string' && rt.family_id.startsWith('doc_collab:');
-    if (!rt || rt.user_id !== slot.u || isDocCollab) {
-      continue;
-    }
-
-    let slotTokenStillActive = rt.used_at === null && (rt.expires_at ?? 0) > now;
-    if (!slotTokenStillActive && rt.used_at !== null && rt.family_id) {
-      const successor = await db.queryOne<{ id: string }>(
-        'SELECT id FROM refresh_tokens WHERE family_id = $1 AND user_id = $2 AND used_at IS NULL AND expires_at > $3 LIMIT 1',
-        [rt.family_id, slot.u, now],
-      );
-      if (successor) {
-        // Concurrent /refresh or /switch-account just rotated this browser family; do not clobber rcc_accounts.
-        slotTokenStillActive = true;
-        sawConcurrentRotation = true;
-      }
-    }
-    if (!slotTokenStillActive) {
+    const slotState = await resolveActiveSlotFamily(db, slot, now);
+    if (slotState.rotated) sawConcurrentRotation = true;
+    if (!slotState.active) {
       continue;
     }
 
@@ -2068,7 +2088,159 @@ authRoutes.get('/accounts', async (c) => {
     });
   }
 
-  return c.json({ accounts, maxAccounts: MAX_ACCOUNT_SLOTS });
+  const companionAccounts: CompanionAccountInfo[] = [];
+  const companionByUserId = new Map<string, CompanionAccountInfo>();
+  if (activeUserId) {
+    for (const account of accounts) {
+      if (account.userId === activeUserId) continue;
+      const entry: CompanionAccountInfo = {
+        userId: account.userId,
+        username: account.username,
+        displayName: account.displayName,
+        source: 'slot',
+        ...(account.enterprise ? { enterprise: account.enterprise } : {}),
+      };
+      companionByUserId.set(account.userId, entry);
+      companionAccounts.push(entry);
+    }
+
+    if (plugin?.resolveCompanionAccounts) {
+      const pluginCompanions = await plugin.resolveCompanionAccounts(db, activeUserId).catch(() => []);
+      for (const candidate of pluginCompanions) {
+        if (!candidate || typeof candidate.userId !== 'string' || !candidate.userId || candidate.userId === activeUserId) {
+          continue;
+        }
+        const user = await getUserById(db, candidate.userId);
+        if (!user || !isUserStatusActive(user.status) || user.password_must_change) {
+          continue;
+        }
+        const existing = companionByUserId.get(candidate.userId);
+        if (existing) {
+          if (candidate.kind && !existing.kind) existing.kind = candidate.kind;
+          if (candidate.badgeLabel && !existing.badgeLabel) existing.badgeLabel = candidate.badgeLabel;
+          if (candidate.enterprise && !existing.enterprise) existing.enterprise = candidate.enterprise;
+          continue;
+        }
+        const enterprise = candidate.enterprise !== undefined
+          ? candidate.enterprise
+          : (plugin.getUserEnterpriseInfo ? await plugin.getUserEnterpriseInfo(db, candidate.userId) : null);
+        const entry: CompanionAccountInfo = {
+          userId: user.id,
+          username: user.username ?? candidate.username ?? null,
+          displayName: user.display_name ?? candidate.displayName ?? null,
+          source: 'plugin',
+          ...(candidate.kind ? { kind: candidate.kind } : {}),
+          ...(candidate.badgeLabel ? { badgeLabel: candidate.badgeLabel } : {}),
+          ...(enterprise ? { enterprise } : {}),
+        };
+        companionByUserId.set(user.id, entry);
+        companionAccounts.push(entry);
+      }
+    }
+  }
+
+  return c.json({ accounts, companionAccounts, maxAccounts: MAX_ACCOUNT_SLOTS });
+});
+
+const companionTokensSchema = z.object({
+  targetUserIds: z.array(z.string().min(1).max(128)).max(20).optional(),
+}).optional();
+
+// POST /api/auth/companion-tokens — mint short-lived companion-account Bearer JWTs without mutating primary cookies
+authRoutes.post('/companion-tokens', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+  if (c.get('companionParentUserId' as never)) {
+    return c.json({ error: 'forbidden', reason: 'companion_token_chaining_denied' }, 403);
+  }
+  const primaryUserId = c.get('userId' as never) as string;
+  const parentIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
+  const db = c.env.DB;
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = companionTokensSchema.safeParse(rawBody === null ? undefined : rawBody);
+  if (!parsed.success) {
+    return c.json({ error: AUTH_ERROR_CODES.INVALID_BODY }, 400);
+  }
+
+  const now = Date.now();
+  const hasAuthHeader = Boolean(c.req.header('Authorization')?.trim());
+  const csrfCookie = getCookie(c, COOKIE_CSRF);
+  const csrfHeader = c.req.header(HEADER_CSRF);
+  const canReadCookieSlots = !hasAuthHeader || (Boolean(csrfCookie) && csrfCookie === csrfHeader);
+  const slots = canReadCookieSlots ? parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS)) : [];
+  const slotByUserId = new Map<string, AccountCookieSlot>();
+  for (const slot of slots) {
+    if (slot.u !== primaryUserId) slotByUserId.set(slot.u, slot);
+  }
+
+  let candidateIds: string[];
+  const explicitTargets = parsed.data?.targetUserIds;
+  if (explicitTargets && explicitTargets.length > 0) {
+    candidateIds = [...new Set(explicitTargets)];
+  } else {
+    const discovered = new Set<string>(slotByUserId.keys());
+    if (plugin?.resolveCompanionAccounts) {
+      const entries = await plugin.resolveCompanionAccounts(db, primaryUserId).catch(() => []);
+      for (const entry of entries) {
+        if (entry?.userId && entry.userId !== primaryUserId) discovered.add(entry.userId);
+      }
+    }
+    candidateIds = [...discovered];
+  }
+
+  const tokens: Record<string, CompanionTokenEntry> = {};
+  for (const targetUserId of candidateIds) {
+    if (!targetUserId || targetUserId === primaryUserId) continue;
+    const targetAccess = await loadUserAccess(db, targetUserId);
+    if (!targetAccess || !isUserStatusActive(targetAccess.status) || targetAccess.passwordMustChange) {
+      continue;
+    }
+
+    let source: CompanionAccountSource | null = null;
+    let slotFamilyHash: string | undefined;
+    const slot = slotByUserId.get(targetUserId);
+    if (slot) {
+      const slotState = await resolveActiveSlotFamily(db, slot, now);
+      if (slotState.active && slotState.familyId) {
+        source = 'slot';
+        slotFamilyHash = sha256Hex(slotState.familyId);
+      }
+    }
+    if (!source && plugin?.canActAsCompanionAccount) {
+      const allowed = await plugin.canActAsCompanionAccount(db, primaryUserId, targetUserId, now).catch(() => false);
+      if (allowed) source = 'plugin';
+    }
+    if (!source) continue;
+
+    const validAfter = targetAccess.sessionsValidAfter;
+    const iat = alignedSessionIssuedAt(validAfter, now);
+    const expiresAt = now + COMPANION_ACCOUNT_TOKEN_TTL_SECONDS * 1000;
+    const token = signJwt(
+      {
+        sub: targetUserId,
+        parentSub: primaryUserId,
+        type: COMPANION_ACCOUNT_SESSION_JWT_TYPE,
+        source,
+        ...(slotFamilyHash ? { slotFamilyHash } : {}),
+        jti: randomHex(16),
+        iat,
+        ...(typeof parentIssuedAt === 'number' ? { parentIat: parentIssuedAt } : {}),
+      },
+      c.env.JWT_SIGNING_KEY,
+      COMPANION_ACCOUNT_TOKEN_TTL_SECONDS,
+    );
+    tokens[targetUserId] = { userId: targetUserId, token, expiresAt, source };
+  }
+
+  if (explicitTargets && explicitTargets.length > 0 && Object.keys(tokens).length === 0) {
+    return c.json({ error: 'forbidden' }, 403);
+  }
+
+  const ip = c.get('clientIp' as never) as string ?? 'unknown';
+  if (Object.keys(tokens).length > 0) {
+    await logAuthAudit(c, { userId: primaryUserId, action: 'auth.companion_tokens', ip, details: { targetUserIds: Object.keys(tokens) } }, db);
+  }
+  c.header('Cache-Control', 'no-store');
+  return c.json({ tokens });
 });
 
 const switchAccountSchema = z.object({

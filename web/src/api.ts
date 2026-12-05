@@ -59,7 +59,12 @@ import {
  */
 
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
-import type { AccountsListResponse, SwitchAccountResponse } from '@shared/multi-account.js';
+import type {
+  AccountsListResponse,
+  CompanionTokenEntry,
+  CompanionTokensResponse,
+  SwitchAccountResponse,
+} from '@shared/multi-account.js';
 import {
   CLIENT_CAPABILITIES_HEADER,
   CLIENT_TIMEZONE_HEADER,
@@ -227,11 +232,139 @@ export async function withTemporaryApiKey<T>(key: string, fn: () => Promise<T>):
     _apiKey = previous;
   }
 }
+const _companionTokens = new Map<string, { token: string; expiresAt: number }>();
+const _companionTokenPromises = new Map<string, Promise<string | null>>();
+const _serverAccountOwners = new Map<string, string>();
+const _controlledNodeAccountOwners = new Map<string, string>();
+const _cloudDocAccountOwners = new Map<string, string>();
+const _cloudDocFolderAccountOwners = new Map<string, string>();
+const COMPANION_TOKEN_REFRESH_SKEW_MS = 30_000;
+const CLOUD_DOCS_COLLECTION_SEGMENTS = new Set([
+  'teams',
+  'folders',
+  'shares',
+  'blank',
+  'files',
+  'search',
+  'folder-generate-summaries',
+]);
+
+function removeOwnerEntriesForUser(map: Map<string, string>, userId: string): void {
+  for (const [key, owner] of map) {
+    if (owner === userId) map.delete(key);
+  }
+}
+
+export function clearCompanionAccountState(userId?: string): void {
+  if (typeof userId === 'string' && userId.trim()) {
+    const clean = userId.trim();
+    _companionTokens.delete(clean);
+    _companionTokenPromises.delete(clean);
+    removeOwnerEntriesForUser(_serverAccountOwners, clean);
+    removeOwnerEntriesForUser(_controlledNodeAccountOwners, clean);
+    removeOwnerEntriesForUser(_cloudDocAccountOwners, clean);
+    removeOwnerEntriesForUser(_cloudDocFolderAccountOwners, clean);
+    return;
+  }
+  _companionTokens.clear();
+  _companionTokenPromises.clear();
+  _serverAccountOwners.clear();
+  _controlledNodeAccountOwners.clear();
+  _cloudDocAccountOwners.clear();
+  _cloudDocFolderAccountOwners.clear();
+}
+
+export function setCompanionTokenEntries(
+  entries: Record<string, CompanionTokenEntry> | ReadonlyArray<CompanionTokenEntry>,
+  options: { replace?: boolean } = {},
+): void {
+  if (options.replace) {
+    _companionTokens.clear();
+  }
+  const list = Array.isArray(entries) ? entries : Object.values(entries);
+  for (const entry of list) {
+    if (!entry || typeof entry.userId !== 'string' || typeof entry.token !== 'string') continue;
+    const targetUserId = entry.userId.trim();
+    const token = entry.token.trim();
+    if (!targetUserId || !token || targetUserId === _expectedUserId) continue;
+    if (typeof entry.expiresAt !== 'number' || !Number.isFinite(entry.expiresAt)) continue;
+    _companionTokens.set(targetUserId, { token, expiresAt: entry.expiresAt });
+  }
+}
+
+export function getValidCompanionTokenSync(targetUserId: string, now = Date.now()): string | null {
+  const clean = targetUserId.trim();
+  if (!clean || clean === _expectedUserId) return null;
+  const cached = _companionTokens.get(clean);
+  if (!cached) return null;
+  if (cached.expiresAt - COMPANION_TOKEN_REFRESH_SKEW_MS <= now) {
+    _companionTokens.delete(clean);
+    return null;
+  }
+  return cached.token;
+}
+
+export function setCompanionServerOwners(entries: Iterable<readonly [string, string]>): void {
+  _serverAccountOwners.clear();
+  for (const [serverId, ownerUserId] of entries) {
+    if (serverId && ownerUserId && ownerUserId !== _expectedUserId) {
+      _serverAccountOwners.set(serverId, ownerUserId);
+    }
+  }
+}
+
+export function getServerAccountUserId(serverId: string): string | null {
+  const owner = _serverAccountOwners.get(serverId) ?? null;
+  return owner && owner !== _expectedUserId ? owner : null;
+}
+
+export function setCompanionControlledNodeOwners(entries: Iterable<readonly [string, string]>): void {
+  _controlledNodeAccountOwners.clear();
+  for (const [nodeId, ownerUserId] of entries) {
+    if (nodeId && ownerUserId && ownerUserId !== _expectedUserId) {
+      _controlledNodeAccountOwners.set(nodeId, ownerUserId);
+    }
+  }
+}
+
+export function getControlledNodeAccountUserId(nodeId: string): string | null {
+  const owner = _controlledNodeAccountOwners.get(nodeId) ?? null;
+  return owner && owner !== _expectedUserId ? owner : null;
+}
+
+export function mergeCompanionCloudDocOwners(
+  docEntries: Iterable<readonly [string, string]>,
+  folderEntries: Iterable<readonly [string, string]> = [],
+): void {
+  for (const [docId, ownerUserId] of docEntries) {
+    if (!docId) continue;
+    if (!ownerUserId || ownerUserId === _expectedUserId) {
+      _cloudDocAccountOwners.delete(docId);
+    } else {
+      _cloudDocAccountOwners.set(docId, ownerUserId);
+    }
+  }
+  for (const [folderId, ownerUserId] of folderEntries) {
+    if (!folderId) continue;
+    if (!ownerUserId || ownerUserId === _expectedUserId) {
+      _cloudDocFolderAccountOwners.delete(folderId);
+    } else {
+      _cloudDocFolderAccountOwners.set(folderId, ownerUserId);
+    }
+  }
+}
+
+export function getCloudDocAccountUserId(docId: string): string | null {
+  const owner = _cloudDocAccountOwners.get(docId) ?? null;
+  return owner && owner !== _expectedUserId ? owner : null;
+}
+
 /** Clear the Bearer API key (reverts to cookie auth). */
 export function clearApiKey(): void {
   _apiKey = null;
   refreshPromise = null;
   _refreshRetryAt = 0;
+  clearCompanionAccountState();
   try { localStorage.removeItem('rcc_api_key'); } catch { /* ignore */ }
 }
 
@@ -246,6 +379,7 @@ export function resetRefreshStateForTesting(): void {
   _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
   _authRefreshExecTimeoutMs = AUTH_REFRESH_EXEC_TIMEOUT_MS;
   _authCookieQueue = Promise.resolve();
+  clearCompanionAccountState();
   for (const abortFn of [..._activeCookieMutexAbortFns]) {
     abortFn();
   }
@@ -292,6 +426,7 @@ export function configureExpectedUserId(userId: string | null): void {
   const normalized = typeof userId === 'string' ? (userId.trim() || null) : null;
   const changed = normalized !== _expectedUserId;
   _expectedUserId = normalized;
+  if (changed) clearCompanionAccountState();
   setFileRelayUser(_expectedUserId);
   syncVoiceHotwordsAuthScopeFromApi();
   if (changed) notifyAuthIdentityChange();
@@ -1027,10 +1162,17 @@ type ApiRequestInit = RequestInit & {
   bearerToken?: string;
   expectedUserId?: string | null;
   skipAuthExpired?: boolean;
+  accountUserId?: string | null;
 };
 
 async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl, cookieEpoch?: number): Promise<Response> {
-  const { bearerToken, expectedUserId: explicitExpectedUserId, skipAuthExpired: _skipAuthExpired, ...fetchOpts } = opts;
+  const {
+    bearerToken,
+    expectedUserId: explicitExpectedUserId,
+    skipAuthExpired: _skipAuthExpired,
+    accountUserId: _accountUserId,
+    ...fetchOpts
+  } = opts;
   const effectiveBearer = bearerToken?.trim() || _apiKey;
   const signal = fetchOpts.signal;
   throwIfAborted(signal);
@@ -1393,6 +1535,7 @@ export async function apiFetch<T = unknown>(
         throw new ApiError(503, 'auth_cookie_mutex_aborted');
       }
       if (normalizedPath === '/api/auth/switch-account') {
+        clearCompanionAccountState();
         const switchedUserId = (result as { user?: { id?: string } } | null)?.user?.id ?? null;
         writeCookieActiveUserMarker(switchedUserId);
         publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: switchedUserId });
@@ -1401,8 +1544,11 @@ export async function apiFetch<T = unknown>(
         const remaining = (result as { remainingAccounts?: unknown } | null)?.remainingAccounts;
         const affectedActive = !logoutBody?.userId || logoutBody.all || logoutBody.userId === _expectedUserId || remaining === 0;
         if (affectedActive) {
+          clearCompanionAccountState();
           writeCookieActiveUserMarker(null);
           publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: null });
+        } else if (logoutBody?.userId) {
+          clearCompanionAccountState(logoutBody.userId);
         }
       } else if (normalizedPath !== '/api/auth/accounts') {
         const payload = result as {
@@ -1423,17 +1569,196 @@ export async function apiFetch<T = unknown>(
   return apiFetchInner<T>(path, opts, { heldAuthCookieQueue: false });
 }
 
+function safeDecodePathSegment(segment: string | undefined): string | null {
+  if (!segment) return null;
+  try {
+    const decoded = decodeURIComponent(segment).trim();
+    return decoded || null;
+  } catch {
+    return segment.trim() || null;
+  }
+}
+
+export function resolveScopedAccountUserId(path: string, explicitAccountUserId?: string | null): string | null {
+  if (explicitAccountUserId !== undefined) {
+    const clean = typeof explicitAccountUserId === 'string' ? (explicitAccountUserId.trim() || null) : null;
+    if (!clean || clean === _expectedUserId) return null;
+    return clean;
+  }
+  let resolved: string | null = null;
+  try {
+    const url = new URL(path, 'http://localhost.invalid');
+    const parts = url.pathname.split('/');
+    if (parts[1] === 'api') {
+      if (parts[2] === 'server' && parts[3]) {
+        const serverId = safeDecodePathSegment(parts[3]);
+        if (serverId) resolved = _serverAccountOwners.get(serverId) ?? null;
+      } else if (parts[2] === 'machines') {
+        if (parts[3] === 'desk-binding' || parts[3] === 'host-link') {
+          const machineId = url.searchParams.get('serverId')?.trim();
+          if (machineId) resolved = _controlledNodeAccountOwners.get(machineId) ?? null;
+        } else if (parts[3]) {
+          const machineId = safeDecodePathSegment(parts[3]);
+          if (machineId) resolved = _controlledNodeAccountOwners.get(machineId) ?? null;
+        }
+      } else if (parts[2] === 'onlyoffice' && parts[3] === 'doc' && parts[4] === 'state') {
+        const serverId = url.searchParams.get('serverId')?.trim();
+        if (serverId) resolved = _serverAccountOwners.get(serverId) ?? null;
+      } else if (parts[2] === 'cloud-docs' && parts[3]) {
+        if (parts[3] === 'folders' && parts[4]) {
+          const folderId = safeDecodePathSegment(parts[4]);
+          if (folderId) resolved = _cloudDocFolderAccountOwners.get(folderId) ?? null;
+        } else if (parts[3] === 'shares' && parts[4] && parts[5]) {
+          const targetId = safeDecodePathSegment(parts[5]);
+          if (targetId) {
+            resolved = parts[4] === 'folder'
+              ? (_cloudDocFolderAccountOwners.get(targetId) ?? null)
+              : (_cloudDocAccountOwners.get(targetId) ?? null);
+          }
+        } else if (!CLOUD_DOCS_COLLECTION_SEGMENTS.has(parts[3])) {
+          const docId = safeDecodePathSegment(parts[3]);
+          if (docId) resolved = _cloudDocAccountOwners.get(docId) ?? null;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!resolved || resolved === _expectedUserId) return null;
+  return resolved;
+}
+
+async function resolveValidCompanionToken(
+  targetUserId: string,
+  signal?: AbortSignal | null,
+  options: { forceRefresh?: boolean } = {},
+): Promise<string | null> {
+  const clean = targetUserId.trim();
+  if (!clean || clean === _expectedUserId) return null;
+  if (!options.forceRefresh) {
+    const cached = getValidCompanionTokenSync(clean);
+    if (cached) return cached;
+  } else {
+    _companionTokens.delete(clean);
+  }
+  let pending = _companionTokenPromises.get(clean);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const res = await apiFetchInner<CompanionTokensResponse>(
+          '/api/auth/companion-tokens',
+          {
+            method: 'POST',
+            body: JSON.stringify({ targetUserIds: [clean] }),
+            skipAuthExpired: true,
+          },
+          { heldAuthCookieQueue: false },
+        );
+        const rawTokens = res?.tokens && typeof res.tokens === 'object' ? res.tokens : {};
+        setCompanionTokenEntries(rawTokens);
+        const list = Object.values(rawTokens);
+        const matched = rawTokens[clean]?.token ?? list.find((item) => item.userId === clean)?.token ?? null;
+        if (!matched) {
+          _companionTokens.delete(clean);
+        }
+        return matched;
+      } catch {
+        _companionTokens.delete(clean);
+        return null;
+      } finally {
+        if (_companionTokenPromises.get(clean) === pending) {
+          _companionTokenPromises.delete(clean);
+        }
+      }
+    })();
+    _companionTokenPromises.set(clean, pending);
+  }
+  return waitForPromiseWithSignal(pending, signal);
+}
+
+function assertPrimaryAccountUnchanged(
+  startBaseUrl: string,
+  primaryExpectedUserId: string | null,
+  startAuthEpoch: number,
+): void {
+  if (_baseUrl !== startBaseUrl || _expectedUserId !== primaryExpectedUserId || _authIdentityEpoch !== startAuthEpoch) {
+    throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+  }
+}
+
+async function apiFetchCompanion<T>(
+  path: string,
+  opts: ApiRequestInit,
+  targetCompanionUserId: string,
+  startBaseUrl: string,
+  primaryExpectedUserId: string | null,
+  startAuthEpoch: number,
+): Promise<T> {
+  const token = await resolveValidCompanionToken(targetCompanionUserId, opts.signal);
+  throwIfAborted(opts.signal);
+  assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+  if (!token) {
+    throw new ApiError(401, 'companion_token_unavailable');
+  }
+  const makeRequest = (bearer: string) => rawFetch(
+    path,
+    {
+      ...opts,
+      bearerToken: bearer,
+      expectedUserId: targetCompanionUserId,
+      skipAuthExpired: true,
+    },
+    _baseUrl,
+  );
+  let res = await makeRequest(token);
+  throwIfAborted(opts.signal);
+  assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+  if (res.status === 401) {
+    _companionTokens.delete(targetCompanionUserId);
+    const freshToken = await resolveValidCompanionToken(targetCompanionUserId, opts.signal, { forceRefresh: true });
+    throwIfAborted(opts.signal);
+    assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+    if (!freshToken) {
+      throw new ApiError(401, 'companion_token_unavailable');
+    }
+    res = await makeRequest(freshToken);
+    throwIfAborted(opts.signal);
+    assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+  }
+  if (!res.ok) {
+    const body = await readResponseTextWithSignal(res, opts.signal);
+    assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+    throw new ApiError(res.status, body);
+  }
+  return readResponseJsonWithSignal<T>(res, opts.signal);
+}
+
 async function apiFetchInner<T = unknown>(
   path: string,
   opts: ApiRequestInit = {},
   internalOpts: { heldAuthCookieQueue: boolean; cookieEpoch?: number },
 ): Promise<T> {
   const startBaseUrl = _baseUrl;
+  const primaryExpectedUserId = _expectedUserId;
   const startExpectedUserId = opts.expectedUserId !== undefined ? opts.expectedUserId : _expectedUserId;
   const startAuthEpoch = _authIdentityEpoch;
   const cookieEpoch = internalOpts.cookieEpoch;
   throwIfAborted(opts.signal);
   assertCookieEpoch(cookieEpoch);
+
+  if (!opts.bearerToken?.trim()) {
+    const targetCompanionUserId = resolveScopedAccountUserId(path, opts.accountUserId);
+    if (targetCompanionUserId) {
+      return apiFetchCompanion<T>(
+        path,
+        opts,
+        targetCompanionUserId,
+        startBaseUrl,
+        primaryExpectedUserId,
+        startAuthEpoch,
+      );
+    }
+  }
 
   const res = await rawFetch(path, opts, _baseUrl, cookieEpoch);
 
@@ -1964,6 +2289,8 @@ export interface SharedEntrySummary {
   sessionState?: string | null;
   agentType?: string | null;
   parentSessionName?: string | null;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 function shareTargetFallbackLabel(target: ShareTarget): string {
@@ -2013,10 +2340,15 @@ export function normalizeSharedEntrySummary(value: unknown): SharedEntrySummary 
   };
 }
 
-export async function discoverSharedEntries(options?: { signal?: AbortSignal }): Promise<SharedEntrySummary[]> {
+export async function discoverSharedEntries(
+  options?: { signal?: AbortSignal; accountUserId?: string | null },
+): Promise<SharedEntrySummary[]> {
   const res = await apiFetch<{ shares?: SharedEntrySummary[]; entries?: SharedEntrySummary[] }>(
     '/api/shares',
-    { signal: options?.signal },
+    {
+      signal: options?.signal,
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
   const entries = res.shares ?? res.entries;
   return Array.isArray(entries) ? entries.map(normalizeSharedEntrySummary) : [];
@@ -2068,6 +2400,7 @@ export class SharedOpenTimeoutError extends Error {
 export interface OpenSharedEntryOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  accountUserId?: string | null;
 }
 
 export const DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS = 15_000;
@@ -2107,6 +2440,7 @@ export async function openSharedEntry(
       method: 'POST',
       body: JSON.stringify({ target }),
       signal: controller.signal,
+      ...(opts?.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
     });
   } catch (err) {
     if (timedOut || err instanceof SharedOpenTimeoutError) {
@@ -3237,6 +3571,16 @@ export async function passwordSetupWithPasskey(
 
 export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
   return apiFetch<AccountsListResponse>('/api/auth/accounts');
+}
+
+export async function fetchCompanionTokens(targetUserIds?: string[]): Promise<CompanionTokensResponse> {
+  const res = await apiFetch<CompanionTokensResponse>('/api/auth/companion-tokens', {
+    method: 'POST',
+    body: JSON.stringify(targetUserIds ? { targetUserIds } : {}),
+    skipAuthExpired: true,
+  });
+  setCompanionTokenEntries(res.tokens ?? {}, { replace: !targetUserIds });
+  return res;
 }
 
 export async function switchAuthAccount(targetUserId: string): Promise<SwitchAccountResponse> {
@@ -5179,11 +5523,24 @@ export async function handoffR2Download(url: string, signal?: AbortSignal): Prom
 
 // ── Cloud Docs & Recent Documents ────────────────────────────────────────────
 
+type CloudDocRequestOptions = AbortSignal | { signal?: AbortSignal; accountUserId?: string | null };
+
+function normalizeCloudDocRequestOptions(
+  options?: CloudDocRequestOptions,
+): { signal?: AbortSignal; accountUserId?: string | null } {
+  if (!options) return {};
+  if (typeof AbortSignal !== 'undefined' && options instanceof AbortSignal) {
+    return { signal: options };
+  }
+  return options as { signal?: AbortSignal; accountUserId?: string | null };
+}
+
 export async function listCloudDocsApi(params?: {
   folderId?: string | null;
   allFolders?: boolean;
   search?: string;
   signal?: AbortSignal;
+  accountUserId?: string | null;
 }): Promise<{
   folders: CloudDocFolder[];
   docs: CloudDocItem[];
@@ -5205,25 +5562,38 @@ export async function listCloudDocsApi(params?: {
     sharedDocs?: SharedCloudDocItem[];
   }>(
     `/api/cloud-docs${suffix}`,
-    { method: 'GET', signal: params?.signal },
+    {
+      method: 'GET',
+      signal: params?.signal,
+      ...(params?.accountUserId !== undefined ? { accountUserId: params.accountUserId } : {}),
+    },
   );
 }
 
-export async function listCloudDocTeamsApi(signal?: AbortSignal): Promise<{ teams: CloudDocTeamOption[] }> {
+export async function listCloudDocTeamsApi(
+  options?: CloudDocRequestOptions,
+): Promise<{ teams: CloudDocTeamOption[] }> {
+  const { signal, accountUserId } = normalizeCloudDocRequestOptions(options);
   return apiFetch<{ teams: CloudDocTeamOption[] }>('/api/cloud-docs/teams', {
     method: 'GET',
     signal,
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
   });
 }
 
 export async function listCloudDocSharesApi(
   targetKind: CloudDocShareTargetKind,
   targetId: string,
-  signal?: AbortSignal,
+  options?: CloudDocRequestOptions,
 ): Promise<{ shares: CloudDocShareRecord[] }> {
+  const { signal, accountUserId } = normalizeCloudDocRequestOptions(options);
   return apiFetch<{ shares: CloudDocShareRecord[] }>(
     `/api/cloud-docs/shares/${encodeURIComponent(targetKind)}/${encodeURIComponent(targetId)}`,
-    { method: 'GET', signal },
+    {
+      method: 'GET',
+      signal,
+      ...(accountUserId !== undefined ? { accountUserId } : {}),
+    },
   );
 }
 
@@ -5236,45 +5606,64 @@ export async function upsertCloudDocShareApi(body: {
   targetUsername?: string;
   role: CloudDocShareRole;
   allowDownload?: boolean;
-}, signal?: AbortSignal): Promise<{ share: CloudDocShareRecord }> {
+}, options?: CloudDocRequestOptions): Promise<{ share: CloudDocShareRecord }> {
+  const { signal, accountUserId } = normalizeCloudDocRequestOptions(options);
   return apiFetch<{ share: CloudDocShareRecord }>('/api/cloud-docs/shares', {
     method: 'POST',
     body: JSON.stringify(body),
     signal,
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
   });
 }
 
-export async function revokeCloudDocShareApi(shareId: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+export async function revokeCloudDocShareApi(
+  shareId: string,
+  options?: CloudDocRequestOptions,
+): Promise<{ ok: boolean }> {
+  const { signal, accountUserId } = normalizeCloudDocRequestOptions(options);
   return apiFetch<{ ok: boolean }>(`/api/cloud-docs/shares/${encodeURIComponent(shareId)}`, {
     method: 'DELETE',
     signal,
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
   });
 }
 
 export async function createCloudDocFolderApi(body: {
   name: string;
   parentId?: string | null;
-}): Promise<{ folder: CloudDocFolder }> {
+}, options?: { accountUserId?: string | null }): Promise<{ folder: CloudDocFolder }> {
   return apiFetch<{ folder: CloudDocFolder }>('/api/cloud-docs/folders', {
     method: 'POST',
     body: JSON.stringify(body),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
 export async function updateCloudDocFolderApi(
   folderId: string,
   body: { name?: string; parentId?: string | null; aiIndexMode?: CloudDocAiIndexMode },
+  options?: { accountUserId?: string | null },
 ): Promise<{ folder: CloudDocFolder }> {
   return apiFetch<{ folder: CloudDocFolder }>(
     `/api/cloud-docs/folders/${encodeURIComponent(folderId)}`,
-    { method: 'PATCH', body: JSON.stringify(body) },
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
-export async function deleteCloudDocFolderApi(folderId: string): Promise<{ ok: boolean }> {
+export async function deleteCloudDocFolderApi(
+  folderId: string,
+  options?: { accountUserId?: string | null },
+): Promise<{ ok: boolean }> {
   return apiFetch<{ ok: boolean }>(
     `/api/cloud-docs/folders/${encodeURIComponent(folderId)}`,
-    { method: 'DELETE' },
+    {
+      method: 'DELETE',
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
@@ -5282,16 +5671,17 @@ export async function createBlankCloudDocApi(body: {
   type: CloudDocBlankType;
   name?: string;
   folderId?: string | null;
-}): Promise<{ doc: CloudDocItem }> {
+}, options?: { accountUserId?: string | null }): Promise<{ doc: CloudDocItem }> {
   return apiFetch<{ doc: CloudDocItem }>('/api/cloud-docs/blank', {
     method: 'POST',
     body: JSON.stringify(body),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
 export async function uploadCloudDocApi(
   file: File,
-  options?: { folderId?: string | null; name?: string; signal?: AbortSignal },
+  options?: { folderId?: string | null; name?: string; signal?: AbortSignal; accountUserId?: string | null },
 ): Promise<{ doc: CloudDocItem }> {
   const form = new FormData();
   form.append('file', file);
@@ -5301,31 +5691,42 @@ export async function uploadCloudDocApi(
     method: 'POST',
     body: form,
     signal: options?.signal,
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
 export async function updateCloudDocApi(
   docId: string,
   body: { name?: string; folderId?: string | null; aiIndexMode?: CloudDocAiIndexMode; aiSummary?: string },
+  options?: { accountUserId?: string | null },
 ): Promise<{ doc: CloudDocItem }> {
   return apiFetch<{ doc: CloudDocItem }>(
     `/api/cloud-docs/${encodeURIComponent(docId)}`,
-    { method: 'PATCH', body: JSON.stringify(body) },
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
 export async function generateCloudDocSummaryApi(
   docId: string,
+  options?: { accountUserId?: string | null },
 ): Promise<CloudDocGenerateSummaryResponse> {
   return apiFetch<CloudDocGenerateSummaryResponse>(
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH}`,
-    { method: 'POST' },
+    {
+      method: 'POST',
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
 export async function generateCloudDocFolderSummariesApi(
   folderId: string | null,
   cursor?: string | null,
+  options?: { accountUserId?: string | null },
 ): Promise<CloudDocFolderGenerateSummariesResponse> {
   const path = folderId
     ? `${CLOUD_DOCS_API_PATH}/folders/${encodeURIComponent(folderId)}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`
@@ -5337,13 +5738,20 @@ export async function generateCloudDocFolderSummariesApi(
   return apiFetch<CloudDocFolderGenerateSummariesResponse>(path, {
     method: 'POST',
     ...(payload ? { body: JSON.stringify(payload) } : {}),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
-export async function deleteCloudDocApi(docId: string): Promise<{ ok: boolean }> {
+export async function deleteCloudDocApi(
+  docId: string,
+  options?: { accountUserId?: string | null },
+): Promise<{ ok: boolean }> {
   return apiFetch<{ ok: boolean }>(
     `/api/cloud-docs/${encodeURIComponent(docId)}`,
-    { method: 'DELETE' },
+    {
+      method: 'DELETE',
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
@@ -5352,7 +5760,11 @@ export function getCloudDocDownloadUrl(docId: string, inline = false): string {
   return `${_baseUrl}/api/cloud-docs/${encodeURIComponent(docId)}/download${qs}`;
 }
 
-export async function mintCloudDocDownloadUrl(docId: string, inline = false): Promise<string> {
+export async function mintCloudDocDownloadUrl(
+  docId: string,
+  inline = false,
+  options?: { accountUserId?: string | null },
+): Promise<string> {
   const res = await apiFetch<{
     ticket: string;
     downloadPath: string;
@@ -5360,6 +5772,7 @@ export async function mintCloudDocDownloadUrl(docId: string, inline = false): Pr
   }>(`/api/cloud-docs/${encodeURIComponent(docId)}/download-ticket`, {
     method: 'POST',
     body: JSON.stringify({ inline }),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
   return `${_baseUrl}${res.downloadPath}`;
 }
@@ -5426,7 +5839,11 @@ async function streamCloudDocResponse(
   return true;
 }
 
-export async function downloadCloudDocApi(docId: string, filename?: string): Promise<void> {
+export async function downloadCloudDocApi(
+  docId: string,
+  filename?: string,
+  options?: { accountUserId?: string | null },
+): Promise<void> {
   const displayName = filename?.trim() || docId;
   // Open the desktop save picker synchronously inside the user click gesture
   // before any network await.
@@ -5451,7 +5868,7 @@ export async function downloadCloudDocApi(docId: string, filename?: string): Pro
     if (isNative()) {
       updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
       try {
-        const url = await mintCloudDocDownloadUrl(docId, false);
+        const url = await mintCloudDocDownloadUrl(docId, false, options);
         if (signal.aborted) {
           if (!isDownloadTransferPaused(transfer.id)) {
             failDownloadTransfer(transfer.id, true, Date.now(), signal);
@@ -5475,7 +5892,27 @@ export async function downloadCloudDocApi(docId: string, filename?: string): Pro
     let writer: FileSystemWritableFileStreamLike | null = null;
     try {
       const path = `/api/cloud-docs/${encodeURIComponent(docId)}/download?download=1`;
-      const res = await rawFetch(path, { signal });
+      const companionUserId = resolveScopedAccountUserId(path, options?.accountUserId);
+      const fetchCloudDocDownload = async (forceRefresh = false): Promise<Response> => {
+        if (!companionUserId) {
+          return rawFetch(path, { signal });
+        }
+        const token = await resolveValidCompanionToken(companionUserId, signal, { forceRefresh });
+        if (!token) {
+          throw new ApiError(401, 'companion_token_unavailable');
+        }
+        return rawFetch(path, {
+          signal,
+          bearerToken: token,
+          expectedUserId: companionUserId,
+          skipAuthExpired: true,
+        });
+      };
+      let res = await fetchCloudDocDownload(false);
+      if (companionUserId && res.status === 401) {
+        _companionTokens.delete(companionUserId);
+        res = await fetchCloudDocDownload(true);
+      }
       if (!res.ok) {
         const body = await res.text().catch(() => '');
         throw new ApiError(res.status, body);
@@ -5547,7 +5984,7 @@ export async function downloadCloudDocApi(docId: string, filename?: string): Pro
               writer = null;
               await failedWriter?.abort().catch(() => undefined);
               updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
-              const fallbackUrl = await mintCloudDocDownloadUrl(docId, false);
+              const fallbackUrl = await mintCloudDocDownloadUrl(docId, false, options);
               if (signal.aborted) {
                 if (!isDownloadTransferPaused(transfer.id)) {
                   failDownloadTransfer(transfer.id, true, Date.now(), signal);
@@ -5628,7 +6065,7 @@ export async function releaseCloudDocEditorSession(
 
 export async function fetchCloudDocOnlyOfficeConfig(
   docId: string,
-  params?: { mode?: 'view' | 'edit'; lang?: string; mobile?: boolean },
+  params?: { mode?: 'view' | 'edit'; lang?: string; mobile?: boolean; accountUserId?: string | null },
 ): Promise<OnlyOfficeConfigResponse> {
   const qs = new URLSearchParams();
   if (params?.mode) qs.set('mode', params.mode);
@@ -5637,17 +6074,24 @@ export async function fetchCloudDocOnlyOfficeConfig(
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return apiFetch<OnlyOfficeConfigResponse>(
     `/api/cloud-docs/${encodeURIComponent(docId)}/onlyoffice/config${suffix}`,
-    { method: 'GET' },
+    {
+      method: 'GET',
+      ...(params?.accountUserId !== undefined ? { accountUserId: params.accountUserId } : {}),
+    },
   );
 }
 
 export async function fetchCloudDocState(
   docId: string,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; accountUserId?: string | null },
 ): Promise<CloudDocDocStateResponse> {
   return apiFetch<CloudDocDocStateResponse>(
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_DOC_STATE_SUBPATH}`,
-    { method: 'GET', signal: options?.signal },
+    {
+      method: 'GET',
+      signal: options?.signal,
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
@@ -5659,7 +6103,7 @@ export async function fetchServerDocState(
     deviceToken?: string;
     sessionName?: string;
   },
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; accountUserId?: string | null },
 ): Promise<ServerDocStateResponse> {
   const qs = new URLSearchParams({
     serverId: params.serverId,
@@ -5670,7 +6114,11 @@ export async function fetchServerDocState(
   if (params.sessionName) qs.set('sessionName', params.sessionName);
   return apiFetch<ServerDocStateResponse>(
     `${ONLYOFFICE_DOC_STATE_PATH}?${qs.toString()}`,
-    { method: 'GET', signal: options?.signal },
+    {
+      method: 'GET',
+      signal: options?.signal,
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
@@ -5680,7 +6128,7 @@ export async function requestOnlyOfficeDocWsTicket(params: {
   shareToken?: string;
   deviceToken?: string;
   sessionName?: string;
-}): Promise<{ ticket: string }> {
+}, options?: { accountUserId?: string | null }): Promise<{ ticket: string }> {
   return apiFetch<{ ticket: string }>(ONLYOFFICE_DOC_WS_TICKET_PATH, {
     method: 'POST',
     body: JSON.stringify({
@@ -5690,6 +6138,9 @@ export async function requestOnlyOfficeDocWsTicket(params: {
       ...(params.deviceToken ? { deviceToken: params.deviceToken } : {}),
       ...(params.sessionName ? { sessionName: params.sessionName } : {}),
     }),
+    ...(options?.accountUserId !== undefined
+      ? { accountUserId: options.accountUserId }
+      : { accountUserId: getServerAccountUserId(params.serverId) }),
   });
 }
 
@@ -5701,27 +6152,40 @@ export function buildOnlyOfficeDocWsUrl(ticket: string): string {
 export async function listRecentDocumentsApi(options?: {
   limit?: number;
   signal?: AbortSignal;
+  accountUserId?: string | null;
 }): Promise<{ items: RecentDocumentItem[] }> {
   const qs = options?.limit ? `?limit=${encodeURIComponent(String(options.limit))}` : '';
   return apiFetch<{ items: RecentDocumentItem[] }>(
     `/api/recent-documents${qs}`,
-    { method: 'GET', signal: options?.signal },
+    {
+      method: 'GET',
+      signal: options?.signal,
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 
 export async function recordRecentDocumentApi(
   body: RecordRecentDocumentInput,
+  options?: { accountUserId?: string | null },
 ): Promise<{ item: RecentDocumentItem }> {
   return apiFetch<{ item: RecentDocumentItem }>('/api/recent-documents/record', {
     method: 'POST',
     body: JSON.stringify(body),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
-export async function deleteRecentDocumentApi(recentId: string): Promise<{ ok: boolean }> {
+export async function deleteRecentDocumentApi(
+  recentId: string,
+  options?: { accountUserId?: string | null },
+): Promise<{ ok: boolean }> {
   return apiFetch<{ ok: boolean }>(
     `/api/recent-documents/${encodeURIComponent(recentId)}`,
-    { method: 'DELETE' },
+    {
+      method: 'DELETE',
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
   );
 }
 

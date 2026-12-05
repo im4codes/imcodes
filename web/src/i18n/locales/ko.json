@@ -1825,7 +1825,9 @@
     "saved_accounts_signin": "이 서버에 저장된 계정",
     "switch_error_disabled": "계정이 비활성화되었거나 비밀번호 변경이 필요합니다.",
     "switch_error_expired": "세션이 만료되었습니다. 다시 로그인해 주세요.",
-    "switch_error_generic": "계정 전환에 실패했습니다. 다시 시도해 주세요."
+    "switch_error_generic": "계정 전환에 실패했습니다. 다시 시도해 주세요.",
+    "primaryBadge": "기본",
+    "switchView": "계정 보기 전환"
   },
   "voice": {
     "listening": "듣는 중...",
@@ -4544,6 +4546,7 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "install_primary_hint": "새 설치는 현재 기본 계정({{account}})에 연결됩니다.",
     "verification": {
       "title": "검증 머신",
       "scope": "권한 범위",

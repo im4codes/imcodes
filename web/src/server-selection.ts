@@ -13,6 +13,8 @@ export interface OnlineServerInfo extends SelectableServerInfo {
   lastHeartbeatAt: number | null;
   statusObservedAt?: number | null;
   createdAt?: number;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 export interface NamedSessionInfo {

@@ -9,12 +9,14 @@ import {
   deleteCloudDocFolderApi,
   deleteRecentDocumentApi,
   downloadCloudDocApi,
+  fetchAuthAccounts,
   generateCloudDocFolderSummariesApi,
   generateCloudDocSummaryApi,
   listCloudDocSharesApi,
   listCloudDocTeamsApi,
   listCloudDocsApi,
   listRecentDocumentsApi,
+  mergeCompanionCloudDocOwners,
   recordRecentDocumentApi,
   revokeCloudDocShareApi,
   updateCloudDocApi,
@@ -56,6 +58,9 @@ import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
+import type { CompanionAccountInfo } from '@shared/multi-account.js';
+import { enterprisePlugin } from '@enterprise';
+import { resolveEnterpriseAccountBadge } from '../enterprise/contract.js';
 import type { CloudDocQuoteTarget } from '../cloud-docs-reference.js';
 import { publishCloudDocQuote } from '../cloud-docs-window.js';
 import { CloudDocsMainChatFloat, type CloudDocsMainChatContext } from './CloudDocsMainChatFloat.js';
@@ -79,6 +84,8 @@ export interface CloudDocsPanelProps {
   onQuoteDoc?: (target: CloudDocQuoteTarget) => void;
   mainChat?: CloudDocsMainChatContext | null;
   onRemoteDesktopClick?: (targetId: string) => void;
+  companionAccounts?: CompanionAccountInfo[];
+  primaryAccount?: { userId?: string | null; badge: string; label?: string } | null;
 }
 
 type PreviewTarget =
@@ -496,10 +503,24 @@ export function CloudDocsPanel({
   onQuoteDoc,
   mainChat = null,
   onRemoteDesktopClick,
+  companionAccounts,
+  primaryAccount = null,
 }: CloudDocsPanelProps) {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
+  const [standaloneCompanions, setStandaloneCompanions] = useState<CompanionAccountInfo[]>([]);
+  const [standalonePrimaryBadge, setStandalonePrimaryBadge] = useState<string | null>(null);
+  const [activeAccountUserId, setActiveAccountUserId] = useState<string | null>(null);
+  const effectiveCompanions = companionAccounts ?? standaloneCompanions;
+  const effectiveActiveAccountUserId = useMemo(
+    () => (activeAccountUserId && effectiveCompanions.some((c) => c.userId === activeAccountUserId)
+      ? activeAccountUserId
+      : null),
+    [activeAccountUserId, effectiveCompanions],
+  );
+  const effectiveActiveAccountRef = useRef<string | null>(null);
+  effectiveActiveAccountRef.current = effectiveActiveAccountUserId;
   const [activeTab, setActiveTab] = useState<CloudDocsTab>(initialTab);
   const [viewMode, setViewMode] = useState<CloudDocsViewMode>('list');
   const [sortBy, setSortBy] = useState<CloudDocsSortBy>('updated');
@@ -633,7 +654,7 @@ export function CloudDocsPanel({
         mimeType: previewTarget.mimeType,
         openMode: info.mode,
         openedWithOnlyOffice: true,
-      }).catch(() => {});
+      }, { accountUserId: effectiveActiveAccountRef.current }).catch(() => {});
       return;
     }
     if (!isMarkdownFilePath(previewTarget.path, previewTarget.mimeType)) return;
@@ -649,7 +670,7 @@ export function CloudDocsPanel({
       mimeType: previewTarget.mimeType,
       openMode: info.mode,
       openedWithOnlyOffice: true,
-    }).catch(() => {});
+    }, { accountUserId: effectiveActiveAccountRef.current }).catch(() => {});
   }, [previewTarget]);
 
   const [openMenu, setOpenMenu] = useState<MenuTarget | null>(null);
@@ -903,22 +924,62 @@ export function CloudDocsPanel({
     });
   }, []);
 
+  useEffect(() => {
+    if (!standalone || companionAccounts !== undefined) return;
+    let active = true;
+    void fetchAuthAccounts()
+      .then((res) => {
+        if (!active) return;
+        const companions = Array.isArray(res?.companionAccounts) ? res.companionAccounts : [];
+        setStandaloneCompanions(companions);
+        const primary = Array.isArray(res?.accounts) ? (res.accounts.find((a) => a.isActive) ?? res.accounts[0]) : undefined;
+        if (primary) {
+          const badge = resolveEnterpriseAccountBadge(enterprisePlugin, primary, (k, o) => tRef.current(k, o?.defaultValue ?? k))
+            || primary.displayName?.trim()
+            || primary.username?.trim()
+            || null;
+          setStandalonePrimaryBadge(badge);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [standalone, companionAccounts]);
+
   const refreshData = useCallback((): Promise<CloudDocItem[] | null> => {
     const seq = ++loadSeqRef.current;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
+    const targetAccountUserId = effectiveActiveAccountUserId;
 
     setLoading(true);
     setError(null);
     const promise = (async (): Promise<CloudDocItem[] | null> => {
       try {
         const [cloudRes, recentRes, teamsRes] = await Promise.all([
-          listCloudDocsApi({ allFolders: true, signal: controller.signal }),
-          listRecentDocumentsApi({ signal: controller.signal }),
-          listCloudDocTeamsApi(controller.signal).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
+          listCloudDocsApi({ allFolders: true, signal: controller.signal, accountUserId: targetAccountUserId }),
+          listRecentDocumentsApi({ signal: controller.signal, accountUserId: targetAccountUserId }),
+          listCloudDocTeamsApi({ signal: controller.signal, accountUserId: targetAccountUserId }).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
         ]);
         if (!mountedRef.current || controller.signal.aborted || seq !== loadSeqRef.current) return null;
+        if (targetAccountUserId) {
+          const docOwnerEntries: Array<[string, string]> = [
+            ...cloudRes.docs.map((d): [string, string] => [d.id, targetAccountUserId]),
+            ...(cloudRes.sharedDocs ?? []).map((d): [string, string] => [d.id, targetAccountUserId]),
+            ...recentRes.items
+              .filter((r) => Boolean(r.cloudDocId))
+              .map((r): [string, string] => [r.cloudDocId!, targetAccountUserId]),
+          ];
+          const folderOwnerEntries: Array<[string, string]> = [
+            ...cloudRes.folders.map((f): [string, string] => [f.id, targetAccountUserId]),
+            ...(cloudRes.sharedFolders ?? []).map((f): [string, string] => [f.id, targetAccountUserId]),
+          ];
+          mergeCompanionCloudDocOwners(docOwnerEntries, folderOwnerEntries);
+        } else {
+          const primaryDocClear: Array<[string, string]> = cloudRes.docs.map((d) => [d.id, '']);
+          const primaryFolderClear: Array<[string, string]> = cloudRes.folders.map((f) => [f.id, '']);
+          mergeCompanionCloudDocOwners(primaryDocClear, primaryFolderClear);
+        }
         docsHydratedRef.current = true;
         authoritativeDocsRef.current = cloudRes.docs;
         setFolders(cloudRes.folders);
@@ -949,6 +1010,21 @@ export function CloudDocsPanel({
     })();
     activeLoadPromiseRef.current = promise;
     return promise;
+  }, [effectiveActiveAccountUserId]);
+
+  const handleSelectAccountView = useCallback((nextAccountUserId: string | null) => {
+    const normalized = nextAccountUserId?.trim() || null;
+    if (normalized === effectiveActiveAccountRef.current) return;
+    setActiveAccountUserId(normalized);
+    setCurrentFolderId(null);
+    setSharedCurrentFolderId(null);
+    setPreviewTarget(null);
+    setContextMenu(null);
+    setOpenMenu(null);
+    setRenamingTarget(null);
+    setMovingDocId(null);
+    setConfirmDelete(null);
+    setRecentBlockedNotice(null);
   }, []);
 
   useEffect(() => {
@@ -1156,7 +1232,10 @@ export function CloudDocsPanel({
     setBusy(true);
     setError(null);
     try {
-      await createCloudDocFolderApi({ name: trimmed, parentId: currentFolderId });
+      await createCloudDocFolderApi(
+        { name: trimmed, parentId: currentFolderId },
+        { accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!mountedRef.current) return;
       setNewFolderName('');
       setNewFolderMode(false);
@@ -1207,9 +1286,12 @@ export function CloudDocsPanel({
         type,
         name: uniqueName,
         folderId: targetFolderId,
-      });
+      }, { accountUserId: effectiveActiveAccountRef.current });
       if (!mountedRef.current) return;
       if (res?.doc) {
+        if (effectiveActiveAccountRef.current) {
+          mergeCompanionCloudDocOwners([[res.doc.id, effectiveActiveAccountRef.current]]);
+        }
         applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc]);
       } else {
         invalidateDocsAuthority();
@@ -1248,7 +1330,10 @@ export function CloudDocsPanel({
     setBusy(true);
     setError(null);
     try {
-      const res = await uploadCloudDocApi(file, { folderId: targetFolderId });
+      const res = await uploadCloudDocApi(file, {
+        folderId: targetFolderId,
+        accountUserId: effectiveActiveAccountRef.current,
+      });
       if (!mountedRef.current) return;
       if (activeTab !== 'my_docs') {
         setCurrentFolderId(res?.doc?.folderId ?? targetFolderId);
@@ -1297,13 +1382,17 @@ export function CloudDocsPanel({
     setError(null);
     try {
       if (renamingTarget.kind === 'folder') {
-        await updateCloudDocFolderApi(renamingTarget.id, { name: trimmed });
+        await updateCloudDocFolderApi(
+          renamingTarget.id,
+          { name: trimmed },
+          { accountUserId: effectiveActiveAccountRef.current },
+        );
       } else {
         const aiSummaryChanged = renamingTarget.aiSummary !== renamingTarget.initialAiSummary;
         const res = await updateCloudDocApi(renamingTarget.id, {
           name: trimmed,
           ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
-        });
+        }, { accountUserId: effectiveActiveAccountRef.current });
         if (mountedRef.current) {
           applyDocsProjection((prev) =>
             prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? {
@@ -1360,7 +1449,11 @@ export function CloudDocsPanel({
     setError(null);
     setOpenMenu(null);
     try {
-      const res = await updateCloudDocFolderApi(folder.id, { aiIndexMode: nextMode });
+      const res = await updateCloudDocFolderApi(
+        folder.id,
+        { aiIndexMode: nextMode },
+        { accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!mountedRef.current) return;
       setFolders((prev) => prev.map((f) => (f.id === folder.id ? (res?.folder ?? { ...f, aiIndexMode: nextMode }) : f)));
       await refreshData();
@@ -1380,7 +1473,11 @@ export function CloudDocsPanel({
     setError(null);
     setOpenMenu(null);
     try {
-      const res = await updateCloudDocApi(doc.id, { aiIndexMode: nextMode });
+      const res = await updateCloudDocApi(
+        doc.id,
+        { aiIndexMode: nextMode },
+        { accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!mountedRef.current) return;
       applyDocsProjection((prev) =>
         prev.map((d) => (d.id === doc.id ? (res?.doc ?? { ...d, aiIndexMode: nextMode }) : d)),
@@ -1531,7 +1628,7 @@ export function CloudDocsPanel({
       return next;
     });
     try {
-      const res = await generateCloudDocSummaryApi(docId);
+      const res = await generateCloudDocSummaryApi(docId, { accountUserId: effectiveActiveAccountRef.current });
       if (!mountedRef.current) return;
       if (res.doc) {
         mergeUpdatedSummaryDocs([res.doc]);
@@ -1592,7 +1689,11 @@ export function CloudDocsPanel({
     const cursorKey = folderId ?? '__root__';
     try {
       const cursor = folderSummaryCursorRef.current.get(cursorKey) ?? null;
-      const res = await generateCloudDocFolderSummariesApi(folderId, cursor);
+      const res = await generateCloudDocFolderSummariesApi(
+        folderId,
+        cursor,
+        { accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!mountedRef.current) return;
       if (res.truncated && res.nextCursor) {
         folderSummaryCursorRef.current.set(cursorKey, res.nextCursor);
@@ -1740,7 +1841,11 @@ export function CloudDocsPanel({
         if (mountedRef.current && activePreviewRef.current.docId === docId) {
           setPreviewTitleStatus('saving');
         }
-        const res = await updateCloudDocApi(docId, { name: currentIntent.name });
+        const res = await updateCloudDocApi(
+          docId,
+          { name: currentIntent.name },
+          { accountUserId: effectiveActiveAccountRef.current },
+        );
         if (!mountedRef.current) return;
         const finalName = res?.doc?.name || currentIntent.name;
         const finalMime = res?.doc?.mimeType || currentIntent.fallbackMime;
@@ -1804,7 +1909,11 @@ export function CloudDocsPanel({
     setError(null);
     try {
       const nextFolderId = movingFolderTargetId || null;
-      const res = await updateCloudDocApi(movingDocId, { folderId: nextFolderId });
+      const res = await updateCloudDocApi(
+        movingDocId,
+        { folderId: nextFolderId },
+        { accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!mountedRef.current) return;
       applyDocsProjection((prev) =>
         prev.map((d) => (d.id === movingDocId ? (res?.doc ?? { ...d, folderId: nextFolderId }) : d)),
@@ -1826,13 +1935,13 @@ export function CloudDocsPanel({
     setError(null);
     try {
       if (confirmDelete.kind === 'folder') {
-        await deleteCloudDocFolderApi(confirmDelete.id);
+        await deleteCloudDocFolderApi(confirmDelete.id, { accountUserId: effectiveActiveAccountRef.current });
         invalidateDocsAuthority();
         if (currentFolderId === confirmDelete.id) {
           setCurrentFolderId(null);
         }
       } else {
-        await deleteCloudDocApi(confirmDelete.id);
+        await deleteCloudDocApi(confirmDelete.id, { accountUserId: effectiveActiveAccountRef.current });
         if (mountedRef.current) {
           applyDocsProjection((prev) => prev.filter((d) => d.id !== confirmDelete.id));
         }
@@ -1853,7 +1962,7 @@ export function CloudDocsPanel({
     setBusy(true);
     setError(null);
     try {
-      await deleteRecentDocumentApi(recentId);
+      await deleteRecentDocumentApi(recentId, { accountUserId: effectiveActiveAccountRef.current });
       if (!mountedRef.current) return;
       if (recentBlockedNotice?.id === recentId) {
         setRecentBlockedNotice(null);
@@ -1958,7 +2067,7 @@ export function CloudDocsPanel({
 
   const handleDownloadCloudDoc = async (docId: string, filename: string) => {
     try {
-      await downloadCloudDocApi(docId, filename);
+      await downloadCloudDocApi(docId, filename, { accountUserId: effectiveActiveAccountRef.current });
     } catch (err: unknown) {
       if (isFileUploadCanceled(err)) return;
       if (!mountedRef.current) return;
@@ -1982,8 +2091,8 @@ export function CloudDocsPanel({
     setError(null);
     try {
       const [sharesRes, teamsRes] = await Promise.all([
-        listCloudDocSharesApi(kind, id, controller.signal),
-        listCloudDocTeamsApi(controller.signal).catch(() => ({ teams })),
+        listCloudDocSharesApi(kind, id, { signal: controller.signal, accountUserId: effectiveActiveAccountRef.current }),
+        listCloudDocTeamsApi({ signal: controller.signal, accountUserId: effectiveActiveAccountRef.current }).catch(() => ({ teams })),
       ]);
       if (!isCurrentShareTarget(seq, kind, id) || controller.signal.aborted) return;
       setShareList(sharesRes.shares);
@@ -2027,10 +2136,14 @@ export function CloudDocsPanel({
           role: shareRole,
           allowDownload: shareAllowDownload,
         },
-        controller?.signal,
+        { signal: controller?.signal, accountUserId: effectiveActiveAccountRef.current },
       );
       if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
-      const res = await listCloudDocSharesApi(target.kind, target.id, controller?.signal);
+      const res = await listCloudDocSharesApi(
+        target.kind,
+        target.id,
+        { signal: controller?.signal, accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
       setShareList(res.shares);
       setShareUsername('');
@@ -2053,7 +2166,10 @@ export function CloudDocsPanel({
     setShareSubmitting(true);
     setError(null);
     try {
-      await revokeCloudDocShareApi(shareId, controller?.signal);
+      await revokeCloudDocShareApi(
+        shareId,
+        { signal: controller?.signal, accountUserId: effectiveActiveAccountRef.current },
+      );
       if (!isCurrentShareTarget(seq, target.kind, target.id) || controller?.signal.aborted) return;
       setShareList((prev) => prev.filter((s) => s.id !== shareId));
     } catch (err: unknown) {
@@ -2838,6 +2954,7 @@ export function CloudDocsPanel({
                 cloudDocId={previewTarget.id}
                 mimeType={previewTarget.mimeType}
                 path={previewTarget.name}
+                accountUserId={effectiveActiveAccountUserId}
                 readOnly={previewTarget.readOnly}
                 initialMode={previewInitialMode}
                 onOnlyOfficeOpened={handleOnlyOfficeOpened}
@@ -2848,6 +2965,7 @@ export function CloudDocsPanel({
                 sessionName={previewTarget.sessionName ?? undefined}
                 mimeType={previewTarget.mimeType}
                 path={previewTarget.path}
+                accountUserId={effectiveActiveAccountUserId}
                 readOnly={previewTarget.readOnly}
                 initialMode={previewInitialMode}
                 onOnlyOfficeOpened={handleOnlyOfficeOpened}
@@ -2927,6 +3045,39 @@ export function CloudDocsPanel({
               )}
             </button>
           </div>
+          {effectiveCompanions.length > 0 && (
+            <div class="cloud-docs-account-switcher" role="group" aria-label={t('account.switchView', 'Account view')} data-testid="cloud-docs-account-switcher">
+              <button
+                type="button"
+                class={`cloud-docs-account-pill${effectiveActiveAccountUserId === null ? ' is-active' : ''}`}
+                data-testid="cloud-docs-account-pill-primary"
+                aria-pressed={effectiveActiveAccountUserId === null}
+                onClick={() => handleSelectAccountView(null)}
+              >
+                {primaryAccount?.badge || standalonePrimaryBadge || t('account.primaryBadge', 'Primary')}
+              </button>
+              {effectiveCompanions.map((acc) => {
+                const label = resolveEnterpriseAccountBadge(enterprisePlugin, acc, (k, o) => t(k, o?.defaultValue ?? k))
+                  || acc.badgeLabel?.trim()
+                  || acc.displayName?.trim()
+                  || acc.username?.trim()
+                  || acc.userId;
+                const isSelected = effectiveActiveAccountUserId === acc.userId;
+                return (
+                  <button
+                    key={acc.userId}
+                    type="button"
+                    class={`cloud-docs-account-pill${isSelected ? ' is-active' : ''}`}
+                    data-testid={`cloud-docs-account-pill-${acc.userId}`}
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectAccountView(acc.userId)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div class="cloud-docs-header-right">

@@ -134,6 +134,8 @@ export interface OfficePreviewProps {
   deviceToken?: string;
   /** Optional session name for main/sub session-share coverage resolution. */
   sessionName?: string;
+  /** Optional explicit companion account userId scoping API requests. */
+  accountUserId?: string | null;
   /** Force read-only view mode (e.g., viewer session share). */
   readOnly?: boolean;
   /** Optional initial mode preference ('view' | 'edit'). */
@@ -1657,7 +1659,7 @@ export default function OfficePreview(props: OfficePreviewProps) {
   // download before the new config has checked its permissions.
   const identity = JSON.stringify([
     props.cloudDocId, props.serverId, props.path, props.srcUrl, props.mimeType,
-    props.shareToken, props.deviceToken, props.sessionName, props.readOnly, props.initialMode,
+    props.shareToken, props.deviceToken, props.sessionName, props.accountUserId, props.readOnly, props.initialMode,
   ]);
   return <OfficePreviewDocument key={identity} {...props} />;
 }
@@ -1671,6 +1673,7 @@ function OfficePreviewDocument({
   shareToken,
   deviceToken,
   sessionName,
+  accountUserId,
   readOnly,
   initialMode,
   onOpenShare,
@@ -1836,7 +1839,7 @@ function OfficePreviewDocument({
 
     try {
       if (cloudDocId) {
-        const state = await fetchCloudDocState(cloudDocId, { signal: controller.signal });
+        const state = await fetchCloudDocState(cloudDocId, { signal: controller.signal, accountUserId });
         if (controller.signal.aborted || gen !== docStateGenRef.current) return;
         applyRevisionUpdate(
           {
@@ -1849,7 +1852,7 @@ function OfficePreviewDocument({
       } else if (serverId) {
         const state = await fetchServerDocState(
           { serverId, path, shareToken, deviceToken, sessionName },
-          { signal: controller.signal },
+          { signal: controller.signal, accountUserId },
         );
         if (controller.signal.aborted || gen !== docStateGenRef.current) return;
         applyRevisionUpdate(
@@ -1860,7 +1863,7 @@ function OfficePreviewDocument({
     } catch {
       // Best-effort revision reconcile; WS & subsequent wakeups retry automatically.
     }
-  }, [hasRemoteTarget, authDeniedError, cloudDocId, serverId, path, shareToken, deviceToken, sessionName, applyRevisionUpdate]);
+  }, [hasRemoteTarget, authDeniedError, cloudDocId, serverId, path, shareToken, deviceToken, sessionName, accountUserId, applyRevisionUpdate]);
 
   const scheduleDocStateCheck = useCallback((options?: {
     delayMs?: number;
@@ -1997,13 +2000,16 @@ function OfficePreviewDocument({
     const connectDocWs = async () => {
       if (cancelled) return;
       try {
-        const { ticket } = await requestOnlyOfficeDocWsTicket({
-          serverId,
-          path,
-          shareToken,
-          deviceToken,
-          sessionName,
-        });
+        const { ticket } = await requestOnlyOfficeDocWsTicket(
+          {
+            serverId,
+            path,
+            shareToken,
+            deviceToken,
+            sessionName,
+          },
+          { accountUserId },
+        );
         if (cancelled) return;
         const sock = new WebSocket(buildOnlyOfficeDocWsUrl(ticket));
         ws = sock;
@@ -2177,7 +2183,7 @@ function OfficePreviewDocument({
     setOoConfigError(null);
 
     const requestPromise = cloudDocId
-      ? fetchCloudDocOnlyOfficeConfig(cloudDocId, { mode: readOnly ? 'view' : mode, mobile: isMobileViewport })
+      ? fetchCloudDocOnlyOfficeConfig(cloudDocId, { mode: readOnly ? 'view' : mode, mobile: isMobileViewport, accountUserId })
       : fetchOnlyOfficeConfig(serverId!, {
           path,
           mode: readOnly ? 'view' : mode,
@@ -2198,7 +2204,7 @@ function OfficePreviewDocument({
         let resolvedUrl = res.fileUrl || res.config?.document?.url || '';
         if (!resolvedUrl && cloudDocId && res.enabled === false && res.allowDownload !== false && isLocallyPreviewableFormat(path, mimeType)) {
           try {
-            resolvedUrl = await mintCloudDocDownloadUrl(cloudDocId, true);
+            resolvedUrl = await mintCloudDocDownloadUrl(cloudDocId, true, { accountUserId });
           } catch {
             // Fall through with empty resolvedUrl -> bounded error if local preview lacks source
           }
@@ -2262,7 +2268,7 @@ function OfficePreviewDocument({
       }
       release();
     };
-  }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport]);
+  }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, accountUserId, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport]);
 
   const useOnlyOffice =
     hasRemoteTarget &&
@@ -2313,7 +2319,7 @@ function OfficePreviewDocument({
   const fileName = path.split('/').pop() || 'document';
   const handleCloudDocDownload = cloudDocId
     ? () => {
-        downloadCloudDocApi(cloudDocId, fileName).catch((dlErr: unknown) => {
+        downloadCloudDocApi(cloudDocId, fileName, { accountUserId }).catch((dlErr: unknown) => {
           if (isFileUploadCanceled(dlErr)) return;
           setError(dlErr instanceof Error ? dlErr.message : String(dlErr));
         });

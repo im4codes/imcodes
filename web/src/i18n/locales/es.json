@@ -1825,7 +1825,9 @@
     "saved_accounts_signin": "Cuentas guardadas en este servidor",
     "switch_error_disabled": "La cuenta está deshabilitada o requiere cambiar la contraseña.",
     "switch_error_expired": "La sesión guardada expiró. Inicia sesión de nuevo.",
-    "switch_error_generic": "Error al cambiar de cuenta. Inténtalo de nuevo."
+    "switch_error_generic": "Error al cambiar de cuenta. Inténtalo de nuevo.",
+    "primaryBadge": "Principal",
+    "switchView": "Cambiar vista de cuenta"
   },
   "voice": {
     "listening": "Escuchando...",
@@ -4544,6 +4546,7 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "install_primary_hint": "Las nuevas instalaciones se vinculan a la cuenta principal actual ({{account}}).",
     "verification": {
       "title": "Máquinas de verificación",
       "scope": "Ámbito de autorización",

@@ -49,6 +49,8 @@ interface ServerInfo {
   cliControlTeamIds?: string[] | null;
   defaultCliControlTeamIds?: string[];
   cliControlRuntimeStatus?: import('../api.js').CliControlRuntimeStatus;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 interface KeyInfo {
@@ -132,8 +134,14 @@ export function DashboardPage({
         apiFetch<{ servers: ServerInfo[] }>('/api/server'),
         apiFetch<{ keys: KeyInfo[] }>('/api/auth/user/me/keys'),
       ]);
-      setServers(serverRes.servers);
-      syncCliControlStateFromServers(serverRes.servers);
+      const preservedCompanions = (externalServers ?? []).filter(
+        (s) => Boolean(s.accountUserId) && !serverRes.servers.some((p) => p.id === s.id),
+      );
+      const combinedServers = preservedCompanions.length > 0
+        ? [...serverRes.servers, ...preservedCompanions]
+        : serverRes.servers;
+      setServers(combinedServers);
+      syncCliControlStateFromServers(combinedServers);
       onServersLoaded?.(serverRes.servers);
       setKeys(keyRes.keys);
     } catch (err) {

@@ -25,6 +25,8 @@ interface ServerInfo {
   cliControlTeamIds?: string[] | null;
   defaultCliControlTeamIds?: string[];
   cliControlRuntimeStatus?: CliControlRuntimeStatus;
+  accountUserId?: string;
+  accountBadge?: string;
 }
 
 interface Props {
@@ -87,7 +89,14 @@ export function ServerList({
           return (
             <div key={s.id} class="dashboard-server-card">
               <div class="dashboard-server-card-top">
-                <span class="dashboard-server-name">{s.name}</span>
+                <span class="dashboard-server-name-wrap">
+                  <span class="dashboard-server-name">{s.name}</span>
+                  {s.accountBadge && (
+                    <span class="account-origin-badge" data-testid={`server-account-badge-${s.id}`}>
+                      {s.accountBadge}
+                    </span>
+                  )}
+                </span>
                 <span class="dashboard-server-status" style={{ color: online ? '#22c55e' : '#64748b' }}>
                   {online ? `● ${t('server.online')}` : `○ ${t('server.offline')}`}
                 </span>

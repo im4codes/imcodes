@@ -192,6 +192,11 @@ export function SharedEntriesPanel({
                       <span class="shared-entry-subtitle">{entry.serverName}</span>
                     </span>
                     <span class="shared-entry-meta">
+                      {entry.accountBadge && (
+                        <span class="account-origin-badge" data-testid={`shared-entry-account-badge-${entry.id}`}>
+                          {entry.accountBadge}
+                        </span>
+                      )}
                       <span>{t(targetKindLabelKey(entry.target))}</span>
                       <span>{t(`share.role.${entry.role}`)}</span>
                     </span>

@@ -1825,7 +1825,9 @@
     "saved_accounts_signin": "このサーバーの保存済みアカウント",
     "switch_error_disabled": "アカウントが無効化されているか、パスワード変更が必要です。",
     "switch_error_expired": "セッションの有効期限が切れました。再度サインインしてください。",
-    "switch_error_generic": "アカウントの切り替えに失敗しました。もう一度お試しください。"
+    "switch_error_generic": "アカウントの切り替えに失敗しました。もう一度お試しください。",
+    "primaryBadge": "メイン",
+    "switchView": "アカウント表示を切り替え"
   },
   "voice": {
     "listening": "聞き取り中...",
@@ -4544,6 +4546,7 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "install_primary_hint": "新しいインストールは現在のメインアカウント（{{account}}）に紐付けられます。",
     "verification": {
       "title": "検証マシン",
       "scope": "認可範囲",
