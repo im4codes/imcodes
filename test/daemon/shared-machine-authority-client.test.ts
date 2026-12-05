@@ -222,4 +222,84 @@ describe('daemon shared machine authority clients', () => {
       cause: hookErr,
     });
   });
+
+  it('settles boundedly and keeps received HTTP rejection statuses terminal when response streams abort, close incomplete, or stall after headers', async () => {
+    let phaseMode: 'abort_403' | 'abort_409' | 'stall_after_403' | 'abort_200' = 'abort_403';
+    let hits = 0;
+    const responseLifecycleServer = http.createServer((req, res) => {
+      hits += 1;
+      if (phaseMode === 'abort_403') {
+        res.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': '64' });
+        res.write('{"ok":false');
+        setTimeout(() => req.socket.destroy(), 15);
+        return;
+      }
+      if (phaseMode === 'abort_409') {
+        res.writeHead(409, { 'Content-Type': 'application/json', 'Content-Length': '64' });
+        res.write('{"ok":false');
+        setTimeout(() => req.socket.destroy(), 15);
+        return;
+      }
+      if (phaseMode === 'stall_after_403') {
+        res.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': '64' });
+        res.write('{"ok":false');
+        // Intentionally never end() so the post-header wall-clock timeout fires.
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '64' });
+      res.write('{"ok":true');
+      setTimeout(() => req.socket.destroy(), 15);
+    });
+    await new Promise<void>((resolve) => responseLifecycleServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = responseLifecycleServer.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+
+      hits = 0;
+      phaseMode = 'abort_403';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        500,
+      )).rejects.toMatchObject({ statusCode: 403 });
+      expect(hits).toBe(1);
+
+      hits = 0;
+      phaseMode = 'abort_409';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        500,
+      )).rejects.toMatchObject({ statusCode: 409 });
+      expect(hits).toBe(1);
+
+      hits = 0;
+      phaseMode = 'stall_after_403';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        80,
+      )).rejects.toMatchObject({ statusCode: 403 });
+      expect(hits).toBe(1);
+
+      hits = 0;
+      phaseMode = 'abort_200';
+      await expect(postHookSend(
+        addr.port,
+        { sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+        'deck_sub_worker',
+        500,
+      )).rejects.toMatchObject({ statusCode: 200 });
+      expect(hits).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => responseLifecycleServer.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
 });

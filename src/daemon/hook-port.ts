@@ -279,9 +279,11 @@ export function fetchHookIdentity(
 ): Promise<HookIdentityResponse | null> {
   return new Promise((resolve) => {
     let settled = false;
+    let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (value: HookIdentityResponse | null): void => {
       if (settled) return;
       settled = true;
+      if (wallClockTimer !== undefined) clearTimeout(wallClockTimer);
       resolve(value);
     };
     const request = http.request(
@@ -320,12 +322,20 @@ export function fetchHookIdentity(
           }
         });
         response.on('error', () => finish(null));
+        response.on('aborted', () => finish(null));
+        response.on('close', () => {
+          if (!response.complete) finish(null);
+        });
       },
     );
-    request.on('timeout', () => {
-      request.destroy();
+    const failOnTimeout = (): void => {
       finish(null);
-    });
+      request.destroy();
+    };
+    if (timeoutMs > 0) {
+      wallClockTimer = setTimeout(failOnTimeout, timeoutMs);
+    }
+    request.on('timeout', failOnTimeout);
     request.on('error', () => finish(null));
     request.end('{}');
   });

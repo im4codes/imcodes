@@ -76,6 +76,17 @@ export const DEFAULT_TRANSIENT_HOOK_RETRY_DELAYS_MS: readonly number[] = [250, 5
 
 const TRANSIENT_HOOK_ERROR_CODES = new Set(['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'EPIPE']);
 
+function attachResponseStatus(err: unknown, statusCode: number | undefined): unknown {
+  if (
+    statusCode !== undefined
+    && err instanceof Error
+    && typeof (err as { statusCode?: unknown }).statusCode !== 'number'
+  ) {
+    (err as Error & { statusCode?: number }).statusCode = statusCode;
+  }
+  return err;
+}
+
 function isTransientHookTransportError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err instanceof HookRateLimitError) return false;
@@ -96,6 +107,23 @@ function postHookSendOnce(
 ): Promise<Record<string, unknown>> {
   const data = JSON.stringify(body);
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let responseStatusCode: number | undefined;
+    let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const settleResolve = (value: Record<string, unknown>): void => {
+      if (settled) return;
+      settled = true;
+      if (wallClockTimer !== undefined) clearTimeout(wallClockTimer);
+      resolve(value);
+    };
+    const settleReject = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (wallClockTimer !== undefined) clearTimeout(wallClockTimer);
+      reject(attachResponseStatus(err, responseStatusCode));
+    };
+
     const req = http.request({
       agent: false,
       hostname: '127.0.0.1',
@@ -108,13 +136,23 @@ function postHookSendOnce(
         ...(senderSessionName ? { 'x-imcodes-session': senderSessionName, ...hookCredentialHeaders(env) } : {}),
       },
     }, (res) => {
+      responseStatusCode = res.statusCode ?? 500;
       let raw = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => { raw += chunk; });
+      res.on('error', (err) => settleReject(err));
+      res.on('aborted', () => {
+        settleReject(new Error(`hook response aborted (status ${responseStatusCode ?? 0})`));
+      });
+      res.on('close', () => {
+        if (!res.complete) {
+          settleReject(new Error(`hook response closed incomplete (status ${responseStatusCode ?? 0})`));
+        }
+      });
       res.on('end', () => {
         try {
           const parsed = raw ? JSON.parse(raw) as Record<string, unknown> : {};
-          const statusCode = res.statusCode ?? 500;
+          const statusCode = responseStatusCode ?? 500;
           const retryAfterHeader = res.headers['retry-after'];
           const retryAfterSeconds = typeof retryAfterHeader === 'string'
             ? Number(retryAfterHeader)
@@ -129,26 +167,31 @@ function postHookSendOnce(
                 typeof parsed.error === 'string' ? parsed.error : 'rate limit exceeded',
                 retryAfterMs,
               );
-              reject(error);
+              settleReject(error);
               return;
             }
             const err = new Error(typeof parsed.error === 'string' ? parsed.error : `hook send failed with status ${res.statusCode ?? 0}`) as Error & { statusCode?: number };
             err.statusCode = statusCode;
-            reject(err);
+            settleReject(err);
             return;
           }
-          resolve(parsed);
+          settleResolve(parsed);
         } catch (err) {
-          reject(err);
+          settleReject(err);
         }
       });
     });
+
     if (timeoutMs && timeoutMs > 0) {
-      req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error(`hook request timed out after ${timeoutMs}ms`));
-      });
+      const failOnTimeout = (): void => {
+        const timeoutErr = new Error(`hook request timed out after ${timeoutMs}ms`);
+        settleReject(timeoutErr);
+        req.destroy(timeoutErr);
+      };
+      wallClockTimer = setTimeout(failOnTimeout, timeoutMs);
+      req.setTimeout(timeoutMs, failOnTimeout);
     }
-    req.on('error', reject);
+    req.on('error', (err) => settleReject(err));
     req.write(data);
     req.end();
   });
