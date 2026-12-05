@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   OpenCodeV1CliProvider,
+  __clearOpenCodeDeliveryMessageIdCacheForTests,
   openCodeAuthStoreHooks,
   openCodeV1RuntimeHooks,
 } from '../../src/agent/providers/opencode-v1-compat.js';
@@ -1843,17 +1845,48 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
     await vi.waitFor(() => expect(completes).toEqual(['ORDER_OK']));
 
-    // Reconnect/retry with same deliveryId preserves exact ascending messageID
-    h.client.session.message.mockResolvedValueOnce({ data: { info: { id: firstMsgId, role: 'user' } } });
+    // Cold-restart / wiped module-cache deduplication: even when provider2 mints a new Date.now()
+    // prefix (`secondMsgId !== firstMsgId`), persisted OpenCode session history deduplicates by stable tag.
+    await new Promise((r) => setTimeout(r, 5));
+    __clearOpenCodeDeliveryMessageIdCacheForTests();
+    h.client.session.message.mockResolvedValue({ data: null });
+    h.client.session.messages.mockClear();
+    h.client.session.messages.mockResolvedValueOnce({
+      data: [{ info: { id: firstMsgId, role: 'user' } }],
+    });
     const provider2 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
     await provider2.connect({ binaryPath: v1Bin });
     const r2 = await provider2.createSession({ sessionKey: 'order-1', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
     await provider2.send(r2, payload);
-    expect(h.client.session.message).toHaveBeenLastCalledWith(expect.objectContaining({
-      path: { id: 'oc-v1-heal-ses-1', messageID: firstMsgId },
-    }), expect.anything());
+    const checkedId2 = (h.client.session.message.mock.calls.at(-1)?.[0] as { path?: { messageID?: string } })?.path?.messageID;
+    expect(checkedId2).toMatch(/^msg_[0-9a-f]{26}$/);
+    expect(checkedId2).not.toBe(firstMsgId);
+    expect(checkedId2!.endsWith(firstMsgId.slice(-14))).toBe(true);
+    expect(h.client.session.messages).toHaveBeenCalledTimes(1);
     expect(h.promptCalls).toHaveLength(2);
+    expect((provider2 as any).sessions.get(r2)?.deliveryMessageId).toBe(firstMsgId);
 
+    // Pre-upgrade legacy full-sha256 message ID persisted in session history also deduplicates after cold restart.
+    __clearOpenCodeDeliveryMessageIdCacheForTests();
+    const legacyDigest = createHash('sha256')
+      .update('oc-v1-heal-ses-1')
+      .update('\0')
+      .update('legacy-delivery-1')
+      .digest('hex')
+      .slice(0, 26);
+    const legacyId = `msg_${legacyDigest}`;
+    h.client.session.messages.mockResolvedValueOnce({
+      data: [{ info: { id: legacyId, role: 'user' } }],
+    });
+    const provider3 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    await provider3.connect({ binaryPath: v1Bin });
+    const r3 = await provider3.createSession({ sessionKey: 'order-2', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
+    await provider3.send(r3, { ...payload, deliveryId: 'legacy-delivery-1' });
+    expect(h.client.session.messages).toHaveBeenCalledTimes(2);
+    expect(h.promptCalls).toHaveLength(2);
+    expect((provider3 as any).sessions.get(r3)?.deliveryMessageId).toBe(legacyId);
+
+    await provider3.disconnect();
     await provider2.disconnect();
     await provider.disconnect();
   });

@@ -690,6 +690,33 @@ function encodeOpenCodeOrderKey(orderKey: bigint): string {
   return (orderKey & OPENCODE_ID_48BIT_MASK).toString(16).padStart(12, '0');
 }
 
+interface OpenCodeDeliveryMatch {
+  suffix14: string;
+  legacyMessageId: string;
+}
+
+function buildOpenCodeDeliveryMatch(
+  providerSessionId: string,
+  deliveryId: string | undefined,
+): OpenCodeDeliveryMatch | undefined {
+  const trimmed = deliveryId?.trim();
+  if (!trimmed) return undefined;
+  const fullHash26 = createHash('sha256')
+    .update(providerSessionId)
+    .update('\0')
+    .update(trimmed)
+    .digest('hex')
+    .slice(0, 26);
+  return {
+    suffix14: fullHash26.slice(0, 14),
+    legacyMessageId: `msg_${fullHash26}`,
+  };
+}
+
+export function __clearOpenCodeDeliveryMessageIdCacheForTests(): void {
+  openCodeDeliveryMessageIdCache.clear();
+}
+
 function mintOpenCodeAscendingMessageId(
   providerSessionId: string,
   stableInput: string,
@@ -1915,6 +1942,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       this.assertRouteOwner(state);
       const submission = {
         messageId,
+        deliveryId: payload.deliveryId,
         model,
         variant,
         payload,
@@ -2544,7 +2572,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state: OpenCodeSessionState,
     messageId: string,
     signal?: AbortSignal,
-  ): Promise<boolean> {
+    deliveryMatch?: OpenCodeDeliveryMatch,
+  ): Promise<string | null> {
     try {
       const result = await withOpenCodeRequestTimeout(
         invokeWithOptionalAbort(
@@ -2559,10 +2588,42 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         'prompt acceptance check',
         signal,
       );
-      return safeString(result.data?.info?.id) === messageId
-        && result.data?.info?.role === 'user';
+      if (safeString(result.data?.info?.id) === messageId && result.data?.info?.role === 'user') {
+        return messageId;
+      }
     } catch (error) {
-      if (isNotFoundError(error)) return false;
+      if (!isNotFoundError(error)) throw error;
+    }
+
+    if (!deliveryMatch || typeof state.client.session?.messages !== 'function') {
+      return null;
+    }
+    try {
+      const listResult = await withOpenCodeRequestTimeout(
+        invokeWithOptionalAbort(
+          state.client.session.messages.bind(state.client.session),
+          {
+            path: { id: state.providerSessionId },
+            query: { directory: state.cwd, limit: 100 },
+            throwOnError: true,
+          },
+          signal,
+        ),
+        'prompt delivery deduplication check',
+        signal,
+      );
+      const rows = Array.isArray(listResult?.data) ? listResult.data : [];
+      const matched = [...rows].reverse().find((msg) => {
+        const info = msg?.info;
+        if (info?.role !== 'user') return false;
+        const id = safeString(info.id);
+        if (!id) return false;
+        return id === deliveryMatch.legacyMessageId
+          || (id.length === 30 && /^msg_[0-9a-f]{26}$/.test(id) && id.endsWith(deliveryMatch.suffix14));
+      });
+      return matched ? safeString(matched.info?.id) ?? null : null;
+    } catch (error) {
+      if (isNotFoundError(error)) return null;
       throw error;
     }
   }
@@ -2572,6 +2633,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     generation: number,
     messageId: string,
     signal?: AbortSignal,
+    deliveryMatch?: OpenCodeDeliveryMatch,
+    deliveryId?: string,
   ): Promise<PromptAcceptance> {
     let lastObservation: PromptAcceptance = 'unknown';
     for (const delayMs of PROMPT_ACCEPTANCE_RECHECK_DELAYS_MS) {
@@ -2580,9 +2643,17 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         return 'unknown';
       }
       try {
-        if (await this.hasAcceptedPrompt(state, messageId, signal)) {
+        const acceptedId = await this.hasAcceptedPrompt(state, messageId, signal, deliveryMatch);
+        if (acceptedId) {
+          state.deliveryMessageId = acceptedId;
+          if (state.activeTurnParams?.generation === generation) {
+            state.activeTurnParams.messageId = acceptedId;
+          }
+          if (deliveryId?.trim()) {
+            cacheDeliveryMessageId(`${state.providerSessionId}\0${deliveryId.trim()}`, acceptedId);
+          }
           logger.warn(
-            { provider: this.id, sessionId: state.routeId, messageId },
+            { provider: this.id, sessionId: state.routeId, messageId: acceptedId },
             'OpenCode prompt submission response failed after the message was accepted; suppressing duplicate replay',
           );
           return 'accepted';
@@ -3747,6 +3818,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     generation: number,
     submission: {
       messageId: string;
+      deliveryId?: string;
       model?: { providerID: string; modelID: string };
       variant?: string;
       payload?: ProviderContextPayload;
@@ -3756,8 +3828,21 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     signal: AbortSignal,
     checkExistingAcceptance = true,
   ): Promise<void> {
-    if (checkExistingAcceptance && await this.hasAcceptedPrompt(state, submission.messageId, signal)) {
-      return;
+    const deliveryMatch = checkExistingAcceptance
+      ? buildOpenCodeDeliveryMatch(state.providerSessionId, submission.deliveryId)
+      : undefined;
+    if (checkExistingAcceptance) {
+      const acceptedId = await this.hasAcceptedPrompt(state, submission.messageId, signal, deliveryMatch);
+      if (acceptedId) {
+        state.deliveryMessageId = acceptedId;
+        if (state.activeTurnParams?.generation === generation) {
+          state.activeTurnParams.messageId = acceptedId;
+        }
+        if (submission.deliveryId?.trim()) {
+          cacheDeliveryMessageId(`${state.providerSessionId}\0${submission.deliveryId.trim()}`, acceptedId);
+        }
+        return;
+      }
     }
     try {
       await this.withProviderSessionLock(state.providerSessionId, async () => {
@@ -3813,7 +3898,14 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       if (isTransientRequestFailure(error)) {
         let acceptance: PromptAcceptance;
         try {
-          acceptance = await this.waitForPromptAcceptance(state, generation, submission.messageId, signal);
+          acceptance = await this.waitForPromptAcceptance(
+            state,
+            generation,
+            submission.messageId,
+            signal,
+            deliveryMatch,
+            submission.deliveryId,
+          );
         } catch (acceptanceError) {
           throw this.normalizeError(acceptanceError, 'prompt acceptance check', undefined, [...state.extraRedactionSecrets]);
         }
