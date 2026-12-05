@@ -38,6 +38,7 @@ import {
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
   revokeAllTurnAuthorityGrantsForServer,
+  revokeTurnAuthorityGrantByToken,
 } from '../../server/src/share/shared-machine-authority.js';
 import { startHookServer, invokeDaemonMemoryMcpTool } from '../../src/daemon/hook-server.js';
 import { MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from '../../src/daemon/memory-mcp-http.js';
@@ -46,9 +47,11 @@ import {
   bindProcessSharedMachineActivity,
   bindSdkTurnOriginsAuthority,
   cleanupSessionSharedMachineAuthorityOnRemoval,
+  clearAllDaemonTurnAuthoritiesOnDisconnect,
   clearProcessSharedMachineAuthoritiesForTests,
   markTreeSessionIdle,
   releaseProcessSharedMachineAuthority,
+  resolveSessionEffectiveSharedMachineAuthority,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import {
   clearCapabilityAuthorizationKeys,
@@ -1022,13 +1025,28 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     expect(obsBefore.some((o) => o.projectionId === firstProjId && o.state === 'active')).toBe(true);
     expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
 
-    // Now explicitly revoke owner tree authority via session removal cleanup while keeping an idle session
-    // record so `postRpc` reaches the shared host without turn authority (`403 shared_host_daemon_authority_required`).
+    // An idle owner retains its tree grant until the session is removed.
     releaseProcessSharedMachineAuthority(BRAIN_SESSION, { forceSettle: true });
-    cleanupSessionSharedMachineAuthorityOnRemoval(BRAIN_SESSION);
     upsertSession({ ...ownerSession, state: 'idle' });
+    markTreeSessionIdle(BRAIN_SESSION);
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: BRAIN_SESSION,
+      identity: { sessionInstanceId: ownerSession.sessionInstanceId!, runtimeEpoch: ownerSession.runtimeEpoch! },
+      sessionRunning: false,
+    }).authority).toBe(ownerToken);
 
-    // Retry with IDENTICAL content: must fail closed and NEVER delete/corrupt `firstProjId` locally or remotely!
+    cleanupSessionSharedMachineAuthorityOnRemoval(BRAIN_SESSION);
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: BRAIN_SESSION,
+      identity: { sessionInstanceId: ownerSession.sessionInstanceId!, runtimeEpoch: ownerSession.runtimeEpoch! },
+      sessionRunning: false,
+    }).authority).toBeNull();
+    clearAllDaemonTurnAuthoritiesOnDisconnect();
+    expect(revokeAllTurnAuthorityGrantsForServer(SERVER_ID)).toBe(1);
+
+    // Retry with IDENTICAL content: must hit the server with absent authority, fail closed (403),
+    // and NEVER delete/corrupt `firstProjId` locally or remotely!
+    const logsBeforeAbsentRetry = testServer.requestLogs.length;
     const retryRejected = await postRpc(ownerSession, {
       tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
       input: { content: duplicateContent, targetScope: 'project_shared' },
@@ -1039,6 +1057,14 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
       result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
     });
     expect(String((retryRejected.body.result as { message?: string }).message ?? '')).toContain('shared_host_daemon_authority_required');
+    expect(testServer.requestLogs.slice(logsBeforeAbsentRetry)).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: `/api/server/${SERVER_ID}/shared-context/processed`,
+        authorityHeader: null,
+        status: 403,
+      }),
+    ]);
 
     // Prior published record in BOTH server and local SQLite (`context_processed_local` & `context_observations`) MUST remain intact!
     expect(testServer.projections.get(firstProjId)?.status).toBe('active');
@@ -1051,6 +1077,7 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
 
     // Brand-new rejected shared write must also leave ZERO local projections or observations behind.
+    const logsBeforeBrandNewAbsent = testServer.requestLogs.length;
     const brandNewRejected = await postRpc(ownerSession, {
       tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
       input: { content: 'Unpublished rejected shared note', targetScope: 'project_shared' },
@@ -1060,6 +1087,83 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
       ok: true,
       result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
     });
+    expect(String((brandNewRejected.body.result as { message?: string }).message ?? '')).toContain('shared_host_daemon_authority_required');
+    expect(testServer.requestLogs.slice(logsBeforeBrandNewAbsent)).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: `/api/server/${SERVER_ID}/shared-context/processed`,
+        authorityHeader: null,
+        status: 403,
+      }),
+    ]);
+    expect(listProcessedProjections(sharedNs).map((p) => p.id)).toEqual([firstProjId]);
+    expect(listContextObservations({ namespaceId: nsRowBefore.id }).map((o) => o.projectionId)).toEqual([firstProjId]);
+    expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
+
+    // Explicit server-side token revocation while the daemon still holds an owner token must
+    // reject with `shared_machine_authority_invalid` (distinct from absent-header rejection)
+    // and likewise leave duplicate/new SQLite, server, and pending states untouched.
+    const revokedOwnerToken = await issueOwnerMachineAuthorityForSession(testServer.db, {
+      actorUserId: OWNER_ID,
+      sourceServerId: SERVER_ID,
+      sessionName: BRAIN_SESSION,
+      projectName: PROJECT_NAME,
+      actionId: 'act-r2-dup-revoked',
+    });
+    expect(revokedOwnerToken).toBeTruthy();
+    upsertSession({ ...ownerSession, state: 'running' });
+    bindProcessSharedMachineActivity(
+      BRAIN_SESSION,
+      { sessionInstanceId: ownerSession.sessionInstanceId!, runtimeEpoch: ownerSession.runtimeEpoch! },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: revokedOwnerToken! },
+      { sessionRunning: true },
+    );
+    expect(revokeTurnAuthorityGrantByToken(SERVER_ID, revokedOwnerToken!)).toBe(true);
+
+    const logsBeforeRevokedDup = testServer.requestLogs.length;
+    const revokedDupRes = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: duplicateContent, targetScope: 'project_shared' },
+    });
+    expect(revokedDupRes.status).toBe(200);
+    expect(revokedDupRes.body).toMatchObject({
+      ok: true,
+      result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
+    });
+    expect(String((revokedDupRes.body.result as { message?: string }).message ?? '')).toContain('shared_machine_authority_invalid');
+    expect(testServer.requestLogs.slice(logsBeforeRevokedDup)).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: `/api/server/${SERVER_ID}/shared-context/processed`,
+        authorityHeader: revokedOwnerToken,
+        status: 403,
+      }),
+    ]);
+
+    const logsBeforeRevokedNew = testServer.requestLogs.length;
+    const revokedNewRes = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: 'Unpublished write after token revocation', targetScope: 'project_shared' },
+    });
+    expect(revokedNewRes.status).toBe(200);
+    expect(revokedNewRes.body).toMatchObject({
+      ok: true,
+      result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
+    });
+    expect(String((revokedNewRes.body.result as { message?: string }).message ?? '')).toContain('shared_machine_authority_invalid');
+    expect(testServer.requestLogs.slice(logsBeforeRevokedNew)).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: `/api/server/${SERVER_ID}/shared-context/processed`,
+        authorityHeader: revokedOwnerToken,
+        status: 403,
+      }),
+    ]);
+
+    expect(testServer.projections.get(firstProjId)?.status).toBe('active');
+    const localAfterRevoke = getProcessedProjectionById(firstProjId);
+    expect(localAfterRevoke?.updatedAt).toBe(localBefore?.updatedAt);
+    expect(localAfterRevoke?.summary).toBe(duplicateContent);
     expect(listProcessedProjections(sharedNs).map((p) => p.id)).toEqual([firstProjId]);
     expect(listContextObservations({ namespaceId: nsRowBefore.id }).map((o) => o.projectionId)).toEqual([firstProjId]);
     expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
