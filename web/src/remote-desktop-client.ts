@@ -236,6 +236,7 @@ export interface RemoteDesktopClientHooks {
 }
 
 export interface RemoteDesktopClientDependencies {
+  accountUserId?: string | null;
   createPeer?: (configuration: RTCConfiguration) => RTCPeerConnection;
   createSocket?: (url: string) => WebSocket;
   fetchTicket?: (serverId: string, signal: AbortSignal) => Promise<string>;
@@ -274,13 +275,15 @@ function defaultGuestSocketUrl(serverId: string): string {
   return `${base}${REMOTE_DESKTOP_SIGNALING_PATH}?${query.toString()}`;
 }
 
-async function defaultFetchTicket(serverId: string, signal: AbortSignal): Promise<string> {
-  const accountUserId = getControlledNodeAccountUserId(serverId) ?? getServerAccountUserId(serverId);
+async function defaultFetchTicket(serverId: string, signal: AbortSignal, explicitAccountUserId?: string | null): Promise<string> {
+  const accountUserId = explicitAccountUserId !== undefined
+    ? explicitAccountUserId
+    : (getControlledNodeAccountUserId(serverId) ?? getServerAccountUserId(serverId));
   const result = await apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
     method: 'POST',
     body: JSON.stringify({ serverId }),
     signal,
-    ...(accountUserId ? { accountUserId } : {}),
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
   });
   if (!result || typeof result.ticket !== 'string' || result.ticket.length === 0) {
     throw new Error('remote_desktop_invalid_ticket');
@@ -518,7 +521,7 @@ class RemoteDesktopSignalingSocket {
     const abort = new AbortController();
     this.ticketAbort = abort;
     const guestBootstrapProof = resume ? undefined : this.deps.guestBootstrapProof;
-    const fetchTicket = this.deps.fetchTicket ?? defaultFetchTicket;
+    const fetchTicket = this.deps.fetchTicket ?? ((sid: string, sig: AbortSignal) => defaultFetchTicket(sid, sig, this.deps.accountUserId));
     let ticket = '';
     if (!this.guest) {
       if (resume) {

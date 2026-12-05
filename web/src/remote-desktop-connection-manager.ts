@@ -22,6 +22,8 @@ export interface RemoteDesktopHostTarget {
   serverId: string;
   /** Additive canonical identity; current machine DTOs fall back to serverId. */
   remoteDesktopHostId?: string | null;
+  /** Explicit account scope when opening a companion or disambiguating overlapping host IDs. */
+  accountUserId?: string | null;
 }
 
 export type RemoteDesktopPresentationRef = object;
@@ -97,6 +99,7 @@ export interface RemoteDesktopManagedConnection extends RemoteDesktopConnectionC
 interface ManagedEntry {
   readonly hostKey: string;
   serverId: string;
+  accountUserId?: string | null;
   client: RemoteDesktopConnectionClient;
   clientGeneration: number;
   snapshot: RemoteDesktopSnapshot;
@@ -130,6 +133,7 @@ export interface RemoteDesktopConnectionManagerDependencies {
   createClient?(
     serverId: string,
     hooks: RemoteDesktopClientHooks,
+    dependencies?: { accountUserId?: string | null },
   ): RemoteDesktopConnectionClient;
   visibility?: RemoteDesktopPageVisibility;
 }
@@ -179,7 +183,7 @@ export class RemoteDesktopConnectionManager {
 
   constructor(dependencies: RemoteDesktopConnectionManagerDependencies = {}) {
     this.createClient = dependencies.createClient
-      ?? ((serverId, hooks) => new RemoteDesktopClient(serverId, hooks));
+      ?? ((serverId, hooks, deps) => new RemoteDesktopClient(serverId, hooks, deps));
     this.visibility = dependencies.visibility ?? documentPageVisibility();
   }
 
@@ -187,13 +191,13 @@ export class RemoteDesktopConnectionManager {
     const hostKey = remoteDesktopHostKey(target);
     const existing = this.entries.get(hostKey);
     if (existing) {
-      if (existing.serverId !== target.serverId) {
-        this.replaceExecutionEndpoint(existing, target.serverId);
+      if (existing.serverId !== target.serverId || existing.accountUserId !== target.accountUserId) {
+        this.replaceExecutionEndpoint(existing, target.serverId, target.accountUserId);
       }
       return existing.connection;
     }
 
-    const entry = this.createEntry(hostKey, target.serverId);
+    const entry = this.createEntry(hostKey, target.serverId, target.accountUserId);
     this.entries.set(hostKey, entry);
     this.notifyManagerListeners();
     return entry.connection;
@@ -282,10 +286,11 @@ export class RemoteDesktopConnectionManager {
     }
   }
 
-  private createEntry(hostKey: string, serverId: string): ManagedEntry {
+  private createEntry(hostKey: string, serverId: string, accountUserId?: string | null): ManagedEntry {
     const entry = {
       hostKey,
       serverId,
+      accountUserId,
       client: null as unknown as RemoteDesktopConnectionClient,
       clientGeneration: 1,
       snapshot: null as unknown as RemoteDesktopSnapshot,
@@ -310,10 +315,14 @@ export class RemoteDesktopConnectionManager {
   }
 
   private newClient(entry: ManagedEntry, generation: number): RemoteDesktopConnectionClient {
-    return this.createClient(entry.serverId, {
-      onSnapshot: (snapshot) => this.receiveSnapshot(entry, generation, snapshot),
-      onDaemonReconnected: () => this.receiveDaemonReconnected(entry, generation),
-    });
+    return this.createClient(
+      entry.serverId,
+      {
+        onSnapshot: (snapshot) => this.receiveSnapshot(entry, generation, snapshot),
+        onDaemonReconnected: () => this.receiveDaemonReconnected(entry, generation),
+      },
+      entry.accountUserId !== undefined ? { accountUserId: entry.accountUserId } : undefined,
+    );
   }
 
   private snapshotForPresentation(
@@ -646,14 +655,15 @@ export class RemoteDesktopConnectionManager {
     if (entry.started) void this.startCurrentClient(entry, reconnectAttempt);
   }
 
-  private replaceExecutionEndpoint(entry: ManagedEntry, serverId: string): void {
-    if (entry.stopped || entry.serverId === serverId) return;
+  private replaceExecutionEndpoint(entry: ManagedEntry, serverId: string, accountUserId?: string | null): void {
+    if (entry.stopped || (entry.serverId === serverId && entry.accountUserId === accountUserId)) return;
     this.clearReconnectTimers(entry);
     const previous = entry.client;
     entry.clientGeneration += 1;
     entry.lastSeenClientClipboardUpdateId = 0;
     entry.controllerClipboardUpdate = undefined;
     entry.serverId = serverId;
+    entry.accountUserId = accountUserId;
     previous.stop(REMOTE_DESKTOP_STOP_ORIGIN.EXECUTION_ENDPOINT_CHANGE);
     entry.client = this.newClient(entry, entry.clientGeneration);
     this.applyActiveClipboardSyncPreference(entry);

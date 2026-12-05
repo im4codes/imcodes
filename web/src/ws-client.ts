@@ -581,6 +581,7 @@ export class WsClient {
   private serverId: string;
   private shareTarget: ShareTarget | null;
   private accountUserId: string | null = null;
+  private explicitAccountUserId: string | null | undefined = undefined;
   private shareCoverageSnapshot: ShareAuthorizationSnapshot | null = null;
   private _connected = false;
   /**
@@ -743,12 +744,25 @@ export class WsClient {
     this.baseUrl = baseUrl;
     this.serverId = serverId;
     this.shareTarget = options.shareTarget ?? null;
-    this.accountUserId = typeof options.accountUserId === 'string'
-      ? (options.accountUserId.trim() || null)
-      : null;
+    if (options.accountUserId !== undefined) {
+      this.explicitAccountUserId = typeof options.accountUserId === 'string'
+        ? (options.accountUserId.trim() || null)
+        : null;
+      this.accountUserId = this.explicitAccountUserId;
+    } else {
+      this.explicitAccountUserId = undefined;
+      this.accountUserId = null;
+    }
+  }
+
+  getExplicitAccountUserId(): string | null | undefined {
+    return this.explicitAccountUserId;
   }
 
   getAccountUserId(): string | null {
+    if (this.explicitAccountUserId !== undefined) {
+      return this.explicitAccountUserId;
+    }
     return this.accountUserId ?? getServerAccountUserId(this.serverId);
   }
 
@@ -2480,20 +2494,20 @@ export class WsClient {
         }, WS_TICKET_TIMEOUT_MS);
         this.wsTicketTimer = ticketTimer;
       });
-      const ticketAccountUserId = this.getAccountUserId();
+      const ticketAccountUserId = this.getExplicitAccountUserId();
       const data = await Promise.race<{ ticket: string; claims?: ShareScopedTicketClaims }>([
         this.shareTarget
           ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ target: this.shareTarget }),
             signal: ticketAbort.signal,
-            ...(ticketAccountUserId ? { accountUserId: ticketAccountUserId } : {}),
+            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
           })
           : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
             method: 'POST',
             body: JSON.stringify({ serverId: this.serverId }),
             signal: ticketAbort.signal,
-            ...(ticketAccountUserId ? { accountUserId: ticketAccountUserId } : {}),
+            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
           }),
         ticketTimeout,
       ]);

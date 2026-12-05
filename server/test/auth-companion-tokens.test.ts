@@ -5,6 +5,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
 import { authRoutes } from '../src/routes/auth.js';
+import { passkeyRoutes } from '../src/routes/passkey-auth.js';
+import { bindRoutes } from '../src/routes/bind.js';
+import { adminRoutes } from '../src/routes/admin.js';
+import { enrollRoutes } from '../src/routes/enroll.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
 import { COOKIE_ACCOUNTS, COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
@@ -52,10 +56,21 @@ function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
+interface MemApiKey {
+  id: string;
+  user_id: string;
+  key_hash: string;
+  label: string | null;
+  created_at: number;
+  revoked_at: number | null;
+  grace_expires_at: number | null;
+}
+
 function createCompanionMemDb() {
   const users = new Map<string, MemUser>();
   const refreshTokens = new Map<string, MemRefresh>();
   const servers = new Map<string, MemServer>();
+  const apiKeys = new Map<string, MemApiKey>();
   const revokedSessions = new Set<string>();
   const auditLogs: Array<{ action: string; userId: string }> = [];
 
@@ -64,6 +79,39 @@ function createCompanionMemDb() {
   const db = {
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = norm(sql);
+      if (s.includes('from api_keys') && s.includes('where key_hash = $1')) {
+        const keyHash = String(params[0]);
+        const now = Number(params[1] ?? Date.now());
+        for (const k of apiKeys.values()) {
+          if (k.key_hash !== keyHash || k.revoked_at !== null) continue;
+          if (k.grace_expires_at !== null && k.grace_expires_at <= now) continue;
+          const u = users.get(k.user_id);
+          return {
+            id: k.id,
+            user_id: k.user_id,
+            user_status: u?.status ?? null,
+            password_must_change: u?.password_must_change ?? false,
+            sessions_valid_after: u?.sessions_valid_after ?? 0,
+          } as unknown as T;
+        }
+        return null;
+      }
+      if (s.includes('from api_keys ak') && s.includes('where ak.id = $1 and ak.key_hash = $2')) {
+        const k = apiKeys.get(String(params[0]));
+        if (!k || k.key_hash !== String(params[1])) return null;
+        const u = users.get(k.user_id);
+        return {
+          id: k.id,
+          revoked_at: k.revoked_at,
+          grace_expires_at: k.grace_expires_at,
+          user_status: u?.status ?? 'active',
+        } as unknown as T;
+      }
+      if (s.includes('select id from api_keys where id = $1 and user_id = $2')) {
+        const k = apiKeys.get(String(params[0]));
+        if (!k || k.user_id !== String(params[1])) return null;
+        return { id: k.id } as unknown as T;
+      }
       if (s.includes('from users where id =')) {
         const u = users.get(String(params[0]));
         if (!u) return null;
@@ -137,6 +185,12 @@ function createCompanionMemDb() {
     },
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
       const s = norm(sql);
+      if (s.includes('from api_keys where user_id = $1')) {
+        const uid = String(params[0]);
+        return Array.from(apiKeys.values())
+          .filter((k) => k.user_id === uid)
+          .sort((a, b) => b.created_at - a.created_at) as unknown as T[];
+      }
       if (s.includes('from refresh_tokens') && s.includes('used_at is null') && s.includes('user_id = $1')) {
         const uid = String(params[0]);
         const now = Number(params[1]);
@@ -152,6 +206,19 @@ function createCompanionMemDb() {
     },
     execute: async (sql: string, params: unknown[] = []): Promise<{ changes: number }> => {
       const s = norm(sql);
+      if (s.includes('insert into api_keys')) {
+        const [id, userId, keyHash, labelOrCreated, maybeCreated] = params;
+        const hasLabel = params.length >= 5;
+        apiKeys.set(String(id), {
+          id: String(id),
+          user_id: String(userId),
+          key_hash: String(keyHash),
+          label: hasLabel && labelOrCreated !== null ? String(labelOrCreated) : null,
+          created_at: Number(hasLabel ? maybeCreated : labelOrCreated),
+          revoked_at: null,
+          grace_expires_at: null,
+        });
+      }
       if (s.includes('insert into auth_audit_log')) {
         auditLogs.push({ action: String(params[2] ?? ''), userId: String(params[1] ?? '') });
       }
@@ -162,7 +229,7 @@ function createCompanionMemDb() {
     close: async () => {},
   } as unknown as Database;
 
-  return { db, users, refreshTokens, servers, auditLogs };
+  return { db, users, refreshTokens, servers, apiKeys, auditLogs };
 }
 
 function makeEnv(db: Database): Env {
@@ -190,6 +257,10 @@ function buildTestApp(db: Database) {
   });
   app.use('/api/*', csrfMiddleware());
   app.route('/api/auth', authRoutes);
+  app.route('/api/auth/passkey', passkeyRoutes);
+  app.route('/api/bind', bindRoutes);
+  app.route('/api/admin', adminRoutes);
+  app.route('/api/enroll', enrollRoutes);
 
   app.get('/api/test/whoami', requireAuth(), async (c) => {
     return c.json({
@@ -646,5 +717,117 @@ describe('Companion account tokens & real-time isolated authorization', () => {
       headers: { Authorization: `Bearer ${selfCompJwt}` },
     });
     expect(craftedRes.status).toBe(401);
+  });
+
+  it('rejects companion tokens on ALL account/credential/admin/device-bind endpoints while preserving interactive and api_key routes', async () => {
+    const { app, env } = buildTestApp(dbState.db);
+    const jwtA = await makePrimaryCookie(env, 'user_a');
+    const slots: AccountCookieSlot[] = [
+      { u: 'user_a', t: 'raw_rt_a' },
+      { u: 'user_b', t: 'raw_rt_b' },
+    ];
+
+    const rawApiKeyB = 'deck_' + 'b'.repeat(64);
+    dbState.apiKeys.set('key_b_1', {
+      id: 'key_b_1',
+      user_id: 'user_b',
+      key_hash: sha256Hex(rawApiKeyB),
+      label: 'Existing B key',
+      created_at: Date.now() - 10_000,
+      revoked_at: null,
+      grace_expires_at: null,
+    });
+
+    const mintRes = await app.request('/api/auth/companion-tokens', {
+      method: 'POST',
+      headers: {
+        Cookie: makeSlotsCookieHeader(slots, jwtA, 'csrf-tok-1'),
+        [HEADER_CSRF]: 'csrf-tok-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ targetUserIds: ['user_b'] }),
+    });
+    expect(mintRes.status).toBe(200);
+    const { tokens } = await mintRes.json() as { tokens: Record<string, { token: string }> };
+    const tokB = tokens.user_b.token;
+    const compHeaders = {
+      Authorization: `Bearer ${tokB}`,
+      [EXPECTED_USER_ID_HEADER]: 'user_b',
+      'Content-Type': 'application/json',
+    };
+
+    const blockedCompanionCalls: Array<[string, string, unknown?]> = [
+      ['POST', '/api/auth/user/me/keys', { label: 'escalated' }],
+      ['GET', '/api/auth/user/me/keys'],
+      ['DELETE', '/api/auth/user/me/keys/key_b_1'],
+      ['POST', '/api/auth/user/user_b/rotate-key'],
+      ['DELETE', '/api/auth/user/user_b/key'],
+      ['DELETE', '/api/auth/user/me'],
+      ['PATCH', '/api/auth/user/me', { displayName: 'Hacked' }],
+      ['POST', '/api/auth/password/change', { currentPassword: 'x', newPassword: 'y'.repeat(12) }],
+      ['POST', '/api/auth/email/bind', { email: 'x@example.com', code: '123456' }],
+      ['POST', '/api/auth/desktop/nonce'],
+      ['POST', '/api/auth/logout'],
+      ['POST', '/api/auth/switch-account', { targetUserId: 'user_a' }],
+      ['GET', '/api/auth/accounts'],
+      ['POST', '/api/auth/companion-tokens', {}],
+      ['GET', '/api/auth/passkey/credentials'],
+      ['POST', '/api/auth/passkey/register/begin', {}],
+      ['DELETE', '/api/auth/passkey/credentials/cred_1'],
+      ['POST', '/api/bind/direct', { serverId: 'srv_b' }],
+      ['POST', '/api/bind/rebind', { serverId: 'srv_b' }],
+      ['POST', '/api/enroll/v2/direct', {}],
+      ['GET', '/api/admin/users'],
+    ];
+
+    for (const [method, path, body] of blockedCompanionCalls) {
+      const res = await app.request(path, {
+        method,
+        headers: compHeaders,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(res.status, `${method} ${path} must reject companion token with 403`).toBe(403);
+      const payload = await res.json() as { error?: string; reason?: string };
+      expect(payload.error, `${method} ${path} error`).toBe('forbidden');
+      expect(payload.reason, `${method} ${path} reason`).toBe('companion_credential_not_accepted');
+    }
+
+    // api_key still keeps existing capability on /user/me/keys, but is refused on interactive-only /accounts & /companion-tokens
+    const apiKeyListRes = await app.request('/api/auth/user/me/keys', {
+      headers: {
+        Authorization: `Bearer ${rawApiKeyB}`,
+        [EXPECTED_USER_ID_HEADER]: 'user_b',
+      },
+    });
+    expect(apiKeyListRes.status).toBe(200);
+
+    const apiKeyAccountsRes = await app.request('/api/auth/accounts', {
+      headers: {
+        Authorization: `Bearer ${rawApiKeyB}`,
+        [EXPECTED_USER_ID_HEADER]: 'user_b',
+      },
+    });
+    expect(apiKeyAccountsRes.status).toBe(403);
+    expect(await apiKeyAccountsRes.json()).toMatchObject({ error: 'forbidden', reason: 'credential_kind_not_accepted' });
+
+    const apiKeyCompTokensRes = await app.request('/api/auth/companion-tokens', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${rawApiKeyB}`,
+        [EXPECTED_USER_ID_HEADER]: 'user_b',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(apiKeyCompTokensRes.status).toBe(403);
+    expect(await apiKeyCompTokensRes.json()).toMatchObject({ error: 'forbidden', reason: 'credential_kind_not_accepted' });
+
+    // Companion Bearer STILL passes normal non-management user endpoints like requireAuth() and ws-ticket
+    const okWsRes = await app.request('/api/auth/ws-ticket', {
+      method: 'POST',
+      headers: compHeaders,
+      body: JSON.stringify({ serverId: 'srv_b' }),
+    });
+    expect(okWsRes.status).toBe(200);
   });
 });

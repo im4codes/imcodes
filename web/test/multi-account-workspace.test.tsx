@@ -431,3 +431,300 @@ describe('Multi-account workspace UI projection, badges & CloudDocs account swit
     });
   });
 });
+
+describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & CloudDocs fail-closed clear', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it('P0 #2: isolates overlapping serverId across Primary A and Companion B via explicit scope + fails closed on dropped companion', async () => {
+    const seenRequests: Array<{ url: string; auth: string | null; expectedUser: string | null }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        url,
+        auth: headers.get('Authorization'),
+        expectedUser: headers.get('X-IMCodes-Expected-User-Id'),
+      });
+      if (url.includes('/api/auth/ws-ticket')) {
+        return jsonResponse({ ticket: `t-${headers.get('X-IMCodes-Expected-User-Id')}` });
+      }
+      if (url.includes('/api/server/srv_overlap/timeline/history')) {
+        return jsonResponse({ events: [], hasMore: false, epoch: 1 });
+      }
+      if (url.includes('/api/server/srv_overlap/session/send') || url.includes('/api/server/srv_overlap/session/cancel')) {
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes('/api/server/srv_overlap/upgrade')) {
+        return jsonResponse({ currentVersion: '1.0.0', latestVersion: '1.0.0' });
+      }
+      if (url.includes('/api/machines')) {
+        return jsonResponse({
+          machines: [
+            {
+              serverId: 'srv_overlap',
+              nodeId: '2000000001',
+              refName: 'primary-mac',
+              displayName: 'Primary Overlapping Node',
+              os: 'mac',
+              online: true,
+              execEnabled: true,
+              accessRole: 'owner',
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/enroll/v2/availability')) {
+        return jsonResponse({ available: [], artifacts: [] });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const api = await import('../src/api.js');
+    const { WsClient } = await import('../src/ws-client.js');
+    const { dispatchSessionSend } = await import('../src/session-send-transport.js');
+    const { RemoteDesktopConnectionManager } = await import('../src/remote-desktop-connection-manager.js');
+    const { ControlledNodesPanel } = await import('../src/components/ControlledNodesPanel.js');
+    const { __resetMachinesForTests } = await import('../src/hooks/useMachines.js');
+    __resetMachinesForTests();
+
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_a');
+    api.setCompanionTokenEntries({
+      user_b: { userId: 'user_b', token: 'tok_b_overlap', expiresAt: Date.now() + 300_000, source: 'plugin' },
+    });
+    // Even if companionServerOwners maps srv_overlap -> user_b, explicit primary scope (null) wins for A!
+    api.setCompanionServerOwners([['srv_overlap', 'user_b']]);
+
+    // 1. Active shared entry view on overlapping srv_overlap owned by B
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+    await api.sendSessionViaHttp('srv_overlap', { sessionName: 's1', text: 'hi' });
+    await api.fetchTimelineHistoryHttp('srv_overlap', 's1', { limit: 10 });
+    expect(seenRequests.slice(-2).every((r) => r.auth === 'Bearer tok_b_overlap' && r.expectedUser === 'user_b')).toBe(true);
+
+    // 2. Switching active scope to Primary (null) immediately routes HTTP sends/history to A
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: null });
+    await api.sendSessionViaHttp('srv_overlap', { sessionName: 's1', text: 'hi-a' });
+    await api.fetchTimelineHistoryHttp('srv_overlap', 's1', { limit: 10 });
+    expect(seenRequests.slice(-2).every((r) => r.auth === null && r.expectedUser === 'user_a')).toBe(true);
+
+    // 3. Primary WsClient(accountUserId=null) HTTP fallback overrides companion active scope -> routes to A!
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+    const primaryWs = new WsClient('https://app.example.com', 'srv_overlap', { accountUserId: null });
+    primaryWs.sendSessionCommandUrgent = () => { throw new Error('ws_down'); };
+    dispatchSessionSend(primaryWs, 'srv_overlap', { sessionName: 's1', text: 'fallback-a' });
+    await waitFor(() => {
+      const sendReq = seenRequests.find((r) => r.url.includes('/session/send') && seenRequests.indexOf(r) >= 4);
+      expect(sendReq?.expectedUser).toBe('user_a');
+      expect(sendReq?.auth).toBeNull();
+    });
+
+    // 4. Explicit companion scope fails CLOSED when companion token is cleared (never falls back to primary A!)
+    api.clearCompanionAccountState('user_b');
+    await expect(api.sendSessionViaHttp('srv_overlap', { sessionName: 's1', text: 'must-fail' }, { accountUserId: 'user_b' }))
+      .rejects.toMatchObject({ status: 401 });
+
+    // Re-seed user_b token and verify RemoteDesktopConnectionManager scopes tickets per target.accountUserId
+    api.setCompanionTokenEntries({
+      user_b: { userId: 'user_b', token: 'tok_b_overlap', expiresAt: Date.now() + 300_000, source: 'plugin' },
+    });
+    const { RemoteDesktopClient } = await import('../src/remote-desktop-client.js');
+    const manager = new RemoteDesktopConnectionManager({
+      createClient: (sid, hooks, deps) => new RemoteDesktopClient(sid, hooks, {
+        ...deps,
+        createPeer: () => ({} as RTCPeerConnection),
+        createSocket: () => ({
+          readyState: 1,
+          send: () => {},
+          close: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        } as unknown as WebSocket),
+      }),
+    });
+    const connB = manager.connection({ serverId: 'srv_overlap', remoteDesktopHostId: 'host_overlap', accountUserId: 'user_b' });
+    void connB.start();
+    await waitFor(() => {
+      const ticketCall = seenRequests.find((r) => r.url.includes('/api/auth/ws-ticket'));
+      expect(ticketCall?.expectedUser).toBe('user_b');
+      expect(ticketCall?.auth).toBe('Bearer tok_b_overlap');
+    });
+    // Switching same host target to primary A replaces execution endpoint and fetches ticket as primary A
+    const connA = manager.connection({ serverId: 'srv_overlap', remoteDesktopHostId: 'host_overlap', accountUserId: null });
+    void connA.start();
+    await waitFor(() => {
+      const ticketCalls = seenRequests.filter((r) => r.url.includes('/api/auth/ws-ticket'));
+      expect(ticketCalls.length).toBeGreaterThanOrEqual(2);
+      expect(ticketCalls[ticketCalls.length - 1]?.expectedUser).toBe('user_a');
+      expect(ticketCalls[ticketCalls.length - 1]?.auth).toBeNull();
+    });
+
+    // 5. ControlledNodesPanel keeps primary srv_overlap scoped to A even when companionServerOwners mentions srv_overlap -> user_b
+    render(<ControlledNodesPanel primaryAccountBadge="Personal" />);
+    await waitFor(() => {
+      const upg = seenRequests.find((r) => r.url.includes('/api/server/srv_overlap/upgrade'));
+      expect(upg?.expectedUser).toBe('user_a');
+      expect(upg?.auth).toBeNull();
+    });
+  });
+
+  it('P0 #3: rejects in-flight companion token resolution & JSON reads when identity or epoch changes mid-flight', async () => {
+    let resolveJson!: (v: unknown) => void;
+    let resolveTokensFetch!: (r: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return await new Promise<Response>((resolve) => {
+          resolveTokensFetch = resolve;
+        });
+      }
+      if (url.endsWith('/api/server/srv_slow/sessions')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          json: () => new Promise((resolve) => {
+            resolveJson = resolve;
+          }),
+          text: async () => '{}',
+        } as unknown as Response;
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const api = await import('../src/api.js');
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_a');
+
+    // Case A: in-flight fetchCompanionTokens superseded by clearCompanionAccountState('user_b')
+    const tokenPromise = api.fetchCompanionTokens(['user_b']);
+    await waitFor(() => {
+      expect(typeof resolveTokensFetch).toBe('function');
+    });
+    api.clearCompanionAccountState('user_b');
+    resolveTokensFetch(jsonResponse({
+      tokens: {
+        user_b: { userId: 'user_b', token: 'tok_stale_race', expiresAt: Date.now() + 300_000, source: 'plugin' },
+      },
+    }));
+    await expect(tokenPromise).rejects.toThrow();
+    expect(api.getValidCompanionTokenSync('user_b')).toBeNull();
+
+    // Case B: in-flight JSON body parse superseded by primary user switch
+    api.setCompanionTokenEntries({
+      user_b: { userId: 'user_b', token: 'tok_b_ok', expiresAt: Date.now() + 300_000, source: 'plugin' },
+    });
+    const slowReq = api.apiFetch('/api/server/srv_slow/sessions', { accountUserId: 'user_b' });
+    await waitFor(() => {
+      expect(typeof resolveJson).toBe('function');
+    });
+    api.configureExpectedUserId('user_switched');
+    resolveJson({ sessions: [{ name: 'stale_session' }] });
+    await expect(slowReq).rejects.toMatchObject({ status: 409, body: 'auth_identity_changed' });
+  });
+
+  it('P0 #4: CloudDocsPanel clears prior account documents synchronously on switch failure and on automatic companion exit', async () => {
+    let failEnt = false;
+    let failPrimaryOnSecondLoad = false;
+    let primaryCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      const authHeader = headers.get('Authorization');
+      if (url.endsWith('/api/auth/companion-tokens')) {
+        return jsonResponse({
+          tokens: {
+            user_ent: { userId: 'user_ent', token: 'tok_ent_docs', expiresAt: Date.now() + 300_000, source: 'plugin' },
+          },
+        });
+      }
+      if (url.includes('/api/cloud-docs/teams')) return jsonResponse({ teams: [] });
+      if (url.includes('/api/recent-documents')) return jsonResponse({ items: [] });
+      if (url.includes('/api/cloud-docs')) {
+        if (authHeader === 'Bearer tok_ent_docs') {
+          if (failEnt) return jsonResponse({ error: 'ent_down' }, 500);
+          return jsonResponse({
+            folders: [],
+            docs: [
+              { id: 'doc_ent', name: 'Secret Ent Plan.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', sizeBytes: 100, updatedAt: Date.now(), createdAt: Date.now() },
+            ],
+          });
+        }
+        primaryCalls += 1;
+        if (failPrimaryOnSecondLoad && primaryCalls >= 2) {
+          return jsonResponse({ error: 'primary_down' }, 500);
+        }
+        return jsonResponse({
+          folders: [],
+          docs: [
+            { id: 'doc_home', name: 'Home Plan.md', mimeType: 'text/markdown', sizeBytes: 50, updatedAt: Date.now(), createdAt: Date.now() },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const api = await import('../src/api.js');
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_home');
+
+    const { CloudDocsPanel } = await import('../src/components/CloudDocsPanel.js');
+    const companions = [
+      { userId: 'user_ent', username: 'ent', displayName: 'Acme Corp', source: 'plugin' as const, badgeLabel: 'Acme Corp' },
+    ];
+    const { rerender } = render(
+      <CloudDocsPanel
+        initialTab="my_docs"
+        companionAccounts={companions}
+        primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Home Plan.md')).toBeTruthy();
+    });
+
+    // 1. Switch to companion while companion fails -> Home Plan.md MUST disappear immediately (not left visible under Acme Corp)
+    failEnt = true;
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+    await waitFor(() => {
+      expect(screen.queryByText('Home Plan.md')).toBeNull();
+      expect(screen.getByText(/ent_down|Failed to load/i)).toBeTruthy();
+    });
+
+    // 2. Load companion successfully, then force automatic companion exit while primary reload fails -> Secret Ent Plan.docx MUST disappear!
+    failEnt = false;
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-primary'));
+    await waitFor(() => expect(screen.getByText('Home Plan.md')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('cloud-docs-account-pill-user_ent'));
+    await waitFor(() => expect(screen.getByText('Secret Ent Plan.docx')).toBeTruthy());
+
+    failPrimaryOnSecondLoad = true;
+    rerender(
+      <CloudDocsPanel
+        initialTab="my_docs"
+        companionAccounts={[]}
+        primaryAccount={{ userId: 'user_home', badge: 'Personal' }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByText('Secret Ent Plan.docx')).toBeNull();
+    });
+  });
+});

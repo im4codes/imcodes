@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { authFailureResponse, hasChangedClientIdentity, resolveAuthOutcome, resolveAuthOutcomeFresh } from '../security/authorization.js';
+import { authFailureResponse, COMPANION_CREDENTIAL_REFUSAL, hasChangedClientIdentity, resolveAuthOutcome, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import { Hono } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import type { Context } from 'hono';
@@ -76,6 +76,9 @@ async function resolveAuthedUser(
   }
   if (resolution.denied) {
     return { ok: false, identityChanged: false, denied: resolution.denied, response: authFailureResponse(c, resolution) };
+  }
+  if (resolution.auth?.credentialKind === 'companion' || resolution.auth?.companionParentUserId) {
+    return { ok: false, identityChanged: false, response: c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403) };
   }
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) {
@@ -567,6 +570,9 @@ passkeyRoutes.post('/register/complete', async (c) => {
     }
     if (currentOutcome.denied) {
       return failRegister(403, currentOutcome.denied);
+    }
+    if (currentOutcome.auth?.credentialKind === 'companion' || currentOutcome.auth?.companionParentUserId) {
+      return failRegister(403, COMPANION_CREDENTIAL_REFUSAL);
     }
     const currentUserId = currentOutcome.auth && !currentOutcome.auth.serverId ? currentOutcome.auth.userId : null;
     if (!currentUserId) {

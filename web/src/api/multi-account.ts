@@ -1,5 +1,5 @@
 import type { AccountsListResponse, CompanionTokensResponse, SwitchAccountResponse } from '@shared/multi-account.js';
-import { apiFetch, setCompanionTokenEntries, syncWebCookieUserMarker } from '../api.js';
+import { apiFetch, fetchCompanionTokens as fetchCompanionTokensFromApi, syncWebCookieUserMarker } from '../api.js';
 
 export { syncWebCookieUserMarker };
 
@@ -8,13 +8,7 @@ export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
 }
 
 export async function fetchCompanionTokens(targetUserIds?: string[]): Promise<CompanionTokensResponse> {
-  const res = await apiFetch<CompanionTokensResponse>('/api/auth/companion-tokens', {
-    method: 'POST',
-    body: JSON.stringify(targetUserIds ? { targetUserIds } : {}),
-    skipAuthExpired: true,
-  });
-  setCompanionTokenEntries(res.tokens ?? {}, { replace: !targetUserIds });
-  return res;
+  return fetchCompanionTokensFromApi(targetUserIds);
 }
 
 export async function switchAuthAccount(userId: string): Promise<SwitchAccountResponse> {

@@ -18,7 +18,17 @@ import {
 } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword, verifyPassword } from '../security/crypto.js';
 import { checkAuthLockout, rateLimiter, recordAuthFailure } from '../security/lockout.js';
-import { authFailureResponse, DOC_COLLABORATOR_SCOPE_REFUSAL, hasChangedClientIdentity, requireAuth, resolveAuthOutcome, resolveServerWebSocketAccess, type ResolveAuthOptions } from '../security/authorization.js';
+import {
+  authFailureResponse,
+  COMPANION_CREDENTIAL_REFUSAL,
+  CREDENTIAL_KIND_REFUSAL,
+  DOC_COLLABORATOR_SCOPE_REFUSAL,
+  hasChangedClientIdentity,
+  requireAuth,
+  resolveAuthOutcome,
+  resolveServerWebSocketAccess,
+  type ResolveAuthOptions,
+} from '../security/authorization.js';
 import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 import {
   buildDesktopSetupCallbackRedirectUrl,
@@ -127,17 +137,23 @@ async function resolveAccountAuth(
   options?: ResolveAuthOptions,
 ): Promise<{ ok: true; userId: string } | { ok: false; response: Response }> {
   // The ONE credential resolver (security/authorization.ts): login cookie / bearer JWT / API key, each followed by the account check, so a
-  // disabled or pending user holds no identity here either. A daemon server-token is not an account credential for these routes.
+  // disabled or pending user holds no identity here either. Daemon server-tokens and short-lived companion credentials never manage accounts or keys.
   const h = c as unknown as Parameters<typeof resolveAuthOutcome>[0] & Pick<import('hono').Context, 'json'>;
   const resolution = await resolveAuthOutcome(h, options);
   if (resolution.identityChanged) {
     return { ok: false, response: authFailureResponse(h, resolution) };
   }
-  const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
-  if (!userId) {
+  const auth = resolution.auth;
+  if (!auth || auth.serverId || auth.credentialKind === 'daemon') {
     return { ok: false, response: h.json({ error: 'unauthorized' }, 401) };
   }
-  return { ok: true, userId };
+  if (auth.credentialKind === 'companion' || auth.companionParentUserId) {
+    return { ok: false, response: h.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403) };
+  }
+  if (auth.credentialKind === 'doc_collaborator' || auth.scope === 'doc_collaborator') {
+    return { ok: false, response: h.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403) };
+  }
+  return { ok: true, userId: auth.userId };
 }
 
 type AuthAuditEntry = {
@@ -466,6 +482,9 @@ authRoutes.delete('/user/me/keys/:keyId', async (c) => {
   const keyId = c.req.param('keyId');
   const resolution = await resolveAuthOutcome(c);
   if (resolution.identityChanged) return authFailureResponse(c, resolution);
+  if (resolution.auth?.credentialKind === 'companion' || resolution.auth?.companionParentUserId) {
+    return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
+  }
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) {
     // Allow an already-revoked/disabled key holder presenting the exact matching raw key + keyId
@@ -652,7 +671,7 @@ const desktopNonceSchema = z.object({
   callbackUrl: z.string().min(1).max(512),
 });
 
-authRoutes.post('/desktop/nonce', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+authRoutes.post('/desktop/nonce', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = desktopNonceSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
@@ -984,12 +1003,12 @@ const bindEmailSchema = z.object({
 
 // POST /api/auth/email/bind — initial verified-email binding for pre-email accounts
 authRoutes.post('/email/bind', async (c) => {
-  if (!isEmailAuthEnabled(c.env)) {
-    return c.json({ error: AUTH_ERROR_CODES.EMAIL_AUTH_DISABLED }, 403);
-  }
   const authed = await resolveAccountAuth(c);
   if (!authed.ok) return authed.response;
   const userId = authed.userId;
+  if (!isEmailAuthEnabled(c.env)) {
+    return c.json({ error: AUTH_ERROR_CODES.EMAIL_AUTH_DISABLED }, 403);
+  }
 
   const userLockout = await checkAuthLockout(c.env.DB, `user:${userId}`);
   if (userLockout.locked) {
@@ -1848,6 +1867,9 @@ authRoutes.post('/logout', async (c) => {
   if (!allowChangedClientIdentity && authResolution.identityChanged) {
     return authFailureResponse(c, authResolution);
   }
+  if (authResolution.auth?.credentialKind === 'companion' || authResolution.auth?.companionParentUserId) {
+    return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
+  }
   const activeUserId = authResolution.auth && !authResolution.auth.serverId ? authResolution.auth.userId : null;
   const isSecure = isSecureCookieRequest(c);
   const existingSlots = parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS));
@@ -2018,7 +2040,13 @@ authRoutes.get('/accounts', async (c) => {
   const db = c.env.DB;
   const isSecure = isSecureCookieRequest(c);
   const activeRes = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
-  const activeUserId = activeRes.auth && !activeRes.auth.serverId && !activeRes.auth.companionParentUserId
+  if (activeRes.auth?.credentialKind === 'companion' || activeRes.auth?.companionParentUserId) {
+    return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
+  }
+  if (activeRes.auth && activeRes.auth.credentialKind !== 'interactive') {
+    return c.json({ error: 'forbidden', reason: CREDENTIAL_KIND_REFUSAL }, 403);
+  }
+  const activeUserId = activeRes.auth?.credentialKind === 'interactive'
     ? activeRes.auth.userId
     : null;
   const rawAccountsCookie = getCookie(c, COOKIE_ACCOUNTS);
@@ -2147,10 +2175,14 @@ const companionTokensSchema = z.object({
 }).optional();
 
 // POST /api/auth/companion-tokens — mint short-lived companion-account Bearer JWTs without mutating primary cookies
-authRoutes.post('/companion-tokens', requireAuth({ refuseDaemonCredential: true }), async (c) => {
-  if (c.get('companionParentUserId' as never)) {
-    return c.json({ error: 'forbidden', reason: 'companion_token_chaining_denied' }, 403);
-  }
+authRoutes.post(
+  '/companion-tokens',
+  requireAuth({
+    refuseDaemonCredential: true,
+    refuseCompanionCredential: true,
+    allowedCredentialKinds: ['interactive'],
+  }),
+  async (c) => {
   const primaryUserId = c.get('userId' as never) as string;
   const parentIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
   const db = c.env.DB;
@@ -2252,6 +2284,10 @@ const switchAccountSchema = z.object({
 
 // POST /api/auth/switch-account — atomically switch active browser account via HttpOnly rcc_accounts slot
 authRoutes.post('/switch-account', async (c) => {
+  const bearerRes = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
+  if (bearerRes.auth?.credentialKind === 'companion' || bearerRes.auth?.companionParentUserId) {
+    return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
+  }
   // Cookie-consuming endpoint: strictly require matching CSRF cookie/header regardless of Authorization header.
   const csrfCookie = getCookie(c, COOKIE_CSRF);
   const csrfHeader = c.req.header(HEADER_CSRF);

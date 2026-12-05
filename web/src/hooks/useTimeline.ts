@@ -4249,7 +4249,12 @@ export function useTimeline(
         commandId,
         ...resendExtra,
       };
-      void sendSessionViaHttp(serverId, httpPayload).then(() => {
+      const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+      void sendSessionViaHttp(
+        serverId,
+        httpPayload,
+        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+      ).then(() => {
         if (settledCommandIdsRef.current.has(commandId)) return;
         armHttpFallbackConfirmation(commandId, formatOptimisticFailureReason(reasonStr));
       }).catch(() => {
@@ -4370,7 +4375,12 @@ export function useTimeline(
             markOptimisticFailed(commandId, 'timeout');
             return;
           }
-          void sendSessionViaHttp(serverId, { sessionName: targetSessionId, text, commandId, ...resendExtra }).then(() => {
+          const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+          void sendSessionViaHttp(
+            serverId,
+            { sessionName: targetSessionId, text, commandId, ...resendExtra },
+            explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+          ).then(() => {
             if (settledCommandIdsRef.current.has(commandId)) return;
             armHttpFallbackConfirmation(commandId, 'timeout');
           }).catch(() => {
@@ -4383,7 +4393,12 @@ export function useTimeline(
 
       // WS unavailable or threw — skip directly to HTTP fallback (same commandId).
       if (serverId) {
-        void sendSessionViaHttp(serverId, { sessionName: targetSessionId, text, commandId, ...resendExtra }).then(() => {
+        const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+        void sendSessionViaHttp(
+          serverId,
+          { sessionName: targetSessionId, text, commandId, ...resendExtra },
+          explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+        ).then(() => {
           if (settledCommandIdsRef.current.has(commandId)) return;
           armHttpFallbackConfirmation(commandId, localizedAckFailureReason('daemon_offline'));
         }).catch(() => {
@@ -5118,10 +5133,13 @@ export function useTimeline(
     if (!requestedKey) return false;
 
     try {
+      const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+      const accountScopeOpts = explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {};
       const beforeResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
         beforeTs: eventTs + 1,
         limit: MAX_FORWARD_PAGE_EVENTS,
         timeoutMs: 12_000,
+        ...accountScopeOpts,
       });
       if (cacheKeyRef.current !== requestedKey || !beforeResult) return false;
       const preceding = beforeResult.events.filter(isTimelineHistoryEvent);
@@ -5143,6 +5161,7 @@ export function useTimeline(
           beforeTs,
           limit: MAX_FORWARD_PAGE_EVENTS,
           timeoutMs: 12_000,
+          ...accountScopeOpts,
         });
         if (cacheKeyRef.current !== requestedKey || !afterResult) break;
         const inWindow = afterResult.events.filter(isTimelineHistoryEvent);
@@ -5666,10 +5685,12 @@ export function useTimeline(
             const checkAfterTs = preRefreshAnchorTs !== undefined
               ? Math.max(roundGap.lowerTs, preRefreshAnchorTs - TIMELINE_HISTORY_AFTER_TS_OVERLAP_MS)
               : roundGap.lowerTs;
+            const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
             const newestPage = await fetchTimelineHistoryHttp(serverId, backfillSessionId, {
               afterTs: checkAfterTs,
               limit: MAX_FORWARD_PAGE_EVENTS,
               timeoutMs: resolveBackfillTimeoutMs(opts),
+              ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
             });
             if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) {
               return;
@@ -5749,11 +5770,13 @@ export function useTimeline(
               initialBeforeTs: resumeBeforeTs ?? (mode !== 'manualLatestWindow' && activeRoundGap?.upperTs != null ? activeRoundGap.upperTs + 1 : undefined),
               fetchPage: async ({ afterTs: at, beforeTs: bt }) => {
                 pageBeforeTs = bt;
+                const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
                 const page = await fetchTimelineHistoryHttp(serverId, backfillSessionId, {
                   afterTs: at,
                   ...(bt !== undefined ? { beforeTs: bt } : {}),
                   limit: MAX_FORWARD_PAGE_EVENTS,
                   timeoutMs: resolveBackfillTimeoutMs(opts),
+                  ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
                 });
                 currentPageEpoch = page ? page.epoch : null;
                 pageIncomplete = page ? pageIsIncomplete(page) : false;

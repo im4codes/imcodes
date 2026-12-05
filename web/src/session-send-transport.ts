@@ -2,7 +2,7 @@ import { sendSessionViaHttp } from './api.js';
 import type { WsClient } from './ws-client.js';
 
 export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
-  & Partial<Pick<WsClient, 'sendSessionCommandUrgent'>>;
+  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId'>>;
 
 /**
  * Send a `session.send` command over the active WebSocket using the urgent
@@ -26,7 +26,12 @@ export function dispatchSessionSend(
       return 'ws';
     } catch (err) {
       if (!serverId) throw err;
-      void sendSessionViaHttp(serverId, payload).catch((httpErr) => {
+      const explicitAccountUserId = ws.getExplicitAccountUserId?.();
+      void sendSessionViaHttp(
+        serverId,
+        payload,
+        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+      ).catch((httpErr) => {
         onHttpFailure?.(httpErr);
       });
       return 'http';

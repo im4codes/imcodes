@@ -521,6 +521,7 @@ export function CloudDocsPanel({
   );
   const effectiveActiveAccountRef = useRef<string | null>(null);
   effectiveActiveAccountRef.current = effectiveActiveAccountUserId;
+  const prevActiveAccountScopeRef = useRef<string | null>(effectiveActiveAccountUserId);
   const [activeTab, setActiveTab] = useState<CloudDocsTab>(initialTab);
   const [viewMode, setViewMode] = useState<CloudDocsViewMode>('list');
   const [sortBy, setSortBy] = useState<CloudDocsSortBy>('updated');
@@ -945,6 +946,34 @@ export function CloudDocsPanel({
     return () => { active = false; };
   }, [standalone, companionAccounts]);
 
+  const resetAccountScopedListsAndTransientState = useCallback(() => {
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadSeqRef.current += 1;
+    activeLoadPromiseRef.current = null;
+    docsHydratedRef.current = false;
+    authoritativeDocsRef.current = [];
+    setFolders([]);
+    setDocs([]);
+    setSharedFolders([]);
+    setSharedDocs([]);
+    setRecentItems([]);
+    setTeams([]);
+    setCurrentFolderId(null);
+    setSharedCurrentFolderId(null);
+    setPreviewTarget(null);
+    setShareTarget(null);
+    setShareList([]);
+    setContextMenu(null);
+    setOpenMenu(null);
+    setRenamingTarget(null);
+    setMovingDocId(null);
+    setConfirmDelete(null);
+    setRecentBlockedNotice(null);
+    setSummaryNotice(null);
+    setError(null);
+  }, []);
+
   const refreshData = useCallback((): Promise<CloudDocItem[] | null> => {
     const seq = ++loadSeqRef.current;
     loadAbortRef.current?.abort();
@@ -961,7 +990,14 @@ export function CloudDocsPanel({
           listRecentDocumentsApi({ signal: controller.signal, accountUserId: targetAccountUserId }),
           listCloudDocTeamsApi({ signal: controller.signal, accountUserId: targetAccountUserId }).catch(() => ({ teams: [] as CloudDocTeamOption[] })),
         ]);
-        if (!mountedRef.current || controller.signal.aborted || seq !== loadSeqRef.current) return null;
+        if (
+          !mountedRef.current
+          || controller.signal.aborted
+          || seq !== loadSeqRef.current
+          || effectiveActiveAccountRef.current !== targetAccountUserId
+        ) {
+          return null;
+        }
         if (targetAccountUserId) {
           const docOwnerEntries: Array<[string, string]> = [
             ...cloudRes.docs.map((d): [string, string] => [d.id, targetAccountUserId]),
@@ -993,14 +1029,28 @@ export function CloudDocsPanel({
         }
         return cloudRes.docs;
       } catch (err: unknown) {
-        if (!mountedRef.current || controller.signal.aborted || seq !== loadSeqRef.current) return null;
+        if (
+          !mountedRef.current
+          || controller.signal.aborted
+          || seq !== loadSeqRef.current
+          || effectiveActiveAccountRef.current !== targetAccountUserId
+        ) {
+          return null;
+        }
         if (err instanceof DOMException && err.name === 'AbortError') return null;
         docsHydratedRef.current = false;
+        authoritativeDocsRef.current = [];
+        setFolders([]);
+        setDocs([]);
+        setSharedFolders([]);
+        setSharedDocs([]);
+        setRecentItems([]);
+        setTeams([]);
         const msg = err instanceof ApiError ? err.message : (err instanceof Error ? err.message : String(err));
         setError(msg || tRef.current('cloud_docs.errors.load_failed', 'Failed to load documents'));
         return null;
       } finally {
-        if (mountedRef.current && seq === loadSeqRef.current) {
+        if (mountedRef.current && seq === loadSeqRef.current && effectiveActiveAccountRef.current === targetAccountUserId) {
           setLoading(false);
         }
         if (seq === loadSeqRef.current) {
@@ -1015,21 +1065,22 @@ export function CloudDocsPanel({
   const handleSelectAccountView = useCallback((nextAccountUserId: string | null) => {
     const normalized = nextAccountUserId?.trim() || null;
     if (normalized === effectiveActiveAccountRef.current) return;
+    effectiveActiveAccountRef.current = normalized;
+    prevActiveAccountScopeRef.current = normalized;
+    resetAccountScopedListsAndTransientState();
     setActiveAccountUserId(normalized);
-    setCurrentFolderId(null);
-    setSharedCurrentFolderId(null);
-    setPreviewTarget(null);
-    setContextMenu(null);
-    setOpenMenu(null);
-    setRenamingTarget(null);
-    setMovingDocId(null);
-    setConfirmDelete(null);
-    setRecentBlockedNotice(null);
-  }, []);
+  }, [resetAccountScopedListsAndTransientState]);
 
   useEffect(() => {
+    if (activeAccountUserId && effectiveActiveAccountUserId !== activeAccountUserId) {
+      setActiveAccountUserId(null);
+    }
+    if (prevActiveAccountScopeRef.current !== effectiveActiveAccountUserId) {
+      prevActiveAccountScopeRef.current = effectiveActiveAccountUserId;
+      resetAccountScopedListsAndTransientState();
+    }
     void refreshData();
-  }, [refreshData]);
+  }, [activeAccountUserId, effectiveActiveAccountUserId, refreshData, resetAccountScopedListsAndTransientState]);
 
   useEffect(() => {
     if (!standalone) return;

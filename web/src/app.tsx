@@ -458,6 +458,7 @@ import {
   fetchCompanionTokens,
   setCompanionControlledNodeOwners,
   setCompanionServerOwners,
+  setSelectedServerAccountScope,
 } from './api.js';
 import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount, syncWebCookieUserMarker } from './api/multi-account.js';
 import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
@@ -2635,7 +2636,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const confirmRenameServer = useCallback(async (server: ServerInfo, name: string) => {
     const authGeneration = authMutationGenerationRef.current;
-    await apiFetch(`/api/server/${server.id}/name`, { method: 'PATCH', body: JSON.stringify({ name }) });
+    await apiFetch(`/api/server/${server.id}/name`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+      accountUserId: server.accountUserId ?? null,
+    });
     if (!appMountedRef.current || authGeneration !== authMutationGenerationRef.current) return;
     setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name } : s));
     if (server.id === selectedServerIdRef.current) {
@@ -2652,7 +2657,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const performDaemonUpgrade = useCallback(async (server: ServerInfo) => {
     setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'requesting' } }));
     try {
-      await apiFetch(`/api/server/${server.id}/upgrade`, { method: 'POST', body: JSON.stringify(DAEMON_UPGRADE_FORCED_REQUEST_BODY) });
+      await apiFetch(`/api/server/${server.id}/upgrade`, {
+        method: 'POST',
+        body: JSON.stringify(DAEMON_UPGRADE_FORCED_REQUEST_BODY),
+        accountUserId: server.accountUserId ?? null,
+      });
       setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'sent' } }));
     } catch {
       setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'failed', message: trans('server.upgrade_failed') } }));
@@ -2674,7 +2683,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return next;
       });
       const results = await Promise.allSettled(servers.map(async (server) => {
-        await apiFetch(`/api/server/${server.id}/upgrade`, { method: 'POST', body: JSON.stringify(DAEMON_UPGRADE_FORCED_REQUEST_BODY) });
+        await apiFetch(`/api/server/${server.id}/upgrade`, {
+          method: 'POST',
+          body: JSON.stringify(DAEMON_UPGRADE_FORCED_REQUEST_BODY),
+          accountUserId: server.accountUserId ?? null,
+        });
         return server.id;
       }));
       setDaemonUpgradeRequests((previous) => {
@@ -2695,7 +2708,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleDeleteServer = useCallback(async (server: ServerInfo) => {
     try {
-      await apiFetch(`/api/server/${server.id}`, { method: 'DELETE' });
+      await apiFetch(`/api/server/${server.id}`, {
+        method: 'DELETE',
+        accountUserId: server.accountUserId ?? null,
+      });
       setServers((prev) => prev.filter((s) => s.id !== server.id));
       ownedServerIdsRef.current.delete(server.id);
       knownOwnedServerIdsRef.current?.delete(server.id);
@@ -4475,7 +4491,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const loadCompanionWorkspaces = useCallback(async (companionsList: CompanionAccountInfo[]) => {
     const seq = ++companionLoadSeqRef.current;
+    const startAuthGen = authMutationGenerationRef.current;
     const expectedUserId = authRef.current?.userId ?? null;
+    const expectedBaseUrl = authRef.current?.baseUrl ?? null;
+    const isStaleCompanionLoad = () => (
+      !appMountedRef.current
+      || companionLoadSeqRef.current !== seq
+      || authMutationGenerationRef.current !== startAuthGen
+      || (authRef.current?.userId ?? null) !== expectedUserId
+      || (authRef.current?.baseUrl ?? null) !== expectedBaseUrl
+    );
     if (!expectedUserId || companionsList.length === 0) {
       companionServersRef.current = [];
       companionSharedEntriesRef.current = [];
@@ -4491,7 +4516,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     await fetchCompanionTokens(companionsList.map((c) => c.userId)).catch(() => null);
-    if (companionLoadSeqRef.current !== seq || authRef.current?.userId !== expectedUserId) return;
+    if (isStaleCompanionLoad()) return;
 
     const settled = await Promise.allSettled(
       companionsList.map(async (account) => {
@@ -4505,7 +4530,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }),
     );
 
-    if (companionLoadSeqRef.current !== seq || authRef.current?.userId !== expectedUserId) return;
+    if (isStaleCompanionLoad()) return;
 
     const nextServers: ServerInfo[] = [];
     const nextMachines: MachineListItem[] = [];
@@ -4573,7 +4598,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [mergeSharedEntryList, rebuildMergedServers, resolveCompanionAccountBadge]);
 
   const refreshSavedAccounts = useCallback(async () => {
+    const startAuthGen = authMutationGenerationRef.current;
     const activeUserId = authRef.current?.userId ?? null;
+    const startBaseUrl = authRef.current?.baseUrl ?? null;
+    const isStaleAccountRefresh = () => (
+      !appMountedRef.current
+      || authMutationGenerationRef.current !== startAuthGen
+      || (authRef.current?.userId ?? null) !== activeUserId
+      || (authRef.current?.baseUrl ?? null) !== startBaseUrl
+    );
     if (isNative()) {
       const targetUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
       if (!targetUrl) {
@@ -4582,21 +4615,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       const list = await listSavedAccounts(targetUrl).catch(() => [] as SavedAccountInfo[]);
+      if (isStaleAccountRefresh()) return;
       setSavedAccounts(list);
       setMaxSavedAccounts(MAX_MULTI_ACCOUNTS);
-      if (activeUserId) {
-        const remoteRes = await fetchAuthAccounts().catch(() => null);
-        const companions = Array.isArray(remoteRes?.companionAccounts)
-          ? remoteRes.companionAccounts.filter((c) => c.userId && c.userId !== activeUserId)
-          : [];
-        setCompanionAccounts(companions);
-      } else {
-        setCompanionAccounts([]);
-      }
+      setCompanionAccounts([]);
       return;
     }
     try {
       const res = await fetchAuthAccounts();
+      if (isStaleAccountRefresh()) return;
       if (Array.isArray(res?.accounts)) {
         setSavedAccounts(res.accounts);
         if (typeof res.maxAccounts === 'number' && res.maxAccounts > 0) {
@@ -6713,6 +6740,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         : null;
     setOpeningSharedEntryId(entry.id);
     setSharedEntriesError(null);
+    setSelectedServerAccountScope({ serverId: entry.serverId, accountUserId: entry.accountUserId ?? null });
     try {
       const opened = await openSharedEntry(entry.target, {
         signal: abortController.signal,
@@ -6806,6 +6834,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       rememberSharedTab(entry);
       setManualDashboard(false);
       dashboardReturnWorkspaceRef.current = null;
+      setSelectedServerAccountScope({ serverId: opened.server.id, accountUserId: entry.accountUserId ?? null });
       selectedServerIdRef.current = opened.server.id;
       setSelectedServerId(opened.server.id);
       setSelectedServerName(opened.server.name);
@@ -6813,9 +6842,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         prev.some((server) => server.id === nextServer.id)
           ? prev.map((server) => {
               if (server.id !== nextServer.id) return server;
+              const isPrimaryOwned = ownedServerIdsRef.current.has(server.id);
               return {
                 ...server,
                 ...nextServer,
+                ...(isPrimaryOwned
+                  ? {
+                      accountUserId: undefined,
+                      accountBadge: server.accountBadge,
+                    }
+                  : {}),
                 status: nextServer.status !== 'active' ? nextServer.status : (server.status ?? 'active'),
                 lastHeartbeatAt: nextServer.lastHeartbeatAt ?? server.lastHeartbeatAt,
                 statusObservedAt: nextServer.statusObservedAt ?? server.statusObservedAt,
@@ -7999,11 +8035,44 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         (selectedSharedEntryId && entry.id === selectedSharedEntryId)
         || (entry.serverId === selectedServerId && shareTargetsEqual(entry.target, selectedShareTarget))
       ));
-      if (matchedShare?.accountUserId) return matchedShare.accountUserId;
+      if (matchedShare) return matchedShare.accountUserId ?? null;
     }
+    if (ownedServerIdsRef.current.has(selectedServerId)) return null;
     const matchedServer = servers.find((server) => server.id === selectedServerId);
     return matchedServer?.accountUserId ?? null;
   }, [selectedServerId, selectedShareTarget, selectedSharedEntryId, servers, sharedEntries]);
+
+  const activeCompanionViewRef = useRef<{ serverId: string; accountUserId: string; sharedEntryId: string | null } | null>(null);
+  if (selectedServerId && selectedServerAccountUserId) {
+    activeCompanionViewRef.current = {
+      serverId: selectedServerId,
+      accountUserId: selectedServerAccountUserId,
+      sharedEntryId: selectedSharedEntryId,
+    };
+  } else if (!selectedServerId || (ownedServerIdsRef.current.has(selectedServerId) && !selectedShareTarget)) {
+    activeCompanionViewRef.current = null;
+  }
+
+  useLayoutEffect(() => {
+    setSelectedServerAccountScope(
+      selectedServerId ? { serverId: selectedServerId, accountUserId: selectedServerAccountUserId } : null,
+    );
+  }, [selectedServerId, selectedServerAccountUserId]);
+
+  useEffect(() => {
+    const activeCompanion = activeCompanionViewRef.current;
+    if (!activeCompanion) return;
+    const companionStillPresent = companionAccounts.some((c) => c.userId === activeCompanion.accountUserId);
+    if (companionStillPresent) return;
+    activeCompanionViewRef.current = null;
+    setSelectedServerAccountScope(null);
+    setSelectedShareTarget(null);
+    setSelectedShareCoverageRole(null);
+    setSelectedSharedEntryId(null);
+    setSelectedServerId(null);
+    selectedServerIdRef.current = null;
+    setManualDashboard(true);
+  }, [companionAccounts]);
 
   // Set up WebSocket only when a server is selected
   useEffect(() => {
@@ -10582,6 +10651,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (selectedServerIdRef.current !== serverId) {
       pendingServerSwitchScrollRef.current = serverId;
     }
+    const targetAccountUserId = ownedServerIdsRef.current.has(serverId)
+      ? null
+      : (serversRef.current.find((server) => server.id === serverId)?.accountUserId ?? null);
+    setSelectedServerAccountScope({ serverId, accountUserId: targetAccountUserId });
     selectedServerIdRef.current = serverId;
     setSelectedServerId(serverId);
     setSelectedServerName(serverName ?? null);

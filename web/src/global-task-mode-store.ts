@@ -1536,7 +1536,7 @@ export class GlobalTaskModeStore {
       text: finalText,
       commandId: makeCommandId(),
       deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND,
-    });
+    }, { accountUserId: null });
 
     this.recordRecentBrain({
       serverId,

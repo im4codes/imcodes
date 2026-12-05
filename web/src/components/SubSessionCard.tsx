@@ -347,7 +347,12 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }
     }
     if (serverId) {
-      void cancelSessionViaHttp(serverId, payload).catch((httpErr) => {
+      const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
+      void cancelSessionViaHttp(
+        serverId,
+        payload,
+        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+      ).catch((httpErr) => {
         const refusal = shareCancelFailureFromHttpError(httpErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: sub.sessionName });
         // eslint-disable-next-line no-console

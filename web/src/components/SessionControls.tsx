@@ -8039,7 +8039,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       if (!serverId) throw err;
-      void cancelSessionViaHttp(serverId, payload).catch((fallbackErr) => {
+      const explicitAccountUserId = ws.getExplicitAccountUserId?.();
+      void cancelSessionViaHttp(
+        serverId,
+        payload,
+        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+      ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);

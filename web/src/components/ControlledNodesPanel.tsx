@@ -243,6 +243,10 @@ export function ControlledNodesPanel({
     }
     return out;
   }, [rawMachines, companionMachines, primaryAccountBadge]);
+  const accountUserIdForMachine = useCallback(
+    (serverId: string): string | null => machines.find((m) => m.serverId === serverId)?.accountUserId ?? null,
+    [machines],
+  );
   const onRefreshCompanionMachinesRef = useRef(onRefreshCompanionMachines);
   onRefreshCompanionMachinesRef.current = onRefreshCompanionMachines;
   const [savedRemoteDevices, setSavedRemoteDevices] = useState<SavedRemoteDesktopDevice[]>([]);
@@ -405,7 +409,10 @@ export function ControlledNodesPanel({
     let active = true;
     const requests = machines.map(async (machine) => {
       try {
-        return [machine.serverId, await getMachineUpgradeStatus(machine.serverId)] as const;
+        return [
+          machine.serverId,
+          await getMachineUpgradeStatus(machine.serverId, { accountUserId: machine.accountUserId ?? null }),
+        ] as const;
       } catch {
         return null;
       }
@@ -749,7 +756,7 @@ export function ControlledNodesPanel({
     upgradeBusyRef.current = serverId;
     setUpgradeBusyServerId(serverId);
     try {
-      const result = await requestMachineUpgrade(serverId);
+      const result = await requestMachineUpgrade(serverId, { accountUserId: accountUserIdForMachine(serverId) });
       setUpgradeResultByServerId((current) => ({ ...current, [serverId]: result.reason ?? result.deliveryStatus }));
       setUpgradeStatusByServerId((current) => ({
         ...current,
@@ -766,7 +773,7 @@ export function ControlledNodesPanel({
       upgradeBusyRef.current = null;
       setUpgradeBusyServerId(null);
     }
-  }, [refreshPresence, t]);
+  }, [accountUserIdForMachine, refreshPresence, t]);
 
   const onDownload = async (target: ControlledNodeArtifactSelection) => {
     const key = artifactSelectionKey(target);
@@ -982,7 +989,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await setMachineExecEnabled(serverId, next);
+      await setMachineExecEnabled(serverId, next, { accountUserId: accountUserIdForMachine(serverId) });
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
       setBusyServerId(null);
@@ -1002,7 +1009,7 @@ export function ControlledNodesPanel({
     setConfiguringTracking((prev) => beginConfiguringRequest(prev, machine, requestId));
     setBusyServerId(machine.serverId);
     try {
-      await installMachineRemoteDesktopWorker(machine.serverId);
+      await installMachineRemoteDesktopWorker(machine.serverId, { accountUserId: machine.accountUserId ?? null });
     } catch {
       setConfiguringTracking((prev) => failConfiguringRequest(prev, machine.serverId, requestId));
       setActionError(t('remote_desktop.install_failed'));
@@ -1024,7 +1031,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await refreshMachineRemoteDesktopWorker(serverId);
+      await refreshMachineRemoteDesktopWorker(serverId, { accountUserId: accountUserIdForMachine(serverId) });
       await refreshPresence();
     } catch {
       setActionError(t('remote_desktop.worker_refresh_failed'));
@@ -1037,7 +1044,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await upgradeControlledMachine(serverId);
+      await upgradeControlledMachine(serverId, { accountUserId: accountUserIdForMachine(serverId) });
       await refreshPresence();
     } catch {
       setActionError(t('controlled_nodes.upgrade_retry_failed'));
@@ -1058,7 +1065,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await requestMachineRemoteDesktopPermissions(serverId);
+      await requestMachineRemoteDesktopPermissions(serverId, { accountUserId: accountUserIdForMachine(serverId) });
     } catch {
       setActionError(t('remote_desktop.request_permission_failed'));
     } finally {
@@ -1081,7 +1088,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await setMachineAutoUnlock(serverId, secret);
+      await setMachineAutoUnlock(serverId, secret, { accountUserId: accountUserIdForMachine(serverId) });
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
       setBusyServerId(null);
@@ -1116,7 +1123,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await renameMachine(serverId, displayName);
+      await renameMachine(serverId, displayName, { accountUserId: accountUserIdForMachine(serverId) });
       cancelRename();
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
@@ -1132,7 +1139,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await revokeMachine(serverId);
+      await revokeMachine(serverId, { accountUserId: accountUserIdForMachine(serverId) });
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
       setBusyServerId(null);
@@ -1895,7 +1902,7 @@ export function ControlledNodesPanel({
       )}
 
       {tab === 'verification' && (
-        <VerificationMachinesSection machines={machines} projectKey={projectKey} />
+        <VerificationMachinesSection machines={rawMachines} projectKey={projectKey} />
       )}
 
       {tab === 'teams' && (
@@ -1903,7 +1910,7 @@ export function ControlledNodesPanel({
           <div class="controlled-nodes-section-heading">
             <h3>{t('controlled_nodes.team_section_title')}</h3>
           </div>
-          <TeamManagementPanel machines={machines} onMachinesChanged={async () => { await refetch(); }} />
+          <TeamManagementPanel machines={rawMachines} onMachinesChanged={async () => { await refetch(); }} />
         </section>
       )}
 

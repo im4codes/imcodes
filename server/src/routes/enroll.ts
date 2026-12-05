@@ -3031,7 +3031,7 @@ const DIRECT_ENROLL_BODY = z
   })
   .strict();
 
-enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = DIRECT_ENROLL_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);

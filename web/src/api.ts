@@ -238,6 +238,9 @@ const _serverAccountOwners = new Map<string, string>();
 const _controlledNodeAccountOwners = new Map<string, string>();
 const _cloudDocAccountOwners = new Map<string, string>();
 const _cloudDocFolderAccountOwners = new Map<string, string>();
+const _companionUserEpochs = new Map<string, number>();
+let _companionStateEpoch = 1;
+let _activeServerScope: { serverId: string; accountUserId: string | null } | null = null;
 const COMPANION_TOKEN_REFRESH_SKEW_MS = 30_000;
 const CLOUD_DOCS_COLLECTION_SEGMENTS = new Set([
   'teams',
@@ -255,17 +258,44 @@ function removeOwnerEntriesForUser(map: Map<string, string>, userId: string): vo
   }
 }
 
+export function setSelectedServerAccountScope(
+  scope: { serverId: string; accountUserId: string | null } | null,
+): void {
+  if (!scope || !scope.serverId.trim()) {
+    _activeServerScope = null;
+    return;
+  }
+  const normalizedUser = typeof scope.accountUserId === 'string'
+    ? (scope.accountUserId.trim() || null)
+    : null;
+  _activeServerScope = {
+    serverId: scope.serverId.trim(),
+    accountUserId: normalizedUser && normalizedUser === _expectedUserId ? null : normalizedUser,
+  };
+}
+
+export function getSelectedServerAccountScope(): { serverId: string; accountUserId: string | null } | null {
+  return _activeServerScope ? { ..._activeServerScope } : null;
+}
+
 export function clearCompanionAccountState(userId?: string): void {
   if (typeof userId === 'string' && userId.trim()) {
     const clean = userId.trim();
+    _companionUserEpochs.set(clean, (_companionUserEpochs.get(clean) ?? 0) + 1);
     _companionTokens.delete(clean);
     _companionTokenPromises.delete(clean);
     removeOwnerEntriesForUser(_serverAccountOwners, clean);
     removeOwnerEntriesForUser(_controlledNodeAccountOwners, clean);
     removeOwnerEntriesForUser(_cloudDocAccountOwners, clean);
     removeOwnerEntriesForUser(_cloudDocFolderAccountOwners, clean);
+    if (_activeServerScope?.accountUserId === clean) {
+      _activeServerScope = null;
+    }
     return;
   }
+  _companionStateEpoch += 1;
+  _companionUserEpochs.clear();
+  _activeServerScope = null;
   _companionTokens.clear();
   _companionTokenPromises.clear();
   _serverAccountOwners.clear();
@@ -1592,7 +1622,14 @@ export function resolveScopedAccountUserId(path: string, explicitAccountUserId?:
     if (parts[1] === 'api') {
       if (parts[2] === 'server' && parts[3]) {
         const serverId = safeDecodePathSegment(parts[3]);
-        if (serverId) resolved = _serverAccountOwners.get(serverId) ?? null;
+        if (serverId) {
+          if (_activeServerScope && _activeServerScope.serverId === serverId) {
+            return _activeServerScope.accountUserId && _activeServerScope.accountUserId !== _expectedUserId
+              ? _activeServerScope.accountUserId
+              : null;
+          }
+          resolved = _serverAccountOwners.get(serverId) ?? _controlledNodeAccountOwners.get(serverId) ?? null;
+        }
       } else if (parts[2] === 'machines') {
         if (parts[3] === 'desk-binding' || parts[3] === 'host-link') {
           const machineId = url.searchParams.get('serverId')?.trim();
@@ -1603,7 +1640,14 @@ export function resolveScopedAccountUserId(path: string, explicitAccountUserId?:
         }
       } else if (parts[2] === 'onlyoffice' && parts[3] === 'doc' && parts[4] === 'state') {
         const serverId = url.searchParams.get('serverId')?.trim();
-        if (serverId) resolved = _serverAccountOwners.get(serverId) ?? null;
+        if (serverId) {
+          if (_activeServerScope && _activeServerScope.serverId === serverId) {
+            return _activeServerScope.accountUserId && _activeServerScope.accountUserId !== _expectedUserId
+              ? _activeServerScope.accountUserId
+              : null;
+          }
+          resolved = _serverAccountOwners.get(serverId) ?? null;
+        }
       } else if (parts[2] === 'cloud-docs' && parts[3]) {
         if (parts[3] === 'folders' && parts[4]) {
           const folderId = safeDecodePathSegment(parts[4]);
@@ -1628,6 +1672,23 @@ export function resolveScopedAccountUserId(path: string, explicitAccountUserId?:
   return resolved;
 }
 
+function assertCompanionIdentityEpoch(
+  targetUserId: string,
+  startBaseUrl: string,
+  primaryExpectedUserId: string | null,
+  startAuthEpoch: number,
+  startCompanionEpoch: number,
+  startUserEpoch: number,
+): void {
+  assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+  if (
+    _companionStateEpoch !== startCompanionEpoch
+    || (_companionUserEpochs.get(targetUserId) ?? 0) !== startUserEpoch
+  ) {
+    throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+  }
+}
+
 async function resolveValidCompanionToken(
   targetUserId: string,
   signal?: AbortSignal | null,
@@ -1643,6 +1704,11 @@ async function resolveValidCompanionToken(
   }
   let pending = _companionTokenPromises.get(clean);
   if (!pending) {
+    const startBaseUrl = _baseUrl;
+    const startExpectedUserId = _expectedUserId;
+    const startAuthEpoch = _authIdentityEpoch;
+    const startCompanionEpoch = _companionStateEpoch;
+    const startUserEpoch = _companionUserEpochs.get(clean) ?? 0;
     pending = (async () => {
       try {
         const res = await apiFetchInner<CompanionTokensResponse>(
@@ -1654,6 +1720,15 @@ async function resolveValidCompanionToken(
           },
           { heldAuthCookieQueue: false },
         );
+        if (
+          _baseUrl !== startBaseUrl
+          || _expectedUserId !== startExpectedUserId
+          || _authIdentityEpoch !== startAuthEpoch
+          || _companionStateEpoch !== startCompanionEpoch
+          || (_companionUserEpochs.get(clean) ?? 0) !== startUserEpoch
+        ) {
+          return null;
+        }
         const rawTokens = res?.tokens && typeof res.tokens === 'object' ? res.tokens : {};
         setCompanionTokenEntries(rawTokens);
         const list = Object.values(rawTokens);
@@ -1663,7 +1738,15 @@ async function resolveValidCompanionToken(
         }
         return matched;
       } catch {
-        _companionTokens.delete(clean);
+        if (
+          _baseUrl === startBaseUrl
+          && _expectedUserId === startExpectedUserId
+          && _authIdentityEpoch === startAuthEpoch
+          && _companionStateEpoch === startCompanionEpoch
+          && (_companionUserEpochs.get(clean) ?? 0) === startUserEpoch
+        ) {
+          _companionTokens.delete(clean);
+        }
         return null;
       } finally {
         if (_companionTokenPromises.get(clean) === pending) {
@@ -1694,9 +1777,18 @@ async function apiFetchCompanion<T>(
   primaryExpectedUserId: string | null,
   startAuthEpoch: number,
 ): Promise<T> {
+  const startCompanionEpoch = _companionStateEpoch;
+  const startUserEpoch = _companionUserEpochs.get(targetCompanionUserId) ?? 0;
   const token = await resolveValidCompanionToken(targetCompanionUserId, opts.signal);
   throwIfAborted(opts.signal);
-  assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+  assertCompanionIdentityEpoch(
+    targetCompanionUserId,
+    startBaseUrl,
+    primaryExpectedUserId,
+    startAuthEpoch,
+    startCompanionEpoch,
+    startUserEpoch,
+  );
   if (!token) {
     throw new ApiError(401, 'companion_token_unavailable');
   }
@@ -1708,29 +1800,66 @@ async function apiFetchCompanion<T>(
       expectedUserId: targetCompanionUserId,
       skipAuthExpired: true,
     },
-    _baseUrl,
+    startBaseUrl,
   );
   let res = await makeRequest(token);
   throwIfAborted(opts.signal);
-  assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+  assertCompanionIdentityEpoch(
+    targetCompanionUserId,
+    startBaseUrl,
+    primaryExpectedUserId,
+    startAuthEpoch,
+    startCompanionEpoch,
+    startUserEpoch,
+  );
   if (res.status === 401) {
     _companionTokens.delete(targetCompanionUserId);
     const freshToken = await resolveValidCompanionToken(targetCompanionUserId, opts.signal, { forceRefresh: true });
     throwIfAborted(opts.signal);
-    assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+    assertCompanionIdentityEpoch(
+      targetCompanionUserId,
+      startBaseUrl,
+      primaryExpectedUserId,
+      startAuthEpoch,
+      startCompanionEpoch,
+      startUserEpoch,
+    );
     if (!freshToken) {
       throw new ApiError(401, 'companion_token_unavailable');
     }
     res = await makeRequest(freshToken);
     throwIfAborted(opts.signal);
-    assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+    assertCompanionIdentityEpoch(
+      targetCompanionUserId,
+      startBaseUrl,
+      primaryExpectedUserId,
+      startAuthEpoch,
+      startCompanionEpoch,
+      startUserEpoch,
+    );
   }
   if (!res.ok) {
     const body = await readResponseTextWithSignal(res, opts.signal);
-    assertPrimaryAccountUnchanged(startBaseUrl, primaryExpectedUserId, startAuthEpoch);
+    assertCompanionIdentityEpoch(
+      targetCompanionUserId,
+      startBaseUrl,
+      primaryExpectedUserId,
+      startAuthEpoch,
+      startCompanionEpoch,
+      startUserEpoch,
+    );
     throw new ApiError(res.status, body);
   }
-  return readResponseJsonWithSignal<T>(res, opts.signal);
+  const json = await readResponseJsonWithSignal<T>(res, opts.signal);
+  assertCompanionIdentityEpoch(
+    targetCompanionUserId,
+    startBaseUrl,
+    primaryExpectedUserId,
+    startAuthEpoch,
+    startCompanionEpoch,
+    startUserEpoch,
+  );
+  return json;
 }
 
 async function apiFetchInner<T = unknown>(
@@ -2047,20 +2176,24 @@ async function apiFetchInner<T = unknown>(
 export async function sendSessionViaHttp(
   serverId: string,
   payload: Record<string, unknown>,
+  options?: { accountUserId?: string | null },
 ): Promise<void> {
   await apiFetch(`/api/server/${encodeURIComponent(serverId)}/session/send`, {
     method: 'POST',
     body: JSON.stringify(payload),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
 export async function cancelSessionViaHttp(
   serverId: string,
   payload: Record<string, unknown>,
+  options?: { accountUserId?: string | null },
 ): Promise<void> {
   await apiFetch(`/api/server/${encodeURIComponent(serverId)}/session/cancel`, {
     method: 'POST',
     body: JSON.stringify(payload),
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
   });
 }
 
@@ -3060,7 +3193,7 @@ export async function reorderSubSessions(serverId: string, ids: string[]): Promi
 export async function fetchTimelineHistoryHttp(
   serverId: string,
   sessionName: string,
-  opts: { afterTs?: number; beforeTs?: number; limit?: number; timeoutMs?: number } = {},
+  opts: { afterTs?: number; beforeTs?: number; limit?: number; timeoutMs?: number; accountUserId?: string | null } = {},
 ): Promise<(
   Omit<TimelinePayloadMetadata, 'nextCursor' | 'detailRefs'>
   & {
@@ -3101,6 +3234,7 @@ export async function fetchTimelineHistoryHttp(
     }>(`/api/server/${encodeURIComponent(serverId)}/timeline/history/full?${params.toString()}`, {
       method: 'GET',
       signal: timeout.signal,
+      ...(opts.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
     });
     return {
       events: Array.isArray(result.events) ? result.events : [],
@@ -3574,13 +3708,41 @@ export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
 }
 
 export async function fetchCompanionTokens(targetUserIds?: string[]): Promise<CompanionTokensResponse> {
+  const startBaseUrl = _baseUrl;
+  const startPrimaryUserId = _expectedUserId;
+  const startAuthEpoch = _authIdentityEpoch;
+  const startCompanionEpoch = _companionStateEpoch;
+  const startUserEpochs = new Map(_companionUserEpochs);
+  const startTotalUserEpochSum = Array.from(_companionUserEpochs.values()).reduce((sum, n) => sum + n, 0);
   const res = await apiFetch<CompanionTokensResponse>('/api/auth/companion-tokens', {
     method: 'POST',
     body: JSON.stringify(targetUserIds ? { targetUserIds } : {}),
     skipAuthExpired: true,
   });
-  setCompanionTokenEntries(res.tokens ?? {}, { replace: !targetUserIds });
-  return res;
+  const currentTotalUserEpochSum = Array.from(_companionUserEpochs.values()).reduce((sum, n) => sum + n, 0);
+  const requestedUserInvalidated = targetUserIds
+    ? targetUserIds.some((uid) => {
+        const clean = uid.trim();
+        return clean && (_companionUserEpochs.get(clean) ?? 0) !== (startUserEpochs.get(clean) ?? 0);
+      })
+    : currentTotalUserEpochSum !== startTotalUserEpochSum;
+  if (
+    _baseUrl !== startBaseUrl
+    || _expectedUserId !== startPrimaryUserId
+    || _authIdentityEpoch !== startAuthEpoch
+    || _companionStateEpoch !== startCompanionEpoch
+    || requestedUserInvalidated
+  ) {
+    throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+  }
+  const filteredTokens: Record<string, CompanionTokenEntry> = {};
+  for (const [key, entry] of Object.entries(res.tokens ?? {})) {
+    const uid = entry?.userId?.trim() || key;
+    if ((_companionUserEpochs.get(uid) ?? 0) !== (startUserEpochs.get(uid) ?? 0)) continue;
+    filteredTokens[key] = entry;
+  }
+  setCompanionTokenEntries(filteredTokens, { replace: !targetUserIds });
+  return { ...res, tokens: filteredTokens };
 }
 
 export async function switchAuthAccount(targetUserId: string): Promise<SwitchAccountResponse> {
@@ -5892,12 +6054,36 @@ export async function downloadCloudDocApi(
     let writer: FileSystemWritableFileStreamLike | null = null;
     try {
       const path = `/api/cloud-docs/${encodeURIComponent(docId)}/download?download=1`;
+      const startBaseUrl = _baseUrl;
+      const startPrimaryUserId = _expectedUserId;
+      const startAuthEpoch = _authIdentityEpoch;
+      const startCompanionEpoch = _companionStateEpoch;
       const companionUserId = resolveScopedAccountUserId(path, options?.accountUserId);
+      const startUserEpoch = companionUserId ? (_companionUserEpochs.get(companionUserId) ?? 0) : 0;
+      const assertDownloadBinding = () => {
+        if (companionUserId) {
+          assertCompanionIdentityEpoch(
+            companionUserId,
+            startBaseUrl,
+            startPrimaryUserId,
+            startAuthEpoch,
+            startCompanionEpoch,
+            startUserEpoch,
+          );
+        } else {
+          assertPrimaryAccountUnchanged(startBaseUrl, startPrimaryUserId, startAuthEpoch);
+        }
+      };
       const fetchCloudDocDownload = async (forceRefresh = false): Promise<Response> => {
+        assertDownloadBinding();
         if (!companionUserId) {
-          return rawFetch(path, { signal });
+          return rawFetch(path, {
+            signal,
+            ...(options?.accountUserId === null ? { expectedUserId: startPrimaryUserId } : {}),
+          }, startBaseUrl);
         }
         const token = await resolveValidCompanionToken(companionUserId, signal, { forceRefresh });
+        assertDownloadBinding();
         if (!token) {
           throw new ApiError(401, 'companion_token_unavailable');
         }
@@ -5906,12 +6092,14 @@ export async function downloadCloudDocApi(
           bearerToken: token,
           expectedUserId: companionUserId,
           skipAuthExpired: true,
-        });
+        }, startBaseUrl);
       };
       let res = await fetchCloudDocDownload(false);
+      assertDownloadBinding();
       if (companionUserId && res.status === 401) {
         _companionTokens.delete(companionUserId);
         res = await fetchCloudDocDownload(true);
+        assertDownloadBinding();
       }
       if (!res.ok) {
         const body = await res.text().catch(() => '');

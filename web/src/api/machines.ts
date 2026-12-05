@@ -189,14 +189,23 @@ export interface ControlledNodeExecutableTicket extends ControlledNodeArtifactPa
   installCode?: string;
 }
 
+export interface MachineAccountScopeOptions {
+  accountUserId?: string | null;
+}
+
+function machineAccountScope(options?: MachineAccountScopeOptions): { accountUserId: string | null } | Record<string, never> {
+  return options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {};
+}
+
 export async function createMachineFileHandle(
   serverId: string,
   path: string,
   signal?: AbortSignal,
+  options?: MachineAccountScopeOptions,
 ): Promise<AttachmentRefResponse> {
   const result = await apiFetch<{ ok: boolean; attachment: AttachmentRefResponse }>(
     `/api/server/${encodeURIComponent(serverId)}/machine-file-handle`,
-    { method: 'POST', body: JSON.stringify({ path }), signal },
+    { method: 'POST', body: JSON.stringify({ path }), signal, ...machineAccountScope(options) },
   );
   if (!result.ok || !result.attachment) throw new Error('machine_file_handle_failed');
   return result.attachment;
@@ -222,10 +231,11 @@ export async function listMachineDirectories(
   path: string,
   signal?: AbortSignal,
   query?: FileDirectoryListQuery,
+  options?: MachineAccountScopeOptions,
 ): Promise<MachineDirectoryList> {
   const result = await apiFetch<{ ok?: boolean; resolvedPath?: unknown; entries?: unknown; truncated?: unknown; total?: unknown; partial?: unknown }>(
     `/api/server/${encodeURIComponent(serverId)}/machine-file-list`,
-    { method: 'POST', body: JSON.stringify(query ? { path, query } : { path }), signal },
+    { method: 'POST', body: JSON.stringify(query ? { path, query } : { path }), signal, ...machineAccountScope(options) },
   );
   if (result.ok !== true
     || typeof result.resolvedPath !== 'string'
@@ -495,41 +505,70 @@ export interface MachineUpgradeStatus {
   upgrade?: DaemonUpgradeStatusSnapshot;
 }
 
-export async function getMachineUpgradeStatus(serverId: string): Promise<MachineUpgradeStatus> {
-  return apiFetch<MachineUpgradeStatus>(`${MACHINE_API_PATH.replace('/api/machines', '/api/server')}/${encodeURIComponent(serverId)}/upgrade`);
+export async function getMachineUpgradeStatus(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<MachineUpgradeStatus> {
+  return apiFetch<MachineUpgradeStatus>(
+    `${MACHINE_API_PATH.replace('/api/machines', '/api/server')}/${encodeURIComponent(serverId)}/upgrade`,
+    machineAccountScope(options),
+  );
 }
 
-export async function requestMachineUpgrade(serverId: string): Promise<MachineUpgradeStatus & { upgradeId?: string; deliveryStatus?: string; reason?: string }> {
-  return apiFetch<MachineUpgradeStatus & { upgradeId?: string; deliveryStatus?: string; reason?: string }>(`${MACHINE_API_PATH.replace('/api/machines', '/api/server')}/${encodeURIComponent(serverId)}/upgrade`, { method: 'POST' });
+export async function requestMachineUpgrade(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<MachineUpgradeStatus & { upgradeId?: string; deliveryStatus?: string; reason?: string }> {
+  return apiFetch<MachineUpgradeStatus & { upgradeId?: string; deliveryStatus?: string; reason?: string }>(
+    `${MACHINE_API_PATH.replace('/api/machines', '/api/server')}/${encodeURIComponent(serverId)}/upgrade`,
+    { method: 'POST', ...machineAccountScope(options) },
+  );
 }
 
 /** Enable/disable remote exec for a controlled machine (owner-scoped). */
-export async function setMachineExecEnabled(serverId: string, enabled: boolean): Promise<void> {
+export async function setMachineExecEnabled(
+  serverId: string,
+  enabled: boolean,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/exec-enabled?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ enabled }),
+    ...machineAccountScope(options),
   });
 }
 
 /** Retry a controlled-node upgrade after a terminal or deferred state. */
-export async function upgradeControlledMachine(serverId: string): Promise<void> {
+export async function upgradeControlledMachine(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/upgrade?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
+    ...machineAccountScope(options),
   });
 }
 
 /** Ask a supported, online controlled node to fetch its missing signed worker bundle. */
-export async function installMachineRemoteDesktopWorker(serverId: string): Promise<void> {
+export async function installMachineRemoteDesktopWorker(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
+    ...machineAccountScope(options),
   });
 }
 
 /** Ask an online controlled node to refresh its independently released worker. */
-export async function refreshMachineRemoteDesktopWorker(serverId: string): Promise<void> {
+export async function refreshMachineRemoteDesktopWorker(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker/refresh?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
+    ...machineAccountScope(options),
   });
 }
 
@@ -540,9 +579,13 @@ export async function refreshMachineRemoteDesktopWorker(serverId: string): Promi
  * a responsible signed application in the console user's session, and only a
  * human can answer it. This asks the machine to ask.
  */
-export async function requestMachineRemoteDesktopPermissions(serverId: string): Promise<void> {
+export async function requestMachineRemoteDesktopPermissions(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-permissions?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
+    ...machineAccountScope(options),
   });
 }
 
@@ -555,25 +598,38 @@ export async function requestMachineRemoteDesktopPermissions(serverId: string): 
 export async function setMachineAutoUnlock(
   serverId: string,
   secret: string | null,
+  options?: MachineAccountScopeOptions,
 ): Promise<{ autoUnlockConfigured: boolean }> {
   const response = await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/auto-unlock?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     body: JSON.stringify({ secret }),
+    ...machineAccountScope(options),
   }) as { autoUnlockConfigured?: boolean };
   return { autoUnlockConfigured: response?.autoUnlockConfigured === true };
 }
 
-export async function renameMachine(serverId: string, displayName: string): Promise<void> {
+export async function renameMachine(
+  serverId: string,
+  displayName: string,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/display-name`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ displayName }),
+    ...machineAccountScope(options),
   });
 }
 
 /** Revoke a controlled machine (owner kill-switch): drops it and terminates its connection. */
-export async function revokeMachine(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/revoke?serverId=${encodeURIComponent(serverId)}`, { method: 'POST' });
+export async function revokeMachine(
+  serverId: string,
+  options?: MachineAccountScopeOptions,
+): Promise<void> {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/revoke?serverId=${encodeURIComponent(serverId)}`, {
+    method: 'POST',
+    ...machineAccountScope(options),
+  });
 }
 
 /**
@@ -603,11 +659,13 @@ export async function setMachineGroupMembership(
   serverId: string,
   teamId: string,
   member: boolean,
+  options?: MachineAccountScopeOptions,
 ): Promise<void> {
   await apiFetch(`/api/machines/desk-binding?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ teamId, member }),
+    ...machineAccountScope(options),
   });
 }
 
@@ -619,11 +677,13 @@ export async function setMachineGroupMembership(
 export async function setMachineHostServer(
   serverId: string,
   hostServerId: string | null,
+  options?: MachineAccountScopeOptions,
 ): Promise<void> {
   await apiFetch(`${MACHINE_API_PATH}${MACHINE_HOST_LINK_ROUTE}?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ hostServerId }),
+    ...machineAccountScope(options),
   });
 }
 

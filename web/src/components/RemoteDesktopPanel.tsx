@@ -824,7 +824,10 @@ export function RemoteDesktopPanel({
   // names). Without it the listing is plain and the browser works with it.
   const supportsDirectoryQuery = Boolean(machine.capabilities?.includes(FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY));
   const machineDirectoryAdapter = useMemo(
-    () => new MachineDirectoryWsAdapter(machine.serverId, { supportsQuery: supportsDirectoryQuery }),
+    () => new MachineDirectoryWsAdapter(machine.serverId, {
+      supportsQuery: supportsDirectoryQuery,
+      accountUserId: machine.accountUserId ?? null,
+    }),
     [machine.serverId, supportsDirectoryQuery],
   );
   const displayModeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -3945,7 +3948,12 @@ export function RemoteDesktopPanel({
     setTransferError(null);
     let handedOffToBrowser = false;
     try {
-      const attachment = await createMachineFileHandle(machine.serverId, path, controller.signal);
+      const attachment = await createMachineFileHandle(
+        machine.serverId,
+        path,
+        controller.signal,
+        { accountUserId: machine.accountUserId ?? null },
+      );
       if (transferWs) {
         await downloadPreviewWithDirectFallback({
           ws: transferWs,

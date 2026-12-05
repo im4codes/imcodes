@@ -35,10 +35,12 @@ import {
 } from './effective-team-membership.js';
 
 export type Role = 'owner' | 'admin' | 'member' | 'unauthenticated';
+export type AuthCredentialKind = 'interactive' | 'api_key' | 'daemon' | 'companion' | 'doc_collaborator';
 
 export interface AuthContext {
   userId: string;
   role: Role;
+  credentialKind?: AuthCredentialKind;
   keyId?: string;
   /** Set when authenticated from a login JWT; carries its integer-second `iat`. */
   issuedAt?: number;
@@ -254,6 +256,7 @@ async function resolveLoginTokenUser(
   const auth: AuthContext = {
     userId: payload.sub,
     role: (payload.role as Role) ?? 'member',
+    credentialKind: scope === 'doc_collaborator' ? 'doc_collaborator' : 'interactive',
     ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
     sva: access?.sessionsValidAfter ?? 0,
     ...(scope ? { scope } : {}),
@@ -317,6 +320,7 @@ async function resolveCompanionTokenUser(
     auth: {
       userId: payload.sub,
       role: 'member',
+      credentialKind: 'companion',
       ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
       sva: targetAccess?.sessionsValidAfter ?? 0,
       companionParentUserId: payload.parentSub,
@@ -377,7 +381,15 @@ async function computeBearerOutcome(
       if (!isUserStatusActive(server.owner_status)) return { auth: null, denied: userStatusDenialCode(server.owner_status ?? USER_STATUS.DISABLED) };
       const nodeRole: NodeRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
       enforceDaemonTokenRoute(c.req, daemonServerId, nodeRole);
-      return { auth: { userId: server.user_id, role: 'owner' as Role, nodeRole, serverId: daemonServerId } };
+      return {
+        auth: {
+          userId: server.user_id,
+          role: 'owner' as Role,
+          credentialKind: 'daemon',
+          nodeRole,
+          serverId: daemonServerId,
+        },
+      };
     }
   }
 
@@ -403,6 +415,7 @@ async function computeBearerOutcome(
     const auth: AuthContext = {
       userId: row.user_id,
       role: 'member',
+      credentialKind: 'api_key',
       keyId: row.id,
       sva: Number(row.sessions_valid_after ?? 0) || 0,
     }; // API keys default to member
@@ -481,6 +494,8 @@ function canPerform(role: Role, op: Operation): boolean {
  * Sets c.var.userId and c.var.role.
  */
 export const DAEMON_CREDENTIAL_REFUSAL = 'daemon_credential_not_accepted';
+export const COMPANION_CREDENTIAL_REFUSAL = 'companion_credential_not_accepted';
+export const CREDENTIAL_KIND_REFUSAL = 'credential_kind_not_accepted';
 export const DOC_COLLABORATOR_SCOPE_REFUSAL = 'doc_collaborator_scope_restricted';
 
 export interface RequireAuthOptions {
@@ -490,6 +505,15 @@ export interface RequireAuthOptions {
    * minting must not accept it: only a login, an API key or a CLI key reaches those routes.
    */
   refuseDaemonCredential?: boolean;
+  /**
+   * Refuse a short-lived companion-account JWT (`companion_account_session`). Companion sessions
+   * may operate on workbench resources as target user B, never mint/manage credentials or chain companions.
+   */
+  refuseCompanionCredential?: boolean;
+  /**
+   * Explicitly restrict allowed credential categories when specified.
+   */
+  allowedCredentialKinds?: readonly AuthCredentialKind[];
   /**
    * Allow a restricted `doc_collaborator` session (minted by Magic Invite or Keyless Auth Relay)
    * to access this route. Defaults to false so document-only sessions are default-denied on all
@@ -506,32 +530,51 @@ export interface RequireAuthOptions {
   allowChangedClientIdentity?: boolean;
 }
 
+async function resolveMiddlewareAuth(
+  c: Context<{ Bindings: Env }>,
+  options: RequireAuthOptions,
+): Promise<{ ok: true; auth: AuthContext } | { ok: false; response: Response }> {
+  const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
+  const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
+  if (!auth) return { ok: false, response: authFailureResponse(c, resolution) };
+  if (options.refuseDaemonCredential && (auth.serverId || auth.credentialKind === 'daemon')) {
+    return { ok: false, response: c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403) };
+  }
+  if (options.refuseCompanionCredential && (auth.companionParentUserId || auth.credentialKind === 'companion')) {
+    return { ok: false, response: c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403) };
+  }
+  if (auth.scope === 'doc_collaborator' && !options.allowDocCollaborator) {
+    return { ok: false, response: c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403) };
+  }
+  if (options.allowedCredentialKinds && (!auth.credentialKind || !options.allowedCredentialKinds.includes(auth.credentialKind))) {
+    return { ok: false, response: c.json({ error: 'forbidden', reason: CREDENTIAL_KIND_REFUSAL }, 403) };
+  }
+  // Global default-deny: a controlled-node credential may ONLY reach the WS
+  // presence/heartbeat + MACHINE_EXEC_RESULT surface, never a normal REST API (10.2).
+  if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
+    return { ok: false, response: c.json({ error: 'forbidden', reason: NODE_ROLE_REFUSAL.CONTROLLED_NODE }, 403) };
+  }
+  return { ok: true, auth };
+}
+
+function applyAuthContextVars(c: Context<{ Bindings: Env }>, auth: AuthContext): void {
+  c.set('userId' as never, auth.userId);
+  c.set('role' as never, auth.role);
+  if (auth.credentialKind) c.set('authCredentialKind' as never, auth.credentialKind);
+  if (auth.issuedAt !== undefined) c.set('authIssuedAt' as never, auth.issuedAt);
+  if (auth.sva !== undefined) c.set('authSessionsValidAfter' as never, auth.sva);
+  if (auth.scope) c.set('authScope' as never, auth.scope);
+  if (auth.keyId) c.set('keyId' as never, auth.keyId);
+  if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);
+  if (auth.serverId) c.set('authServerId' as never, auth.serverId);
+  if (auth.companionParentUserId) c.set('companionParentUserId' as never, auth.companionParentUserId);
+}
+
 export function requireAuth(options: RequireAuthOptions = {}) {
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
-    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
-    const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
-    if (!auth) return authFailureResponse(c, resolution);
-    if (options.refuseDaemonCredential && auth.serverId) {
-      return c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403);
-    }
-    if (auth.scope === 'doc_collaborator' && !options.allowDocCollaborator) {
-      return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
-    }
-    // Global default-deny: a controlled-node credential may ONLY reach the WS
-    // presence/heartbeat + MACHINE_EXEC_RESULT surface, never a normal REST API (10.2).
-    if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
-      return c.json({ error: 'forbidden', reason: NODE_ROLE_REFUSAL.CONTROLLED_NODE }, 403);
-    }
-
-    c.set('userId' as never, auth.userId);
-    c.set('role' as never, auth.role);
-    if (auth.issuedAt !== undefined) c.set('authIssuedAt' as never, auth.issuedAt);
-    if (auth.sva !== undefined) c.set('authSessionsValidAfter' as never, auth.sva);
-    if (auth.scope) c.set('authScope' as never, auth.scope);
-    if (auth.keyId) c.set('keyId' as never, auth.keyId);
-    if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);
-    if (auth.serverId) c.set('authServerId' as never, auth.serverId);
-    if (auth.companionParentUserId) c.set('companionParentUserId' as never, auth.companionParentUserId);
+    const resolved = await resolveMiddlewareAuth(c, options);
+    if (!resolved.ok) return resolved.response;
+    applyAuthContextVars(c, resolved.auth);
     await next();
   };
 }
@@ -545,32 +588,15 @@ export function requireRole(minRole: Role, options: RequireAuthOptions = {}) {
     : 'read';
 
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
-    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
-    const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
-    if (!auth) return authFailureResponse(c, resolution);
-    if (options.refuseDaemonCredential && auth.serverId) {
-      return c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403);
-    }
-    if (auth.scope === 'doc_collaborator' && !options.allowDocCollaborator) {
-      return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
-    }
-    if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
-      return c.json({ error: 'forbidden', reason: NODE_ROLE_REFUSAL.CONTROLLED_NODE }, 403);
-    }
+    const resolved = await resolveMiddlewareAuth(c, options);
+    if (!resolved.ok) return resolved.response;
+    const { auth } = resolved;
 
     if (!canPerform(auth.role, minPerm)) {
       return c.json({ error: 'forbidden', required: minRole, actual: auth.role }, 403);
     }
 
-    c.set('userId' as never, auth.userId);
-    c.set('role' as never, auth.role);
-    if (auth.issuedAt !== undefined) c.set('authIssuedAt' as never, auth.issuedAt);
-    if (auth.sva !== undefined) c.set('authSessionsValidAfter' as never, auth.sva);
-    if (auth.scope) c.set('authScope' as never, auth.scope);
-    if (auth.keyId) c.set('keyId' as never, auth.keyId);
-    if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);
-    if (auth.serverId) c.set('authServerId' as never, auth.serverId);
-    if (auth.companionParentUserId) c.set('companionParentUserId' as never, auth.companionParentUserId);
+    applyAuthContextVars(c, auth);
     await next();
   };
 }
@@ -601,18 +627,9 @@ export function requireTeamRole(
   options: RequireAuthOptions = {},
 ) {
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
-    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
-    const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
-    if (!auth) return authFailureResponse(c, resolution);
-    if (options.refuseDaemonCredential && auth.serverId) {
-      return c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403);
-    }
-    if (auth.scope === 'doc_collaborator') {
-      return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
-    }
-    if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
-      return c.json({ error: 'forbidden', reason: NODE_ROLE_REFUSAL.CONTROLLED_NODE }, 403);
-    }
+    const resolved = await resolveMiddlewareAuth(c, options);
+    if (!resolved.ok) return resolved.response;
+    const { auth } = resolved;
 
     const teamId = c.req.param(paramName);
     const row = await c.env.DB.queryOne<{ role: Role }>(
