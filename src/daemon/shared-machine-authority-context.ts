@@ -1145,10 +1145,13 @@ export function releaseProcessSharedMachineAuthority(
 /**
  * Clean up authority state at explicit session removal (`removeSession` / `stopProject` /
  * `dropLocalSession` / fresh session replace).
- * - Removing a tree root removes its `treeAuthorities` entry (plus descendant windows) and
- *   safely revokes its active `tokenHash` + any `pendingRevokeHashes` via the retained outbox.
+ * - Pure `owner` root removal (with no participant window in the tree) revokes only that root's
+ *   tree authority & `pendingRevokeHashes` via the retained revoke outbox without disturbing other roots.
+ * - `participant` / `mixed` trees (or trees with an active participant window) defer strictly to
+ *   `maybeRevokeIdleTreeAuthority` so surviving/unclosed child sessions never lose their fail-closed
+ *   provenance until all active descendants settle.
  * - Removing only a child sub-session settles that child while leaving pure-owner root authority
- *   intact, and lets participant/mixed trees idle-revoke cleanly.
+ *   intact, and lets participant/mixed trees idle-revoke once all sessions settle.
  */
 export function cleanupSessionSharedMachineAuthorityOnRemoval(
   sessionName: string,
@@ -1159,17 +1162,14 @@ export function cleanupSessionSharedMachineAuthorityOnRemoval(
 
   const directRootEntry = treeAuthorities.get(sessionName);
   if (directRootEntry) {
-    for (const sName of [...windows.keys()]) {
-      if (
-        directRootEntry.activeSessions.has(sName)
-        || directRootEntry.sessionActors.has(sName)
-        || resolveDaemonRootSessionName(sName) === sessionName
-      ) {
-        clearIdleGuardTimer(sName);
-        windows.delete(sName);
-      }
+    directRootEntry.activeSessions.delete(sessionName);
+    directRootEntry.sessionActors.delete(sessionName);
+    directRootEntry.updatedAt = now;
+    if (directRootEntry.kind === 'owner' && !hasParticipantWindowInTree(sessionName)) {
+      revokeTreeAuthorityEntry(sessionName, directRootEntry);
+    } else {
+      maybeRevokeIdleTreeAuthority(sessionName, directRootEntry.tokenHash, directRootEntry.generation);
     }
-    revokeTreeAuthorityEntry(sessionName, directRootEntry);
     return;
   }
 

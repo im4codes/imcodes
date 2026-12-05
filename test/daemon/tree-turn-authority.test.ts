@@ -480,6 +480,73 @@ describe('daemon unified main-tree turn authority', () => {
     expect(readActiveTreeAuthorityForSession(root3.name)?.authority).toBe(tokO3);
   });
 
+  it('keeps participant/mixed fail-closed provenance intact on explicit root removal until active children settle', async () => {
+    const root = seed({ name: 'deck_part_keep_brain', projectName: 'pk', role: 'brain', state: 'idle' });
+    const sub = seed({ name: 'deck_sub_part_keep', projectName: 'pk', role: 'w1', parentSession: root.name, state: 'running' });
+
+    const tokP1 = 'trg_part_keep_111111111111111111';
+    let t = 4_500_000;
+    bindProcessSharedMachineActivity(sub.name, idOf(sub), {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
+      authority: tokP1,
+    }, { now: t }).typed(t);
+
+    // Explicitly removing root while sub is active must NOT drop participant provenance or revoke prematurely.
+    removeSession(root.name);
+    await flushMicrotasks();
+    expect(sentFrames).toEqual([]);
+    expect(readActiveTreeAuthorityForSession(sub.name)).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'user-p1',
+      authority: tokP1,
+    });
+    expect(resolveCanonicalTurnAuthority({
+      sessionName: sub.name,
+      identity: idOf(sub),
+      sessionRunning: true,
+      now: t + 100,
+    })).toMatchObject({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: tokP1,
+    });
+
+    // Mixed state on active sub also stays fail-closed across root removal until sub settles.
+    bindProcessSharedMachineActivity(sub.name, idOf(sub), {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+      authority: 'trg_part_keep_owner_222222222222',
+    }, { now: t + 200 }).typed(t + 200);
+    await flushMicrotasks();
+    // Conflict immediately revokes both prior hashes; mixed state stays fail-closed across root removal.
+    sentFrames = [];
+    removeSession(root.name);
+    await flushMicrotasks();
+    expect(readActiveTreeAuthorityForSession(sub.name)).toMatchObject({
+      kind: 'mixed',
+      authority: null,
+    });
+    expect(resolveCanonicalTurnAuthority({
+      sessionName: sub.name,
+      identity: idOf(sub),
+      sessionRunning: true,
+      now: t + 300,
+    })).toMatchObject({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: null,
+    });
+
+    // Settling & removing sub finally clears the tree cleanly.
+    upsertSession({ ...sub, state: 'idle' });
+    releaseProcessSharedMachineAuthority(sub.name, t + 5_000);
+    removeSession(sub.name);
+    await flushMicrotasks();
+    expect(readActiveTreeAuthorityForSession(sub.name)).toBeNull();
+  });
+
   it('fails closed when P1 and P2 interleave in the same active process or transport session turn', async () => {
     const sess = seed({ name: 'deck_interleave_brain', projectName: 'interleave', role: 'brain', state: 'running' });
     const t = Date.now();
