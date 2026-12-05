@@ -1797,8 +1797,27 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     await provider.connect({ binaryPath: v1Bin });
     const r1 = await provider.createSession({ sessionKey: 'order-1', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
 
+    const payload = {
+      userMessage: 'first attempt',
+      assembledMessage: 'first attempt',
+      deliveryId: 'order-delivery-1',
+      attachments: [],
+      authority: {
+        namespace: { scope: 'personal' as const, projectId: 'p1', userId: 'u1' },
+        authoritySource: 'processed_local' as const,
+        freshness: 'fresh' as const,
+        fallbackMode: 'none' as const,
+        providerId: 'opencode',
+      },
+      context: {
+        requiredAuthoredContext: [],
+        advisoryAuthoredContext: [],
+        appliedDocumentVersionIds: [],
+        diagnostics: [],
+      },
+    };
     const beforeOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
-    await provider.send(r1, { userMessage: 'first attempt', assembledMessage: 'first attempt', deliveryId: 'order-delivery-1' });
+    await provider.send(r1, payload);
     const afterOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
     const firstMsgId = h.promptCalls[0]!.body.messageID as string;
     expect(firstMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
@@ -1829,10 +1848,10 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     const provider2 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
     await provider2.connect({ binaryPath: v1Bin });
     const r2 = await provider2.createSession({ sessionKey: 'order-1', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
-    await provider2.send(r2, { userMessage: 'first attempt', assembledMessage: 'first attempt', deliveryId: 'order-delivery-1' });
-    expect(h.client.session.message).toHaveBeenCalledWith(expect.objectContaining({
+    await provider2.send(r2, payload);
+    expect(h.client.session.message).toHaveBeenLastCalledWith(expect.objectContaining({
       path: { id: 'oc-v1-heal-ses-1', messageID: firstMsgId },
-    }));
+    }), expect.anything());
     expect(h.promptCalls).toHaveLength(2);
 
     await provider2.disconnect();
