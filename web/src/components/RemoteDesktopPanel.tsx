@@ -826,9 +826,9 @@ export function RemoteDesktopPanel({
   const machineDirectoryAdapter = useMemo(
     () => new MachineDirectoryWsAdapter(machine.serverId, {
       supportsQuery: supportsDirectoryQuery,
-      accountUserId: machine.accountUserId ?? null,
+      ...(machine.accountUserId !== undefined ? { accountUserId: machine.accountUserId } : {}),
     }),
-    [machine.serverId, supportsDirectoryQuery],
+    [machine.serverId, supportsDirectoryQuery, machine.accountUserId],
   );
   const displayModeMenuRef = useRef<HTMLDivElement | null>(null);
   // Seeded from viewport's own (possibly restored) initial value, not the
@@ -3948,12 +3948,9 @@ export function RemoteDesktopPanel({
     setTransferError(null);
     let handedOffToBrowser = false;
     try {
-      const attachment = await createMachineFileHandle(
-        machine.serverId,
-        path,
-        controller.signal,
-        { accountUserId: machine.accountUserId ?? null },
-      );
+      const attachment = machine.accountUserId !== undefined
+        ? await createMachineFileHandle(machine.serverId, path, controller.signal, { accountUserId: machine.accountUserId })
+        : await createMachineFileHandle(machine.serverId, path, controller.signal);
       if (transferWs) {
         await downloadPreviewWithDirectFallback({
           ws: transferWs,

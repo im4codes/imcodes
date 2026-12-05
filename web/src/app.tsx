@@ -2650,12 +2650,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [auth]);
 
+  const serverAccountScope = useCallback((server: ServerInfo): { accountUserId?: string | null } => {
+    if (server.accountUserId !== undefined) return { accountUserId: server.accountUserId };
+    if (companionAccountsRef.current.length > 0) return { accountUserId: null };
+    return {};
+  }, []);
+
   const confirmRenameServer = useCallback(async (server: ServerInfo, name: string) => {
     const authGeneration = authMutationGenerationRef.current;
     await apiFetch(`/api/server/${server.id}/name`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
-      accountUserId: server.accountUserId ?? null,
+      ...serverAccountScope(server),
     });
     if (!appMountedRef.current || authGeneration !== authMutationGenerationRef.current) return;
     setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name } : s));
@@ -2664,7 +2670,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       safeLocalStorageSetItem('rcc_server_name', name);
     }
     setRenameServerTarget((current) => current === server ? null : current);
-  }, []);
+  }, [serverAccountScope]);
 
   const handleUpgradeDaemon = useCallback(async (server: ServerInfo) => {
     setDaemonUpgradeConfirmTarget(server);
@@ -2676,13 +2682,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       await apiFetch(`/api/server/${server.id}/upgrade`, {
         method: 'POST',
         body: JSON.stringify(DAEMON_UPGRADE_FORCED_REQUEST_BODY),
-        accountUserId: server.accountUserId ?? null,
+        ...serverAccountScope(server),
       });
       setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'sent' } }));
     } catch {
       setDaemonUpgradeRequests((previous) => ({ ...previous, [server.id]: { phase: 'failed', message: trans('server.upgrade_failed') } }));
     }
-  }, [trans]);
+  }, [serverAccountScope, trans]);
 
   const handleUpgradeAll = useCallback(async () => {
     setDaemonUpgradeConfirmTarget('all');
@@ -2702,7 +2708,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         await apiFetch(`/api/server/${server.id}/upgrade`, {
           method: 'POST',
           body: JSON.stringify(DAEMON_UPGRADE_FORCED_REQUEST_BODY),
-          accountUserId: server.accountUserId ?? null,
+          ...serverAccountScope(server),
         });
         return server.id;
       }));
@@ -2720,13 +2726,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     await performDaemonUpgrade(target);
-  }, [daemonUpgradeConfirmTarget, performDaemonUpgrade, servers, trans]);
+  }, [daemonUpgradeConfirmTarget, performDaemonUpgrade, serverAccountScope, servers, trans]);
 
   const handleDeleteServer = useCallback(async (server: ServerInfo) => {
     try {
       await apiFetch(`/api/server/${server.id}`, {
         method: 'DELETE',
-        accountUserId: server.accountUserId ?? null,
+        ...serverAccountScope(server),
       });
       setServers((prev) => prev.filter((s) => s.id !== server.id));
       ownedServerIdsRef.current.delete(server.id);

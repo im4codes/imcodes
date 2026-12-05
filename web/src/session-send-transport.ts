@@ -5,6 +5,20 @@ export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
   & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId'>>;
 
 /**
+ * Calls `sendSessionViaHttp` with `{ accountUserId }` only when an explicit
+ * scope is defined, preserving 2-arg call arity in single-account mode.
+ */
+export function sendSessionViaHttpOptionalScope(
+  serverId: string,
+  payload: Record<string, unknown>,
+  explicitAccountUserId: string | null | undefined,
+): Promise<void> {
+  return explicitAccountUserId !== undefined
+    ? sendSessionViaHttp(serverId, payload, { accountUserId: explicitAccountUserId })
+    : sendSessionViaHttp(serverId, payload);
+}
+
+/**
  * Send a `session.send` command over the active WebSocket using the urgent
  * path (`readyState === WebSocket.OPEN`) so probing or disconnected sockets
  * throw instead of silently dropping the frame, falling back to the HTTP
@@ -26,11 +40,10 @@ export function dispatchSessionSend(
       return 'ws';
     } catch (err) {
       if (!serverId) throw err;
-      const explicitAccountUserId = ws.getExplicitAccountUserId?.();
-      void sendSessionViaHttp(
+      void sendSessionViaHttpOptionalScope(
         serverId,
         payload,
-        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+        ws.getExplicitAccountUserId?.(),
       ).catch((httpErr) => {
         onHttpFailure?.(httpErr);
       });

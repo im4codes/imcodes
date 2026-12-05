@@ -126,7 +126,8 @@ import {
   type TimelineDetailFieldPath,
 } from '../../../src/shared/timeline/merge.js';
 import { TIMELINE_HISTORY_CONTENT_TYPES } from '../../../src/shared/timeline/types.js';
-import { fetchTimelineHistoryHttp, sendSessionViaHttp } from '../api.js';
+import { fetchTimelineHistoryHttp } from '../api.js';
+import { sendSessionViaHttpOptionalScope } from '../session-send-transport.js';
 import { MESSAGE_PIN_EVENT_TYPES, MESSAGE_PIN_LIMITS } from '@shared/message-pins.js';
 import { SESSION_SEND_DELIVERY_MODES } from '@shared/session-send-delivery.js';
 import { pageIsIncomplete, runNewestWindowBackfill } from '../timeline/catchup/backfill-pager.js';
@@ -4249,11 +4250,10 @@ export function useTimeline(
         commandId,
         ...resendExtra,
       };
-      const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
-      void sendSessionViaHttp(
+      void sendSessionViaHttpOptionalScope(
         serverId,
         httpPayload,
-        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+        wsRef.current?.getExplicitAccountUserId?.(),
       ).then(() => {
         if (settledCommandIdsRef.current.has(commandId)) return;
         armHttpFallbackConfirmation(commandId, formatOptimisticFailureReason(reasonStr));
@@ -4375,11 +4375,10 @@ export function useTimeline(
             markOptimisticFailed(commandId, 'timeout');
             return;
           }
-          const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
-          void sendSessionViaHttp(
+          void sendSessionViaHttpOptionalScope(
             serverId,
             { sessionName: targetSessionId, text, commandId, ...resendExtra },
-            explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+            wsRef.current?.getExplicitAccountUserId?.(),
           ).then(() => {
             if (settledCommandIdsRef.current.has(commandId)) return;
             armHttpFallbackConfirmation(commandId, 'timeout');
@@ -4393,11 +4392,10 @@ export function useTimeline(
 
       // WS unavailable or threw — skip directly to HTTP fallback (same commandId).
       if (serverId) {
-        const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
-        void sendSessionViaHttp(
+        void sendSessionViaHttpOptionalScope(
           serverId,
           { sessionName: targetSessionId, text, commandId, ...resendExtra },
-          explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+          wsRef.current?.getExplicitAccountUserId?.(),
         ).then(() => {
           if (settledCommandIdsRef.current.has(commandId)) return;
           armHttpFallbackConfirmation(commandId, localizedAckFailureReason('daemon_offline'));
