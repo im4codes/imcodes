@@ -43,7 +43,7 @@ export function readSenderParticipantTurn(senderSessionName: string | null | und
   return {
     actorUserId: resolved.actorUserId ?? AMBIGUOUS_PARTICIPANT_ACTOR,
     authority: resolved.authority,
-    pureExternalCli: resolved.pureExternalCli === true,
+    ...(resolved.pureExternalCli === true ? { pureExternalCli: true } : {}),
   };
 }
 

@@ -310,6 +310,7 @@ describe('dispatch of a participant-stamped message', () => {
     expect(readSenderParticipantTurn(processTarget.name)).toEqual({
       actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
       authority: null,
+      pureExternalCli: true,
     });
     expect(readSenderOwnerMachineAuthority(processTarget.name)).toBeNull();
 

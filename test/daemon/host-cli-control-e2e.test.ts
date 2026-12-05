@@ -238,7 +238,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-1', authority: 'sma.human.1' },
     );
     const mixedTurn = readSenderParticipantTurn('deck_sub');
-    expect(mixedTurn?.pureExternalCli).toBe(false);
+    expect(mixedTurn?.pureExternalCli).toBeUndefined();
     expect(mixedTurn?.actorUserId).toBe('human-part-1');
     expect(mixedTurn?.actorUserId).not.toBe(IMCODES_EXTERNAL_CLI_SENDER);
 
@@ -269,7 +269,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       { sharedActor: { effectiveActorRole: 'participant', actorUserId: 'human-part-3' } },
     ]);
     const sameSessionMixed = readSenderParticipantTurn('deck_main');
-    expect(sameSessionMixed?.pureExternalCli).toBe(false);
+    expect(sameSessionMixed?.pureExternalCli).toBeUndefined();
     expect(sameSessionMixed?.actorUserId).toBe(AMBIGUOUS_PARTICIPANT_ACTOR);
 
     // 3. Mid-await race condition: pure external CLI begins verification, then during async verifyCliControl
