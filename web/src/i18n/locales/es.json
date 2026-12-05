@@ -1361,7 +1361,9 @@
     "cli_control_loading": "Cargando grupos…",
     "cli_control_save_failed": "No se pudo actualizar la configuración de control CLI.",
     "cli_control_stale_groups_warning": "{{count}} grupo(s) seleccionados anteriormente ya no están activos y se eliminarán.",
-    "cli_control_clear_stale_groups": "Eliminar grupos inactivos"
+    "cli_control_clear_stale_groups": "Eliminar grupos inactivos",
+    "cli_control_needs_reconfirm_warning": "Falló la verificación en línea del control por CLI; permanece bloqueado hasta volver a confirmarlo.",
+    "cli_control_reconfirm_action": "Reconfirmar control CLI"
   },
   "mobile_menu": {
     "home": "← Inicio",

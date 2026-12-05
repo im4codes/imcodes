@@ -1,10 +1,11 @@
 import { useTranslation } from 'react-i18next';
 import { isServerOnline } from '../server-selection.js';
-import type { CliControlTeamOption } from '../api.js';
+import type { CliControlRuntimeStatus, CliControlTeamOption } from '../api.js';
 
 export interface ServerCliControlViewState {
   availableTeams?: CliControlTeamOption[];
   hostHasBoundGroups?: boolean;
+  runtimeStatus?: CliControlRuntimeStatus;
   loading?: boolean;
   loadAttempted?: boolean;
   saving?: boolean;
@@ -23,6 +24,7 @@ interface ServerInfo {
   cliControlEnabled?: boolean;
   cliControlTeamIds?: string[] | null;
   defaultCliControlTeamIds?: string[];
+  cliControlRuntimeStatus?: CliControlRuntimeStatus;
 }
 
 interface Props {
@@ -79,6 +81,8 @@ export function ServerList({
             || cliState?.hostHasBoundGroups === true;
           const saving = cliState?.saving === true;
           const loadingTeams = cliState?.loading === true;
+          const runtimeStatus = cliState?.runtimeStatus ?? s.cliControlRuntimeStatus;
+          const needsReconfirm = cliEnabled && runtimeStatus === 'unconfirmed';
 
           return (
             <div key={s.id} class="dashboard-server-card">
@@ -155,6 +159,22 @@ export function ServerList({
                       ) : teamsLoaded && !cliState?.error ? (
                         <div class="dashboard-server-cli-scope">{t('server.cli_control_scope_solo')}</div>
                       ) : null}
+                      {needsReconfirm && (
+                        <div class="dashboard-server-cli-stale" data-testid={`server-cli-control-reconfirm-box-${s.id}`} role="alert">
+                          <span>{t('server.cli_control_needs_reconfirm_warning')}</span>
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-xs"
+                            data-testid={`server-cli-control-reconfirm-${s.id}`}
+                            disabled={saving}
+                            onClick={() => {
+                              void onUpdateCliControl(s.id, true, selectedTeamIds);
+                            }}
+                          >
+                            {t('server.cli_control_reconfirm_action')}
+                          </button>
+                        </div>
+                      )}
                       {staleTeamIds.length > 0 && (
                         <div class="dashboard-server-cli-stale" data-testid={`server-cli-control-stale-${s.id}`}>
                           <span>{t('server.cli_control_stale_groups_warning', { count: staleTeamIds.length })}</span>

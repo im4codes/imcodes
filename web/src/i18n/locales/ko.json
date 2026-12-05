@@ -1361,7 +1361,9 @@
     "cli_control_loading": "그룹 불러오는 중…",
     "cli_control_save_failed": "CLI 제어 설정 업데이트에 실패했습니다.",
     "cli_control_stale_groups_warning": "이전에 선택한 {{count}}개 그룹이 더 이상 유효하지 않아 권한에서 제외됩니다.",
-    "cli_control_clear_stale_groups": "만료된 그룹 제거"
+    "cli_control_clear_stale_groups": "만료된 그룹 제거",
+    "cli_control_needs_reconfirm_warning": "CLI 제어 인증 확인에 실패하여 보호 중지 상태입니다. 재확인 후 복구할 수 있습니다.",
+    "cli_control_reconfirm_action": "CLI 제어 재확인"
   },
   "mobile_menu": {
     "home": "← 홈",

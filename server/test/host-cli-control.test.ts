@@ -880,4 +880,79 @@ describe('host CLI control & group authorization', () => {
       enabled: false,
     });
   });
+
+  it('surfaces daemon unconfirmed runtimeStatus in server/cli-control APIs and restores active on explicit Web UI re-confirm', async () => {
+    const state = createMockDb();
+    state.teams.set('team-1', { id: 'team-1', name: 'Ops' });
+    state.teamMembers.push({ team_id: 'team-1', user_id: 'owner-1', role: 'owner' });
+    state.addServer({
+      id: 'host-reconfirm',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_team_ids: ['team-1'],
+    });
+    state.machineGroups.push({ server_id: 'host-reconfirm', team_id: 'team-1' });
+
+    let bridgeStatus: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null = 'unconfirmed';
+    const sentFrames: string[] = [];
+    const mockBridge = {
+      isDaemonConnected: () => true,
+      isFullDaemonConnected: () => true,
+      getLastHeartbeatAt: () => 0,
+      getCliControlRuntimeStatus: () => bridgeStatus,
+      setCliControlRuntimeStatus: (status: 'disabled' | 'active' | 'stale' | 'unconfirmed' | null) => {
+        bridgeStatus = status;
+      },
+      sendToDaemonLiveAsync: async (msg: string) => {
+        sentFrames.push(msg);
+        return true;
+      },
+      sendToDaemon: (msg: string) => {
+        sentFrames.push(msg);
+        return true;
+      },
+    };
+    const origFind = WsBridge.find;
+    vi.spyOn(WsBridge, 'find').mockImplementation((id: string) => (id === 'host-reconfirm' ? mockBridge as never : origFind(id)));
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    const ownerToken = signJwt({ sub: 'owner-1', role: 'user' }, JWT_KEY, 3600);
+    const ownerHeaders = { Authorization: `Bearer ${ownerToken}` };
+
+    const getRes = await app.request('/api/server/host-reconfirm/cli-control', { headers: ownerHeaders });
+    expect(getRes.status).toBe(200);
+    await expect(getRes.json()).resolves.toMatchObject({
+      ok: true,
+      enabled: true,
+      runtimeStatus: 'unconfirmed',
+    });
+
+    const listRes = await app.request('/api/server', { headers: ownerHeaders });
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json() as { servers: Array<{ id: string; cliControlRuntimeStatus?: string }> };
+    expect(listBody.servers.find((s) => s.id === 'host-reconfirm')?.cliControlRuntimeStatus).toBe('unconfirmed');
+
+    // Clicking Re-confirm sends PATCH { enabled: true } -> pushes CLI_CONTROL_POLICY & restores active
+    const patchRes = await app.request('/api/server/host-reconfirm/cli-control', {
+      method: 'PATCH',
+      headers: { ...ownerHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, teamIds: ['team-1'] }),
+    });
+    expect(patchRes.status).toBe(200);
+    await expect(patchRes.json()).resolves.toMatchObject({
+      ok: true,
+      enabled: true,
+      runtimeStatus: 'active',
+    });
+    expect(sentFrames.map((f) => JSON.parse(f))).toContainEqual({
+      type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+      enabled: true,
+    });
+  });
 });

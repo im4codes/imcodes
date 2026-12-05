@@ -48,6 +48,7 @@ interface ServerInfo {
   cliControlEnabled?: boolean;
   cliControlTeamIds?: string[] | null;
   defaultCliControlTeamIds?: string[];
+  cliControlRuntimeStatus?: import('../api.js').CliControlRuntimeStatus;
 }
 
 interface KeyInfo {
@@ -137,6 +138,7 @@ export function DashboardPage({
               ...prev[s.id],
               availableTeams: res.availableTeams,
               hostHasBoundGroups: res.hostHasBoundGroups === true,
+              runtimeStatus: res.runtimeStatus,
               loading: false,
               loadAttempted: true,
               error: null,
@@ -149,6 +151,7 @@ export function DashboardPage({
                   cliControlEnabled: res.enabled,
                   cliControlTeamIds: res.teamIds,
                   defaultCliControlTeamIds: res.defaultTeamIds,
+                  cliControlRuntimeStatus: res.runtimeStatus,
                 }
               : srv
           )));
@@ -178,6 +181,7 @@ export function DashboardPage({
           ...prev[serverId],
           availableTeams: res.availableTeams,
           hostHasBoundGroups: res.hostHasBoundGroups === true,
+          runtimeStatus: res.runtimeStatus,
           saving: false,
           loading: false,
           loadAttempted: true,
@@ -191,6 +195,7 @@ export function DashboardPage({
               cliControlEnabled: res.enabled,
               cliControlTeamIds: res.teamIds,
               defaultCliControlTeamIds: res.defaultTeamIds,
+              cliControlRuntimeStatus: res.runtimeStatus,
             }
           : srv
       )));

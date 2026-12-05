@@ -1361,7 +1361,9 @@
     "cli_control_loading": "正在載入分組…",
     "cli_control_save_failed": "更新 CLI 控制授權設定失敗，請重試。",
     "cli_control_stale_groups_warning": "有 {{count}} 個已儲存分組已失效，不再授予權限。",
-    "cli_control_clear_stale_groups": "清理失效分組"
+    "cli_control_clear_stale_groups": "清理失效分組",
+    "cli_control_needs_reconfirm_warning": "本機 CLI 控制授權線上確認失敗，已保護性暫停，需重新確認後方可恢復。",
+    "cli_control_reconfirm_action": "重新確認 CLI 控制"
   },
   "mobile_menu": {
     "home": "← 首頁",

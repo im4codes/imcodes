@@ -7,7 +7,7 @@ import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { EXECUTION_POOL_DAEMON_RPC_PATH, EXECUTION_POOL_MCP_TOOLS } from '../../shared/execution-pool-mcp.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 
-const participantTurns = new Map<string, { actorUserId: string; authority: string | null }>();
+const participantTurns = new Map<string, { actorUserId: string; authority: string | null; pureExternalCli?: boolean }>();
 const sessionsMap = new Map<string, {
   name: string;
   projectName: string;
@@ -49,6 +49,7 @@ vi.mock('../../src/util/logger.js', () => ({
 
 import {
   CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
+  getDaemonCliControlRuntimeStatus,
   isDaemonCliControlEnabled,
   refreshDaemonCliControlState,
   resetDaemonCliControlState,
@@ -173,7 +174,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     setDaemonCliControlEnabled(true, { now: 1_000 });
     expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS)).toBe(true);
     expect(isDaemonCliControlEnabled(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe(false);
-    expect(isDaemonCliControlEnabled(1_000)).toBe(false);
+    expect(getDaemonCliControlRuntimeStatus(1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1)).toBe('stale');
   });
 
   it('unlocks external imcodes send and MCP authority hooks when enabled, preserves provenance across queuing/revocation, and blocks participant contamination', async () => {
@@ -217,8 +218,8 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
     });
 
-    // 3. Even if session carries IMCODES_EXTERNAL_CLI_SENDER taint, hooks lift restriction when cliControlEnabled=true and no real participant is active
-    participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null });
+    // 3. Even if session carries pure IMCODES_EXTERNAL_CLI_SENDER taint, hooks lift restriction when cliControlEnabled=true and no real participant is active
+    participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null, pureExternalCli: true });
     bindProcessSharedMachineActivity(
       'deck_main',
       { sessionInstanceId: 'inst-1', runtimeEpoch: 'epoch-1' },
@@ -358,11 +359,11 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       verifyCliControl: async () => allowServer,
     });
     expect(typeof handler.handleRequest).toBe('function');
-    // Verify verifyCliControl tightening affects live state directly
+    // Verify verifyCliControl tightening affects live state directly; missing pureExternalCli also stays fail-closed
     setDaemonCliControlEnabled(true);
     allowServer = false;
     authoritativeCliControl = false;
-    participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null });
+    participantTurns.set('deck_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null, pureExternalCli: true });
     const prefBlocked = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {
       sessionInstanceId: 'inst-1',
       runtimeEpoch: 'epoch-1',

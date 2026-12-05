@@ -422,12 +422,78 @@ async function readEffectiveHookParticipantTurn(
   const turn = readSenderParticipantTurn(sessionName);
   if (!turn) return null;
   const bypassable = await verifyCliControlExternalTurnBypassable(
-    turn,
-    listSessions(),
+    () => readSenderParticipantTurn(sessionName),
+    listSessions,
     readSenderParticipantTurn,
     verifyCliControl ? { verifyCliControl } : undefined,
   );
-  return bypassable ? null : turn;
+  return bypassable ? null : (readSenderParticipantTurn(sessionName) ?? turn);
+}
+
+function validateHookRuntimeSession(
+  senderSessionName: string | undefined,
+  body: Record<string, unknown>,
+  unavailableError: string,
+): { ok: true; session: SessionRecord } | { ok: false; status: number; error: string } {
+  const session = senderSessionName ? getSession(senderSessionName) : null;
+  if (!session || session.state === 'stopped') {
+    return { ok: false, status: 403, error: unavailableError };
+  }
+  if (body.sessionInstanceId !== session.sessionInstanceId
+    || body.runtimeEpoch !== session.runtimeEpoch) {
+    return { ok: false, status: 409, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR };
+  }
+  return { ok: true, session };
+}
+
+async function resolveSharedMachineAuthorityWithBypass(params: {
+  sessionName: string;
+  expectedInstanceId: string;
+  expectedRuntimeEpoch: string;
+  verifyCliControl?: () => Promise<boolean>;
+}) {
+  const initialLive = await resolveLiveSessionSharedMachineAuthority({
+    sessionName: params.sessionName,
+    expectedInstanceId: params.expectedInstanceId,
+    expectedRuntimeEpoch: params.expectedRuntimeEpoch,
+  });
+  if (!initialLive.ok) return { ok: false as const };
+
+  let live = initialLive;
+  let externalCliBypass = false;
+  if (
+    live.resolved.required
+    && !live.resolved.authority
+    && live.resolved.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+    && live.resolved.pureExternalCli === true
+  ) {
+    const confirmed = await verifyCliControlExternalTurnBypassable(
+      () => readSenderParticipantTurn(live.session.name),
+      listSessions,
+      readSenderParticipantTurn,
+      params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : undefined,
+    );
+    const postLive = await resolveLiveSessionSharedMachineAuthority({
+      sessionName: params.sessionName,
+      expectedInstanceId: params.expectedInstanceId,
+      expectedRuntimeEpoch: params.expectedRuntimeEpoch,
+    });
+    if (!postLive.ok) return { ok: false as const };
+    live = postLive;
+    externalCliBypass = confirmed
+      && live.resolved.required
+      && !live.resolved.authority
+      && isCliControlExternalTurnBypassable(
+        {
+          actorUserId: live.resolved.actorUserId,
+          authority: live.resolved.authority,
+          pureExternalCli: live.resolved.pureExternalCli === true,
+        },
+        listSessions(),
+        readSenderParticipantTurn,
+      );
+  }
+  return { ok: true as const, session: live.session, resolved: live.resolved, externalCliBypass };
 }
 
 /**
@@ -1150,27 +1216,16 @@ function createDaemonSessionSharedMachineAuthorityLoader(
     if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
       throw new Error('shared_machine_authority_unavailable');
     }
-    const live = await resolveLiveSessionSharedMachineAuthority({
+    const live = await resolveSharedMachineAuthorityWithBypass({
       sessionName,
       expectedInstanceId: boundInstanceId,
       expectedRuntimeEpoch: boundRuntimeEpoch,
+      ...(verifyCliControl ? { verifyCliControl } : {}),
     });
     if (!live.ok) {
       throw new Error('shared_machine_authority_unavailable');
     }
-    const { resolved } = live;
-    const externalCliBypass = await verifyCliControlExternalTurnBypassable(
-      resolved.required
-        ? {
-            actorUserId: resolved.actorUserId,
-            authority: resolved.authority,
-            pureExternalCli: resolved.pureExternalCli === true,
-          }
-        : null,
-      listSessions(),
-      readSenderParticipantTurn,
-      verifyCliControl ? { verifyCliControl } : undefined,
-    );
+    const { resolved, externalCliBypass } = live;
     if (resolved.required && !resolved.authority && !externalCliBypass) {
       throw new Error('shared_machine_authority_unavailable');
     }
@@ -1295,7 +1350,12 @@ export async function startHookServer(
         const handler = createMemoryMcpHttpHandler({
           port: () => boundPort,
           memoryMcpServerId: options.memoryMcpServerId,
-          invokeMemoryMcpTool: options.invokeMemoryMcpTool ?? invokeDaemonMemoryMcpTool,
+          invokeMemoryMcpTool: options.invokeMemoryMcpTool ?? ((caller, tool, input) => invokeDaemonMemoryMcpTool(
+            caller,
+            tool,
+            input,
+            options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
+          )),
           ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (isTerminalCloseOrClosed()) {
@@ -1459,16 +1519,10 @@ export async function startHookServer(
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
-        const session = senderSessionName ? getSession(senderSessionName) : null;
-        if (!session || session.state === 'stopped') {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_identity_unavailable' }));
-          return;
-        }
-        if (body.sessionInstanceId !== session.sessionInstanceId
-          || body.runtimeEpoch !== session.runtimeEpoch) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR }));
+        const initialCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_memory_worker_identity_unavailable');
+        if (!initialCheck.ok) {
+          res.writeHead(initialCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
           return;
         }
         if (!isMemoryMcpDaemonToolName(body.tool)) {
@@ -1476,8 +1530,15 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_tool_forbidden' }));
           return;
         }
+        const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
+        const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_memory_worker_identity_unavailable');
+        if (!postCheck.ok) {
+          res.writeHead(postCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: postCheck.error }));
+          return;
+        }
         const callerCtx = resolveSessionMcpCallerContext({
-          session,
+          session: postCheck.session,
           requestedServerId: typeof body.serverId === 'string' ? body.serverId : undefined,
           daemonServerId: options.memoryMcpServerId,
           transport: 'in_process',
@@ -1488,7 +1549,6 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
         // Strictly user-personal preference writes stay isolated from shared-session participant turns;
         // memory read/write tools are scoped to the participant actor identity rather than owner-private storage,
         // while server, session, identity, history, pair, and send operations match owner parity.
@@ -1535,16 +1595,10 @@ export async function startHookServer(
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
-        const session = senderSessionName ? getSession(senderSessionName) : null;
-        if (!session || session.state === 'stopped') {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_identity_unavailable' }));
-          return;
-        }
-        if (body.sessionInstanceId !== session.sessionInstanceId
-          || body.runtimeEpoch !== session.runtimeEpoch) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR }));
+        const initialCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_execution_pool_identity_unavailable');
+        if (!initialCheck.ok) {
+          res.writeHead(initialCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
           return;
         }
         if (!isExecutionPoolDaemonToolName(body.tool)) {
@@ -1552,8 +1606,15 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_tool_forbidden' }));
           return;
         }
+        const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
+        const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_execution_pool_identity_unavailable');
+        if (!postCheck.ok) {
+          res.writeHead(postCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: postCheck.error }));
+          return;
+        }
         const callerCtx = resolveSessionMcpCallerContext({
-          session,
+          session: postCheck.session,
           requestedServerId: typeof body.serverId === 'string' ? body.serverId : undefined,
           daemonServerId: options.memoryMcpServerId,
           transport: 'in_process',
@@ -1564,7 +1625,6 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
         if (participantTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -1607,16 +1667,10 @@ export async function startHookServer(
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
-        const session = senderSessionName ? getSession(senderSessionName) : null;
-        if (!session || session.state === 'stopped') {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'daemon_p2p_identity_unavailable' }));
-          return;
-        }
-        if (body.sessionInstanceId !== session.sessionInstanceId
-          || body.runtimeEpoch !== session.runtimeEpoch) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR }));
+        const initialCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_p2p_identity_unavailable');
+        if (!initialCheck.ok) {
+          res.writeHead(initialCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
           return;
         }
         if (!isP2pDaemonToolName(body.tool)) {
@@ -1624,8 +1678,15 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: 'daemon_p2p_tool_forbidden' }));
           return;
         }
+        const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
+        const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_p2p_identity_unavailable');
+        if (!postCheck.ok) {
+          res.writeHead(postCheck.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: postCheck.error }));
+          return;
+        }
         const callerCtx = resolveSessionMcpCallerContext({
-          session,
+          session: postCheck.session,
           requestedServerId: typeof body.serverId === 'string' ? body.serverId : undefined,
           daemonServerId: options.memoryMcpServerId,
           transport: 'in_process',
@@ -1636,7 +1697,6 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
         if (participantTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -1715,29 +1775,20 @@ export async function startHookServer(
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
       try {
         const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
-        const live = await resolveLiveSessionSharedMachineAuthority({
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const live = await resolveSharedMachineAuthorityWithBypass({
           sessionName: senderSessionName ?? '',
-          expectedInstanceId: typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '',
-          expectedRuntimeEpoch: typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (!live.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
           return;
         }
-        const { session, resolved } = live;
-        const externalCliBypass = await verifyCliControlExternalTurnBypassable(
-          resolved.required
-            ? {
-                actorUserId: resolved.actorUserId,
-                authority: resolved.authority,
-                pureExternalCli: resolved.pureExternalCli === true,
-              }
-            : null,
-          listSessions(),
-          readSenderParticipantTurn,
-          options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
-        );
+        let { session, resolved, externalCliBypass } = live;
         if (externalCliBypass) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, required: false, isParticipantScoped: false, authority: null }));
@@ -1745,6 +1796,17 @@ export async function startHookServer(
         }
         if (resolved.required && !resolved.authority) {
           const participantTurn = await readEffectiveHookParticipantTurn(session.name, options.verifyCliControl);
+          const postLive = await resolveLiveSessionSharedMachineAuthority({
+            sessionName: senderSessionName ?? '',
+            expectedInstanceId,
+            expectedRuntimeEpoch,
+          });
+          if (!postLive.ok) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+            return;
+          }
+          resolved = postLive.resolved;
           if (
             body.purpose === SHARED_MACHINE_AUTHORITY_CRON_PURPOSE
             && participantTurn?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER

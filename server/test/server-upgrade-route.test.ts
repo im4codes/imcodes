@@ -134,6 +134,7 @@ describe('server routes', () => {
         cliControlEnabled: false,
         cliControlTeamIds: null,
         defaultCliControlTeamIds: [],
+        cliControlRuntimeStatus: 'disabled',
       }],
     });
   });
@@ -207,6 +208,7 @@ describe('server routes', () => {
         cliControlEnabled: false,
         cliControlTeamIds: null,
         defaultCliControlTeamIds: [],
+        cliControlRuntimeStatus: 'disabled',
       }],
     });
   });

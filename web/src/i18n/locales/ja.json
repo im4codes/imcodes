@@ -1361,7 +1361,9 @@
     "cli_control_loading": "グループを読み込み中…",
     "cli_control_save_failed": "CLI 制御設定の更新に失敗しました。",
     "cli_control_stale_groups_warning": "選択済みグループのうち {{count}} 件は無効化されており、権限は付与されません。",
-    "cli_control_clear_stale_groups": "無効グループを削除"
+    "cli_control_clear_stale_groups": "無効グループを削除",
+    "cli_control_needs_reconfirm_warning": "CLI 制御ライセンスのオンライン確認に失敗したため保護停止中です。再開するには再確認してください。",
+    "cli_control_reconfirm_action": "CLI 制御を再確認"
   },
   "mobile_menu": {
     "home": "← ホーム",

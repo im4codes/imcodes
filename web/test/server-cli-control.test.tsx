@@ -51,6 +51,8 @@ const REQUIRED_CLI_CONTROL_KEYS = [
   'cli_control_save_failed',
   'cli_control_stale_groups_warning',
   'cli_control_clear_stale_groups',
+  'cli_control_needs_reconfirm_warning',
+  'cli_control_reconfirm_action',
 ] as const;
 
 describe('Web Server CLI control UI and 7-locale i18n', () => {
@@ -278,6 +280,32 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
       />,
     );
     expect(screen.getByText('server.cli_control_scope_solo')).toBeTruthy();
+
+    rerender(
+      <ServerList
+        onSelectServer={vi.fn()}
+        onUpdateCliControl={onUpdate}
+        servers={[{
+          id: 'srv-1',
+          name: 'Box',
+          status: 'online',
+          lastHeartbeatAt: Date.now(),
+          createdAt: 1_700_000_000_000,
+          cliControlEnabled: true,
+          cliControlTeamIds: ['t1'],
+          cliControlRuntimeStatus: 'unconfirmed',
+        }]}
+        cliControlStateByServer={{
+          'srv-1': {
+            availableTeams: [{ id: 't1', name: 'Alpha', role: 'owner' }],
+            runtimeStatus: 'unconfirmed',
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText('server.cli_control_needs_reconfirm_warning')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('server-cli-control-reconfirm-srv-1'));
+    expect(onUpdate).toHaveBeenCalledWith('srv-1', true, ['t1']);
   });
 
   it('provides all CLI control translation keys across all 7 locales', () => {

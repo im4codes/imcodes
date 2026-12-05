@@ -1361,7 +1361,9 @@
     "cli_control_loading": "Loading groups…",
     "cli_control_save_failed": "Failed to update CLI control setting.",
     "cli_control_stale_groups_warning": "{{count}} previously selected group(s) are no longer active and will be removed.",
-    "cli_control_clear_stale_groups": "Remove inactive groups"
+    "cli_control_clear_stale_groups": "Remove inactive groups",
+    "cli_control_needs_reconfirm_warning": "CLI control lease failed confirmation and is paused (fail-closed) until re-confirmed.",
+    "cli_control_reconfirm_action": "Re-confirm CLI control"
   },
   "mobile_menu": {
     "home": "← Home",

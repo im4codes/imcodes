@@ -69,6 +69,7 @@ import {
 import { resolveServerRole, resolveServerWebSocketAccess } from '../security/authorization.js';
 import { isEffectiveTeamMembershipPluginActive } from '../security/effective-team-membership.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
+import type { CliControlRuntimeStatus } from '../../../shared/cli-control.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../../shared/terminal-protocol.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../../shared/supervision-task-console.js';
 import {
@@ -2367,8 +2368,17 @@ export class WsBridge {
   private daemonAuthenticatedAt = 0;
   private rebalanceClosedWs = new WeakSet<WebSocket>();
   /** Current daemon generation has completed durable route reconciliation. */
+  getCliControlRuntimeStatus(): CliControlRuntimeStatus | null {
+    return this.cliControlRuntimeStatus;
+  }
+
+  setCliControlRuntimeStatus(status: CliControlRuntimeStatus | null): void {
+    this.cliControlRuntimeStatus = status;
+  }
+
   private remoteDesktopAuthorityReadyGeneration: number | null = null;
   private daemonVersion: string | null = null;
+  private cliControlRuntimeStatus: CliControlRuntimeStatus | null = null;
   private taskPairEngineEnvDisabled = false;
   private supportedSharedContextRuntimeBackends: readonly string[] | null = null;
   private daemonControlledAbiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN;
@@ -6801,9 +6811,11 @@ export class WsBridge {
                 [this.serverId],
               );
               if (!isCurrentAuthConnection()) return;
+              const cliEnabled = Boolean(cliRow && cliRow.revoked_at == null && cliRow.cli_control_enabled === true);
+              this.cliControlRuntimeStatus = cliEnabled ? 'active' : 'disabled';
               this.sendToDaemon(JSON.stringify({
                 type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
-                enabled: Boolean(cliRow && cliRow.revoked_at == null && cliRow.cli_control_enabled === true),
+                enabled: cliEnabled,
               }));
             } catch (err) {
               logger.warn({ err, serverId: this.serverId }, 'failed to push CLI control policy on daemon auth');
@@ -7361,6 +7373,24 @@ export class WsBridge {
         return;
       }
 
+      if (msg.type === DAEMON_MSG.CLI_CONTROL_STATUS) {
+        if (
+          this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+          && (
+            msg.status === 'disabled'
+            || msg.status === 'active'
+            || msg.status === 'stale'
+            || msg.status === 'unconfirmed'
+          )
+        ) {
+          this.cliControlRuntimeStatus = msg.status;
+        }
+        return;
+      }
+
       if (msg.type === DAEMON_MSG.UPGRADE_BLOCKED) {
         if (!this.handleDaemonUpgradeBlocked(msg, ws)) return;
       }
@@ -7523,6 +7553,7 @@ export class WsBridge {
         this.credentialPromise = null;
         this.upgradeBlockedSyncRequiredGeneration = null;
         this.upgradeBlockedSyncCompleteGeneration = null;
+        this.cliControlRuntimeStatus = null;
         this.supportedSharedContextRuntimeBackends = null;
         this.recentTextBySession.clear();
         if (this.db) {
@@ -14817,6 +14848,7 @@ export class WsBridge {
       this.credentialPromise = null;
       this.upgradeBlockedSyncRequiredGeneration = null;
       this.upgradeBlockedSyncCompleteGeneration = null;
+      this.cliControlRuntimeStatus = null;
       this.daemonP2pWorkflowCapabilities = null;
     this.pendingPreAuthDaemonHello = null;
       this.supportedSharedContextRuntimeBackends = null;

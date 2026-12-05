@@ -32,6 +32,7 @@ import {
 } from '../share/host-cli-control.js';
 import {
   CLI_CONTROL_DAEMON_SUBPATH,
+  type CliControlRuntimeStatus,
   type CliControlTeamOption,
 } from '../../../shared/cli-control.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
@@ -463,6 +464,10 @@ export async function publishLatestCliControlPolicy(
   try {
     sentLocally = await sendCliControlPolicyLiveToBridge(localBridge, payload);
   } catch { /* fallback to cross-pod / DB sync on reconnect */ }
+  if (sentLocally) {
+    (localBridge as { setCliControlRuntimeStatus?: (status: CliControlRuntimeStatus | null) => void } | undefined)
+      ?.setCliControlRuntimeStatus?.(enabled ? 'active' : 'disabled');
+  }
   const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
   if ((!sentLocally || !enabled) && rebalancer.isPgListening()) {
     await rebalancer.publishCliControlPolicyPush(db, { userId, serverId });
@@ -748,6 +753,13 @@ function buildRemoteMemoryResponse(
   };
 }
 
+function resolveCliControlRuntimeStatus(serverId: string, enabled: boolean): CliControlRuntimeStatus {
+  if (!enabled) return 'disabled';
+  const bridge = typeof WsBridge.find === 'function' ? WsBridge.find(serverId) : undefined;
+  const reported = bridge?.isDaemonConnected?.() ? bridge.getCliControlRuntimeStatus?.() : null;
+  return reported === 'unconfirmed' ? 'unconfirmed' : 'active';
+}
+
 // GET /api/server — list all servers accessible to the authenticated user
 serverRoutes.get('/', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
@@ -791,6 +803,7 @@ serverRoutes.get('/', requireAuth(), async (c) => {
             cliControlEnabled: s.cli_control_enabled === true,
             cliControlTeamIds: Array.isArray(s.cli_control_team_ids) ? s.cli_control_team_ids : null,
             defaultCliControlTeamIds: defaultCliTeamIdsByServer.get(s.id) ?? [],
+            cliControlRuntimeStatus: resolveCliControlRuntimeStatus(s.id, s.cli_control_enabled === true),
           }
         : {}),
     };
@@ -840,6 +853,7 @@ serverRoutes.get('/:id/cli-control', requireAuth({ refuseDaemonCredential: true 
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
     hostHasBoundGroups: ctx.hostHasBoundGroups,
+    runtimeStatus: resolveCliControlRuntimeStatus(serverId, ctx.enabled),
   });
 });
 
@@ -922,6 +936,7 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
     hostHasBoundGroups: ctx.hostHasBoundGroups,
+    runtimeStatus: resolveCliControlRuntimeStatus(serverId, parsed.data.enabled),
   });
 });
 

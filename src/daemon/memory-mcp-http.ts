@@ -409,12 +409,12 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
         const turn = readSenderParticipantTurn(sessionName);
         if (!turn) return null;
         const bypassable = await verifyCliControlExternalTurnBypassable(
-          turn,
-          listSessions(),
+          () => readSenderParticipantTurn(sessionName),
+          listSessions,
           readSenderParticipantTurn,
           options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
         );
-        return bypassable ? null : turn;
+        return bypassable ? null : (readSenderParticipantTurn(sessionName) ?? turn);
       };
 
       const invokeInProcess = async (toolName: MemoryMcpDaemonToolName, input?: unknown): Promise<Record<string, unknown>> => {
@@ -422,14 +422,18 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
         if (!current) {
           throw new Error('daemon_memory_worker_identity_unavailable');
         }
+        const participantTurn = await readEffectiveHttpParticipantTurn(current.name);
+        const postCurrent = verifyBoundConnection();
+        if (!postCurrent) {
+          throw new Error('daemon_memory_worker_identity_unavailable');
+        }
         const latestCtx = resolveSessionMcpCallerContext({
-          session: current,
+          session: postCurrent,
           requestedServerId: boundRequestedServerId,
           daemonServerId: options.memoryMcpServerId,
           transport: 'streamable_http',
         });
         if (!latestCtx.ok) throw new Error(latestCtx.error);
-        const participantTurn = await readEffectiveHttpParticipantTurn(current.name);
         if (toolName === MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE && participantTurn) {
           return {
             status: 'error',
@@ -449,15 +453,19 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
           participantTurnRequired: async () => {
             const current = verifyBoundConnection();
             if (!current) throw new Error('daemon_memory_worker_identity_unavailable');
-            return Boolean(await readEffectiveHttpParticipantTurn(current.name));
+            const participantTurn = await readEffectiveHttpParticipantTurn(current.name);
+            if (!verifyBoundConnection()) throw new Error('daemon_memory_worker_identity_unavailable');
+            return Boolean(participantTurn);
           },
           pairTitleTurn: () => resolveTaskPairTitleTurn({
             sessionName: boundSessionName,
             postAuthorityHook: async () => {
               const current = verifyBoundConnection();
               if (!current) throw new Error('daemon_memory_worker_identity_unavailable');
+              const participantTurn = await readEffectiveHttpParticipantTurn(current.name);
+              if (!verifyBoundConnection()) throw new Error('daemon_memory_worker_identity_unavailable');
               return {
-                participantTurn: Boolean(await readEffectiveHttpParticipantTurn(current.name)),
+                participantTurn: Boolean(participantTurn),
               };
             },
           }),

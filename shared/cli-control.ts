@@ -1,5 +1,7 @@
 export const CLI_CONTROL_DAEMON_SUBPATH = 'cli-control/daemon' as const;
 
+export type CliControlRuntimeStatus = 'disabled' | 'active' | 'stale' | 'unconfirmed';
+
 export interface CliControlTeamOption {
   id: string;
   name: string;
@@ -17,6 +19,7 @@ export interface HostCliControlPolicyResponse {
   defaultTeamIds: string[];
   availableTeams: CliControlTeamOption[];
   hostHasBoundGroups?: boolean;
+  runtimeStatus?: CliControlRuntimeStatus;
 }
 
 export interface HostCliControlDaemonPolicyResponse {

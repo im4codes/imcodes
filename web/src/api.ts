@@ -83,7 +83,11 @@ import {
   parseFileTransferContentRange,
 } from '@shared/transport/file-transfer.js';
 import { getSessionRuntimeType } from '@shared/agent-types.js';
-import type { CliControlTeamOption, HostCliControlPolicyResponse } from '@shared/cli-control.js';
+import type {
+  CliControlRuntimeStatus,
+  CliControlTeamOption,
+  HostCliControlPolicyResponse,
+} from '@shared/cli-control.js';
 import type {
   TimelineCursor,
   TimelineDetailRef,
@@ -1897,7 +1901,7 @@ export async function revokeShare(serverId: string, shareId: string): Promise<Sh
   return normalizeShareGrantSummary(res.share);
 }
 
-export type { CliControlTeamOption, HostCliControlPolicyResponse };
+export type { CliControlRuntimeStatus, CliControlTeamOption, HostCliControlPolicyResponse };
 
 export async function getServerCliControl(serverId: string): Promise<HostCliControlPolicyResponse> {
   return apiFetch<HostCliControlPolicyResponse>(

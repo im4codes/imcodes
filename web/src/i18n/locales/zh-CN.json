@@ -1361,7 +1361,9 @@
     "cli_control_loading": "正在加载分组…",
     "cli_control_save_failed": "更新 CLI 控制授权设置失败，请重试。",
     "cli_control_stale_groups_warning": "有 {{count}} 个已保存分组已失效，不再授予权限。",
-    "cli_control_clear_stale_groups": "清理失效分组"
+    "cli_control_clear_stale_groups": "清理失效分组",
+    "cli_control_needs_reconfirm_warning": "本机 CLI 控制授权在线确认失败，已保护性暂停，需重新确认后方可恢复。",
+    "cli_control_reconfirm_action": "重新确认 CLI 控制"
   },
   "mobile_menu": {
     "home": "← 首页",

@@ -1380,10 +1380,13 @@ export function resolveCanonicalTurnAuthority(input: {
       local.pureExternalCli
       && (!tree || (tree.kind === 'mixed' && tree.pureExternalCli === true)),
     );
+    const nonPureActor = local.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+      ? AMBIGUOUS_TREE_PARTICIPANT_ACTOR
+      : local.actorUserId;
     return {
       required: true,
       isParticipantScoped: true,
-      actorUserId: pureExternalCli ? IMCODES_EXTERNAL_CLI_SENDER : local.actorUserId,
+      actorUserId: pureExternalCli ? IMCODES_EXTERNAL_CLI_SENDER : nonPureActor,
       authority: null,
       ...(pureExternalCli ? { pureExternalCli: true } : {}),
     };
@@ -1396,10 +1399,14 @@ export function resolveCanonicalTurnAuthority(input: {
         && tree.pureExternalCli === true
         && local.state === 'none',
       );
+      const rawActor = tree.actorUserId ?? (local.state === 'participant' ? local.actorUserId : null) ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
+      const safeActor = pureExternalCli
+        ? IMCODES_EXTERNAL_CLI_SENDER
+        : (rawActor === IMCODES_EXTERNAL_CLI_SENDER ? AMBIGUOUS_TREE_PARTICIPANT_ACTOR : rawActor);
       return {
         required: true,
         isParticipantScoped: true,
-        actorUserId: tree.actorUserId ?? (local.state === 'participant' ? local.actorUserId : null) ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
+        actorUserId: safeActor,
         authority: null,
         ...(pureExternalCli ? { pureExternalCli: true } : {}),
       };

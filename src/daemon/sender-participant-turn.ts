@@ -18,6 +18,8 @@ export interface SenderParticipantTurn {
   actorUserId: string;
   /** The server-minted token of the single participant; null when there is none or several (the receiver then fails closed). */
   authority: string | null;
+  /** True only when resolved purely from an unconflicted external CLI (`imcodes send`) turn. */
+  pureExternalCli?: boolean;
 }
 
 export const AMBIGUOUS_PARTICIPANT_ACTOR = AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
@@ -41,6 +43,7 @@ export function readSenderParticipantTurn(senderSessionName: string | null | und
   return {
     actorUserId: resolved.actorUserId ?? AMBIGUOUS_PARTICIPANT_ACTOR,
     authority: resolved.authority,
+    pureExternalCli: resolved.pureExternalCli === true,
   };
 }
 
