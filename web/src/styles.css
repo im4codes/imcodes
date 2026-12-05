@@ -11058,14 +11058,15 @@ html.mobile-nav-gesture-active .chat-view {
   font-size: 11px;
   line-height: 1.15;
   margin-left: 0 !important;
+  flex-shrink: 0;
 }
 .subcard-bar-mobile-inline-footer .subcard-toolbar-label { display: none; }
-.subcard-bar-mobile-inline-footer .subcard-toolbar-spacer { flex: 1 1 auto; min-width: 0; }
 .subcard-bar-mobile-inline-footer .subcard-toolbar-add {
   margin-left: 0;
   padding: 0 4px;
   font-size: 13px;
   line-height: 1.05;
+  flex-shrink: 0;
 }
 .subcard-bar-mobile .subsession-close-all-strip { min-height: 30px; margin: 1px 0 1px 8px; }
 .subcard-bar-mobile .subsession-bar { gap: 7px; padding: 9px 10px 4px; }
@@ -11086,23 +11087,20 @@ html.mobile-nav-gesture-active .chat-view {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 1px 8px max(1px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) - 18px));
+  padding: 1px 8px max(0px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) - 18px));
   line-height: 1;
   white-space: nowrap;
   overflow: hidden;
 }
 .subcard-mobile-footer-status.subcard-mobile-footer-status-inline {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  flex: 1 1 0%;
+  min-width: 0;
   padding: 0 2px;
-  max-width: calc(100% - 104px);
-  pointer-events: none;
+  justify-content: center;
 }
 .subcard-mobile-footer-clock {
   font-size: 9px;
-  line-height: 1.15;
+  line-height: 1;
   padding-left: 0;
   flex-shrink: 0;
   gap: 0;
@@ -11110,19 +11108,19 @@ html.mobile-nav-gesture-active .chat-view {
 .subcard-mobile-footer-status .badge {
   font-size: 9px;
   padding: 0 5px;
-  line-height: 1.15;
+  line-height: 1;
   flex-shrink: 0;
 }
 .subcard-mobile-footer-version {
   font-size: 9px;
-  line-height: 1.15;
+  line-height: 1;
   color: #475569;
   white-space: nowrap;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@media (max-width: 380px) {
+@media (max-width: 430px) {
   .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-date,
   .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-space {
     display: none;

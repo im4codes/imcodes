@@ -2154,12 +2154,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             </button>
           );
         })()}
-        {inlineMobileFooterInToolbar && (
-          <>
-            {renderMobileFooterStatus(true)}
-            <span class="subcard-toolbar-spacer" aria-hidden="true" />
-          </>
-        )}
+        {inlineMobileFooterInToolbar && renderMobileFooterStatus(true)}
         {onNew && (
           <button
             class={`subcard-toolbar-add${desktopLayoutCapable ? ' subcard-toolbar-add-desktop' : ''}`}

@@ -1852,8 +1852,18 @@ describe('styles.css regression contracts', () => {
 
     const inlineFooterRule = cssWithoutComments.match(/\.subcard-mobile-footer-status\.subcard-mobile-footer-status-inline\s*\{[^}]*\}/)?.[0];
     expect(inlineFooterRule).toBeTruthy();
-    expect(inlineFooterRule).toMatch(/left:\s*50%/);
-    expect(inlineFooterRule).toMatch(/transform:\s*translate\(-50%,\s*-50%\)/);
+    expect(inlineFooterRule).toMatch(/flex:\s*1\s+1\s+0%/);
+    expect(inlineFooterRule).toMatch(/min-width:\s*0/);
+    expect(inlineFooterRule).toMatch(/justify-content:\s*center/);
+    expect(inlineFooterRule).not.toMatch(/position:\s*absolute/);
+
+    const inlineToolbarBtnRule = cssWithoutComments.match(/\.subcard-bar-mobile-inline-footer\s+\.subcard-toolbar-btn\s*\{[^}]*\}/)?.[0];
+    expect(inlineToolbarBtnRule).toBeTruthy();
+    expect(inlineToolbarBtnRule).toMatch(/flex-shrink:\s*0/);
+
+    const inlineToolbarAddRule = cssWithoutComments.match(/\.subcard-bar-mobile-inline-footer\s+\.subcard-toolbar-add\s*\{[^}]*\}/)?.[0];
+    expect(inlineToolbarAddRule).toBeTruthy();
+    expect(inlineToolbarAddRule).toMatch(/flex-shrink:\s*0/);
 
     const mobileFooterClockRule = cssWithoutComments.match(/^\.subcard-mobile-footer-clock\s*\{[^}]*\}/m)?.[0];
     expect(mobileFooterClockRule).toBeTruthy();
@@ -1864,7 +1874,7 @@ describe('styles.css regression contracts', () => {
     expect(mobileFooterBadgeRule).toBeTruthy();
     expect(mobileFooterBadgeRule).toMatch(/flex-shrink:\s*0/);
 
-    const narrowMobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*380px\)/);
+    const narrowMobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*430px\)/);
     expect(narrowMobileBlocks.some((b) => b.includes('.subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-date'))).toBe(true);
 
     // Keyboard open / input-focused continues to hide the entire .subcard-bar (including the footer inside it)
