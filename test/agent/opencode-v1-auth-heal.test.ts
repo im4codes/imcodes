@@ -1783,4 +1783,59 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
       await provider.disconnect();
     }
   });
+
+  it('counterexample (tsk_81b5c23108): emits ascending 48-bit OpenCode messageIDs (< assistant counter=1, retry > initial, stable deliveryId)', async () => {
+    const root = mkTemp('oc-v1-msg-order-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-order-expired' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness();
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+
+    await provider.connect({ binaryPath: v1Bin });
+    const r1 = await provider.createSession({ sessionKey: 'order-1', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+
+    const beforeOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
+    await provider.send(r1, { userMessage: 'first attempt', assembledMessage: 'first attempt', deliveryId: 'order-delivery-1' });
+    const afterOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
+    const firstMsgId = h.promptCalls[0]!.body.messageID as string;
+    expect(firstMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
+    const firstPrefix = firstMsgId.slice(4, 16);
+    expect(firstPrefix >= beforeOrderKey).toBe(true);
+    expect(firstPrefix <= afterOrderKey).toBe(true);
+    // OpenCode's Identifier.ascending starts at counter=1 within the ms -> strictly greater than counter=0 prompt.
+    const sameMsAssistantId = `msg_${firstPrefix.slice(0, 9)}001aaaaaaaaaaaaaa`;
+    expect(sameMsAssistantId > firstMsgId).toBe(true);
+
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', messageID: firstMsgId, error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
+    const retryMsgId = h.promptCalls[1]!.body.messageID as string;
+    expect(retryMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
+    expect(retryMsgId > firstMsgId).toBe(true);
+
+    const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+    q2.push({ type: 'message.updated', properties: { info: { id: 'm-ord-ok', sessionID: 'oc-v1-heal-ses-1', parentID: retryMsgId, role: 'assistant' } } });
+    q2.push({ type: 'message.part.updated', properties: { part: { id: 'p-ord-ok', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-ord-ok', type: 'text', text: 'ORDER_OK' } } });
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['ORDER_OK']));
+
+    // Reconnect/retry with same deliveryId preserves exact ascending messageID
+    h.client.session.message.mockResolvedValueOnce({ data: { info: { id: firstMsgId, role: 'user' } } });
+    const provider2 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    await provider2.connect({ binaryPath: v1Bin });
+    const r2 = await provider2.createSession({ sessionKey: 'order-1', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
+    await provider2.send(r2, { userMessage: 'first attempt', assembledMessage: 'first attempt', deliveryId: 'order-delivery-1' });
+    expect(h.client.session.message).toHaveBeenCalledWith(expect.objectContaining({
+      path: { id: 'oc-v1-heal-ses-1', messageID: firstMsgId },
+    }));
+    expect(h.promptCalls).toHaveLength(2);
+
+    await provider2.disconnect();
+    await provider.disconnect();
+  });
 });

@@ -676,23 +676,80 @@ function isNotFoundError(error: unknown): boolean {
   return /\b404\b/.test(errorMessage(error));
 }
 
-function openCodePromptMessageId(providerSessionId: string, deliveryId: string | undefined): string {
-  const stableInput = deliveryId?.trim() || randomUUID();
-  const digest = createHash('sha256')
+const OPENCODE_ID_TS_SHIFT = 0x1000n;
+const OPENCODE_ID_48BIT_MASK = 0xffffffffffffn;
+const OPENCODE_DELIVERY_ID_CACHE_MAX = 2000;
+const openCodeDeliveryMessageIdCache = new Map<string, string>();
+
+function parseOpenCodeOrderKey(messageId: string | undefined): bigint | null {
+  if (!messageId || !/^msg_[0-9a-f]{12}/.test(messageId)) return null;
+  return BigInt(`0x${messageId.slice(4, 16)}`);
+}
+
+function encodeOpenCodeOrderKey(orderKey: bigint): string {
+  return (orderKey & OPENCODE_ID_48BIT_MASK).toString(16).padStart(12, '0');
+}
+
+function mintOpenCodeAscendingMessageId(
+  providerSessionId: string,
+  stableInput: string,
+  minExclusiveMessageId?: string,
+): string {
+  // Match OpenCode's ascending 48-bit timestamp prefix so SessionPrompt.loop
+  // orders user/retry prompts relative to OpenCode-generated assistant IDs
+  // (which start at counter=1 within each millisecond) instead of looping.
+  let orderKey = (BigInt(Math.max(0, Date.now())) * OPENCODE_ID_TS_SHIFT) & OPENCODE_ID_48BIT_MASK;
+  const minKey = parseOpenCodeOrderKey(minExclusiveMessageId);
+  if (minKey !== null && orderKey <= minKey) {
+    orderKey = (minKey + 1n) & OPENCODE_ID_48BIT_MASK;
+  }
+  const suffix = createHash('sha256')
     .update(providerSessionId)
     .update('\0')
     .update(stableInput)
     .digest('hex')
-    .slice(0, 26);
-  return `msg_${digest}`;
+    .slice(0, 14);
+  return `msg_${encodeOpenCodeOrderKey(orderKey)}${suffix}`;
+}
+
+function cacheDeliveryMessageId(cacheKey: string, messageId: string): string {
+  if (openCodeDeliveryMessageIdCache.size >= OPENCODE_DELIVERY_ID_CACHE_MAX) {
+    const oldest = openCodeDeliveryMessageIdCache.keys().next().value;
+    if (oldest !== undefined) openCodeDeliveryMessageIdCache.delete(oldest);
+  }
+  openCodeDeliveryMessageIdCache.set(cacheKey, messageId);
+  return messageId;
+}
+
+function openCodePromptMessageId(providerSessionId: string, deliveryId: string | undefined): string {
+  const trimmed = deliveryId?.trim();
+  if (trimmed) {
+    const cacheKey = `${providerSessionId}\0${trimmed}`;
+    const cached = openCodeDeliveryMessageIdCache.get(cacheKey);
+    if (cached) return cached;
+    return cacheDeliveryMessageId(cacheKey, mintOpenCodeAscendingMessageId(providerSessionId, trimmed));
+  }
+  return mintOpenCodeAscendingMessageId(providerSessionId, randomUUID());
 }
 
 function openCodeRecoveryMessageId(providerSessionId: string, deliveryMessageId: string): string {
-  return openCodePromptMessageId(providerSessionId, `${deliveryMessageId}\0missing-final-recovery`);
+  const cacheKey = `${providerSessionId}\0${deliveryMessageId}\0missing-final-recovery`;
+  const cached = openCodeDeliveryMessageIdCache.get(cacheKey);
+  if (cached) return cached;
+  return cacheDeliveryMessageId(
+    cacheKey,
+    mintOpenCodeAscendingMessageId(providerSessionId, `${deliveryMessageId}\0missing-final-recovery`, deliveryMessageId),
+  );
 }
 
 function openCodeAuthHealRetryMessageId(providerSessionId: string, deliveryMessageId: string): string {
-  return openCodePromptMessageId(providerSessionId, `${deliveryMessageId}\0auth-heal-retry`);
+  const cacheKey = `${providerSessionId}\0${deliveryMessageId}\0auth-heal-retry`;
+  const cached = openCodeDeliveryMessageIdCache.get(cacheKey);
+  if (cached) return cached;
+  return cacheDeliveryMessageId(
+    cacheKey,
+    mintOpenCodeAscendingMessageId(providerSessionId, `${deliveryMessageId}\0auth-heal-retry`, deliveryMessageId),
+  );
 }
 
 const openCodeAuthStoreLocks = new Map<string, Promise<void>>();
