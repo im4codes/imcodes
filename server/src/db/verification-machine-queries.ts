@@ -99,11 +99,13 @@ function hostCliControlledTargetFilterSql(
   if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) {
     return `kind <> 'controlled_node'`;
   }
+  const usesTeams = policy.mode === 'teams' || (policy.mode === 'owner_and_teams' && policy.authorizedTeamIds.length > 0);
+  const usesOwner = policy.mode === 'own_solo' || policy.mode === 'owner_and_teams';
   const roleParam = `$${params.push(NODE_ROLE.CONTROLLED)}`;
-  const teamIdsParam = policy.mode === 'teams'
+  const teamIdsParam = usesTeams
     ? `$${params.push(policy.authorizedTeamIds)}`
     : '$0';
-  const ownerParam = policy.mode === 'own_solo'
+  const ownerParam = usesOwner
     ? `$${params.push(policy.ownerUserId)}`
     : '$0';
   return `

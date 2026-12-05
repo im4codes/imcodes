@@ -261,6 +261,14 @@ export function buildEnterpriseHostDeps(options: {
       const { publishLatestSharedContextRuntimeConfigForUser } = await import('./routes/server.js');
       await publishLatestSharedContextRuntimeConfigForUser(db, userId);
     },
+    syncServerCliControlPolicyLive: async (db, serverId) => {
+      const { syncServerCliControlPolicyLive } = await import('./routes/server.js');
+      await syncServerCliControlPolicyLive(db, serverId);
+    },
+    syncTeamMachineGroupsCliControlPolicyLive: async (db, teamId) => {
+      const { syncTeamMachineGroupsCliControlPolicyLive } = await import('./routes/server.js');
+      await syncTeamMachineGroupsCliControlPolicyLive(db, teamId);
+    },
     resolveDaemonCallerAuthority,
     daemonScopeFailure,
     resolveEffectiveTeamMemberships,

@@ -11,6 +11,7 @@ import {
   isTeamHierarchyPluginActive,
   resolveEffectiveTeamIds,
 } from './effective-team-membership.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 
 function normalizeBoundaryTeamIds(teamId?: string, teamIds?: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -26,6 +27,45 @@ function normalizeBoundaryTeamIds(teamId?: string, teamIds?: readonly string[]):
 }
 
 /**
+ * Determine whether `serverId` has any active personal share grant (`server_shares`,
+ * `session_shares`, or `sub_session_shares`), excluding machine-group team memberships.
+ */
+export async function hasActivePersonalShareGrants(
+  db: Database,
+  serverId: string,
+  now = Date.now(),
+): Promise<boolean> {
+  if (!serverId || typeof (db as { query?: unknown })?.query !== 'function') {
+    return false;
+  }
+  const result = await db.query<{ shared?: boolean }>(
+    `SELECT (
+       EXISTS (
+         SELECT 1 FROM server_shares
+          WHERE server_id = $1
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > $2)
+       )
+       OR EXISTS (
+         SELECT 1 FROM session_shares
+          WHERE server_id = $1
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > $2)
+       )
+       OR EXISTS (
+         SELECT 1 FROM sub_session_shares
+          WHERE server_id = $1
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > $2)
+       )
+     ) AS shared`,
+    [serverId, now],
+  ) as unknown;
+  const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ shared?: boolean }> })?.rows;
+  return Boolean(rows?.[0]?.shared);
+}
+
+/**
  * Determine whether `serverId` is currently exposed to any user other than its owner:
  * active server/session/sub-session shares or membership in a machine group containing non-owner users.
  * Returns `false` safely when given a minimal unit-test mock DB without `query`.
@@ -38,15 +78,23 @@ export async function isSharedOrContributedServer(
   if (!serverId || typeof (db as { query?: unknown })?.query !== 'function') {
     return false;
   }
-  if (isTeamHierarchyPluginActive()) {
-    const mgRows = await db.query<{ team_id: string }>(
+  const filterPersonalBoundaryHook = getLoadedEnterpriseServerPlugin()?.filterPersonalShareBoundaryTeamIds;
+  const hierarchyActive = isTeamHierarchyPluginActive();
+  if (hierarchyActive || typeof filterPersonalBoundaryHook === 'function') {
+    const rawMgResult = await db.query<{ team_id: string }>(
       'SELECT team_id FROM machine_groups WHERE server_id = $1',
       [serverId],
-    );
-    const expandedTeamIds = await expandTeamWithDescendants(
-      db,
-      mgRows.map((row) => row.team_id),
-    );
+    ) as unknown;
+    const mgRows = Array.isArray(rawMgResult)
+      ? (rawMgResult as Array<{ team_id: string }>)
+      : ((rawMgResult as { rows?: Array<{ team_id: string }> })?.rows ?? []);
+    const rawTeamIds = normalizeBoundaryTeamIds(undefined, mgRows.map((row) => row.team_id));
+    const filteredTeamIds = typeof filterPersonalBoundaryHook === 'function'
+      ? normalizeBoundaryTeamIds(undefined, await filterPersonalBoundaryHook(db, serverId, rawTeamIds))
+      : rawTeamIds;
+    const expandedTeamIds = hierarchyActive
+      ? await expandTeamWithDescendants(db, filteredTeamIds)
+      : filteredTeamIds;
     const result = await db.query<{ shared?: boolean }>(
       `SELECT (
          EXISTS (

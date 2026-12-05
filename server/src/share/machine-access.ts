@@ -610,6 +610,19 @@ export function hostCliScopePredicate(
   teamIdsParam: string,
   ownerUserParam = '$1',
 ): string {
+  if (policy.mode === 'owner_and_teams') {
+    if (policy.authorizedTeamIds.length === 0) {
+      return `s.user_id = ${ownerUserParam}`;
+    }
+    return `(
+      s.user_id = ${ownerUserParam}
+      OR EXISTS (
+        SELECT 1 FROM machine_groups mg
+         WHERE mg.server_id = s.id
+           AND mg.team_id = ANY(${teamIdsParam}::text[])
+      )
+    )`;
+  }
   return policy.mode === 'teams'
     ? `EXISTS (
          SELECT 1 FROM machine_groups mg
@@ -632,7 +645,8 @@ export async function resolveHostCliControlledMachineOperatorAccess(
 ): Promise<ControlledMachineOperatorAccessRow | null> {
   if (!targetServerId) return null;
   if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) return null;
-  const params: unknown[] = policy.mode === 'teams'
+  const usesTeams = policy.mode === 'teams' || (policy.mode === 'owner_and_teams' && policy.authorizedTeamIds.length > 0);
+  const params: unknown[] = usesTeams
     ? [policy.ownerUserId, targetServerId, NODE_ROLE.CONTROLLED, policy.authorizedTeamIds]
     : [policy.ownerUserId, targetServerId, NODE_ROLE.CONTROLLED];
   const row = await db.queryOne<ControlledMachineAccessRow>(
@@ -657,7 +671,8 @@ export async function listHostCliControlledMachines(
   limit: number,
 ): Promise<ControlledMachineOperatorAccessRow[]> {
   if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) return [];
-  const params: unknown[] = policy.mode === 'teams'
+  const usesTeams = policy.mode === 'teams' || (policy.mode === 'owner_and_teams' && policy.authorizedTeamIds.length > 0);
+  const params: unknown[] = usesTeams
     ? [policy.ownerUserId, NODE_ROLE.CONTROLLED, limit, policy.authorizedTeamIds]
     : [policy.ownerUserId, NODE_ROLE.CONTROLLED, limit];
   const rows = await db.query<ControlledMachineAccessRow>(

@@ -1,11 +1,16 @@
 import type { Database } from '../db/client.js';
 import type { EffectiveTeamMembership } from '../enterprise-contract.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  hasActivePersonalShareGrants,
+  isSharedOrContributedServer,
+} from '../security/server-share-boundary.js';
 import { resolveEffectiveTeamMemberships } from '../security/effective-team-membership.js';
 import { activeUserExistsSql } from '../security/user-status.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
 
-export type HostCliControlScopeMode = 'teams' | 'own_solo';
+export type HostCliControlScopeMode = 'teams' | 'own_solo' | 'owner_and_teams';
 
 export interface HostCliControlContext {
   serverId: string;
@@ -232,6 +237,33 @@ export async function resolveHostCliControlPolicy(
     return { enabled: false };
   }
 
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (typeof plugin?.isEnterpriseUnrestrictedCliHost === 'function') {
+    const now = input.now ?? Date.now();
+    const unrestricted = await plugin.isEnterpriseUnrestrictedCliHost(db, {
+      serverId: ctx.serverId,
+      ownerUserId: ctx.ownerUserId,
+      now,
+    });
+    if (unrestricted) {
+      const hasPersonalExposure = typeof plugin.filterPersonalShareBoundaryTeamIds === 'function'
+        ? await isSharedOrContributedServer(db, ctx.serverId, now)
+        : await hasActivePersonalShareGrants(db, ctx.serverId, now);
+      if (!hasPersonalExposure) {
+        return {
+          enabled: true,
+          serverId: ctx.serverId,
+          ownerUserId: ctx.ownerUserId,
+          mode: 'owner_and_teams',
+          authorizedTeamIds: ctx.effectiveTeamIds,
+          defaultTeamIds: ctx.defaultTeamIds,
+          configuredTeamIds: ctx.configuredTeamIds,
+          hasAnyGroup: ctx.hasAnyGroup,
+        };
+      }
+    }
+  }
+
   if (ctx.configuredTeamIds !== null) {
     if (ctx.configuredTeamIds.length > 0) {
       const authorizedTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
@@ -363,15 +395,36 @@ export async function isControlledTargetWithinHostCliControlPolicy(
 ): Promise<boolean> {
   if (!targetServerId || !hasUsableDb(db)) return false;
   if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) return false;
-  const scopeSql = policy.mode === 'teams'
-    ? `EXISTS (
-         SELECT 1
-           FROM machine_groups mg
-          WHERE mg.server_id = s.id
-            AND mg.team_id = ANY($3::text[])
-       )`
-    : 's.user_id = $3';
-  const scopeArg = policy.mode === 'teams' ? policy.authorizedTeamIds : policy.ownerUserId;
+  let scopeSql: string;
+  let params: unknown[];
+  if (policy.mode === 'owner_and_teams') {
+    if (policy.authorizedTeamIds.length > 0) {
+      scopeSql = `(s.user_id = $3 OR EXISTS (
+        SELECT 1
+          FROM machine_groups mg
+         WHERE mg.server_id = s.id
+           AND mg.team_id = ANY($4::text[])
+      ))`;
+      params = [targetServerId, NODE_ROLE.CONTROLLED, policy.ownerUserId, policy.authorizedTeamIds];
+    } else {
+      scopeSql = 's.user_id = $3';
+      params = [targetServerId, NODE_ROLE.CONTROLLED, policy.ownerUserId];
+    }
+  } else {
+    scopeSql = policy.mode === 'teams'
+      ? `EXISTS (
+           SELECT 1
+             FROM machine_groups mg
+            WHERE mg.server_id = s.id
+              AND mg.team_id = ANY($3::text[])
+         )`
+      : 's.user_id = $3';
+    params = [
+      targetServerId,
+      NODE_ROLE.CONTROLLED,
+      policy.mode === 'teams' ? policy.authorizedTeamIds : policy.ownerUserId,
+    ];
+  }
   const row = await db.queryOne<{ allowed?: boolean }>(
     `SELECT EXISTS (
        SELECT 1
@@ -382,7 +435,7 @@ export async function isControlledTargetWithinHostCliControlPolicy(
           AND ${activeUserExistsSql('s.user_id')}
           AND ${scopeSql}
      ) AS allowed`,
-    [targetServerId, NODE_ROLE.CONTROLLED, scopeArg],
+    params,
   );
   return Boolean(row?.allowed);
 }

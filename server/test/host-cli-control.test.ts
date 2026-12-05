@@ -13,8 +13,10 @@ import { createCloudDocsRoutes } from '../src/routes/cloud-docs.js';
 import { resolveDaemonCallerAuthority } from '../src/security/daemon-scope.js';
 import { admitMachineAction, issueSharedMachineAuthorityForSession } from '../src/share/shared-machine-authority.js';
 import { gateMachineAction, resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
-import { resolveHostCliControlPolicy } from '../src/share/host-cli-control.js';
+import { resolveHostCliControlPolicy, isControlledTargetWithinHostCliControlPolicy } from '../src/share/host-cli-control.js';
+import { isSharedOrContributedServer } from '../src/security/server-share-boundary.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+import { buildEnterpriseHostDeps } from '../src/index.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { PortForwardRouter } from '../src/ws/port-forward-router.js';
 import { InMemoryPortForwardClusterStore } from '../src/ws/port-forward-cluster.js';
@@ -128,14 +130,19 @@ function createMockDb() {
         const ids = [...new Set(machineGroups.filter((g) => teamIds.has(g.team_id)).map((g) => g.server_id))];
         return ids.map((server_id) => ({ server_id })) as T[];
       }
-      // isSharedOrContributedServer
+      // isSharedOrContributedServer & hasActivePersonalShareGrants
       if (normalized.includes('AS shared')) {
         const serverId = String(params[0]);
         const srv = servers.get(serverId);
         if (!srv) return [{ shared: false }] as T[];
         const hasShare = serverShares.some((sh) => sh.server_id === serverId && sh.revoked_at == null);
-        const srvTeams = new Set(serverGroups(serverId));
-        const hasTeamOther = teamMembers.some((tm) => srvTeams.has(tm.team_id) && tm.user_id !== srv.user_id);
+        if (!normalized.includes('team_members')) {
+          return [{ shared: hasShare }] as T[];
+        }
+        const checkedTeams = normalized.includes('ANY($3::text[])')
+          ? new Set((params[2] as string[]) ?? [])
+          : new Set(serverGroups(serverId));
+        const hasTeamOther = teamMembers.some((tm) => checkedTeams.has(tm.team_id) && tm.user_id !== srv.user_id);
         return [{ shared: hasShare || hasTeamOther }] as T[];
       }
       // isWholeServerShareUser
@@ -167,9 +174,14 @@ function createMockDb() {
         if (!isUserActive(ownerUserId)) return [] as T[];
         if (isCliList) {
           const teamScope = Array.isArray(params[3]) ? new Set(params[3] as string[]) : null;
+          const allowOwnerAndTeams = normalized.includes('s.user_id = $1 OR EXISTS');
           return [...servers.values()]
             .filter((s) => s.node_role === NODE_ROLE.CONTROLLED && s.revoked_at == null && isUserActive(s.user_id))
-            .filter((s) => (teamScope ? serverGroups(s.id).some((tid) => teamScope.has(tid)) : s.user_id === ownerUserId))
+            .filter((s) => (
+              allowOwnerAndTeams
+                ? (s.user_id === ownerUserId || Boolean(teamScope && serverGroups(s.id).some((tid) => teamScope.has(tid))))
+                : (teamScope ? serverGroups(s.id).some((tid) => teamScope.has(tid)) : s.user_id === ownerUserId)
+            ))
             .map((s) => ({ ...s, team_ids: serverGroups(s.id), team_names: serverGroups(s.id).map((t) => teams.get(t)?.name ?? t) })) as T[];
         }
         const excludeSource = typeof params[5] === 'string' ? params[5] : null;
@@ -297,14 +309,16 @@ function createMockDb() {
         return (match ? { id: 'ss-1', role: match.role, history_cutoff_at: 0 } : null) as T | null;
       }
       // isControlledTargetWithinHostCliControlPolicy
-      if (normalized.includes('AS allowed FROM servers s WHERE s.id = $1 AND s.node_role = $2')) {
+      if (normalized.includes('AS allowed') && normalized.includes('FROM servers s WHERE s.id = $1 AND s.node_role = $2')) {
         const srv = servers.get(String(params[0]));
         if (!srv || srv.node_role !== params[1] || srv.revoked_at != null || !isUserActive(srv.user_id)) {
           return { allowed: false } as T;
         }
-        const ok = Array.isArray(params[2])
-          ? serverGroups(srv.id).some((tid) => (params[2] as string[]).includes(tid))
-          : srv.user_id === String(params[2]);
+        const ok = normalized.includes('s.user_id = $3 OR EXISTS')
+          ? (srv.user_id === String(params[2]) || (Array.isArray(params[3]) && serverGroups(srv.id).some((tid) => (params[3] as string[]).includes(tid))))
+          : Array.isArray(params[2])
+            ? serverGroups(srv.id).some((tid) => (params[2] as string[]).includes(tid))
+            : srv.user_id === String(params[2]);
         return { allowed: ok } as T;
       }
       // resolveHostCliControlledMachineOperatorAccess
@@ -315,9 +329,11 @@ function createMockDb() {
         if (!srv || srv.node_role !== NODE_ROLE.CONTROLLED || srv.revoked_at != null || !isUserActive(ownerUserId) || !isUserActive(srv.user_id)) {
           return null;
         }
-        const ok = Array.isArray(params[3])
-          ? serverGroups(srv.id).some((tid) => (params[3] as string[]).includes(tid))
-          : srv.user_id === ownerUserId;
+        const ok = normalized.includes('s.user_id = $1 OR EXISTS')
+          ? (srv.user_id === ownerUserId || (Array.isArray(params[3]) && serverGroups(srv.id).some((tid) => (params[3] as string[]).includes(tid))))
+          : Array.isArray(params[3])
+            ? serverGroups(srv.id).some((tid) => (params[3] as string[]).includes(tid))
+            : srv.user_id === ownerUserId;
         if (!ok) return null;
         return { ...srv, access_role: 'owner', access_source: 'owner', exec_granted: false, team_ids: serverGroups(srv.id), team_names: [] } as T;
       }
@@ -1126,5 +1142,151 @@ describe('host CLI control & group authorization', () => {
       enabled: false,
       runtimeStatus: 'disabled',
     });
+  });
+
+  it('supports optional enterprise boundary and unrestricted CLI host hooks without weakening personal share isolation', async () => {
+    const state = createMockDb();
+    state.teams.set('team-ent-a', { id: 'team-ent-a', name: 'Enterprise Dept A' });
+    state.teams.set('team-ent-b', { id: 'team-ent-b', name: 'Enterprise Dept B' });
+    state.teams.set('team-personal', { id: 'team-personal', name: 'Personal Team' });
+    state.teamMembers.push(
+      { team_id: 'team-ent-a', user_id: 'owner-1', role: 'admin' },
+      { team_id: 'team-ent-a', user_id: 'teammate-1', role: 'member' },
+      { team_id: 'team-ent-b', user_id: 'owner-1', role: 'member' },
+      { team_id: 'team-personal', user_id: 'owner-1', role: 'admin' },
+      { team_id: 'team-personal', user_id: 'outsider-1', role: 'member' },
+    );
+
+    const host = state.addServer({
+      id: 'host-ent',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_team_ids: ['team-ent-a'], // Narrow configured subset must not crop unrestricted enterprise host
+    });
+    state.addServer({
+      id: 'ctl-ent-b',
+      user_id: 'teammate-1',
+      node_role: NODE_ROLE.CONTROLLED,
+      node_id: '9200000001',
+      exec_enabled: true,
+    });
+    state.addServer({
+      id: 'ctl-priv',
+      user_id: 'owner-1',
+      node_role: NODE_ROLE.CONTROLLED,
+      node_id: '9200000002',
+      exec_enabled: true,
+    });
+    state.machineGroups.push(
+      { server_id: 'host-ent', team_id: 'team-ent-a' },
+      { server_id: 'ctl-ent-b', team_id: 'team-ent-b' },
+    );
+
+    const hostDeps = buildEnterpriseHostDeps();
+    expect(typeof hostDeps.syncServerCliControlPolicyLive).toBe('function');
+    expect(typeof hostDeps.syncTeamMachineGroupsCliControlPolicyLive).toBe('function');
+
+    try {
+      // Without hooks: enterprise group with non-owner makes host shared and narrow teamIds crops ctl-ent-b and ctl-priv
+      expect(await isSharedOrContributedServer(state.db, 'host-ent')).toBe(true);
+      const plainPolicy = await resolveHostCliControlPolicy(state.db, {
+        sourceServerId: 'host-ent',
+        sourceOwnerUserId: 'owner-1',
+        authorityKind: 'absent',
+      });
+      expect(plainPolicy).toMatchObject({
+        enabled: true,
+        mode: 'teams',
+        authorizedTeamIds: ['team-ent-a'],
+      });
+      if (plainPolicy.enabled) {
+        expect(await isControlledTargetWithinHostCliControlPolicy(state.db, plainPolicy, 'ctl-ent-b')).toBe(false);
+        expect(await isControlledTargetWithinHostCliControlPolicy(state.db, plainPolicy, 'ctl-priv')).toBe(false);
+      }
+
+      // With optional enterprise stub hooks: enterprise groups do not mark host personally shared,
+      // and unrestricted enterprise host retains owner private + ALL effective team permissions.
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'stub-enterprise-cli',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 100 },
+        registerRoutes: () => {},
+        filterPersonalShareBoundaryTeamIds: async (_db, _serverId, teamIds) =>
+          teamIds.filter((tid) => !tid.startsWith('team-ent-')),
+        isEnterpriseUnrestrictedCliHost: async (_db, ctx) => ctx.serverId === 'host-ent',
+      });
+
+      expect(await isSharedOrContributedServer(state.db, 'host-ent')).toBe(false);
+      const entPolicy = await resolveHostCliControlPolicy(state.db, {
+        sourceServerId: 'host-ent',
+        sourceOwnerUserId: 'owner-1',
+        authorityKind: 'absent',
+      });
+      expect(entPolicy).toMatchObject({
+        enabled: true,
+        mode: 'owner_and_teams',
+        authorizedTeamIds: ['team-ent-a', 'team-ent-b', 'team-personal'],
+      });
+      if (entPolicy.enabled) {
+        expect(await isControlledTargetWithinHostCliControlPolicy(state.db, entPolicy, 'ctl-ent-b')).toBe(true);
+        expect(await isControlledTargetWithinHostCliControlPolicy(state.db, entPolicy, 'ctl-priv')).toBe(true);
+      }
+      const entAdmit = await admitMachineAction(state.db, {
+        token: undefined,
+        signingKey: JWT_KEY,
+        authenticatedSourceServerId: 'host-ent',
+        sourceOwnerUserId: 'owner-1',
+        targetServerId: 'ctl-ent-b',
+        action: MACHINE_ACTION.EXEC,
+        now: Date.now(),
+      });
+      expect(entAdmit).toMatchObject({ ok: true, cliControlBypassRateLimit: true });
+
+      // Adding a personal non-enterprise group or direct server share immediately restores strict shared isolation!
+      state.machineGroups.push({ server_id: 'host-ent', team_id: 'team-personal' });
+      expect(await isSharedOrContributedServer(state.db, 'host-ent')).toBe(true);
+      const mixedPersonalPolicy = await resolveHostCliControlPolicy(state.db, {
+        sourceServerId: 'host-ent',
+        sourceOwnerUserId: 'owner-1',
+        authorityKind: 'absent',
+      });
+      expect(mixedPersonalPolicy).toMatchObject({
+        enabled: true,
+        mode: 'teams',
+        authorizedTeamIds: ['team-ent-a'],
+      });
+      state.machineGroups.pop();
+
+      state.serverShares.push({
+        server_id: 'host-ent',
+        target_user_id: 'outsider-1',
+        role: 'participant',
+        exec_granted: false,
+        revoked_at: null,
+        expires_at: null,
+      });
+      expect(await isSharedOrContributedServer(state.db, 'host-ent')).toBe(true);
+      const directSharedPolicy = await resolveHostCliControlPolicy(state.db, {
+        sourceServerId: 'host-ent',
+        sourceOwnerUserId: 'owner-1',
+        authorityKind: 'absent',
+      });
+      expect(directSharedPolicy).toMatchObject({
+        enabled: true,
+        mode: 'teams',
+        authorizedTeamIds: ['team-ent-a'],
+      });
+
+      // Shared participant turn still never inherits host CLI control even on enterprise host!
+      state.serverShares.length = 0;
+      const partPolicy = await resolveHostCliControlPolicy(state.db, {
+        sourceServerId: 'host-ent',
+        sourceOwnerUserId: 'owner-1',
+        authorityKind: 'participant',
+      });
+      expect(partPolicy).toEqual({ enabled: false });
+      expect(host.id).toBe('host-ent');
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
   });
 });

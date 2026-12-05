@@ -382,6 +382,8 @@ export interface EnterpriseHostDeps {
   ) => Promise<number>;
   pushEffectiveUserIdentityToOnlineDaemons: (db: Database, userId: string) => Promise<void>;
   pushSharedContextRuntimeConfigToUserDaemons: (db: Database, userId: string) => Promise<void>;
+  syncServerCliControlPolicyLive: (db: Database, serverId: string) => Promise<void>;
+  syncTeamMachineGroupsCliControlPolicyLive: (db: Database, teamId: string) => Promise<void>;
   resolveDaemonCallerAuthority: typeof import('./security/daemon-scope.js').resolveDaemonCallerAuthority;
   daemonScopeFailure: typeof import('./security/daemon-scope.js').daemonScopeFailure;
   resolveEffectiveTeamMemberships: typeof import('./security/effective-team-membership.js').resolveEffectiveTeamMemberships;
@@ -574,6 +576,23 @@ export interface EnterpriseServerPlugin {
     primaryUserId: string,
     targetUserId: string,
     now: number,
+  ) => Promise<boolean>;
+  /**
+   * Filter `machine_groups` team IDs down to non-enterprise personal share boundary teams
+   * before evaluating whether non-owner team members make a host shared.
+   */
+  filterPersonalShareBoundaryTeamIds?: (
+    db: Database,
+    serverId: string,
+    teamIds: readonly string[],
+  ) => Promise<string[]>;
+  /**
+   * Determine whether a host retains unrestricted Owner CLI access (owner's own devices
+   * plus all effective team memberships) when no active personal share grants exist.
+   */
+  isEnterpriseUnrestrictedCliHost?: (
+    db: Database,
+    ctx: { serverId: string; ownerUserId: string; now: number },
   ) => Promise<boolean>;
   /** Return false for unknown paths; a claimed path must call accept or reject. */
   handleWsUpgrade?: (ctx: EnterpriseWsUpgradeContext) => Promise<boolean> | boolean;
