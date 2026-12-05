@@ -1798,7 +1798,7 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
   } catch {
     // body is optional; daemon will validate required fields
   }
-  const safeBody = stripBrowserShareFields(body);
+  const safeBody = { ...stripBrowserShareFields(body), userId: c.get('userId') };
   return relayAuthorizedSessionCommand(c, {
     command: 'session.send',
     rawBody: body,

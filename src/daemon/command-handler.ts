@@ -1064,7 +1064,7 @@ function isPreferenceFeatureEnabled(): boolean {
   return isMemoryFeatureEnabled(PREFERENCE_FEATURE_FLAG);
 }
 
-function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRecord | null | undefined): string | undefined {
+function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRecord | null | undefined, serverId?: string): string | undefined {
   if (cmd.sharedActor && typeof cmd.sharedActor === 'object') {
     const actor = metadataUserId((cmd.sharedActor as Partial<SharedActorEnvelope>).actorUserId);
     // A shared send must never inherit the session's owner identity.
@@ -1072,6 +1072,9 @@ function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRe
   }
   const fromCommand = typeof cmd.userId === 'string' ? cmd.userId.trim() : '';
   if (fromCommand) return fromCommand === DAEMON_LOCAL_PREFERENCE_USER_ID ? undefined : fromCommand;
+  // An older remote sender without an authenticated actor is ambiguous.
+  // Do not use the session owner as a substitute for the remote sender.
+  if (serverId) return undefined;
   const fromNamespace = record?.contextNamespace?.userId?.trim();
   return fromNamespace || DAEMON_LOCAL_PREFERENCE_USER_ID;
 }
@@ -6324,7 +6327,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
 
-  const resolvedPreferenceUserId = preferenceUserIdForSend(cmd, record);
+  const preferenceServerId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  const resolvedPreferenceUserId = preferenceUserIdForSend(cmd, record, preferenceServerId);
   const preferenceUserId = resolvedPreferenceUserId ?? DAEMON_LOCAL_PREFERENCE_USER_ID;
   const preferenceFeatureEnabled = isPreferenceFeatureEnabled() && resolvedPreferenceUserId !== undefined;
   const preferenceIngest = processPreferenceLines({
@@ -6417,7 +6421,6 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   // no-alias path stays byte-identical. Values are never logged or emitted.
   const aliasAudit: AliasSendAudit | undefined = buildAliasSendAudit(displayText, resolvedAliases, resolvedAliasNotes);
   const aliasAuditExtra: Record<string, unknown> = aliasAudit ? { aliasAudit } : {};
-  const preferenceServerId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
   const allowDaemonLocalPreference = !isSharedParticipantActor(cmd.sharedActor) && (
     preferenceUserId === DAEMON_LOCAL_PREFERENCE_USER_ID
       ? !cmd.sharedActor && !metadataUserId(cmd.userId)

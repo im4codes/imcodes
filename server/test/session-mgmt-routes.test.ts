@@ -874,6 +874,7 @@ describe('session-mgmt persistence routes', () => {
     expect(res.status).toBe(200);
     expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toEqual({
       type: 'session.send',
+      userId: 'user-1',
       sessionName: 'deck_proj_brain',
       text: 'hello',
     });

@@ -8778,6 +8778,28 @@ describe('handleWebCommand transport queue behavior', () => {
     }
   });
 
+  it('does not inherit session preferences for a remote send without a sender identity', async () => {
+    enablePreferenceFeature();
+    const serverId = 'pref-unidentified-server';
+    const owner = 'preference-owner';
+    expect(setCapabilityAuthority(owner, serverId, 1, [], [])).toBe(true);
+    try {
+      getSessionMock.mockReturnValue({
+        ...getSessionMock(), contextNamespace: { scope: 'user_private', userId: owner },
+      });
+      const transportSend = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+      handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+        commandId: 'preference-unidentified-send', origin: 'user_keyboard' },
+      { ...serverLink, getServerId: () => serverId } as any);
+      await waitForAsync(() => transportSend.mock.calls.length > 0);
+      expect(listContextObservationsMock).not.toHaveBeenCalled();
+      expect(transportSend.mock.calls[0]?.[0]).toBe('Run tests');
+    } finally {
+      clearCapabilityAuthorizationKeys(owner, serverId);
+    }
+  });
+
   it('accepts an explicit bridge owner context before a capability owner binding arrives, but sends without the binding exclude daemon-local', async () => {
     enablePreferenceFeature();
     const userId = 'preference-owner';
