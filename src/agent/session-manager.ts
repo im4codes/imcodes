@@ -170,6 +170,7 @@ import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from '../daemo
 import { deliverProcessInitialContext } from '../daemon/process-initial-context.js';
 import {
   bindSdkTurnOriginsAuthority,
+  cleanupSessionSharedMachineAuthorityOnRemoval,
   markTreeSessionActive,
   markTreeSessionIdle,
 } from '../daemon/shared-machine-authority-context.js';
@@ -565,6 +566,7 @@ export async function stopProject(
         }
         authorizeClosedSessionRemoval(record.name);
         removeSession(record.name);
+        cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
         if (record.agentType === 'shell') {
           cleanupShellHistoryFile(record.name);
         }
@@ -675,6 +677,7 @@ export async function initOnStartup(): Promise<void> {
       // a leaked process cannot survive merely because enumeration failed.
       await killSession(record.name).catch(() => {});
       removeSession(record.name);
+      cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
       if (record.agentType === 'shell') {
         cleanupShellHistoryFile(record.name);
       }

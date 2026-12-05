@@ -38,6 +38,7 @@ import { sendSubSessionSync } from './subsession-sync.js';
 import { getPaneCwd } from '../agent/tmux.js';
 import { GitRemoteCloneError, cloneGitRemoteToDirectory } from './git-remote-clone.js';
 import { normalizeOptionalGitRemoteUrl } from '../../shared/git-remote-url.js';
+import { cleanupSessionSharedMachineAuthorityOnRemoval } from './shared-machine-authority-context.js';
 import { cloneTransportConfigWithoutRuntimeIdentity } from '../../shared/transport-identity-scrub.js';
 import { clearResend } from './transport-resend-queue.js';
 
@@ -669,6 +670,7 @@ async function rollbackClone(serverLink: ServerLink, resources: CreatedResources
     try {
       clearResend(sessionName, 'session_removed');
       removeSession(sessionName);
+      cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
       await persistSessionRecordAwaited(null, sessionName);
     } catch (err) {
       cleanupOk = false;
@@ -705,6 +707,7 @@ async function rollbackClone(serverLink: ServerLink, resources: CreatedResources
       try {
         clearResend(resources.clonedMainSessionName, 'session_removed');
         removeSession(resources.clonedMainSessionName);
+        cleanupSessionSharedMachineAuthorityOnRemoval(resources.clonedMainSessionName);
         await persistSessionRecordAwaited(null, resources.clonedMainSessionName);
       } catch (err) {
         cleanupOk = false;

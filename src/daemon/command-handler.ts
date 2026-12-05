@@ -86,6 +86,7 @@ import {
   allocateTurnAuthorityIssueSeq,
   bindProcessSharedMachineCommand,
   captureTurnAuthorityFence,
+  cleanupSessionSharedMachineAuthorityOnRemoval,
   type ProcessSharedMachineBinding,
 } from './shared-machine-authority-context.js';
 import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
@@ -3705,6 +3706,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       // durable queue must be cleared and its authority rotated first.
       clearResend(`deck_${project}_brain`, 'session_removed');
       removeSession(`deck_${project}_brain`);
+      cleanupSessionSharedMachineAuthorityOnRemoval(`deck_${project}_brain`);
     }
     // The identity chosen at creation lives in the identity store (SESSION scope), not in the session record: that is what a
     // restart, a restore and the identity sync derive it from. It is saved BEFORE the session exists, so nothing that follows can

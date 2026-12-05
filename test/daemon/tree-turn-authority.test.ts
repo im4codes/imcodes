@@ -403,6 +403,83 @@ describe('daemon unified main-tree turn authority', () => {
     expect(readActiveTreeAuthorityForSession(p3Brain.name)?.authority).toBe(tokP2);
   });
 
+  it('revokes pure owner tree grant on explicit root session removal while retaining child stop/idle and unrelated roots', async () => {
+    const root1 = seed({ name: 'deck_rem1_brain', projectName: 'rem1', role: 'brain' });
+    const sub1 = seed({ name: 'deck_sub_rem1_child', projectName: 'rem1', role: 'w1', parentSession: root1.name });
+    const root2 = seed({ name: 'deck_rem2_brain', projectName: 'rem2', role: 'brain' });
+
+    const tokO1 = 'trg_owner_rem1_1111111111111111';
+    const tokO2 = 'trg_owner_rem2_2222222222222222';
+    let t = 4_000_000;
+
+    bindProcessSharedMachineActivity(root1.name, idOf(root1), { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO1 }, { now: t }).typed(t);
+    bindProcessSharedMachineActivity(sub1.name, idOf(sub1), { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO1 }, { now: t }).typed(t);
+    bindProcessSharedMachineActivity(root2.name, idOf(root2), { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO2 }, { now: t }).typed(t);
+
+    // Child settlement + child removal leaves parent pure-owner grant retained.
+    t += 5_000;
+    releaseProcessSharedMachineAuthority(sub1.name, { now: t, forceSettle: true });
+    removeSession(sub1.name);
+    await flushMicrotasks();
+    expect(sentFrames).toEqual([]);
+    expect(readActiveTreeAuthorityForSession(root1.name)?.authority).toBe(tokO1);
+    expect(readSenderOwnerMachineAuthority(root1.name)).toBe(tokO1);
+
+    // Root idle alone retains pure-owner grant.
+    t += 5_000;
+    releaseProcessSharedMachineAuthority(root1.name, t);
+    await flushMicrotasks();
+    expect(sentFrames).toEqual([]);
+    expect(readActiveTreeAuthorityForSession(root1.name)?.authority).toBe(tokO1);
+
+    // Explicit root removal clears root1 authority and revokes ONLY tokO1, keeping root2 intact.
+    removeSession(root1.name);
+    expect(readActiveTreeAuthorityForSession(root1.name)).toBeNull();
+    expect(readSenderOwnerMachineAuthority(root1.name)).toBeNull();
+    expect(sentFrames).toEqual([{
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: root1.name,
+      tokenHash: sha256(tokO1),
+    }]);
+    expect(readActiveTreeAuthorityForSession(root2.name)?.authority).toBe(tokO2);
+
+    // Retained revoke outbox fallback when send fails during root2 explicit removal:
+    // keeps linkGeneration + flushes ONLY root2's old tokenHash once link can send again.
+    sentFrames = [];
+    let allowSend = false;
+    let reconnectReasons: string[] = [];
+    setActiveServerLink({
+      isConnected: () => true,
+      getConnectionGeneration: () => 17,
+      send: (frame: unknown) => { sentFrames.push(frame); },
+      trySend: (frame: unknown) => {
+        if (!allowSend) return false;
+        sentFrames.push(frame);
+        return true;
+      },
+      forceReconnect: (reason?: string) => {
+        if (reason) reconnectReasons.push(reason);
+      },
+    } as never);
+
+    removeSession(root2.name);
+    expect(readActiveTreeAuthorityForSession(root2.name)).toBeNull();
+    expect(sentFrames).toEqual([]);
+    expect(reconnectReasons).toEqual(['turn_authority_revoke_send_failed']);
+
+    // Rebinding a new unrelated session on same connection generation flushes retained root2 revoke cleanly.
+    allowSend = true;
+    const root3 = seed({ name: 'deck_rem3_brain', projectName: 'rem3', role: 'brain' });
+    const tokO3 = 'trg_owner_rem3_3333333333333333';
+    bindTreeTurnAuthority(root3.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokO3 }, { now: t + 10_000 });
+    expect(sentFrames).toEqual([{
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: root2.name,
+      tokenHash: sha256(tokO2),
+    }]);
+    expect(readActiveTreeAuthorityForSession(root3.name)?.authority).toBe(tokO3);
+  });
+
   it('fails closed when P1 and P2 interleave in the same active process or transport session turn', async () => {
     const sess = seed({ name: 'deck_interleave_brain', projectName: 'interleave', role: 'brain', state: 'running' });
     const t = Date.now();

@@ -46,6 +46,7 @@ import { registerTmuxSessionResource, releaseSessionResources, resourceOwnerEnv 
 import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from '../agent/shell-history.js';
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
 import { isNativeAgentFenceRequiredForLaunch } from './native-collaboration-guard.js';
+import { cleanupSessionSharedMachineAuthorityOnRemoval } from './shared-machine-authority-context.js';
 import { processLaunchFence } from '../agent/native-agent-fence.js';
 import { resolveVersionedTransportConfig } from '../../shared/supervision-config.js';
 import * as identityResolver from './session-identity-resolver.js';
@@ -606,6 +607,7 @@ export async function stopSubSession(
     }
     clearResend(sessionName, 'session_removed');
     clearSessionRestartContinuation(sessionName);
+    cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
     timelineEmitter.forgetSession(sessionName);
     notifySessionTeardown(sessionName);
     getTransportQueueStore().discardSessionQueueState(sessionName);
@@ -677,6 +679,7 @@ export async function stopSubSession(
       clearSessionRestartContinuation(sessionName);
       authorizeClosedSessionRemoval(sessionName);
       removeSession(sessionName);
+      cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
       if (record.agentType === 'shell') {
         cleanupShellHistoryFile(sessionName);
       }

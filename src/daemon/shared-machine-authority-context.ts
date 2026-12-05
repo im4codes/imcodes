@@ -10,9 +10,12 @@ import {
   type SharedMachineAuthorityActorKind,
 } from '../../shared/shared-machine-authority.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
-import { getSession, listSessions } from '../store/session-store.js';
+import * as sessionStore from '../store/session-store.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { scrubLoadedTransportQueueMemoryAuthorities } from './transport-queue-store.js';
+
+const getSession = (sessionName: string) => sessionStore.getSession(sessionName);
+const listSessions = () => sessionStore.listSessions();
 
 const MAX_ROOT_TREE_DEPTH = 16;
 
@@ -239,6 +242,24 @@ function hasParticipantWindowInTree(rootSessionName: string): boolean {
   return false;
 }
 
+function revokeTreeAuthorityEntry(
+  rootSessionName: string,
+  entry: TreeAuthorityState,
+): void {
+  treeAuthorities.delete(rootSessionName);
+  const queued = new Set<string>();
+  if (entry.tokenHash) {
+    queued.add(entry.tokenHash);
+    recordIdleRevokeFallback(rootSessionName, entry.tokenHash, entry.linkGeneration);
+  }
+  for (const [hash, linkGen] of entry.pendingRevokeHashes) {
+    if (queued.has(hash)) continue;
+    queued.add(hash);
+    recordIdleRevokeFallback(rootSessionName, hash, linkGen);
+  }
+  flushRetainedIdleRevokes();
+}
+
 function maybeRevokeIdleTreeAuthority(
   rootSessionName: string,
   expectedTokenHash: string | null,
@@ -261,18 +282,7 @@ function maybeRevokeIdleTreeAuthority(
     return;
   }
   if (isAnyTreeSessionStillActive(rootSessionName, entry)) return;
-  treeAuthorities.delete(rootSessionName);
-  const queued = new Set<string>();
-  if (expectedTokenHash) {
-    queued.add(expectedTokenHash);
-    recordIdleRevokeFallback(rootSessionName, expectedTokenHash, entry.linkGeneration);
-  }
-  for (const [hash, linkGen] of entry.pendingRevokeHashes) {
-    if (queued.has(hash)) continue;
-    queued.add(hash);
-    recordIdleRevokeFallback(rootSessionName, hash, linkGen);
-  }
-  flushRetainedIdleRevokes();
+  revokeTreeAuthorityEntry(rootSessionName, entry);
 }
 
 export interface SdkTurnOriginInput {
@@ -1130,6 +1140,57 @@ export function releaseProcessSharedMachineAuthority(
     windows.delete(sessionName);
   }
   markTreeSessionIdle(sessionName, now);
+}
+
+/**
+ * Clean up authority state at explicit session removal (`removeSession` / `stopProject` /
+ * `dropLocalSession` / fresh session replace).
+ * - Removing a tree root removes its `treeAuthorities` entry (plus descendant windows) and
+ *   safely revokes its active `tokenHash` + any `pendingRevokeHashes` via the retained outbox.
+ * - Removing only a child sub-session settles that child while leaving pure-owner root authority
+ *   intact, and lets participant/mixed trees idle-revoke cleanly.
+ */
+export function cleanupSessionSharedMachineAuthorityOnRemoval(
+  sessionName: string,
+  now = Date.now(),
+): void {
+  clearIdleGuardTimer(sessionName);
+  windows.delete(sessionName);
+
+  const directRootEntry = treeAuthorities.get(sessionName);
+  if (directRootEntry) {
+    for (const sName of [...windows.keys()]) {
+      if (
+        directRootEntry.activeSessions.has(sName)
+        || directRootEntry.sessionActors.has(sName)
+        || resolveDaemonRootSessionName(sName) === sessionName
+      ) {
+        clearIdleGuardTimer(sName);
+        windows.delete(sName);
+      }
+    }
+    revokeTreeAuthorityEntry(sessionName, directRootEntry);
+    return;
+  }
+
+  for (const [rootSessionName, entry] of [...treeAuthorities.entries()]) {
+    const isDescendant = entry.activeSessions.has(sessionName)
+      || entry.sessionActors.has(sessionName)
+      || resolveDaemonRootSessionName(sessionName) === rootSessionName;
+    if (!isDescendant) continue;
+    entry.activeSessions.delete(sessionName);
+    entry.sessionActors.delete(sessionName);
+    entry.updatedAt = now;
+    maybeRevokeIdleTreeAuthority(rootSessionName, entry.tokenHash, entry.generation);
+  }
+}
+
+// Guard with Object.keys so partial vi.mock('../store/session-store.js') factories without
+// onSessionRemoved never trip Vitest's missing-export Proxy trap at module load time.
+if (Object.keys(sessionStore).includes('onSessionRemoved') && typeof sessionStore.onSessionRemoved === 'function') {
+  sessionStore.onSessionRemoved((sessionName) => {
+    cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
+  });
 }
 
 /**

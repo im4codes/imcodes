@@ -43,6 +43,7 @@ import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
 import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import {
+  cleanupSessionSharedMachineAuthorityOnRemoval,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
   readProcessSharedMachineActivityEpoch,
   readTimelineEventActivityEpoch,
@@ -667,6 +668,7 @@ async function dropLocalSession(session: SessionRecord): Promise<void> {
   // and become deliverable to a later same-named instance.
   clearResend(session.name, 'session_removed');
   removeSession(session.name);
+  cleanupSessionSharedMachineAuthorityOnRemoval(session.name);
 }
 
 interface WorkerSessionSyncOutcome extends WorkerSessionSyncRetryOutcome {
