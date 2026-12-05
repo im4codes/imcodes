@@ -6,7 +6,7 @@ import { connect as tcpConnect, createServer as createTcpServer, type Server as 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PORT_FORWARD_ERRORS,
   PORT_FORWARD_LIMITS,
@@ -32,6 +32,7 @@ import { probeStunCandidates } from '../../src/daemon/port-forward-stun.js';
 import { PortForwardRouter, type PortForwardBridgeEndpoint } from '../../server/src/ws/port-forward-router.js';
 
 const cleanupCallbacks: Array<() => Promise<void> | void> = [];
+const TCP_PREFERENCE_WAIT_MS = 60;
 
 afterEach(async () => {
   while (cleanupCallbacks.length > 0) {
@@ -70,7 +71,7 @@ function createPairedEngines(options: {
     resolveTrustedPeerPublicKey: (id) => (id === 'node_b' ? identityB.publicKeyB64 : null),
     timeouts: {
       directTcpMs: 300,
-      directTcpPreferenceWaitMs: 60,
+      directTcpPreferenceWaitMs: TCP_PREFERENCE_WAIT_MS,
       directTcpTargetDialDelayMs: 25,
       udpPunchMs: 500,
       udpPunchIntervalMs: 30,
@@ -91,7 +92,7 @@ function createPairedEngines(options: {
     resolveTrustedPeerPublicKey: (id) => (id === 'node_a' ? identityA.publicKeyB64 : null),
     timeouts: {
       directTcpMs: 300,
-      directTcpPreferenceWaitMs: 60,
+      directTcpPreferenceWaitMs: TCP_PREFERENCE_WAIT_MS,
       directTcpTargetDialDelayMs: 25,
       udpPunchMs: 500,
       udpPunchIntervalMs: 30,
@@ -230,7 +231,96 @@ async function runFullTrafficSuite(listenPort: number): Promise<void> {
   }
 }
 
+async function openAutoWithControlledTcpPreference(
+  { router, listenEngine, capturedMessages }: ReturnType<typeof createPairedEngines>,
+  request: Parameters<PortForwardRouter['openTunnel']>[0],
+  beforeExpiry = true,
+) {
+  // Advance the arbitration clock independently of real loopback socket I/O.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const preferenceStarted = Promise.withResolvers<void>();
+  const clockSetTimeout = globalThis.setTimeout;
+  const timerSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback, delay, ...args) => {
+    const timer = clockSetTimeout(callback, delay, ...args);
+    // This timer is armed only when the listener has a successful UDP punch and TCP is pending.
+    if (delay === TCP_PREFERENCE_WAIT_MS) preferenceStarted.resolve();
+    return timer;
+  }) as typeof setTimeout);
+  // Delay observation of the real authenticated TCP candidate, without replacing its carrier or UDP punching.
+  const tcpSide = listenEngine as unknown as {
+    attemptDirectTcpAsListen: PortForwardEngine['attemptDirectTcpAsListen'];
+  };
+  const attemptTcp = tcpSide.attemptDirectTcpAsListen.bind(tcpSide);
+  const tcpReady = Promise.withResolvers<boolean>();
+  const releaseTcp = Promise.withResolvers<void>();
+  const tcpSpy = vi.spyOn(tcpSide, 'attemptDirectTcpAsListen').mockImplementation(async (...args) => {
+    const winner = await attemptTcp(...args);
+    tcpReady.resolve(winner !== null);
+    await releaseTcp.promise;
+    if (args[2].aborted) {
+      winner?.carrier.close('test_tcp_candidate_lost');
+      return null;
+    }
+    return winner;
+  });
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    releaseTcp.resolve();
+    tcpSpy.mockRestore();
+    timerSpy.mockRestore();
+    vi.useRealTimers();
+  };
+  // Also restore on the test runner's own timeout, which can interrupt an awaiting test.
+  cleanupCallbacks.push(restore);
+  try {
+    const opening = router.openTunnel(request);
+    await Promise.race([
+      preferenceStarted.promise,
+      opening.then(() => { throw new Error('AUTO settled before the UDP-ready TCP preference window'); }),
+    ]);
+    await vi.advanceTimersByTimeAsync(TCP_PREFERENCE_WAIT_MS - 1);
+    expect(await tcpReady.promise).toBe(true);
+    expect(capturedMessages.filter((entry) => entry.msg.type === PORT_FORWARD_MSG.ESTABLISHED)).toHaveLength(0);
+
+    if (beforeExpiry) {
+      releaseTcp.resolve();
+    } else {
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    return await opening;
+  } finally {
+    restore();
+  }
+}
+
 describe('PortForwardEngine 3-tier transport & mux suites', () => {
+  it.each([
+    { label: 'TCP becomes ready inside the preference window', beforeExpiry: true, expected: PORT_FORWARD_TRANSPORT.DIRECT_TCP },
+    { label: 'TCP becomes ready after the preference window', beforeExpiry: false, expected: PORT_FORWARD_TRANSPORT.DIRECT_UDP_P2P },
+  ])('arbitrates AUTO with real TCP and UDP candidates when $label', async ({ beforeExpiry, expected }) => {
+    const pair = createPairedEngines();
+    const opened = await openAutoWithControlledTcpPreference(pair, {
+      userId: 'u1',
+      listenNode: 'node_a',
+      listenServerId: 'node_a',
+      listenPort: 0,
+      targetNode: 'node_b',
+      targetServerId: 'node_b',
+      targetHost: '127.0.0.1',
+      targetPort: 80,
+      ttlSeconds: 120,
+      transport: PORT_FORWARD_TRANSPORT_PREF.AUTO,
+    }, beforeExpiry);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(opened.tunnel.transportMode).toBe(expected);
+    const established = pair.capturedMessages.filter((entry) => entry.msg.type === PORT_FORWARD_MSG.ESTABLISHED);
+    expect(established.map((entry) => entry.msg.type === PORT_FORWARD_MSG.ESTABLISHED && entry.msg.transportMode))
+      .toEqual([expected, expected]);
+  });
+
   it.each([
     { label: 'direct_tcp (auto LAN)', pref: PORT_FORWARD_TRANSPORT_PREF.AUTO, expected: PORT_FORWARD_TRANSPORT.DIRECT_TCP, disableTcp: false, disableUdp: false },
     { label: 'direct_udp_p2p (STUN/UDP)', pref: PORT_FORWARD_TRANSPORT_PREF.AUTO, expected: PORT_FORWARD_TRANSPORT.DIRECT_UDP_P2P, disableTcp: true, disableUdp: false },
@@ -242,12 +332,12 @@ describe('PortForwardEngine 3-tier transport & mux suites', () => {
 
     // Note: in `PortForwardEngine`, candidates omit 127.0.0.1 by default unless injected in `collectInterfaceAddresses`.
     // Test overriding `collectInterfaceAddresses` to `['127.0.0.1']` drives real loopback direct TCP / UDP!
-    const { router, capturedMessages } = createPairedEngines({
+    const pair = createPairedEngines({
       listenOpts: { disableDirectTcp: disableTcp, disableDirectUdp: disableUdp },
       targetOpts: { disableDirectTcp: disableTcp, disableDirectUdp: disableUdp },
     });
 
-    const opened = await router.openTunnel({
+    const request = {
       userId: 'u1',
       listenNode: 'node_a',
       listenServerId: 'node_a',
@@ -259,7 +349,10 @@ describe('PortForwardEngine 3-tier transport & mux suites', () => {
       ttlSeconds: 120,
       transport: pref,
       label: expected,
-    });
+    };
+    const opened = expected === PORT_FORWARD_TRANSPORT.DIRECT_TCP
+      ? await openAutoWithControlledTcpPreference(pair, request)
+      : await pair.router.openTunnel(request);
 
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
@@ -271,7 +364,7 @@ describe('PortForwardEngine 3-tier transport & mux suites', () => {
 
     if (expected === PORT_FORWARD_TRANSPORT.RELAY) {
       // Relay ciphertext must never leak plaintext HTTP body on WS wire!
-      const relayPayloads = capturedMessages
+      const relayPayloads = pair.capturedMessages
         .filter((e) => e.msg.type === PORT_FORWARD_MSG.RELAY_FRAME)
         .map((e) => (e.msg as { data: string }).data);
       expect(relayPayloads.length).toBeGreaterThan(0);
@@ -487,10 +580,10 @@ describe('PortForwardEngine 3-tier transport & mux suites', () => {
   });
 
   it.each([
-    { label: 'direct_tcp', pref: PORT_FORWARD_TRANSPORT_PREF.AUTO, disableTcp: false, disableUdp: false },
-    { label: 'direct_udp_p2p', pref: PORT_FORWARD_TRANSPORT_PREF.AUTO, disableTcp: true, disableUdp: false },
-    { label: 'relay', pref: PORT_FORWARD_TRANSPORT_PREF.RELAY, disableTcp: true, disableUdp: true },
-  ])('preserves half-open TCP when client sends FIN before server delayed response over $label (P0 #4)', async ({ pref, disableTcp, disableUdp }) => {
+    { label: 'direct_tcp', pref: PORT_FORWARD_TRANSPORT_PREF.AUTO, expected: PORT_FORWARD_TRANSPORT.DIRECT_TCP, disableTcp: false, disableUdp: false },
+    { label: 'direct_udp_p2p', pref: PORT_FORWARD_TRANSPORT_PREF.AUTO, expected: PORT_FORWARD_TRANSPORT.DIRECT_UDP_P2P, disableTcp: true, disableUdp: false },
+    { label: 'relay', pref: PORT_FORWARD_TRANSPORT_PREF.RELAY, expected: PORT_FORWARD_TRANSPORT.RELAY, disableTcp: true, disableUdp: true },
+  ])('preserves half-open TCP when client sends FIN before server delayed response over $label (P0 #4)', async ({ pref, expected, disableTcp, disableUdp }) => {
     const delayedServer = createTcpServer({ allowHalfOpen: true }, (sock: NetSocket) => {
       const chunks: Buffer[] = [];
       sock.on('data', (c: Buffer) => chunks.push(c));
@@ -505,11 +598,11 @@ describe('PortForwardEngine 3-tier transport & mux suites', () => {
     cleanupCallbacks.push(() => new Promise<void>((r) => delayedServer.close(() => r())));
     const targetPort = (delayedServer.address() as { port: number }).port;
 
-    const { router } = createPairedEngines({
+    const pair = createPairedEngines({
       listenOpts: { disableDirectTcp: disableTcp, disableDirectUdp: disableUdp },
       targetOpts: { disableDirectTcp: disableTcp, disableDirectUdp: disableUdp },
     });
-    const opened = await router.openTunnel({
+    const request = {
       userId: 'u1',
       listenNode: 'node_a',
       listenServerId: 'node_a',
@@ -520,10 +613,14 @@ describe('PortForwardEngine 3-tier transport & mux suites', () => {
       targetPort,
       ttlSeconds: 120,
       transport: pref,
-    });
+    };
+    const opened = expected === PORT_FORWARD_TRANSPORT.DIRECT_TCP
+      ? await openAutoWithControlledTcpPreference(pair, request)
+      : await pair.router.openTunnel(request);
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
 
+    expect(opened.tunnel.transportMode).toBe(expected);
     const response = await new Promise<string>((resolve, reject) => {
       const client = tcpConnect({ host: '127.0.0.1', port: opened.tunnel.listenPort, allowHalfOpen: true });
       const rx: Buffer[] = [];
