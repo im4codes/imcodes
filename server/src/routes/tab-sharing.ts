@@ -10,7 +10,7 @@ import {
   isEnterpriseSchemaGuardHttpError,
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
-import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
@@ -465,7 +465,10 @@ tabSharingRoutes.post('/shares/ws-ticket', requireAuth(), async (c) => {
     ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
   };
   const ttlSeconds = Math.max(1, Math.ceil((expiresAt - issuedAt) / 1000));
-  const ticket = signJwt(claims as unknown as Record<string, unknown>, c.env.JWT_SIGNING_KEY, ttlSeconds);
+  const jwtPayload: Record<string, unknown> = companion.kind === 'companion'
+    ? { ...claims, iat: alignedSessionIssuedAt(userAccess?.sessionsValidAfter ?? 0, issuedAt) }
+    : (claims as unknown as Record<string, unknown>);
+  const ticket = signJwt(jwtPayload, c.env.JWT_SIGNING_KEY, ttlSeconds);
   return c.json({ ticket, claims });
 });
 

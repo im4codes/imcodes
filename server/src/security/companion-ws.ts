@@ -52,12 +52,67 @@ export function isValidCompanionSource(value: unknown): value is CompanionAccoun
   return value === 'slot' || value === 'plugin';
 }
 
+export function parseCompanionWsFilter(raw: unknown): CompanionWsFilter | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  let parentUserId: string | undefined;
+  if (obj.parentUserId !== undefined) {
+    if (typeof obj.parentUserId !== 'string' || obj.parentUserId.trim().length === 0) return null;
+    parentUserId = obj.parentUserId.trim();
+  }
+
+  let targetUserId: string | undefined;
+  if (obj.targetUserId !== undefined) {
+    if (typeof obj.targetUserId !== 'string' || obj.targetUserId.trim().length === 0) return null;
+    targetUserId = obj.targetUserId.trim();
+  }
+
+  if (parentUserId !== undefined && targetUserId !== undefined && parentUserId === targetUserId) {
+    return null;
+  }
+
+  let source: CompanionAccountSource | undefined;
+  if (obj.source !== undefined) {
+    if (!isValidCompanionSource(obj.source)) return null;
+    source = obj.source;
+  }
+
+  let slotFamilyHash: string | undefined;
+  if (obj.slotFamilyHash !== undefined) {
+    if (typeof obj.slotFamilyHash !== 'string' || obj.slotFamilyHash.trim().length === 0) return null;
+    if (source === 'plugin') return null;
+    slotFamilyHash = obj.slotFamilyHash.trim();
+  }
+
+  let parentIat: number | undefined;
+  if (obj.parentIat !== undefined) {
+    if (typeof obj.parentIat !== 'number' || !Number.isFinite(obj.parentIat)) return null;
+    parentIat = obj.parentIat;
+  }
+
+  let targetIssuedAt: number | undefined;
+  if (obj.targetIssuedAt !== undefined) {
+    if (typeof obj.targetIssuedAt !== 'number' || !Number.isFinite(obj.targetIssuedAt)) return null;
+    targetIssuedAt = obj.targetIssuedAt;
+  }
+
+  const hasParent = Boolean(parentUserId);
+  const hasSlotFamily = source === 'slot' && Boolean(slotFamilyHash);
+  if (!hasParent && !hasSlotFamily) return null;
+
+  return {
+    ...(parentUserId !== undefined ? { parentUserId } : {}),
+    ...(targetUserId !== undefined ? { targetUserId } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(slotFamilyHash !== undefined ? { slotFamilyHash } : {}),
+    ...(parentIat !== undefined ? { parentIat } : {}),
+    ...(targetIssuedAt !== undefined ? { targetIssuedAt } : {}),
+  };
+}
+
 export function isValidCompanionFilter(filter: CompanionWsFilter): boolean {
-  const hasParent = typeof filter.parentUserId === 'string' && filter.parentUserId.trim().length > 0;
-  const hasSlotFamily = filter.source === 'slot'
-    && typeof filter.slotFamilyHash === 'string'
-    && filter.slotFamilyHash.trim().length > 0;
-  return hasParent || hasSlotFamily;
+  return parseCompanionWsFilter(filter) !== null;
 }
 
 export function matchesCompanionFilter(
@@ -65,16 +120,17 @@ export function matchesCompanionFilter(
   targetUserId: string | null | undefined,
   filter: CompanionWsFilter,
 ): boolean {
-  if (!record || !isValidCompanionFilter(filter)) return false;
+  const parsed = parseCompanionWsFilter(filter);
+  if (!record || !parsed) return false;
   const provenance = 'provenance' in record ? record.provenance : record;
   const targetIssuedAt = 'provenance' in record ? record.targetIssuedAt : undefined;
   if (!provenance) return false;
-  if (filter.parentUserId !== undefined && provenance.parentUserId !== filter.parentUserId) return false;
-  if (filter.targetUserId !== undefined && targetUserId !== filter.targetUserId) return false;
-  if (filter.source !== undefined && provenance.source !== filter.source) return false;
-  if (filter.slotFamilyHash !== undefined && provenance.slotFamilyHash !== filter.slotFamilyHash) return false;
-  if (filter.parentIat !== undefined && provenance.parentIat !== filter.parentIat) return false;
-  if (filter.targetIssuedAt !== undefined && targetIssuedAt !== filter.targetIssuedAt) return false;
+  if (parsed.parentUserId !== undefined && provenance.parentUserId !== parsed.parentUserId) return false;
+  if (parsed.targetUserId !== undefined && targetUserId !== parsed.targetUserId) return false;
+  if (parsed.source !== undefined && provenance.source !== parsed.source) return false;
+  if (parsed.slotFamilyHash !== undefined && provenance.slotFamilyHash !== parsed.slotFamilyHash) return false;
+  if (parsed.parentIat !== undefined && provenance.parentIat !== parsed.parentIat) return false;
+  if (parsed.targetIssuedAt !== undefined && targetIssuedAt !== parsed.targetIssuedAt) return false;
   return true;
 }
 
@@ -247,9 +303,14 @@ export async function verifyCompanionAuthorization(
   const now = params.now ?? Date.now();
   if (source === 'plugin') {
     const plugin = getLoadedEnterpriseServerPlugin();
-    const allowed = plugin?.canActAsCompanionAccount
-      ? await plugin.canActAsCompanionAccount(db, parentUserId, targetUserId, now).catch(() => false)
-      : false;
+    let allowed = false;
+    if (plugin?.canActAsCompanionAccount) {
+      try {
+        allowed = Boolean(await plugin.canActAsCompanionAccount(db, parentUserId, targetUserId, now));
+      } catch {
+        allowed = false;
+      }
+    }
     if (!allowed) {
       return { ok: false, reason: 'plugin_denied' };
     }
@@ -270,4 +331,20 @@ export async function verifyCompanionAuthorization(
   }
 
   return { ok: true, parentAccess, targetAccess };
+}
+
+/**
+ * Exception-isolated wrapper around {@link verifyCompanionAuthorization} for live-socket
+ * revalidation sweeps: any unexpected DB/plugin throw fails closed for that single credential
+ * without propagating to abort sibling checks or collateral non-companion sockets.
+ */
+export async function tryVerifyCompanionAuthorization(
+  db: Database,
+  params: VerifyCompanionAuthorizationParams,
+): Promise<VerifyCompanionAuthorizationResult | { ok: false; error: unknown; reason: 'error' }> {
+  try {
+    return await verifyCompanionAuthorization(db, params);
+  } catch (error) {
+    return { ok: false, error, reason: 'error' };
+  }
 }

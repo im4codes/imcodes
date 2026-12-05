@@ -70,7 +70,7 @@ import { resolveServerRole, resolveServerWebSocketAccess } from '../security/aut
 import {
   COMPANION_REVOKED_WS_REASON,
   matchesCompanionFilter,
-  verifyCompanionAuthorization,
+  tryVerifyCompanionAuthorization,
   type CompanionCredentialRecord,
   type CompanionProvenance,
   type CompanionWsFilter,
@@ -17252,6 +17252,8 @@ export class WsBridge {
     let closedCount = 0;
     const uniqueUsers = [...new Set([...candidates.map((s) => s.userId), ...pendingCandidates.map((p) => p.userId)])];
     for (const uid of uniqueUsers) {
+      const survivingPendingCompanions: PendingTcpTunnelRegistration[] = [];
+      const survivingSessionCompanions: TcpTunnelSessionState[] = [];
       try {
         const userAccess = await loadUserAccess(activeDb, uid);
         const decision = evaluateUserAccess(userAccess);
@@ -17283,17 +17285,7 @@ export class WsBridge {
             pending.revokedCloseCode = 1008;
             pending.revokedReason = 'access_revoked';
           } else if (pending.companion) {
-            const compRes = await verifyCompanionAuthorization(activeDb, {
-              targetUserId: uid,
-              ...pending.companion,
-              ...(pending.targetIssuedAt !== undefined ? { targetIat: pending.targetIssuedAt } : {}),
-            });
-            if (!compRes.ok) {
-              pending.revoked = true;
-              pending.revokedHttpStatus = '403 Forbidden';
-              pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
-              pending.revokedReason = COMPANION_REVOKED_WS_REASON;
-            }
+            survivingPendingCompanions.push(pending);
           }
         }
         for (const session of candidates) {
@@ -17311,15 +17303,7 @@ export class WsBridge {
             closedCount += 1;
             this.closeTcpTunnelSession(session, 1008, 'access_revoked');
           } else if (session.companion) {
-            const compRes = await verifyCompanionAuthorization(activeDb, {
-              targetUserId: uid,
-              ...session.companion,
-              ...(session.targetIssuedAt !== undefined ? { targetIat: session.targetIssuedAt } : {}),
-            });
-            if (!compRes.ok) {
-              closedCount += 1;
-              this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON);
-            }
+            survivingSessionCompanions.push(session);
           }
         }
       } catch {
@@ -17336,6 +17320,54 @@ export class WsBridge {
             closedCount += 1;
             this.closeTcpTunnelSession(session, 1008, 'revalidation_failed');
           }
+        }
+        continue;
+      }
+
+      if (survivingPendingCompanions.length === 0 && survivingSessionCompanions.length === 0) {
+        continue;
+      }
+
+      // Companion-specific authorization checks run isolated per credential so an unexpected error on one
+      // companion provenance fails closed only for that derived connection and never collateralizes native
+      // user tunnels or unrelated companion parents.
+      const companionVerdictCache = new Map<string, Promise<boolean>>();
+      const checkCompanionAllowed = (companion: CompanionProvenance, targetIssuedAt?: number): Promise<boolean> => {
+        const key = [
+          companion.parentUserId,
+          companion.source,
+          companion.slotFamilyHash ?? '',
+          companion.parentIat ?? '',
+          targetIssuedAt ?? '',
+        ].join('\0');
+        let cached = companionVerdictCache.get(key);
+        if (!cached) {
+          cached = tryVerifyCompanionAuthorization(activeDb, {
+            targetUserId: uid,
+            ...companion,
+            ...(targetIssuedAt !== undefined ? { targetIat: targetIssuedAt } : {}),
+          }).then((res) => res.ok);
+          companionVerdictCache.set(key, cached);
+        }
+        return cached;
+      };
+
+      for (const pending of survivingPendingCompanions) {
+        if (pending.revoked || !pending.companion) continue;
+        const allowed = await checkCompanionAllowed(pending.companion, pending.targetIssuedAt);
+        if (!allowed && !pending.revoked) {
+          pending.revoked = true;
+          pending.revokedHttpStatus = '403 Forbidden';
+          pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+          pending.revokedReason = COMPANION_REVOKED_WS_REASON;
+        }
+      }
+      for (const session of survivingSessionCompanions) {
+        if (session.closed || !session.companion) continue;
+        const allowed = await checkCompanionAllowed(session.companion, session.targetIssuedAt);
+        if (!allowed && !session.closed) {
+          closedCount += 1;
+          this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON);
         }
       }
     }

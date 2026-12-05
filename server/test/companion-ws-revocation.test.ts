@@ -20,7 +20,12 @@ import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-hos
 import { buildApp, buildEnterpriseHostDeps, setupWebSocketUpgrade } from '../src/index.js';
 import { clearTcpTunnelTicketsForTests } from '../src/routes/local-tcp-tunnel.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../src/security/crypto.js';
-import { COMPANION_REVOKED_WS_REASON, parseCompanionTicketClaims } from '../src/security/companion-ws.js';
+import { alignedSessionIssuedAt } from '../src/security/user-status.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  parseCompanionTicketClaims,
+  parseCompanionWsFilter,
+} from '../src/security/companion-ws.js';
 import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { pushStreamHub } from '../src/services/push-stream-hub.js';
 import { remoteVoiceHub } from '../src/services/remote-voice-hub.js';
@@ -84,6 +89,7 @@ function createCompanionWsTestDb() {
   const shares = new Map<string, SimShare>();
   const pgNotifies: Array<{ channel: string; payload: string }> = [];
   const queryLog: string[] = [];
+  const throwOnUserAccess = new Set<string>();
 
   const norm = (sql: string) => sql.toLowerCase().replace(/\s+/g, ' ').trim();
 
@@ -175,7 +181,11 @@ function createCompanionWsTestDb() {
         } as T;
       }
       if (s.includes('select status, sessions_valid_after, password_must_change from users where id = $1')) {
-        const u = users.get(String(params[0]));
+        const uid = String(params[0]);
+        if (throwOnUserAccess.has(uid)) {
+          throw new Error(`simulated_user_access_error:${uid}`);
+        }
+        const u = users.get(uid);
         return (u ? { status: u.status, sessions_valid_after: u.sessions_valid_after, password_must_change: u.password_must_change } : null) as T | null;
       }
       if (s.includes('select status from users where id = $1')) {
@@ -337,7 +347,7 @@ function createCompanionWsTestDb() {
     transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => fn(db),
   } as unknown as Database;
 
-  return { db, users, servers, refreshTokens, docWsTickets, shares, pgNotifies, queryLog };
+  return { db, users, servers, refreshTokens, docWsTickets, shares, pgNotifies, queryLog, throwOnUserAccess };
 }
 
 function makeEnv(db: Database): Env {
@@ -1073,5 +1083,152 @@ describe('Companion WS provenance, real-time handshake re-verification, and sele
       reason: COMPANION_REVOKED_WS_REASON,
     });
     expect(tcpNativeRes.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('isolates exceptions during companion TCP tunnel revalidation and periodic sweeps without harming native or sibling sessions', async () => {
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
+
+    const tokA = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin' });
+    const tokD = signCompanionJwt({ parentUserId: 'parent_d', targetUserId: 'user_b', source: 'plugin' });
+    const tokNative = signNativeUserJwt('user_b');
+    const [mintA, mintD, mintNative] = await Promise.all([
+      mintTickets(tokA, 'user_b'),
+      mintTickets(tokD, 'user_b'),
+      mintTickets(tokNative, 'user_b'),
+    ]);
+
+    // 1. TCP tunnel revalidation isolation: throwing on parent_a must ONLY revoke parent_a's tunnel/pending,
+    //    keep native user_b tunnel OPEN, and still evaluate parent_d cleanly!
+    const tcpA = await openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(((await mintA.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const tcpD = await openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(((await mintD.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const tcpNative = await openWs(`${baseWsUrl}/api/server/${srvBId}/tcp-tunnel?ticket=${encodeURIComponent(((await mintNative.tcpRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    expect(tcpA.opened && tcpD.opened && tcpNative.opened).toBe(true);
+    if (!tcpA.opened || !tcpD.opened || !tcpNative.opened) return;
+
+    const bridge = WsBridge.get(srvBId);
+    const pendingCompA = bridge.beginPendingTcpTunnelRegistration('user_b', 1_000, { parentUserId: 'parent_a', source: 'plugin' });
+    const pendingNative = bridge.beginPendingTcpTunnelRegistration('user_b', 1_000);
+
+    try {
+      state.throwOnUserAccess.add('parent_a');
+      pluginAllowedPairs.delete('parent_d->user_b');
+
+      const tcpClosed = await bridge.revalidateTcpTunnelSessions(undefined, state.db);
+      expect(tcpClosed).toBe(2); // tcpA (error -> fail-closed) + tcpD (revoked -> still checked!)
+      expect(pendingCompA.revoked).toBe(true);
+      expect(pendingCompA.revokedReason).toBe(COMPANION_REVOKED_WS_REASON);
+      expect(pendingNative.revoked).toBe(false);
+      expect(await tcpA.closedPromise).toEqual({ code: ACCOUNT_WS_CLOSE_CODE, reason: COMPANION_REVOKED_WS_REASON });
+      expect(await tcpD.closedPromise).toEqual({ code: ACCOUNT_WS_CLOSE_CODE, reason: COMPANION_REVOKED_WS_REASON });
+      expect(tcpNative.ws.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      bridge.endPendingTcpTunnelRegistration(pendingCompA);
+      bridge.endPendingTcpTunnelRegistration(pendingNative);
+      state.throwOnUserAccess.delete('parent_a');
+    }
+
+    // 2. Periodic sweep (closeConnectionsOfInactiveUsers) isolation across multiple companion entries
+    pluginAllowedPairs.add('parent_d->user_b');
+    const wsA = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await mintA.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const gtD = await openWs(`${baseWsUrl}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(((await mintD.gtRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const wsNative = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await mintNative.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    expect(wsA.opened && gtD.opened && wsNative.opened).toBe(true);
+    if (!wsA.opened || !gtD.opened || !wsNative.opened) return;
+
+    // Make parent_a throw during periodic sweep AND revoke parent_d->user_b; sweep must close BOTH without aborting on parent_a error,
+    // while leaving native wsNative & tcpNative completely open!
+    state.throwOnUserAccess.add('parent_a');
+    pluginAllowedPairs.delete('parent_d->user_b');
+    const sweepRes = await closeConnectionsOfInactiveUsers(state.db);
+    expect(sweepRes.browserSockets).toBe(2);
+    expect(await wsA.closedPromise).toEqual({ code: ACCOUNT_WS_CLOSE_CODE, reason: COMPANION_REVOKED_WS_REASON });
+    expect(await gtD.closedPromise).toEqual({ code: ACCOUNT_WS_CLOSE_CODE, reason: COMPANION_REVOKED_WS_REASON });
+    expect(wsNative.ws.readyState).toBe(WebSocket.OPEN);
+    expect(tcpNative.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('rejects explicit-but-invalid qualifiers in revokeCompanionWsSessions and PG NOTIFY without broadening revocation scope', async () => {
+    await connectAuthenticatedDaemon(baseWsUrl, srvBId, DAEMON_TOKEN_B, openSockets);
+    const slotHash = sha256Hex('fam_slot_b_1');
+    const tokPluginA = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'plugin' });
+    const tokSlotA = signCompanionJwt({ parentUserId: 'parent_a', targetUserId: 'user_b', source: 'slot', slotFamilyHash: slotHash });
+    const tokPluginD = signCompanionJwt({ parentUserId: 'parent_d', targetUserId: 'user_b', source: 'plugin' });
+    const tokNative = signNativeUserJwt('user_b');
+
+    const [mPlugA, mSlotA, mPlugD, mNative] = await Promise.all([
+      mintTickets(tokPluginA, 'user_b'),
+      mintTickets(tokSlotA, 'user_b'),
+      mintTickets(tokPluginD, 'user_b'),
+      mintTickets(tokNative, 'user_b'),
+    ]);
+    const cPlugA = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await mPlugA.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cSlotA = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await mSlotA.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cPlugD = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await mPlugD.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    const cNative = await openWs(`${baseWsUrl}/api/server/${srvBId}/ws?ticket=${encodeURIComponent(((await mNative.wsRes.json()) as { ticket: string }).ticket)}`, openSockets);
+    expect(cPlugA.opened && cSlotA.opened && cPlugD.opened && cNative.opened).toBe(true);
+    if (!cPlugA.opened || !cSlotA.opened || !cPlugD.opened || !cNative.opened) return;
+
+    state.pgNotifies.length = 0;
+
+    // Every invalid qualifier combination MUST fail-closed (return 0, emit 0 pg_notify, close 0 sockets)
+    const invalidFilters: Array<Record<string, unknown>> = [
+      { parentUserId: 'parent_a', targetUserId: '   ' },
+      { parentUserId: 'parent_a', targetUserId: 123 },
+      { parentUserId: 'parent_a', source: 'bogus' },
+      { parentUserId: 'parent_a', source: 'slot', slotFamilyHash: '' },
+      { parentUserId: 'parent_a', source: 'plugin', slotFamilyHash: slotHash },
+      { parentUserId: 'parent_a', targetUserId: 'parent_a' },
+      { source: 'slot', slotFamilyHash: slotHash, targetUserId: '' },
+      { targetUserId: 'user_b' },
+      { parentUserId: '   ', targetUserId: 'user_b' },
+    ];
+    for (const bad of invalidFilters) {
+      expect(parseCompanionWsFilter(bad)).toBeNull();
+      const closed = await revokeCompanionWsSessions(state.db, bad as never);
+      expect(closed).toBe(0);
+      handleAccountNotifyPayload(state.db, JSON.stringify({ kind: 'companion_revoke', ...bad }));
+    }
+    expect(state.pgNotifies).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cPlugA.ws.readyState).toBe(WebSocket.OPEN);
+    expect(cSlotA.ws.readyState).toBe(WebSocket.OPEN);
+    expect(cPlugD.ws.readyState).toBe(WebSocket.OPEN);
+    expect(cNative.ws.readyState).toBe(WebSocket.OPEN);
+
+    // Valid slotFamilyHash-only revocation still closes ONLY matching slot socket
+    expect(await revokeCompanionWsSessions(state.db, { source: 'slot', slotFamilyHash: slotHash })).toBe(1);
+    expect(await cSlotA.closedPromise).toEqual({ code: ACCOUNT_WS_CLOSE_CODE, reason: COMPANION_REVOKED_WS_REASON });
+    expect(cPlugA.ws.readyState).toBe(WebSocket.OPEN);
+    expect(cPlugD.ws.readyState).toBe(WebSocket.OPEN);
+    expect(cNative.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('aligns companion share-ws-ticket JWT iat with sessions_valid_after within the same second boundary', async () => {
+    const nowMs = Date.now();
+    const sameSecBoundaryMs = Math.floor(nowMs / 1000) * 1000 + 999;
+    state.users.get('user_b')!.sessions_valid_after = sameSecBoundaryMs;
+    const alignedTargetIat = alignedSessionIssuedAt(sameSecBoundaryMs, nowMs);
+    const compToken = signCompanionJwt({
+      parentUserId: 'parent_a',
+      targetUserId: 'user_b',
+      source: 'plugin',
+      targetIat: alignedTargetIat,
+    });
+    const shareRes = await fetch(`${baseUrl}/api/shares/ws-ticket`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${compToken}`,
+        [EXPECTED_USER_ID_HEADER]: 'user_b',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ target: { kind: 'server', serverId: srvSharedId } }),
+    });
+    expect(shareRes.status).toBe(200);
+    const { ticket } = (await shareRes.json()) as { ticket: string };
+    const decoded = verifyJwt(ticket, SIGNING_KEY);
+    expect(decoded?.iat).toBe(alignedTargetIat);
+
+    const shareConn = await openWs(`${baseWsUrl}/api/server/${srvSharedId}/ws?ticket=${encodeURIComponent(ticket)}`, openSockets);
+    expect(shareConn.opened).toBe(true);
   });
 });

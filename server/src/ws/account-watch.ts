@@ -21,8 +21,8 @@ import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import type { CompanionAccountSource } from '../../../shared/multi-account.js';
 import {
   COMPANION_REVOKED_WS_REASON,
-  isValidCompanionFilter,
-  verifyCompanionAuthorization,
+  parseCompanionWsFilter,
+  tryVerifyCompanionAuthorization,
   type CompanionWsFilter,
   type LiveCompanionConnectionEntry,
 } from '../security/companion-ws.js';
@@ -165,12 +165,13 @@ function closeCompanionSocketsLocally(
   bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
   reason: string = COMPANION_REVOKED_WS_REASON,
 ): number {
-  if (!isValidCompanionFilter(filter)) return 0;
+  const parsed = parseCompanionWsFilter(filter);
+  if (!parsed) return 0;
   let closed = 0;
-  closed += globalTaskHub.closeCompanionSockets(filter, reason);
-  closed += remoteVoiceHub.closeCompanionSockets(filter, reason);
+  closed += globalTaskHub.closeCompanionSockets(parsed, reason);
+  closed += remoteVoiceHub.closeCompanionSockets(parsed, reason);
   for (const bridge of bridges) {
-    closed += bridge.closeCompanionSockets(filter, reason);
+    closed += bridge.closeCompanionSockets(parsed, reason);
   }
   return closed;
 }
@@ -181,13 +182,14 @@ export async function publishCompanionRevocationTx(
   filter: CompanionWsFilter,
   reason: string = COMPANION_REVOKED_WS_REASON,
 ): Promise<void> {
-  if (!isValidCompanionFilter(filter)) return;
+  const parsed = parseCompanionWsFilter(filter);
+  if (!parsed) return;
   const payload = JSON.stringify({
     kind: 'companion_revoke',
-    ...(filter.parentUserId ? { parentUserId: filter.parentUserId } : {}),
-    ...(filter.targetUserId ? { targetUserId: filter.targetUserId } : {}),
-    ...(filter.source ? { source: filter.source } : {}),
-    ...(filter.slotFamilyHash ? { slotFamilyHash: filter.slotFamilyHash } : {}),
+    ...(parsed.parentUserId ? { parentUserId: parsed.parentUserId } : {}),
+    ...(parsed.targetUserId ? { targetUserId: parsed.targetUserId } : {}),
+    ...(parsed.source ? { source: parsed.source } : {}),
+    ...(parsed.slotFamilyHash ? { slotFamilyHash: parsed.slotFamilyHash } : {}),
     reason,
   });
   await dbOrTx.execute('SELECT pg_notify($1, $2)', [ACCOUNT_REVOCATION_CHANNEL, payload]);
@@ -202,23 +204,13 @@ export async function revokeCompanionWsSessions(
   db: Database,
   options: RevokeCompanionWsSessionsOptions,
 ): Promise<number> {
-  const parentUserId = typeof options.parentUserId === 'string' && options.parentUserId.trim()
-    ? options.parentUserId.trim()
-    : undefined;
-  const targetUserId = typeof options.targetUserId === 'string' && options.targetUserId.trim()
-    ? options.targetUserId.trim()
-    : undefined;
-  const source = options.source === 'slot' || options.source === 'plugin' ? options.source : undefined;
-  const slotFamilyHash = typeof options.slotFamilyHash === 'string' && options.slotFamilyHash.trim()
-    ? options.slotFamilyHash.trim()
-    : undefined;
-  const filter: CompanionWsFilter = {
-    ...(parentUserId ? { parentUserId } : {}),
-    ...(targetUserId ? { targetUserId } : {}),
-    ...(source ? { source } : {}),
-    ...(slotFamilyHash ? { slotFamilyHash } : {}),
-  };
-  if (!isValidCompanionFilter(filter)) return 0;
+  const filter = parseCompanionWsFilter({
+    ...(options.parentUserId !== undefined ? { parentUserId: options.parentUserId } : {}),
+    ...(options.targetUserId !== undefined ? { targetUserId: options.targetUserId } : {}),
+    ...(options.source !== undefined ? { source: options.source } : {}),
+    ...(options.slotFamilyHash !== undefined ? { slotFamilyHash: options.slotFamilyHash } : {}),
+  });
+  if (!filter) return 0;
 
   bumpAccountRevocationPodEpoch();
   const reason = options.reason ?? COMPANION_REVOKED_WS_REASON;
@@ -532,7 +524,7 @@ export async function closeConnectionsOfInactiveUsers(
     const now = Date.now();
     let companionClosed = 0;
     for (const entry of uniqueEntries.values()) {
-      const check = await verifyCompanionAuthorization(db, {
+      const check = await tryVerifyCompanionAuthorization(db, {
         targetUserId: entry.targetUserId,
         parentUserId: entry.provenance.parentUserId,
         source: entry.provenance.source,
@@ -542,6 +534,12 @@ export async function closeConnectionsOfInactiveUsers(
         now,
       });
       if (!check.ok) {
+        if (check.reason === 'error') {
+          logger.warn(
+            { err: check.error, parentUserId: entry.provenance.parentUserId, targetUserId: entry.targetUserId },
+            'companion authorization recheck errored; closing matching companion sockets fail-closed',
+          );
+        }
         bumpAccountRevocationPodEpoch();
         companionClosed += closeCompanionSocketsLocally(
           {
@@ -583,26 +581,16 @@ export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): v
       reason?: string;
     };
     if (parsed.kind === 'companion_revoke') {
-      const parentUserId = typeof parsed.parentUserId === 'string' && parsed.parentUserId.trim()
-        ? parsed.parentUserId.trim()
-        : undefined;
-      const targetUserId = typeof parsed.targetUserId === 'string' && parsed.targetUserId.trim()
-        ? parsed.targetUserId.trim()
-        : undefined;
-      const source = parsed.source === 'slot' || parsed.source === 'plugin' ? parsed.source : undefined;
-      const slotFamilyHash = typeof parsed.slotFamilyHash === 'string' && parsed.slotFamilyHash.trim()
-        ? parsed.slotFamilyHash.trim()
-        : undefined;
+      const filter = parseCompanionWsFilter({
+        ...(parsed.parentUserId !== undefined ? { parentUserId: parsed.parentUserId } : {}),
+        ...(parsed.targetUserId !== undefined ? { targetUserId: parsed.targetUserId } : {}),
+        ...(parsed.source !== undefined ? { source: parsed.source } : {}),
+        ...(parsed.slotFamilyHash !== undefined ? { slotFamilyHash: parsed.slotFamilyHash } : {}),
+      });
       const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
         ? parsed.reason.trim()
         : COMPANION_REVOKED_WS_REASON;
-      const filter: CompanionWsFilter = {
-        ...(parentUserId ? { parentUserId } : {}),
-        ...(targetUserId ? { targetUserId } : {}),
-        ...(source ? { source } : {}),
-        ...(slotFamilyHash ? { slotFamilyHash } : {}),
-      };
-      if (isValidCompanionFilter(filter)) {
+      if (filter) {
         closeCompanionSocketsLocally(filter, undefined, reason);
       }
       return;
