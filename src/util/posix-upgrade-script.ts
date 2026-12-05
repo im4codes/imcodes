@@ -17,6 +17,7 @@ import { buildBashNodeDatachannelRepair } from './node-datachannel-repair-script
 import { buildBashSharpRepair } from './sharp-repair-script.js';
 import { resolvePosixDaemonServicePaths } from './posix-daemon-service.js';
 import { shellQuote } from './shell-quote.js';
+import { RECOVERY_SERVICE_UNIT, RECOVERY_TIMER_UNIT } from './systemd-unit.js';
 import { POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE, buildPosixUpgradeLayoutRecoveryScript } from './posix-upgrade-layout-recovery.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -649,6 +650,55 @@ NEW_IMCODES_SCRIPT="$GLOBAL_ROOT/imcodes/dist/src/index.js"
 NEW_LAUNCHER="$GLOBAL_ROOT/imcodes/bin/imcodes-launch.sh"
 NEW_LAUNCH_AGENT_CLI="$GLOBAL_ROOT/imcodes/dist/src/util/macos-launch-agent-cli.js"
 
+# Only repair recovery for the default Linux service. Use the *live* package's
+# renderer and installer, not the staged copy (which may be discarded).
+repair_recovery_timer() {
+  if [ "$SKIP_LAUNCH_CHAIN" = "1" ] || [ "${servicePaths.scoped ? 1 : 0}" = "1" ] || [ "$(uname)" != "Linux" ]; then
+    return 0
+  fi
+  if [ "$IMCODES_STATE_DIR" != "$HOME/.imcodes" ] || [ ! -f "$HOME/.config/systemd/user/imcodes.service" ]; then
+    return 0
+  fi
+  # A same-named custom unit is not an enrolled default IM.codes daemon.
+  if ! grep -Eq '^Description=IM[.]codes (Coding )?Daemon$' "$HOME/.config/systemd/user/imcodes.service"; then
+    return 0
+  fi
+  # Respect explicit persistent and runtime masks. Do not write through unit
+  # symlinks (including /dev/null), even if the user manager is unavailable.
+  for unit in imcodes.service ${RECOVERY_SERVICE_UNIT} ${RECOVERY_TIMER_UNIT}; do
+    if [ -L "$HOME/.config/systemd/user/$unit" ]; then
+      log "[recovery] $unit is a symlink — skipping recovery repair"
+      return 0
+    fi
+    case "$(systemctl --user is-enabled "$unit" 2>/dev/null)" in
+      masked|masked-runtime)
+        log "[recovery] $unit is masked — skipping recovery repair"
+        return 0
+        ;;
+    esac
+  done
+  RECOVERY_UTIL="$GLOBAL_ROOT/imcodes/dist/src/util"
+  if [ ! -f "$RECOVERY_UTIL/systemd-recovery-install.js" ] || [ ! -f "$RECOVERY_UTIL/systemd-unit.js" ] || [ ! -f "$NEW_IMCODES_SCRIPT" ]; then
+    log "[recovery] live package does not ship the recovery installer — skipping"
+    return 0
+  fi
+  if ! "$NODE" "$NEW_IMCODES_SCRIPT" recover-service --help >> "$LOG" 2>&1; then
+    log "[recovery] live package does not support recover-service — skipping"
+    return 0
+  fi
+  if "$NODE" --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const [util, node, entry] = process.argv.slice(1);
+    const { installRecoveryUnits } = await import(pathToFileURL(util + "/systemd-recovery-install.js").href);
+    const { renderRecoveryExecStart } = await import(pathToFileURL(util + "/systemd-unit.js").href);
+    installRecoveryUnits(renderRecoveryExecStart(node, entry));
+  ' "$RECOVERY_UTIL" "$NODE" "$NEW_IMCODES_SCRIPT" >> "$LOG" 2>&1; then
+    log "[recovery] recovery timer installation/repair OK"
+  else
+    log "[recovery] recovery timer installation/repair FAILED (non-fatal); retry on next upgrade"
+  fi
+}
+
 repair_cli_wrappers() {
   if [ "$SKIP_LAUNCH_CHAIN" = "1" ]; then
     log "[step 3.6] skipped (SKIP_LAUNCH_CHAIN)"
@@ -744,6 +794,7 @@ if [ "$CMP" = "0" ]; then
     log "[step 3] installed $INSTALLED_VER matches current and the live package verifies — repairing CLI wrappers without restart"
     log "[step 3.6] repairing CLI wrappers"
     repair_cli_wrappers
+    repair_recovery_timer
     log "=== upgrade complete (no-op) ==="
     UPGRADE_RESULT="noop"
     schedule_self_cleanup
@@ -1017,6 +1068,11 @@ if [ "$ROLLED_BACK" = "1" ]; then
   log "=== upgrade rolled back: the previous version is running ==="
   schedule_self_cleanup
   exit ${POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE}
+fi
+# Only install after the rollback decision: an old package restored by rollback
+# must never be left with recovery units created for the failed new package.
+if [ "$SWITCHED" = "1" ] && { [ -n "$HEALTH_PID" ] || [ "$DAEMON_WAS_RUNNING" = "0" ]; }; then
+  repair_recovery_timer
 fi
 UPGRADE_RESULT="ok"
 log "=== upgrade script done ==="

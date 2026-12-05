@@ -14,8 +14,8 @@ import {
  *
  * Idempotent by construction: unit files are rewritten only when their content
  * actually changes, and `daemon-reload`/`enable` run only when something changed
- * or the timer is not yet enabled. Re-running an install or an upgrade therefore
- * costs nothing and cannot restart anything.
+ * or the timer is not yet enabled/active, or a previous reload failed. A
+ * healthy re-run therefore does not mutate the service manager.
  */
 
 export interface RecoveryUnitDeps {
@@ -24,7 +24,9 @@ export interface RecoveryUnitDeps {
   writeFile: (path: string, content: string) => void;
   removeFile: (path: string) => void;
   exists: (path: string) => boolean;
+  /** True only if the timer is enabled and active. */
   isTimerEnabled: () => boolean;
+  needsDaemonReload?: () => boolean;
   runSystemctl: (args: string[]) => void;
 }
 
@@ -52,11 +54,22 @@ export function defaultRecoveryUnitDeps(): RecoveryUnitDeps {
       try {
         return execFileSync('systemctl', ['--user', 'is-enabled', RECOVERY_TIMER_UNIT], {
           encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim() === 'enabled';
+        }).trim() === 'enabled' && execFileSync('systemctl', ['--user', 'is-active', RECOVERY_TIMER_UNIT], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim() === 'active';
       } catch {
         return false;
       }
     },
+    needsDaemonReload: () => [RECOVERY_SERVICE_UNIT, RECOVERY_TIMER_UNIT].some((unit) => {
+      try {
+        return execFileSync('systemctl', ['--user', 'show', unit, '-p', 'NeedDaemonReload', '--value'], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim() === 'yes';
+      } catch {
+        return false;
+      }
+    }),
     runSystemctl: (args) => {
       // Installation must never report the recovery trigger as enabled when
       // daemon-reload/enable actually failed. Callers already surface install
@@ -82,15 +95,18 @@ export function installRecoveryUnits(
   if (timerWritten) deps.writeFile(timerPath, timerBody);
 
   const changed = serviceWritten || timerWritten;
-  if (changed) deps.runSystemctl(['daemon-reload']);
+  // A previous attempt may have written the files before daemon-reload
+  // failed. Matching bytes alone do not prove the manager loaded them.
+  const reloaded = changed || Boolean(deps.needsDaemonReload?.());
+  if (reloaded) deps.runSystemctl(['daemon-reload']);
 
-  // Enabling an already-enabled timer is a no-op for systemd, but skipping it
-  // keeps a re-run genuinely side-effect free.
+  // A previously enabled but inactive timer still needs enable --now.
+  // Skip an already enabled and active timer to keep a re-run side-effect free.
   const alreadyEnabled = deps.isTimerEnabled();
-  const enabled = changed || !alreadyEnabled;
+  const enabled = reloaded || !alreadyEnabled;
   if (enabled) deps.runSystemctl(['enable', '--now', RECOVERY_TIMER_UNIT]);
 
-  return { serviceWritten, timerWritten, reloaded: changed, enabled };
+  return { serviceWritten, timerWritten, reloaded, enabled };
 }
 
 export function removeRecoveryUnits(

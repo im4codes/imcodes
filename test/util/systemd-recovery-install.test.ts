@@ -108,6 +108,18 @@ describe('recovery unit installation', () => {
     expect(h.systemctl).toEqual([]);
   });
 
+  it('retries daemon-reload after a failed reload left matching files and an enabled timer', () => {
+    const h = harness({}, true);
+    h.deps.runSystemctl = () => { throw new Error('reload denied'); };
+    expect(() => installRecoveryUnits(EXEC_START, h.deps)).toThrow('reload denied');
+    const retry = harness(Object.fromEntries(h.files), true);
+    retry.deps.needsDaemonReload = () => true;
+    expect(installRecoveryUnits(EXEC_START, retry.deps)).toEqual({
+      serviceWritten: false, timerWritten: false, reloaded: true, enabled: true,
+    });
+    expect(retry.systemctl).toEqual([['daemon-reload'], ['enable', '--now', RECOVERY_TIMER_UNIT]]);
+  });
+
   it('does not claim installation succeeded when systemctl rejects enablement', () => {
     const h = harness();
     h.deps.runSystemctl = (args) => {
