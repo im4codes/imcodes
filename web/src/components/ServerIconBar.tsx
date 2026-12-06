@@ -28,6 +28,7 @@ interface Props {
   servers: ServerInfo[];
   activeServerId: string | null;
   onSelectServer: (id: string, name: string) => void;
+  onPrewarmServer?: (id: string) => void;
   onOpenSharedEntry?: (entry: SharedEntrySummary) => void;
   onServerContextMenu?: (server: ServerInfo, x: number, y: number) => void;
   sidebarCollapsed?: boolean;
@@ -50,6 +51,7 @@ export function ServerIconBar({
   servers,
   activeServerId,
   onSelectServer,
+  onPrewarmServer,
   onOpenSharedEntry,
   onServerContextMenu,
   sidebarCollapsed,
@@ -93,6 +95,15 @@ export function ServerIconBar({
         title={accessibleName}
         aria-label={accessibleName}
         aria-pressed={isActive}
+        onPointerDown={() => {
+          if (!isSharedIn) onPrewarmServer?.(server.id);
+        }}
+        onMouseEnter={() => {
+          if (!isSharedIn) onPrewarmServer?.(server.id);
+        }}
+        onFocus={() => {
+          if (!isSharedIn) onPrewarmServer?.(server.id);
+        }}
         onClick={() => {
           if (isSharedIn) {
             if (server.sharedEntry && onOpenSharedEntry) {

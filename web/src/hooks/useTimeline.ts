@@ -994,6 +994,10 @@ const CLIENT_RETRY_MAX_ATTEMPTS = CLIENT_RETRY_DELAYS_MS.length; // 3 WS attempt
 const pendingTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
 const pendingTimelineSnapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastWrittenTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
+let prewarmGeneration = 0;
+const prewarmInFlightByKey = new Map<string, Promise<boolean>>();
+const prewarmSettledEmptyKeys = new Set<string>();
+const DEFAULT_PREWARM_TARGET_LIMIT = 16;
 
 /** Normalize text for echo comparison: strip prompt prefixes, collapse whitespace. */
 function normalizeForEcho(text: string): string {
@@ -1020,19 +1024,27 @@ function setCachedEventsLocal(cacheKey: string, events: TimelineEvent[]): void {
   const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
   events = markPrivateTimelineEvents(cacheKey, events);
   const bounded = boundCachedEvents(events);
+  if (bounded.length > 0) prewarmSettledEmptyKeys.delete(cacheKey);
   if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   eventsCache.set(cacheKey, bounded);
   scheduleTimelineSnapshotPersist(cacheKey, bounded);
 }
 
-function setCachedEvents(cacheKey: string, events: TimelineEvent[]): void {
+function setCachedEvents(
+  cacheKey: string,
+  events: TimelineEvent[],
+  opts?: { persistSnapshot?: boolean },
+): void {
   const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
   events = markPrivateTimelineEvents(cacheKey, events);
   const bounded = boundCachedEvents(events);
+  if (bounded.length > 0) prewarmSettledEmptyKeys.delete(cacheKey);
   if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   getTimelineStore(cacheKey).replace(bounded, undefined, undefined, MAX_WINDOW_CACHED_EVENTS);
   eventsCache.set(cacheKey, bounded);
-  scheduleTimelineSnapshotPersist(cacheKey, bounded);
+  if (opts?.persistSnapshot !== false) {
+    scheduleTimelineSnapshotPersist(cacheKey, bounded);
+  }
 }
 
 function scheduleBrowserFrame(callback: () => void): () => void {
@@ -1493,12 +1505,27 @@ function loadPersistedTimelineSnapshotWithFallback(
   return [];
 }
 
+function promoteBareCacheEntryToScoped(cacheKey: string, rawSessionId: string, events: TimelineEvent[]): TimelineEvent[] {
+  discardPendingTimelineSnapshotPersist(rawSessionId);
+  eventsCache.set(cacheKey, events);
+  eventsCache.delete(rawSessionId);
+  scheduleTimelineSnapshotPersist(cacheKey, events);
+  return events;
+}
+
 function loadSynchronousTimelineSeed(
   cacheKey: string,
   rawSessionIdForFallback?: string,
 ): TimelineEvent[] {
   const memCached = getCachedEvents(cacheKey);
   if (memCached && memCached.length > 0) return memCached;
+  if (isCacheKeyIncognito(cacheKey)) return [];
+  if (rawSessionIdForFallback && rawSessionIdForFallback !== cacheKey && !isCacheKeyIncognito(rawSessionIdForFallback)) {
+    const rawCached = getCachedEvents(rawSessionIdForFallback);
+    if (rawCached && rawCached.length > 0) {
+      return promoteBareCacheEntryToScoped(cacheKey, rawSessionIdForFallback, rawCached);
+    }
+  }
   return loadPersistedTimelineSnapshotWithFallback(cacheKey, rawSessionIdForFallback);
 }
 
@@ -1661,17 +1688,21 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
   }
 }
 
-function flushTimelineSnapshotPersist(cacheKey: string): void {
-  const pendingTail = pendingTimelineSnapshotTails.get(cacheKey);
-  if (!pendingTail) return;
+function discardPendingTimelineSnapshotPersist(cacheKey: string): void {
   pendingTimelineSnapshotTails.delete(cacheKey);
   const timer = pendingTimelineSnapshotTimers.get(cacheKey);
   if (timer) clearTimeout(timer);
   pendingTimelineSnapshotTimers.delete(cacheKey);
+}
+
+function flushTimelineSnapshotPersist(cacheKey: string): void {
+  const pendingTail = pendingTimelineSnapshotTails.get(cacheKey);
+  if (!pendingTail) return;
+  discardPendingTimelineSnapshotPersist(cacheKey);
   persistTimelineSnapshotTail(cacheKey, pendingTail);
 }
 
-function flushPendingTimelineSnapshotWrites(): void {
+export function flushPendingTimelineSnapshotWrites(): void {
   for (const cacheKey of [...pendingTimelineSnapshotTails.keys()]) {
     flushTimelineSnapshotPersist(cacheKey);
   }
@@ -2111,7 +2142,120 @@ export function __getSharedTimelineBaseForTests(
   return getSharedTimelineBase(cacheKey, localEvents, maxEvents);
 }
 
+function applyVerifiedCursorToCache(
+  cacheKey: string | null | undefined,
+  verifiedStored: readonly TimelineEvent[],
+  effectiveCursor: { epoch: number; seq: number } | null,
+): { epoch: number; seq: number } | undefined {
+  if (!effectiveCursor) return undefined;
+  const existingVerified = cacheKey ? verifiedCursorByCacheKey.get(cacheKey) : undefined;
+  if (!existingVerified) {
+    if (cacheKey && (effectiveCursor.epoch > 0 || effectiveCursor.seq > 0)) {
+      setVerifiedCursor(cacheKey, {
+        epoch: effectiveCursor.epoch,
+        seq: effectiveCursor.seq,
+        maxTs: getTimelineHistoryMaxTs(verifiedStored),
+      });
+    }
+    return effectiveCursor;
+  }
+  if (existingVerified.epoch === effectiveCursor.epoch) {
+    const bumped = maxLocalCursor(existingVerified, effectiveCursor);
+    if (bumped) {
+      if (cacheKey) {
+        setVerifiedCursor(cacheKey, {
+          epoch: bumped.epoch,
+          seq: bumped.seq,
+          maxTs: getTimelineHistoryMaxTs(verifiedStored),
+        });
+      }
+      return bumped;
+    }
+  }
+  return undefined;
+}
+
+export interface TimelinePrewarmTarget {
+  serverId?: string | null;
+  sessionId: string;
+}
+
+/**
+ * Populate in-memory timeline caches (`eventsCache` + `getTimelineStore`) from
+ * IndexedDB for idle/other-server sessions before the user switches into them,
+ * without touching `localStorage` snapshots or mutating degraded DB connections.
+ */
+export async function prewarmTimelineCacheFromDb(
+  targets: readonly TimelinePrewarmTarget[],
+  options?: { limit?: number },
+): Promise<number> {
+  if (sharedDb.memoryOnly) return 0;
+  const maxTargets = Math.max(1, options?.limit ?? DEFAULT_PREWARM_TARGET_LIMIT);
+  const startGen = prewarmGeneration;
+  const seenKeys = new Set<string>();
+  const pendingTargets: { cacheKey: string; sessionId: string }[] = [];
+
+  for (const target of targets) {
+    if (pendingTargets.length >= maxTargets) break;
+    const sessionId = target.sessionId?.trim();
+    if (!sessionId) continue;
+    const cacheKey = scopeCacheKey(target.serverId, sessionId);
+    if (!cacheKey || seenKeys.has(cacheKey)) continue;
+    seenKeys.add(cacheKey);
+    if (isCacheKeyIncognito(cacheKey)) continue;
+    const cached = getCachedEvents(cacheKey);
+    if (cached && cached.length > 0) continue;
+    if (prewarmSettledEmptyKeys.has(cacheKey)) continue;
+    pendingTargets.push({ cacheKey, sessionId });
+  }
+
+  let warmedCount = 0;
+  for (const { cacheKey, sessionId } of pendingTargets) {
+    if (startGen !== prewarmGeneration || sharedDb.memoryOnly) break;
+    let task = prewarmInFlightByKey.get(cacheKey);
+    if (!task) {
+      task = (async () => {
+        try {
+          const rawSessionId = sessionId !== cacheKey ? sessionId : undefined;
+          const { stored, cursor } = await readLocalTimelineMerged(
+            sharedDb,
+            cacheKey,
+            rawSessionId,
+            MAX_MEMORY_EVENTS,
+          );
+          if (startGen !== prewarmGeneration || isCacheKeyIncognito(cacheKey)) return false;
+          const verifiedStored = filterVerifiedEventsForCursor(cacheKey, stored);
+          if (verifiedStored.length === 0 || !verifiedStored.some(isGuaranteedVisibleTimelineEvent)) {
+            if (!sharedDb.memoryOnly) prewarmSettledEmptyKeys.add(cacheKey);
+            return false;
+          }
+          const effectiveCursor = verifiedStored.length < stored.length
+            ? deriveLocalCursor(verifiedStored)
+            : cursor;
+          applyVerifiedCursorToCache(cacheKey, verifiedStored, effectiveCursor);
+          const existing = getSharedTimelineBase(cacheKey, [], MAX_MEMORY_EVENTS);
+          const merged = mergeTimelineEventsForWindow(existing, stored, retainedTimelineMergeLimit(existing));
+          // Keep background prewarm strictly in RAM + Zustand store so we never
+          // thrash or evict another session's synchronous localStorage snapshot.
+          setCachedEvents(cacheKey, merged, { persistSnapshot: false });
+          return true;
+        } catch {
+          return false;
+        } finally {
+          prewarmInFlightByKey.delete(cacheKey);
+        }
+      })();
+      prewarmInFlightByKey.set(cacheKey, task);
+    }
+    if (await task) warmedCount += 1;
+  }
+  return warmedCount;
+}
+
 export function __resetTimelineCacheForTests(): void {
+  prewarmGeneration += 1;
+  prewarmInFlightByKey.clear();
+  prewarmSettledEmptyKeys.clear();
   signalWriteBatcher.cancel();
   cancelPendingTimelineCacheIngests();
   flushPendingTimelineSnapshotWrites();
@@ -2961,23 +3105,18 @@ export function useTimeline(
   // daemon WS) are still surfaced by the bootstrap effect.
   const [events, setEvents] = useState<TimelineEvent[]>(() => {
     if (!cacheKey) return markTimelineHistoryReset([]);
+    const rawSessionIdForFallback = !isIncognito && sessionId && sessionId !== cacheKey ? sessionId : undefined;
+    const seed = loadSynchronousTimelineSeed(cacheKey, rawSessionIdForFallback);
+    if (seed.length === 0) return markTimelineHistoryReset([]);
     const memCached = getCachedEvents(cacheKey);
-    if (memCached && memCached.length > 0) {
+    if (memCached && memCached === seed) {
       return getTimelineHistoryMeta(memCached) ? memCached : markTimelineHistoryReset(memCached);
     }
-    if (isIncognito) return markTimelineHistoryReset([]);
-    // Fall back to the bare sessionId snapshot for rows written before
-    // `selectedServerId` resolved on this page session — without this the
-    // first paint after a refresh shows blank even when the snapshot is
-    // present under the old key. PR-4 in .imc/discussions/e9dbc48c-dda.md.
-    const rawSessionIdForFallback = sessionId && sessionId !== cacheKey ? sessionId : undefined;
-    const persisted = loadPersistedTimelineSnapshotWithFallback(cacheKey, rawSessionIdForFallback);
-    if (persisted.length === 0) return markTimelineHistoryReset([]);
     // Keep the localStorage snapshot exactly as written. During a manual page
     // refresh this may include the latest streaming assistant.text; that partial
     // local text is preferable to a blank/lost message and is replaced by the
     // final non-streaming event as soon as history/live sync catches up.
-    return markTimelineHistoryReset(persisted);
+    return markTimelineHistoryReset(seed);
   });
   const eventsRef = useRef(events);
   eventsRef.current = events;
@@ -3482,12 +3621,34 @@ export function useTimeline(
       return;
     }
 
-    const rawSessionIdForFallback = sessionId !== cacheKey ? sessionId : undefined;
+    const rawSessionIdForFallback = !isIncognito && sessionId !== cacheKey ? sessionId : undefined;
     const seed = loadSynchronousTimelineSeed(cacheKey, rawSessionIdForFallback);
     localRestoredKeyRef.current = cacheKey;
     localRestoredIdsRef.current = new Set(seed.map((event) => event.eventId));
     if (seed.length > 0) {
       setEvents(seed);
+      setLoading(false);
+      setHistoryStatus(createBootstrapHistoryStatus({
+        canHttp: false,
+        cacheSeeded: true,
+        cacheCount: localRestoredIdsRef.current.size,
+      }));
+      return;
+    }
+
+    // Preserve rendered events across bare-sessionId -> serverId:sessionId key
+    // resolution on the same non-incognito session even if snapshot hasn't flushed,
+    // without ever carrying events across distinct serverId:* keys.
+    const resolvedFromBareKey = !isIncognito
+      && cacheKeyChanged
+      && previous.cacheKey === sessionId
+      && cacheKey !== sessionId
+      && eventsRef.current.length > 0;
+    if (resolvedFromBareKey) {
+      localRestoredIdsRef.current = new Set(eventsRef.current.map((event) => event.eventId));
+      discardPendingTimelineSnapshotPersist(sessionId);
+      eventsCache.delete(sessionId);
+      setCachedEvents(cacheKey, eventsRef.current);
       setLoading(false);
       setHistoryStatus(createBootstrapHistoryStatus({
         canHttp: false,
@@ -3860,32 +4021,10 @@ export function useTimeline(
         : verifiedStored.length < stored.length
           ? deriveLocalCursor(verifiedStored)
           : cursor;
-      if (effectiveCursor) {
-        const existingVerified = cacheKey ? verifiedCursorByCacheKey.get(cacheKey) : undefined;
-        if (!existingVerified) {
-          epochRef.current = effectiveCursor.epoch;
-          seqRef.current = effectiveCursor.seq;
-          if (cacheKey && (effectiveCursor.epoch > 0 || effectiveCursor.seq > 0)) {
-            setVerifiedCursor(cacheKey, {
-              epoch: effectiveCursor.epoch,
-              seq: effectiveCursor.seq,
-              maxTs: getTimelineHistoryMaxTs(verifiedStored),
-            });
-          }
-        } else if (existingVerified.epoch === effectiveCursor.epoch) {
-          const bumped = maxLocalCursor(existingVerified, effectiveCursor);
-          if (bumped) {
-            epochRef.current = bumped.epoch;
-            seqRef.current = bumped.seq;
-            if (cacheKey) {
-              setVerifiedCursor(cacheKey, {
-                epoch: bumped.epoch,
-                seq: bumped.seq,
-                maxTs: getTimelineHistoryMaxTs(verifiedStored),
-              });
-            }
-          }
-        }
+      const appliedCursor = applyVerifiedCursorToCache(cacheKey, verifiedStored, effectiveCursor);
+      if (appliedCursor) {
+        epochRef.current = appliedCursor.epoch;
+        seqRef.current = appliedCursor.seq;
       } else if (!cacheKey || !verifiedCursorByCacheKey.has(cacheKey)) {
         epochRef.current = 0;
         seqRef.current = 0;
@@ -7207,6 +7346,7 @@ export function useTimeline(
 
   useEffect(() => {
     return () => {
+      if (cacheKey) flushTimelineSnapshotPersist(cacheKey);
       scopeGenerationRef.current += 1;
       if (daemonWaitTimerRef.current) {
         clearTimeout(daemonWaitTimerRef.current);
@@ -7218,7 +7358,7 @@ export function useTimeline(
       reconnectRefreshInFlightRef.current = false;
       httpBackfillInFlightRef.current = createHttpBackfillCountState();
     };
-  }, [clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, sessionId]);
+  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, sessionId]);
 
   // Re-hydrate / expire cached or restored `pending: true` optimistic bubbles
   // across session switches, remounts, or page reloads so no bubble ever

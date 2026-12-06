@@ -37,12 +37,13 @@ interface MobileServerMenuItemProps {
   returnHint?: boolean;
   pushEnabled: boolean;
   sharedOut?: SharedStateSummary | null;
+  onPrewarm?: () => void;
   onClick: () => void;
   onContextMenu: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
 }
 
 export function MobileServerMenuItem({
-  server, presence, active, pinned, returnHint, pushEnabled, sharedOut, onClick, onContextMenu,
+  server, presence, active, pinned, returnHint, pushEnabled, sharedOut, onPrewarm, onClick, onContextMenu,
 }: MobileServerMenuItemProps) {
   const { t } = useTranslation();
   const { id, name, remark: rawRemark, isSharedIn } = server;
@@ -98,6 +99,9 @@ export function MobileServerMenuItem({
       aria-label={accessibleName}
       aria-current={active ? 'true' : undefined}
       title={accessibleName}
+      onPointerDown={onPrewarm}
+      onMouseEnter={onPrewarm}
+      onFocus={onPrewarm}
       onClick={onClick}
       onContextMenu={onContextMenu}
     >

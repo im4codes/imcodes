@@ -351,6 +351,8 @@ vi.mock('../src/hooks/useTimeline.js', () => ({
   requestActiveTimelineRefresh: vi.fn(),
   dispatchActiveTimelineRefresh: vi.fn(),
   requestActiveTimelineRefreshAfterUserAction: vi.fn(),
+  prewarmTimelineCacheFromDb: vi.fn().mockResolvedValue(0),
+  flushPendingTimelineSnapshotWrites: vi.fn(),
 }));
 vi.mock('../src/components/ErrorBoundary.js', () => ({
   ErrorBoundary: ({ children }: { children: unknown }) => children,
