@@ -462,11 +462,18 @@ async fn cleanup_worker_generation_and_fail_sessions(
 
     let terminals = {
         let mut core = inner.core.lock().await;
-        let terms = core.fail_all_sessions(reason);
-        let mut state = inner.fence.lock().unwrap();
-        state.active_sessions = core.active_session_ids();
-        state.revoking_cleanup = false;
-        notify_fence_if_idle(inner, &state);
+        let terms = match expected_gen {
+            Some(g) => core.fail_sessions_for_generation(g, reason),
+            None => core.fail_all_sessions(reason),
+        };
+        if expected_gen.is_none() || taken_handle.is_some() || !terms.is_empty() {
+            let mut state = inner.fence.lock().unwrap();
+            state.active_sessions = core.active_session_ids();
+            if expected_gen.is_none() {
+                state.revoking_cleanup = false;
+            }
+            notify_fence_if_idle(inner, &state);
+        }
         terms
     };
 
@@ -631,7 +638,11 @@ async fn ensure_worker_started(
                     let expected_nonce = inner_ev.worker_nonce.lock().await.clone();
                     let outcome = {
                         let mut core = inner_ev.core.lock().await;
-                        let out = core.push_inbound_line(&line, expected_nonce.as_deref());
+                        let out = core.push_inbound_line_for_generation(
+                            &line,
+                            expected_nonce.as_deref(),
+                            Some(gen_id),
+                        );
                         if let crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(ref msg) = out {
                             if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_TERMINAL) {
                                 sync_fence_active_sessions(&inner_ev, &core);
@@ -656,21 +667,12 @@ async fn ensure_worker_started(
                     }
                 }
                 WorkerEvent::Disconnected(_reason) => {
-                    let should_fail = {
-                        let wh = inner_ev.worker_handle.lock().await;
-                        match wh.as_ref() {
-                            Some(h) => h.connection_generation == gen_id,
-                            None => true,
-                        }
-                    };
-                    if should_fail {
-                        cleanup_worker_generation_and_fail_sessions(
-                            &inner_ev,
-                            Some(gen_id),
-                            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                        )
-                        .await;
-                    }
+                    cleanup_worker_generation_and_fail_sessions(
+                        &inner_ev,
+                        Some(gen_id),
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    )
+                    .await;
                     break;
                 }
             }
@@ -1413,7 +1415,10 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_desktop::{REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_MODE_STATE};
+    use crate::remote_desktop::{
+        REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_MODE_STATE,
+        REMOTE_DESKTOP_WORKER_CRASH_TYPE,
+    };
     use crate::remote_desktop::ipc::{
         frame_jsonl, read_bounded_jsonl_line, WorkerSessionHandle,
         REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
@@ -2355,6 +2360,212 @@ mod tests {
             .unwrap();
         assert_eq!(hold_term["sessionId"], "hold");
         assert_eq!(hold_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cleanup_does_not_invalidate_active_generation_fence() {
+        struct TwoGenLauncher {
+            spawn_num: AtomicUsize,
+            gen1_event_tx: StdMutex<Option<mpsc::UnboundedSender<WorkerEvent>>>,
+            gen1_closed: Arc<StdMutex<bool>>,
+            gen2_event_tx: StdMutex<Option<mpsc::UnboundedSender<WorkerEvent>>>,
+        }
+
+        impl WorkerLauncher for TwoGenLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let n = self.spawn_num.fetch_add(1, Ordering::AcqRel);
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                let closed = if n == 0 {
+                    *self.gen1_event_tx.lock().unwrap() = Some(event_tx.clone());
+                    Arc::clone(&self.gen1_closed)
+                } else {
+                    *self.gen2_event_tx.lock().unwrap() = Some(event_tx.clone());
+                    Arc::new(StdMutex::new(false))
+                };
+                let (closed_tx, closed_rx) = watch::channel(false);
+                tokio::spawn(async move {
+                    while let Some(cmd) = out_rx.recv().await {
+                        let t = cmd["type"].as_str().unwrap_or("");
+                        let msg = if t == REMOTE_DESKTOP_MSG_PREPARE {
+                            Some(json!({
+                                "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "mode": cmd["mode"],
+                                "inputEpoch": cmd["inputEpoch"],
+                                "reason": "initial"
+                            }))
+                        } else if t == REMOTE_DESKTOP_MSG_STOP {
+                            Some(json!({
+                                "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                "requestId": cmd["requestId"],
+                                "sessionId": cmd["sessionId"],
+                                "capability": cmd["capability"],
+                                "reason": "stopped_by_controller"
+                            }))
+                        } else {
+                            None
+                        };
+                        if let Some(m) = msg {
+                            let _ = event_tx.send(WorkerEvent::Line(m.to_string()));
+                        }
+                    }
+                    let _ = closed_tx.send(true);
+                });
+                Box::pin(async move {
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            out_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_gen_iso_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(TwoGenLauncher {
+            spawn_num: AtomicUsize::new(0),
+            gen1_event_tx: StdMutex::new(None),
+            gen1_closed: Arc::new(StdMutex::new(false)),
+            gen2_event_tx: StdMutex::new(None),
+        });
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Start generation 1 and activate session s_g1
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_g1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["sessionId"], "s_g1");
+
+        // Mark gen1 handle closed so a new PREPARE starts gen2 WITHOUT yet sending gen1 Disconnected/Crash.
+        *launcher.gen1_closed.lock().unwrap() = true;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_g2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["sessionId"], "s_g2");
+        assert!(bridge.is_upgrade_blocked());
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        // Also hold a revoking_cleanup flag as an independent defense check and deliver late events
+        // on generation 1 (late TERMINAL for s_g2, Crash, and Disconnected).
+        let gen1_tx = launcher.gen1_event_tx.lock().unwrap().take().unwrap();
+        let _ = gen1_tx.send(WorkerEvent::Line(
+            json!({
+                "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                "requestId": "req_1",
+                "sessionId": "s_g2",
+                "capability": sample_cap(),
+                "reason": REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+            })
+            .to_string(),
+        ));
+        let _ = gen1_tx.send(WorkerEvent::Line(
+            json!({
+                "type": REMOTE_DESKTOP_WORKER_CRASH_TYPE,
+                "ipcVersion": 1,
+                "pid": 123,
+                "exceptionCode": 1,
+                "module": "old.dll",
+                "moduleOffset": 0
+            })
+            .to_string(),
+        ));
+        let _ = gen1_tx.send(WorkerEvent::Disconnected("stale_gen1_eof".into()));
+
+        // Also invoke cleanup_worker_generation_and_fail_sessions directly for stale generation 1
+        // while generation 2's s_g2 is active.
+        cleanup_worker_generation_and_fail_sessions(
+            &bridge.inner,
+            Some(1),
+            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Generation 2's active session s_g2 and its fence MUST remain intact!
+        assert!(
+            bridge.is_upgrade_blocked(),
+            "stale gen1 cleanup/crash/disconnect must never clear active gen2 fence"
+        );
+        assert!(!bridge.try_begin_node_upgrade_commit());
+        {
+            let core = bridge.inner.core.lock().await;
+            assert!(
+                core.active_session_ids().contains("s_g2"),
+                "active gen2 session must remain tracked in core"
+            );
+        }
+
+        // Only generation 2's own STOP/TERMINAL releases s_g2 and clears the fence.
+        let mut fence_rx = bridge.upgrade_fence_watch().unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_g2",
+                "sessionId": "s_g2",
+                "capability": sample_cap()
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
         tokio::time::timeout(Duration::from_secs(2), async {
             while bridge.is_upgrade_blocked() {
                 let _ = fence_rx.changed().await;

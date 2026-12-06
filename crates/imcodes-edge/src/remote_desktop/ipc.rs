@@ -334,6 +334,15 @@ impl RemoteDesktopWorkerCore {
     }
 
     pub fn push_inbound_line(&mut self, line: &str, expected_nonce: Option<&str>) -> WorkerInboundOutcome {
+        self.push_inbound_line_for_generation(line, expected_nonce, None)
+    }
+
+    pub fn push_inbound_line_for_generation(
+        &mut self,
+        line: &str,
+        expected_nonce: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> WorkerInboundOutcome {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             return WorkerInboundOutcome::Ignore;
         };
@@ -385,6 +394,11 @@ impl RemoteDesktopWorkerCore {
         let Some(tracked) = self.sessions.get_mut(sid) else {
             return WorkerInboundOutcome::Ignore;
         };
+        if let Some(gen_id) = expected_generation {
+            if tracked.connection_generation != gen_id {
+                return WorkerInboundOutcome::Ignore;
+            }
+        }
         if !constant_time_eq(tracked.capability.as_bytes(), cap.as_bytes()) {
             return WorkerInboundOutcome::Ignore;
         }
@@ -467,6 +481,30 @@ impl RemoteDesktopWorkerCore {
                 make_terminal_message(&t.request_id, &t.session_id, &t.capability, reason, None)
             })
             .collect()
+    }
+
+    pub fn fail_sessions_for_generation(&mut self, generation: u64, reason: &str) -> Vec<Value> {
+        let matching_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|(sid, t)| (t.connection_generation == generation).then(|| sid.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(matching_ids.len());
+        for sid in matching_ids {
+            if let Some(t) = self.sessions.remove(&sid) {
+                out.push(make_terminal_message(
+                    &t.request_id,
+                    &t.session_id,
+                    &t.capability,
+                    reason,
+                    None,
+                ));
+            }
+        }
+        if self.sessions.is_empty() {
+            self.disconnect_grace_deadline = None;
+        }
+        out
     }
 }
 
