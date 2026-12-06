@@ -558,4 +558,55 @@ describe('installExternalDeepLinkListener', () => {
     expect(handled).not.toHaveBeenCalled();
     cleanup();
   });
+
+  it('does not suppress in-flight or stashed launch URL when onRawUrl returns deferred', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    const listeners: Array<(event: { url?: string | null }) => void> = [];
+    let resolveLaunch!: (val: { url: string }) => void;
+    const launchPromise = new Promise<{ url: string }>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const fakeApp: CapacitorAppDeepLinkApi = {
+      getLaunchUrl: vi.fn(() => launchPromise),
+      addListener: vi.fn(async (_event, listener) => {
+        listeners.push(listener);
+        return { remove: vi.fn() };
+      }),
+    };
+
+    const cleanup1 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url, source) => {
+        deliveries.push({ url, source });
+        return source === 'open' ? 'deferred' : true;
+      },
+    });
+    await vi.waitFor(() => expect(listeners).toHaveLength(1));
+
+    // Deferred candidate arrives while getLaunchUrl is still in flight; dispose before launch settles
+    listeners[0]!({ url: 'https://evil.example/open?action=remote-desktop-wall' });
+    cleanup1();
+
+    // Launch resolves during the StrictMode unmount gap -> must still be stashed (not suppressed!)
+    resolveLaunch({ url: 'https://app.im.codes/open?action=task-mode' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const cleanup2 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url, source) => {
+        deliveries.push({ url, source });
+        return true;
+      },
+    });
+    await vi.waitFor(() => {
+      expect(deliveries).toEqual([
+        { url: 'https://evil.example/open?action=remote-desktop-wall', source: 'open' },
+        { url: 'https://app.im.codes/open?action=task-mode', source: 'launch' },
+      ]);
+    });
+    cleanup2();
+  });
 });

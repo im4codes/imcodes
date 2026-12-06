@@ -10,6 +10,7 @@ export const PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS = 10 * 60 * 1000;
 const PENDING_EXTERNAL_DEEP_LINK_MAX_URL_LENGTH = 40 * 1024;
 
 export type ExternalDeepLinkCaptureSource = 'launch' | 'open' | 'web';
+export type ExternalDeepLinkRawHandlerResult = boolean | 'deferred' | void;
 
 export type ExternalDeepLinkIntent =
   | { kind: 'remote_desktop'; targetId: string }
@@ -53,7 +54,7 @@ export interface InstallExternalDeepLinkOptions {
   currentHref?: string | null;
   currentOrigin?: string | null;
   loadCapacitorApp?: () => Promise<CapacitorAppDeepLinkApi | null>;
-  onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => boolean | void;
+  onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => ExternalDeepLinkRawHandlerResult;
   onIntent?: (intent: ExternalDeepLinkIntent, sourceUrl: string) => void;
   onHandledWebHref?: () => void;
 }
@@ -85,7 +86,7 @@ let pendingUnconsumedLaunchUrl: string | null = null;
 let hasReceivedActiveExternalOpen = false;
 let activeNativeSubscriber: {
   disposed: boolean;
-  emit: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => boolean;
+  emit: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => boolean | 'deferred';
 } | null = null;
 const earlyAppUrlOpenUrls = new Set<string>();
 
@@ -571,17 +572,20 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
     currentOrigin: options.currentOrigin,
   };
 
-  const emitRaw = (rawUrl: string, source: ExternalDeepLinkCaptureSource): boolean => {
+  const emitRaw = (rawUrl: string, source: ExternalDeepLinkCaptureSource): boolean | 'deferred' => {
+    let rawOutcome: boolean | 'deferred' = true;
     if (options.onRawUrl) {
       const accepted = options.onRawUrl(rawUrl, source);
       if (accepted === false) return false;
+      if (accepted === 'deferred') rawOutcome = 'deferred';
     }
     if (options.onIntent) {
       const intent = parseExternalDeepLink(rawUrl, parseOptions);
       if (!intent) return false;
       options.onIntent(intent, rawUrl);
     }
-    return Boolean(options.onRawUrl || options.onIntent);
+    if (!options.onRawUrl && !options.onIntent) return false;
+    return rawOutcome;
   };
 
   const subscriber = options.isNative
@@ -619,9 +623,13 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
               if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
               const accepted = emitRaw(rawUrl, 'open');
               if (!accepted) return;
-              hasReceivedActiveExternalOpen = true;
-              if (!nativeLaunchCheckSettled) {
-                earlyAppUrlOpenUrls.add(rawUrl);
+              // Only definitively trusted/accepted warm events suppress an in-flight or stashed cold-launch URL;
+              // deferred candidates (awaiting native host hydration) must not drop a valid cold launch.
+              if (accepted !== 'deferred') {
+                hasReceivedActiveExternalOpen = true;
+                if (!nativeLaunchCheckSettled) {
+                  earlyAppUrlOpenUrls.add(rawUrl);
+                }
               }
             });
             if (disposed) {

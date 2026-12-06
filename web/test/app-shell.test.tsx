@@ -21198,4 +21198,96 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeView.unmount();
     nativeState.value = false;
   }, 20000);
+
+  it('preserves valid cold launch when native trust config and getLaunchUrl are both in flight behind an untrusted candidate, while letting a verified custom-host warm click win', async () => {
+    const capAppMod = await import('@capacitor/app');
+    const getLaunchUrlSpy = vi.mocked(capAppMod.App.getLaunchUrl);
+
+    // 1. Untrusted warm candidate arrives while BOTH getServerUrl and getLaunchUrl are still in flight:
+    //    valid cold launch MUST NOT be suppressed and MUST still dispatch once trust settles.
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://custom.selfhost.dev' }));
+    const serverUrlResolvers1: Array<(url: string) => void> = [];
+    getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+      serverUrlResolvers1.push(resolve);
+    }));
+    getAuthKeyMock.mockResolvedValue('secret-key-1');
+    getAuthKeyIdMock.mockResolvedValue('secret-key-id-1');
+    let resolveLaunch1!: (val: { url: string }) => void;
+    getLaunchUrlSpy.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveLaunch1 = resolve;
+    }));
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    const { App: App1 } = await importApp();
+    const view1 = render(<App1 />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(typeof resolveLaunch1).toBe('function'));
+    await waitFor(() => expect(serverUrlResolvers1.length).toBeGreaterThanOrEqual(1));
+
+    // Both getLaunchUrl and getServerUrl are STILL unresolved -> untrusted candidate is deferred
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://evil.example/open?action=remote-desktop-wall' });
+      }
+    });
+    // Now getLaunchUrl resolves AFTER evil.example fired, still before getServerUrl settles
+    await act(async () => {
+      resolveLaunch1({ url: 'https://app.im.codes/open?action=task-mode' });
+    });
+    // Now native config resolves to custom.selfhost.dev (so evil.example fails trust check!)
+    await act(async () => {
+      for (const resolve of serverUrlResolvers1.splice(0)) resolve('https://custom.selfhost.dev');
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+    view1.unmount();
+
+    // 2. Custom-host warm click arrives while BOTH getServerUrl and an older getLaunchUrl are in flight:
+    //    older getLaunchUrl resolving AFTER the warm tap must NOT overwrite the verified warm click.
+    vi.resetModules();
+    capacitorAppState.appUrlListeners.clear();
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://custom.selfhost.dev' }));
+    const serverUrlResolvers2: Array<(url: string) => void> = [];
+    getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+      serverUrlResolvers2.push(resolve);
+    }));
+    let resolveLaunch2!: (val: { url: string }) => void;
+    getLaunchUrlSpy.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveLaunch2 = resolve;
+    }));
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    const { App: App2 } = await importApp();
+    const view2 = render(<App2 />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(typeof resolveLaunch2).toBe('function'));
+    await waitFor(() => expect(serverUrlResolvers2.length).toBeGreaterThanOrEqual(1));
+
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://custom.selfhost.dev/open?action=remote-desktop-wall' });
+      }
+    });
+    await act(async () => {
+      resolveLaunch2({ url: 'https://app.im.codes/open?action=task-mode' });
+    });
+    await act(async () => {
+      for (const resolve of serverUrlResolvers2.splice(0)) resolve('https://custom.selfhost.dev');
+    });
+    expect(await screen.findByTestId('remote-desktop-wall')).toBeTruthy();
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+    view2.unmount();
+    nativeState.value = false;
+  }, 20000);
 });

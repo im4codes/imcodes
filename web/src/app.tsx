@@ -2258,18 +2258,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       currentHref: shouldCheckHref && !isNative() && typeof window !== 'undefined' ? window.location.href : null,
       onRawUrl: (rawUrl, source) => {
         const trustReady = !isNative() || nativeServerUrlLoadedRef.current || nativeReadyRef.current;
+        const allowedHosts: string[] = [];
+        if (typeof window !== 'undefined' && window.location.host) {
+          allowedHosts.push(window.location.host);
+        }
+        const configuredServerUrl = getApiBaseUrl() || nativeResolvedServerUrlRef.current || nativeServerUrlRef.current || authRef.current?.baseUrl;
+        if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
+        const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+
+        const strictParsed = parseExternalDeepLink(rawUrl, {
+          allowedHosts,
+          currentOrigin,
+        });
         if (trustReady) {
-          const allowedHosts: string[] = [];
-          if (typeof window !== 'undefined' && window.location.host) {
-            allowedHosts.push(window.location.host);
-          }
-          const configuredServerUrl = getApiBaseUrl() || nativeResolvedServerUrlRef.current || nativeServerUrlRef.current || authRef.current?.baseUrl;
-          if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
-          const parsed = parseExternalDeepLink(rawUrl, {
-            allowedHosts,
-            currentOrigin: typeof window !== 'undefined' ? window.location.origin : null,
-          });
-          if (!parsed) return false;
+          if (!strictParsed) return false;
         } else if (!isExternalDeepLinkRouteCandidate(rawUrl)) {
           return false;
         }
@@ -2292,10 +2294,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (source === 'web' && !isNative() && typeof window !== 'undefined') {
           persistPendingWebDeepLink(rawUrl, boundUserId, boundBaseUrl, capturedAt);
         }
-        updatePendingExternalDeepLinks(
-          trustReady ? [entry] : [...pendingExternalDeepLinksRef.current.slice(-7), entry],
-        );
-        return true;
+
+        const existing = pendingExternalDeepLinksRef.current;
+        if (source === 'launch') {
+          // Cold launch stays lower priority than any newer warm `'open'` event buffered before trust or launch settles.
+          const existingOpens = trustReady
+            ? existing.filter((candidate) => (
+                candidate.source === 'open'
+                && parseExternalDeepLink(candidate.rawUrl, { allowedHosts, currentOrigin }) !== null
+              ))
+            : existing.filter((candidate) => candidate.source === 'open');
+          updatePendingExternalDeepLinks([entry, ...existingOpens.slice(-7)]);
+          return trustReady || strictParsed !== null ? true : 'deferred';
+        }
+
+        if (trustReady || strictParsed) {
+          updatePendingExternalDeepLinks([entry]);
+          return true;
+        }
+
+        // Host trust depends on pending `getServerUrl()`: keep `'deferred'` so invalid candidates cannot suppress launch.
+        updatePendingExternalDeepLinks([...existing.slice(-7), entry]);
+        return 'deferred';
       },
       onHandledWebHref: () => {
         if (typeof window !== 'undefined' && window.history?.replaceState) {
