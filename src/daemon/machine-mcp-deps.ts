@@ -25,6 +25,7 @@ import {
   execRemote as clientExecRemote,
   listMachines as clientListMachines,
   MachineControlPlaneError,
+  type AuthorityDenialClassification,
 } from './machine-exec-client.js';
 import { computerUseCall as clientComputerUseCall } from './computer-use-client.js';
 import { fetchFileFromMachine as clientFetchFileFromMachine, sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
@@ -251,12 +252,16 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     reason: PortForwardErrorCode | string;
     error: string;
     authorityInvalidated?: boolean;
+    httpStatus?: number;
+    authorityClassification?: AuthorityDenialClassification;
   }) => {
-    const classification = res.authorityInvalidated || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
-      ? 'confirmed_turn_invalidation'
-      : res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH
-        ? 'possible_turn_invalidation'
-        : 'none';
+    const classification: AuthorityDenialClassification = res.authorityClassification ?? (
+      res.authorityInvalidated || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
+        ? 'confirmed_turn_invalidation'
+        : res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH
+          ? 'possible_turn_invalidation'
+          : 'none'
+    );
     const baseError = `[${res.reason}] ${res.error}`;
     return {
       ok: false as const,

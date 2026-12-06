@@ -332,6 +332,14 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
     }).catch((e) => e as MachineControlPlaneError);
     expect(sharedHostErr.message).toBe('machines API returned http_403 (shared_host_daemon_authority_required)');
     expect(sharedHostErr.message).not.toContain('Server restart');
+
+    const privateBlockedErr = await listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'private_device_blocked_for_host' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(privateBlockedErr.details?.serverReason).toBe('private_device_blocked_for_host');
+    expect(privateBlockedErr.message).toBe('machines API returned http_403 (private_device_blocked_for_host)');
+    expect(privateBlockedErr.message).not.toContain('Server restart');
   });
 
   it('propagates AUTHORITY_DENIAL_HEADER on execRemote without disturbing generic scoped_auth or unknown-envelope fail-closed dispatch uncertainty', async () => {
@@ -371,5 +379,42 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       fetchImpl: raw(403, JSON.stringify({ error: 'upstream secret error' })),
     });
     expect(indeterminate.outcome).toBe('dispatched_no_result');
+    expect(indeterminate.diagnostic).toMatch(/HTTP 403.*possible transient interruption.*verify remote state before repeating/);
+    expect(indeterminate.diagnostic).not.toContain('upstream secret error');
+    expect(indeterminate.diagnostic).not.toContain('NOT a permanent permission block');
+
+    const nonJson403 = await execRemote({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'src',
+      sourceToken: 'tok',
+      targetServerId: 'tgt',
+      command: 'pwd',
+      fetchImpl: raw(403, 'Forbidden'),
+    });
+    expect(nonJson403.outcome).toBe('dispatched_no_result');
+    expect(nonJson403.diagnostic).toMatch(/HTTP 403.*possible transient interruption.*verify remote state before repeating/);
+
+    const explicitPolicy403 = await execRemote({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'src',
+      sourceToken: 'tok',
+      targetServerId: 'tgt',
+      command: 'pwd',
+      fetchImpl: raw(403, JSON.stringify({ error: 'private_device_blocked_for_host', reason: 'private_device_blocked_for_host' })),
+    });
+    expect(explicitPolicy403.outcome).toBe('dispatched_no_result');
+    expect(explicitPolicy403.diagnostic).toContain('private_device_blocked_for_host');
+    expect(explicitPolicy403.diagnostic).toContain('verify remote state before repeating');
+    expect(explicitPolicy403.diagnostic).not.toContain('Server restart');
+
+    const badGateway = await execRemote({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'src',
+      sourceToken: 'tok',
+      targetServerId: 'tgt',
+      command: 'pwd',
+      fetchImpl: raw(502, 'Bad Gateway'),
+    });
+    expect(badGateway).toEqual({ outcome: 'dispatched_no_result' });
   });
 });

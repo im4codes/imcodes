@@ -45,6 +45,8 @@ import {
   TURN_AUTHORITY_INVALIDATED_REASON,
   TURN_AUTHORITY_TOKEN_PREFIX,
 } from '../../shared/shared-machine-authority.js';
+import { MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
+import { PORT_FORWARD_ERRORS } from '../../shared/port-forward.js';
 
 export interface ExecRemoteOptions {
   serverUrl: string;
@@ -64,6 +66,7 @@ export interface ExecRemoteResult {
   outcome: RemoteExecOutcome;
   reason?: MachineExecHttpReason;
   authorityInvalidated?: boolean;
+  diagnostic?: string;
   ok?: boolean;
   exitCode?: number | null;
   stdout?: string;
@@ -102,9 +105,12 @@ const MAX_ERROR_BODY_BYTES = 16_384;
 const SAFE_DIAGNOSTIC_TEXT_MAX_CHARS = 160;
 
 const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
+  ...Object.values(MACHINE_DENIAL_REASON),
+  ...Object.values(PORT_FORWARD_ERRORS),
   TURN_AUTHORITY_INVALIDATED_REASON,
   PERMISSION_DENIED_REASON,
   SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+  'daemon_token_route_not_allowed',
   'scoped_auth',
   'target_forbidden',
   'exec_disabled',
@@ -125,15 +131,6 @@ const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
   'handle_expired',
   'sensitive_path_forbidden',
   'request_id_conflict',
-  'node_not_found',
-  'node_ambiguous',
-  'node_offline',
-  'listen_port_in_use',
-  'tunnel_limit_exceeded',
-  'target_unsupported',
-  'p2p_failed',
-  'timeout',
-  'tunnel_not_found',
   'internal_error',
   'relay_denied',
   'file_too_large',
@@ -203,11 +200,14 @@ export async function parseControlPlaneHttpError(res: Response): Promise<Control
   }
 }
 
-export function classifyAuthorityDenial(err: MachineControlPlaneError): AuthorityDenialClassification {
-  const serverReason = err.details?.serverReason;
-  const serverError = err.details?.serverError;
+export function classifyAuthorityDetails(
+  details?: ControlPlaneHttpErrorDetails,
+  message?: string,
+): AuthorityDenialClassification {
+  const serverReason = details?.serverReason;
+  const serverError = details?.serverError;
   if (
-    err.details?.authorityInvalidatedHeader === true
+    details?.authorityInvalidatedHeader === true
     || serverReason === TURN_AUTHORITY_INVALIDATED_REASON
     || serverError === TURN_AUTHORITY_INVALIDATED_REASON
   ) {
@@ -220,10 +220,35 @@ export function classifyAuthorityDenial(err: MachineControlPlaneError): Authorit
   if (explicitOtherReason) {
     return 'none';
   }
-  if (err.details?.status === 403 || /\bhttp_403\b/.test(err.message)) {
+  if (details?.status === 403 || (message ? /\bhttp_403\b/.test(message) : false)) {
     return 'possible_turn_invalidation';
   }
   return 'none';
+}
+
+export function classifyAuthorityDenial(err: MachineControlPlaneError): AuthorityDenialClassification {
+  return classifyAuthorityDetails(err.details, err.message);
+}
+
+/**
+ * Build a safe, bounded post-dispatch diagnostic for non-envelope HTTP 403 responses
+ * (for example legacy Servers or proxies rejecting before emitting a structured envelope),
+ * preserving `dispatched_no_result` uncertainty while surfacing turn-invalidation vs policy codes.
+ */
+export function buildNonEnvelopeHttp403Diagnostic(
+  res: Pick<Response, 'status' | 'headers'>,
+  parsedJson: unknown,
+): string | undefined {
+  if (res.status !== 403) return undefined;
+  const headerInvalidated = res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+  const details = extractHttpErrorDetailsFromObject(parsedJson, 403, headerInvalidated);
+  const classification = classifyAuthorityDetails(details);
+  const code = details.serverReason ?? details.serverError;
+  const prefix = code ? `HTTP 403 (${code})` : 'HTTP 403';
+  if (classification !== 'none') {
+    return formatTurnAuthorityInvalidationMessage(prefix, { classification, postDispatch: true });
+  }
+  return `${prefix}; dispatch outcome is indeterminate — verify remote state before repeating`;
 }
 
 export function isTurnAuthorityInvalidationError(err: MachineControlPlaneError): boolean {
@@ -403,16 +428,22 @@ export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteRes
     // Transport failed AFTER the request may have been sent → indeterminate.
     return { outcome: 'dispatched_no_result' };
   }
+  const indeterminateFrom403 = (parsedBody?: unknown): ExecRemoteResult => {
+    const diagnostic = buildNonEnvelopeHttp403Diagnostic(res, parsedBody);
+    return diagnostic
+      ? { outcome: 'dispatched_no_result', diagnostic }
+      : { outcome: 'dispatched_no_result' };
+  };
   const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
   if (contentType.includes(MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE)) {
-    return await readExecStream(res, opts.onOutput) ?? { outcome: 'dispatched_no_result' };
+    return await readExecStream(res, opts.onOutput) ?? indeterminateFrom403();
   }
   const text = await readBoundedText(res, MACHINE_EXEC_HTTP_RESPONSE_MAX_BYTES);
-  if (text === null) return { outcome: 'dispatched_no_result' };
+  if (text === null) return indeterminateFrom403();
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return { outcome: 'dispatched_no_result' }; }
+  try { parsed = JSON.parse(text); } catch { return indeterminateFrom403(); }
   const decoded = decodeMachineExecHttpEnvelope(parsed);
-  if (!decoded.ok) return { outcome: 'dispatched_no_result' };
+  if (!decoded.ok) return indeterminateFrom403(parsed);
   const result = resultFromEnvelope(decoded.value);
   if (
     result.outcome === 'not_dispatched'

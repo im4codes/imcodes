@@ -12,6 +12,7 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../shared/shared-machine-authority.js';
+import { buildNonEnvelopeHttp403Diagnostic } from './machine-exec-client.js';
 
 export interface ComputerUseRemoteOptions {
   serverUrl: string;
@@ -32,6 +33,7 @@ export interface ComputerUseRemoteResult {
   result?: ComputerUseResult;
   reason?: ComputerUseHttpReason;
   authorityInvalidated?: boolean;
+  diagnostic?: string;
   error?: string;
 }
 
@@ -85,12 +87,18 @@ export async function computerUseCall(opts: ComputerUseRemoteOptions): Promise<C
   } catch {
     return { outcome: 'dispatched_no_result' };
   }
+  const indeterminateFrom403 = (parsedBody?: unknown): ComputerUseRemoteResult => {
+    const diagnostic = buildNonEnvelopeHttp403Diagnostic(res, parsedBody);
+    return diagnostic
+      ? { outcome: 'dispatched_no_result', diagnostic }
+      : { outcome: 'dispatched_no_result' };
+  };
   const text = await readBoundedText(res, COMPUTER_USE_HTTP_RESPONSE_MAX_BYTES);
-  if (text === null) return { outcome: 'dispatched_no_result' };
+  if (text === null) return indeterminateFrom403();
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return { outcome: 'dispatched_no_result' }; }
+  try { parsed = JSON.parse(text); } catch { return indeterminateFrom403(); }
   const decoded = decodeComputerUseHttpEnvelope(parsed);
-  if (!decoded.ok) return { outcome: 'dispatched_no_result' };
+  if (!decoded.ok) return indeterminateFrom403(parsed);
   return {
     outcome: decoded.value.outcome,
     ...(decoded.value.result ? { result: decoded.value.result } : {}),

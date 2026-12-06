@@ -13,7 +13,13 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../shared/shared-machine-authority.js';
-import { allowlistedControlPlaneCode, readBoundedText, sanitizeDiagnosticText } from './machine-exec-client.js';
+import {
+  classifyAuthorityDetails,
+  extractHttpErrorDetailsFromObject,
+  readBoundedText,
+  sanitizeDiagnosticText,
+  type AuthorityDenialClassification,
+} from './machine-exec-client.js';
 
 export interface PortForwardClientAuth {
   serverUrl: string;
@@ -37,7 +43,14 @@ export interface OpenPortForwardOptions extends PortForwardClientAuth {
 
 export type OpenPortForwardResponse =
   | { ok: true; tunnel: PortForwardTunnelSummary }
-  | { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean };
+  | {
+      ok: false;
+      reason: PortForwardErrorCode;
+      error: string;
+      authorityInvalidated?: boolean;
+      httpStatus?: number;
+      authorityClassification?: AuthorityDenialClassification;
+    };
 
 export interface ListPortForwardsOptions extends PortForwardClientAuth {
   node?: string;
@@ -45,7 +58,14 @@ export interface ListPortForwardsOptions extends PortForwardClientAuth {
 
 export type ListPortForwardsResponse =
   | { ok: true; tunnels: PortForwardTunnelSummary[] }
-  | { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean };
+  | {
+      ok: false;
+      reason: PortForwardErrorCode;
+      error: string;
+      authorityInvalidated?: boolean;
+      httpStatus?: number;
+      authorityClassification?: AuthorityDenialClassification;
+    };
 
 export interface ClosePortForwardOptions extends PortForwardClientAuth {
   tunnelId?: string;
@@ -55,7 +75,14 @@ export interface ClosePortForwardOptions extends PortForwardClientAuth {
 
 export type ClosePortForwardResponse =
   | { ok: true; closedCount: number; closedTunnelIds: string[] }
-  | { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean };
+  | {
+      ok: false;
+      reason: PortForwardErrorCode;
+      error: string;
+      authorityInvalidated?: boolean;
+      httpStatus?: number;
+      authorityClassification?: AuthorityDenialClassification;
+    };
 
 function headersFor(opts: PortForwardClientAuth, withJson = false): Record<string, string> {
   return {
@@ -93,14 +120,22 @@ function errorFromPayload(
   payload: Record<string, unknown> | null,
   res: Response,
   fallbackMessage: string,
-): { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean } {
+): {
+  ok: false;
+  reason: PortForwardErrorCode;
+  error: string;
+  authorityInvalidated?: boolean;
+  httpStatus: number;
+  authorityClassification: AuthorityDenialClassification;
+} {
   const status = res.status;
   const headerInvalidated = res.headers.get(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+  const details = extractHttpErrorDetailsFromObject(payload, status, headerInvalidated);
   const rawReason = typeof payload?.reason === 'string' ? payload.reason.trim() : undefined;
-  const rawError = typeof payload?.error === 'string' ? payload.error.trim() : undefined;
   const explicitInvalidation = headerInvalidated
-    || rawReason === TURN_AUTHORITY_INVALIDATED_REASON
-    || rawError === TURN_AUTHORITY_INVALIDATED_REASON;
+    || details.serverReason === TURN_AUTHORITY_INVALIDATED_REASON
+    || details.serverError === TURN_AUTHORITY_INVALIDATED_REASON;
+  const authorityClassification = classifyAuthorityDetails(details);
 
   const reason: PortForwardErrorCode = rawReason && PORT_FORWARD_ERROR_SET.has(rawReason)
     ? rawReason as PortForwardErrorCode
@@ -112,11 +147,9 @@ function errorFromPayload(
           ? PORT_FORWARD_ERRORS.RATE_LIMITED
           : PORT_FORWARD_ERRORS.INTERNAL_ERROR;
 
-  const safeErrorCode = allowlistedControlPlaneCode(rawError);
-  const safeReasonCode = allowlistedControlPlaneCode(rawReason);
   const diagnosticCode = explicitInvalidation
     ? TURN_AUTHORITY_INVALIDATED_REASON
-    : (safeErrorCode ?? safeReasonCode);
+    : (details.serverReason ?? details.serverError);
   const error = diagnosticCode
     ? `${fallbackMessage}: ${diagnosticCode} (HTTP ${status})`
     : `${fallbackMessage} (HTTP ${status})`;
@@ -124,6 +157,8 @@ function errorFromPayload(
     ok: false,
     reason,
     error,
+    httpStatus: status,
+    authorityClassification,
     ...(explicitInvalidation ? { authorityInvalidated: true } : {}),
   };
 }

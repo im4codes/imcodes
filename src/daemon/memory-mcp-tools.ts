@@ -578,6 +578,7 @@ export interface MachineExecToolResult {
   timedOut?: boolean;
   truncated?: boolean;
   durationMs?: number;
+  diagnostic?: string;
   error?: string;
   /** Set when the target is unusable — surfaced as a typed shared MCP error reason. */
   reason?: MCPErrorReason;
@@ -586,6 +587,7 @@ export interface MachineExecToolResult {
 export interface ComputerUseToolResult {
   outcome: ComputerUseOutcome;
   result?: ComputerUseResult;
+  diagnostic?: string;
   reason?: MCPErrorReason;
   error?: string;
 }
@@ -671,7 +673,7 @@ interface MachineExecTerminalFields {
 }
 
 export type MachineExecToolSuccess = Record<string, unknown> & (
-  | { status: 'ok'; outcome: 'not_dispatched' | 'dispatched_no_result' }
+  | { status: 'ok'; outcome: 'not_dispatched' | 'dispatched_no_result'; diagnostic?: string }
   | ({ status: 'ok'; outcome: 'completed'; ok: true; exitCode: number; timedOut: false } & MachineExecTerminalFields)
   | ({ status: 'ok'; outcome: 'node_timeout'; ok: false; exitCode: null; timedOut: true; error: string } & MachineExecTerminalFields)
   | ({ status: 'ok'; outcome: 'spawn_error'; ok: false; exitCode: null; timedOut: false; error: string } & MachineExecTerminalFields)
@@ -715,7 +717,7 @@ const machineExecDependencyResultSchema = z.discriminatedUnion('outcome', [
     reason: mcpReasonSchema.optional(),
     error: boundedUtf8String(REMOTE_EXEC_MAX_ERROR_BYTES).optional(),
   }),
-  z.strictObject({ outcome: z.literal('dispatched_no_result') }),
+  z.strictObject({ outcome: z.literal('dispatched_no_result'), diagnostic: boundedUtf8String(REMOTE_EXEC_MAX_ERROR_BYTES).optional() }),
   z.strictObject({
     ...machineExecDependencyTerminalBase,
     outcome: z.literal('completed'),
@@ -766,7 +768,7 @@ const computerUseResultSchema = z.strictObject({
 
 const computerUseDependencyResultSchema = z.discriminatedUnion('outcome', [
   z.strictObject({ outcome: z.literal('not_dispatched'), reason: mcpReasonSchema.optional(), error: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional() }),
-  z.strictObject({ outcome: z.literal('dispatched_no_result') }),
+  z.strictObject({ outcome: z.literal('dispatched_no_result'), diagnostic: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional() }),
   z.strictObject({ outcome: z.literal('completed'), result: computerUseResultSchema }),
   z.strictObject({ outcome: z.literal('tool_error'), result: computerUseResultSchema }),
 ]);
@@ -6070,9 +6072,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (!parsedResult.success) return { status: 'ok', outcome: 'dispatched_no_result' };
       const result = parsedResult.data;
       if (result.outcome === 'not_dispatched' && result.reason) return error(result.reason, result.error);
-      return result.outcome === 'not_dispatched' || result.outcome === 'dispatched_no_result'
+      return result.outcome === 'not_dispatched'
         ? { status: 'ok', outcome: result.outcome }
-        : { status: 'ok', outcome: result.outcome, result: result.result };
+        : result.outcome === 'dispatched_no_result'
+          ? { status: 'ok', outcome: result.outcome, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) }
+          : { status: 'ok', outcome: result.outcome, result: result.result };
     },
     [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: async (input, context) => {
       if (!deps.cloudDocsDeps?.runCli) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'cloud docs tool is not available on this node');
@@ -6838,13 +6842,20 @@ const machineExecToolOutputRuntimeSchema = z.strictObject({
   timedOut: z.boolean().optional(),
   truncated: z.boolean().optional(),
   durationMs: z.number().int().safe().nonnegative().optional(),
+  diagnostic: boundedUtf8String(REMOTE_EXEC_MAX_ERROR_BYTES).optional(),
   error: boundedUtf8String(REMOTE_EXEC_MAX_ERROR_BYTES).optional(),
 }).superRefine((result, ctx) => {
   const fields = ['ok', 'exitCode', 'stdout', 'stderr', 'timedOut', 'truncated', 'durationMs'] as const;
   const hasAny = fields.some((field) => result[field] !== undefined) || result.error !== undefined;
   if (result.outcome === 'not_dispatched' || result.outcome === 'dispatched_no_result') {
     if (hasAny) ctx.addIssue({ code: 'custom', message: `${result.outcome} forbids command result fields` });
+    if (result.outcome === 'not_dispatched' && result.diagnostic !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'not_dispatched forbids diagnostic' });
+    }
     return;
+  }
+  if (result.diagnostic !== undefined) {
+    ctx.addIssue({ code: 'custom', message: `${result.outcome} forbids diagnostic` });
   }
   if (!fields.every((field) => result[field] !== undefined)) {
     ctx.addIssue({ code: 'custom', message: `${result.outcome} requires every command result field` });
@@ -6896,9 +6907,13 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     status: z.literal('ok'),
     outcome: z.enum(COMPUTER_USE_OUTCOMES),
     result: computerUseResultSchema.optional(),
+    diagnostic: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional(),
   }).superRefine((value, ctx) => {
     if ((value.outcome === 'completed' || value.outcome === 'tool_error') !== (value.result !== undefined)) {
       ctx.addIssue({ code: 'custom', message: 'computer_use_call outcome/result mismatch' });
+    }
+    if (value.diagnostic !== undefined && value.outcome !== 'dispatched_no_result') {
+      ctx.addIssue({ code: 'custom', message: `${value.outcome} forbids diagnostic` });
     }
   }),
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: z.strictObject({

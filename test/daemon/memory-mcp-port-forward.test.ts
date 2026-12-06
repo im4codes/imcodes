@@ -192,7 +192,10 @@ describe('port forwarding MCP tools & discovery', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'scoped_auth', error: 'turn_authority_invalidated' }), {
         status: 403,
         headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
-      }));
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'private_device_blocked_for_host', error: 'private_device_blocked_for_host' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'target_forbidden', error: 'not owner' }), { status: 403 }));
 
     const deps = createDaemonMachineToolDeps({
       loadCredential: async () => ({ serverUrl: 'https://example.invalid', serverId: 'srv_full_1', token: 'tok_secret' }),
@@ -241,6 +244,44 @@ describe('port forwarding MCP tools & discovery', () => {
         reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
         message: expect.stringMatching(/turn_authority_invalidated.*NOT a controlled-node outage or permanent permission block/),
       });
+
+      const bare403 = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
+        arguments: { targetNode: '1234567890', targetPort: 8080 },
+      });
+      expect(bare403.isError).toBe(true);
+      const bare403Payload = mcpToolPayload(bare403);
+      expect(bare403Payload).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+        message: expect.stringMatching(/target_forbidden.*HTTP 403.*possible transient interruption.*Server restart/),
+      });
+      expect(String(bare403Payload.message)).not.toContain('NOT a permanent permission block');
+
+      const privateBlocked = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
+        arguments: { targetNode: '1234567890', targetPort: 8080 },
+      });
+      expect(privateBlocked.isError).toBe(true);
+      const privateBlockedPayload = mcpToolPayload(privateBlocked);
+      expect(privateBlockedPayload).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+        message: expect.stringContaining('private_device_blocked_for_host'),
+      });
+      expect(String(privateBlockedPayload.message)).not.toContain('Server restart');
+
+      const explicitTargetForbidden = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
+        arguments: { targetNode: '1234567890', targetPort: 8080 },
+      });
+      expect(explicitTargetForbidden.isError).toBe(true);
+      const explicitPayload = mcpToolPayload(explicitTargetForbidden);
+      expect(explicitPayload).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      });
+      expect(String(explicitPayload.message)).not.toContain('Server restart');
 
       const missingCloseArgs = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,

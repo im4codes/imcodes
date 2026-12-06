@@ -1512,6 +1512,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       timedOut: booleanSchema('True on node_timeout.'),
       truncated: booleanSchema('True when output capped.'),
       durationMs: numberSchema('Duration in ms.', { minimum: 0 }),
+      diagnostic: stringSchema('Optional control-plane/403 diagnostic when dispatched_no_result.'),
       error: stringSchema('Detail on node_timeout/spawn_error.', { minLength: 1 }),
     }, ['status', 'outcome']),
   },
@@ -1574,6 +1575,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       status: stringSchema('ok.', { enum: ['ok'] }),
       outcome: stringSchema(`Outcome (${COMPUTER_USE_OUTCOMES.join(' | ')}).`, { enum: [...COMPUTER_USE_OUTCOMES] }),
       result: { type: 'object', description: 'Method result payload.', additionalProperties: true },
+      diagnostic: stringSchema('Optional control-plane/403 diagnostic when dispatched_no_result.'),
     }, ['status', 'outcome']),
   },
   [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: {

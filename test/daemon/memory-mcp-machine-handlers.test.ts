@@ -2,8 +2,15 @@ import { describe, it, expect, vi } from 'vitest';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
-import { createMemoryMcpToolHandlers, type MachineToolDeps } from '../../src/daemon/memory-mcp-tools.js';
-import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import { createMemoryMcpToolHandlers, registerMemoryMcpTools, type MachineToolDeps } from '../../src/daemon/memory-mcp-tools.js';
+import { execRemote as clientExecRemote, MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import { computerUseCall as clientComputerUseCall } from '../../src/daemon/computer-use-client.js';
+import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
+import { CONTROLLED_NODE_ID_MIN } from '../../shared/controlled-node-identity.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 
 function caller(): McpRuntimeCaller {
@@ -224,5 +231,82 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
       reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
       message: 'machines API returned http_503',
     });
+  });
+
+  it('preserves conditional and explicit 403 diagnostics through indeterminate exec_remote and computer_use_call MCP schemas', async () => {
+    const mockList = async () => [{
+      serverId: 'srv-1',
+      nodeId: CONTROLLED_NODE_ID_MIN,
+      name: CONTROLLED_NODE_ID_MIN,
+      refName: 'win-1',
+      displayName: 'Win 1',
+      online: true,
+      execEnabled: true,
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }];
+    let fetchStep = 0;
+    const mockFetch = vi.fn<typeof fetch>(async () => {
+      fetchStep++;
+      if (fetchStep === 1 || fetchStep === 2) {
+        return new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 });
+      }
+      return new Response(JSON.stringify({
+        error: 'private_device_blocked_for_host',
+        reason: 'private_device_blocked_for_host',
+      }), { status: 403 });
+    });
+
+    const machineDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://relay.example', serverId: 'full-1', token: 'tok' }),
+      listMachines: mockList,
+      execRemote: (opts) => clientExecRemote({ ...opts, fetchImpl: mockFetch }),
+      computerUseCall: (opts) => clientComputerUseCall({ ...opts, fetchImpl: mockFetch }),
+    });
+
+    const server = new McpServer({ name: 'test', version: '1' });
+    registerMemoryMcpTools(server, caller(), { machineDeps });
+    const client = new Client({ name: 'test-client', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(a), server.connect(b)]);
+    try {
+      const execBare403 = await client.callTool({
+        name: execRemote,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN, command: 'whoami' },
+      });
+      expect(execBare403.isError).not.toBe(true);
+      expect(execBare403.structuredContent).toMatchObject({
+        status: 'ok',
+        outcome: 'dispatched_no_result',
+        diagnostic: expect.stringMatching(/HTTP 403.*possible transient interruption.*verify remote state before repeating/),
+      });
+      expect(String((execBare403.structuredContent as { diagnostic?: string }).diagnostic)).not.toContain('NOT a permanent permission block');
+
+      const cuBare403 = await client.callTool({
+        name: computerUseCall,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' },
+      });
+      expect(cuBare403.isError).not.toBe(true);
+      expect(cuBare403.structuredContent).toMatchObject({
+        status: 'ok',
+        outcome: 'dispatched_no_result',
+        diagnostic: expect.stringMatching(/HTTP 403.*possible transient interruption.*verify remote state before repeating/),
+      });
+      expect(String((cuBare403.structuredContent as { diagnostic?: string }).diagnostic)).not.toContain('NOT a permanent permission block');
+
+      const execBlocked = await client.callTool({
+        name: execRemote,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN, command: 'whoami' },
+      });
+      expect(execBlocked.isError).not.toBe(true);
+      expect(execBlocked.structuredContent).toMatchObject({
+        status: 'ok',
+        outcome: 'dispatched_no_result',
+        diagnostic: expect.stringContaining('private_device_blocked_for_host'),
+      });
+      expect(String((execBlocked.structuredContent as { diagnostic?: string }).diagnostic)).not.toContain('Server restart');
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
