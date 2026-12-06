@@ -2837,8 +2837,24 @@ mod tests {
         .await;
         let up_err = rx.recv().await.unwrap();
         assert_eq!(up_err["type"], "file.upload_error");
-        assert_eq!(up_err["error"], "unsupported_platform");
+        assert_eq!(up_err["message"], "unsupported_platform");
+        assert_eq!(up_err["code"], "unsupported_platform");
         assert!(!state.cfg.upload_root_dir().exists());
+
+        handle_file_message(
+            state.clone(),
+            json!({
+                "type": "file.download",
+                "downloadId": "r-dl",
+                "attachmentId": "att-1"
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let dl_err = rx.recv().await.unwrap();
+        assert_eq!(dl_err["type"], "file.download_error");
+        assert_eq!(dl_err["message"], "unsupported_platform");
 
         let _ = fs::remove_dir_all(&dir);
     }

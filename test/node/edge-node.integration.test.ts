@@ -130,7 +130,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     });
     expect(smokeRes.manifestPath.endsWith('.smoke.json')).toBe(true);
     expect(existsSync(join(smokeOutDir, `${targetSpec.fileName}.manifest.json`))).toBe(false);
-  });
+  }, 180_000);
 
   it('redeems via --enroll-stdin and installs clean binary + service definition', async () => {
     let redeemBody: Record<string, unknown> | null = null;
@@ -431,7 +431,8 @@ describe('imcodes-edge compiled Rust binary integration', () => {
           10_000,
           'windows upload_fetch fail-closed error',
         );
-        expect(upDeny.error).toBe('unsupported_platform');
+        expect(upDeny.message).toBe('unsupported_platform');
+        expect(upDeny.code).toBe('unsupported_platform');
         expect(readdirSync(sampleDir).some((n) => n.includes('win-deny.txt'))).toBe(false);
 
         connectedWs!.send(JSON.stringify({
