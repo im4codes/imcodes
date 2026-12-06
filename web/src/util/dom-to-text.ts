@@ -339,6 +339,20 @@ export function domNodeToPlainText(node: Node): string {
   return normalize(joinCopyParts(out));
 }
 
+function selectionIntersectsCopyableContent(originalRange: Range, el: Element): boolean {
+  const elRange = el.ownerDocument.createRange();
+  elRange.selectNodeContents(el);
+  const clipped = originalRange.cloneRange();
+  if (clipped.compareBoundaryPoints(Range.START_TO_START, elRange) < 0) {
+    clipped.setStart(elRange.startContainer, elRange.startOffset);
+  }
+  if (clipped.compareBoundaryPoints(Range.END_TO_END, elRange) > 0) {
+    clipped.setEnd(elRange.endContainer, elRange.endOffset);
+  }
+  if (clipped.collapsed) return false;
+  return hasCopyableSubtreeContent(clipped.cloneContents());
+}
+
 /**
  * Convert the active selection into plain text using the same rules as
  * `domNodeToPlainText`. Returns an empty string if the selection is empty
@@ -346,32 +360,32 @@ export function domNodeToPlainText(node: Node): string {
  */
 export function selectionToPlainText(sel: Selection | null): string {
   if (!sel || sel.isCollapsed || !sel.rangeCount) return '';
-  const range = sel.getRangeAt(0).cloneRange();
+  const originalRange = sel.getRangeAt(0);
+  const range = originalRange.cloneRange();
   // cloneContents omits ancestors of the boundary text nodes, including a
   // reference whose label alone was selected and chrome whose class hides it.
   const boundary = (node: Node) => (
     node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
   )?.closest(SELECTION_BOUNDARY);
-  const start = boundary(range.startContainer);
-  const end = boundary(range.endContainer);
-  const startAtTextEnd = (
-    range.startContainer.nodeType === Node.TEXT_NODE
-    && range.startOffset >= (range.startContainer.textContent?.length ?? 0)
-  );
-  const endAtTextStart = (
-    range.endContainer.nodeType === Node.TEXT_NODE
-    && range.endOffset === 0
-  );
+  const start = boundary(originalRange.startContainer);
+  const end = boundary(originalRange.endContainer);
+  if (start && end && start === end && !hasIgnoredClass(start) && !selectionIntersectsCopyableContent(originalRange, start)) {
+    return '';
+  }
   if (start?.parentNode) {
-    if (startAtTextEnd && !start.contains(range.endContainer)) {
-      range.setStartAfter(start);
+    if (!hasIgnoredClass(start) && !selectionIntersectsCopyableContent(originalRange, start)) {
+      if (!start.contains(originalRange.endContainer)) {
+        range.setStartAfter(start);
+      }
     } else {
       range.setStartBefore(start);
     }
   }
   if (end?.parentNode) {
-    if (endAtTextStart && !end.contains(range.startContainer)) {
-      range.setEndBefore(end);
+    if (!hasIgnoredClass(end) && !selectionIntersectsCopyableContent(originalRange, end)) {
+      if (!end.contains(originalRange.startContainer)) {
+        range.setEndBefore(end);
+      }
     } else {
       range.setEndAfter(end);
     }

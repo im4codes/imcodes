@@ -415,4 +415,78 @@ describe('domNodeToPlainText', () => {
     expect(readChatClipboardText(ignoredOnlyHtml, 'Collapse')).toBe('');
     expect(readChatClipboardText('<p>Plain non-chat paragraph</p>', 'Plain non-chat paragraph')).toBeNull();
   });
+
+  it('preserves multi-text-node compact path badge references when selection intersects remaining content nodes, while excluding truly unselected zero-length badge edges', () => {
+    const el = makeEl(
+      '<p>before <span class="chat-path-actions chat-path-actions-badge">' +
+        '<span class="chat-path-badge-content" data-copy-text="#1:(/repo/report.html)">' +
+          '<span class="chat-path-badge-index">#1</span>' +
+          '<span class="chat-path-link">report.html</span>' +
+        '</span>' +
+        '<button class="chat-dl-btn" data-copy-ignore="true">⬇</button>' +
+        '<button class="chat-dl-btn chat-html-preview-btn" data-copy-ignore="true">👁</button>' +
+      '</span> after</p>',
+    );
+    document.body.appendChild(el);
+    const selection = window.getSelection()!;
+    try {
+      const p = el.querySelector('p')!;
+      const beforeText = p.firstChild!;
+      const afterText = p.lastChild!;
+      const indexText = el.querySelector('.chat-path-badge-index')!.firstChild!;
+      const pathText = el.querySelector('.chat-path-link')!.firstChild!;
+
+      // End of first text node (#1) -> trailing text still selects report.html
+      const r1 = document.createRange();
+      r1.setStart(indexText, indexText.textContent!.length);
+      r1.setEnd(afterText, afterText.textContent!.length);
+      selection.removeAllRanges();
+      selection.addRange(r1);
+      expect(selectionToPlainText(selection)).toBe('#1:(/repo/report.html) after');
+
+      // Leading text -> start (offset 0) of second text node (report.html) still selects #1
+      const r2 = document.createRange();
+      r2.setStart(beforeText, 0);
+      r2.setEnd(pathText, 0);
+      selection.removeAllRanges();
+      selection.addRange(r2);
+      expect(selectionToPlainText(selection)).toBe('before #1:(/repo/report.html)');
+
+      // True trailing edge (end of report.html -> ' after') does not select the badge
+      const r3 = document.createRange();
+      r3.setStart(pathText, pathText.textContent!.length);
+      r3.setEnd(afterText, afterText.textContent!.length);
+      selection.removeAllRanges();
+      selection.addRange(r3);
+      expect(selectionToPlainText(selection)).toBe('after');
+
+      // True leading edge ('before ' -> offset 0 of #1) does not select the badge
+      const r4 = document.createRange();
+      r4.setStart(beforeText, 0);
+      r4.setEnd(indexText, 0);
+      selection.removeAllRanges();
+      selection.addRange(r4);
+      expect(selectionToPlainText(selection)).toBe('before');
+
+      // Mid-path -> trailing text selects full badge reference + trailing text
+      const r5 = document.createRange();
+      r5.setStart(pathText, 3);
+      r5.setEnd(afterText, afterText.textContent!.length);
+      selection.removeAllRanges();
+      selection.addRange(r5);
+      expect(selectionToPlainText(selection)).toBe('#1:(/repo/report.html) after');
+
+      // Download/preview action -> trailing text still excludes unselected badge
+      const dlBtn = el.querySelector('.chat-dl-btn')!;
+      const r6 = document.createRange();
+      r6.setStart(dlBtn.firstChild!, 0);
+      r6.setEnd(afterText, afterText.textContent!.length);
+      selection.removeAllRanges();
+      selection.addRange(r6);
+      expect(selectionToPlainText(selection)).toBe('after');
+    } finally {
+      selection.removeAllRanges();
+      el.remove();
+    }
+  });
 });
