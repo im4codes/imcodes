@@ -21742,4 +21742,277 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       vi.unstubAllGlobals();
     }
   }, 20000);
+
+  it('waits past 5s WS connected UI fallback until 12s main and sub catalogs arrive before routing native intents or generic voice', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    // Seed stale cached main session so cached pane mounts immediately before real authority arrives
+    writeCachedServerSessions('srv-1', [
+      {
+        name: 'deck_srv1_cached',
+        project: 'Cached Project',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        label: 'Cached',
+      } as any,
+    ]);
+    useSubSessionsState.loadedServerId = 'srv-1';
+    useSubSessionsState.authoritativeLoadedServerId = null;
+
+    let resolveSubAuth = false;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({ sessions: [] });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_cached');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(proListeners.has('proOpenSession')).toBe(true));
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({ type: 'session.event', event: 'connected', session: '' });
+      });
+
+      // Fire native proOpenSession({ sessionName }) and generic proOpenVoice({}) BEFORE catalog arrives;
+      // actually test proOpenVoice first against cached pane, then test proOpenSession after 5s fallback.
+      await act(async () => {
+        proListeners.get('proOpenVoice')?.({});
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_500);
+      });
+      // 5s WS fallback must NOT trigger generic voice on cached pane before real catalog arrives
+      expect(screen.getByTestId('session-pane-deck_srv1_cached').getAttribute('data-voice-open-count')).toBe('0');
+
+      // Also test native session_target surviving 5s UI fallback until 12s WS session_list
+      await act(async () => {
+        proListeners.get('proOpenSession')?.({ sessionName: 'deck_srv1_real' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_500); // total 12s elapsed
+      });
+      await act(async () => {
+        ws.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_default', project: 'Default', label: 'Default', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+            { name: 'deck_srv1_real', project: 'Real', label: 'Real', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_srv1_real').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // Now main catalog is ready, but sub-sessions are NOT authoritatively loaded yet (authoritativeLoadedServerId === null):
+      // proOpenSession({ label: 'Late Sub' }) must stay pending past REST/UI ready until sub-sessions load.
+      await act(async () => {
+        proListeners.get('proOpenSession')?.({ label: 'Late Sub' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(screen.queryByTestId('sub-session-window-sub-late')).toBeNull();
+
+      useSubSessionsState.subSessions = [
+        {
+          id: 'sub-late',
+          sessionName: 'deck_sub_late',
+          parentSession: 'deck_srv1_real',
+          label: 'Late Sub',
+          description: 'Late helper',
+          cwd: '/work/late',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+      ];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      resolveSubAuth = true;
+      expect(resolveSubAuth).toBe(true);
+      await act(async () => {
+        ws.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_default', project: 'Default', label: 'Default', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+            { name: 'deck_srv1_real', project: 'Real', label: 'Real', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-late').getAttribute('data-visible')).toBe('true');
+      });
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
+  it('cancels prior native pendingNav on empty/task/unknown-label taps without disrupting non-native navigation', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    let resolveSrv2Sessions!: (data: { sessions: unknown[] }) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'One A', label: 'One A', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv2Sessions = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(proListeners.has('proOpenSession')).toBe(true));
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_srv1_a').getAttribute('data-is-active')).toBe('true'));
+
+      // 1. Old native tap queues cross-server pendingNav for srv-2/deck_srv2_b
+      await act(async () => {
+        proListeners.get('proOpenSession')?.({ serverId: 'srv-2', sessionName: 'deck_srv2_b' });
+      });
+      await waitFor(() => expect(typeof resolveSrv2Sessions).toBe('function'));
+
+      // 2. Newer proOpenTask({}) arrives BEFORE srv-2 finishes loading; must invalidate old native pendingNav
+      await act(async () => {
+        proListeners.get('proOpenTask')?.({});
+      });
+      expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+
+      await act(async () => {
+        resolveSrv2Sessions({
+          sessions: [
+            { name: 'deck_srv2_a', project_name: 'Two A', label: 'Two A', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_srv2_b', project_name: 'Two B', label: 'Two B', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      // Task Mode must stay open and stale deck_srv2_b must NOT steal active session
+      expect(screen.getByTestId('global-task-mode-overlay')).toBeTruthy();
+      expect(screen.getByTestId('session-pane-deck_srv2_b').getAttribute('data-is-active')).toBe('false');
+
+      // 3. New generic non-native deck:navigate to srv-1/deck_srv1_a stays intact across an empty proOpenSession({}) tap
+      let resolveSlowSrv1Again!: (data: { sessions: unknown[] }) => void;
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+        if (path === '/api/server') {
+          return Promise.resolve({
+            servers: [
+              { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+              { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+            ],
+          });
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return new Promise((resolve) => {
+            resolveSlowSrv1Again = resolve as (data: { sessions: unknown[] }) => void;
+          });
+        }
+        if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+        return Promise.resolve({});
+      });
+
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { serverId: 'srv-1', session: 'deck_srv1_a' } }));
+      });
+      await waitFor(() => expect(typeof resolveSlowSrv1Again).toBe('function'));
+      await act(async () => {
+        proListeners.get('proOpenSession')?.({});
+      });
+      await act(async () => {
+        resolveSlowSrv1Again({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'One A', label: 'One A', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_srv1_other', project_name: 'One Other', label: 'One Other', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_srv1_a').getAttribute('data-is-active')).toBe('true');
+      });
+    } finally {
+      view.unmount();
+      globalTaskModeStore.clearSessionState();
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
 });

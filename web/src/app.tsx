@@ -1534,7 +1534,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionsRef.current = [];
     setSessions([]);
     setSessionsLoaded(false);
-    setSessionsLoadedServerId(null);
+    setAuthoritativeMainCatalog(null);
     setSharedActiveDispatchIds(new Map());
     setOpeningSharedEntryId(null);
     setSharedEntriesLoading(false);
@@ -2078,7 +2078,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSelectedServerId(null);
     setSelectedServerName(null);
     setSessionsLoaded(true);
-    setSessionsLoadedServerId(null);
+    setAuthoritativeMainCatalog(null);
     setConnecting(false);
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_server_name');
@@ -2151,11 +2151,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
 
   const PRO_NATIVE_INTENT_TIMEOUT_MS = 20_000;
+  interface NativeProOrigin {
+    kind: 'session' | 'voice';
+    nonce: number;
+    userId: string | null;
+  }
   interface PendingProVoiceIntent {
     serverId: string | null;
     sessionName: string | null;
     userId: string | null;
     nonce: number;
+    routePending?: boolean;
   }
   interface PendingProRouteIntent {
     kind: 'task' | 'session_label' | 'session_target';
@@ -2171,6 +2177,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [pendingProRoute, setPendingProRoute] = useState<PendingProRouteIntent | null>(null);
   const pendingProRouteRef = useRef<PendingProRouteIntent | null>(pendingProRoute);
   const proRouteNonceRef = useRef(0);
+  const activeNativeProSessionTapRef = useRef<{ nonce: number; userId: string | null } | null>(null);
   const updatePendingProVoice = useCallback((
     next:
       | PendingProVoiceIntent
@@ -2178,11 +2185,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       | ((prev: PendingProVoiceIntent | null) => PendingProVoiceIntent | null),
   ) => {
     if (typeof next === 'function') {
-      setPendingProVoice((prev) => {
-        const resolved = next(prev);
-        pendingProVoiceRef.current = resolved;
-        return resolved;
-      });
+      const resolved = next(pendingProVoiceRef.current);
+      pendingProVoiceRef.current = resolved;
+      setPendingProVoice(resolved);
       return;
     }
     pendingProVoiceRef.current = next;
@@ -2195,11 +2200,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       | ((prev: PendingProRouteIntent | null) => PendingProRouteIntent | null),
   ) => {
     if (typeof next === 'function') {
-      setPendingProRoute((prev) => {
-        const resolved = next(prev);
-        pendingProRouteRef.current = resolved;
-        return resolved;
-      });
+      const resolved = next(pendingProRouteRef.current);
+      pendingProRouteRef.current = resolved;
+      setPendingProRoute(resolved);
       return;
     }
     pendingProRouteRef.current = next;
@@ -2217,10 +2220,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       collapseTargetOrOverlay?: PendingTaskPanelCollapseTarget | boolean,
       rawPrefill?: string,
       timeoutMs?: number,
+      nativeProOrigin?: NativeProOrigin,
     ) => void
   >(() => {});
   const dismissNotificationBlockingViewsRef = useRef<() => void>(() => {});
   const handleSelectServerRef = useRef<(serverId: string) => Promise<void> | void>(() => {});
+  const cancelPendingNativeProNavRef = useRef<() => void>(() => {});
 
   const prevProAuthUserIdRef = useRef<string | null>(auth?.userId ?? null);
   useEffect(() => {
@@ -2228,8 +2233,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const prevUserId = prevProAuthUserIdRef.current;
     prevProAuthUserIdRef.current = nextUserId;
     if (prevUserId && prevUserId !== nextUserId) {
+      activeNativeProSessionTapRef.current = null;
       updatePendingProVoice(null);
       updatePendingProRoute(null);
+      cancelPendingNativeProNavRef.current();
     }
   }, [auth?.userId, updatePendingProRoute, updatePendingProVoice]);
 
@@ -2255,8 +2262,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetServerId = typeof event.payload?.serverId === 'string' && event.payload.serverId.trim()
           ? event.payload.serverId.trim()
           : null;
+        activeNativeProSessionTapRef.current = null;
         updatePendingProVoice(null);
         updatePendingProRoute(null);
+        cancelPendingNativeProNavRef.current();
         dismissNotificationBlockingViewsRef.current();
         setShowTaskMode(true);
         if (targetServerId) {
@@ -2289,88 +2298,161 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetLabel = typeof event.payload?.label === 'string' && event.payload.label.trim()
           ? event.payload.label.trim()
           : null;
+        const tapUserId = authRef.current?.userId ?? null;
+        activeNativeProSessionTapRef.current = null;
         updatePendingProVoice(null);
         updatePendingProRoute(null);
+        cancelPendingNativeProNavRef.current();
         dismissNotificationBlockingViewsRef.current();
         if (targetServerId || targetSession) {
-          if (
-            targetServerId
-            || (
-              authRef.current
-              && serversLoadedRef.current
-              && selectedServerIdRef.current
-              && serversRef.current.some((s) => s.id === selectedServerIdRef.current)
-              && sessionsLoadedRef.current
-              && sessionsLoadedServerIdRef.current === selectedServerIdRef.current
-            )
-          ) {
+          const nextNonce = ++proRouteNonceRef.current;
+          activeNativeProSessionTapRef.current = { nonce: nextNonce, userId: tapUserId };
+          const serversReady = Boolean(authRef.current && serversLoadedRef.current);
+          if (targetServerId) {
+            if (serversReady) {
+              if (!serversRef.current.some((s) => s.id === targetServerId)) {
+                activeNativeProSessionTapRef.current = null;
+                return;
+              }
+              navigateToTargetServerAndSessionRef.current(
+                targetServerId,
+                targetSession,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                PRO_NATIVE_INTENT_TIMEOUT_MS,
+                targetSession ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+              );
+            } else {
+              updatePendingProRoute({
+                kind: 'session_target',
+                serverId: targetServerId,
+                sessionName: targetSession,
+                userId: tapUserId,
+                nonce: nextNonce,
+              });
+            }
+            return;
+          }
+          const currentSid = selectedServerIdRef.current;
+          if (serversReady && currentSid && serversRef.current.some((s) => s.id === currentSid)) {
             navigateToTargetServerAndSessionRef.current(
-              targetServerId,
+              currentSid,
               targetSession,
               undefined,
               undefined,
               undefined,
               undefined,
               PRO_NATIVE_INTENT_TIMEOUT_MS,
+              { kind: 'session', nonce: nextNonce, userId: tapUserId },
             );
           } else {
-            const nextNonce = ++proRouteNonceRef.current;
             updatePendingProRoute({
               kind: 'session_target',
               sessionName: targetSession,
-              userId: authRef.current?.userId ?? null,
+              userId: tapUserId,
               nonce: nextNonce,
             });
           }
           return;
         }
         if (targetLabel) {
-          const catalogReady = Boolean(
-            authRef.current
-            && serversLoadedRef.current
-            && (
-              serversRef.current.length === 0
-              || (
-                selectedServerIdRef.current
-                && serversRef.current.some((s) => s.id === selectedServerIdRef.current)
-                && sessionsLoadedRef.current
-                && sessionsLoadedServerIdRef.current === selectedServerIdRef.current
-              )
-            ),
-          );
-          if (catalogReady) {
-            const resolved = resolveProSessionLabelTarget(targetLabel, {
-              servers: serversRef.current,
+          const nextNonce = ++proRouteNonceRef.current;
+          activeNativeProSessionTapRef.current = { nonce: nextNonce, userId: tapUserId };
+          const serversReady = Boolean(authRef.current && serversLoadedRef.current);
+          if (serversReady && serversRef.current.length === 0) {
+            activeNativeProSessionTapRef.current = null;
+            return;
+          }
+          const currentSid = selectedServerIdRef.current;
+          const hasValidServer = Boolean(serversReady && currentSid && serversRef.current.some((s) => s.id === currentSid));
+          const mainCatalog = authoritativeMainCatalogRef.current;
+          const mainCatalogReady = Boolean(hasValidServer && mainCatalog?.serverId === currentSid);
+          const mainCatalogComplete = Boolean(hasValidServer && mainCatalog?.serverId === currentSid && mainCatalog.complete);
+          const subCatalogReady = Boolean(hasValidServer && authoritativeSubSessionsServerIdRef.current === currentSid);
+          if (mainCatalogReady) {
+            const mainMatch = resolveProSessionLabelTarget(targetLabel, {
+              servers: [],
               mainSessions: navigableMainSessionsRef.current,
-              subSessions: subSessionsRef.current,
+              subSessions: [],
             });
-            if (resolved) {
+            if (mainMatch) {
               navigateToTargetServerAndSessionRef.current(
-                resolved.serverId,
-                resolved.sessionName,
+                mainMatch.serverId ?? currentSid,
+                mainMatch.sessionName,
                 undefined,
                 undefined,
                 undefined,
                 undefined,
                 PRO_NATIVE_INTENT_TIMEOUT_MS,
+                mainMatch.sessionName ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
               );
+              return;
             }
-          } else {
-            const nextNonce = ++proRouteNonceRef.current;
-            updatePendingProRoute({
-              kind: 'session_label',
-              label: targetLabel,
-              userId: authRef.current?.userId ?? null,
-              nonce: nextNonce,
-            });
           }
+          if (subCatalogReady) {
+            const subMatch = resolveProSessionLabelTarget(targetLabel, {
+              servers: [],
+              mainSessions: [],
+              subSessions: subSessionsRef.current,
+            });
+            if (subMatch) {
+              navigateToTargetServerAndSessionRef.current(
+                subMatch.serverId ?? currentSid,
+                subMatch.sessionName,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                PRO_NATIVE_INTENT_TIMEOUT_MS,
+                subMatch.sessionName ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+              );
+              return;
+            }
+          }
+          if (mainCatalogComplete && subCatalogReady) {
+            const fullMatch = resolveProSessionLabelTarget(targetLabel, {
+              servers: serversRef.current,
+              mainSessions: navigableMainSessionsRef.current,
+              subSessions: subSessionsRef.current,
+            });
+            if (fullMatch) {
+              navigateToTargetServerAndSessionRef.current(
+                fullMatch.serverId ?? currentSid,
+                fullMatch.sessionName,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                PRO_NATIVE_INTENT_TIMEOUT_MS,
+                fullMatch.sessionName ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+              );
+            } else {
+              activeNativeProSessionTapRef.current = null;
+            }
+            return;
+          }
+          updatePendingProRoute({
+            kind: 'session_label',
+            label: targetLabel,
+            userId: tapUserId,
+            nonce: nextNonce,
+          });
           return;
         }
         if (
-          selectedServerIdRef.current
+          authRef.current
+          && serversLoadedRef.current
+          && selectedServerIdRef.current
+          && serversRef.current.some((s) => s.id === selectedServerIdRef.current)
+          && authoritativeMainCatalogRef.current?.serverId === selectedServerIdRef.current
           && !activeSessionRef.current
           && navigableMainSessionsRef.current.length > 0
         ) {
+          const nextNonce = ++proRouteNonceRef.current;
+          const fallbackUserId = authRef.current.userId;
+          activeNativeProSessionTapRef.current = { nonce: nextNonce, userId: fallbackUserId };
           navigateToTargetServerAndSessionRef.current(
             selectedServerIdRef.current,
             navigableMainSessionsRef.current[0]!.name,
@@ -2379,6 +2461,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             undefined,
             undefined,
             PRO_NATIVE_INTENT_TIMEOUT_MS,
+            { kind: 'session', nonce: nextNonce, userId: fallbackUserId },
           );
         }
         return;
@@ -2390,28 +2473,91 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
           ? event.payload.sessionName.trim()
           : null;
+        activeNativeProSessionTapRef.current = null;
         updatePendingProRoute(null);
+        cancelPendingNativeProNavRef.current();
         dismissNotificationBlockingViewsRef.current();
         const hasExplicitTarget = Boolean(targetServerId || targetSession);
         const nextNonce = ++proVoiceNonceRef.current;
-        updatePendingProVoice({
-          serverId: targetServerId,
-          sessionName: targetSession,
-          userId: authRef.current?.userId ?? null,
-          nonce: nextNonce,
-        });
+        const voiceUserId = authRef.current?.userId ?? null;
+        const serversReady = Boolean(authRef.current && serversLoadedRef.current);
         if (hasExplicitTarget) {
-          navigateToTargetServerAndSessionRef.current(
-            targetServerId,
-            targetSession,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            PRO_NATIVE_INTENT_TIMEOUT_MS,
-          );
-        } else if (
-          selectedServerIdRef.current
+          if (targetServerId) {
+            if (serversReady) {
+              if (!serversRef.current.some((s) => s.id === targetServerId)) {
+                updatePendingProVoice(null);
+                return;
+              }
+              updatePendingProVoice({
+                serverId: targetServerId,
+                sessionName: targetSession,
+                userId: voiceUserId,
+                nonce: nextNonce,
+                routePending: false,
+              });
+              navigateToTargetServerAndSessionRef.current(
+                targetServerId,
+                targetSession,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                PRO_NATIVE_INTENT_TIMEOUT_MS,
+                { kind: 'voice', nonce: nextNonce, userId: voiceUserId },
+              );
+            } else {
+              updatePendingProVoice({
+                serverId: targetServerId,
+                sessionName: targetSession,
+                userId: voiceUserId,
+                nonce: nextNonce,
+                routePending: true,
+              });
+            }
+            return;
+          }
+          const currentSid = selectedServerIdRef.current;
+          if (serversReady && currentSid && serversRef.current.some((s) => s.id === currentSid)) {
+            updatePendingProVoice({
+              serverId: null,
+              sessionName: targetSession,
+              userId: voiceUserId,
+              nonce: nextNonce,
+              routePending: false,
+            });
+            navigateToTargetServerAndSessionRef.current(
+              currentSid,
+              targetSession,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              PRO_NATIVE_INTENT_TIMEOUT_MS,
+              { kind: 'voice', nonce: nextNonce, userId: voiceUserId },
+            );
+          } else {
+            updatePendingProVoice({
+              serverId: null,
+              sessionName: targetSession,
+              userId: voiceUserId,
+              nonce: nextNonce,
+              routePending: true,
+            });
+          }
+          return;
+        }
+        updatePendingProVoice({
+          serverId: null,
+          sessionName: null,
+          userId: voiceUserId,
+          nonce: nextNonce,
+          routePending: false,
+        });
+        if (
+          serversReady
+          && selectedServerIdRef.current
+          && serversRef.current.some((s) => s.id === selectedServerIdRef.current)
+          && authoritativeMainCatalogRef.current?.serverId === selectedServerIdRef.current
           && !activeSessionRef.current
           && navigableMainSessionsRef.current.length > 0
         ) {
@@ -2423,6 +2569,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             undefined,
             undefined,
             PRO_NATIVE_INTENT_TIMEOUT_MS,
+            { kind: 'voice', nonce: nextNonce, userId: voiceUserId },
           );
         }
         return;
@@ -3816,7 +3963,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // so wait for WS session_list to avoid flashing "No active sessions"
       if (mapped.length > 0 || preservedIncognito.length > 0) {
         setSessionsLoaded(true);
-        setSessionsLoadedServerId(targetServerId);
+        setAuthoritativeMainCatalog((prev) => (
+          prev?.serverId === targetServerId && prev.complete
+            ? prev
+            : { serverId: targetServerId, complete: false }
+        ));
       }
       // Restore the last tab for this server, never the global session value
       // left by another server. A stale/missing snapshot safely falls back
@@ -3931,11 +4082,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
   const [sessionsLoaded, setSessionsLoadedRaw] = useState(false);
   const sessionsLoadedRef = useRef(false);
-  const [sessionsLoadedServerId, setSessionsLoadedServerIdRaw] = useState<string | null>(null);
-  const sessionsLoadedServerIdRef = useRef<string | null>(null);
-  const setSessionsLoadedServerId = useCallback((next: string | null) => {
-    sessionsLoadedServerIdRef.current = next;
-    setSessionsLoadedServerIdRaw(next);
+  const authoritativeSubSessionsServerIdRef = useRef<string | null>(null);
+  interface AuthoritativeMainCatalogState {
+    serverId: string;
+    complete: boolean;
+  }
+  const [authoritativeMainCatalog, setAuthoritativeMainCatalogRaw] = useState<AuthoritativeMainCatalogState | null>(null);
+  const authoritativeMainCatalogRef = useRef<AuthoritativeMainCatalogState | null>(null);
+  const setAuthoritativeMainCatalog = useCallback((
+    next:
+      | AuthoritativeMainCatalogState
+      | null
+      | ((prev: AuthoritativeMainCatalogState | null) => AuthoritativeMainCatalogState | null),
+  ) => {
+    const resolved = typeof next === 'function' ? next(authoritativeMainCatalogRef.current) : next;
+    authoritativeMainCatalogRef.current = resolved;
+    setAuthoritativeMainCatalogRaw(resolved);
   }, []);
   const setSessionsLoaded = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
     if (typeof next === 'function') {
@@ -6187,6 +6349,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     collapseTarget?: PendingTaskPanelCollapseTarget;
     collapseOverlay?: boolean;
     timeoutMs?: number;
+    nativeProOrigin?: NativeProOrigin;
   };
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
     // Post-reload fallback: pick up pending push target from localStorage if present
@@ -6198,10 +6361,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return { session: target, quote };
   });
   const pendingNavRef = useRef<PendingNavigationTarget | null>(pendingNav);
-  const updatePendingNav = useCallback((next: PendingNavigationTarget | null) => {
-    pendingNavRef.current = next;
-    setPendingNavState(next);
+  const updatePendingNav = useCallback((
+    next:
+      | PendingNavigationTarget
+      | null
+      | ((prev: PendingNavigationTarget | null) => PendingNavigationTarget | null),
+  ) => {
+    const resolved = typeof next === 'function' ? next(pendingNavRef.current) : next;
+    pendingNavRef.current = resolved;
+    setPendingNavState(resolved);
   }, []);
+  cancelPendingNativeProNavRef.current = () => {
+    updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
+  };
 
   // Keep a server-scoped snapshot of the tab the user deliberately opened.
   // It is written ONLY for an explicit choice (rememberIntentRef): an
@@ -6465,7 +6637,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setSelectedServerAccountScopeState(nextScope);
       setSelectedServerAccountScope(nextScope);
       setSessionsLoaded(false);
-      setSessionsLoadedServerId(null);
+      setAuthoritativeMainCatalog(null);
       setSelectedServerId(selection.serverId);
       setSelectedServerName(server?.name ?? null);
       // Automatic entry: whatever it lands on is a fallback, never recorded as
@@ -6645,6 +6817,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && (authoritativeLoadedServerId === undefined
       ? loadedServerId === selectedServerId
       : authoritativeLoadedServerId === selectedServerId);
+  authoritativeSubSessionsServerIdRef.current = subSessionsAuthoritativelyLoaded ? selectedServerId : null;
   const rawScopedSubSessions = useMemo(
     () => (subSessionsScopedToServer ? rawSubSessions : []),
     [rawSubSessions, subSessionsScopedToServer],
@@ -7203,7 +7376,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSelectedServerName(null);
     setSessions([]);
     setSessionsLoaded(false);
-    setSessionsLoadedServerId(null);
+    setAuthoritativeMainCatalog(null);
     setSharedActiveDispatchIds(new Map());
     setDaemonStats(null);
     setDaemonOnline(false);
@@ -7437,7 +7610,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessionsRef.current = mappedSessions;
       setSessions(mappedSessions);
       setSessionsLoaded(true);
-      setSessionsLoadedServerId(opened.server.id);
+      setAuthoritativeMainCatalog({ serverId: opened.server.id, complete: true });
       hydrateSharedSubSessions(opened.server.id, opened.subSessions);
 
       const openedTarget = opened.target;
@@ -8842,7 +9015,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             setSessionsLoaded((prev) => {
               if (!prev) {
                 // session_list never arrived — unblock the UI with empty state
-                setSessionsLoadedServerId(selectedServerIdRef.current ?? null);
                 return true;
               }
               return prev;
@@ -9036,7 +9208,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           writeCachedServerSessions(selectedServerId, mergedSessionList);
         }
         setSessionsLoaded(true);
-        setSessionsLoadedServerId(selectedServerId);
+        setAuthoritativeMainCatalog({ serverId: selectedServerId, complete: true });
         const postMergeNavigable = isRestrictedSharedUpdate
           ? mergeSharedServerSessions({
               serverId: selectedServerId,
@@ -10046,7 +10218,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         setDaemonOnline(false);
         setSessionsLoaded(true);
-        setSessionsLoadedServerId(selectedServerId);
         setServers((prev) => markServerOffline(prev, selectedServerId));
         watchProjectionStore.setSnapshotStatus('stale');
       }
@@ -10741,7 +10912,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     openSubPersistenceServerRef.current = null;
     setSessions([]);
     setSessionsLoaded(false);
-    setSessionsLoadedServerId(null);
+    setAuthoritativeMainCatalog(null);
+    activeNativeProSessionTapRef.current = null;
+    updatePendingProVoice(null);
+    updatePendingProRoute(null);
+    updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
     setActiveSession(null);
     setOpenSubIds(new Set());
     setMaximizedSubIds(new Set());
@@ -11133,7 +11308,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionsRef.current = initialSwitchSessions;
     setSessions(initialSwitchSessions);
     setSessionsLoaded(false);
-    setSessionsLoadedServerId(null);
+    setAuthoritativeMainCatalog(null);
     // Clear only active view state without erasing per-server incognito caches/open windows.
     openSubPersistenceSessionRef.current = null;
     openSubPersistenceServerRef.current = null;
@@ -11681,6 +11856,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       taskQuote?: PendingTaskQuotePayload;
       collapseTarget?: PendingTaskPanelCollapseTarget;
       collapseOverlay?: boolean;
+      timeoutMs?: number;
+      nativeProOrigin?: NativeProOrigin;
     },
   ) => {
     const target = resolveNavigationSubSession(session, subSessionsRef.current);
@@ -11703,6 +11880,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(options?.rawPrefill ? { rawPrefill: options.rawPrefill } : {}),
           ...(options?.taskQuote ? { taskQuote: options.taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options?.nativeProOrigin ? { nativeProOrigin: options.nativeProOrigin } : {}),
         });
         setPendingTaskQuote(null);
         if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
@@ -11797,10 +11976,82 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return unsubscribe;
   }, [minimizeSubSessionWindow, navigateToSession, resolveNavigationSubSession, selectedServerId]);
 
+  const isNativeProOriginActive = useCallback((origin: NativeProOrigin): boolean => {
+    const currentAuthUserId = authRef.current?.userId ?? null;
+    if (origin.userId && (!currentAuthUserId || origin.userId !== currentAuthUserId)) {
+      return false;
+    }
+    if (origin.kind === 'session') {
+      return activeNativeProSessionTapRef.current?.nonce === origin.nonce;
+    }
+    return pendingProVoiceRef.current?.nonce === origin.nonce;
+  }, []);
+
   // Reactive: once destination server + sessions (and sub-sessions if needed) hydrate, apply pendingNav.
   useEffect(() => {
     if (!pendingNav) return;
+    const origin = pendingNav.nativeProOrigin;
+    if (origin && !isNativeProOriginActive(origin)) {
+      updatePendingNav((prev) => (prev === pendingNav ? null : prev));
+      return;
+    }
     if (pendingNav.serverId && selectedServerId !== pendingNav.serverId) return;
+    if (origin) {
+      if (!auth || !serversLoaded || !selectedServerId || !servers.some((s) => s.id === selectedServerId)) return;
+      const target = resolveNavigationSubSession(pendingNav.session, subSessions);
+      const navOptions = {
+        ...(pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : {}),
+        ...(pendingNav.collapseTarget ? { collapseTarget: pendingNav.collapseTarget } : {}),
+        ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
+      };
+      if (target.isSubSession) {
+        if (!subSessionsAuthoritativelyLoaded) return;
+        if (target.sub) {
+          navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+          updatePendingNav(null);
+          if (origin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
+            activeNativeProSessionTapRef.current = null;
+          }
+          return;
+        }
+        updatePendingNav(null);
+        if (origin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
+          activeNativeProSessionTapRef.current = null;
+        } else if (origin.kind === 'voice') {
+          updatePendingProVoice((prev) => (prev?.nonce === origin.nonce ? null : prev));
+        }
+        clearPendingTaskPanelCollapse();
+        setPendingTaskPanelCollapse(null);
+        if (!activeSessionRef.current) {
+          restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
+        }
+        return;
+      }
+      if (authoritativeMainCatalog?.serverId !== selectedServerId) return;
+      const existsInMain = sessions.some((s) => s.name === pendingNav.session);
+      if (existsInMain) {
+        navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+        updatePendingNav(null);
+        if (origin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
+          activeNativeProSessionTapRef.current = null;
+        }
+        return;
+      }
+      if (!authoritativeMainCatalog.complete) return;
+      updatePendingNav(null);
+      if (origin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
+        activeNativeProSessionTapRef.current = null;
+      } else if (origin.kind === 'voice') {
+        updatePendingProVoice((prev) => (prev?.nonce === origin.nonce ? null : prev));
+      }
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
+      if (!activeSessionRef.current) {
+        restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
+      }
+      return;
+    }
+
     if (!sessionsLoaded) return;
     const target = resolveNavigationSubSession(pendingNav.session, subSessions);
     const navOptions = {
@@ -11830,15 +12081,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
     }
   }, [
+    auth,
+    authoritativeMainCatalog,
+    isNativeProOriginActive,
     navigableMainSessions,
     navigateToSession,
     pendingNav,
     resolveNavigationSubSession,
     selectedServerId,
+    servers,
+    serversLoaded,
     sessions,
     sessionsLoaded,
     subSessions,
+    subSessionsAuthoritativelyLoaded,
     updatePendingNav,
+    updatePendingProVoice,
   ]);
 
   // Safety timeout: if pending nav isn't resolved within timeoutMs (default 8s), clear it and fall back cleanly.
@@ -11848,6 +12106,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const timer = setTimeout(() => {
       const expired = pendingNavRef.current;
       updatePendingNav(null);
+      if (expired?.nativeProOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === expired.nativeProOrigin.nonce) {
+        activeNativeProSessionTapRef.current = null;
+      }
       clearPendingTaskPanelCollapse();
       setPendingTaskPanelCollapse(null);
       if (
@@ -11873,7 +12134,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     collapseTargetOrOverlay?: PendingTaskPanelCollapseTarget | boolean,
     rawPrefill?: string,
     timeoutMs?: number,
+    nativeProOrigin?: NativeProOrigin,
   ) => {
+    if (nativeProOrigin && !isNativeProOriginActive(nativeProOrigin)) {
+      return;
+    }
     const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId : null;
     const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession : null;
     const needsServerSwitch = Boolean(sid) && (
@@ -11897,7 +12162,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           : null)
     );
 
-    if (needsServerSwitch || (session && (!scopedServerId || !sessionsLoadedRef.current))) {
+    const nativeTargetReady = nativeProOrigin
+      ? Boolean(
+          scopedServerId
+          && !needsServerSwitch
+          && (session
+            ? (isSubSessionName(session)
+              ? authoritativeSubSessionsServerIdRef.current === scopedServerId
+                && Boolean(resolveNavigationSubSession(session, subSessionsRef.current).sub)
+              : (authoritativeMainCatalogRef.current?.serverId === scopedServerId
+                && (sessionsRef.current.some((s) => s.name === session)
+                  || authoritativeMainCatalogRef.current?.complete)))
+            : true),
+        )
+      : Boolean(scopedServerId && !needsServerSwitch && sessionsLoadedRef.current);
+
+    if (needsServerSwitch || (session && !nativeTargetReady)) {
       setPendingTaskQuote(null);
       if (session) {
         updatePendingNav({
@@ -11908,6 +12188,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(taskQuote ? { taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(nativeProOrigin ? { nativeProOrigin } : {}),
         });
         if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
           recordPendingTaskPanelCollapse(resolvedCollapseTarget);
@@ -11927,13 +12208,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
 
+    if (nativeProOrigin && session) {
+      const targetExists = isSubSessionName(session)
+        ? Boolean(resolveNavigationSubSession(session, subSessionsRef.current).sub)
+        : sessionsRef.current.some((s) => s.name === session);
+      if (!targetExists) {
+        updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
+        if (nativeProOrigin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === nativeProOrigin.nonce) {
+          activeNativeProSessionTapRef.current = null;
+        } else if (nativeProOrigin.kind === 'voice') {
+          updatePendingProVoice((prev) => (prev?.nonce === nativeProOrigin.nonce ? null : prev));
+        }
+        return;
+      }
+    }
+
     updatePendingNav(null);
     if (session) {
       navigateToSession(session, quote, {
         ...(rawPrefill ? { rawPrefill } : {}),
         ...(taskQuote ? { taskQuote } : {}),
         ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(nativeProOrigin ? { nativeProOrigin } : {}),
       });
+      if (nativeProOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === nativeProOrigin.nonce) {
+        activeNativeProSessionTapRef.current = null;
+      }
     } else {
       setPendingTaskQuote(null);
       clearPendingTaskPanelCollapse();
@@ -11942,10 +12243,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [
     dismissNotificationBlockingViews,
     handleSelectServer,
+    isNativeProOriginActive,
     navigateToSession,
+    resolveNavigationSubSession,
     selectedShareTarget,
     selectedSharedEntryId,
     updatePendingNav,
+    updatePendingProVoice,
   ]);
   navigateToTargetServerAndSessionRef.current = navigateToTargetServerAndSession;
 
@@ -11970,13 +12274,42 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (servers.length === 0) {
+      activeNativeProSessionTapRef.current = null;
       updatePendingProRoute(null);
       return;
     }
-    if (!selectedServerId || !servers.some((s) => s.id === selectedServerId) || !sessionsLoaded || sessionsLoadedServerId !== selectedServerId) return;
 
     if (pendingProRoute.kind === 'session_target') {
+      const routeNonce = pendingProRoute.nonce;
+      const targetServerId = pendingProRoute.serverId;
       const targetSession = pendingProRoute.sessionName;
+      if (targetServerId) {
+        if (activeNativeProSessionTapRef.current?.nonce !== routeNonce) {
+          updatePendingProRoute(null);
+          return;
+        }
+        updatePendingProRoute(null);
+        if (!servers.some((s) => s.id === targetServerId)) {
+          activeNativeProSessionTapRef.current = null;
+          return;
+        }
+        navigateToTargetServerAndSession(
+          targetServerId,
+          targetSession,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          PRO_NATIVE_INTENT_TIMEOUT_MS,
+          targetSession ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+        );
+        return;
+      }
+      if (!selectedServerId || !servers.some((s) => s.id === selectedServerId)) return;
+      if (activeNativeProSessionTapRef.current?.nonce !== routeNonce) {
+        updatePendingProRoute(null);
+        return;
+      }
       updatePendingProRoute(null);
       if (targetSession) {
         navigateToTargetServerAndSession(
@@ -11987,32 +12320,95 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           undefined,
           PRO_NATIVE_INTENT_TIMEOUT_MS,
+          { kind: 'session', nonce: routeNonce, userId: auth.userId },
         );
       }
       return;
     }
 
+    if (!selectedServerId || !servers.some((s) => s.id === selectedServerId)) return;
     const label = pendingProRoute.label;
-    updatePendingProRoute(null);
-    if (!label) return;
-    const resolved = resolveProSessionLabelTarget(label, {
-      servers,
-      mainSessions: navigableMainSessions,
-      subSessions,
-    });
-    if (resolved) {
-      navigateToTargetServerAndSession(
-        resolved.serverId,
-        resolved.sessionName,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        PRO_NATIVE_INTENT_TIMEOUT_MS,
-      );
+    const routeNonce = pendingProRoute.nonce;
+    if (!label) {
+      activeNativeProSessionTapRef.current = null;
+      updatePendingProRoute(null);
+      return;
+    }
+    if (activeNativeProSessionTapRef.current?.nonce !== routeNonce) {
+      updatePendingProRoute(null);
+      return;
+    }
+
+    const mainCatalogReady = authoritativeMainCatalog?.serverId === selectedServerId;
+    const mainCatalogComplete = Boolean(mainCatalogReady && authoritativeMainCatalog?.complete);
+    const subCatalogReady = subSessionsAuthoritativelyLoaded;
+    if (mainCatalogReady) {
+      const mainMatch = resolveProSessionLabelTarget(label, {
+        servers: [],
+        mainSessions: navigableMainSessions,
+        subSessions: [],
+      });
+      if (mainMatch) {
+        updatePendingProRoute(null);
+        navigateToTargetServerAndSession(
+          mainMatch.serverId ?? selectedServerId,
+          mainMatch.sessionName,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          PRO_NATIVE_INTENT_TIMEOUT_MS,
+          mainMatch.sessionName ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+        );
+        return;
+      }
+    }
+    if (subCatalogReady) {
+      const subMatch = resolveProSessionLabelTarget(label, {
+        servers: [],
+        mainSessions: [],
+        subSessions,
+      });
+      if (subMatch) {
+        updatePendingProRoute(null);
+        navigateToTargetServerAndSession(
+          subMatch.serverId ?? selectedServerId,
+          subMatch.sessionName,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          PRO_NATIVE_INTENT_TIMEOUT_MS,
+          subMatch.sessionName ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+        );
+        return;
+      }
+    }
+    if (mainCatalogComplete && subCatalogReady) {
+      updatePendingProRoute(null);
+      const fullMatch = resolveProSessionLabelTarget(label, {
+        servers,
+        mainSessions: navigableMainSessions,
+        subSessions,
+      });
+      if (fullMatch) {
+        navigateToTargetServerAndSession(
+          fullMatch.serverId ?? selectedServerId,
+          fullMatch.sessionName,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          PRO_NATIVE_INTENT_TIMEOUT_MS,
+          fullMatch.sessionName ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+        );
+      } else {
+        activeNativeProSessionTapRef.current = null;
+      }
     }
   }, [
     auth,
+    authoritativeMainCatalog,
     handleSelectServer,
     navigableMainSessions,
     navigateToTargetServerAndSession,
@@ -12020,10 +12416,68 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectedServerId,
     servers,
     serversLoaded,
-    sessionsLoaded,
-    sessionsLoadedServerId,
     subSessions,
+    subSessionsAuthoritativelyLoaded,
     updatePendingProRoute,
+  ]);
+
+  useEffect(() => {
+    if (!pendingProVoice?.routePending || !auth || !serversLoaded) return;
+    if (pendingProVoice.userId && pendingProVoice.userId !== auth.userId) {
+      updatePendingProVoice(null);
+      return;
+    }
+    if (servers.length === 0) {
+      updatePendingProVoice((prev) => (prev?.nonce === pendingProVoice.nonce ? null : prev));
+      return;
+    }
+    if (pendingProVoice.serverId) {
+      if (!servers.some((s) => s.id === pendingProVoice.serverId)) {
+        updatePendingProVoice((prev) => (prev?.nonce === pendingProVoice.nonce ? null : prev));
+        return;
+      }
+      const dispatchedNonce = pendingProVoice.nonce;
+      const targetServerId = pendingProVoice.serverId;
+      const targetSessionName = pendingProVoice.sessionName;
+      updatePendingProVoice((prev) => (
+        prev?.nonce === dispatchedNonce ? { ...prev, routePending: false } : prev
+      ));
+      navigateToTargetServerAndSession(
+        targetServerId,
+        targetSessionName,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        PRO_NATIVE_INTENT_TIMEOUT_MS,
+        { kind: 'voice', nonce: dispatchedNonce, userId: auth.userId },
+      );
+      return;
+    }
+    if (!selectedServerId || !servers.some((s) => s.id === selectedServerId)) return;
+    const dispatchedNonce = pendingProVoice.nonce;
+    const targetSessionName = pendingProVoice.sessionName;
+    updatePendingProVoice((prev) => (
+      prev?.nonce === dispatchedNonce ? { ...prev, routePending: false } : prev
+    ));
+    navigateToTargetServerAndSession(
+      selectedServerId,
+      targetSessionName,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      PRO_NATIVE_INTENT_TIMEOUT_MS,
+      { kind: 'voice', nonce: dispatchedNonce, userId: auth.userId },
+    );
+  }, [
+    auth,
+    navigateToTargetServerAndSession,
+    pendingProVoice,
+    selectedServerId,
+    servers,
+    serversLoaded,
+    updatePendingProVoice,
   ]);
 
   const matchesPendingProVoiceTarget = (
@@ -12031,8 +12485,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionName: string,
     defaultFocus: boolean,
   ): number | null => {
-    if (!pendingProVoice) return null;
-    if (pendingProVoice.userId && auth?.userId && pendingProVoice.userId !== auth.userId) return null;
+    if (!pendingProVoice || pendingProVoice.routePending) return null;
+    if (!auth || !serversLoaded) return null;
+    if (!currentServerId || !servers.some((s) => s.id === currentServerId)) return null;
+    if (authoritativeMainCatalog?.serverId !== currentServerId) return null;
+    if (isSubSessionName(sessionName) && !subSessionsAuthoritativelyLoaded) return null;
+    if (pendingProVoice.userId && pendingProVoice.userId !== auth.userId) return null;
     if (pendingProVoice.serverId && currentServerId !== pendingProVoice.serverId) return null;
     if (pendingNavRef.current?.session) return null;
     if (pendingProVoice.sessionName) {
