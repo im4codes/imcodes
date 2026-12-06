@@ -477,17 +477,17 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       listMachines: async () => [m({ serverId: 'srv-1', refName: 'win-1' })],
       execRemote: async ({ command }) => (
         command === 'perm-denied'
-          ? { outcome: 'not_dispatched', reason: 'target_forbidden' }
+          ? { outcome: 'not_dispatched', reason: 'target_forbidden', httpStatus: 403 }
           : command === 'confirmed-restart'
-            ? { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true }
-            : { outcome: 'not_dispatched', reason: 'scoped_auth' }
+            ? { outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403, authorityInvalidated: true }
+            : { outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403 }
       ),
       computerUseCall: async ({ tool }) => (
         tool === 'click'
-          ? { outcome: 'not_dispatched', reason: 'exec_disabled' }
+          ? { outcome: 'not_dispatched', reason: 'exec_disabled', httpStatus: 403 }
           : tool === 'browser_snapshot'
-            ? { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true }
-            : { outcome: 'not_dispatched', reason: 'scoped_auth' }
+            ? { outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403, authorityInvalidated: true }
+            : { outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403 }
       ),
       sendFileToMachine: async () => {
         throw new MachineControlPlaneError(
@@ -512,10 +512,10 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       },
       openPortForward: async ({ targetPort }) => (
         targetPort === 8081
-          ? { ok: false, reason: 'scoped_auth', error: 'failed to open port forward: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true }
-          : { ok: false, reason: 'scoped_auth', error: 'failed to open port forward: scoped_auth (HTTP 403)' }
+          ? { ok: false, reason: 'scoped_auth', error: 'failed to open port forward: turn_authority_invalidated (HTTP 403)', httpStatus: 403, authorityInvalidated: true }
+          : { ok: false, reason: 'scoped_auth', error: 'failed to open port forward: scoped_auth (HTTP 403)', httpStatus: 403 }
       ),
-      listPortForwards: async () => ({ ok: false, reason: 'target_forbidden', error: 'failed to list port forwards: target_forbidden (HTTP 403)' }),
+      listPortForwards: async () => ({ ok: false, reason: 'target_forbidden', error: 'failed to list port forwards: target_forbidden (HTTP 403)', httpStatus: 403 }),
     });
 
     const execGeneric = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'whoami' });
@@ -641,7 +641,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
         seenExecTokens.push(sharedMachineAuthority);
         if (sharedMachineAuthority === 'imta_g2') {
           currentAuth = 'imta_g3';
-          return { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true };
+          return { outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403, authorityInvalidated: true };
         }
         return { outcome: 'completed', ok: true, exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
       },
@@ -673,7 +673,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
         seenCuTokens.push(sharedMachineAuthority);
         if (sharedMachineAuthority === 'imta_g5') {
           currentAuth = 'imta_g6';
-          return { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true };
+          return { outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403, authorityInvalidated: true };
         }
         return { outcome: 'completed', result: { ok: true } as never };
       },
@@ -681,7 +681,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
         seenPfOpenTokens.push(sharedMachineAuthority);
         if (sharedMachineAuthority === 'imta_g6') {
           currentAuth = 'imta_g7';
-          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true };
+          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', httpStatus: 403, authorityInvalidated: true };
         }
         return { ok: true, tunnel: { tunnelId: 'tun_1' } as never };
       },
@@ -689,7 +689,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
         seenPfListTokens.push(sharedMachineAuthority);
         if (sharedMachineAuthority === 'imta_g7') {
           currentAuth = 'imta_g8';
-          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true };
+          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', httpStatus: 403, authorityInvalidated: true };
         }
         return { ok: true, tunnels: [] };
       },
@@ -697,7 +697,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
         seenPfCloseTokens.push(sharedMachineAuthority);
         if (sharedMachineAuthority === 'imta_g8') {
           currentAuth = 'imta_g9';
-          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true };
+          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', httpStatus: 403, authorityInvalidated: true };
         }
         return { ok: true, closedCount: 1, closedTunnelIds: ['tun_1'] };
       },
@@ -740,7 +740,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
 
     let seq = 0;
-    const sameTokenExec = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, authorityInvalidated: true }));
+    const sameTokenExec = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, httpStatus: 403, authorityInvalidated: true }));
     const depsSameToken = createDaemonMachineToolDeps({
       loadCredential: async () => creds,
       loadSharedMachineAuthority: async () => 'imta_same',
@@ -751,7 +751,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(rSame.outcome).toBe('not_dispatched');
     expect(sameTokenExec).toHaveBeenCalledTimes(1);
 
-    const execTwiceFail = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, authorityInvalidated: true }));
+    const execTwiceFail = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, httpStatus: 403, authorityInvalidated: true }));
     const depsTwoChanges = createDaemonMachineToolDeps({
       loadCredential: async () => creds,
       loadSharedMachineAuthority: async () => `imta_v${++seq}`,
@@ -900,5 +900,160 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(cuTransport.outcome).toBe('dispatched_no_result');
     expect(cuTransport.diagnostic).toContain('wait briefly and retry');
     expect(cuTransport.diagnostic).not.toContain('imta_secret999');
+  });
+
+  it('fails closed on non-403 or incomplete-status invalidation markers and distinguishes 429/401/503 envelope status from node offline', async () => {
+    const { MachineControlPlaneError, execRemote: realExecRemote } = await import('../../src/daemon/machine-exec-client.js');
+    const { computerUseCall: realComputerUseCall } = await import('../../src/daemon/computer-use-client.js');
+    const { openPortForward: realOpenPortForward } = await import('../../src/daemon/port-forward-client.js');
+    const { encodeMachineExecHttpEnvelope } = await import('../../shared/remote-exec.js');
+    const { encodeComputerUseHttpEnvelope } = await import('../../shared/computer-use.js');
+
+    let seq = 0;
+    const execNoStatus = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, authorityInvalidated: true }));
+    const exec500 = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, httpStatus: 500, authorityInvalidated: true }));
+    const cu500 = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, httpStatus: 500, authorityInvalidated: true }));
+    const pf500 = vi.fn(async () => ({ ok: false as const, reason: 'scoped_auth' as const, error: 'turn_authority_invalidated', httpStatus: 500, authorityInvalidated: true }));
+    const listNoStatus = vi.fn(async () => {
+      throw new MachineControlPlaneError('http_status', 'turn_authority_invalidated', {
+        serverReason: 'turn_authority_invalidated',
+        authorityInvalidatedHeader: true,
+      });
+    });
+    const file500 = vi.fn(async () => {
+      throw new MachineControlPlaneError('http_status', 'turn_authority_invalidated', {
+        status: 500,
+        serverReason: 'turn_authority_invalidated',
+        authorityInvalidatedHeader: true,
+      });
+    });
+
+    const strictNoRetryDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_next_${++seq}`,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: exec500,
+      computerUseCall: cu500 as never,
+      openPortForward: pf500,
+      sendFileToMachine: file500 as never,
+      fetchFileFromMachine: file500 as never,
+    });
+    expect((await strictNoRetryDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' })).outcome).toBe('not_dispatched');
+    expect((await strictNoRetryDeps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' }))?.outcome).toBe('not_dispatched');
+    expect((await strictNoRetryDeps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 }))?.ok).toBe(false);
+    expect((await strictNoRetryDeps.sendFileToMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a' }))?.ok).toBe(false);
+    expect((await strictNoRetryDeps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a', destinationPath: '/tmp/b' }))?.ok).toBe(false);
+    expect(exec500).toHaveBeenCalledTimes(1);
+    expect(cu500).toHaveBeenCalledTimes(1);
+    expect(pf500).toHaveBeenCalledTimes(1);
+    expect(file500).toHaveBeenCalledTimes(2);
+
+    const missingStatusDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_missing_${++seq}`,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: execNoStatus,
+    });
+    expect((await missingStatusDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' })).outcome).toBe('not_dispatched');
+    expect(execNoStatus).toHaveBeenCalledTimes(1);
+
+    const listMissingStatusDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_list_missing_${++seq}`,
+      listMachines: listNoStatus,
+    });
+    await expect(listMissingStatusDeps.listMachines({})).rejects.toThrow();
+    expect(listNoStatus).toHaveBeenCalledTimes(1);
+
+    // Real envelope flows with Server HTTP status:
+    // 1) HTTP 429 + wireReason target_unavailable -> RATE_LIMITED (NEVER controlled node offline)
+    const rateLimitedDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: (opts) => realExecRemote({
+        ...opts,
+        fetchImpl: (async () => new Response(
+          JSON.stringify(encodeMachineExecHttpEnvelope('not_dispatched', undefined, 'target_unavailable')),
+          { status: 429 },
+        )) as unknown as typeof fetch,
+      }),
+      computerUseCall: (opts) => realComputerUseCall({
+        ...opts,
+        fetchImpl: (async () => new Response(
+          JSON.stringify(encodeComputerUseHttpEnvelope('not_dispatched', undefined, 'target_unavailable')),
+          { status: 429 },
+        )) as unknown as typeof fetch,
+      }),
+    });
+    const exec429 = await rateLimitedDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' });
+    expect(exec429).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.RATE_LIMITED,
+      error: expect.stringMatching(/HTTP 429.*rate limited — wait briefly before retrying/),
+    });
+    expect(exec429.error).not.toContain('temporarily offline');
+
+    const cu429 = await rateLimitedDeps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
+    expect(cu429).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.RATE_LIMITED,
+      error: expect.stringMatching(/HTTP 429.*rate limited — wait briefly before retrying/),
+    });
+    expect(cu429?.error).not.toContain('temporarily offline');
+
+    // 2) HTTP 401 + wireReason scoped_auth -> credential denial (NEVER Server restart / turn invalidation), no retry even with forged header
+    const exec401Calls = vi.fn(async () => new Response(
+      JSON.stringify(encodeMachineExecHttpEnvelope('not_dispatched', undefined, 'scoped_auth')),
+      { status: 401, headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' } },
+    ));
+    const auth401Deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_401_${++seq}`,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: (opts) => realExecRemote({ ...opts, fetchImpl: exec401Calls as unknown as typeof fetch }),
+    });
+    const exec401 = await auth401Deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' });
+    expect(exec401).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringMatching(/HTTP 401.*waiting will not help/),
+    });
+    expect(exec401.error).not.toContain('Server restart');
+    expect(exec401.error).not.toContain('transient interruption');
+    expect(exec401Calls).toHaveBeenCalledTimes(1);
+
+    // 3) HTTP 503 + wireReason target_unavailable on computerUseCall (e.g. Server DB write failure) -> Server transient error, NOT offline
+    //    Contrast HTTP 200 + wireReason target_unavailable -> controlled node offline
+    const server503Deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      computerUseCall: (opts) => realComputerUseCall({
+        ...opts,
+        fetchImpl: (async () => new Response(
+          JSON.stringify(encodeComputerUseHttpEnvelope('not_dispatched', undefined, 'target_unavailable')),
+          { status: 503 },
+        )) as unknown as typeof fetch,
+      }),
+      openPortForward: (opts) => realOpenPortForward({
+        ...opts,
+        fetchImpl: (async () => new Response(
+          JSON.stringify({ ok: false, reason: 'scoped_auth', error: 'unauthorized' }),
+          { status: 401, headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' } },
+        )) as unknown as typeof fetch,
+      }),
+    });
+    const cu503 = await server503Deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
+    expect(cu503).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      error: expect.stringMatching(/HTTP 503.*temporary Server or network unavailability/),
+    });
+    const pf401 = await server503Deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 });
+    expect(pf401).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringMatching(/HTTP 401.*waiting will not help/),
+    });
+    expect(pf401?.error).not.toContain('Server restart');
   });
 });

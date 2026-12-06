@@ -137,9 +137,11 @@ function errorFromPayload(
   const headerInvalidated = res.headers.get(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
   const details = extractHttpErrorDetailsFromObject(payload, status, headerInvalidated);
   const rawReason = typeof payload?.reason === 'string' ? payload.reason.trim() : undefined;
-  const explicitInvalidation = headerInvalidated
+  const explicitInvalidation = status === 403 && (
+    headerInvalidated
     || details.serverReason === TURN_AUTHORITY_INVALIDATED_REASON
-    || details.serverError === TURN_AUTHORITY_INVALIDATED_REASON;
+    || details.serverError === TURN_AUTHORITY_INVALIDATED_REASON
+  );
   const authorityClassification = classifyAuthorityDetails(details);
 
   const reason: PortForwardErrorCode = rawReason && PORT_FORWARD_ERROR_SET.has(rawReason)

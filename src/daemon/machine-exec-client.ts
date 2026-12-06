@@ -65,6 +65,7 @@ export interface ExecRemoteOptions {
 export interface ExecRemoteResult {
   outcome: RemoteExecOutcome;
   reason?: MachineExecHttpReason;
+  httpStatus?: number;
   authorityInvalidated?: boolean;
   diagnostic?: string;
   ok?: boolean;
@@ -221,6 +222,13 @@ export function classifyAuthorityDetails(
   details?: ControlPlaneHttpErrorDetails,
   message?: string,
 ): AuthorityDenialClassification {
+  if (details?.status !== undefined && details.status !== 403) {
+    return 'none';
+  }
+  const isHttp403 = details?.status === 403 || (details?.status === undefined && Boolean(message && /\bhttp_403\b/.test(message)));
+  if (!isHttp403) {
+    return 'none';
+  }
   const serverReason = details?.serverReason;
   const serverError = details?.serverError;
   if (
@@ -239,10 +247,7 @@ export function classifyAuthorityDetails(
   if (isSpecificPolicyCode(serverReason) || isSpecificPolicyCode(serverError)) {
     return 'none';
   }
-  if (serverReason === 'scoped_auth' || serverError === 'scoped_auth') {
-    return 'possible_turn_invalidation';
-  }
-  if (details?.status === 403 || (message ? /\bhttp_403\b/.test(message) : false)) {
+  if (serverReason === 'scoped_auth' || serverError === 'scoped_auth' || isHttp403) {
     return 'possible_turn_invalidation';
   }
   return 'none';
@@ -325,11 +330,15 @@ export function buildTransportDiagnostic(err: unknown): string {
   return `${formatRemoteControlGuidanceMessage(`transport error: ${detail}`, { kind: 'transport', postDispatch: true })}; dispatch outcome is indeterminate — verify remote state before repeating`;
 }
 
-const OFFLINE_CODES = new Set<string>([
-  'target_unavailable',
+const SPECIFIC_NODE_OFFLINE_CODES = new Set<string>([
   'daemon_offline',
   'node_offline',
   'exec_offline',
+]);
+
+const OFFLINE_CODES = new Set<string>([
+  'target_unavailable',
+  ...SPECIFIC_NODE_OFFLINE_CODES,
 ]);
 
 const PERMISSION_CODES = new Set<string>([
@@ -389,22 +398,28 @@ export function formatRemoteControlGuidanceMessage(
     });
   }
   const codes = [options.reason, options.error].filter((v): v is string => typeof v === 'string' && v.length > 0);
+  if (options.status === 429 || codes.includes('rate_limited')) {
+    return `${prefix} (${RATE_LIMITED_HINT})`;
+  }
   if (codes.includes(SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON)) {
     return `${prefix} (${SHARED_HOST_TURN_REQUIRED_HINT})`;
   }
   if (codes.includes(MACHINE_DENIAL_REASON.EXEC_DISABLED) || codes.includes('exec_disabled')) {
     return `${prefix} (${EXEC_DISABLED_HINT})`;
   }
-  if (codes.some((code) => OFFLINE_CODES.has(code))) {
+  if (codes.some((code) => SPECIFIC_NODE_OFFLINE_CODES.has(code))) {
     return `${prefix} (${NODE_OFFLINE_HINT})`;
   }
-  if (options.status === 429 || codes.includes('rate_limited')) {
-    return `${prefix} (${RATE_LIMITED_HINT})`;
+  if (options.status !== undefined && options.status >= 500) {
+    return `${prefix} (${CONTROL_PLANE_TRANSIENT_HINT})`;
+  }
+  if (codes.some((code) => OFFLINE_CODES.has(code))) {
+    return `${prefix} (${NODE_OFFLINE_HINT})`;
   }
   if (codes.some((code) => PERMISSION_CODES.has(code)) || options.status === 401 || options.status === 403) {
     return `${prefix} (${PERMISSION_DENIED_HINT})`;
   }
-  if (options.kind === 'transport' || (options.status !== undefined && options.status >= 500) || codes.some((code) => TRANSIENT_CODES.has(code))) {
+  if (options.kind === 'transport' || codes.some((code) => TRANSIENT_CODES.has(code))) {
     return `${prefix} (${CONTROL_PLANE_TRANSIENT_HINT})`;
   }
   return prefix;
@@ -481,10 +496,11 @@ export async function readBoundedText(res: Response, maxBytes: number): Promise<
   return null;
 }
 
-function resultFromEnvelope(e: MachineExecHttpEnvelope): ExecRemoteResult {
+function resultFromEnvelope(e: MachineExecHttpEnvelope, httpStatus?: number): ExecRemoteResult {
   return {
     outcome: e.outcome,
     reason: e.reason,
+    ...(httpStatus !== undefined && e.outcome === 'not_dispatched' ? { httpStatus } : {}),
     ...(e.ok !== undefined ? { ok: e.ok } : {}),
     ...(e.exitCode !== undefined ? { exitCode: e.exitCode } : {}),
     ...(e.stdout !== undefined ? { stdout: e.stdout } : {}),
@@ -559,7 +575,7 @@ async function readExecStream(
   } catch {
     return null;
   }
-  return invalid || !terminal ? null : resultFromEnvelope(terminal);
+  return invalid || !terminal ? null : resultFromEnvelope(terminal, res.status);
 }
 
 /** Run a one-shot command on a controlled target via the relay. Never throws; ambiguity → indeterminate. */
@@ -603,9 +619,10 @@ export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteRes
   try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
   const decoded = decodeMachineExecHttpEnvelope(parsed);
   if (!decoded.ok) return indeterminateFromHttp(parsed);
-  const result = resultFromEnvelope(decoded.value);
+  const result = resultFromEnvelope(decoded.value, res.status);
   if (
     result.outcome === 'not_dispatched'
+    && res.status === 403
     && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON
   ) {
     result.authorityInvalidated = true;

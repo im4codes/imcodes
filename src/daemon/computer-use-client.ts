@@ -32,6 +32,7 @@ export interface ComputerUseRemoteResult {
   outcome: ComputerUseOutcome;
   result?: ComputerUseResult;
   reason?: ComputerUseHttpReason;
+  httpStatus?: number;
   authorityInvalidated?: boolean;
   diagnostic?: string;
   error?: string;
@@ -99,13 +100,17 @@ export async function computerUseCall(opts: ComputerUseRemoteOptions): Promise<C
   try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
   const decoded = decodeComputerUseHttpEnvelope(parsed);
   if (!decoded.ok) return indeterminateFromHttp(parsed);
+  const outcome = decoded.value.outcome;
+  const httpStatus = outcome === 'not_dispatched' && typeof res.status === 'number' ? res.status : undefined;
+  const authorityInvalidated =
+    outcome === 'not_dispatched'
+    && res.status === 403
+    && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
   return {
-    outcome: decoded.value.outcome,
+    outcome,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(decoded.value.result ? { result: decoded.value.result } : {}),
     ...(decoded.value.reason ? { reason: decoded.value.reason } : {}),
-    ...(decoded.value.outcome === 'not_dispatched'
-      && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON
-      ? { authorityInvalidated: true }
-      : {}),
+    ...(authorityInvalidated ? { authorityInvalidated: true } : {}),
   };
 }

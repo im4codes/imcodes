@@ -110,7 +110,14 @@ function matchingMachines(all: readonly MachineListItem[], machine: string): Mac
 /** Translate the server's route-level denial into the stable MCP vocabulary. */
 function machineDispatchFailureReason(
   reason: MachineExecHttpReason | ComputerUseHttpReason | undefined,
+  httpStatus?: number,
 ): MCPErrorReason {
+  if (httpStatus === 429 || (reason as string | undefined) === 'rate_limited') {
+    return MCP_ERROR_REASONS.RATE_LIMITED;
+  }
+  if (httpStatus !== undefined && httpStatus >= 500) {
+    return MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+  }
   if (
     reason === 'target_unavailable'
     || (reason as string | undefined) === 'daemon_offline'
@@ -215,6 +222,35 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     return null;
   };
 
+  const isConfirmed403ControlPlaneError = (err: unknown): err is MachineControlPlaneError => (
+    err instanceof MachineControlPlaneError
+    && err.kind === 'http_status'
+    && err.details?.status === 403
+    && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
+  );
+
+  const isConfirmed403DispatchInvalidation = (res: {
+    outcome: string;
+    httpStatus?: number;
+    authorityInvalidated?: boolean;
+  }): boolean => (
+    res.outcome === 'not_dispatched'
+    && res.httpStatus === 403
+    && res.authorityInvalidated === true
+  );
+
+  const isConfirmed403PortForwardInvalidation = (res: {
+    ok: boolean;
+    httpStatus?: number;
+    authorityInvalidated?: boolean;
+    authorityClassification?: AuthorityDenialClassification;
+  }): boolean => (
+    !res.ok
+    && res.httpStatus === 403
+    && res.authorityInvalidated === true
+    && res.authorityClassification !== 'none'
+  );
+
   const listWithActiveAuthority = async (
     creds: DaemonCredential,
     includeOffline: boolean,
@@ -229,7 +265,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         sharedMachineAuthority,
       };
     } catch (err) {
-      if (err instanceof MachineControlPlaneError && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation') {
+      if (isConfirmed403ControlPlaneError(err)) {
         const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
         if (freshToken) {
           return {
@@ -272,23 +308,29 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   const formatDispatchRefusalError = (
     httpReason: string | undefined,
     authorityInvalidated?: boolean,
+    httpStatus?: number,
   ): string => {
-    if (authorityInvalidated || httpReason === TURN_AUTHORITY_INVALIDATED_REASON) {
-      return formatTurnAuthorityInvalidationMessage(
-        `machine dispatch refused: ${httpReason ?? TURN_AUTHORITY_INVALIDATED_REASON}`,
-        { classification: 'confirmed_turn_invalidation', postDispatch: false },
-      );
+    const label = httpReason ?? (authorityInvalidated ? TURN_AUTHORITY_INVALIDATED_REASON : 'unknown');
+    const prefix = httpStatus !== undefined
+      ? `machine dispatch refused: ${label} (HTTP ${httpStatus})`
+      : `machine dispatch refused: ${label}`;
+    if (httpStatus === 403 && (authorityInvalidated || httpReason === TURN_AUTHORITY_INVALIDATED_REASON)) {
+      return formatTurnAuthorityInvalidationMessage(prefix, {
+        classification: 'confirmed_turn_invalidation',
+        postDispatch: false,
+      });
     }
-    if (httpReason === 'scoped_auth') {
-      return formatTurnAuthorityInvalidationMessage(
-        'machine dispatch refused: scoped_auth',
-        { classification: 'possible_turn_invalidation', postDispatch: false },
-      );
+    if (httpReason === 'scoped_auth' && httpStatus === 403) {
+      return formatTurnAuthorityInvalidationMessage(prefix, {
+        classification: 'possible_turn_invalidation',
+        postDispatch: false,
+      });
     }
-    return formatRemoteControlGuidanceMessage(
-      `machine dispatch refused: ${httpReason ?? 'unknown'}`,
-      { reason: httpReason, postDispatch: false },
-    );
+    return formatRemoteControlGuidanceMessage(prefix, {
+      reason: httpReason === 'scoped_auth' && httpStatus === 401 ? 'unauthorized' : httpReason,
+      status: httpStatus,
+      postDispatch: false,
+    });
   };
 
   const formatPortForwardFailure = (res: {
@@ -300,11 +342,13 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     diagnosticCode?: string;
   }) => {
     const classification: AuthorityDenialClassification = res.authorityClassification ?? (
-      res.authorityInvalidated || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
-        ? 'confirmed_turn_invalidation'
-        : res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH
-          ? 'possible_turn_invalidation'
-          : 'none'
+      res.httpStatus === 403
+        ? (res.authorityInvalidated || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
+            ? 'confirmed_turn_invalidation'
+            : res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH
+              ? 'possible_turn_invalidation'
+              : 'none')
+        : 'none'
     );
     const derivedError = res.diagnosticCode
       ?? (res.error.includes(SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON)
@@ -503,21 +547,18 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(onOutput ? { onOutput } : {}),
       });
       let remote = await runExec(sharedMachineAuthority);
-      if (
-        remote.outcome === 'not_dispatched'
-        && (remote.authorityInvalidated || (remote.reason as string | undefined) === TURN_AUTHORITY_INVALIDATED_REASON)
-      ) {
+      if (isConfirmed403DispatchInvalidation(remote)) {
         const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
         if (freshToken) {
           remote = await runExec(freshToken);
         }
       }
-      const { reason: httpReason, authorityInvalidated, ...result } = remote;
+      const { reason: httpReason, authorityInvalidated, httpStatus, ...result } = remote;
       return result.outcome === 'not_dispatched'
         ? {
             ...result,
-            reason: machineDispatchFailureReason(httpReason),
-            error: formatDispatchRefusalError(httpReason, authorityInvalidated),
+            reason: machineDispatchFailureReason(httpReason, httpStatus),
+            error: formatDispatchRefusalError(httpReason, authorityInvalidated, httpStatus),
           }
         : result;
     },
@@ -538,12 +579,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         const result = await runSend(resolved.sharedMachineAuthority);
         return { ok: true, ...result };
       } catch (err) {
-        if (
-          err instanceof MachineControlPlaneError
-          && err.kind === 'http_status'
-          && err.details?.status === 403
-          && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
-        ) {
+        if (isConfirmed403ControlPlaneError(err)) {
           const freshToken = await resolveFreshRetryToken(resolved.sharedMachineAuthority);
           if (freshToken) {
             try {
@@ -576,12 +612,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         const result = await runFetch(resolved.sharedMachineAuthority);
         return { ok: true, ...result };
       } catch (err) {
-        if (
-          err instanceof MachineControlPlaneError
-          && err.kind === 'http_status'
-          && err.details?.status === 403
-          && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
-        ) {
+        if (isConfirmed403ControlPlaneError(err)) {
           const freshToken = await resolveFreshRetryToken(resolved.sharedMachineAuthority);
           if (freshToken) {
             try {
@@ -640,7 +671,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       try {
         all = await listWithAuthority(creds, true, activeAuthority);
       } catch (err) {
-        if (err instanceof MachineControlPlaneError && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation') {
+        if (isConfirmed403ControlPlaneError(err)) {
           const freshToken = await resolveFreshRetryToken(activeAuthority);
           if (freshToken) {
             activeAuthority = freshToken;
@@ -690,21 +721,18 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(resourceOwner ? { resourceOwner } : {}),
       });
       let remote = await runComputerUse(activeAuthority);
-      if (
-        remote.outcome === 'not_dispatched'
-        && (remote.authorityInvalidated || (remote.reason as string | undefined) === TURN_AUTHORITY_INVALIDATED_REASON)
-      ) {
+      if (isConfirmed403DispatchInvalidation(remote)) {
         const freshToken = await resolveFreshRetryToken(activeAuthority);
         if (freshToken) {
           remote = await runComputerUse(freshToken);
         }
       }
-      const { reason: httpReason, authorityInvalidated, ...result } = remote;
+      const { reason: httpReason, authorityInvalidated, httpStatus, ...result } = remote;
       return result.outcome === 'not_dispatched'
         ? {
             ...result,
-            reason: machineDispatchFailureReason(httpReason),
-            error: formatDispatchRefusalError(httpReason, authorityInvalidated),
+            reason: machineDispatchFailureReason(httpReason, httpStatus),
+            error: formatDispatchRefusalError(httpReason, authorityInvalidated, httpStatus),
           }
         : result;
     },
@@ -721,10 +749,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...input,
       });
       let res = await runOpen(sharedMachineAuthority);
-      if (
-        !res.ok
-        && (res.authorityInvalidated || res.authorityClassification === 'confirmed_turn_invalidation' || (res.reason as string) === TURN_AUTHORITY_INVALIDATED_REASON)
-      ) {
+      if (isConfirmed403PortForwardInvalidation(res)) {
         const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
         if (freshToken) res = await runOpen(freshToken);
       }
@@ -747,10 +772,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(input?.signal ? { signal: input.signal } : {}),
       });
       let res = await runList(sharedMachineAuthority);
-      if (
-        !res.ok
-        && (res.authorityInvalidated || res.authorityClassification === 'confirmed_turn_invalidation' || (res.reason as string) === TURN_AUTHORITY_INVALIDATED_REASON)
-      ) {
+      if (isConfirmed403PortForwardInvalidation(res)) {
         const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
         if (freshToken) res = await runList(freshToken);
       }
@@ -775,10 +797,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(input.signal ? { signal: input.signal } : {}),
       });
       let res = await runClose(sharedMachineAuthority);
-      if (
-        !res.ok
-        && (res.authorityInvalidated || res.authorityClassification === 'confirmed_turn_invalidation' || (res.reason as string) === TURN_AUTHORITY_INVALIDATED_REASON)
-      ) {
+      if (isConfirmed403PortForwardInvalidation(res)) {
         const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
         if (freshToken) res = await runClose(freshToken);
       }

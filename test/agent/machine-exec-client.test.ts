@@ -360,7 +360,8 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
         headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
       })) as unknown as typeof fetch,
     });
-    expect(confirmed).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true });
+    const { classifyAuthorityDetails } = await import('../../src/daemon/machine-exec-client.js');
+    expect(confirmed).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403, authorityInvalidated: true });
 
     const generic = await execRemote({
       serverUrl: 'https://relay.example',
@@ -372,7 +373,23 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
         encodeMachineExecHttpEnvelope('not_dispatched', undefined, 'scoped_auth'),
       ), { status: 403 })) as unknown as typeof fetch,
     });
-    expect(generic).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+    expect(generic).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 403 });
+
+    // Non-403 status (401/500/429) must NEVER propagate authorityInvalidated or turn-invalidation classification
+    const non403WithHeader = await execRemote({
+      ...base,
+      command: 'pwd',
+      fetchImpl: (async () => new Response(JSON.stringify(
+        encodeMachineExecHttpEnvelope('not_dispatched', undefined, 'scoped_auth'),
+      ), {
+        status: 401,
+        headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
+      })) as unknown as typeof fetch,
+    });
+    expect(non403WithHeader).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth', httpStatus: 401 });
+    expect(classifyAuthorityDetails({ status: 500, serverReason: 'turn_authority_invalidated', authorityInvalidatedHeader: true })).toBe('none');
+    expect(classifyAuthorityDetails({ status: 401, serverReason: 'scoped_auth' })).toBe('none');
+    expect(classifyAuthorityDetails({ serverReason: 'turn_authority_invalidated' })).toBe('none');
 
     const indeterminate = await execRemote({
       serverUrl: 'https://relay.example',
