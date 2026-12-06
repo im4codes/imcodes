@@ -1,4 +1,8 @@
 import type { PluginListenerHandle } from '@capacitor/core';
+import {
+  isGlobalTaskAttentionNeeded,
+  isGlobalTaskTerminalStatus,
+} from '@shared/global-task-mode.js';
 import { getAgentBadgeConfig } from './agent-display.js';
 import { isNative, isValidServerUrl } from './native.js';
 
@@ -62,10 +66,17 @@ export interface NativeProActiveSubSessionLike {
 
 export interface NativeProPendingQuestionLike {
   sessionName: string;
-  questions?: ReadonlyArray<{ header?: string | null }>;
+  questions?: ReadonlyArray<{ header?: string | null; question?: string | null }>;
+}
+
+export interface NativeProActiveBrainLike {
+  serverId: string;
+  sessionName: string;
+  agentType?: string | null;
 }
 
 export interface NativeProActiveTaskLike {
+  serverId?: string | null;
   taskId?: string;
   title?: string | null;
   status: string;
@@ -86,9 +97,6 @@ export interface NativeProActiveTaskLike {
   auditor?: string | null;
   projectName?: string | null;
 }
-
-const ATTENTION_TASK_FLAGS = new Set(['blocked', 'needs_input', 'executor_silent', 'auditor_silent']);
-const TERMINAL_TASK_STATUSES = new Set(['done', 'cancelled']);
 
 function cleanActiveItemLabel(raw: string): string {
   const trimmed = raw.trim();
@@ -119,16 +127,28 @@ function normalizeLiveActivityStage(raw: unknown): NativeProLiveActivityStage | 
     : undefined;
 }
 
+function buildServerScopedKey(serverId: string, id: string): string {
+  return `${serverId}\u0000${id}`;
+}
+
 function toNativeProActiveItem(
   rawLabel: string,
   agentType: string | null | undefined,
   state: 'running' | 'waiting',
+  enrichment?: {
+    stage?: NativeProLiveActivityStage;
+    detail?: string;
+    isAbnormal?: boolean;
+  },
 ): NativeProLiveActivityItem {
   const badgeCfg = getAgentBadgeConfig(agentType);
   return {
     label: cleanActiveItemLabel(rawLabel),
     ...(badgeCfg ? { badge: badgeCfg.label, colorHex: badgeCfg.color } : {}),
     state,
+    ...(enrichment?.stage ? { stage: enrichment.stage } : {}),
+    ...(enrichment?.detail ? { detail: enrichment.detail } : {}),
+    ...(enrichment?.isAbnormal ? { isAbnormal: true } : {}),
   };
 }
 
@@ -154,23 +174,40 @@ function inferAgentTypeFromModel(rawModel: string | null | undefined): string | 
 function resolveTaskAgentType(
   task: NativeProActiveTaskLike,
   stage: NativeProLiveActivityStage,
+  selectedServerId: string,
   mainByName: ReadonlyMap<string, NativeProActiveMainSessionLike>,
   subByName: ReadonlyMap<string, NativeProActiveSubSessionLike>,
+  brainByServerAndSession: ReadonlyMap<string, NativeProActiveBrainLike>,
 ): string | undefined {
+  const taskServerId = task.serverId?.trim() || '';
+  const matchesSelectedServer = !selectedServerId || !taskServerId || taskServerId === selectedServerId;
+
   if (stage === 'auditing') {
-    const auditorSub = (task.auditor && subByName.get(task.auditor))
-      || (task.auditorLabel && subByName.get(task.auditorLabel))
-      || undefined;
-    if (auditorSub?.type) return auditorSub.type;
-    const inferredAuditor = inferAgentTypeFromModel(task.auditorModel);
-    if (inferredAuditor) return inferredAuditor;
+    if (matchesSelectedServer) {
+      const auditorSub = (task.auditor && subByName.get(task.auditor))
+        || (task.auditorLabel && subByName.get(task.auditorLabel))
+        || undefined;
+      if (auditorSub?.type) return auditorSub.type;
+    }
+    return inferAgentTypeFromModel(task.auditorModel);
   }
-  const execSub = (task.executorLabel && subByName.get(task.executorLabel)) || undefined;
-  if (execSub?.type) return execSub.type;
+
+  if (matchesSelectedServer) {
+    const execSub = (task.executorLabel && subByName.get(task.executorLabel)) || undefined;
+    if (execSub?.type) return execSub.type;
+  }
   const inferredExec = inferAgentTypeFromModel(task.executorModel);
   if (inferredExec) return inferredExec;
-  const brain = task.brainSession ? mainByName.get(task.brainSession) : undefined;
-  return brain?.agentType ?? undefined;
+
+  const brainSession = task.brainSession?.trim() || '';
+  if (brainSession && taskServerId) {
+    const serverBrain = brainByServerAndSession.get(buildServerScopedKey(taskServerId, brainSession));
+    if (serverBrain?.agentType) return serverBrain.agentType;
+  }
+  if (matchesSelectedServer && brainSession) {
+    return mainByName.get(brainSession)?.agentType ?? undefined;
+  }
+  return undefined;
 }
 
 interface NormalizedTaskEntry {
@@ -181,11 +218,13 @@ interface NormalizedTaskEntry {
 
 function normalizeActiveTaskEntry(
   task: NativeProActiveTaskLike,
+  selectedServerId: string,
   mainByName: ReadonlyMap<string, NativeProActiveMainSessionLike>,
   subByName: ReadonlyMap<string, NativeProActiveSubSessionLike>,
+  brainByServerAndSession: ReadonlyMap<string, NativeProActiveBrainLike>,
 ): NormalizedTaskEntry | null {
   const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
-  if (task.isTerminal === true || TERMINAL_TASK_STATUSES.has(status)) {
+  if (task.isTerminal === true || isGlobalTaskTerminalStatus(status)) {
     return null;
   }
   const rawLabel = task.title?.trim()
@@ -196,15 +235,18 @@ function normalizeActiveTaskEntry(
   if (!rawLabel) return null;
 
   const flags = Array.isArray(task.flags) ? task.flags : [];
-  const hasAttentionFlag = Boolean(task.needsAttention)
-    || flags.some((flag) => ATTENTION_TASK_FLAGS.has(flag));
+  const hasBlocker = status === 'blocked'
+    || status === 'needs_input'
+    || Boolean(task.needsAttention)
+    || isGlobalTaskAttentionNeeded(status, flags);
 
   let stage: NativeProLiveActivityStage;
   let state: 'running' | 'waiting';
   let isAbnormal = false;
   let priority: 1 | 2 | 3 | 4;
 
-  if (status === 'blocked' || status === 'needs_input' || status === 'awaiting_brain_decision') {
+  // Check blocker/attention BEFORE rework so a blocked rework pair escalates to priority 1 waiting.
+  if (hasBlocker) {
     stage = 'blocked';
     state = 'waiting';
     isAbnormal = true;
@@ -214,11 +256,6 @@ function normalizeActiveTaskEntry(
     state = 'running';
     isAbnormal = true;
     priority = 2;
-  } else if (hasAttentionFlag) {
-    stage = 'blocked';
-    state = 'waiting';
-    isAbnormal = true;
-    priority = 1;
   } else if (status === 'in_audit' || status === 'awaiting_audit') {
     stage = 'auditing';
     state = 'running';
@@ -233,7 +270,14 @@ function normalizeActiveTaskEntry(
     priority = 4;
   }
 
-  const agentType = resolveTaskAgentType(task, stage, mainByName, subByName);
+  const agentType = resolveTaskAgentType(
+    task,
+    stage,
+    selectedServerId,
+    mainByName,
+    subByName,
+    brainByServerAndSession,
+  );
   const badgeCfg = getAgentBadgeConfig(agentType);
   const round = normalizeTaskRound(task.round);
   const startedAt = task.startedAt !== undefined
@@ -242,9 +286,9 @@ function normalizeActiveTaskEntry(
   const detail = cleanActiveItemDetail(task.liveSummary)
     ?? cleanActiveItemDetail(task.lastAudit?.summary);
 
-  const key = task.taskId?.trim()
-    ? `task:${task.taskId.trim()}`
-    : `task:${rawLabel.toLowerCase()}`;
+  const serverScope = task.serverId?.trim() || '';
+  const idPart = task.taskId?.trim() || rawLabel.toLowerCase();
+  const key = `task:${buildServerScopedKey(serverScope, idPart)}`;
 
   return {
     key,
@@ -276,6 +320,8 @@ export function buildNativeProActiveItems(params: {
   runningSubs: ReadonlyArray<NativeProActiveSubSessionLike>;
   pendingQuestions: ReadonlyArray<NativeProPendingQuestionLike>;
   activeTasks?: ReadonlyArray<NativeProActiveTaskLike>;
+  selectedServerId?: string | null;
+  globalBrains?: ReadonlyArray<NativeProActiveBrainLike>;
 }): NativeProLiveActivityItem[] {
   const mainByName = new Map<string, NativeProActiveMainSessionLike>();
   for (const session of params.visibleMainSessions) {
@@ -285,19 +331,34 @@ export function buildNativeProActiveItems(params: {
   for (const sub of params.subSessions) {
     subByName.set(sub.sessionName, sub);
   }
+  const brainByServerAndSession = new Map<string, NativeProActiveBrainLike>();
+  for (const brain of params.globalBrains ?? []) {
+    if (brain.serverId && brain.sessionName) {
+      brainByServerAndSession.set(buildServerScopedKey(brain.serverId, brain.sessionName), brain);
+    }
+  }
+  const selectedServerId = params.selectedServerId?.trim() || '';
 
   const blockedTasks: NormalizedTaskEntry[] = [];
   const reworkTasks: NormalizedTaskEntry[] = [];
   const auditingTasks: NormalizedTaskEntry[] = [];
   const workingTasks: NormalizedTaskEntry[] = [];
   for (const task of params.activeTasks ?? []) {
-    const entry = normalizeActiveTaskEntry(task, mainByName, subByName);
+    const entry = normalizeActiveTaskEntry(
+      task,
+      selectedServerId,
+      mainByName,
+      subByName,
+      brainByServerAndSession,
+    );
     if (!entry) continue;
     if (entry.priority === 1) blockedTasks.push(entry);
     else if (entry.priority === 2) reworkTasks.push(entry);
     else if (entry.priority === 3) auditingTasks.push(entry);
     else workingTasks.push(entry);
   }
+  const hasTaskEnrichment =
+    blockedTasks.length + reworkTasks.length + auditingTasks.length + workingTasks.length > 0;
 
   const items: NativeProLiveActivityItem[] = [];
   const seen = new Set<string>();
@@ -316,20 +377,28 @@ export function buildNativeProActiveItems(params: {
     if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
     if (!q.sessionName || seen.has(q.sessionName)) continue;
     seen.add(q.sessionName);
+    const questionEnrichment = hasTaskEnrichment
+      ? {
+          stage: 'waiting' as const,
+          detail: cleanActiveItemDetail(q.questions?.[0]?.question)
+            ?? cleanActiveItemDetail(q.questions?.[0]?.header),
+          isAbnormal: true,
+        }
+      : undefined;
     const main = mainByName.get(q.sessionName);
     if (main) {
       const label = main.label?.trim() || main.project?.trim() || main.name;
-      items.push(toNativeProActiveItem(label, main.agentType, 'waiting'));
+      items.push(toNativeProActiveItem(label, main.agentType, 'waiting', questionEnrichment));
       continue;
     }
     const sub = subByName.get(q.sessionName);
     if (sub) {
       const label = sub.label?.trim() || sub.sessionName;
-      items.push(toNativeProActiveItem(label, sub.type, 'waiting'));
+      items.push(toNativeProActiveItem(label, sub.type, 'waiting', questionEnrichment));
       continue;
     }
     const fallbackLabel = q.questions?.[0]?.header?.trim() || q.sessionName;
-    items.push(toNativeProActiveItem(fallbackLabel, undefined, 'waiting'));
+    items.push(toNativeProActiveItem(fallbackLabel, undefined, 'waiting', questionEnrichment));
   }
 
   pushTaskBucket(reworkTasks);

@@ -431,4 +431,171 @@ describe('pro-extension thin Capacitor bridge', () => {
     ]);
     expect((sent.activeItems[0]!.detail as string).length).toBeLessThanOrEqual(120);
   });
+
+  it('escalates blocked/needs_input flagged rework to priority 1, marks mixed pending questions abnormal, and scopes tasks/badges by serverId', () => {
+    const mixedItems = buildNativeProActiveItems({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { name: 'deck_app_brain', label: 'Alpha Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [
+        { sessionName: 'deck_sub_exec', label: 'Exec', type: 'codex-sdk' },
+      ],
+      runningMain: [],
+      runningSubs: [],
+      globalBrains: [
+        { serverId: 'srv-2', sessionName: 'deck_app_brain', agentType: 'codex-sdk' },
+      ],
+      pendingQuestions: [
+        {
+          sessionName: 'deck_sub_exec',
+          questions: [{ header: 'Approve Migration', question: '  Confirm production DB rollout?  '.repeat(6) }],
+        },
+      ],
+      activeTasks: [
+        {
+          serverId: 'srv-1',
+          taskId: 'tsk_rework_normal',
+          title: 'Normal rework task',
+          status: 'rework',
+          round: 2,
+          executorModel: 'claude-sonnet-4',
+          startedAt: 1_700_000_100_000,
+        },
+        {
+          serverId: 'srv-1',
+          taskId: 'tsk_rework_blocked',
+          title: 'Blocked rework task',
+          status: 'rework',
+          flags: ['needs_input'],
+          round: 3,
+          liveSummary: 'Waiting on API key decision',
+          startedAt: 1_700_000_200_000,
+          brainSession: 'deck_app_brain',
+        },
+        {
+          serverId: 'srv-1',
+          taskId: 'tsk_working_audit',
+          title: 'Background audit',
+          status: 'in_audit',
+          round: 1,
+          auditorModel: 'gpt-5-codex',
+          startedAt: 1_700_000_300_000,
+        },
+      ],
+    });
+
+    expect(mixedItems).toEqual([
+      {
+        label: 'Blocked rework task',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'waiting',
+        stage: 'blocked',
+        round: 3,
+        startedAt: 1_700_000_200_000,
+        detail: 'Waiting on API key decision',
+        isAbnormal: true,
+      },
+      {
+        label: 'Exec',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'waiting',
+        stage: 'waiting',
+        detail: 'Confirm production DB rollout? '.repeat(6).trim().slice(0, 120),
+        isAbnormal: true,
+      },
+      {
+        label: 'Normal rework task',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        stage: 'rework',
+        round: 2,
+        startedAt: 1_700_000_100_000,
+        isAbnormal: true,
+      },
+      {
+        label: 'Background audit',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'running',
+        stage: 'auditing',
+        round: 1,
+        startedAt: 1_700_000_300_000,
+      },
+    ]);
+    expect(mixedItems[1]!.detail!.length).toBeLessThanOrEqual(120);
+
+    // Server-scoped deduplication and badge lookup: identical taskId/title/brainSession on two servers
+    // must keep both tasks and never apply srv-1 local session agentType ('cc') to srv-2/srv-3!
+    const multiServerItems = buildNativeProActiveItems({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { name: 'deck_app_brain', label: 'Alpha', project: 'Alpha', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [
+        { sessionName: 'deck_auditor', label: 'Local Auditor', type: 'agy-sdk' },
+      ],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      globalBrains: [
+        { serverId: 'srv-2', sessionName: 'deck_app_brain', agentType: 'codex-sdk' },
+      ],
+      activeTasks: [
+        {
+          serverId: 'srv-1',
+          taskId: 'tsk_shared_id',
+          title: 'Deploy shared task',
+          status: 'working',
+          brainSession: 'deck_app_brain',
+          startedAt: 1_700_000_100_000,
+        },
+        {
+          serverId: 'srv-2',
+          taskId: 'tsk_shared_id',
+          title: 'Deploy shared task',
+          status: 'working',
+          brainSession: 'deck_app_brain',
+          startedAt: 1_700_000_200_000,
+        },
+        {
+          serverId: 'srv-3',
+          taskId: 'tsk_shared_id',
+          title: 'Deploy shared task',
+          status: 'in_audit',
+          brainSession: 'deck_app_brain',
+          auditor: 'deck_auditor',
+          startedAt: 1_700_000_300_000,
+        },
+      ],
+    });
+
+    expect(multiServerItems).toEqual([
+      {
+        label: 'Deploy shared task',
+        state: 'running',
+        stage: 'auditing',
+        startedAt: 1_700_000_300_000,
+      },
+      {
+        label: 'Deploy shared task',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        stage: 'working',
+        startedAt: 1_700_000_100_000,
+      },
+      {
+        label: 'Deploy shared task',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'running',
+        stage: 'working',
+        startedAt: 1_700_000_200_000,
+      },
+    ]);
+  });
 });

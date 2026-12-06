@@ -112,7 +112,7 @@ import {
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
 } from './global-task-mode-store.js';
-import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import type { GlobalTaskBrainSummary, GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import type { PendingTaskQuotePayload } from './hooks/usePendingTaskQuote.js';
 import type { CloudDocsMainChatContext } from './components/CloudDocsMainChatFloat.js';
 import {
@@ -1649,17 +1649,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     syncTaskModeOpenPersistence(showTaskMode);
   }, [showTaskMode]);
-  const [activeGlobalTasks, setActiveGlobalTasks] = useState<GlobalTaskSummaryRow[]>(() =>
-    globalTaskModeStore.getState().tasks.filter((t) => !t.isTerminal),
-  );
+  const [globalTaskSnapshot, setGlobalTaskSnapshot] = useState<{
+    activeTasks: GlobalTaskSummaryRow[];
+    brains: GlobalTaskBrainSummary[];
+  }>(() => {
+    const initial = globalTaskModeStore.getState();
+    return {
+      activeTasks: initial.tasks.filter((t) => !t.isTerminal),
+      brains: initial.brains,
+    };
+  });
   useEffect(() => {
     let prevTasks = globalTaskModeStore.getState().tasks;
-    return globalTaskModeStore.subscribe((next) => {
-      if (next.tasks === prevTasks) return;
-      prevTasks = next.tasks;
-      setActiveGlobalTasks(next.tasks.filter((t) => !t.isTerminal));
+    let prevBrains = globalTaskModeStore.getState().brains;
+    const syncSnapshot = (state: { tasks: GlobalTaskSummaryRow[]; brains: GlobalTaskBrainSummary[] }) => {
+      prevTasks = state.tasks;
+      prevBrains = state.brains;
+      setGlobalTaskSnapshot({
+        activeTasks: state.tasks.filter((t) => !t.isTerminal),
+        brains: state.brains,
+      });
+    };
+    const unsubscribe = globalTaskModeStore.subscribe((next) => {
+      if (next.tasks === prevTasks && next.brains === prevBrains) return;
+      syncSnapshot(next);
     });
+    const current = globalTaskModeStore.getState();
+    if (current.tasks !== prevTasks || current.brains !== prevBrains) {
+      syncSnapshot(current);
+    }
+    return unsubscribe;
   }, []);
+  const activeGlobalTasks = globalTaskSnapshot.activeTasks;
   const taskModeEntrySummary = useMemo(() => ({
     attentionCount: activeGlobalTasks.filter((t) => t.needsAttention).length,
     activeCount: activeGlobalTasks.length,
@@ -13541,7 +13562,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       runningMain,
       runningSubs,
       pendingQuestions,
-      activeTasks: activeGlobalTasks,
+      activeTasks: globalTaskSnapshot.activeTasks,
+      selectedServerId,
+      globalBrains: globalTaskSnapshot.brains,
     });
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
@@ -13559,7 +13582,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeGlobalTasks, activeSession, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, subSessions, visibleMainSessions]);
+  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, selectedServerId, subSessions, visibleMainSessions]);
 
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
     .filter((session) => session.executionCloneKind !== EXECUTION_CLONE_KIND && typeof session.parentRunId !== 'string')
@@ -13615,6 +13638,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = auth ? { userId: auth.userId, baseUrl: auth.baseUrl } : null;
     setVoiceHotwordsAuthScope(scope);
     setGlobalTaskModeAuthScope(scope);
+  }, [auth]);
+  useEffect(() => {
+    if (!auth || !hasNativeProPlugin()) return;
+    const releaseStream = globalTaskModeStore.acquire();
+    const current = globalTaskModeStore.getState();
+    setGlobalTaskSnapshot({
+      activeTasks: current.tasks.filter((t) => !t.isTerminal),
+      brains: current.brains,
+    });
+    return () => {
+      releaseStream();
+    };
   }, [auth]);
   useEffect(() => {
     setActiveVoiceHotwordProject(activeVoiceHotwordProjectKey);

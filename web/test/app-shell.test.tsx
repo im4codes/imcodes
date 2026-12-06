@@ -20362,7 +20362,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     vi.unstubAllGlobals();
   }, 20000);
 
-  it('reactively updates native Pro Live Activity when globalTaskModeStore task stage, round, or detail changes', async () => {
+  it('acquires globalTaskModeStore without opening Task Mode when native Pro plugin is active, survives Task Mode open/exit, and releases on unmount', async () => {
     nativeState.value = true;
     getServerUrlMock.mockResolvedValue('http://localhost');
     const updateLiveActivityMock = vi.fn(async () => undefined);
@@ -20377,70 +20377,164 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       },
     });
 
+    const taskWsInstances: Array<{
+      url: string;
+      readyState: number;
+      sent: string[];
+      closed: boolean;
+      open: () => void;
+      emitMessage: (data: unknown) => void;
+    }> = [];
+    class MockGlobalTaskWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = 0;
+      sent: string[] = [];
+      closed = false;
+      private listeners = new Map<string, Set<(ev: any) => void>>();
+      constructor(public url: string) {
+        const self = this;
+        taskWsInstances.push({
+          url,
+          get readyState() { return self.readyState; },
+          sent: self.sent,
+          get closed() { return self.closed; },
+          open: () => {
+            self.readyState = 1;
+            for (const fn of self.listeners.get('open') ?? []) fn({});
+          },
+          emitMessage: (payload: unknown) => {
+            const ev = { data: JSON.stringify(payload) };
+            for (const fn of self.listeners.get('message') ?? []) fn(ev);
+          },
+        });
+      }
+      addEventListener(type: string, fn: (ev: any) => void) {
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+      }
+      removeEventListener(type: string, fn: (ev: any) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.closed = true;
+        this.readyState = 3;
+        for (const fn of this.listeners.get('close') ?? []) fn({ code: 1000 });
+      }
+    }
+    vi.stubGlobal('WebSocket', MockGlobalTaskWebSocket);
+
+    const nowTs = Date.now();
     apiFetchMock.mockImplementation((path: string) => {
       if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
       if (path === '/api/server') {
         return Promise.resolve({
-          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: nowTs },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: nowTs },
+          ],
         });
       }
       if (path === '/api/server/srv-1/sessions') {
         return Promise.resolve({
           sessions: [
-            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'running' },
+            { name: 'deck_shared_brain', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
           ],
         });
       }
       if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path.startsWith('/api/global-tasks/ws-ticket')) return Promise.resolve({ ticket: 'gt-ticket-1' });
       return Promise.resolve({});
     });
 
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_srv1_a');
+    localStorage.setItem('rcc_session', 'deck_shared_brain');
 
     const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const storeInternals = globalTaskModeStore as unknown as {
+      activeConsumerCount: number;
+    };
     const { App } = await importApp();
     const view = render(<App />);
 
-    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
-    const ws1 = wsInstances[wsInstances.length - 1]!;
-    ws1.connected = true;
+    // 1. Stream is acquired cleanly on normal chat page without opening Task Mode
+    await waitFor(() => expect(storeInternals.activeConsumerCount).toBe(1));
+    await waitFor(() => expect(taskWsInstances.length).toBe(1));
+    const gtWs = taskWsInstances[0]!;
     await act(async () => {
-      ws1.emit({ type: 'session.event', event: 'connected' });
-      ws1.emit({
-        type: 'session_list',
-        sessions: [
-          { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
-        ],
-      });
-    });
-
-    await act(async () => {
-      (globalTaskModeStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState({
+      gtWs.open();
+      gtWs.emitMessage({
+        type: 'global_tasks.snapshot',
         tasks: [
           {
             serverId: 'srv-1',
             serverName: 'Server One',
             serverOnline: true,
             projectName: 'Alpha',
-            brainSession: 'deck_srv1_a',
+            brainSession: 'deck_shared_brain',
             brainLabel: 'Alpha',
-            taskId: 'tsk_live_1',
-            title: 'Implement rotating card',
+            taskId: 'tsk_shared',
+            title: 'Local working task',
             status: 'working',
             flags: [],
             round: 1,
-            checklist: { total: 3, implemented: 1, audited: 0 },
+            checklist: { total: 2, implemented: 0, audited: 0 },
             executorModel: 'claude-sonnet-4',
-            liveSummary: 'Updating bridge types',
+            liveSummary: 'Editing Pro bridge',
             startedAt: 1_700_000_500_000,
             createdAt: 1_700_000_400_000,
-            updatedAt: 1_700_000_600_000,
+            updatedAt: nowTs,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-2',
+            serverName: 'Server Two',
+            serverOnline: true,
+            projectName: 'Beta',
+            brainSession: 'deck_shared_brain',
+            brainLabel: 'Beta',
+            taskId: 'tsk_shared',
+            title: 'Remote shared task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            startedAt: 1_700_000_600_000,
+            createdAt: 1_700_000_550_000,
+            updatedAt: nowTs,
             isTerminal: false,
             needsAttention: false,
           },
         ],
+        brains: [
+          {
+            serverId: 'srv-2',
+            serverName: 'Server Two',
+            serverOnline: true,
+            sessionName: 'deck_shared_brain',
+            projectName: 'Beta',
+            label: 'Beta',
+            state: 'idle',
+            agentType: 'codex-sdk',
+          },
+        ],
+        servers: [
+          { id: 'srv-1', name: 'Server One', online: true },
+          { id: 'srv-2', name: 'Server Two', online: true },
+        ],
+        ts: nowTs,
       });
     });
 
@@ -20448,58 +20542,71 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
       expect(lastCall?.activeItems).toEqual([
         {
-          label: 'Implement rotating card',
+          label: 'Local working task',
           badge: 'cc',
           colorHex: '#7c3aed',
           state: 'running',
           stage: 'working',
           round: 1,
           startedAt: 1_700_000_500_000,
-          detail: 'Updating bridge types',
+          detail: 'Editing Pro bridge',
         },
         {
-          label: 'Alpha',
-          badge: 'cc',
-          colorHex: '#7c3aed',
+          label: 'Remote shared task',
+          badge: 'cx',
+          colorHex: '#d97706',
           state: 'running',
+          stage: 'working',
+          round: 1,
+          startedAt: 1_700_000_600_000,
         },
       ]);
     });
 
-    // Transition same task working -> rework -> blocked cleanly triggers updated Live Activity snapshot
+    // 2. Open and close Task Mode overlay: refcount goes 1 -> 2 -> 1 cleanly with zero second WS
+    fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    await waitFor(() => expect(storeInternals.activeConsumerCount).toBe(2));
+    expect(taskWsInstances.length).toBe(1);
+
+    fireEvent.click(await screen.findByTestId('task-mode-exit-btn'));
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    await waitFor(() => expect(storeInternals.activeConsumerCount).toBe(1));
+    expect(gtWs.closed).toBe(false);
+
+    // 3. After closing Task Mode, live WS UPSERT frame with rework + needs_input escalates to blocked priority 1
     await act(async () => {
-      (globalTaskModeStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState({
-        tasks: [
-          {
-            serverId: 'srv-1',
-            serverName: 'Server One',
-            serverOnline: true,
-            projectName: 'Alpha',
-            brainSession: 'deck_srv1_a',
-            brainLabel: 'Alpha',
-            taskId: 'tsk_live_1',
-            title: 'Implement rotating card',
-            status: 'rework',
-            flags: [],
+      gtWs.emitMessage({
+        type: 'global_tasks.upsert',
+        task: {
+          serverId: 'srv-1',
+          serverName: 'Server One',
+          serverOnline: true,
+          projectName: 'Alpha',
+          brainSession: 'deck_shared_brain',
+          brainLabel: 'Alpha',
+          taskId: 'tsk_shared',
+          title: 'Local working task',
+          status: 'rework',
+          flags: ['needs_input'],
+          round: 2,
+          checklist: { total: 2, implemented: 1, audited: 0 },
+          executorModel: 'claude-sonnet-4',
+          lastAudit: {
+            verb: 'REWORK',
             round: 2,
-            checklist: { total: 3, implemented: 2, audited: 1 },
-            executorModel: 'gpt-5-codex',
-            lastAudit: {
-              verb: 'REWORK',
-              round: 2,
-              counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
-              blocking: ['P0'],
-              blockingCount: 1,
-              findingsCount: 1,
-              summary: 'Fix boundary clamping',
-            },
-            startedAt: 1_700_000_500_000,
-            createdAt: 1_700_000_400_000,
-            updatedAt: 1_700_000_700_000,
-            isTerminal: false,
-            needsAttention: false,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Confirm scope decision',
           },
-        ],
+          startedAt: 1_700_000_500_000,
+          createdAt: 1_700_000_400_000,
+          updatedAt: Date.now() + 1000,
+          isTerminal: false,
+          needsAttention: true,
+        },
       });
     });
 
@@ -20507,29 +20614,33 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
       expect(lastCall?.activeItems).toEqual([
         {
-          label: 'Implement rotating card',
-          badge: 'cx',
-          colorHex: '#d97706',
-          state: 'running',
-          stage: 'rework',
+          label: 'Local working task',
+          badge: 'cc',
+          colorHex: '#7c3aed',
+          state: 'waiting',
+          stage: 'blocked',
           round: 2,
           startedAt: 1_700_000_500_000,
-          detail: 'Fix boundary clamping',
+          detail: 'Confirm scope decision',
           isAbnormal: true,
         },
         {
-          label: 'Alpha',
-          badge: 'cc',
-          colorHex: '#7c3aed',
+          label: 'Remote shared task',
+          badge: 'cx',
+          colorHex: '#d97706',
           state: 'running',
+          stage: 'working',
+          round: 1,
+          startedAt: 1_700_000_600_000,
         },
       ]);
     });
 
-    await act(async () => {
-      (globalTaskModeStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState({ tasks: [] });
-    });
+    // 4. Unmount cleanly releases consumer (1 -> 0), closes socket, and clears test store state
     view.unmount();
+    await waitFor(() => expect(storeInternals.activeConsumerCount).toBe(0));
+    expect(gtWs.closed).toBe(true);
+    globalTaskModeStore.clearSessionState();
     nativeState.value = false;
     vi.unstubAllGlobals();
   }, 20000);
