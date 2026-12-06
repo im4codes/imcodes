@@ -580,6 +580,8 @@ import {
   requestActiveTimelineRefreshAfterUserAction,
   prewarmTimelineCacheFromDb,
   flushPendingTimelineSnapshotWrites,
+  shouldPrehydrateBeforeServerSwitch,
+  ensureTimelineSeededBeforeSwitch,
 } from './hooks/useTimeline.js';
 import {
   getMobileKeyboardState,
@@ -4665,18 +4667,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     if (!auth || orderedServers.length === 0) return;
-    const targets: { serverId: string; sessionId: string }[] = [];
+    // Prioritize every server's remembered active session first so bounded
+    // background prewarming never starves later servers behind multi-tab lists.
+    const rememberedTargets: { serverId: string; sessionId: string }[] = [];
+    const secondaryTargets: { serverId: string; sessionId: string }[] = [];
     for (const server of orderedServers) {
       if (server.id === selectedServerId) continue;
       if (!ownedServerIdsRef.current.has(server.id)) continue;
       const remembered = readServerSession(server.id);
-      if (remembered) targets.push({ serverId: server.id, sessionId: remembered });
+      if (remembered) rememberedTargets.push({ serverId: server.id, sessionId: remembered });
       for (const cached of readCachedServerSessions(server.id)) {
-        if (isNavigableMainSession(cached)) {
-          targets.push({ serverId: server.id, sessionId: cached.name });
+        if (isNavigableMainSession(cached) && cached.name !== remembered) {
+          secondaryTargets.push({ serverId: server.id, sessionId: cached.name });
         }
       }
     }
+    const targets = [...rememberedTargets, ...secondaryTargets];
     if (targets.length === 0) return;
     let cancelled = false;
     const run = () => {
@@ -7510,6 +7516,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       source?: 'ui' | 'external' | 'startup';
     },
   ): Promise<SharedOpenResultStatus> => {
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     const source = options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui');
     if (options?.isDowngradedRecoveryRetry && options?.recoveryEpoch !== sharedFallbackRecoveryEpochRef.current) {
       return 'superseded';
@@ -11461,7 +11469,43 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return initialSwitchSessions;
   }, [resetServerScopedOverlaysAndTargets, setActiveSession]);
 
-  const switchToOwnedServerInApp = useCallback((
+  const ownedSwitchIntentGenRef = useRef(0);
+  const ownedSwitchInFlightRef = useRef<{ key: string; gen: number } | null>(null);
+
+  const resolveSwitchTargetSession = useCallback((
+    serverId: string,
+    explicitTarget?: string | null,
+  ): string | null => {
+    const cachedOwnedMain = readCachedServerSessions(serverId);
+    const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
+    const restoredIncogMain = incognitoMainSessionsByServerRef.current.get(serverId) ?? [];
+    const navigableNames = [
+      ...cachedOwnedMain,
+      ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
+    ]
+      .filter(isNavigableMainSession)
+      .map((s) => s.name);
+    if (explicitTarget && (navigableNames.length === 0 || navigableNames.includes(explicitTarget))) {
+      return explicitTarget;
+    }
+    if (pendingDashboardTabCandidateRef.current?.serverId === serverId) {
+      return null;
+    }
+    if (navigableNames.length === 0) return null;
+    const incogPreferred = incognitoActiveSessionByServerRef.current.get(serverId);
+    if (incogPreferred && navigableNames.includes(incogPreferred)) {
+      return null;
+    }
+    const remembered = readServerSession(serverId);
+    return resolveServerSessionSnapshot(
+      serverId,
+      explicitTarget ?? remembered,
+      navigableNames.map((sessionName) => ({ serverId, sessionName })),
+      remembered,
+    ) ?? navigableNames[0]!;
+  }, []);
+
+  const commitOwnedServerSwitch = useCallback((
     serverId: string,
     serverName?: string | null,
     options?: { targetSessionName?: string },
@@ -11546,6 +11590,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       writeSafeHashState(serverId, null, null);
     }
   }, [isIncognitoMainSessionName, prewarmServerTimeline, resetServerScopedStateForSwitch, selectedShareTarget, setActiveSession, writeSafeHashState]);
+
+  const switchToOwnedServerInApp = useCallback((
+    serverId: string,
+    serverName?: string | null,
+    options?: { targetSessionName?: string },
+  ) => {
+    const targetSession = resolveSwitchTargetSession(serverId, options?.targetSessionName);
+    const intentKey = `${serverId}:${targetSession ?? ''}`;
+    if (!shouldPrehydrateBeforeServerSwitch(serverId, targetSession)) {
+      ownedSwitchIntentGenRef.current += 1;
+      ownedSwitchInFlightRef.current = null;
+      commitOwnedServerSwitch(serverId, serverName, options);
+      return;
+    }
+    // Keep the current server's pane & scope untouched while awaiting bounded
+    // IDB pre-hydration for the destination session, coalescing duplicate clicks.
+    if (ownedSwitchInFlightRef.current?.key === intentKey) {
+      return;
+    }
+    const intentGen = ++ownedSwitchIntentGenRef.current;
+    ownedSwitchInFlightRef.current = { key: intentKey, gen: intentGen };
+    void (async () => {
+      try {
+        await ensureTimelineSeededBeforeSwitch(serverId, targetSession);
+      } finally {
+        if (ownedSwitchInFlightRef.current?.gen === intentGen) {
+          ownedSwitchInFlightRef.current = null;
+        }
+      }
+      if (intentGen !== ownedSwitchIntentGenRef.current) return;
+      if (!authRef.current?.userId) return;
+      if (!ownedServerIdsRef.current.has(serverId)) return;
+      commitOwnedServerSwitch(serverId, serverName, options);
+    })();
+  }, [commitOwnedServerSwitch, resolveSwitchTargetSession]);
   switchToOwnedServerInAppRef.current = switchToOwnedServerInApp;
 
   const handleSelectServer = useCallback(async (
@@ -11583,6 +11662,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && selectedSharedEntryId === null
       && !manualDashboard;
     if (alreadyOnOwnedServer) {
+      ownedSwitchIntentGenRef.current += 1;
+      ownedSwitchInFlightRef.current = null;
       if (pendingServerSwitchScrollRef.current === serverId) {
         pendingServerSwitchScrollRef.current = null;
       }
@@ -11596,7 +11677,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, switchToOwnedServerInApp, writeSafeHashState]);
   handleSelectServerRef.current = handleSelectServer;
 
-  const handleSelectServerForShare = useCallback((serverId: string) => {
+  const handleSelectServerForShare = useCallback((
+    serverId: string,
+    options?: { targetSessionName?: string },
+  ) => {
     if (!serverId || serverId === selectedServerIdRef.current) return;
     const serverName = servers.find((s) => s.id === serverId)?.name ?? null;
     sharedOpenAbortRef.current?.abort();
@@ -11607,7 +11691,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     externalRouteInFlightKeyRef.current = null;
     setOpeningSharedEntryId(null);
     autoEntryRunRef.current++;
-    switchToOwnedServerInApp(serverId, serverName);
+    switchToOwnedServerInApp(serverId, serverName, options);
   }, [servers, switchToOwnedServerInApp]);
 
   const handleDismissSharedPayload = useCallback((payloadId: string) => {
@@ -11630,9 +11714,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ));
     if (pendingSharedUploads.length === 0) {
       if (targetServerId !== selectedServerIdRef.current) {
-        handleSelectServerForShare(targetServerId);
+        handleSelectServerForShare(targetServerId, { targetSessionName });
+      } else {
+        selectMainSessionTab(targetSessionName);
       }
-      selectMainSessionTab(targetSessionName);
     }
   }, [handleSelectServerForShare, pendingSharedPayload, pendingSharedUploads.length, selectMainSessionTab]);
 
@@ -11709,6 +11794,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
      * "empty on purpose", so reuse it rather than inventing a second flag.
      */
     const failClosedToDashboard = () => {
+      ownedSwitchIntentGenRef.current += 1;
+      ownedSwitchInFlightRef.current = null;
       cancelDowngradedFallbackRecovery();
       autoEntryRunRef.current++;
       dashboardReturnWorkspaceRef.current = null;
@@ -11741,7 +11828,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // the user abandoning it. Returning early without retiring that work
         // let a late /api/shares/open result land and render a session the user
         // had already left.
-        if (externalRouteInFlightKeyRef.current !== null) {
+        if (externalRouteInFlightKeyRef.current !== null || ownedSwitchInFlightRef.current !== null) {
+          ownedSwitchIntentGenRef.current += 1;
+          ownedSwitchInFlightRef.current = null;
           cancelDowngradedFallbackRecovery();
           externalRouteInFlightKeyRef.current = null;
           sharedOpenAbortRef.current?.abort();
@@ -11788,48 +11877,71 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (ownedServer) {
         cancelDowngradedFallbackRecovery();
         const switchingServers = ownedServer.id !== selectedServerIdRef.current;
-        if (switchingServers) {
-          flushPendingTimelineSnapshotWrites();
-          prewarmServerTimeline(ownedServer.id);
-        } else if (selectedShareTarget !== null) {
-          resetServerScopedOverlaysAndTargets(ownedServer.id);
-        }
-        const restoredSwitchSessions = switchingServers
-          ? resetServerScopedStateForSwitch(ownedServer.id, { restoreCachedOwnedSessions: true })
-          : sessions;
-        // Converge atomically onto the owned server; any prior shared authority
-        // is dropped in the same turn so no privileged pane survives the move.
-        setSelectedShareTarget(null);
-        setSelectedSharedEntryId(null);
-        clearSharedTabRestoreMarker();
-        setShowSharedReturnGuide(false);
-        setManualDashboard(false);
-        localStorage.setItem('rcc_server', ownedServer.id);
-        if (ownedServer.name) localStorage.setItem('rcc_server_name', ownedServer.name);
-        initialHashStateRef.current = {
-          serverId: ownedServer.id,
-          sessionName: route.sessionName,
-          sharedEntryId: null,
+        const commitExternalOwnedRoute = () => {
+          if (switchingServers) {
+            flushPendingTimelineSnapshotWrites();
+            prewarmServerTimeline(ownedServer.id);
+          } else if (selectedShareTarget !== null) {
+            resetServerScopedOverlaysAndTargets(ownedServer.id);
+          }
+          const restoredSwitchSessions = switchingServers
+            ? resetServerScopedStateForSwitch(ownedServer.id, { restoreCachedOwnedSessions: true })
+            : sessions;
+          // Converge atomically onto the owned server; any prior shared authority
+          // is dropped in the same turn so no privileged pane survives the move.
+          setSelectedShareTarget(null);
+          setSelectedSharedEntryId(null);
+          clearSharedTabRestoreMarker();
+          setShowSharedReturnGuide(false);
+          setManualDashboard(false);
+          localStorage.setItem('rcc_server', ownedServer.id);
+          if (ownedServer.name) localStorage.setItem('rcc_server_name', ownedServer.name);
+          initialHashStateRef.current = {
+            serverId: ownedServer.id,
+            sessionName: route.sessionName,
+            sharedEntryId: null,
+          };
+          const nextScope = { serverId: ownedServer.id, accountUserId: null };
+          setSelectedServerAccountScopeState(nextScope);
+          setSelectedServerAccountScope(nextScope);
+          selectedServerIdRef.current = ownedServer.id;
+          setSelectedServerId(ownedServer.id);
+          setSelectedServerName(ownedServer.name ?? null);
+          const navigableSwitchNames = restoredSwitchSessions
+            .filter(isNavigableMainSession)
+            .map((session) => session.name);
+          if (route.sessionName && navigableSwitchNames.includes(route.sessionName)) {
+            explicitSelectionServerRef.current = ownedServer.id;
+            setActiveSession(route.sessionName, { remember: false });
+            writeSafeHashState(ownedServer.id, route.sessionName, null);
+          } else if (switchingServers && !route.sessionName && navigableSwitchNames.length > 0) {
+            restoreLastTabRef.current(ownedServer.id, navigableSwitchNames);
+          } else {
+            setActiveSession(null);
+          }
+          if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
         };
-        const nextScope = { serverId: ownedServer.id, accountUserId: null };
-        setSelectedServerAccountScopeState(nextScope);
-        setSelectedServerAccountScope(nextScope);
-        selectedServerIdRef.current = ownedServer.id;
-        setSelectedServerId(ownedServer.id);
-        setSelectedServerName(ownedServer.name ?? null);
-        const navigableSwitchNames = restoredSwitchSessions
-          .filter(isNavigableMainSession)
-          .map((session) => session.name);
-        if (route.sessionName && navigableSwitchNames.includes(route.sessionName)) {
-          explicitSelectionServerRef.current = ownedServer.id;
-          setActiveSession(route.sessionName, { remember: false });
-          writeSafeHashState(ownedServer.id, route.sessionName, null);
-        } else if (switchingServers && !route.sessionName && navigableSwitchNames.length > 0) {
-          restoreLastTabRef.current(ownedServer.id, navigableSwitchNames);
-        } else {
-          setActiveSession(null);
+
+        const targetSession = switchingServers
+          ? resolveSwitchTargetSession(ownedServer.id, route.sessionName)
+          : null;
+        if (!switchingServers || !shouldPrehydrateBeforeServerSwitch(ownedServer.id, targetSession)) {
+          ownedSwitchIntentGenRef.current += 1;
+          ownedSwitchInFlightRef.current = null;
+          commitExternalOwnedRoute();
+          return;
         }
-        externalRouteInFlightKeyRef.current = null;
+        const intentGen = ++ownedSwitchIntentGenRef.current;
+        ownedSwitchInFlightRef.current = null;
+        void ensureTimelineSeededBeforeSwitch(ownedServer.id, targetSession)
+          .finally(() => {
+            if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
+          })
+          .then(() => {
+            if (generation !== externalRouteGenerationRef.current || intentGen !== ownedSwitchIntentGenRef.current) return;
+            if (!authRef.current?.userId || !ownedServerIdsRef.current.has(ownedServer.id)) return;
+            commitExternalOwnedRoute();
+          });
         return;
       }
 
@@ -13107,6 +13219,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [getDesktopMaximizeBounds, isMobile]);
 
   const handleBackToDashboard = useCallback(() => {
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     sharedOpenAbortRef.current?.abort();
     sharedOpenAbortRef.current = null;
     sharedOpenGenerationRef.current += 1;

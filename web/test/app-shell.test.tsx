@@ -555,6 +555,9 @@ vi.mock('../src/hooks/useTimeline.js', () => ({
   requestActiveTimelineRefreshAfterUserAction: vi.fn(),
   prewarmTimelineCacheFromDb: vi.fn().mockResolvedValue(0),
   flushPendingTimelineSnapshotWrites: vi.fn(),
+  hasSynchronousTimelineSeed: vi.fn(() => true),
+  shouldPrehydrateBeforeServerSwitch: vi.fn(() => false),
+  ensureTimelineSeededBeforeSwitch: vi.fn().mockResolvedValue(false),
 }));
 
 vi.mock('../src/components/ErrorBoundary.js', () => ({

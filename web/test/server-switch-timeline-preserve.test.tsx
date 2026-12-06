@@ -292,6 +292,8 @@ import {
   __clearPersistedTimelineSnapshotsForTests,
   __getTimelineCacheForTests,
   __resetTimelineCacheForTests,
+  __setTimelineCacheForTests,
+  forgetIncognitoTimelineSessions,
   getCachedTimelineEvents,
   prewarmTimelineCacheFromDb,
   registerIncognitoTimelineSession,
@@ -616,4 +618,203 @@ describe('Server switch & timeline cache preservation', () => {
       sessions: [{ name: 'deck_cd_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' }],
     });
   }, 15_000);
+
+  it('does not cross-pollute identically-named scoped servers from un-owned bare IDB rows or orphaned bare RAM/incognito/tombstone caches', async () => {
+    const dbEvents = new Map<string, TimelineEvent[]>([
+      ['deck_cd_brain', [makeChatEvent('deck_cd_brain', 'orphan-raw-1', 1, 'unowned raw row')]],
+    ]);
+    vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'memoryOnly', 'get').mockReturnValue(false);
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(
+      async (sessionKey: string) => dbEvents.get(sessionKey) ?? [],
+    );
+    vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ epoch: 1, seq: 1 });
+
+    // 1. Background prewarm with two empty scoped targets and one orphaned raw IDB key
+    // must read ONLY scoped IDB keys and populate neither server.
+    const warmed = await prewarmTimelineCacheFromDb([
+      { serverId: 'srv-a', sessionId: 'deck_cd_brain' },
+      { serverId: 'srv-b', sessionId: 'deck_cd_brain' },
+    ]);
+    expect(warmed).toBe(0);
+    expect(getRecentSpy).not.toHaveBeenCalledWith('deck_cd_brain', expect.anything());
+    expect(__getTimelineCacheForTests('srv-a:deck_cd_brain')).toBeUndefined();
+    expect(__getTimelineCacheForTests('srv-b:deck_cd_brain')).toBeUndefined();
+
+    // 2. Un-owned bare RAM entry (no active unresolved bare hook) must NOT be stolen by scoped mount.
+    __setTimelineCacheForTests('deck_cd_brain', [makeChatEvent('deck_cd_brain', 'orphan-ram-1', 1, 'orphan')]);
+    const { ws } = makeWsStub();
+    function ScopedProbe({ serverId }: { serverId?: string }) {
+      const { events } = useTimeline('deck_cd_brain', ws, serverId, { isActiveSession: true });
+      return <div data-testid="scoped-probe" data-ids={events.map((e) => e.eventId).join(',')} />;
+    }
+    const view = render(<ScopedProbe serverId="srv-b" />);
+    expect(view.getByTestId('scoped-probe').getAttribute('data-ids')).toBe('');
+    view.unmount();
+
+    // 3. Incognito and closed-tombstone bare keys must never cross into normal server scope.
+    __resetTimelineCacheForTests();
+    __clearPersistedTimelineSnapshotsForTests();
+    (ws as { connected: boolean }).connected = true;
+    const listeners: Array<(msg: any) => void> = [];
+    const { ws: incogWs, emit: emitIncog } = makeWsStub();
+    void listeners;
+    (incogWs as { connected: boolean }).connected = true;
+    function BareIncogProbe({ serverId, incognito }: { serverId?: string; incognito?: boolean }) {
+      const { events } = useTimeline('deck_cd_brain', incogWs, serverId, { isActiveSession: true, incognito });
+      return <div data-testid="incog-probe" data-ids={events.map((e) => e.eventId).join(',')} />;
+    }
+    const incogView = render(<BareIncogProbe serverId={undefined} incognito />);
+    act(() => {
+      emitIncog({
+        type: 'timeline.event',
+        event: {
+          ...makeChatEvent('deck_cd_brain', 'incog-secret-1', 1, 'secret'),
+          payload: { text: 'secret', incognito: true },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(incogView.getByTestId('incog-probe').getAttribute('data-ids')).toBe('incog-secret-1');
+    });
+    forgetIncognitoTimelineSessions(undefined, 'deck_cd_brain');
+    incogView.rerender(<BareIncogProbe serverId="srv-a" incognito={false} />);
+    expect(incogView.getByTestId('incog-probe').getAttribute('data-ids')).toBe('');
+  });
+
+  it('waits atomically on slow destination IDB during fast direct click and externalRoute hash switches, never blanking B or letting a stale click win', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    for (const id of ['srv-a', 'srv-b', 'srv-c', 'srv-empty']) {
+      writeServerSession(id, 'deck_cd_brain');
+      writeCachedServerSessions(id, [{ name: 'deck_cd_brain', project: id, role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any]);
+    }
+
+    let resolveBIdb!: (rows: TimelineEvent[]) => void;
+    let resolveCIdb!: (rows: TimelineEvent[]) => void;
+    let bPending = new Promise<TimelineEvent[]>((resolve) => { resolveBIdb = resolve; });
+    let cPending = new Promise<TimelineEvent[]>((resolve) => { resolveCIdb = resolve; });
+    let deferB = true;
+    let deferC = true;
+
+    vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'memoryOnly', 'get').mockReturnValue(false);
+    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+      if (key === 'srv-a:deck_cd_brain') return [makeChatEvent('deck_cd_brain', 'a-hist-1', 1, 'Server A history')];
+      if (key === 'srv-b:deck_cd_brain') {
+        return deferB ? bPending : [makeChatEvent('deck_cd_brain', 'b-hist-1', 1, 'Server B history')];
+      }
+      if (key === 'srv-c:deck_cd_brain') {
+        return deferC ? cPending : [makeChatEvent('deck_cd_brain', 'c-hist-1', 1, 'Server C history')];
+      }
+      return [];
+    });
+    vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ epoch: 1, seq: 1 });
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-a', name: 'Server Alpha', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server Beta', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+            { id: 'srv-c', name: 'Server Gamma', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 3 },
+            { id: 'srv-empty', name: 'Server Empty', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 4 },
+          ],
+        };
+      }
+      const match = path.match(/^\/api\/server\/([^/]+)\/sessions$/);
+      if (match) {
+        return {
+          sessions: [{ name: 'deck_cd_brain', project_name: match[1], role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' }],
+        };
+      }
+      return {};
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // Wait ONLY for Server A to mount — deliberately do NOT await Server B prewarm!
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+    }, { timeout: 2000 });
+
+    // 1. Fast direct click on Server Beta while Server B's IDB read is still pending:
+    // outgoing Server Alpha remains mounted in place (never mislabeled under B, and B never blanks).
+    timelineRenderLog.length = 0;
+    const serverBetaBtn = view.container.querySelector('button.server-icon-server[aria-label="Server Beta"]') as HTMLButtonElement;
+    fireEvent.click(serverBetaBtn);
+    await flushPromises();
+    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).toBeNull();
+    expect(timelineRenderLog.some((r) => r.serverId === 'srv-b')).toBe(false);
+
+    // Resolve delayed IDB read for Server B -> B mounts with history already intact on frame 1.
+    deferB = false;
+    await act(async () => {
+      resolveBIdb([makeChatEvent('deck_cd_brain', 'b-hist-1', 1, 'Server B history')]);
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_cd_brain')?.getAttribute('data-events')).toBe('b-hist-1');
+    }, { timeout: 2000 });
+    const bRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-b' && r.sessionId === 'deck_cd_brain');
+    expect(bRenders.length).toBeGreaterThan(0);
+    expect(bRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
+
+    // 2. Fast externalRoute hash switch to Server Gamma while C's IDB is delayed:
+    timelineRenderLog.length = 0;
+    await act(async () => {
+      window.location.hash = '#/srv-c/deck_cd_brain';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await flushPromises();
+    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')?.getAttribute('data-events')).toBe('b-hist-1');
+    expect(view.queryByTestId('pane-srv-c-deck_cd_brain')).toBeNull();
+
+    deferC = false;
+    await act(async () => {
+      resolveCIdb([makeChatEvent('deck_cd_brain', 'c-hist-1', 1, 'Server C history')]);
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-c-deck_cd_brain')?.getAttribute('data-events')).toBe('c-hist-1');
+    }, { timeout: 2000 });
+    const cRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-c' && r.sessionId === 'deck_cd_brain');
+    expect(cRenders.length).toBeGreaterThan(0);
+    expect(cRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
+
+    // 3. Stale switch cancellation: evict B, trigger slow B switch, supersede with A before B resolves.
+    __resetTimelineCacheForTests();
+    __setTimelineCacheForTests('srv-a:deck_cd_brain', [makeChatEvent('deck_cd_brain', 'a-hist-1', 1, 'Server A history')]);
+    __setTimelineCacheForTests('srv-c:deck_cd_brain', [makeChatEvent('deck_cd_brain', 'c-hist-1', 1, 'Server C history')]);
+    deferB = true;
+    bPending = new Promise<TimelineEvent[]>((resolve) => { resolveBIdb = resolve; });
+    const serverAlphaBtn = view.container.querySelector('button.server-icon-server[aria-label="Server Alpha"]') as HTMLButtonElement;
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server Beta"]') as HTMLButtonElement);
+    await flushPromises();
+    fireEvent.click(serverAlphaBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+    }, { timeout: 1500 });
+    // Now resolve the stale B read — must NOT override Server Alpha!
+    deferB = false;
+    await act(async () => {
+      resolveBIdb([makeChatEvent('deck_cd_brain', 'b-hist-1', 1, 'Server B history')]);
+    });
+    await flushPromises();
+    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')).not.toBeNull();
+    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).toBeNull();
+
+    // 4. Genuine empty destination settles cleanly without permanent wait.
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server Empty"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-empty-deck_cd_brain')).not.toBeNull();
+    }, { timeout: 2000 });
+  }, 15_000);
 });
+
+async function flushPromises(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) await Promise.resolve();
+}
