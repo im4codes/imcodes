@@ -224,7 +224,7 @@ describe('PiProvider', () => {
     expect(args.join(' ')).not.toContain('sk-child-only');
     expect(options.env[PI_PROVIDER_API_KEY_ENV]).toBe('sk-child-only');
     const memoryMcp = JSON.parse(options.env[PI_MCP_CONFIG_ENV]) as { env: Record<string, string> };
-    expect(memoryMcp.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV]).toBe(MCP_TOOL_CATALOG_MODES.DYNAMIC);
+    expect(memoryMcp.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV]).toBe(MCP_TOOL_CATALOG_MODES.STATIC_FULL);
   });
 
   it('builds incognito RPC args with --no-session and omits --session-id, --session-dir, and --name', () => {

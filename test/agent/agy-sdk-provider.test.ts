@@ -1663,4 +1663,16 @@ describe('AgySdkProvider (fake agy process)', () => {
       busyReasons: [],
     });
   });
+
+  it('propagates IMCODES_MCP_TOOL_CATALOG_MODE=static_full in session mcpEnv and spawnEnv', async () => {
+    const sid = await provider.createSession({
+      sessionKey: 'agy-static-full-mcp',
+      sessionName: 'deck_agy_static_full',
+      cwd: dir,
+    });
+    const state = (provider as any).sessions.get(sid);
+    expect(state.mcpEnv[E.TOOL_CATALOG_MODE]).toBe('static_full');
+    const spawnedEnv = (provider as any).spawnEnv(state.env, state.mcpEnv) as Record<string, string>;
+    expect(spawnedEnv[E.TOOL_CATALOG_MODE]).toBe('static_full');
+  });
 });

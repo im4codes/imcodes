@@ -162,33 +162,32 @@ describe('managed provider MCP registration helpers', () => {
     expect(server.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV]).toBe(MCP_TOOL_CATALOG_MODES.DYNAMIC);
   });
 
-  it('defaults Antigravity providers to dynamic MCP tool catalog while keeping Codex and Claude on static_full', () => {
-    for (const providerId of [AGY_SDK_PROVIDER_ID, 'agy-acp']) {
-      const server = getDefaultMcpServers({
-        ...sessionConfig,
-        providerId,
-      })[IMCODES_MEMORY_MCP_SERVER_NAME];
-      expect(server.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV], providerId).toBe(MCP_TOOL_CATALOG_MODES.DYNAMIC);
-
-      const sessionWrapped = withMemoryMcpSessionEnv({
-        ...sessionConfig,
-        providerId,
-      });
-      expect(sessionWrapped.env?.[IMCODES_MCP_TOOL_CATALOG_MODE_ENV], providerId).toBe(MCP_TOOL_CATALOG_MODES.DYNAMIC);
-
-      const explicitOverride = getDefaultMcpServers(
-        { ...sessionConfig, providerId },
-        { toolCatalogMode: MCP_TOOL_CATALOG_MODES.STATIC_FULL },
-      )[IMCODES_MEMORY_MCP_SERVER_NAME];
-      expect(explicitOverride.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV], providerId).toBe(MCP_TOOL_CATALOG_MODES.STATIC_FULL);
-    }
-
-    for (const providerId of [MEMORY_MCP_PROVIDER_ID.CODEX_SDK, MEMORY_MCP_PROVIDER_ID.CLAUDE_CODE_SDK, CLAUDE_CODE_CLI_SDK_AGENT_TYPE]) {
+  it('defaults Antigravity (agy-sdk, agy-acp) and Pi providers to static_full MCP tool catalog, matching Codex and Claude, while honoring explicit dynamic opt-in', () => {
+    for (const providerId of [
+      AGY_SDK_PROVIDER_ID,
+      'agy-acp',
+      'pi',
+      MEMORY_MCP_PROVIDER_ID.CODEX_SDK,
+      MEMORY_MCP_PROVIDER_ID.CLAUDE_CODE_SDK,
+      CLAUDE_CODE_CLI_SDK_AGENT_TYPE,
+    ]) {
       const server = getDefaultMcpServers({
         ...sessionConfig,
         providerId,
       })[IMCODES_MEMORY_MCP_SERVER_NAME];
       expect(server.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV], providerId).toBe(MCP_TOOL_CATALOG_MODES.STATIC_FULL);
+
+      const sessionWrapped = withMemoryMcpSessionEnv({
+        ...sessionConfig,
+        providerId,
+      });
+      expect(sessionWrapped.env?.[IMCODES_MCP_TOOL_CATALOG_MODE_ENV], providerId).toBe(MCP_TOOL_CATALOG_MODES.STATIC_FULL);
+
+      const explicitOverride = getDefaultMcpServers(
+        { ...sessionConfig, providerId },
+        { toolCatalogMode: MCP_TOOL_CATALOG_MODES.DYNAMIC },
+      )[IMCODES_MEMORY_MCP_SERVER_NAME];
+      expect(explicitOverride.env[IMCODES_MCP_TOOL_CATALOG_MODE_ENV], providerId).toBe(MCP_TOOL_CATALOG_MODES.DYNAMIC);
     }
   });
 

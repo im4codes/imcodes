@@ -83,7 +83,6 @@ import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-serve
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
-import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
 import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import {
@@ -909,11 +908,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
 
   private buildMemoryMcp(config: SessionConfig): PiSessionState['memoryMcp'] {
     if (config.incognito) return undefined;
-    const server = getDefaultMcpServers(config, {
-      // Pi owns the complete paginated refresh + generation proof and can
-      // therefore consume standard tools/list_changed without stale schemas.
-      toolCatalogMode: MCP_TOOL_CATALOG_MODES.DYNAMIC,
-    })[IMCODES_MEMORY_MCP_SERVER_NAME];
+    const server = getDefaultMcpServers(config)[IMCODES_MEMORY_MCP_SERVER_NAME];
     return server ? { command: server.command, args: server.args, env: server.env } : undefined;
   }
 

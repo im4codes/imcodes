@@ -25,7 +25,6 @@ import {
   LEGACY_DAEMON_LOCAL_USER_ID,
   normalizeDaemonLocalMemoryNamespace,
 } from '../../../shared/memory-namespace.js';
-import { AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 
 export const IMCODES_MEMORY_MCP_COMMAND = 'imcodes';
 export const IMCODES_MEMORY_MCP_ARGS = ['memory', 'mcp'] as const;
@@ -170,20 +169,11 @@ export function withMemoryMcpSessionEnv(config: SessionConfig): SessionConfig {
   return { ...config, env: { ...config.env, ...identity, [IMCODES_SESSION_ENV]: env[IMCODES_DAEMON_SESSION_NAME_ENV] } };
 }
 
-function defaultToolCatalogModeForConfig(config: SessionConfig): McpToolCatalogMode {
-  const providerId = stringValue(config.providerId)
-    ?? stringValue(config.env?.[IMCODES_DAEMON_PROVIDER_ID_ENV]);
-  if (providerId === AGY_SDK_PROVIDER_ID || providerId === 'agy-acp') {
-    return MCP_TOOL_CATALOG_MODES.DYNAMIC;
-  }
-  return MCP_TOOL_CATALOG_MODES.STATIC_FULL;
-}
-
 export function getDefaultMcpServers(
   config: SessionConfig,
   options: DefaultMcpServerOptions = {},
 ): Record<string, DefaultMcpServerConfig> {
-  const toolCatalogMode = options.toolCatalogMode ?? defaultToolCatalogModeForConfig(config);
+  const toolCatalogMode = options.toolCatalogMode ?? MCP_TOOL_CATALOG_MODES.STATIC_FULL;
   return {
     [IMCODES_MEMORY_MCP_SERVER_NAME]: {
       type: 'stdio',

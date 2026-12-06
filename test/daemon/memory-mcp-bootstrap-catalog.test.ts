@@ -31,6 +31,15 @@ describe('memory MCP bootstrap catalog', () => {
     expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
     expect(catalog.dynamic.map((tool) => tool.name)).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
+    expect(staticFull.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
+      MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET,
+      MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE,
+      MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE,
+      MEMORY_MCP_TOOL_NAMES.PAIR_LIST,
+      'list_machines',
+      'exec_remote',
+      'cloud_docs',
+    ]));
   });
 
   it('keeps the Computer Use request and result tool enums aligned', () => {

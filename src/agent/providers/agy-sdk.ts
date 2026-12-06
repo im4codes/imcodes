@@ -58,7 +58,6 @@ import {
 } from '../../daemon/agy-mcp-config.js';
 import { confirmChildStop, confirmCapturedChildExit } from '../provider-stop-confirmation.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
-import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import {
   MEMORY_MCP_PROVIDER_STATUS_REASON,
@@ -149,8 +148,6 @@ function buildAgyMemoryMcpEnv(config: SessionConfig): Record<string, string> | u
   const env = getDefaultMcpServers({
     ...config,
     providerId: config.providerId ?? AGY_SDK_PROVIDER_ID,
-  }, {
-    toolCatalogMode: MCP_TOOL_CATALOG_MODES.DYNAMIC,
   })[IMCODES_MEMORY_MCP_SERVER_NAME]?.env;
   return env && Object.keys(env).length > 0 ? env : undefined;
 }

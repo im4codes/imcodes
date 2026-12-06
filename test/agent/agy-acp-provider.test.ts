@@ -7441,14 +7441,14 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     }
   });
 
-  it('defaults direct AgyAcpProvider createSession/restore RPC mcpServers to dynamic catalog while keeping KimiSdkProvider static_full and incognito empty', async () => {
+  it('defaults direct AgyAcpProvider createSession/restore RPC mcpServers to static_full catalog alongside KimiSdkProvider while keeping incognito empty', async () => {
     const { provider, root, requests } = await setup();
     const envMap = (rpc: any): Record<string, string> => {
       const entry = (rpc?.params?.mcpServers ?? []).find((s: any) => s.name === IMCODES_MEMORY_MCP_SERVER_NAME);
       return Object.fromEntries((entry?.env ?? []).map((kv: { name: string; value: string }) => [kv.name, kv.value]));
     };
 
-    // 1. Direct AgyAcpProvider.createSession without providerId or env -> session/new MUST get dynamic
+    // 1. Direct AgyAcpProvider.createSession without providerId or env -> session/new MUST get static_full
     await provider.createSession({
       sessionKey: 'direct-agy-new',
       sessionName: 'deck_direct_agy_new',
@@ -7460,10 +7460,10 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     const newRpc = (await requests()).find((r) => r.method === 'session/new');
     expect(envMap(newRpc)).toMatchObject({
       [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'agy-sdk',
-      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.DYNAMIC,
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
     });
 
-    // 2. Direct resume/load path on AgyAcpProvider without providerId or env -> loader RPC MUST get dynamic too
+    // 2. Direct resume/load path on AgyAcpProvider without providerId or env -> loader RPC MUST get static_full too
     await provider.createSession({
       sessionKey: 'direct-agy-load',
       sessionName: 'deck_direct_agy_load',
@@ -7477,7 +7477,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     const loadRpc = (await requests()).find((r) => r.method === 'session/resume' || r.method === 'session/load');
     expect(envMap(loadRpc)).toMatchObject({
       [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'agy-sdk',
-      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.DYNAMIC,
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
     });
 
     // 3. Incognito branch keeps mcpServers: []
