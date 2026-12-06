@@ -580,6 +580,7 @@ import {
   requestActiveTimelineRefreshAfterUserAction,
   prewarmTimelineCacheFromDb,
   flushPendingTimelineSnapshotWrites,
+  hasSynchronousTimelineSeed,
   shouldPrehydrateBeforeServerSwitch,
   ensureTimelineSeededBeforeSwitch,
 } from './hooks/useTimeline.js';
@@ -1239,6 +1240,47 @@ function isMainSessionConfirmedByCatalog(
     return sessionsList.some((s) => s.name === sessionName);
   }
   return catalog.confirmedMainNames.has(sessionName) && sessionsList.some((s) => s.name === sessionName);
+}
+
+interface RestServerSessionRow {
+  name: string;
+  project_name: string;
+  role: string;
+  agent_type: string;
+  agent_version?: string;
+  state: string;
+  error?: string | null;
+  project_dir?: string;
+  runtime_type?: 'process' | 'transport';
+  label?: string | null;
+  description?: string | null;
+}
+
+function mapRestServerSessions(rows: readonly RestServerSessionRow[]): SessionInfo[] {
+  return rows.map((s) => ({
+    name: s.name,
+    project: s.project_name,
+    role: s.role as SessionInfo['role'],
+    agentType: s.agent_type,
+    agentVersion: s.agent_version,
+    // Start as 'unknown' — DB state may be stale (idle not persisted back to DB).
+    // Daemon will send live state via WebSocket shortly after connecting.
+    state: 'unknown' as SessionInfo['state'],
+    error: s.state === 'error' ? (s.error ?? null) : null,
+    projectDir: s.project_dir,
+    runtimeType: s.runtime_type,
+    label: s.label ?? null,
+    description: s.description ?? null,
+    qwenModel: undefined,
+    qwenAuthType: undefined,
+    qwenAuthLimit: undefined,
+    qwenAvailableModels: undefined,
+    modelDisplay: undefined,
+    planLabel: undefined,
+    quotaLabel: undefined,
+    quotaUsageLabel: undefined,
+    quotaMeta: undefined,
+  }));
 }
 
 export function App() {
@@ -3975,36 +4017,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && wsAuthoritativeServerEpochRef.current?.epoch === requestEpoch
       )
     );
-    apiFetch<{ sessions: Array<{ name: string; project_name: string; role: string; agent_type: string; agent_version?: string; state: string; error?: string | null; project_dir?: string; runtime_type?: 'process' | 'transport'; label?: string | null; description?: string | null }> }>(
+    apiFetch<{ sessions: RestServerSessionRow[] }>(
       `/api/server/${targetServerId}/sessions`,
       { signal: ctrl.signal },
     ).then((data) => {
       clearTimeout(timer);
       if (!isCurrentPreAuthoritativeRest()) return;
-      const mapped: SessionInfo[] = data.sessions.map((s) => ({
-        name: s.name,
-        project: s.project_name,
-        role: s.role as SessionInfo['role'],
-        agentType: s.agent_type,
-        agentVersion: s.agent_version,
-        // Start as 'unknown' — DB state may be stale (idle not persisted back to DB).
-        // Daemon will send live state via WebSocket shortly after connecting.
-        state: 'unknown' as SessionInfo['state'],
-        error: s.state === 'error' ? (s.error ?? null) : null,
-        projectDir: s.project_dir,
-        runtimeType: s.runtime_type,
-        label: s.label ?? null,
-        description: s.description ?? null,
-        qwenModel: undefined,
-        qwenAuthType: undefined,
-        qwenAuthLimit: undefined,
-        qwenAvailableModels: undefined,
-        modelDisplay: undefined,
-        planLabel: undefined,
-        quotaLabel: undefined,
-        quotaUsageLabel: undefined,
-        quotaMeta: undefined,
-      }));
+      const mapped = mapRestServerSessions(data.sessions);
       const preservedIncognito = incognitoMainSessionsByServerRef.current.get(targetServerId) ?? [];
       const currentServerSessions = sessionsServerIdRef.current === targetServerId ? sessionsRef.current : [];
       const mergedForNav = mergeRestSessionList(mapped, currentServerSessions, preservedIncognito);
@@ -11402,7 +11421,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetServerScopedStateForSwitch = useCallback((
     nextServerId?: string | null,
-    options?: { restoreCachedOwnedSessions?: boolean },
+    options?: { restoreCachedOwnedSessions?: boolean; prefetchedSessions?: SessionInfo[] },
   ): SessionInfo[] => {
     ownedServerEpochRef.current += 1;
     wsAuthoritativeServerEpochRef.current = null;
@@ -11427,16 +11446,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const cachedOwnedMain = options?.restoreCachedOwnedSessions && nextServerId
       ? readCachedServerSessions(nextServerId)
       : [];
-    const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
-    const initialSwitchSessions = [
-      ...cachedOwnedMain,
-      ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
-    ];
+    const prefetched = options?.prefetchedSessions ?? [];
+    const initialSwitchSessions = prefetched.length > 0
+      ? mergeRestSessionList(prefetched, cachedOwnedMain, restoredIncogMain)
+      : (() => {
+          const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
+          return [
+            ...cachedOwnedMain,
+            ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
+          ];
+        })();
     sessionsServerIdRef.current = nextServerId ?? null;
     sessionsRef.current = initialSwitchSessions;
     setSessions(initialSwitchSessions);
-    setSessionsLoaded(false);
-    setAuthoritativeMainCatalog(null);
+    setSessionsLoaded(prefetched.length > 0);
+    setAuthoritativeMainCatalog(
+      prefetched.length > 0 && nextServerId
+        ? {
+            serverId: nextServerId,
+            complete: false,
+            confirmedMainNames: new Set(
+              prefetched
+                .filter((s) => isNavigableMainSession(s) && s.incognito !== true)
+                .map((s) => s.name),
+            ),
+          }
+        : null,
+    );
     // Clear only active view state without erasing per-server incognito caches/open windows.
     openSubPersistenceSessionRef.current = null;
     openSubPersistenceServerRef.current = null;
@@ -11541,10 +11577,87 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) ?? navigableNames[0]!;
   }, [isIncognitoMainSessionName]);
 
+  const hasCachedSwitchTargetDirectory = useCallback((
+    serverId: string,
+    targetSession: string | null,
+  ): boolean => {
+    if (!targetSession) return true;
+    const cachedOwned = readCachedServerSessions(serverId);
+    const incogOwned = incognitoMainSessionsByServerRef.current.get(serverId) ?? [];
+    return [...cachedOwned, ...incogOwned].some(
+      (s) => s.name === targetSession && isNavigableMainSession(s),
+    );
+  }, []);
+
+  const needsSwitchReadinessPreparation = useCallback((
+    serverId: string,
+    targetSession: string | null,
+  ): boolean => {
+    if (!targetSession) return false;
+    if (shouldPrehydrateBeforeServerSwitch(serverId, targetSession)) return true;
+    return !hasCachedSwitchTargetDirectory(serverId, targetSession)
+      && hasSynchronousTimelineSeed(serverId, targetSession);
+  }, [hasCachedSwitchTargetDirectory]);
+
+  const prepareOwnedServerSwitchReadiness = useCallback(async (params: {
+    serverId: string;
+    targetSession: string | null;
+    accountUserId?: string;
+    isStillValid: () => boolean;
+  }): Promise<{ cancelled: boolean; prefetchedSessions?: SessionInfo[] }> => {
+    const { serverId, targetSession, accountUserId, isStillValid } = params;
+    if (!targetSession) return { cancelled: false };
+
+    const hasSyncSeed = hasSynchronousTimelineSeed(serverId, targetSession);
+    const needsIdbSeed = !hasSyncSeed && shouldPrehydrateBeforeServerSwitch(serverId, targetSession);
+    const hasDirRow = hasCachedSwitchTargetDirectory(serverId, targetSession);
+
+    const dirCtrl = !hasDirRow ? new AbortController() : null;
+    const dirTimer = dirCtrl ? setTimeout(() => dirCtrl.abort(), 5_000) : null;
+    const dirPromise: Promise<SessionInfo[]> | null = dirCtrl
+      ? apiFetch<{ sessions?: RestServerSessionRow[] }>(
+          `/api/server/${serverId}/sessions`,
+          { signal: dirCtrl.signal, ...(accountUserId ? { accountUserId } : {}) },
+        )
+          .then((data) => (Array.isArray(data?.sessions) ? mapRestServerSessions(data.sessions) : []))
+          .catch(() => [])
+          .finally(() => {
+            if (dirTimer) clearTimeout(dirTimer);
+          })
+      : null;
+
+    const hasSeed = hasSyncSeed
+      ? true
+      : needsIdbSeed
+        ? await ensureTimelineSeededBeforeSwitch(serverId, targetSession)
+        : false;
+
+    if (!isStillValid()) {
+      dirCtrl?.abort();
+      if (dirTimer) clearTimeout(dirTimer);
+      return { cancelled: true };
+    }
+
+    if (!hasSeed || !dirPromise) {
+      dirCtrl?.abort();
+      if (dirTimer) clearTimeout(dirTimer);
+      return { cancelled: false };
+    }
+
+    const prefetchedSessions = await dirPromise;
+    if (!isStillValid()) {
+      return { cancelled: true };
+    }
+    if (prefetchedSessions.length > 0) {
+      writeCachedServerSessions(serverId, prefetchedSessions);
+    }
+    return { cancelled: false, prefetchedSessions };
+  }, [hasCachedSwitchTargetDirectory]);
+
   const commitOwnedServerSwitch = useCallback((
     serverId: string,
     serverName?: string | null,
-    options?: { targetSessionName?: string },
+    options?: { targetSessionName?: string; prefetchedSessions?: SessionInfo[] },
   ) => {
     flushPendingTimelineSnapshotWrites();
     prewarmServerTimeline(serverId);
@@ -11603,7 +11716,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectedServerIdRef.current = serverId;
     setSelectedServerId(serverId);
     setSelectedServerName(serverName ?? null);
-    const initialSwitchSessions = resetServerScopedStateForSwitch(serverId, { restoreCachedOwnedSessions: true });
+    const initialSwitchSessions = resetServerScopedStateForSwitch(serverId, {
+      restoreCachedOwnedSessions: true,
+      prefetchedSessions: options?.prefetchedSessions,
+    });
     const navigableSwitchNames = initialSwitchSessions
       .filter(isNavigableMainSession)
       .map((session) => session.name);
@@ -11634,14 +11750,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ) => {
     const targetSession = resolveSwitchTargetSession(serverId, options?.targetSessionName);
     const intentKey = `${serverId}:${targetSession ?? ''}`;
-    if (!shouldPrehydrateBeforeServerSwitch(serverId, targetSession)) {
+    if (!needsSwitchReadinessPreparation(serverId, targetSession)) {
       ownedSwitchIntentGenRef.current += 1;
       ownedSwitchInFlightRef.current = null;
       commitOwnedServerSwitch(serverId, serverName, options);
       return;
     }
     // Keep the current server's pane & scope untouched while awaiting bounded
-    // IDB pre-hydration for the destination session, coalescing duplicate clicks.
+    // IDB seed and destination directory readiness, coalescing duplicate clicks.
     if (ownedSwitchInFlightRef.current?.key === intentKey) {
       return;
     }
@@ -11649,23 +11765,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const startAuthGen = authMutationGenerationRef.current;
     const startUserId = authRef.current?.userId ?? null;
     const startAccess = getAuthorizedSwitchServerAccess(serverId);
+    const isPrimaryOwned = ownedServerIdsRef.current.has(serverId);
+    const isStillValid = () => {
+      if (intentGen !== ownedSwitchIntentGenRef.current) return false;
+      if (authMutationGenerationRef.current !== startAuthGen) return false;
+      if (!startUserId || authRef.current?.userId !== startUserId) return false;
+      const currentAccess = getAuthorizedSwitchServerAccess(serverId);
+      return currentAccess.authorized && currentAccess.ownerUserId === startAccess.ownerUserId;
+    };
     ownedSwitchInFlightRef.current = { key: intentKey, gen: intentGen };
     void (async () => {
+      let readiness: { cancelled: boolean; prefetchedSessions?: SessionInfo[] } = { cancelled: true };
       try {
-        await ensureTimelineSeededBeforeSwitch(serverId, targetSession);
+        readiness = await prepareOwnedServerSwitchReadiness({
+          serverId,
+          targetSession,
+          accountUserId: !isPrimaryOwned && startAccess.ownerUserId ? startAccess.ownerUserId : undefined,
+          isStillValid,
+        });
       } finally {
         if (ownedSwitchInFlightRef.current?.gen === intentGen) {
           ownedSwitchInFlightRef.current = null;
         }
       }
-      if (intentGen !== ownedSwitchIntentGenRef.current) return;
-      if (authMutationGenerationRef.current !== startAuthGen) return;
-      if (!startUserId || authRef.current?.userId !== startUserId) return;
-      const currentAccess = getAuthorizedSwitchServerAccess(serverId);
-      if (!currentAccess.authorized || currentAccess.ownerUserId !== startAccess.ownerUserId) return;
-      commitOwnedServerSwitch(serverId, serverName, options);
+      if (readiness.cancelled || !isStillValid()) return;
+      commitOwnedServerSwitch(serverId, serverName, {
+        ...options,
+        prefetchedSessions: readiness.prefetchedSessions,
+      });
     })();
-  }, [commitOwnedServerSwitch, getAuthorizedSwitchServerAccess, resolveSwitchTargetSession]);
+  }, [commitOwnedServerSwitch, getAuthorizedSwitchServerAccess, needsSwitchReadinessPreparation, prepareOwnedServerSwitchReadiness, resolveSwitchTargetSession]);
   switchToOwnedServerInAppRef.current = switchToOwnedServerInApp;
 
   const handleSelectServer = useCallback(async (
@@ -11918,7 +12047,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (ownedServer) {
         cancelDowngradedFallbackRecovery();
         const switchingServers = ownedServer.id !== selectedServerIdRef.current;
-        const commitExternalOwnedRoute = () => {
+        const commitExternalOwnedRoute = (prefetchedSessions?: SessionInfo[]) => {
           if (switchingServers) {
             flushPendingTimelineSnapshotWrites();
             prewarmServerTimeline(ownedServer.id);
@@ -11926,7 +12055,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             resetServerScopedOverlaysAndTargets(ownedServer.id);
           }
           const restoredSwitchSessions = switchingServers
-            ? resetServerScopedStateForSwitch(ownedServer.id, { restoreCachedOwnedSessions: true })
+            ? resetServerScopedStateForSwitch(ownedServer.id, {
+                restoreCachedOwnedSessions: true,
+                prefetchedSessions,
+              })
             : sessions;
           // Converge atomically onto the owned server; any prior shared authority
           // is dropped in the same turn so no privileged pane survives the move.
@@ -11966,7 +12098,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetSession = switchingServers
           ? resolveSwitchTargetSession(ownedServer.id, route.sessionName)
           : null;
-        if (!switchingServers || !shouldPrehydrateBeforeServerSwitch(ownedServer.id, targetSession)) {
+        if (!switchingServers || !needsSwitchReadinessPreparation(ownedServer.id, targetSession)) {
           ownedSwitchIntentGenRef.current += 1;
           ownedSwitchInFlightRef.current = null;
           commitExternalOwnedRoute();
@@ -11975,16 +12107,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const intentGen = ++ownedSwitchIntentGenRef.current;
         const startAuthGen = authMutationGenerationRef.current;
         const startUserId = authRef.current?.userId ?? null;
+        const isStillValid = () => (
+          generation === externalRouteGenerationRef.current
+          && intentGen === ownedSwitchIntentGenRef.current
+          && authMutationGenerationRef.current === startAuthGen
+          && Boolean(startUserId)
+          && authRef.current?.userId === startUserId
+          && ownedServerIdsRef.current.has(ownedServer.id)
+        );
         ownedSwitchInFlightRef.current = null;
-        void ensureTimelineSeededBeforeSwitch(ownedServer.id, targetSession)
+        void prepareOwnedServerSwitchReadiness({
+          serverId: ownedServer.id,
+          targetSession,
+          isStillValid,
+        })
           .finally(() => {
             if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
           })
-          .then(() => {
-            if (generation !== externalRouteGenerationRef.current || intentGen !== ownedSwitchIntentGenRef.current) return;
-            if (authMutationGenerationRef.current !== startAuthGen) return;
-            if (!startUserId || authRef.current?.userId !== startUserId || !ownedServerIdsRef.current.has(ownedServer.id)) return;
-            commitExternalOwnedRoute();
+          .then((readiness) => {
+            if (readiness.cancelled || !isStillValid()) return;
+            commitExternalOwnedRoute(readiness.prefetchedSessions);
           });
         return;
       }

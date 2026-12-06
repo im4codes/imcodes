@@ -1075,6 +1075,118 @@ describe('Server switch & timeline cache preservation', () => {
     await flushPromises();
     expect(view.queryByTestId('pane-srv-late-deck_cd_brain')).toBeNull();
   }, 15_000);
+
+  it('keeps source pane mounted across uncached destination directory + delayed REST after IDB finishes (both click and externalRoute) with zero pane-missing frame', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_cd_brain');
+    writeCachedServerSessions('srv-a', [{ name: 'deck_cd_brain', project: 'srv-a', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any]);
+
+    // Destination servers have remembered tab + IDB history, NO cached session directory!
+    writeServerSession('srv-uncached-click', 'deck_cd_brain');
+    writeServerSession('srv-uncached-ext', 'deck_cd_brain');
+
+    vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'memoryOnly', 'get').mockReturnValue(false);
+    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+      if (key === 'srv-a:deck_cd_brain') return [makeChatEvent('deck_cd_brain', 'a-hist-1', 1, 'A msg')];
+      if (key === 'srv-uncached-click:deck_cd_brain') return [makeChatEvent('deck_cd_brain', 'uc-hist-1', 1, 'Uncached Click msg')];
+      if (key === 'srv-uncached-ext:deck_cd_brain') return [makeChatEvent('deck_cd_brain', 'ue-hist-1', 1, 'Uncached Ext msg')];
+      return [];
+    });
+    vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ epoch: 1, seq: 1 });
+
+    let resolveClickRest!: (v: any) => void;
+    let resolveExtRest!: (v: any) => void;
+    const clickRestPending = new Promise((resolve) => { resolveClickRest = resolve; });
+    const extRestPending = new Promise((resolve) => { resolveExtRest = resolve; });
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-a', name: 'Server Alpha', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-uncached-click', name: 'Uncached Click', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+            { id: 'srv-uncached-ext', name: 'Uncached Ext', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 3 },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return {
+          sessions: [{ name: 'deck_cd_brain', project_name: 'Alpha', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' }],
+        };
+      }
+      if (path === '/api/server/srv-uncached-click/sessions') return clickRestPending;
+      if (path === '/api/server/srv-uncached-ext/sessions') return extRestPending;
+      return {};
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+    }, { timeout: 2000 });
+
+    let sawBothPanesMissingFrame = false;
+    const observer = new MutationObserver(() => {
+      if (view.container.querySelectorAll('[data-testid^="pane-"]').length === 0) {
+        sawBothPanesMissingFrame = true;
+      }
+    });
+    observer.observe(view.container, { childList: true, subtree: true });
+
+    // 1. Direct click into uncached directory server: IDB finishes immediately, REST is delayed.
+    timelineRenderLog.length = 0;
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Uncached Click"]') as HTMLButtonElement);
+    // Give IDB microtasks plenty of turns to finish while REST stays pending.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(__getTimelineCacheForTests('srv-uncached-click:deck_cd_brain')?.map((e) => e.eventId)).toEqual(['uc-hist-1']);
+    // Source pane MUST stay mounted until directory resolves — never unmounted to empty!
+    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+    expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')).toBeNull();
+    expect(sawBothPanesMissingFrame).toBe(false);
+
+    await act(async () => {
+      resolveClickRest({
+        sessions: [{ name: 'deck_cd_brain', project_name: 'Uncached Click', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' }],
+      });
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')?.getAttribute('data-events')).toBe('uc-hist-1');
+    }, { timeout: 2000 });
+    expect(sawBothPanesMissingFrame).toBe(false);
+    const clickRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-uncached-click' && r.sessionId === 'deck_cd_brain');
+    expect(clickRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
+
+    // 2. externalRoute hash switch into another uncached directory server with delayed REST:
+    timelineRenderLog.length = 0;
+    await act(async () => {
+      window.location.hash = '#/srv-uncached-ext/deck_cd_brain';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(__getTimelineCacheForTests('srv-uncached-ext:deck_cd_brain')?.map((e) => e.eventId)).toEqual(['ue-hist-1']);
+    expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')?.getAttribute('data-events')).toBe('uc-hist-1');
+    expect(view.queryByTestId('pane-srv-uncached-ext-deck_cd_brain')).toBeNull();
+    expect(sawBothPanesMissingFrame).toBe(false);
+
+    await act(async () => {
+      resolveExtRest({
+        sessions: [{ name: 'deck_cd_brain', project_name: 'Uncached Ext', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' }],
+      });
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-uncached-ext-deck_cd_brain')?.getAttribute('data-events')).toBe('ue-hist-1');
+    }, { timeout: 2000 });
+    observer.disconnect();
+    expect(sawBothPanesMissingFrame).toBe(false);
+    const extRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-uncached-ext' && r.sessionId === 'deck_cd_brain');
+    expect(extRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
+  }, 15_000);
 });
 
 async function flushPromises(ticks = 6): Promise<void> {
