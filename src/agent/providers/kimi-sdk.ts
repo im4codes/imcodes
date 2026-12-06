@@ -8,6 +8,7 @@ import { ACP_ERROR_PHASE, type AcpErrorPhase } from '../../../shared/provider-er
 import { AgyContextUsage } from '../agy-context-usage.js';
 import {
   createAgyIncognitoEnvSync,
+  hasLocalAgyCredentials,
   reclaimOrphanedAgyIncognitoHomes,
   resolveAgySourceHome,
   type AgyIncognitoEnv,
@@ -2017,7 +2018,7 @@ export class KimiSdkProvider implements TransportProvider {
         // has already invalidated it below: that uncertain write needs a
         // reconfirmation before another prompt.
       }
-      throw this.normalizeError(error);
+      throw this.normalizeError(error, state);
     } finally {
       if (state.modelControlIntent === intent) state.modelControlIntent = undefined;
     }
@@ -2108,7 +2109,7 @@ export class KimiSdkProvider implements TransportProvider {
       // A transient first-turn RPC failure must permit the same model to retry.
       if (state.modelApplyRequest === request) state.modelApplyRequest = undefined;
       if (!this.acpDiagnosticFields(error).acpPhase) this.logAcpFailure(error, ACP_ERROR_PHASE.CONFIRM_MODEL);
-      if (this.normalizeError(error).code !== PROVIDER_ERROR_CODES.CANCELLED) {
+      if (this.normalizeError(error, state).code !== PROVIDER_ERROR_CODES.CANCELLED) {
         state.failedStrictModelRevision = state.modelRevision;
       }
       throw error;
@@ -2179,7 +2180,7 @@ export class KimiSdkProvider implements TransportProvider {
         if (this.isDisconnecting || this.sessions.get(sessionId) !== state || state.modelRevision !== targetRevision) {
           return;
         }
-        const normalized = this.normalizeError(err);
+        const normalized = this.normalizeError(err, state);
         if (normalized.code === PROVIDER_ERROR_CODES.CANCELLED) return;
         this.emitError(sessionId, normalized);
       });
@@ -3336,7 +3337,7 @@ export class KimiSdkProvider implements TransportProvider {
         throw err;
       }
       this.failTurn(sessionId, state, generation, err);
-      throw this.normalizeError(err);
+      throw this.normalizeError(err, state);
     }
   }
 
@@ -3480,7 +3481,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.refreshIdleHibernateTimer();
     if (this.isDisconnecting) return;
     if (options?.emitError !== false) {
-      this.emitError(sessionId, this.normalizeError(error));
+      this.emitError(sessionId, this.normalizeError(error, state));
     }
     this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
     this.scheduleDeferredSharedRecycleIfDrained();
@@ -3668,7 +3669,7 @@ export class KimiSdkProvider implements TransportProvider {
             } catch (err) {
               if (isWorkerSpawnMissingExecutableError(err)) throw err;
               if (this.profile.loadFailure === 'error') throw err;
-              if (isAcpRpcTimeoutError(err) || this.normalizeError(err).code === PROVIDER_ERROR_CODES.CANCELLED) throw err;
+              if (isAcpRpcTimeoutError(err) || this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.CANCELLED) throw err;
               logger.info(
                 {
                   provider: this.id,
@@ -3772,7 +3773,7 @@ export class KimiSdkProvider implements TransportProvider {
               !wasLoadedOnEntry
               && !state.incognito
               && this.profile.perSessionTransport
-              && this.normalizeError(err).code === PROVIDER_ERROR_CODES.CONFIG_ERROR
+              && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.CONFIG_ERROR
             ) {
               coldStartModelConfigFailed = true;
               if (!state.sessionModelCatalogLoaded) {
@@ -3968,7 +3969,7 @@ export class KimiSdkProvider implements TransportProvider {
       if (this.id !== AGY_SDK_PROVIDER_ID || state.incognito || isWorkerSpawnMissingExecutableError(error)) {
         throw error;
       }
-      const normalized = this.normalizeError(error);
+      const normalized = this.normalizeError(error, state);
       const wrapped = { ...normalized, message: `${normalized.message} ${AGY_NATIVE_START_RECOVERY_HINT}` };
       if (isAcpRpcTimeoutError(error)) {
         (wrapped as unknown as Record<symbol, unknown>)[ACP_RPC_TIMEOUT_MARKER] = true;
@@ -4278,7 +4279,7 @@ export class KimiSdkProvider implements TransportProvider {
         state.turnModel = undefined;
         state.cancelled = false;
         state.stoppedByCancel = true;
-        this.emitError(sessionId, this.normalizeError(steeringFailure));
+        this.emitError(sessionId, this.normalizeError(steeringFailure, state));
         this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
         return;
       }
@@ -5195,8 +5196,27 @@ export class KimiSdkProvider implements TransportProvider {
     return { [rawField]: error };
   }
 
-  private normalizeError(err: unknown): ProviderError {
-    const normalized = this.normalizeErrorCore(err);
+  private resolveEffectiveEnv(state?: KimiSdkSessionState): Record<string, string | undefined> {
+    const configEnv = this.config?.env as Record<string, string | undefined> | undefined;
+    const merged: Record<string, string | undefined> = {
+      ...process.env,
+      ...configEnv,
+      ...state?.env,
+    };
+    const explicitHome =
+      state?.env?.HOME
+      ?? state?.env?.USERPROFILE
+      ?? configEnv?.HOME
+      ?? configEnv?.USERPROFILE;
+    if (explicitHome !== undefined) {
+      merged.HOME = explicitHome;
+      merged.USERPROFILE = explicitHome;
+    }
+    return merged;
+  }
+
+  private normalizeError(err: unknown, state?: KimiSdkSessionState): ProviderError {
+    const normalized = this.normalizeErrorCore(err, state);
     const diagnostics = this.acpDiagnosticFields(err);
     return this.profile.privacySafeErrors && diagnostics.acpPhase
       ? { ...normalized, details: { ...diagnostics, errorCode: getPrivacySafeErrorCode(err) } }
@@ -5229,7 +5249,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
   }
 
-  private normalizeErrorCore(err: unknown): ProviderError {
+  private normalizeErrorCore(err: unknown, state?: KimiSdkSessionState): ProviderError {
     if (err && typeof err === 'object' && 'code' in err && 'message' in err && 'recoverable' in err) {
       // Already a ProviderError.
       return err as ProviderError;
@@ -5246,6 +5266,13 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (this.profile.privacySafeErrors) {
       if (/auth|login|credential|unauthorized|forbidden/i.test(message)) {
+        if (this.id === AGY_SDK_PROVIDER_ID && hasLocalAgyCredentials(this.resolveEffectiveEnv(state))) {
+          return this.makeError(
+            PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            'Antigravity sign-in refresh timed out or failed while using saved local credentials. Check network reachability and retry, or re-run the official CLI login if the saved token expired.',
+            true,
+          );
+        }
         return this.makeError(
           PROVIDER_ERROR_CODES.AUTH_FAILED,
           `${this.profile.displayName} authentication is required. Complete the official CLI login and retry.`,

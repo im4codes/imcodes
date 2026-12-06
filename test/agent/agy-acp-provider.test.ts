@@ -26,6 +26,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile, readFile, rm, mkdir, unlink, appendFile, rename } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import {
+  hasLocalAgyCredentials,
+} from '../../src/agent/agy-incognito-isolation.js';
 import { AGY_ACP_SESSION_RPC_TIMEOUT_MS, AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
 import { AgySdkProvider, resolveAgyBinary } from '../../src/agent/providers/agy-sdk.js';
 import { extractAgyBackgroundTaskLogPath, KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
@@ -7514,6 +7517,233 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     expect(envMap(kimiNewRpc)).toMatchObject({
       [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'kimi-sdk',
       [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
+    });
+  });
+
+  it('hasLocalAgyCredentials detects non-empty token files and env creds without leaking into OS homedir', async () => {
+    const emptyHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-empty-'));
+    const tokenHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-tok-'));
+    const oauthCredsHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-oauth-'));
+    const adcDir = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-adc-'));
+    try {
+      // Missing / explicitly empty HOME must never fall back to real OS homedir
+      expect(hasLocalAgyCredentials({ HOME: '' })).toBe(false);
+      expect(hasLocalAgyCredentials({ USERPROFILE: '' })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
+
+      // google_accounts.json alone is metadata, not an auth secret
+      await mkdir(path.join(emptyHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await writeFile(path.join(emptyHome, '.gemini', 'google_accounts.json'), '{"active":"u@example.com"}');
+      expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
+
+      // Empty 0-byte token files still report false
+      await writeFile(path.join(emptyHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '');
+      await writeFile(path.join(emptyHome, '.gemini', 'oauth_creds.json'), '');
+      expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
+
+      // Non-empty antigravity-oauth-token reports true
+      await mkdir(path.join(tokenHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await writeFile(path.join(tokenHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"token":"ok"}');
+      expect(hasLocalAgyCredentials({ HOME: tokenHome })).toBe(true);
+
+      // Non-empty oauth_creds.json reports true
+      await mkdir(path.join(oauthCredsHome, '.gemini'), { recursive: true });
+      await writeFile(path.join(oauthCredsHome, '.gemini', 'oauth_creds.json'), '{"access_token":"ok"}');
+      expect(hasLocalAgyCredentials({ HOME: oauthCredsHome })).toBe(true);
+
+      // API key env checks trim whitespace
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GEMINI_API_KEY: '   ' })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GEMINI_API_KEY: 'gm-key-123' })).toBe(true);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_API_KEY: 'goog-key-123' })).toBe(true);
+
+      // GOOGLE_APPLICATION_CREDENTIALS checks file existence and non-zero size
+      const missingAdc = path.join(adcDir, 'missing-adc.json');
+      const emptyAdc = path.join(adcDir, 'empty-adc.json');
+      const validAdc = path.join(adcDir, 'valid-adc.json');
+      await writeFile(emptyAdc, '');
+      await writeFile(validAdc, '{"type":"service_account"}');
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_APPLICATION_CREDENTIALS: missingAdc })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_APPLICATION_CREDENTIALS: emptyAdc })).toBe(false);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, GOOGLE_APPLICATION_CREDENTIALS: validAdc })).toBe(true);
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+      await rm(tokenHome, { recursive: true, force: true });
+      await rm(oauthCredsHome, { recursive: true, force: true });
+      await rm(adcDir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats upstream auth_required RPC errors as recoverable PROVIDER_ERROR when local AGY credentials exist across newSession/resumeSession/prompt', async () => {
+    const { provider, root, requests } = await setup();
+    await mkdir(path.join(root, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'saved-oauth-payload');
+
+    const rawSecret = 'SECRET_RAW_OAUTH_TOKEN /private/user/home/antigravity-oauth-token';
+    const makeAuthRequiredRpc = () => Object.assign(
+      new Error(`auth_required: ${rawSecret}`),
+      { code: -32000, data: { details: `Silent sign-in failed; token refresh failed ${rawSecret}` } },
+    );
+
+    const errors = vi.fn();
+    provider.onError(errors);
+
+    // 1) newSession failure with saved credentials -> recoverable PROVIDER_ERROR, keeps AGY_NATIVE_START_RECOVERY_HINT, does NOT auto-retry session/new, leaks zero secrets
+    let beforeNativeCount = 0;
+    const newId = await route(provider, 'deck_test_agy_saved_cred_new', {
+      beforeNativeSessionStart: async () => {
+        beforeNativeCount += 1;
+      },
+    });
+    await (provider as any).startPerSessionAcpServer(newId, (provider as any).sessions.get(newId));
+    vi.spyOn((provider as any).sessions.get(newId).isolatedTransport.connection, 'newSession')
+      .mockRejectedValue(makeAuthRequiredRpc());
+    await expect(provider.send(newId, 'start prompt')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      recoverable: true,
+    });
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    const newErr = errors.mock.calls[0]![1];
+    expect(newErr.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(newErr.recoverable).toBe(true);
+    expect(newErr.message).toContain('saved local credentials');
+    expect(newErr.message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+    expect(newErr.message).not.toContain('Complete the official CLI login');
+    expect(newErr.message).not.toContain('authentication is required');
+    expect(newErr.message).not.toContain('SECRET_RAW_OAUTH_TOKEN');
+    expect(newErr.message).not.toContain('/private/user/home');
+    expect(beforeNativeCount).toBe(1);
+    expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(0);
+
+    // 2) resumeSession failure with saved credentials -> recoverable PROVIDER_ERROR without recovery start hint
+    const resumeId = await route(provider, 'deck_test_agy_saved_cred_resume', {
+      resumeId: 'native-existing-auth-glitch',
+    });
+    await (provider as any).startPerSessionAcpServer(resumeId, (provider as any).sessions.get(resumeId));
+    vi.spyOn((provider as any).sessions.get(resumeId).isolatedTransport.connection, 'resumeSession')
+      .mockRejectedValue(makeAuthRequiredRpc());
+    await expect(provider.send(resumeId, 'resume prompt')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      recoverable: true,
+    });
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    const resumeErr = errors.mock.calls[1]![1];
+    expect(resumeErr.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(resumeErr.recoverable).toBe(true);
+    expect(resumeErr.message).toContain('saved local credentials');
+    expect(resumeErr.message).not.toContain(AGY_NATIVE_START_RECOVERY_HINT);
+    expect(resumeErr.message).not.toContain('Complete the official CLI login');
+
+    // 3) prompt failure with state.env.HOME overriding an unauthenticated config.env.HOME + successful retry afterwards
+    const { provider: promptProvider, root: unauthRoot } = await setup();
+    const altCredHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-alt-home-'));
+    try {
+      await mkdir(path.join(altCredHome, '.gemini'), { recursive: true });
+      await writeFile(path.join(altCredHome, '.gemini', 'oauth_creds.json'), '{"refresh_token":"ok"}');
+      const promptErrors = vi.fn();
+      const promptCompletes = vi.fn();
+      promptProvider.onError(promptErrors);
+      promptProvider.onComplete(promptCompletes);
+      const promptId = await route(promptProvider, 'deck_test_agy_saved_cred_prompt', {
+        env: { HOME: altCredHome },
+      });
+      await (promptProvider as any).startPerSessionAcpServer(promptId, (promptProvider as any).sessions.get(promptId));
+      const promptConn = (promptProvider as any).sessions.get(promptId).isolatedTransport.connection;
+      const promptSpy = vi.spyOn(promptConn, 'prompt').mockRejectedValueOnce(makeAuthRequiredRpc());
+      await promptProvider.send(promptId, 'transient fail prompt').catch(() => {});
+      await vi.waitFor(() => expect(promptErrors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      expect(promptErrors.mock.calls[0]![1].code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+      expect(promptErrors.mock.calls[0]![1].recoverable).toBe(true);
+      expect(promptErrors.mock.calls[0]![1].message).toContain('saved local credentials');
+      expect(promptErrors.mock.calls[0]![1].message).not.toContain('SECRET_RAW_OAUTH_TOKEN');
+
+      // Retry recovers normally
+      promptSpy.mockRestore();
+      await promptProvider.send(promptId, 'retry prompt');
+      await vi.waitFor(() => expect(promptCompletes).toHaveBeenCalledTimes(1), { timeout: 5000 });
+
+      // Converse check: state.env.HOME overriding an authenticated config.env.HOME with an empty home falls back to AUTH_FAILED
+      const unauthSessionId = await route(provider, 'deck_test_agy_state_empty_override', {
+        env: { HOME: unauthRoot },
+      });
+      await (provider as any).startPerSessionAcpServer(unauthSessionId, (provider as any).sessions.get(unauthSessionId));
+      vi.spyOn((provider as any).sessions.get(unauthSessionId).isolatedTransport.connection, 'prompt')
+        .mockRejectedValueOnce(makeAuthRequiredRpc());
+      await provider.send(unauthSessionId, 'state empty home prompt').catch(() => {});
+      await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(3), { timeout: 5000 });
+      expect(errors.mock.calls[2]![1]).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+    } finally {
+      await rm(altCredHome, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves AUTH_FAILED when local AGY credentials are missing/empty and leaves non-AGY privacySafeErrors profiles unaffected', async () => {
+    const { provider, root } = await setup();
+    // Only metadata & 0-byte token file exist in root
+    await mkdir(path.join(root, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(root, '.gemini', 'google_accounts.json'), '{"active":"u@example.com"}');
+    await writeFile(path.join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '');
+
+    const authErr = () => Object.assign(new Error('auth_required'), { code: -32000 });
+    const errors = vi.fn();
+    provider.onError(errors);
+
+    // 1) newSession without local token -> non-recoverable AUTH_FAILED + start recovery hint
+    const idNew = await route(provider, 'deck_test_agy_unauth_new');
+    await (provider as any).startPerSessionAcpServer(idNew, (provider as any).sessions.get(idNew));
+    vi.spyOn((provider as any).sessions.get(idNew).isolatedTransport.connection, 'newSession')
+      .mockRejectedValue(authErr());
+    await expect(provider.send(idNew, 'unauth new')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+    });
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    expect(errors.mock.calls[0]![1].message).toContain('Antigravity authentication is required. Complete the official CLI login and retry.');
+    expect(errors.mock.calls[0]![1].message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+
+    // 2) resumeSession without local token -> AUTH_FAILED
+    const idResume = await route(provider, 'deck_test_agy_unauth_resume', { resumeId: 'native-unauth' });
+    await (provider as any).startPerSessionAcpServer(idResume, (provider as any).sessions.get(idResume));
+    vi.spyOn((provider as any).sessions.get(idResume).isolatedTransport.connection, 'resumeSession')
+      .mockRejectedValue(authErr());
+    await expect(provider.send(idResume, 'unauth resume')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+    });
+
+    // 3) prompt without local token -> AUTH_FAILED
+    const idPrompt = await route(provider, 'deck_test_agy_unauth_prompt');
+    await (provider as any).startPerSessionAcpServer(idPrompt, (provider as any).sessions.get(idPrompt));
+    vi.spyOn((provider as any).sessions.get(idPrompt).isolatedTransport.connection, 'prompt')
+      .mockRejectedValue(authErr());
+    await provider.send(idPrompt, 'unauth prompt').catch(() => {});
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(3), { timeout: 5000 });
+    expect(errors.mock.calls[2]![1]).toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+      message: 'Antigravity authentication is required. Complete the official CLI login and retry.',
+    });
+
+    // 4) Non-AGY privacySafeErrors provider still classifies auth_required as AUTH_FAILED even when AGY tokens exist in HOME
+    const kimiRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-test-nonagy-privacy-'));
+    await mkdir(path.join(kimiRoot, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(kimiRoot, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'saved-token');
+    const kimiBinary = path.join(kimiRoot, 'kimi');
+    const kimiFixture = path.resolve('test/fixtures/agy-acp.mjs');
+    await writeFile(kimiBinary, `#!/bin/sh\nexec '${process.execPath}' '${kimiFixture}' "$@"\n`, { mode: 0o700 });
+    const nonAgyPrivacy = new KimiSdkProvider();
+    Object.defineProperty(nonAgyPrivacy, 'profile', {
+      value: { ...(nonAgyPrivacy as any).profile, displayName: 'Hermes', privacySafeErrors: true },
+    });
+    resources.push({ provider: nonAgyPrivacy as unknown as AgyAcpProvider, root: kimiRoot });
+    await nonAgyPrivacy.connect({ binaryPath: kimiBinary, env: { HOME: kimiRoot } });
+    const normalizedNonAgy = (nonAgyPrivacy as any).normalizeError(authErr(), { env: { HOME: kimiRoot } });
+    expect(normalizedNonAgy).toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      recoverable: false,
+      message: 'Hermes authentication is required. Complete the official CLI login and retry.',
     });
   });
 });

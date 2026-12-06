@@ -9,6 +9,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -34,11 +35,50 @@ export interface CreateAgyIncognitoEnvOptions {
   skipReclaim?: boolean;
 }
 
-const AUTH_RELATIVE_PATHS = [
+const AUTH_TOKEN_RELATIVE_PATHS = [
   path.join('.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
   path.join('.gemini', 'oauth_creds.json'),
+] as const;
+
+const AUTH_RELATIVE_PATHS = [
+  ...AUTH_TOKEN_RELATIVE_PATHS,
   path.join('.gemini', 'google_accounts.json'),
 ] as const;
+
+function isNonEmptyFileSync(filePath: string): boolean {
+  try {
+    const stats = statSync(filePath);
+    return stats.isFile() && stats.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detect whether non-empty local Antigravity / Gemini authentication
+ * credentials exist for the session's effective env/home directory.
+ * Requires an actual credential file (`antigravity-oauth-token` or
+ * `oauth_creds.json`) or non-empty API/ADC env credentials, never treats
+ * `google_accounts.json` metadata alone as a credential, and never falls back
+ * to OS `homedir()` when `HOME` or `USERPROFILE` is explicitly present.
+ */
+export function hasLocalAgyCredentials(env?: Record<string, string | undefined>): boolean {
+  if (env?.GEMINI_API_KEY?.trim() || env?.GOOGLE_API_KEY?.trim()) {
+    return true;
+  }
+  const adcPath = env?.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  if (adcPath && isNonEmptyFileSync(adcPath)) {
+    return true;
+  }
+  const hasExplicitHomeKey = env !== undefined && ('HOME' in env || 'USERPROFILE' in env);
+  const effectiveHome = hasExplicitHomeKey
+    ? (env.HOME?.trim() || env.USERPROFILE?.trim() || '')
+    : (env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir());
+  if (!effectiveHome) {
+    return false;
+  }
+  return AUTH_TOKEN_RELATIVE_PATHS.some((relPath) => isNonEmptyFileSync(path.join(effectiveHome, relPath)));
+}
 
 const AGY_INCOGNITO_DIR_PREFIX = 'imcodes-agy-incog-';
 const OWNER_META_FILENAME = '.imcodes-owner.json';
