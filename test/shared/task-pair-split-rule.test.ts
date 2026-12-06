@@ -6,7 +6,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import {
   TASK_PAIR_BRAIN_PAIR_CREATE_RULE,
   TASK_PAIR_BRIEF_STRUCTURE_RULE,
@@ -73,10 +72,6 @@ describe('the "split unrelated tasks" owner rule', () => {
       buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine: 'pairs' }),
     ) as { manual: { auditedWork: { taskSplitting: string } } };
     expect(manualJson.manual.auditedWork.taskSplitting).toBe(TASK_PAIR_SPLIT_UNRELATED_TOKEN);
-
-    // Process and transport Brains alike create pairs via pair_create.
-    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE].description)
-      .toContain(TASK_PAIR_SPLIT_UNRELATED_RULE);
   });
 
   it('reaches transport Brain (supervised and manual) and pair participants on pairs engine, and stays out of off/legacy', () => {

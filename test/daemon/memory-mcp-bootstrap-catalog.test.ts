@@ -3,12 +3,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
 import catalog from '../../src/daemon/memory-mcp-bootstrap-catalog.json';
 import { createMemoryMcpServerFromEnv } from '../../src/daemon/memory-mcp-server.js';
-import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES } from '../../shared/mcp-tool-surface-budget.js';
+import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES, projectAuthoredMcpToolSurface } from '../../shared/mcp-tool-surface-budget.js';
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared/capability-management.js';
 import { CAPABILITY_MCP_INPUT_SCHEMAS } from '../../src/daemon/capability-mcp-tools.js';
-import { TASK_PAIR_ECONOMY_POOL_SHORT_RULE, TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE } from '../../shared/task-pair.js';
 
 async function liveCatalog(mode?: 'static_full') {
   const server = createMemoryMcpServerFromEnv({
@@ -67,16 +66,14 @@ describe('memory MCP bootstrap catalog', () => {
     expect(catalog.static_full.map((tool) => tool.name)).toEqual(expect.arrayContaining(pairDecisionTools));
   });
 
-  it('requires direct pair creation after a quick read-only check and a required non-empty title in pair_create', () => {
+  it('keeps pair_create schema contract and deduplicated static_full size within 60 KB raw / 51 KB authored budgets', () => {
     const pairCreate = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.PAIR_CREATE) as {
       description?: string;
       inputSchema?: { required?: string[]; properties?: { title?: { minLength?: number }; auditor?: { description?: string }; executionPool?: { description?: string } } };
     } | undefined;
-    const expectedLead = 'do a quick read-only root-cause check and create a task pair directly without asking routine confirmation (short title required)';
-    expect(pairCreate?.description).toContain(expectedLead);
-    expect(pairCreate?.description).toContain(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE);
-    expect(pairCreate?.description).toContain(TASK_PAIR_ECONOMY_POOL_SHORT_RULE);
-    expect(pairCreate?.inputSchema?.properties?.auditor?.description).toContain('default "none" for non-code/office tasks');
+    expect(pairCreate?.description).toContain('short UI title required');
+    expect(pairCreate?.description).toContain('auditor="none"');
+    expect(pairCreate?.inputSchema?.properties?.auditor?.description).toContain('"none"');
     expect(pairCreate?.inputSchema?.properties?.executionPool?.description).toContain('economy');
     expect(pairCreate?.inputSchema?.properties?.executionPool?.description).toContain('primary');
     expect(pairCreate?.inputSchema?.required).toEqual(expect.arrayContaining(['title', 'brief']));
@@ -85,9 +82,7 @@ describe('memory MCP bootstrap catalog', () => {
     const title = (contract.inputSchema as { properties?: { title?: { minLength?: number } } }).properties?.title;
     const auditor = (contract.inputSchema as { properties?: { auditor?: { description?: string } } }).properties?.auditor;
     const executionPool = (contract.inputSchema as { properties?: { executionPool?: { description?: string } } }).properties?.executionPool;
-    expect(contract.description).toContain(expectedLead);
-    expect(contract.description).toContain(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE);
-    expect(contract.description).toContain(TASK_PAIR_ECONOMY_POOL_SHORT_RULE);
+    expect(contract.description).toContain('short UI title required');
     expect(auditor?.description).toContain('default "none" for non-code/office tasks');
     expect(executionPool?.description).toContain('economy');
     expect(executionPool?.description).toContain('primary');
@@ -96,6 +91,8 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(60_000);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(51_000);
   });
 
   it('preserves unique authorization, confirmation, and destructive-action warnings after description compression', () => {

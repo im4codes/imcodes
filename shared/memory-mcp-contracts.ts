@@ -39,11 +39,8 @@ import {
 } from './port-forward.js';
 import {
   TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION,
-  TASK_PAIR_WORKSPACE_PICK_GUIDANCE,
   TASK_PAIR_WORKSPACE_REQUESTS,
-  TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY,
 } from './task-pair-workspace.js';
-import { TASK_PAIR_BRAIN_CLOSE_TOOL_NOTE, TASK_PAIR_BRAIN_CLOSE_TOOL_SHORT_NOTE, TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE, TASK_PAIR_ECONOMY_POOL_SHORT_RULE, TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE, TASK_PAIR_SESSION_ISOLATION_AND_POOL_SHORT_RULE, TASK_PAIR_SPLIT_UNRELATED_RULE } from './task-pair.js';
 import { MACHINE_FILE_TRANSFER_TRANSPORT } from './machine-direct-file-transfer.js';
 import { TRANSPORT_EFFORT_LEVELS } from './effort-levels.js';
 import {
@@ -69,10 +66,7 @@ import {
 } from './voice-hotwords.js';
 export { VOICE_HOTWORDS_MCP_TOOLS };
 import { CRON_COMPLETION_POLICY } from './cron-types.js';
-import {
-  AGENT_DELEGATION_PURPOSES,
-  AGENT_DELEGATION_REPLY_RESULT_BYTES,
-} from './agent-delegation.js';
+import { AGENT_DELEGATION_PURPOSES, AGENT_DELEGATION_REPLY_RESULT_BYTES } from './agent-delegation.js';
 import {
   SUPERVISION_CI_SMOKE_STATUSES,
   SUPERVISION_MODES,
@@ -80,7 +74,6 @@ import {
   SUPERVISION_TASK_CLASSIFICATIONS,
   SUPERVISION_TASK_FILE_OPERATIONS,
 } from './supervision-config.js';
-import { TASK_PAIR_SUBSESSION_TERM_SHORT } from './task-pair.js';
 import {
   SUPERVISION_EXECUTION_CONFIG_REQUIRED_FIELDS,
   SUPERVISION_EXECUTION_POOL_KINDS,
@@ -591,7 +584,7 @@ const SEND_MESSAGE_INPUT_SCHEMA = objectSchema({
 export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, MemoryMcpToolContract>> = {
   [MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]: {
     name: MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY,
-    description: 'Search caller-bound memory by text. Hits carry typed sourceLookup; use those fields for source expansion when needed.',
+    description: 'Search memory by text. Hits carry typed sourceLookup; use those fields for source expansion.',
     inputSchema: objectSchema({
       query: stringSchema('Text query (no embeddings/vectors/identity fields).'),
       limit: numberSchema(`Max hits (default ${MEMORY_MCP_CAPS.SEARCH_MEMORY_DEFAULT_LIMIT}, max ${MEMORY_MCP_CAPS.SEARCH_MEMORY_MAX_LIMIT}).`, { minimum: 1, maximum: MEMORY_MCP_CAPS.SEARCH_MEMORY_MAX_LIMIT }),
@@ -604,7 +597,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.LIST_MEMORY_SUMMARIES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MEMORY_SUMMARIES,
-    description: 'List recent caller-project memory summaries with compact ref and sourceLookup.',
+    description: 'List recent memory summaries with ref and sourceLookup.',
     inputSchema: objectSchema({
       projectionClass: { type: 'string', enum: ['recent_summary', 'durable_memory_candidate'], description: 'Memory class; defaults to recent_summary.' },
       limit: numberSchema(`Max summaries (default ${MEMORY_MCP_CAPS.LIST_MEMORY_SUMMARIES_DEFAULT_LIMIT}, max ${MEMORY_MCP_CAPS.LIST_MEMORY_SUMMARIES_MAX_LIMIT}).`, { minimum: 1, maximum: MEMORY_MCP_CAPS.LIST_MEMORY_SUMMARIES_MAX_LIMIT }),
@@ -617,7 +610,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.GET_MEMORY_SOURCES]: {
     name: MEMORY_MCP_TOOL_NAMES.GET_MEMORY_SOURCES,
-    description: 'Expand projection id, observation id, or compact ref. Missing/cross-namespace: []. ambiguousRef: empty sources plus up to four candidates, candidateCount/truncated; not no memory. Choose a candidate id.',
+    description: 'Expand projection id, observation id, or compact ref. Empty=[]. ambiguousRef: empty sources, up to four candidates, candidateCount/truncated (not no memory); pick id.',
     inputSchema: objectSchema({
       projectionId: stringSchema('Projection id from memory-search result.'),
       observationId: stringSchema('Observation id from memory-search result.'),
@@ -642,7 +635,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.ARCHIVE_MEMORY]: {
     name: MEMORY_MCP_TOOL_NAMES.ARCHIVE_MEMORY,
-    description: 'Archive a caller-project projection so recall/startup omit it. Pass projectionId or proj: ref.',
+    description: 'Archive projection so recall/startup omit it (id or proj: ref).',
     inputSchema: objectSchema({
       projectionId: stringSchema('Projection id to archive.'),
       ref: stringSchema('Compact proj: ref (do not combine with projectionId).'),
@@ -651,7 +644,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.RESTORE_MEMORY]: {
     name: MEMORY_MCP_TOOL_NAMES.RESTORE_MEMORY,
-    description: 'Restore an archived caller-project projection. Pass projectionId or proj: ref.',
+    description: 'Restore archived projection (id or proj: ref).',
     inputSchema: objectSchema({
       projectionId: stringSchema('Projection id to restore.'),
       ref: stringSchema('Compact proj: ref (do not combine with projectionId).'),
@@ -660,7 +653,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.DELETE_MEMORY]: {
     name: MEMORY_MCP_TOOL_NAMES.DELETE_MEMORY,
-    description: 'Permanently delete a caller-project projection or observation (by id or proj:/obs: ref); syncs across sessions.',
+    description: 'Permanently delete projection/observation (id or proj:/obs: ref); syncs.',
     inputSchema: objectSchema({
       projectionId: stringSchema('Projection id to delete.'),
       observationId: stringSchema('Observation id to delete.'),
@@ -670,7 +663,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.UPDATE_MEMORY]: {
     name: MEMORY_MCP_TOOL_NAMES.UPDATE_MEMORY,
-    description: 'Correct a caller-project projection or observation summary/text.',
+    description: 'Edit projection/observation summary/text.',
     inputSchema: objectSchema({
       projectionId: stringSchema('Projection id to update.'),
       observationId: stringSchema('Observation id to update.'),
@@ -681,7 +674,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.MEMORY_FEEDBACK]: {
     name: MEMORY_MCP_TOOL_NAMES.MEMORY_FEEDBACK,
-    description: 'Record projection relevance (not_relevant archives; relevant boosts ranking).',
+    description: 'Rate projection (not_relevant archives; relevant boosts).',
     inputSchema: objectSchema({
       projectionId: stringSchema('Projection id.'),
       ref: stringSchema('Compact proj: ref (do not combine with projectionId).'),
@@ -692,7 +685,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION]: {
     name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
-    description: 'Save a durable project observation across sessions; replacesRef atomically supersedes an old ref.',
+    description: 'Save durable observation across sessions (replacesRef deletes atomically).',
     inputSchema: objectSchema({
       content: stringSchema(`Observation text (<= ${MEMORY_MCP_CAPS.OBSERVATION_CONTENT_MAX_BYTES} UTF-8 bytes).`),
       tags: { type: 'array', description: `Up to ${MEMORY_MCP_CAPS.OBSERVATION_TAGS_MAX_COUNT} tags (<= ${MEMORY_MCP_CAPS.OBSERVATION_TAG_MAX_CHARS} chars each).`, items: stringSchema('Tag label.', { maxLength: MEMORY_MCP_CAPS.OBSERVATION_TAG_MAX_CHARS }), maxItems: MEMORY_MCP_CAPS.OBSERVATION_TAGS_MAX_COUNT },
@@ -705,7 +698,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]: {
     name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-    description: 'Save a user instruction/preference as private preference memory.',
+    description: 'Save private user preference.',
     inputSchema: objectSchema({
       text: stringSchema(`Preference text (<= ${MEMORY_MCP_CAPS.PREFERENCE_MAX_BYTES} UTF-8 bytes).`),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
@@ -714,7 +707,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_GET]: {
     name: MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_GET,
-    description: 'Read whether project auto memory injection (startup/per-message) is enabled (default true; does not affect Skills).',
+    description: 'Get project auto memory injection state (default true; Skills unaffected).',
     inputSchema: objectSchema({}),
     outputSchema: objectSchema({
       status: stringSchema('ok or error.'),
@@ -723,7 +716,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_SET]: {
     name: MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_SET,
-    description: 'Brain-only: toggle project-wide auto memory injection (startup/per-message); Skills stay injected.',
+    description: 'Brain-only: toggle project auto memory injection (Skills unaffected).',
     inputSchema: objectSchema({
       enabled: { type: 'boolean', description: 'true to enable (default), false to disable.' },
     }, ['enabled']),
@@ -734,7 +727,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_GET]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_GET,
-    description: 'Read effective user/project/pair/session identity for current/target session or taskId.',
+    description: 'Read user/project/pair/session identity.',
     inputSchema: objectSchema({
       target: stringSchema('Exact session name or taskId; omit for current.'),
       taskId: stringSchema('Optional taskId for pair lookup.'),
@@ -743,7 +736,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
-    description: 'Set user/project/pair/session identity (user/project require Brain; pair allows executor/auditor/Brain). Exactly one of content/filePath (user/project files stay project-confined; only content syncs online).',
+    description: 'Set identity (user/project: Brain; pair: executor/auditor/Brain). One of content/filePath (only content syncs).',
     inputSchema: objectSchema({
       identityScope: { type: 'string', enum: [...SESSION_IDENTITY_SCOPE_LIST], description: 'user, project, pair, or session.' },
       target: stringSchema('Exact session name or taskId; omit for current.'),
@@ -758,7 +751,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR,
-    description: 'Clear one identity scope (user/project require Brain; pair allows executor/auditor/Brain).',
+    description: 'Clear identity scope (user/project: Brain; pair: executor/auditor/Brain).',
     inputSchema: objectSchema({
       identityScope: { type: 'string', enum: [...SESSION_IDENTITY_SCOPE_LIST], description: 'user, project, pair, or session.' },
       target: stringSchema('Exact session name or taskId; omit for current.'),
@@ -770,7 +763,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_REFRESH]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_REFRESH,
-    description: 'Refresh identity online; Brain-only all/targets fan-out retries transient errors.',
+    description: 'Refresh identity online (Brain all/targets fan-out).',
     inputSchema: objectSchema({
       target: stringSchema('Exact session name; omit for current.'),
       all: { type: 'boolean', description: 'Brain-only: refresh all project sessions.' },
@@ -780,7 +773,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_LIST,
-    description: 'List authorized verification machines (stable IDs, mutable aliases).',
+    description: 'List authorized verification machines.',
     inputSchema: objectSchema({
       includeDisabled: { type: 'boolean', description: 'Include disabled records.' },
     }),
@@ -788,7 +781,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_SET]: {
     name: MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_SET,
-    description: 'Create or update a verification machine (controlled_node binds nodeId; SSH binds aliasId and never uploads credentials). Supply id to update.',
+    description: 'Set verification machine (nodeId or SSH aliasId; never uploads credentials).',
     inputSchema: objectSchema({
       id: stringSchema('32-hex verificationMachineId (omit when creating).'),
       verificationScope: { type: 'string', enum: [...VERIFICATION_MACHINE_SCOPE_LIST] },
@@ -802,7 +795,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_REMOVE]: {
     name: MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_REMOVE,
-    description: 'Remove a verification machine by verificationMachineId.',
+    description: 'Remove verification machine by id.',
     inputSchema: objectSchema({
       id: stringSchema('32-hex verificationMachineId.'),
       expectedRevision: numberSchema('Optimistic revision.', { minimum: 0 }),
@@ -811,7 +804,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_VERIFY]: {
     name: MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_VERIFY,
-    description: 'Non-destructively verify an authorized machine (node checks access/online/exec; SSH checks aliasId presence only, not connectivity).',
+    description: 'Verify machine (node access/exec; SSH checks aliasId presence, not connectivity).',
     inputSchema: objectSchema({ id: stringSchema('32-hex verificationMachineId.') }, ['id']),
     outputSchema: statusSchema,
   },
@@ -842,7 +835,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.DELEGATION_REPLY]: {
     name: MEMORY_MCP_TOOL_NAMES.DELEGATION_REPLY,
-    description: 'Submit an append-only delegation reply (session-authenticated; no token).',
+    description: 'Submit session-authenticated append-only delegation reply.',
     inputSchema: objectSchema({
       delegationId: stringSchema('Delegation id from brief.'),
       result: stringSchema(`Reply text (<= ${AGENT_DELEGATION_REPLY_RESULT_BYTES} UTF-8 bytes).`),
@@ -851,7 +844,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS,
-    description: 'List siblings; current caller session and stopped sessions are excluded; if this returns no items, none match. Omit executionPool for all.',
+    description: 'List siblings (current caller session and stopped sessions are excluded; if this returns no items, none match).',
     inputSchema: objectSchema({
       query: stringSchema('Case-insensitive filter over label, name, agentType, or model (e.g. "cc", "codex").'),
       limit: numberSchema('Max targets.'),
@@ -945,7 +938,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_LIST,
-    description: 'List caller Brain task pairs (running, queued, and optionally finished).',
+    description: 'List Brain task pairs (running/queued, optional finished).',
     inputSchema: objectSchema({
       includeFinished: booleanSchema('Include recently finished pairs.'),
       limit: numberSchema('Max pairs to return.'),
@@ -954,7 +947,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_GET]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_GET,
-    description: 'Get one task pair with brief and recent events.',
+    description: 'Get task pair with brief and events.',
     inputSchema: objectSchema({ taskId: stringSchema('Task id.'), eventLimit: numberSchema('Max recent events.') }, ['taskId']),
     outputSchema: objectSchema({ status: stringSchema('ok or error.'), pair: { type: 'object' } }),
   },
@@ -971,7 +964,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_DECISION_RECORD]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_DECISION_RECORD,
-    description: 'Persist a participant request or Brain decision for a pair round (idempotent via idempotencyKey).',
+    description: 'Persist pair-round request or Brain decision (idempotent).',
     inputSchema: objectSchema({
       taskId: stringSchema('Task id.'),
       kind: { type: 'string', enum: ['request', 'decision'], description: 'request or Brain decision (default decision).' },
@@ -991,7 +984,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_DECISION_HISTORY]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_DECISION_HISTORY,
-    description: 'Brain-only: read recent durable decisions for one or two task pairs (newest first).',
+    description: 'Brain-only: recent decisions for 1-2 pairs (newest first).',
     inputSchema: objectSchema({
       taskId: stringSchema('Task id.'),
       relatedTaskId: stringSchema('Optional second task id.'),
@@ -1002,7 +995,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_CREATE,
-    description: 'Brain-only: do a quick read-only root-cause check and create a task pair directly without asking routine confirmation (short title required). Idempotent via idempotencyKey; unnamed roles use the pool or idle same-family secondary sub-sessions (up to cap, autoCreated). ' + TASK_PAIR_SESSION_ISOLATION_AND_POOL_SHORT_RULE + ' ' + TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE + ' ' + TASK_PAIR_ECONOMY_POOL_SHORT_RULE + ' ' + TASK_PAIR_SUBSESSION_TERM_SHORT + ' ' + TASK_PAIR_BRAIN_CLOSE_TOOL_SHORT_NOTE + ' ' + TASK_PAIR_SPLIT_UNRELATED_RULE + ' ' + TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE + ' ' + TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY + ' ' + TASK_PAIR_WORKSPACE_PICK_GUIDANCE,
+    description: 'Brain-only: quick root-cause check then create task pair (short UI title required; idempotent; pool/secondary IM.codes sub-sessions, auditor="none" skips audit).',
     inputSchema: objectSchema({
       taskId: stringSchema('Optional task id (derived from idempotencyKey if omitted).'),
       title: stringSchema('Short UI-locale title.', { minLength: 1 }),
@@ -1028,7 +1021,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH,
-    description: 'Brain-only idempotent dispatch of an existing queued pair.',
+    description: 'Brain-only idempotent dispatch of queued pair.',
     inputSchema: objectSchema({
       taskId: stringSchema('Queued task id.', { minLength: 1 }),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
@@ -1037,7 +1030,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE,
-    description: 'Brain-only idempotent pair close (done accepts result with force/accept and optional output/dest; cancel preserves marker semantics). Brief/checklist edits use pair_task_update/pair_task_check (neither closes a pair). ' + TASK_PAIR_BRAIN_CLOSE_TOOL_NOTE,
+    description: 'Brain-only idempotent pair close (done accepts via force/accept, output/dest, or integration=dismiss; cancel ends). Brief/checklist edits use pair_task_update/pair_task_check (neither closes).',
     inputSchema: objectSchema({
       taskId: stringSchema('Task id.', { minLength: 1 }),
       action: { type: 'string', enum: [...MEMORY_MCP_PAIR_CLOSE_ACTIONS], description: 'Terminal action.' },
@@ -1078,7 +1071,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND,
-    description: 'Brain-only NEXT_ROUND on a passed pair (rejects terminal pairs) with optional base/note. ' + TASK_PAIR_BRAIN_CLOSE_TOOL_SHORT_NOTE,
+    description: 'Brain-only NEXT_ROUND on passed pair (rejects terminal; optional base/note).',
     inputSchema: objectSchema({
       taskId: stringSchema('Passed task id.', { minLength: 1 }),
       base: stringSchema('Optional 7-64 hex base commit.'),
@@ -1089,7 +1082,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT,
-    description: 'Assigned-auditor PASS/REWORK verdict for a material-backed in_audit round (never substitutes for READY_FOR_AUDIT material). ' + TASK_PAIR_BRAIN_CLOSE_TOOL_SHORT_NOTE,
+    description: 'Auditor PASS/REWORK verdict for material-backed in_audit round (never substitutes for READY_FOR_AUDIT).',
     inputSchema: objectSchema({
       taskId: stringSchema('In-audit task id.', { minLength: 1 }),
       verdict: { type: 'string', enum: ['PASS', 'REWORK'], description: 'Audit verdict.' },
@@ -1105,19 +1098,19 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_SET_MAX_CONCURRENCY]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_SET_MAX_CONCURRENCY,
-    description: 'Set caller Brain task-pair queue concurrency limit.',
+    description: 'Set Brain task-pair concurrency limit.',
     inputSchema: objectSchema({ maxConcurrency: numberSchema('Positive concurrency limit.') }, ['maxConcurrency']),
     outputSchema: objectSchema({ status: stringSchema('ok or error.'), maxConcurrency: numberSchema('Stored limit.') }),
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_GET_MAX_CONCURRENCY]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_GET_MAX_CONCURRENCY,
-    description: 'Get caller Brain task-pair queue concurrency limit.',
+    description: 'Get Brain task-pair concurrency limit.',
     inputSchema: objectSchema({}),
     outputSchema: objectSchema({ status: stringSchema('ok or error.'), maxConcurrency: numberSchema('Stored limit.') }),
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_WORKSPACE_GC]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_WORKSPACE_GC,
-    description: 'Brain-only cleanup of ended-pair workspaces (dryRun defaults true; skips uncommitted/unintegrated work).',
+    description: 'Brain-only cleanup of ended-pair workspaces (dryRun defaults true; skips dirty/unintegrated).',
     inputSchema: objectSchema({
       dryRun: booleanSchema('List only when true (default); false removes.'),
       minAgeHours: numberSchema('Min hours since ended (default 0).'),
@@ -1127,19 +1120,19 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_TEXT_HISTORY]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_TEXT_HISTORY,
-    description: 'Read same-tree text, summary, or call history (defaults to current session).',
+    description: 'Read same-tree text, summary, or call history (default current).',
     inputSchema: objectSchema({ sessionId: stringSchema('Exact session ID; omit for current.'), kind: { type: 'string', enum: [...SESSION_HISTORY_KINDS], description: 'text (default), summary, or tool.' }, limit: { type: 'integer', minimum: 1, maximum: SESSION_TEXT_HISTORY_MAX_LIMIT, description: `Default ${SESSION_TEXT_HISTORY_DEFAULT_LIMIT}.` } }),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_RUNTIME_IDENTITY_GET]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_RUNTIME_IDENTITY_GET,
-    description: 'Return bound caller runtime identity; model metadata is evidence, not authority.',
+    description: 'Return bound caller runtime identity (model metadata is not authority).',
     inputSchema: objectSchema({}),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_RESTART]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_RESTART,
-    description: 'Restart existing current-project session(s); reset=true starts over without recreating.',
+    description: 'Restart project session(s) without recreating (reset=true starts over).',
     inputSchema: {
       type: 'object', additionalProperties: false,
       description: 'Target session or batch of targets.',
@@ -1164,7 +1157,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
-    description: 'Soft-close one exact sub-session of this project (reopenable; creator or Brain only; never Brain/main/clone/self). Refused while a pair is open, a turn runs (unanswered questions count), or messages are queued; Brain-only force discards those, never unread receipts. Idempotent.',
+    description: 'Soft-close sub-session (reopenable; creator/Brain only; never Brain/main/clone/self). Refused if pair open, turn runs (unanswered questions count), or queued; Brain-only force discards those, never unread receipts. Idempotent.',
     inputSchema: objectSchema({
       target: stringSchema('Exact sub-session name.'),
       force: booleanSchema('Brain only: force close and discard open pair, running turn, or queued messages (never unread receipts).'),
@@ -1174,7 +1167,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_MODEL]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
-    description: 'Get or switch session model and thinking level (omit both to list current/supported choices).',
+    description: 'Get/switch session model and thinking (omit both to list choices).',
     inputSchema: objectSchema({
       target: stringSchema('Exact session name; default caller.'),
       model: stringSchema('Target model id; omit to keep.'),
@@ -1184,13 +1177,13 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
-    description: 'Send to an exact send_list_targets target; Callers and labels are invalid targets. Inter-session sends append by default with durable FIFO fallback; queue is opt-in FIFO only; emergency=true auto-stops non-append busy targets. Returns status. ' + TASK_PAIR_SUBSESSION_TERM_SHORT,
+    description: 'Send to exact send_list_targets target (Callers and labels are invalid targets). Inter-session sends append by default with durable FIFO fallback; queue is opt-in FIFO only; emergency=true force-stops non-append targets. Returns status.',
     inputSchema: SEND_MESSAGE_INPUT_SCHEMA,
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
-    description: 'Alias of send_message (avoids host shadowing; identical schema/semantics). Exact send_list_targets target only. ' + TASK_PAIR_SUBSESSION_TERM_SHORT,
+    description: 'Collision-safe alias of send_message (identical schema/semantics).',
     inputSchema: SEND_MESSAGE_INPUT_SCHEMA,
     outputSchema: statusSchema,
   },
@@ -1203,25 +1196,25 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE,
-    description: 'Replace pair brief or set Brain-only title (metadata-only; does not close or advance the pair).',
+    description: 'Replace brief or set Brain title (never closes/advances pair).',
     inputSchema: objectSchema({ taskId: stringSchema('Optional task id.'), markdown: { type: 'string', description: 'Complete Markdown brief.' }, title: { type: 'string', minLength: 1, description: 'Owner-locale title.' }, titleViewerUserIds: { type: 'array', minItems: 1, maxItems: TASK_PAIR_TITLE_ACCESS_MAX_USERS, items: { type: 'string', minLength: 1, maxLength: TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS }, description: 'Brain-only legacy title viewer metadata.' } }),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_CHECK]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_TASK_CHECK,
-    description: 'Update pair checklist boxes only (never closes/advances the pair).',
+    description: 'Update checklist boxes only (never closes/advances pair).',
     inputSchema: objectSchema({ taskId: stringSchema('Optional task id.'), items: { type: 'array', items: { type: 'integer', minimum: 1 } }, box: { type: 'string', enum: ['implemented', 'audited'] }, checked: { type: 'boolean' } }, ['items', 'box', 'checked']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM,
-    description: 'Claim or renew a shared external pair resource.',
+    description: 'Claim/renew shared external resource.',
     inputSchema: objectSchema({ taskId: stringSchema('Optional task id.'), resource: stringSchema('External resource.'), mode: { type: 'string', enum: ['exclusive', 'shared'] }, ttlMs: { type: 'integer', minimum: 60000, maximum: 86400000 }, renew: { type: 'boolean' } }, ['resource', 'mode']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.CALLBACK_UPDATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CALLBACK_UPDATE,
-    description: 'Update callback status/summary, with optional source/relatedTaskId/metadata.',
+    description: 'Update callback status/summary.',
     inputSchema: objectSchema({
       callbackId: stringSchema('Callback id (cb_...).'),
       status: stringSchema('New status.', { enum: [...CALLBACK_UPDATE_STATUSES] }),
@@ -1351,7 +1344,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_STOP]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_STOP,
-    description: 'Stop an exact sibling active turn; queued messages remain and the caller is invalid.',
+    description: 'Stop sibling active turn (queued messages stay; caller invalid).',
     inputSchema: objectSchema({
       target: stringSchema('Exact send_list_targets.target, or creator-only result.clone.target for an execution clone (required unless broadcast=true; never label/agentType).'),
       broadcast: booleanSchema('Project-scoped stop for all sendable siblings.'),
@@ -1361,7 +1354,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE]: {
     name: MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE,
-    description: 'Destroy an execution clone created by this session (creator only; replay after removal returns target_not_found without recreating).',
+    description: 'Destroy execution clone (creator only; replay after removal returns target_not_found without recreating).',
     inputSchema: objectSchema({
       target: stringSchema('Exact clone target from originating clone send (result.clone.target).'),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
@@ -1370,7 +1363,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF,
-    description: `Preferred self-wakeup for the current session; Identity is automatic. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; keepalive defaults >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m (>=30m for long tasks; fallback-only, never polling), <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires shortIntervalReason.`,
+    description: `Preferred self-wakeup for current session; Identity is automatic. Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (>=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m fallback default, never polling; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
@@ -1386,7 +1379,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF,
-    description: 'Update current-session self-wakeup by id.',
+    description: 'Update self-wakeup by id.',
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
@@ -1415,7 +1408,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
-    description: `Schedule cross-session send (use cron_create_self for current session). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
+    description: `Schedule cross-session send (else cron_create_self). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
       name: stringSchema('Job name.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
@@ -1478,7 +1471,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
     description:
-      'Discover canonical controlled-node nodeIds or inspect advisory availability; do not call it as a preflight if nodeId/^^(nodeId) is known. FULL nodes only.',
+      'Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL nodes only.',
     inputSchema: objectSchema({
       includeOffline: booleanSchema('Include offline/exec-disabled machines (default false).'),
     }),
@@ -1502,7 +1495,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: {
     name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
     description:
-      'Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; shell requests MUST use exec_remote, not GUI OCU (use shell_session1 only for active-user). Pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines (deprecated noncanonical legacy ref_name compat-only). Private input: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. not_dispatched=retry-safe; dispatched_no_result=may have run. FULL nodes only.',
+      'Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines (deprecated noncanonical legacy ref_name compat-only). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL nodes only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       command: stringSchema(`Command (<= ${REMOTE_EXEC_MAX_COMMAND_BYTES} UTF-8 bytes).`),
@@ -1524,7 +1517,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE,
-    description: 'Send file to controlled node (direct then relay<=2GiB; unsafe/credential paths rejected; pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only). FULL nodes only.',
+    description: 'Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only). FULL nodes only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       sourcePath: stringSchema(`Path <=${FILE_TRANSFER_PATH_MAX_BYTES} UTF-8 bytes.`),
@@ -1540,7 +1533,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
-    description: 'Fetch file from controlled node (direct then relay; pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only; atomic commit, overwrite=false). FULL nodes only.',
+    description: 'Fetch file (direct/relay; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only; atomic, overwrite=false). FULL nodes only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       sourcePath: stringSchema(`Remote file path (<= ${FILE_TRANSFER_PATH_MAX_BYTES} bytes).`),
@@ -1558,7 +1551,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
-    description: 'Get one Computer Use docs topic. FULL nodes only.',
+    description: 'Get Computer Use docs topic. FULL nodes only.',
     inputSchema: objectSchema({
       topic: stringSchema(`Topic (${COMPUTER_USE_DOC_TOPICS.join(', ')}).`, { enum: [...COMPUTER_USE_DOC_TOPICS] }),
     }, ['topic']),
@@ -1570,7 +1563,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
-    description: 'GUI/browser control. Do not use GUI OCU for a shell/CLI/executable request (use exec_remote, or shell_session1 for active-user). Helper failure does not mean the machine is unauthorized or uncontrollable. Pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines (deprecated noncanonical legacy ref_name compat-only; or local/self). Prefer browser_open/browser_snapshot; accessibility_tree read-only.',
+    description: 'GUI/browser control. Do not use GUI OCU for a shell/CLI/executable request (exec_remote/shell_session1). Helper failure does not mean the machine is unauthorized or uncontrollable. Pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines (deprecated noncanonical legacy ref_name compat-only; or local/self). browser_open/snapshot preferred; accessibility_tree read-only.',
     inputSchema: objectSchema({
       machine: stringSchema('Canonical nodeId, complete ^^(nodeId) marker, legacy ref_name, or local/localhost/self/this.', { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       tool: stringSchema(`Method (${COMPUTER_USE_TOOLS.join(', ')}).`, { enum: [...COMPUTER_USE_TOOLS] }),
@@ -1585,7 +1578,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
-    description: 'Run `imcodes cloud-docs` (`["list"]`, `["read","<docId>"]`, `["docs"]` / `["docs","--topic","quickstart|docx|xlsx|pptx|edit|convert|share|troubleshooting"]`). Every turn (turn 1+, turn 2+, rename/edit) and every mention in chat MUST cite `[CloudDoc: <name> | id=<docId>]` with latest name and `id=<docId>` (never bare filename, `` `<name>` ``, `<name> (id=...)`, or path link). FULL nodes only.',
+    description: 'Run `imcodes cloud-docs` (["list"], ["read","<docId>"], ["docs"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL nodes only.',
     inputSchema: objectSchema({
       args: {
         type: 'array',
@@ -1598,7 +1591,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
-    description: 'Open E2E-encrypted TCP port-forward tunnel between two nodes (binds 127.0.0.1 on listenNode). FULL nodes only.',
+    description: 'Open E2E TCP port-forward tunnel (binds 127.0.0.1 on listenNode). FULL nodes only.',
     inputSchema: objectSchema({
       targetNode: stringSchema('Target nodeId, ^^(nodeId), serverId, or self.', { minLength: 1, maxLength: 128 }),
       targetPort: numberSchema('Target TCP port (1..65535).', { minimum: 1, maximum: 65_535 }),
@@ -1628,7 +1621,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
-    description: 'List active port-forward tunnels. FULL nodes only.',
+    description: 'List active tunnels. FULL nodes only.',
     inputSchema: objectSchema({
       node: stringSchema('Filter by nodeId, serverId, or self.', { minLength: 1, maxLength: 128 }),
     }),
@@ -1661,7 +1654,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
-    description: 'Close a port-forward tunnel by tunnelId or all=true. FULL nodes only.',
+    description: 'Close tunnel by id or all=true. FULL nodes only.',
     inputSchema: objectSchema({
       tunnelId: stringSchema('Tunnel id.', { minLength: 1, maxLength: 64 }),
       all: booleanSchema('Close all active tunnels.'),

@@ -102,12 +102,9 @@ describe('the Brain contract: Brain closes what it has dealt with, with the MCP 
     expect(buildTaskPairMarkerContract()).toContain('READY_FOR_AUDIT');
   });
 
-  it('says it in every Brain-facing pair tool description', () => {
-    // pair_close carries the full rule; the others (tight catalog byte budget) point at it.
-    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE].description).toContain(TASK_PAIR_BRAIN_CLOSE_TOOL_NOTE);
-    for (const name of [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT, MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]) {
-      expect(MEMORY_MCP_TOOL_CONTRACTS[name].description, name).toContain(TASK_PAIR_BRAIN_CLOSE_TOOL_SHORT_NOTE);
-    }
+  it('documents pair_close integration=dismiss and neither-closes behavior without duplicating the full rule across every tool', () => {
+    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE].description).toContain('integration=dismiss');
+    expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE].description).toContain('neither closes');
     expect(TASK_PAIR_BRAIN_CLOSE_TOOL_NOTE).toContain('integration=dismiss');
   });
 

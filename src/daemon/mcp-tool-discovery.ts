@@ -61,9 +61,9 @@ const EMPTY_OBJECT_JSON_SCHEMA = { type: 'object', properties: {} } as const;
 
 const searchInput = z.strictObject({
   query: z.string().trim().min(1).max(MCP_TOOL_DISCOVERY_LIMITS.QUERY_CHARS)
-    .describe('Exact tool name, task phrase, or group:<id>.'),
+    .describe('Tool name, phrase, or group:<id>.'),
   activate: z.boolean().optional()
-    .describe('Legacy name; defaults true and publishes a bounded schema view without changing service activation.'),
+    .describe('Publish schema view (default true).'),
   // Kept as one compact map so the always-visible bootstrap schema remains
   // inside its hard byte budget. Runtime validation below still requires the
   // exact { name, arguments } shape before invoking an authoritative handler.

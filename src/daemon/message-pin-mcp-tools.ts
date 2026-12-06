@@ -40,19 +40,19 @@ export const MESSAGE_PIN_MCP_TOOL_NAME_LIST: readonly MessagePinMcpToolName[] = 
 
 const descriptions: Readonly<Record<MessagePinMcpToolName, string>> = {
   [MESSAGE_PIN_MCP_TOOLS.LIST]:
-    'List/search pinned messages (default current session; scope=all across authorized sessions; previews only, use get_message_pin for full text).',
+    'List/search pins (default current; scope=all authorized; previews only).',
   [MESSAGE_PIN_MCP_TOOLS.GET]:
-    'Get full pinned message text by pin id.',
+    'Get full pinned message text.',
   [MESSAGE_PIN_MCP_TOOLS.SAVE]:
-    'Pin a user/assistant message in the current session.',
+    'Pin message in current session.',
   [MESSAGE_PIN_MCP_TOOLS.DELETE]:
-    'Delete a pinned message by id (missing returns deleted:false).',
+    'Delete pin by id (missing -> deleted:false).',
 };
 
 const schemas: Record<MessagePinMcpToolName, z.ZodTypeAny> = {
   [MESSAGE_PIN_MCP_TOOLS.LIST]: z.strictObject({
-    scope: z.enum(['current', 'all']).optional().describe('current (default) or all.'),
-    query: z.string().max(MESSAGE_PIN_LIMITS.QUERY_CHARS).optional().describe('Text or session-name filter.'),
+    scope: z.enum(['current', 'all']).optional(),
+    query: z.string().max(MESSAGE_PIN_LIMITS.QUERY_CHARS).optional(),
     eventType: z.enum([MESSAGE_PIN_EVENT_TYPES.USER, MESSAGE_PIN_EVENT_TYPES.ASSISTANT]).optional(),
     limit: z.number().int().min(1).max(MESSAGE_PIN_LIMITS.MCP_LIST_RESULTS).optional(),
   }),

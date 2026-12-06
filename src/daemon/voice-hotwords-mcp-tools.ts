@@ -33,19 +33,19 @@ export interface VoiceHotwordsMcpToolDeps {
 }
 
 const descriptions: Readonly<Record<VoiceHotwordsMcpToolName, string>> = {
-  [VOICE_HOTWORDS_MCP_TOOLS.GET]: 'Read synced voice ASR hotwords (project binds to caller).',
-  [VOICE_HOTWORDS_MCP_TOOLS.SET]: 'Write/merge synced voice ASR hotwords (plain terms or "wrong => right" aliases).',
+  [VOICE_HOTWORDS_MCP_TOOLS.GET]: 'Read synced voice ASR hotwords.',
+  [VOICE_HOTWORDS_MCP_TOOLS.SET]: 'Write/merge voice ASR hotwords (terms or "wrong => right").',
 };
 
 export const voiceHotwordsMcpSchemas: Record<VoiceHotwordsMcpToolName, z.ZodTypeAny> = {
   [VOICE_HOTWORDS_MCP_TOOLS.GET]: z.strictObject({
-    scope: z.enum(['all', 'project', 'user']).optional().describe('Default all.'),
+    scope: z.enum(['all', 'project', 'user']).optional(),
   }),
   [VOICE_HOTWORDS_MCP_TOOLS.SET]: z.strictObject({
     scope: z.enum(['project', 'user']),
-    raw: z.string().max(VOICE_HOTWORDS_MAX_RAW_CHARS).optional().describe('Newline-separated terms/aliases; empty with replace clears.'),
+    raw: z.string().max(VOICE_HOTWORDS_MAX_RAW_CHARS).optional().describe('Lines; empty with replace clears.'),
     entries: z.array(z.string().max(VOICE_HOTWORDS_MAX_TERM_CHARS * 3)).max(VOICE_HOTWORDS_MAX_ENTRIES).optional()
-      .describe('Array of terms/aliases; empty with replace clears.'),
+      .describe('Terms; empty with replace clears.'),
     mode: z.enum(['merge', 'replace']).optional().describe('Default merge; replace overwrites.'),
   }),
 };
