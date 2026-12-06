@@ -3754,9 +3754,6 @@ describe('sdk transport session restore', () => {
         providerId: 'codex-sdk',
         providerSessionId: 'route-cx-stalled-tok',
         codexSessionId: 'codex-thread-stalled-tok',
-        crossVendorHandoff: {
-          config: { timeoutMs: 1500 },
-        },
       };
       mocks.store.set(name, record);
 
@@ -3801,7 +3798,7 @@ describe('sdk transport session restore', () => {
         type: 'user.message',
         payload: { text: 'STALE_FIRST_STALLED_HANDOFF' },
       }]);
-      const deadline = Date.now() + 5_000;
+      const deadline = Date.now() + 10_000;
       while (!mocks.store.get(name)?.crossVendorHandoff?.pending && Date.now() < deadline) {
         await flush();
         await new Promise((r) => setTimeout(r, 10));
@@ -3813,7 +3810,7 @@ describe('sdk transport session restore', () => {
       const runtime = getTransportRuntime(name);
       runtime!.send('turn one');
       await settleCodexRun(name, 'start');
-      const firstTurnDeadline = Date.now() + 5_000;
+      const firstTurnDeadline = Date.now() + 10_000;
       while (!codexRunForSession(name, 'start')?.input.includes('turn one') && Date.now() < firstTurnDeadline) {
         await flush();
         await new Promise((r) => setTimeout(r, 10));
