@@ -261,31 +261,24 @@ impl EdgeRemoteDesktopBridge {
                     for item in &expired_watchdogs {
                         send_current_outbound(&inner, item.terminal.clone());
                     }
-                    let rest = {
-                        let mut core = inner.core.lock().await;
-                        core.fail_all_sessions(REMOTE_DESKTOP_TERMINAL_WORKER_FAILED)
-                    };
-                    for t in rest {
-                        send_current_outbound(&inner, t);
-                    }
-                    let taken = inner.worker_handle.lock().await.take();
-                    if let Some(handle) = taken {
-                        finalize_taken_worker_cleanup(&inner, handle).await;
-                    } else {
-                        clear_active_sessions_from_fence(&inner);
-                    }
+                    cleanup_worker_generation_and_fail_sessions(
+                        &inner,
+                        None,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    )
+                    .await;
                     continue;
                 }
                 if !expired_grace.is_empty() {
                     for t in expired_grace {
                         send_current_outbound(&inner, t);
                     }
-                    let taken = inner.worker_handle.lock().await.take();
-                    if let Some(handle) = taken {
-                        finalize_taken_worker_cleanup(&inner, handle).await;
-                    } else {
-                        clear_active_sessions_from_fence(&inner);
-                    }
+                    cleanup_worker_generation_and_fail_sessions(
+                        &inner,
+                        None,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                    )
+                    .await;
                 }
             }
         });
@@ -316,24 +309,8 @@ impl EdgeRemoteDesktopBridge {
 
     pub async fn terminate_all_sessions(&self, reason: &str) {
         let _start_guard = self.inner.start_lock.lock().await;
-        let (terminals, taken_handle) = {
-            let mut core = self.inner.core.lock().await;
-            let terms = core.fail_all_sessions(reason);
-            let handle = self.inner.worker_handle.lock().await.take();
-            (terms, handle)
-        };
         self.inner.session_queues.lock().unwrap().clear();
-        for t in terminals {
-            send_current_outbound(&self.inner, t);
-        }
-        if let Some(handle) = taken_handle {
-            finalize_taken_worker_cleanup(&self.inner, handle).await;
-        } else {
-            let mut state = self.inner.fence.lock().unwrap();
-            state.active_sessions.clear();
-            state.revoking_cleanup = false;
-            notify_fence_if_idle(&self.inner, &state);
-        }
+        cleanup_worker_generation_and_fail_sessions(&self.inner, None, reason).await;
     }
 
     pub async fn shutdown(&self) {
@@ -414,7 +391,11 @@ fn release_prepare_reservation(inner: &BridgeInner, session_id: &str) {
     }
 }
 
-fn promote_prepare_to_active(inner: &BridgeInner, session_id: &str) -> bool {
+fn promote_prepare_to_active_synced(
+    inner: &BridgeInner,
+    session_id: &str,
+    core: &RemoteDesktopWorkerCore,
+) -> bool {
     let mut state = inner.fence.lock().unwrap();
     if let Some(cnt) = state.prepare_counts.get_mut(session_id) {
         if *cnt <= 1 {
@@ -423,28 +404,15 @@ fn promote_prepare_to_active(inner: &BridgeInner, session_id: &str) -> bool {
             *cnt -= 1;
         }
     }
-    if state.sidecar_commit_active || state.node_upgrade_commit_active {
-        notify_fence_if_idle(inner, &state);
-        return false;
-    }
-    state.active_sessions.insert(session_id.to_string());
-    true
+    state.active_sessions = core.active_session_ids();
+    notify_fence_if_idle(inner, &state);
+    !(state.sidecar_commit_active || state.node_upgrade_commit_active)
 }
 
-fn remove_active_session_from_fence(inner: &BridgeInner, session_id: &str) {
+fn sync_fence_active_sessions(inner: &BridgeInner, core: &RemoteDesktopWorkerCore) {
     let mut state = inner.fence.lock().unwrap();
-    if state.active_sessions.remove(session_id) {
-        notify_fence_if_idle(inner, &state);
-    }
-}
-
-fn clear_active_sessions_from_fence(inner: &BridgeInner) {
-    let mut state = inner.fence.lock().unwrap();
-    let changed = !state.active_sessions.is_empty();
-    state.active_sessions.clear();
-    if changed {
-        notify_fence_if_idle(inner, &state);
-    }
+    state.active_sessions = core.active_session_ids();
+    notify_fence_if_idle(inner, &state);
 }
 
 async fn finalize_taken_worker_cleanup(
@@ -452,12 +420,6 @@ async fn finalize_taken_worker_cleanup(
     mut handle: WorkerSessionHandle,
 ) {
     let gen_id = handle.connection_generation;
-    {
-        let mut state = inner.fence.lock().unwrap();
-        state.pending_cleanups.insert(gen_id);
-        state.active_sessions.clear();
-        state.revoking_cleanup = false;
-    }
     handle.close_outbound();
     if let Some(pid) = handle.worker_pid {
         terminate_pid(pid);
@@ -474,6 +436,46 @@ async fn finalize_taken_worker_cleanup(
             state.pending_cleanups.remove(&gen_id);
             notify_fence_if_idle(&inner_wait, &state);
         });
+    }
+}
+
+async fn cleanup_worker_generation_and_fail_sessions(
+    inner: &Arc<BridgeInner>,
+    expected_gen: Option<u64>,
+    reason: &str,
+) {
+    let taken_handle = {
+        let mut wh = inner.worker_handle.lock().await;
+        let handle = match expected_gen {
+            Some(g) => match wh.as_ref() {
+                Some(h) if h.connection_generation == g => wh.take(),
+                _ => None,
+            },
+            None => wh.take(),
+        };
+        if let Some(ref h) = handle {
+            let mut state = inner.fence.lock().unwrap();
+            state.pending_cleanups.insert(h.connection_generation);
+        }
+        handle
+    };
+
+    let terminals = {
+        let mut core = inner.core.lock().await;
+        let terms = core.fail_all_sessions(reason);
+        let mut state = inner.fence.lock().unwrap();
+        state.active_sessions = core.active_session_ids();
+        state.revoking_cleanup = false;
+        notify_fence_if_idle(inner, &state);
+        terms
+    };
+
+    for t in terminals {
+        send_current_outbound(inner, t);
+    }
+
+    if let Some(handle) = taken_handle {
+        finalize_taken_worker_cleanup(inner, handle).await;
     }
 }
 
@@ -629,67 +631,45 @@ async fn ensure_worker_started(
                     let expected_nonce = inner_ev.worker_nonce.lock().await.clone();
                     let outcome = {
                         let mut core = inner_ev.core.lock().await;
-                        core.push_inbound_line(&line, expected_nonce.as_deref())
+                        let out = core.push_inbound_line(&line, expected_nonce.as_deref());
+                        if let crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(ref msg) = out {
+                            if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_TERMINAL) {
+                                sync_fence_active_sessions(&inner_ev, &core);
+                            }
+                        }
+                        out
                     };
                     match outcome {
                         crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(msg) => {
-                            let mtype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            let sid = msg
-                                .get("sessionId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if mtype == REMOTE_DESKTOP_MSG_TERMINAL && !sid.is_empty() {
-                                remove_active_session_from_fence(&inner_ev, &sid);
-                            }
                             send_current_outbound(&inner_ev, msg);
                         }
                         crate::remote_desktop::ipc::WorkerInboundOutcome::Crash(_crash) => {
-                            let (terminals, taken) = {
-                                let mut core = inner_ev.core.lock().await;
-                                let terms = core.fail_all_sessions(REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
-                                let mut wh = inner_ev.worker_handle.lock().await;
-                                let h = match wh.as_ref() {
-                                    Some(existing) if existing.connection_generation == gen_id => wh.take(),
-                                    _ => None,
-                                };
-                                (terms, h)
-                            };
-                            for t in terminals {
-                                send_current_outbound(&inner_ev, t);
-                            }
-                            if let Some(handle) = taken {
-                                finalize_taken_worker_cleanup(&inner_ev, handle).await;
-                            } else {
-                                clear_active_sessions_from_fence(&inner_ev);
-                            }
+                            cleanup_worker_generation_and_fail_sessions(
+                                &inner_ev,
+                                Some(gen_id),
+                                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                            )
+                            .await;
                             break;
                         }
                         crate::remote_desktop::ipc::WorkerInboundOutcome::Ignore => {}
                     }
                 }
                 WorkerEvent::Disconnected(_reason) => {
-                    let (should_fail, taken) = {
-                        let mut wh = inner_ev.worker_handle.lock().await;
+                    let should_fail = {
+                        let wh = inner_ev.worker_handle.lock().await;
                         match wh.as_ref() {
-                            Some(h) if h.connection_generation == gen_id => (true, wh.take()),
-                            None => (true, None),
-                            _ => (false, None),
+                            Some(h) => h.connection_generation == gen_id,
+                            None => true,
                         }
                     };
                     if should_fail {
-                        let terminals = {
-                            let mut core = inner_ev.core.lock().await;
-                            core.fail_all_sessions(REMOTE_DESKTOP_TERMINAL_WORKER_FAILED)
-                        };
-                        for t in terminals {
-                            send_current_outbound(&inner_ev, t);
-                        }
-                        if let Some(handle) = taken {
-                            finalize_taken_worker_cleanup(&inner_ev, handle).await;
-                        } else {
-                            clear_active_sessions_from_fence(&inner_ev);
-                        }
+                        cleanup_worker_generation_and_fail_sessions(
+                            &inner_ev,
+                            Some(gen_id),
+                            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        )
+                        .await;
                     }
                     break;
                 }
@@ -784,10 +764,10 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
         return;
     }
 
-    let (conn_gen, worker_pid) = {
+    let worker_handle = {
         let guard = inner.worker_handle.lock().await;
         match guard.as_ref() {
-            Some(h) if !h.is_closed() => (h.connection_generation, h.worker_pid),
+            Some(h) if !h.is_closed() => h.clone(),
             _ => {
                 if item.has_prepare_reservation {
                     release_prepare_reservation(inner, &sid);
@@ -811,15 +791,54 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
             }
         }
     };
+    let conn_gen = worker_handle.connection_generation;
+    let worker_pid = worker_handle.worker_pid;
 
-    let rewritten = {
+    // Keep `core` locked across `track_command`, `worker_handle.send`, and fence promotion so
+    // an immediate worker `TERMINAL` callback cannot observe `core` and release before promotion.
+    let send_outcome = {
         let mut core = inner.core.lock().await;
-        core.track_command(&cmd, conn_gen, worker_pid, Instant::now())
+        match core.track_command(&cmd, conn_gen, worker_pid, Instant::now()) {
+            Err(reason) => Err(Err(reason)),
+            Ok(outbound_cmd) => match worker_handle.send(outbound_cmd) {
+                Ok(()) => {
+                    if item.has_prepare_reservation {
+                        let promoted = promote_prepare_to_active_synced(inner, &sid, &core);
+                        Ok(promoted)
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Err(send_err) => {
+                    if item.has_prepare_reservation {
+                        release_prepare_reservation(inner, &sid);
+                    }
+                    Err(Ok(send_err))
+                }
+            },
+        }
     };
 
-    let outbound_cmd = match rewritten {
-        Ok(c) => c,
-        Err(reason) => {
+    match send_outcome {
+        Ok(true) => {}
+        Ok(false) => {
+            if !is_teardown {
+                send_to_origin_if_active(
+                    inner,
+                    item.origin_epoch,
+                    &item.origin_auth_rx,
+                    &item.origin_out_tx,
+                    make_terminal_message(
+                        &rid,
+                        &sid,
+                        &cap,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        Some("commit_in_progress"),
+                    ),
+                );
+            }
+        }
+        Err(Err(reason)) => {
             if item.has_prepare_reservation {
                 release_prepare_reservation(inner, &sid);
             }
@@ -838,57 +857,8 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                     ),
                 );
             }
-            return;
         }
-    };
-
-    let send_res = {
-        let guard = inner.worker_handle.lock().await;
-        match guard.as_ref() {
-            Some(h) => h.send(outbound_cmd),
-            None => Err("worker_not_connected".to_string()),
-        }
-    };
-
-    match send_res {
-        Ok(()) => {
-            if item.has_prepare_reservation && !promote_prepare_to_active(inner, &sid) {
-                // Sidecar/node commit unexpectedly active while promoting prepare.
-                send_to_origin_if_active(
-                    inner,
-                    item.origin_epoch,
-                    &item.origin_auth_rx,
-                    &item.origin_out_tx,
-                    make_terminal_message(
-                        &rid,
-                        &sid,
-                        &cap,
-                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                        Some("commit_in_progress"),
-                    ),
-                );
-            }
-            // Note: on STOP/CANCEL (`is_teardown`), deliberately keep `sid` in `active_sessions`
-            // until the worker confirms cleanup via `REMOTE_DESKTOP_MSG_TERMINAL` or closes/exits.
-        }
-        Err(err) => {
-            if item.has_prepare_reservation {
-                release_prepare_reservation(inner, &sid);
-            }
-            let taken = {
-                let mut wh = inner.worker_handle.lock().await;
-                match wh.as_ref() {
-                    Some(h) if h.connection_generation == conn_gen => wh.take(),
-                    _ => None,
-                }
-            };
-            let terminals = {
-                let mut core = inner.core.lock().await;
-                core.fail_all_sessions(REMOTE_DESKTOP_TERMINAL_WORKER_FAILED)
-            };
-            for t in terminals {
-                send_current_outbound(inner, t);
-            }
+        Err(Ok(err)) => {
             if !is_teardown {
                 send_to_origin_if_active(
                     inner,
@@ -904,11 +874,12 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                     ),
                 );
             }
-            if let Some(handle) = taken {
-                finalize_taken_worker_cleanup(inner, handle).await;
-            } else {
-                clear_active_sessions_from_fence(inner);
-            }
+            cleanup_worker_generation_and_fail_sessions(
+                inner,
+                Some(conn_gen),
+                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+            )
+            .await;
         }
     }
 }
@@ -2200,6 +2171,190 @@ mod tests {
 
         // Confirm mock worker closure -> fence must now clear cleanly.
         let _ = release_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn immediate_terminal_never_leaves_stale_fence_under_multithreaded_race() {
+        struct ImmediateTerminalLauncher;
+        impl WorkerLauncher for ImmediateTerminalLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                Box::pin(async move {
+                    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                    let closed = Arc::new(StdMutex::new(false));
+                    let closed_task = Arc::clone(&closed);
+                    let (closed_tx, closed_rx) = watch::channel(false);
+                    tokio::spawn(async move {
+                        while let Some(cmd) = out_rx.recv().await {
+                            let sid = cmd["sessionId"].as_str().unwrap_or("");
+                            let t = cmd["type"].as_str().unwrap_or("");
+                            let reply = if sid.starts_with("fast_") && t == REMOTE_DESKTOP_MSG_PREPARE {
+                                Some(json!({
+                                    "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                    "requestId": cmd["requestId"],
+                                    "sessionId": sid,
+                                    "capability": cmd["capability"],
+                                    "reason": REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+                                }))
+                            } else if t == REMOTE_DESKTOP_MSG_PREPARE {
+                                Some(json!({
+                                    "type": REMOTE_DESKTOP_MSG_MODE_STATE,
+                                    "requestId": cmd["requestId"],
+                                    "sessionId": sid,
+                                    "capability": cmd["capability"],
+                                    "mode": cmd["mode"],
+                                    "inputEpoch": cmd["inputEpoch"],
+                                    "reason": "initial"
+                                }))
+                            } else if t == REMOTE_DESKTOP_MSG_STOP {
+                                Some(json!({
+                                    "type": REMOTE_DESKTOP_MSG_TERMINAL,
+                                    "requestId": cmd["requestId"],
+                                    "sessionId": sid,
+                                    "capability": cmd["capability"],
+                                    "reason": "stopped_by_controller"
+                                }))
+                            } else {
+                                None
+                            };
+                            if let Some(msg) = reply {
+                                let _ = event_tx.send(WorkerEvent::Line(msg.to_string()));
+                            }
+                        }
+                        *closed_task.lock().unwrap() = true;
+                        let _ = closed_tx.send(true);
+                        let _ = event_tx.send(WorkerEvent::Disconnected("closed".into()));
+                    });
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            out_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            None,
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec!["remote.desktop.session.v3".into()]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            Arc::new(ImmediateTerminalLauncher),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let mut fence_rx = bridge.upgrade_fence_watch().unwrap();
+
+        // 1. Rapid sequential/concurrent immediate-TERMINAL sessions must never leave stale fence entries.
+        for i in 0..20 {
+            let sid = format!("fast_{i}");
+            assert!(bridge.dispatch_command(
+                REMOTE_DESKTOP_MSG_PREPARE,
+                &make_prepare(&sid),
+                &out_tx,
+                &auth_rx,
+            ));
+        }
+        for _ in 0..20 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+            assert_eq!(msg["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                let _ = fence_rx.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!bridge.is_upgrade_blocked());
+        assert!(bridge.try_begin_node_upgrade_commit());
+        bridge.end_node_upgrade_commit();
+
+        // 2. Concurrent fast-exit session alongside a held active session must keep only `hold` fenced
+        // until `hold` emits TERMINAL.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("hold"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let mode_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode_msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(mode_msg["sessionId"], "hold");
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("fast_concurrent"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let fast_term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fast_term["sessionId"], "fast_concurrent");
+        assert_eq!(fast_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert!(bridge.is_upgrade_blocked(), "live `hold` session must still block fence");
+        assert!(!bridge.try_begin_node_upgrade_commit());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_hold_stop",
+                "sessionId": "hold",
+                "capability": sample_cap()
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let hold_term = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hold_term["sessionId"], "hold");
+        assert_eq!(hold_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
         tokio::time::timeout(Duration::from_secs(2), async {
             while bridge.is_upgrade_blocked() {
                 let _ = fence_rx.changed().await;

@@ -200,6 +200,10 @@ impl RemoteDesktopWorkerCore {
         self.sessions.len()
     }
 
+    pub fn active_session_ids(&self) -> std::collections::HashSet<String> {
+        self.sessions.keys().cloned().collect()
+    }
+
     pub fn track_command(
         &mut self,
         cmd: &Value,
@@ -591,9 +595,9 @@ pub enum IpcMode {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WorkerSessionHandle {
-    outbound_tx: StdMutex<Option<mpsc::UnboundedSender<Value>>>,
+    outbound_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>,
     pub worker_pid: Option<u32>,
     pub connection_generation: u64,
     closed: Arc<StdMutex<bool>>,
@@ -660,7 +664,7 @@ impl WorkerSessionHandle {
         exit_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
         Self {
-            outbound_tx: StdMutex::new(Some(outbound_tx)),
+            outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
             worker_pid,
             connection_generation,
             closed,
@@ -961,7 +965,7 @@ pub async fn accept_uds_worker(
         .await
         .map_err(|_| "uds_handshake_dropped".to_string())??;
     Ok(WorkerSessionHandle {
-        outbound_tx: StdMutex::new(Some(outbound_tx)),
+        outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
         worker_pid: pid,
         connection_generation,
         closed,
@@ -1047,7 +1051,7 @@ pub async fn spawn_linux_stdio_worker(
     });
 
     Ok(WorkerSessionHandle {
-        outbound_tx: StdMutex::new(Some(outbound_tx)),
+        outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
         worker_pid: pid,
         connection_generation,
         closed,
@@ -1120,7 +1124,7 @@ pub async fn spawn_windows_named_pipe_worker(
         .map_err(|_| "named_pipe_handshake_dropped".to_string())??;
     Ok((
         WorkerSessionHandle {
-            outbound_tx: StdMutex::new(Some(outbound_tx)),
+            outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
             worker_pid: pid.or(child_pid),
             connection_generation,
             closed,
