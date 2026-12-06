@@ -46,8 +46,14 @@ import {
   hasActiveSharedParticipantTurnInSessions,
   isCliControlExternalTurnBypassable,
   verifyCliControlExternalTurnBypassable,
+  verifyDaemonUnsharedHostForExternalSend,
   type CliControlVerifyResult,
 } from './cli-control-state.js';
+import {
+  classifySessionControlCommand,
+  isSessionModelSwitchCommandText,
+  isSlashControlCommandText,
+} from '../../shared/session-control-commands.js';
 import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
 import { dispatchHookSend } from './send-tool.js';
 import { SEND_COMMAND_HOOK_PATH, validateSendCommandRequest } from '../../shared/send-command-mode.js';
@@ -819,10 +825,18 @@ function validSupervisionSendBinding(value: unknown): value is NonNullable<SendR
     && (record.auditRevision === undefined || validBoundedString(record.auditRevision));
 }
 
+function isExternalControlSend(commandMode: boolean, message: string): boolean {
+  return commandMode
+    || classifySessionControlCommand(message) !== null
+    || isSessionModelSwitchCommandText(message)
+    || isSlashControlCommandText(message);
+}
+
 async function handleSend(
   body: SendRequest,
   commandMode = false,
   headers: http.IncomingHttpHeaders = {},
+  verifyOptions?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { from, to, message, depth = 0 } = body;
 
@@ -876,7 +890,8 @@ async function handleSend(
     return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
-  if (!senderRecord && hasActiveSharedParticipantTurn(allSessions)) {
+  const activeSharedParticipantTurn = !senderRecord && hasActiveSharedParticipantTurn(allSessions);
+  if (activeSharedParticipantTurn && isExternalControlSend(commandMode, message)) {
     return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
   }
 
@@ -890,7 +905,16 @@ async function handleSend(
   // Resolve target
   const result = resolveTarget(canonicalFrom, to, resolvedSenderArg);
   if (!result.ok) {
+    if (activeSharedParticipantTurn) {
+      return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
+    }
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
+  }
+  if (activeSharedParticipantTurn) {
+    const unsharedAllowed = await verifyDaemonUnsharedHostForExternalSend(verifyOptions);
+    if (!unsharedAllowed) {
+      return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
+    }
   }
   if (body.supervision && result.targets.length !== 1) {
     return { status: 400, body: { ok: false, error: 'supervision binding requires one exact target' } };
@@ -1989,7 +2013,12 @@ export async function startHookServer(
         const body = await readBody(req);
         const parsed = JSON.parse(body) as SendRequest;
         if (rejectUnverifiedClaim(typeof parsed.from === 'string' ? parsed.from : undefined)) return;
-        const result = await handleSend(parsed, url === SEND_COMMAND_HOOK_PATH, req.headers);
+        const result = await handleSend(
+          parsed,
+          url === SEND_COMMAND_HOOK_PATH,
+          req.headers,
+          options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
+        );
         const retryAfterMs = result.status === 429 && typeof result.body.retryAfterMs === 'number' ? result.body.retryAfterMs : undefined;
         res.writeHead(result.status, {
           'Content-Type': 'application/json',

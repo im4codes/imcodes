@@ -71,11 +71,23 @@ import {
 import { PEER_AUDIT_REPLY_TOTAL_BYTES, PEER_AUDIT_REPLY_VERSION } from '../../shared/peer-audit.js';
 import { AGENT_DELEGATION_PURPOSES, buildAgentDelegationSenderLine } from '../../shared/agent-delegation.js';
 import { getDelegationReplyStore } from '../../src/daemon/delegation-reply-store.js';
-import {
-  getSupervisionTaskRegistry,
-  resetSupervisionTaskRegistryForTests,
-} from '../../src/daemon/supervision-state-store.js';
+import { getSupervisionTaskRegistry, resetSupervisionTaskRegistryForTests } from '../../src/daemon/supervision-state-store.js';
 import { resolveSupervisionAssignmentWorktree } from '../../src/daemon/supervision-worktree-inspector.js';
+import { postToHookServer } from '../../src/cli/hook-client.js';
+import {
+  CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
+  resetDaemonCliControlState,
+  setDaemonCliControlEnabled,
+  type CliControlVerifyResult,
+} from '../../src/daemon/cli-control-state.js';
+import { closeHookServer } from '../../src/daemon/hook-server.js';
+import {
+  bindProcessSharedMachineActivity,
+  clearProcessSharedMachineAuthoritiesForTests,
+} from '../../src/daemon/shared-machine-authority-context.js';
+import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
+import { SEND_COMMAND_HOOK_PATH } from '../../shared/send-command-mode.js';
+import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../shared/hook-session-credential.js';
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -159,6 +171,8 @@ describe('Hook server /send endpoint', () => {
     registerPeerAuditReplyIngressHandler(null);
     resetTransportQueueStoreForTests();
     resetSupervisionTaskRegistryForTests();
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetDaemonCliControlState();
     refreshSessionWatcherMock.mockReset();
     refreshSessionWatcherMock.mockResolvedValue(false);
     const result = await startHookServer(hookCallback);
@@ -169,9 +183,9 @@ describe('Hook server /send endpoint', () => {
   afterEach(async () => {
     registerPeerAuditReplyIngressHandler(null);
     resetSupervisionTaskRegistryForTests();
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetDaemonCliControlState();
+    await closeHookServer(server).catch(() => {});
   });
 
   // ── Content-Type validation ──────────────────────────────────────────────
@@ -1494,6 +1508,247 @@ describe('Hook server /send endpoint', () => {
       const res = await postRaw(port, '/notify', data); // No Content-Type
       // /notify should still work without Content-Type
       expect(res.status).toBe(200);
+    });
+  });
+
+  // ── External local bridge delivery during unrelated participant turns (tsk_e7cb17693f) ──
+
+  describe('external CLI ordinary delivery during unrelated shared participant turns', () => {
+    it('delivers external alerts to idle and queued busy targets on confirmed unshared host while blocking shared/unknown hosts', async () => {
+      const lunaDispatches: Array<{ message: string; options: Record<string, unknown> }> = [];
+      let nextSendDisposition: 'sent' | 'queued' = 'sent';
+      const luna = makeSession({
+        name: 'deck_alerts_luna',
+        projectName: 'alerts',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+        label: 'Luna',
+        state: 'idle',
+        sessionInstanceId: 'inst-luna',
+        runtimeEpoch: 'epoch-luna',
+      });
+      const sharedOther = makeSession({
+        name: 'deck_collab_main',
+        projectName: 'collab',
+        role: 'brain',
+        agentType: 'claude-code',
+        state: 'running',
+        sessionInstanceId: 'inst-collab',
+        runtimeEpoch: 'epoch-collab',
+        hookCredential: 'cred-collab',
+      });
+      getSessionMock.mockImplementation((name: string) => {
+        if (name === luna.name) return luna;
+        if (name === sharedOther.name) return sharedOther;
+        return null;
+      });
+      listSessionsMock.mockReturnValue([luna, sharedOther]);
+      getTransportRuntimeMock.mockImplementation((name: string) => {
+        if (name !== luna.name) return undefined;
+        return {
+          providerSessionId: 'luna-provider-session',
+          getStatus: vi.fn(() => (luna.state === 'running' ? 'running' : 'idle')),
+          appendExternalMessageToActiveTurn: vi.fn().mockResolvedValue('unsupported'),
+          send: vi.fn((message: string, _clientMessageId?: string, _files?: unknown, _reply?: unknown, options?: Record<string, unknown>) => {
+            lunaDispatches.push({ message, options: options ?? {} });
+            return nextSendDisposition;
+          }),
+        };
+      });
+
+      bindProcessSharedMachineActivity(
+        sharedOther.name,
+        { sessionInstanceId: 'inst-collab', runtimeEpoch: 'epoch-collab' },
+        { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
+      );
+
+      // 1. Default unknown/shared host still blocks external CLI sends during another session's participant turn.
+      const blockedOnShared = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：主机未确认',
+        depth: 0,
+      });
+      expect(blockedOnShared).toEqual({
+        ok: false,
+        error: 'external_send_blocked_during_participant_turn',
+      });
+      expect(lunaDispatches).toHaveLength(0);
+
+      // 2. Confirmed personal unshared host (`sharedHost: false`) delivers ordinary alert to idle Luna with external provenance.
+      setDaemonCliControlEnabled(false, { sharedHost: false });
+      const deliveredRes = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：请处理异常节点',
+        depth: 0,
+      });
+      expect(deliveredRes).toMatchObject({
+        ok: true,
+        delivered: true,
+        target: luna.name,
+      });
+      expect(typeof deliveredRes.dispatchId).toBe('string');
+      expect(typeof deliveredRes.messageId).toBe('string');
+      expect(lunaDispatches).toHaveLength(1);
+      expect(lunaDispatches[0]?.message).toContain('微信告警：请处理异常节点');
+      expect(lunaDispatches[0]?.options).toMatchObject({
+        [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        sharedActor: {
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          effectiveActorRole: 'participant',
+        },
+      });
+
+      // 3. Busy Luna follows normal queuing semantics immediately without blocking or waiting for idle.
+      luna.state = 'running';
+      nextSendDisposition = 'queued';
+      const queuedRes = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：第二条排队告警',
+        depth: 0,
+      });
+      expect(queuedRes).toMatchObject({
+        ok: true,
+        queued: true,
+        target: luna.name,
+      });
+      expect(lunaDispatches).toHaveLength(2);
+      expect(lunaDispatches[1]?.options).toMatchObject({
+        [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        sharedActor: {
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          effectiveActorRole: 'participant',
+        },
+      });
+    });
+
+    it('enforces target resolution, sensitive commands, credentials, stale-lease refresh, and dynamic sharedHost revocation', async () => {
+      let verifyResult: CliControlVerifyResult = { enabled: false, sharedHost: false };
+      const custom = await startHookServer(hookCallback, {
+        verifyCliControl: async () => verifyResult,
+      });
+      const customPort = custom.port;
+      try {
+        const luna = makeSession({
+          name: 'deck_alerts_luna',
+          projectName: 'alerts',
+          role: 'brain',
+          agentType: 'claude-code',
+          label: 'Luna',
+          state: 'idle',
+          hookCredential: 'cred-luna',
+        });
+        const sibling = makeSession({
+          name: 'deck_alerts_w1',
+          projectName: 'alerts',
+          role: 'w1',
+          agentType: 'codex',
+          label: 'Worker1',
+          state: 'idle',
+          hookCredential: 'cred-w1',
+        });
+        const sharedOther = makeSession({
+          name: 'deck_collab_main',
+          projectName: 'collab',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'running',
+          sessionInstanceId: 'inst-collab',
+          runtimeEpoch: 'epoch-collab',
+          hookCredential: 'cred-collab',
+        });
+        getSessionMock.mockImplementation((name: string) => {
+          if (name === luna.name) return luna;
+          if (name === sibling.name) return sibling;
+          if (name === sharedOther.name) return sharedOther;
+          return null;
+        });
+        listSessionsMock.mockReturnValue([luna, sibling, sharedOther]);
+        vi.mocked(detectStatus).mockReturnValue('idle');
+
+        bindProcessSharedMachineActivity(
+          sharedOther.name,
+          { sessionInstanceId: 'inst-collab', runtimeEpoch: 'epoch-collab' },
+          { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
+        );
+
+        // Stale unshared lease (>15s old) recovers via live verifyCliControl confirmation.
+        setDaemonCliControlEnabled(false, {
+          sharedHost: false,
+          now: Date.now() - CLI_CONTROL_POSITIVE_CACHE_TTL_MS - 5_000,
+        });
+        const staleRecovered = await postSend(customPort, {
+          from: IMCODES_EXTERNAL_CLI_SENDER,
+          to: luna.name,
+          message: 'stale lease alert',
+        });
+        expect(staleRecovered.status).toBe(200);
+        expect(staleRecovered.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
+
+        // Label / broadcast / missing targets stay blocked with 403 (never leak available list).
+        for (const badTarget of ['Luna', '*', 'deck_missing']) {
+          const badRes = await postSend(customPort, {
+            from: IMCODES_EXTERNAL_CLI_SENDER,
+            to: badTarget,
+            message: 'probe',
+          });
+          expect(badRes, badTarget).toEqual({
+            status: 403,
+            body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+          });
+        }
+
+        // Control commands stay blocked even on confirmed personal host (`sharedHost=false`).
+        for (const [path, body] of [
+          [SEND_COMMAND_HOOK_PATH, { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/status' }],
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/stop' }],
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/clear' }],
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/handoff' }],
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/model sonnet' }],
+          ['/stop', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name }],
+        ] as const) {
+          const ctrlRaw = await postRaw(customPort, path, JSON.stringify(body), 'application/json');
+          expect(ctrlRaw.status, `${path}:${'message' in body ? body.message : ''}`).toBe(403);
+          expect(JSON.parse(ctrlRaw.body)).toEqual({ ok: false, error: 'external_send_blocked_during_participant_turn' });
+        }
+
+        // Invalid hookCredential is always rejected with HOOK_SESSION_CREDENTIAL_ERROR.
+        const badCred = await postSend(customPort, {
+          from: sibling.name,
+          to: luna.name,
+          message: 'spoofed',
+        }, { 'x-imcodes-hook-credential': 'wrong-cred' });
+        expect(badCred).toEqual({
+          status: 403,
+          body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR },
+        });
+
+        // Verified sibling session with valid credential keeps sibling-label resolution.
+        const goodSibling = await postSend(customPort, {
+          from: sibling.name,
+          to: 'Luna',
+          message: 'sibling ok',
+        }, { 'x-imcodes-hook-credential': 'cred-w1' });
+        expect(goodSibling.status).toBe(200);
+        expect(goodSibling.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
+
+        // Dynamic server flip to sharedHost=true (even with cli_control_enabled=true) immediately re-blocks external sends.
+        verifyResult = { enabled: true, sharedHost: true };
+        const tightened = await postSend(customPort, {
+          from: IMCODES_EXTERNAL_CLI_SENDER,
+          to: luna.name,
+          message: 'blocked after share',
+        });
+        expect(tightened).toEqual({
+          status: 403,
+          body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+        });
+      } finally {
+        await closeHookServer(custom.server).catch(() => {});
+      }
     });
   });
 });
