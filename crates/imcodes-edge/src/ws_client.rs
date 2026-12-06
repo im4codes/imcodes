@@ -47,6 +47,7 @@ pub enum InboundDecision {
 pub fn is_privileged_command(msg_type: &str) -> bool {
     msg_type == "machine.exec"
         || msg_type == "daemon.upgrade"
+        || msg_type == "controlled_node.worker_refresh_request"
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
         || msg_type.starts_with("port_forward.")
@@ -89,6 +90,7 @@ pub async fn handle_inbound_text_frame(
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
             pf_manager.close_all("auth_revoked").await;
+            bridge.on_disconnected();
             return InboundDecision::Reconnect;
         }
         if ack_srv != Some(cred_snapshot.server_id.as_str()) {
@@ -97,6 +99,7 @@ pub async fn handle_inbound_text_frame(
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
             pf_manager.close_all("auth_revoked").await;
+            bridge.on_disconnected();
             return InboundDecision::Reconnect;
         }
         let valid_node = match ack_node {
@@ -107,6 +110,7 @@ pub async fn handle_inbound_text_frame(
                 *session = SessionAuthState::default();
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("auth_revoked").await;
+                bridge.on_disconnected();
                 return InboundDecision::Reconnect;
             }
         };
@@ -117,6 +121,7 @@ pub async fn handle_inbound_text_frame(
                 *session = SessionAuthState::default();
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("auth_revoked").await;
+                bridge.on_disconnected();
                 return InboundDecision::Reconnect;
             }
         } else {
@@ -140,6 +145,7 @@ pub async fn handle_inbound_text_frame(
 
         let _ = write_health_lease(cfg);
         let _ = write_liveness_lease(cfg);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
         upgrader
             .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
@@ -163,10 +169,8 @@ pub async fn handle_inbound_text_frame(
         upgrader
             .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
-    } else if let Some(reply) = bridge.handle_command(msg_type, &parsed) {
-        if *auth_rx.borrow() {
-            let _ = out_tx.send(reply);
-        }
+    } else {
+        let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
     }
     InboundDecision::Continue
 }
@@ -290,6 +294,7 @@ pub async fn run_ws_loop(
                         continue;
                     }
                 };
+                let sent_caps = build_advertised_capabilities(bridge.as_ref());
                 let auth_frame = build_auth_frame(&cred_snapshot, bridge.as_ref());
                 if ws_sink
                     .send(Message::Text(auth_frame.to_string().into()))
@@ -307,17 +312,60 @@ pub async fn run_ws_loop(
                 let mut last_inbound = Instant::now();
                 let mut session_auth = SessionAuthState::default();
                 let mut permanent_close: Option<ConnectionExitReason> = None;
+                let mut cap_watch = bridge.capability_watch();
+                let mut fence_watch = bridge.upgrade_fence_watch();
 
                 loop {
                     tokio::select! {
                         changed = shutdown_rx.changed() => {
                             if changed.is_ok() && *shutdown_rx.borrow() {
                                 let _ = auth_tx.send(false);
+                                bridge.on_disconnected();
+                                bridge.shutdown();
                                 let _ = ws_sink.close().await;
                                 exec_worker.cancel_all().await;
                                 pf_manager.close_all("shutdown").await;
                                 upgrader.wait_idle().await;
                                 return ConnectionExitReason::Shutdown;
+                            }
+                        }
+                        cap_changed = async {
+                            match cap_watch.as_mut() {
+                                Some(rx) => rx.changed().await.is_ok(),
+                                None => std::future::pending::<bool>().await,
+                            }
+                        } => {
+                            if cap_changed
+                                && *auth_rx.borrow()
+                                && !bridge.is_upgrade_blocked()
+                                && build_advertised_capabilities(bridge.as_ref()) != sent_caps
+                            {
+                                eprintln!("imcodes-edge: capabilities changed, reconnecting to republish auth frame");
+                                let _ = auth_tx.send(false);
+                                session_auth = SessionAuthState::default();
+                                let _ = ws_sink.close().await;
+                                break;
+                            }
+                        }
+                        fence_changed = async {
+                            match fence_watch.as_mut() {
+                                Some(rx) => rx.changed().await.is_ok(),
+                                None => std::future::pending::<bool>().await,
+                            }
+                        } => {
+                            if fence_changed && *auth_rx.borrow() {
+                                upgrader
+                                    .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
+                                    .await;
+                                if !bridge.is_upgrade_blocked()
+                                    && build_advertised_capabilities(bridge.as_ref()) != sent_caps
+                                {
+                                    eprintln!("imcodes-edge: capabilities changed after fence release, reconnecting");
+                                    let _ = auth_tx.send(false);
+                                    session_auth = SessionAuthState::default();
+                                    let _ = ws_sink.close().await;
+                                    break;
+                                }
                             }
                         }
                         Some(outbound) = out_rx.recv() => {
@@ -424,9 +472,11 @@ pub async fn run_ws_loop(
                 }
 
                 let _ = auth_tx.send(false);
+                bridge.on_disconnected();
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("ws_disconnected").await;
                 if let Some(exit) = permanent_close {
+                    bridge.shutdown();
                     return exit;
                 }
             }
@@ -549,6 +599,7 @@ mod tests {
             json!({ "type": "file.directory_list", "requestId": "req-unauth", "path": dir.to_string_lossy() }),
             json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
             json!({ "type": "remote_desktop.prepare", "sessionId": "rd-1" }),
+            json!({ "type": "controlled_node.worker_refresh_request", "attemptId": "refresh-unauth-1" }),
             json!({ "type": "port_forward.prepare", "tunnelId": "tun-unauth-12345678", "role": "listen" }),
         ] {
             let dec = handle_inbound_text_frame(
@@ -685,5 +736,22 @@ mod tests {
         assert!(!*auth_rx.borrow());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_max_auth_capabilities_cap_of_32_and_privileged_refresh_command() {
+        struct ManyCapsBridge;
+        impl RemoteDesktopBridge for ManyCapsBridge {
+            fn capabilities(&self) -> Vec<String> {
+                (0..40).map(|i| format!("remote.desktop.cap.{i}")).collect()
+            }
+        }
+        assert!(is_privileged_command("controlled_node.worker_refresh_request"));
+        let caps = build_advertised_capabilities_for(&ManyCapsBridge, true);
+        assert_eq!(caps.len(), MAX_AUTH_CAPABILITIES);
+        assert_eq!(
+            build_advertised_capabilities_for(&ManyCapsBridge, false).len(),
+            MAX_AUTH_CAPABILITIES
+        );
     }
 }

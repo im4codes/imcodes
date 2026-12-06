@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch};
 
 /// Reserved extension bridge for optional Remote Desktop / interactive host capabilities.
 /// Headless builds wire `NoopRemoteDesktopBridge`, keeping proprietary RD implementations out
@@ -19,9 +20,48 @@ pub trait RemoteDesktopBridge: Send + Sync {
     fn handle_command(&self, _msg_type: &str, _payload: &Value) -> Option<Value> {
         None
     }
+
+    /// Dispatches an inbound authenticated message asynchronously/sequentially to the bridge.
+    /// Default implementation preserves synchronous `handle_command` semantics.
+    fn dispatch_command(
+        &self,
+        msg_type: &str,
+        payload: &Value,
+        out_tx: &mpsc::UnboundedSender<Value>,
+        auth_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        if let Some(reply) = self.handle_command(msg_type, payload) {
+            if *auth_rx.borrow() {
+                let _ = out_tx.send(reply);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_authenticated(
+        &self,
+        _out_tx: mpsc::UnboundedSender<Value>,
+        _auth_rx: watch::Receiver<bool>,
+    ) {
+    }
+
+    fn on_disconnected(&self) {}
+
+    fn capability_watch(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
+    fn upgrade_fence_watch(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
+    fn shutdown(&self) {}
 }
 
 /// Default headless implementation of `RemoteDesktopBridge`.
+#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct NoopRemoteDesktopBridge;
 

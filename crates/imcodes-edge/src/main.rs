@@ -4,6 +4,7 @@ mod exec;
 mod extension;
 mod file_transfer;
 mod port_forward;
+mod remote_desktop;
 mod service;
 mod upgrade;
 mod ws_client;
@@ -15,7 +16,8 @@ use crate::enrollment::{
     extract_enrollment_from_executable, load_credential, persist_credential_and_identity,
     redeem_enrollment_v2, validate_enrollment_payload, EnrollmentPayload,
 };
-use crate::extension::NoopRemoteDesktopBridge;
+use crate::extension::RemoteDesktopBridge;
+use crate::remote_desktop::bridge::EdgeRemoteDesktopBridge;
 use crate::port_forward::crypto::{
     compute_port_forward_identity_fingerprint, list_trusted_peer_public_keys,
     load_or_create_port_forward_identity, remove_trusted_peer_public_key,
@@ -448,7 +450,10 @@ async fn main() {
         let _ = signal_tx.send(true);
     });
 
-    let bridge = Arc::new(NoopRemoteDesktopBridge);
+    let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(EdgeRemoteDesktopBridge::new(
+        cfg.clone(),
+        Arc::new(tokio::sync::Mutex::new(cred.clone())),
+    ));
     match run_ws_loop(cfg, cred, bridge, shutdown_rx, shutdown_tx).await {
         ConnectionExitReason::Shutdown => {}
         ConnectionExitReason::PermanentClose { code, reason } => {

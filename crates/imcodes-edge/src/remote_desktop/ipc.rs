@@ -1,0 +1,1538 @@
+use crate::remote_desktop::{
+    constant_time_eq, is_valid_rd_capability, is_valid_rd_id, validate_daemon_command,
+    validate_daemon_message, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL,
+    REMOTE_DESKTOP_MSG_LEASE, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
+    REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL,
+    REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+    REMOTE_DESKTOP_WORKER_CRASH_TYPE, REMOTE_DESKTOP_WORKER_HELLO_TYPE,
+    REMOTE_DESKTOP_WORKER_IPC_VERSION,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::{Duration, Instant};
+
+pub const REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES: usize = 512 * 1024;
+#[allow(dead_code)]
+pub const MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES: usize = (256 + 16) * 1024;
+pub const DEFAULT_PREPARE_READY_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_OFFER_ANSWER_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5 * 60_000;
+#[allow(dead_code)]
+pub const DEFAULT_HELLO_TIMEOUT_MS: u64 = 2_000;
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+#[cfg(unix)]
+pub const MACOS_UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
+
+pub const MACOS_IPC_MSG_HELLO: &str = "remote_desktop.macos_ipc.hello";
+pub const MACOS_IPC_MSG_AUTHENTICATED: &str = "remote_desktop.macos_ipc.authenticated";
+pub const MACOS_IPC_MSG_HOST_COMMAND: &str = "remote_desktop.macos_ipc.host_command";
+pub const MACOS_IPC_MSG_WORKER_MESSAGE: &str = "remote_desktop.macos_ipc.worker_message";
+pub const MACOS_IPC_MSG_VIRTUAL_DISPLAY_REQUEST: &str =
+    "remote_desktop.macos_ipc.virtual_display_request";
+pub const MACOS_IPC_MSG_VIRTUAL_DISPLAY_REPLY: &str =
+    "remote_desktop.macos_ipc.virtual_display_reply";
+pub const MACOS_IPC_MSG_UNLOCK_REQUEST: &str = "remote_desktop.macos_ipc.unlock_request";
+pub const MACOS_IPC_MSG_UNLOCK_REPLY: &str = "remote_desktop.macos_ipc.unlock_reply";
+pub const MACOS_IPC_MSG_PRIVACY_REQUEST: &str = "remote_desktop.macos_ipc.privacy_request";
+pub const MACOS_IPC_MSG_PRIVACY_REPLY: &str = "remote_desktop.macos_ipc.privacy_reply";
+
+#[allow(dead_code)]
+pub fn generate_nonce_b64url() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[allow(dead_code)]
+pub fn windows_pipe_path(suffix: &str) -> String {
+    format!(r"\\.\pipe\imcodes-remote-desktop-{suffix}")
+}
+
+/// Frames one JSON value as a single bounded `\n`-delimited JSONL frame.
+/// Rejects embedded `\n`, `\r`, `\0`, or lines exceeding `max_bytes`.
+pub fn frame_jsonl(value: &Value, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let serialized = serde_json::to_string(value).map_err(|e| format!("json_encode:{e}"))?;
+    let bytes = serialized.as_bytes();
+    if bytes.iter().any(|&b| b == b'\n' || b == b'\r' || b == b'\0') {
+        return Err("jsonl_control_char_forbidden".to_string());
+    }
+    if bytes.len() + 1 > max_bytes {
+        return Err("jsonl_frame_too_large".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Reads a single `\n`-delimited line from an async buffered reader without unbounded allocation.
+/// Returns `Ok(None)` on clean EOF with empty line.
+pub async fn read_bounded_jsonl_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut acc: Vec<u8> = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("ipc_read:{e}"))?;
+        if available.is_empty() {
+            if acc.is_empty() {
+                return Ok(None);
+            }
+            return Err("ipc_unexpected_eof".to_string());
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if acc.len() + chunk.len() + 1 > max_bytes {
+                reader.consume(nl_pos + 1);
+                return Err("ipc_frame_too_large".to_string());
+            }
+            acc.extend_from_slice(chunk);
+            reader.consume(nl_pos + 1);
+            if acc.ends_with(b"\r") {
+                acc.pop();
+            }
+            if acc.iter().any(|&b| b == b'\r' || b == b'\0') {
+                return Err("ipc_forbidden_control_char".to_string());
+            }
+            let text = String::from_utf8(acc).map_err(|_| "ipc_invalid_utf8".to_string())?;
+            return Ok(Some(text));
+        } else {
+            let len = available.len();
+            if acc.len() + len + 1 > max_bytes {
+                reader.consume(len);
+                return Err("ipc_frame_too_large".to_string());
+            }
+            acc.extend_from_slice(available);
+            reader.consume(len);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogStage {
+    Preparing,
+    OfferPending,
+    Connected,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackedSession {
+    pub request_id: String,
+    pub session_id: String,
+    pub capability: String,
+    #[allow(dead_code)]
+    pub daemon_generation: u64,
+    pub local_generation: u64,
+    pub stage: WatchdogStage,
+    pub stage_deadline: Option<Instant>,
+    pub worker_pid: Option<u32>,
+    pub connection_generation: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WorkerCrashInfo {
+    pub pid: u32,
+    pub exception_code: u64,
+    pub module: String,
+    pub module_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerInboundOutcome {
+    Forward(Value),
+    Crash(WorkerCrashInfo),
+    Ignore,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WatchdogExpired {
+    pub session_id: String,
+    pub worker_pid: Option<u32>,
+    pub connection_generation: u64,
+    pub terminal: Value,
+}
+
+pub struct RemoteDesktopWorkerCore {
+    sessions: HashMap<String, TrackedSession>,
+    local_generation_seq: u64,
+    prepare_ready_timeout: Duration,
+    offer_answer_timeout: Duration,
+    disconnect_grace_timeout: Duration,
+    disconnect_grace_deadline: Option<Instant>,
+}
+
+impl RemoteDesktopWorkerCore {
+    pub fn new(
+        prepare_ready_timeout: Duration,
+        offer_answer_timeout: Duration,
+        disconnect_grace_timeout: Duration,
+    ) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            local_generation_seq: 0,
+            prepare_ready_timeout,
+            offer_answer_timeout,
+            disconnect_grace_timeout,
+            disconnect_grace_deadline: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn has_active_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn track_command(
+        &mut self,
+        cmd: &Value,
+        connection_generation: u64,
+        worker_pid: Option<u32>,
+        now: Instant,
+    ) -> Result<Value, &'static str> {
+        validate_daemon_command(cmd)?;
+        let msg_type = cmd["type"].as_str().unwrap_or("");
+        let session_id = cmd["sessionId"].as_str().unwrap_or("").to_string();
+        let request_id = cmd["requestId"].as_str().unwrap_or("").to_string();
+        let capability = cmd["capability"].as_str().unwrap_or("").to_string();
+
+        match msg_type {
+            REMOTE_DESKTOP_MSG_PREPARE => {
+                self.local_generation_seq += 1;
+                let local_gen = self.local_generation_seq;
+                let daemon_gen = cmd["daemonGeneration"].as_u64().unwrap_or(1);
+                let tracked = TrackedSession {
+                    request_id,
+                    session_id: session_id.clone(),
+                    capability,
+                    daemon_generation: daemon_gen,
+                    local_generation: local_gen,
+                    stage: WatchdogStage::Preparing,
+                    stage_deadline: Some(now + self.prepare_ready_timeout),
+                    worker_pid,
+                    connection_generation,
+                };
+                self.sessions.insert(session_id, tracked);
+                let mut rewritten = cmd.clone();
+                if let Some(obj) = rewritten.as_object_mut() {
+                    obj.insert("daemonGeneration".to_string(), json!(local_gen));
+                }
+                Ok(rewritten)
+            }
+            REMOTE_DESKTOP_MSG_LEASE => {
+                if let Some(tracked) = self.sessions.get_mut(&session_id) {
+                    if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
+                        return Err("capability_mismatch");
+                    }
+                    tracked.request_id = request_id;
+                    let mut rewritten = cmd.clone();
+                    if let Some(obj) = rewritten.as_object_mut() {
+                        obj.insert(
+                            "daemonGeneration".to_string(),
+                            json!(tracked.local_generation),
+                        );
+                    }
+                    Ok(rewritten)
+                } else {
+                    Err("unknown_session")
+                }
+            }
+            REMOTE_DESKTOP_MSG_OFFER => {
+                if let Some(tracked) = self.sessions.get_mut(&session_id) {
+                    if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
+                        return Err("capability_mismatch");
+                    }
+                    tracked.stage = WatchdogStage::OfferPending;
+                    tracked.stage_deadline = Some(now + self.offer_answer_timeout);
+                }
+                Ok(cmd.clone())
+            }
+            REMOTE_DESKTOP_MSG_STOP | REMOTE_DESKTOP_MSG_CANCEL => {
+                if let Some(tracked) = self.sessions.get(&session_id) {
+                    if constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
+                        self.sessions.remove(&session_id);
+                    }
+                }
+                Ok(cmd.clone())
+            }
+            _ => Ok(cmd.clone()),
+        }
+    }
+
+    pub fn validate_worker_hello(msg: &Value, expected_nonce: &str) -> Result<u32, String> {
+        let Some(obj) = msg.as_object() else {
+            return Err("hello_not_object".to_string());
+        };
+        if obj.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_WORKER_HELLO_TYPE) {
+            return Err("hello_bad_type".to_string());
+        }
+        if obj.get("ipcVersion").and_then(|v| v.as_u64()) != Some(REMOTE_DESKTOP_WORKER_IPC_VERSION)
+        {
+            return Err("hello_bad_ipc_version".to_string());
+        }
+        let Some(nonce) = obj.get("nonce").and_then(|v| v.as_str()) else {
+            return Err("hello_missing_nonce".to_string());
+        };
+        if !constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes()) {
+            return Err("hello_nonce_mismatch".to_string());
+        }
+        let pid = obj
+            .get("pid")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "hello_bad_pid".to_string())?;
+        Ok(pid)
+    }
+
+    pub fn push_inbound_line(&mut self, line: &str, expected_nonce: Option<&str>) -> WorkerInboundOutcome {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return WorkerInboundOutcome::Ignore;
+        };
+        let Some(msg_type) = val.get("type").and_then(|v| v.as_str()) else {
+            return WorkerInboundOutcome::Ignore;
+        };
+        if msg_type == REMOTE_DESKTOP_WORKER_CRASH_TYPE {
+            if let Some(expected) = expected_nonce {
+                let Some(actual) = val.get("nonce").and_then(|v| v.as_str()) else {
+                    return WorkerInboundOutcome::Ignore;
+                };
+                if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                    return WorkerInboundOutcome::Ignore;
+                }
+            }
+            let pid = val
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u32::try_from(p).ok())
+                .unwrap_or(0);
+            let exc = val.get("exceptionCode").and_then(|v| v.as_u64()).unwrap_or(0);
+            let module = val
+                .get("module")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(64)
+                .collect();
+            let offset = val.get("moduleOffset").and_then(|v| v.as_u64()).unwrap_or(0);
+            return WorkerInboundOutcome::Crash(WorkerCrashInfo {
+                pid,
+                exception_code: exc,
+                module,
+                module_offset: offset,
+            });
+        }
+
+        if validate_daemon_message(&val).is_err() {
+            return WorkerInboundOutcome::Ignore;
+        }
+
+        let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()) else {
+            return WorkerInboundOutcome::Ignore;
+        };
+        let Some(cap) = val.get("capability").and_then(|v| v.as_str()) else {
+            return WorkerInboundOutcome::Ignore;
+        };
+
+        let Some(tracked) = self.sessions.get_mut(sid) else {
+            return WorkerInboundOutcome::Ignore;
+        };
+        if !constant_time_eq(tracked.capability.as_bytes(), cap.as_bytes()) {
+            return WorkerInboundOutcome::Ignore;
+        }
+
+        match msg_type {
+            REMOTE_DESKTOP_MSG_MODE_STATE => {
+                if tracked.stage == WatchdogStage::Preparing {
+                    tracked.stage = WatchdogStage::Connected;
+                    tracked.stage_deadline = None;
+                }
+            }
+            REMOTE_DESKTOP_MSG_ANSWER => {
+                tracked.stage = WatchdogStage::Connected;
+                tracked.stage_deadline = None;
+            }
+            REMOTE_DESKTOP_MSG_TERMINAL => {
+                self.sessions.remove(sid);
+            }
+            _ => {}
+        }
+        WorkerInboundOutcome::Forward(val)
+    }
+
+    pub fn collect_expired_watchdogs(&mut self, now: Instant) -> Vec<WatchdogExpired> {
+        let expired_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|(sid, t)| match t.stage_deadline {
+                Some(dl) if now >= dl => Some(sid.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for sid in expired_ids {
+            if let Some(t) = self.sessions.remove(&sid) {
+                out.push(WatchdogExpired {
+                    session_id: t.session_id.clone(),
+                    worker_pid: t.worker_pid,
+                    connection_generation: t.connection_generation,
+                    terminal: make_terminal_message(
+                        &t.request_id,
+                        &t.session_id,
+                        &t.capability,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        None,
+                    ),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn arm_disconnect_grace(&mut self, now: Instant) {
+        if !self.sessions.is_empty() && self.disconnect_grace_deadline.is_none() {
+            self.disconnect_grace_deadline = Some(now + self.disconnect_grace_timeout);
+        }
+    }
+
+    pub fn clear_disconnect_grace(&mut self) {
+        self.disconnect_grace_deadline = None;
+    }
+
+    pub fn check_disconnect_grace_expired(&mut self, now: Instant) -> Vec<Value> {
+        let Some(dl) = self.disconnect_grace_deadline else {
+            return Vec::new();
+        };
+        if now < dl {
+            return Vec::new();
+        }
+        self.disconnect_grace_deadline = None;
+        self.fail_all_sessions(crate::remote_desktop::REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED)
+    }
+
+    pub fn fail_all_sessions(&mut self, reason: &str) -> Vec<Value> {
+        let drained: Vec<TrackedSession> = self.sessions.drain().map(|(_, v)| v).collect();
+        self.disconnect_grace_deadline = None;
+        drained
+            .into_iter()
+            .map(|t| {
+                make_terminal_message(&t.request_id, &t.session_id, &t.capability, reason, None)
+            })
+            .collect()
+    }
+}
+
+pub fn make_terminal_message(
+    request_id: &str,
+    session_id: &str,
+    capability: &str,
+    reason: &str,
+    detail: Option<&str>,
+) -> Value {
+    let mut obj = json!({
+        "type": REMOTE_DESKTOP_MSG_TERMINAL,
+        "requestId": request_id,
+        "sessionId": session_id,
+        "capability": capability,
+        "reason": reason,
+    });
+    if let Some(d) = detail {
+        let trimmed: String = d.chars().take(256).collect();
+        if !trimmed.is_empty() {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("detail".to_string(), json!(trimmed));
+            }
+        }
+    }
+    obj
+}
+
+pub fn extract_terminal_fallback_for_malformed(
+    val: &Value,
+) -> Option<(String, String, String)> {
+    let obj = val.as_object()?;
+    let msg_type = obj.get("type")?.as_str()?;
+    if msg_type == REMOTE_DESKTOP_MSG_STOP || msg_type == REMOTE_DESKTOP_MSG_CANCEL {
+        return None;
+    }
+    let rid = obj.get("requestId")?.as_str()?.to_string();
+    let sid = obj.get("sessionId")?.as_str()?.to_string();
+    let cap = obj.get("capability")?.as_str()?.to_string();
+    if is_valid_rd_id(&rid) && is_valid_rd_id(&sid) && is_valid_rd_capability(&cap) {
+        Some((rid, sid, cap))
+    } else {
+        None
+    }
+}
+
+pub fn protocol_error_terminal(val: &Value) -> Option<Value> {
+    let (rid, sid, cap) = extract_terminal_fallback_for_malformed(val)?;
+    Some(make_terminal_message(
+        &rid,
+        &sid,
+        &cap,
+        REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR,
+        None,
+    ))
+}
+
+#[cfg(unix)]
+pub fn create_secure_uds_listener(
+    runtime_dir: &Path,
+    socket_name: &str,
+) -> Result<(PathBuf, tokio::net::UnixListener), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if runtime_dir.as_os_str().is_empty()
+        || socket_name.is_empty()
+        || socket_name.contains('/')
+        || socket_name.contains('\0')
+    {
+        return Err("invalid_uds_path".to_string());
+    }
+    if crate::remote_desktop::is_symlink_path(runtime_dir) {
+        return Err("uds_runtime_dir_symlink_refused".to_string());
+    }
+    if let Some(parent) = runtime_dir.parent() {
+        if crate::remote_desktop::has_symlink_component_from(parent, runtime_dir) {
+            return Err("uds_parent_symlink_refused".to_string());
+        }
+    }
+    std::fs::create_dir_all(runtime_dir).map_err(|e| format!("uds_mkdir:{e}"))?;
+    if crate::remote_desktop::is_symlink_path(runtime_dir) {
+        return Err("uds_runtime_dir_symlink_refused".to_string());
+    }
+    std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("uds_chmod_dir:{e}"))?;
+
+    let sock_path = runtime_dir.join(socket_name);
+    if sock_path.to_string_lossy().len() > MACOS_UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err("uds_socket_path_too_long".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+        if meta.file_type().is_symlink() {
+            return Err("uds_socket_symlink_refused".to_string());
+        }
+        std::fs::remove_file(&sock_path).map_err(|e| format!("uds_remove_stale:{e}"))?;
+    }
+
+    let listener =
+        tokio::net::UnixListener::bind(&sock_path).map_err(|e| format!("uds_bind:{e}"))?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("uds_chmod_sock:{e}"))?;
+    Ok((sock_path, listener))
+}
+
+#[cfg(unix)]
+pub fn verify_unix_peer_same_uid(stream: &tokio::net::UnixStream) -> Result<u32, String> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|e| format!("uds_peer_cred:{e}"))?;
+    let expected = unsafe { libc::geteuid() };
+    let actual = cred.uid();
+    if actual != expected {
+        return Err(format!("uds_peer_uid_mismatch:expected={expected},actual={actual}"));
+    }
+    Ok(actual)
+}
+
+#[derive(Debug, Clone)]
+pub enum IpcMode {
+    #[allow(dead_code)]
+    RawWorkerJsonl { expected_nonce: String },
+    #[allow(dead_code)]
+    MacosEnvelope {
+        uid: u32,
+        expected_generation: Option<u64>,
+    },
+}
+
+#[derive(Debug)]
+pub struct WorkerSessionHandle {
+    outbound_tx: mpsc::UnboundedSender<Value>,
+    pub worker_pid: Option<u32>,
+    pub connection_generation: u64,
+    closed: Arc<StdMutex<bool>>,
+}
+
+impl WorkerSessionHandle {
+    pub fn send(&self, cmd: Value) -> Result<(), String> {
+        if *self.closed.lock().unwrap() {
+            return Err("worker_connection_closed".to_string());
+        }
+        self.outbound_tx
+            .send(cmd)
+            .map_err(|_| "worker_channel_closed".to_string())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn from_raw_for_test(
+        outbound_tx: mpsc::UnboundedSender<Value>,
+        connection_generation: u64,
+        worker_pid: Option<u32>,
+        closed: Arc<StdMutex<bool>>,
+    ) -> Self {
+        Self {
+            outbound_tx,
+            worker_pid,
+            connection_generation,
+            closed,
+        }
+    }
+}
+
+pub enum WorkerEvent {
+    Line(String),
+    Disconnected(String),
+}
+
+async fn pump_framed_stream<R, W>(
+    reader: R,
+    mut writer: W,
+    mode: IpcMode,
+    max_frame_bytes: usize,
+    hello_timeout: Duration,
+    mut outbound_rx: mpsc::UnboundedReceiver<Value>,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    closed_flag: Arc<StdMutex<bool>>,
+    on_ready: tokio::sync::oneshot::Sender<Result<Option<u32>, String>>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut buf_reader = BufReader::new(reader);
+
+    let handshake_res: Result<(Option<u32>, u64), String> = match &mode {
+        IpcMode::RawWorkerJsonl { expected_nonce } => {
+            match tokio::time::timeout(
+                hello_timeout,
+                read_bounded_jsonl_line(&mut buf_reader, max_frame_bytes),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => {
+                    let parsed: Value = serde_json::from_str(&line)
+                        .map_err(|_| "hello_invalid_json".to_string())
+                        .unwrap_or(Value::Null);
+                    match RemoteDesktopWorkerCore::validate_worker_hello(&parsed, expected_nonce) {
+                        Ok(pid) => Ok((Some(pid), 0)),
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(Ok(None)) => Err("hello_eof".to_string()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("hello_timeout".to_string()),
+            }
+        }
+        IpcMode::MacosEnvelope {
+            uid,
+            expected_generation,
+        } => {
+            match tokio::time::timeout(
+                hello_timeout,
+                read_bounded_jsonl_line(&mut buf_reader, max_frame_bytes),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => {
+                    let parsed: Result<Value, _> = serde_json::from_str(&line);
+                    match parsed {
+                        Ok(v)
+                            if v.get("type").and_then(|t| t.as_str()) == Some(MACOS_IPC_MSG_HELLO)
+                                && v.get("ipcVersion").and_then(|n| n.as_u64())
+                                    == Some(REMOTE_DESKTOP_WORKER_IPC_VERSION) =>
+                        {
+                            let worker_gen = v
+                                .get("workerGeneration")
+                                .and_then(|n| n.as_u64())
+                                .filter(|&g| g > 0);
+                            let challenge = v
+                                .get("challenge")
+                                .and_then(|s| s.as_str())
+                                .filter(|c| !c.is_empty() && c.len() <= 128);
+                            match (worker_gen, challenge) {
+                                (Some(gen_id), Some(chal))
+                                    if expected_generation.is_none_or(|exp| exp == gen_id) =>
+                                {
+                                    let auth = json!({
+                                        "type": MACOS_IPC_MSG_AUTHENTICATED,
+                                        "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                        "workerGeneration": gen_id,
+                                        "uid": uid,
+                                        "auditSessionId": 1,
+                                        "pidVersion": 1,
+                                        "sessionType": "Aqua",
+                                        "launchChallenge": chal,
+                                    });
+                                    match frame_jsonl(&auth, max_frame_bytes) {
+                                        Ok(bytes) => {
+                                            if writer.write_all(&bytes).await.is_err()
+                                                || writer.flush().await.is_err()
+                                            {
+                                                Err("macos_auth_write_failed".to_string())
+                                            } else {
+                                                Ok((None, gen_id))
+                                            }
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                _ => Err("macos_hello_invalid_fields".to_string()),
+                            }
+                        }
+                        _ => Err("macos_hello_bad_frame".to_string()),
+                    }
+                }
+                Ok(Ok(None)) => Err("macos_hello_eof".to_string()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("macos_hello_timeout".to_string()),
+            }
+        }
+    };
+
+    let macos_gen = match handshake_res {
+        Ok((pid, gen_id)) => {
+            let _ = on_ready.send(Ok(pid));
+            gen_id
+        }
+        Err(err) => {
+            *closed_flag.lock().unwrap() = true;
+            let _ = on_ready.send(Err(err.clone()));
+            let _ = event_tx.send(WorkerEvent::Disconnected(err));
+            return;
+        }
+    };
+
+    loop {
+        tokio::select! {
+            outbound = outbound_rx.recv() => {
+                match outbound {
+                    Some(cmd) => {
+                        let wire_val = match mode {
+                            IpcMode::RawWorkerJsonl { .. } => cmd,
+                            IpcMode::MacosEnvelope { .. } => json!({
+                                "type": MACOS_IPC_MSG_HOST_COMMAND,
+                                "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                "workerGeneration": macos_gen,
+                                "command": cmd,
+                            }),
+                        };
+                        match frame_jsonl(&wire_val, max_frame_bytes) {
+                            Ok(bytes) => {
+                                if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                                    *closed_flag.lock().unwrap() = true;
+                                    let _ = event_tx.send(WorkerEvent::Disconnected("ipc_write_failed".to_string()));
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                *closed_flag.lock().unwrap() = true;
+                                let _ = event_tx.send(WorkerEvent::Disconnected(e));
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        *closed_flag.lock().unwrap() = true;
+                        break;
+                    }
+                }
+            }
+            inbound = read_bounded_jsonl_line(&mut buf_reader, max_frame_bytes) => {
+                match inbound {
+                    Ok(Some(line)) => {
+                        match mode {
+                            IpcMode::RawWorkerJsonl { .. } => {
+                                let _ = event_tx.send(WorkerEvent::Line(line));
+                            }
+                            IpcMode::MacosEnvelope { .. } => {
+                                let Ok(env) = serde_json::from_str::<Value>(&line) else {
+                                    continue;
+                                };
+                                let t = env.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                match t {
+                                    MACOS_IPC_MSG_WORKER_MESSAGE => {
+                                        if let Some(inner) = env.get("message").filter(|m| !m.is_null()) {
+                                            if let Ok(inner_txt) = serde_json::to_string(inner) {
+                                                let _ = event_tx.send(WorkerEvent::Line(inner_txt));
+                                            }
+                                        }
+                                    }
+                                    MACOS_IPC_MSG_VIRTUAL_DISPLAY_REQUEST => {
+                                        let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let reply = json!({
+                                            "type": MACOS_IPC_MSG_VIRTUAL_DISPLAY_REPLY,
+                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            "workerGeneration": macos_gen,
+                                            "requestId": rid,
+                                            "reply": { "ok": false, "error": "unsupported" }
+                                        });
+                                        if let Ok(bytes) = frame_jsonl(&reply, max_frame_bytes) {
+                                            let _ = writer.write_all(&bytes).await;
+                                            let _ = writer.flush().await;
+                                        }
+                                    }
+                                    MACOS_IPC_MSG_UNLOCK_REQUEST => {
+                                        let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let reply = json!({
+                                            "type": MACOS_IPC_MSG_UNLOCK_REPLY,
+                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            "workerGeneration": macos_gen,
+                                            "requestId": rid,
+                                            "configured": false,
+                                            "secret": ""
+                                        });
+                                        if let Ok(bytes) = frame_jsonl(&reply, max_frame_bytes) {
+                                            let _ = writer.write_all(&bytes).await;
+                                            let _ = writer.flush().await;
+                                        }
+                                    }
+                                    MACOS_IPC_MSG_PRIVACY_REQUEST => {
+                                        let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let shield = env.get("shield").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let reply = json!({
+                                            "type": MACOS_IPC_MSG_PRIVACY_REPLY,
+                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            "workerGeneration": macos_gen,
+                                            "requestId": rid,
+                                            "shielded": shield,
+                                            "inputReleased": true,
+                                            "realFrameGeneration": 0
+                                        });
+                                        if let Ok(bytes) = frame_jsonl(&reply, max_frame_bytes) {
+                                            let _ = writer.write_all(&bytes).await;
+                                            let _ = writer.flush().await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        *closed_flag.lock().unwrap() = true;
+                        let _ = event_tx.send(WorkerEvent::Disconnected("ipc_eof".to_string()));
+                        break;
+                    }
+                    Err(e) => {
+                        *closed_flag.lock().unwrap() = true;
+                        let _ = event_tx.send(WorkerEvent::Disconnected(e));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Connects and authenticates over a bound Unix Domain Socket listener.
+#[cfg(unix)]
+pub async fn accept_uds_worker(
+    listener: tokio::net::UnixListener,
+    mode: IpcMode,
+    connection_generation: u64,
+    connect_timeout: Duration,
+    hello_timeout: Duration,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> Result<WorkerSessionHandle, String> {
+    let (stream, _) = tokio::time::timeout(connect_timeout, listener.accept())
+        .await
+        .map_err(|_| "uds_connect_timeout".to_string())?
+        .map_err(|e| format!("uds_accept:{e}"))?;
+    verify_unix_peer_same_uid(&stream)?;
+    let (reader, writer) = stream.into_split();
+    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(StdMutex::new(false));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let max_bytes = match mode {
+        IpcMode::RawWorkerJsonl { .. } => REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+        IpcMode::MacosEnvelope { .. } => MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+    };
+    tokio::spawn(pump_framed_stream(
+        reader,
+        writer,
+        mode,
+        max_bytes,
+        hello_timeout,
+        outbound_rx,
+        event_tx,
+        Arc::clone(&closed),
+        ready_tx,
+    ));
+    let pid = ready_rx
+        .await
+        .map_err(|_| "uds_handshake_dropped".to_string())??;
+    Ok(WorkerSessionHandle {
+        outbound_tx,
+        worker_pid: pid,
+        connection_generation,
+        closed,
+    })
+}
+
+/// Spawns `imcodes-linux-remote-desktop-worker` using stdio JSONL pipes (matching `linux-remote-desktop-worker-host.ts`).
+#[allow(dead_code)]
+pub async fn spawn_linux_stdio_worker(
+    worker_path: &Path,
+    connection_generation: u64,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> Result<WorkerSessionHandle, String> {
+    let mut cmd = tokio::process::Command::new(worker_path);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("linux_worker_spawn:{e}"))?;
+    let pid = child.id();
+    let stdin = child.stdin.take().ok_or("linux_worker_missing_stdin")?;
+    let stdout = child.stdout.take().ok_or("linux_worker_missing_stdout")?;
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+    let closed = Arc::new(StdMutex::new(false));
+    let closed_clone = Arc::clone(&closed);
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut writer = stdin;
+        loop {
+            tokio::select! {
+                outbound = outbound_rx.recv() => {
+                    match outbound {
+                        Some(val) => {
+                            match frame_jsonl(&val, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES) {
+                                Ok(bytes) => {
+                                    if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                                        *closed_clone.lock().unwrap() = true;
+                                        let _ = event_tx.send(WorkerEvent::Disconnected("linux_stdin_write_failed".to_string()));
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    *closed_clone.lock().unwrap() = true;
+                                    let _ = event_tx.send(WorkerEvent::Disconnected(e));
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            *closed_clone.lock().unwrap() = true;
+                            break;
+                        }
+                    }
+                }
+                line = read_bounded_jsonl_line(&mut reader, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES) => {
+                    match line {
+                        Ok(Some(txt)) => {
+                            let _ = event_tx.send(WorkerEvent::Line(txt));
+                        }
+                        Ok(None) => {
+                            *closed_clone.lock().unwrap() = true;
+                            let _ = event_tx.send(WorkerEvent::Disconnected("linux_worker_eof".to_string()));
+                            break;
+                        }
+                        Err(e) => {
+                            *closed_clone.lock().unwrap() = true;
+                            let _ = event_tx.send(WorkerEvent::Disconnected(e));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.kill().await;
+    });
+
+    Ok(WorkerSessionHandle {
+        outbound_tx,
+        worker_pid: pid,
+        connection_generation,
+        closed,
+    })
+}
+
+/// Spawns `imcodes-remote-desktop-worker.exe --pipe <path> --nonce <b64url>` and completes Named Pipe handshake on Windows.
+#[cfg(windows)]
+pub async fn spawn_windows_named_pipe_worker(
+    worker_exe: &Path,
+    pipe_suffix: &str,
+    connection_generation: u64,
+    connect_timeout: Duration,
+    hello_timeout: Duration,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> Result<(WorkerSessionHandle, String), String> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pipe_path = windows_pipe_path(pipe_suffix);
+    let nonce = generate_nonce_b64url();
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_path)
+        .map_err(|e| format!("named_pipe_create:{e}"))?;
+
+    let mut cmd = tokio::process::Command::new(worker_exe);
+    cmd.args(["--pipe", &pipe_path, "--nonce", &nonce])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000);
+    let _child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
+
+    tokio::time::timeout(connect_timeout, server.connect())
+        .await
+        .map_err(|_| "named_pipe_connect_timeout".to_string())?
+        .map_err(|e| format!("named_pipe_connect:{e}"))?;
+
+    let (reader, writer) = tokio::io::split(server);
+    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(StdMutex::new(false));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let expected_nonce = nonce.clone();
+    tokio::spawn(pump_framed_stream(
+        reader,
+        writer,
+        IpcMode::RawWorkerJsonl {
+            expected_nonce: expected_nonce.clone(),
+        },
+        REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+        hello_timeout,
+        outbound_rx,
+        event_tx,
+        Arc::clone(&closed),
+        ready_tx,
+    ));
+
+    let pid = ready_rx
+        .await
+        .map_err(|_| "named_pipe_handshake_dropped".to_string())??;
+    Ok((
+        WorkerSessionHandle {
+            outbound_tx,
+            worker_pid: pid,
+            connection_generation,
+            closed,
+        },
+        nonce,
+    ))
+}
+
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Backend abstraction used by `EdgeRemoteDesktopBridge` so platform IPC transports
+/// (Windows Named Pipe, macOS UDS, Linux stdio) and isolated tests share identical behavior.
+pub trait WorkerLauncher: Send + Sync {
+    fn start_worker(
+        &self,
+        connection_generation: u64,
+        event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>>;
+
+    fn runtime_capabilities(&self) -> Vec<String>;
+}
+
+pub struct PlatformWorkerLauncher {
+    worker_executable: Arc<Mutex<Option<PathBuf>>>,
+    #[allow(dead_code)]
+    state_dir: PathBuf,
+    capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+}
+
+impl PlatformWorkerLauncher {
+    pub fn new(
+        worker_executable: Option<PathBuf>,
+        state_dir: PathBuf,
+        capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            worker_executable: Arc::new(Mutex::new(worker_executable)),
+            state_dir,
+            capabilities_provider,
+        }
+    }
+
+    pub async fn set_worker_executable(&self, path: Option<PathBuf>) {
+        *self.worker_executable.lock().await = path;
+    }
+}
+
+impl WorkerLauncher for PlatformWorkerLauncher {
+    fn start_worker(
+        &self,
+        connection_generation: u64,
+        event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>> {
+        Box::pin(async move {
+            let exe = self
+                .worker_executable
+                .lock()
+                .await
+                .clone()
+                .ok_or_else(|| "remote_desktop_worker_not_installed".to_string())?;
+            if !exe.is_file() {
+                return Err("remote_desktop_worker_missing".to_string());
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let suffix = format!("{}-{}", std::process::id(), connection_generation);
+                let (handle, nonce) = spawn_windows_named_pipe_worker(
+                    &exe,
+                    &suffix,
+                    connection_generation,
+                    Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
+                    Duration::from_millis(DEFAULT_HELLO_TIMEOUT_MS),
+                    event_tx,
+                )
+                .await?;
+                Ok((handle, Some(nonce)))
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let preferred_dir = self.state_dir.join("rd-run");
+                let sock_name = format!("rd-{connection_generation}.sock");
+                let runtime_dir = if preferred_dir.join(&sock_name).to_string_lossy().len()
+                    <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES
+                {
+                    preferred_dir
+                } else {
+                    std::env::temp_dir().join(format!("imcodes-rd-{}", std::process::id()))
+                };
+                let (_sock_path, listener) = create_secure_uds_listener(&runtime_dir, &sock_name)?;
+                let mut child = tokio::process::Command::new(&exe)
+                    .arg("--ipc-socket")
+                    .arg(runtime_dir.join(&sock_name))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("macos_worker_spawn:{e}"))?;
+                let pid = child.id();
+                let uid = unsafe { libc::geteuid() };
+                let handle = accept_uds_worker(
+                    listener,
+                    IpcMode::MacosEnvelope {
+                        uid,
+                        expected_generation: None,
+                    },
+                    connection_generation,
+                    Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
+                    Duration::from_millis(15_000),
+                    event_tx,
+                )
+                .await;
+                match handle {
+                    Ok(mut h) => {
+                        h.worker_pid = h.worker_pid.or(pid);
+                        tokio::spawn(async move {
+                            let _ = child.wait().await;
+                        });
+                        Ok((h, None))
+                    }
+                    Err(e) => {
+                        let _ = child.kill().await;
+                        Err(e)
+                    }
+                }
+            }
+
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                let handle = spawn_linux_stdio_worker(&exe, connection_generation, event_tx).await?;
+                Ok((handle, None))
+            }
+        })
+    }
+
+    fn runtime_capabilities(&self) -> Vec<String> {
+        (self.capabilities_provider)()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tokio::io::AsyncWriteExt;
+    use uuid::Uuid;
+
+    fn sample_capability() -> &'static str {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+
+    fn sample_prepare(sid: &str, mode: &str, epoch: u64) -> Value {
+        json!({
+            "type": "remote_desktop.prepare",
+            "requestId": "req_1",
+            "sessionId": sid,
+            "capability": sample_capability(),
+            "expiresAt": 9_999_999_999_999u64,
+            "leaseExpiresAt": 9_999_999_999_999u64,
+            "daemonGeneration": 1,
+            "mode": mode,
+            "inputEpoch": epoch,
+            "iceServers": []
+        })
+    }
+
+    #[tokio::test]
+    async fn jsonl_framing_rejects_oversized_and_control_chars() {
+        let mut huge = "a".repeat(REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES);
+        huge.push('\n');
+        let mut cursor = std::io::Cursor::new(huge.into_bytes());
+        let err = read_bounded_jsonl_line(&mut cursor, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "ipc_frame_too_large");
+
+        let with_nul = b"{\"ok\":true\0}\n".to_vec();
+        let mut cursor2 = std::io::Cursor::new(with_nul);
+        let err2 = read_bounded_jsonl_line(&mut cursor2, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(err2, "ipc_forbidden_control_char");
+
+        let crlf = b"{\"type\":\"ping\"}\r\n".to_vec();
+        let mut cursor3 = std::io::Cursor::new(crlf);
+        assert_eq!(
+            read_bounded_jsonl_line(&mut cursor3, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES)
+                .await
+                .unwrap(),
+            Some("{\"type\":\"ping\"}".to_string())
+        );
+
+        let large_val = json!({ "s": "x".repeat(REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES) });
+        assert_eq!(
+            frame_jsonl(&large_val, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES).unwrap_err(),
+            "jsonl_frame_too_large"
+        );
+    }
+
+    #[test]
+    fn worker_core_tracks_generation_capability_and_watchdogs() {
+        let nonce = generate_nonce_b64url();
+        assert_eq!(nonce.len(), 43);
+        assert_eq!(
+            windows_pipe_path("abc"),
+            r"\\.\pipe\imcodes-remote-desktop-abc"
+        );
+
+        let mut core = RemoteDesktopWorkerCore::new(
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let now = Instant::now();
+        let prep = sample_prepare("sess_1", "control", 1);
+        let rewritten = core.track_command(&prep, 10, Some(4242), now).unwrap();
+        assert_eq!(rewritten["daemonGeneration"], 1);
+        assert!(core.has_active_sessions());
+
+        // Lease with wrong capability is rejected
+        let bad_lease = json!({
+            "type": "remote_desktop.lease",
+            "requestId": "req_2",
+            "sessionId": "sess_1",
+            "capability": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "leaseExpiresAt": 9_999_999_999_999u64,
+            "daemonGeneration": 99,
+            "mode": "control",
+            "inputEpoch": 1
+        });
+        assert_eq!(
+            core.track_command(&bad_lease, 10, Some(4242), now).unwrap_err(),
+            "capability_mismatch"
+        );
+
+        // Spoofed worker answer for wrong capability is ignored
+        let spoof_answer = json!({
+            "type": "remote_desktop.answer",
+            "requestId": "req_1",
+            "sessionId": "sess_1",
+            "capability": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "sdp": "v=0"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&spoof_answer, Some(&nonce)),
+            WorkerInboundOutcome::Ignore
+        ));
+
+        // Watchdog expires cleanly after prepare_ready_timeout
+        let expired = core.collect_expired_watchdogs(now + Duration::from_millis(60));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert!(!core.has_active_sessions());
+
+        // Crash event validates nonce before propagating
+        let crash_line = json!({
+            "type": REMOTE_DESKTOP_WORKER_CRASH_TYPE,
+            "ipcVersion": 1,
+            "nonce": nonce,
+            "pid": 4242,
+            "exceptionCode": 3221225477u64,
+            "module": "worker.exe",
+            "moduleOffset": 4096
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&crash_line, Some(&nonce)),
+            WorkerInboundOutcome::Crash(c) if c.pid == 4242 && c.module == "worker.exe"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_raw_and_macos_envelope_roundtrip_and_symlink_safety() {
+        use std::os::unix::fs::symlink;
+
+        let short_base = PathBuf::from(format!("/tmp/rd_ipc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&short_base);
+        fs::create_dir_all(&short_base).unwrap();
+
+        // Symlinked dir refused
+        let link_dir = short_base.join("symlink_dir");
+        symlink(&short_base, &link_dir).unwrap();
+        assert!(create_secure_uds_listener(&link_dir, "a.sock").is_err());
+
+        // Raw UDS JSONL handshake
+        let raw_dir = short_base.join("raw");
+        let (raw_sock, raw_listener) = create_secure_uds_listener(&raw_dir, "raw.sock").unwrap();
+        let nonce = generate_nonce_b64url();
+        let nonce_client = nonce.clone();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        let srv_task = tokio::spawn(async move {
+            accept_uds_worker(
+                raw_listener,
+                IpcMode::RawWorkerJsonl {
+                    expected_nonce: nonce,
+                },
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                ev_tx,
+            )
+            .await
+        });
+
+        let mut client = tokio::net::UnixStream::connect(&raw_sock).await.unwrap();
+        let hello = frame_jsonl(
+            &json!({
+                "type": REMOTE_DESKTOP_WORKER_HELLO_TYPE,
+                "ipcVersion": 1,
+                "nonce": nonce_client,
+                "pid": 12345
+            }),
+            REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+        )
+        .unwrap();
+        client.write_all(&hello).await.unwrap();
+        client.flush().await.unwrap();
+
+        let handle = srv_task.await.unwrap().unwrap();
+        assert_eq!(handle.worker_pid, Some(12345));
+        handle.send(sample_prepare("s_raw", "view", 0)).unwrap();
+
+        let (cread, mut cwrite) = client.into_split();
+        let mut creader = BufReader::new(cread);
+        let got_cmd = read_bounded_jsonl_line(&mut creader, REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed_cmd: Value = serde_json::from_str(&got_cmd).unwrap();
+        assert_eq!(parsed_cmd["type"], "remote_desktop.prepare");
+
+        cwrite
+            .write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": "remote_desktop.answer",
+                        "requestId": "req_1",
+                        "sessionId": "s_raw",
+                        "capability": sample_capability(),
+                        "sdp": "v=0"
+                    }),
+                    REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        match ev_rx.recv().await.unwrap() {
+            WorkerEvent::Line(line) => {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["type"], "remote_desktop.answer");
+            }
+            WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
+        }
+
+        // macOS envelope UDS mode
+        let mac_dir = short_base.join("mac");
+        let (mac_sock, mac_listener) = create_secure_uds_listener(&mac_dir, "mac.sock").unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let (mac_ev_tx, mut mac_ev_rx) = mpsc::unbounded_channel();
+        let mac_srv = tokio::spawn(async move {
+            accept_uds_worker(
+                mac_listener,
+                IpcMode::MacosEnvelope {
+                    uid,
+                    expected_generation: Some(7),
+                },
+                2,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                mac_ev_tx,
+            )
+            .await
+        });
+
+        let mclient = tokio::net::UnixStream::connect(&mac_sock).await.unwrap();
+        let (mread, mut mwrite) = mclient.into_split();
+        let mut mreader = BufReader::new(mread);
+        let chal = generate_nonce_b64url();
+        mwrite
+            .write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": MACOS_IPC_MSG_HELLO,
+                        "ipcVersion": 1,
+                        "workerGeneration": 7,
+                        "challenge": chal
+                    }),
+                    MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let auth_line = read_bounded_jsonl_line(&mut mreader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let auth_val: Value = serde_json::from_str(&auth_line).unwrap();
+        assert_eq!(auth_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
+        assert_eq!(auth_val["launchChallenge"], chal);
+
+        let mac_handle = mac_srv.await.unwrap().unwrap();
+        mac_handle.send(sample_prepare("s_mac", "view", 0)).unwrap();
+        let host_cmd_line =
+            read_bounded_jsonl_line(&mut mreader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        let host_cmd_val: Value = serde_json::from_str(&host_cmd_line).unwrap();
+        assert_eq!(host_cmd_val["type"], MACOS_IPC_MSG_HOST_COMMAND);
+        assert_eq!(host_cmd_val["workerGeneration"], 7);
+        assert_eq!(host_cmd_val["command"]["sessionId"], "s_mac");
+
+        // Privacy proxy request answered cleanly without hanging
+        mwrite
+            .write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": MACOS_IPC_MSG_PRIVACY_REQUEST,
+                        "ipcVersion": 1,
+                        "workerGeneration": 7,
+                        "requestId": 11,
+                        "shield": true
+                    }),
+                    MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let priv_line =
+            read_bounded_jsonl_line(&mut mreader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        let priv_val: Value = serde_json::from_str(&priv_line).unwrap();
+        assert_eq!(priv_val["type"], MACOS_IPC_MSG_PRIVACY_REPLY);
+        assert_eq!(priv_val["shielded"], true);
+
+        // Unwrapped worker_message
+        mwrite
+            .write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": MACOS_IPC_MSG_WORKER_MESSAGE,
+                        "ipcVersion": 1,
+                        "workerGeneration": 7,
+                        "message": {
+                            "type": "remote_desktop.answer",
+                            "requestId": "req_1",
+                            "sessionId": "s_mac",
+                            "capability": sample_capability(),
+                            "sdp": "v=0"
+                        }
+                    }),
+                    MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        match mac_ev_rx.recv().await.unwrap() {
+            WorkerEvent::Line(txt) => {
+                let inner: Value = serde_json::from_str(&txt).unwrap();
+                assert_eq!(inner["sessionId"], "s_mac");
+            }
+            other => panic!("unexpected event: {:?}", matches!(other, WorkerEvent::Line(_))),
+        }
+
+        let _ = fs::remove_dir_all(&short_base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_stdio_worker_streams_jsonl_and_kills_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rd_stdio_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-linux-worker.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nread line\nprintf '{\"type\":\"remote_desktop.answer\",\"requestId\":\"req_1\",\"sessionId\":\"s1\",\"capability\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sdp\":\"v=0\"}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = spawn_linux_stdio_worker(&script, 1, ev_tx).await.unwrap();
+        handle.send(sample_prepare("s1", "view", 0)).unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            WorkerEvent::Line(line) => {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["type"], "remote_desktop.answer");
+            }
+            WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

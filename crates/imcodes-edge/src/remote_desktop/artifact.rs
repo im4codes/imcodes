@@ -1,0 +1,1913 @@
+use crate::config::{now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE};
+use crate::enrollment::{
+    atomic_write_bytes, normalize_server_origin, sha256_hex, ControlledNodeCredential,
+};
+use crate::remote_desktop::{
+    has_symlink_component_from, is_symlink_path, is_valid_sha256_lower,
+    CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY, REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING,
+    REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY, REMOTE_DESKTOP_ADAPTER_INPUT,
+    REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT, REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE,
+    REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN, REMOTE_DESKTOP_CAPABILITY,
+    REMOTE_DESKTOP_CAPTURE_LINUX_X11, REMOTE_DESKTOP_CAPTURE_MAC_SCK,
+    REMOTE_DESKTOP_ENCODER_H264, REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY,
+    REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_LINUX_PLATFORM_DIR,
+    REMOTE_DESKTOP_LINUX_WORKER_FILENAME, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
+    REMOTE_DESKTOP_PLATFORM_LINUX, REMOTE_DESKTOP_PLATFORM_MAC,
+    REMOTE_DESKTOP_PROTOCOL_VERSION, REMOTE_DESKTOP_SESSION_CAPABILITY,
+    REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+    REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME, REMOTE_DESKTOP_WIN_WORKER_FILENAME,
+    REMOTE_DESKTOP_WORKER_IPC_VERSION, REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
+    REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
+};
+use crate::upgrade::{verify_windows_authenticode_trust, verify_windows_pe_has_pkcs_signature};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::time::Duration;
+use uuid::Uuid;
+
+pub const REMOTE_DESKTOP_MACOS_TEAM_ID: &str = "M675E26Q67";
+pub const LIBWEBRTC_REVISION: &str = "f20ebb8adbf4fa781830e4384c61f732bd28a217";
+pub const DEPOT_TOOLS_REVISION: &str = "a1bda5b6167435ad0666191f0353f242104f5845";
+
+pub const REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME: &str = "imcodes-remote-desktop.manifest.json";
+pub const REMOTE_DESKTOP_MACOS_WORKER_FILENAME: &str = "imcodes-remote-desktop-worker";
+pub const REMOTE_DESKTOP_MACOS_LAUNCH_AGENT_FILENAME: &str =
+    "imcodes-remote-desktop-launch-agent";
+pub const REMOTE_DESKTOP_MACOS_DISCLOSURE_FILENAME: &str = "imcodes-remote-desktop-disclosure";
+pub const REMOTE_DESKTOP_MACOS_VIRTUAL_DISPLAY_HELPER_FILENAME: &str =
+    "imcodes-virtual-display-helper";
+
+pub const REMOTE_DESKTOP_MACOS_COMPONENT_SET_ARCHIVE_MAGIC: &[u8; 24] =
+    b"IMCODES-MACOS-RD-SET-V1\n";
+pub const REMOTE_DESKTOP_MACOS_COMPONENT_SET_PREFIX_BYTES: usize = 28;
+pub const REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES: usize = 64 * 1024;
+pub const MACOS_LIMIT_WORKER: usize = 512 * 1024 * 1024;
+pub const MACOS_LIMIT_AUX: usize = 128 * 1024 * 1024;
+pub const REMOTE_DESKTOP_MACOS_COMPONENT_SET_MAX_BYTES: usize =
+    REMOTE_DESKTOP_MACOS_COMPONENT_SET_PREFIX_BYTES
+        + REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES
+        + MACOS_LIMIT_WORKER
+        + MACOS_LIMIT_AUX * 3;
+
+pub const ASSET_REMOTE_DESKTOP_WORKER: &str = "remote-desktop-worker";
+pub const ASSET_REMOTE_DESKTOP_WORKER_MANIFEST: &str = "remote-desktop-worker-manifest";
+pub const ASSET_REMOTE_DESKTOP_VIRTUAL_DISPLAY: &str = "remote-desktop-virtual-display";
+pub const ASSET_REMOTE_DESKTOP_MACOS_COMPONENT_SET: &str =
+    "remote-desktop-macos-component-set";
+
+pub const REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES: &[&str] = &[
+    "imcodes-virtual-display.dll",
+    "imcodes-virtual-display.inf",
+    "imcodes-virtual-display.cat",
+    "LICENSE.microsoft.txt",
+    "THIRD_PARTY_NOTICES.webrtc.md",
+];
+
+pub fn compiled_windows_signer_pin() -> Option<&'static str> {
+    option_env!("IMCODES_WINDOWS_RELEASE_SIGNER_SHA256").filter(|s| !s.trim().is_empty())
+}
+
+pub fn code_requirement_literal(value: &str) -> String {
+    let mut chars = value.chars();
+    let is_bare = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => chars.all(|ch| ch.is_ascii_alphanumeric()),
+        _ => false,
+    };
+    if is_bare {
+        value.to_string()
+    } else {
+        format!("\"{value}\"")
+    }
+}
+
+pub fn apple_designated_requirement(bundle_id: &str, team_id: &str) -> String {
+    format!(
+        "identifier {} and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = {}",
+        code_requirement_literal(bundle_id),
+        code_requirement_literal(team_id),
+    )
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosComponentDescriptor {
+    pub file_name: String,
+    pub size: usize,
+    pub sha256: String,
+    pub notarization: Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosComponentsMap {
+    pub worker: MacosComponentDescriptor,
+    pub launch_agent: MacosComponentDescriptor,
+    pub disclosure: MacosComponentDescriptor,
+    pub virtual_display_helper: MacosComponentDescriptor,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosBundleIdentity {
+    pub bundle_identifier: String,
+    pub designated_requirement: String,
+    pub hardened_runtime: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosBundlesMap {
+    pub worker: MacosBundleIdentity,
+    pub launch_agent: MacosBundleIdentity,
+    pub disclosure: MacosBundleIdentity,
+    pub virtual_display_helper: MacosBundleIdentity,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosCodeSignature {
+    pub team_id: String,
+    pub bundles: MacosBundlesMap,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosWorkerManifest {
+    pub manifest_version: u64,
+    pub artifact_kind: String,
+    pub worker_version: String,
+    pub protocol_version: u64,
+    pub ipc_version: u64,
+    pub os: String,
+    pub arch: String,
+    pub components: MacosComponentsMap,
+    pub libwebrtc_revision: String,
+    pub minimum_os_version: String,
+    pub code_signature: MacosCodeSignature,
+    pub toolchain: Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsVirtualDisplayRef {
+    pub archive_file_name: String,
+    pub package_manifest_file_name: String,
+    pub size: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsToolchainRef {
+    pub msvc: String,
+    pub windows_sdk: String,
+    pub cmake: String,
+    pub ninja: String,
+    pub depot_tools: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsWorkerManifest {
+    pub manifest_version: u64,
+    pub worker_version: String,
+    pub protocol_version: u64,
+    pub ipc_version: u64,
+    pub os: String,
+    pub arch: String,
+    pub file_name: String,
+    pub size: usize,
+    pub sha256: String,
+    pub authenticode_signer_sha256: String,
+    pub libwebrtc_revision: String,
+    pub virtual_display: WindowsVirtualDisplayRef,
+    pub toolchain: WindowsToolchainRef,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsVirtualDisplayFileEntry {
+    pub name: String,
+    pub size: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsVirtualDisplayPackageManifest {
+    pub manifest_version: u64,
+    pub hardware_id: String,
+    pub dll_signer_sha256: String,
+    pub catalog_signer_sha256: String,
+    pub files: Vec<WindowsVirtualDisplayFileEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxWorkerArtifactEntry {
+    pub file_name: String,
+    pub os: String,
+    pub arch: String,
+    pub size: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxWorkerBuildInfo {
+    pub source: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxWorkerManifest {
+    pub schema_version: u64,
+    pub artifact: LinuxWorkerArtifactEntry,
+    pub build: LinuxWorkerBuildInfo,
+}
+
+fn validate_notarization(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.get("status").and_then(|s| s.as_str()) != Some("accepted") {
+        return false;
+    }
+    if obj
+        .get("submissionId")
+        .and_then(|s| s.as_str())
+        .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return false;
+    }
+    if obj
+        .get("ticketSha256")
+        .and_then(|s| s.as_str())
+        .is_none_or(|h| !is_valid_sha256_lower(h))
+    {
+        return false;
+    }
+    match (
+        obj.get("stapled").and_then(|b| b.as_bool()),
+        obj.get("stapleValidated").and_then(|b| b.as_bool()),
+    ) {
+        (Some(true), Some(true)) => obj.len() == 5,
+        (Some(false), Some(false)) => {
+            obj.len() == 6
+                && obj.get("unstapledReason").and_then(|r| r.as_str())
+                    == Some("artifact_format_cannot_carry_a_ticket")
+        }
+        _ => false,
+    }
+}
+
+fn validate_version_token(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.as_bytes()[0].is_ascii_alphanumeric()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn parse_and_validate_macos_manifest(
+    json_bytes: &[u8],
+    expected_arch: Option<&str>,
+) -> Result<MacosWorkerManifest, String> {
+    let manifest: MacosWorkerManifest = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("macos_manifest_parse:{e}"))?;
+    if manifest.manifest_version != 4 {
+        return Err("macos_manifest_bad_version".to_string());
+    }
+    if manifest.artifact_kind != "macos-component-set" {
+        return Err("macos_manifest_bad_kind".to_string());
+    }
+    if !validate_version_token(&manifest.worker_version) {
+        return Err("macos_manifest_bad_worker_version".to_string());
+    }
+    if manifest.protocol_version != REMOTE_DESKTOP_PROTOCOL_VERSION {
+        return Err("macos_manifest_bad_protocol_version".to_string());
+    }
+    if manifest.ipc_version != REMOTE_DESKTOP_WORKER_IPC_VERSION {
+        return Err("macos_manifest_bad_ipc_version".to_string());
+    }
+    if manifest.os != "darwin" {
+        return Err("macos_manifest_bad_os".to_string());
+    }
+    if manifest.arch != "arm64" && manifest.arch != "x64" {
+        return Err("macos_manifest_bad_arch".to_string());
+    }
+    if let Some(exp) = expected_arch {
+        if manifest.arch != exp {
+            return Err("macos_manifest_arch_mismatch".to_string());
+        }
+    }
+    if manifest.libwebrtc_revision != LIBWEBRTC_REVISION {
+        return Err("macos_manifest_libwebrtc_mismatch".to_string());
+    }
+    if manifest.code_signature.team_id != REMOTE_DESKTOP_MACOS_TEAM_ID {
+        return Err("macos_manifest_team_id_mismatch".to_string());
+    }
+
+    let checks = [
+        (
+            &manifest.components.worker,
+            &manifest.code_signature.bundles.worker,
+            REMOTE_DESKTOP_MACOS_WORKER_FILENAME,
+            MACOS_LIMIT_WORKER,
+        ),
+        (
+            &manifest.components.launch_agent,
+            &manifest.code_signature.bundles.launch_agent,
+            REMOTE_DESKTOP_MACOS_LAUNCH_AGENT_FILENAME,
+            MACOS_LIMIT_AUX,
+        ),
+        (
+            &manifest.components.disclosure,
+            &manifest.code_signature.bundles.disclosure,
+            REMOTE_DESKTOP_MACOS_DISCLOSURE_FILENAME,
+            MACOS_LIMIT_AUX,
+        ),
+        (
+            &manifest.components.virtual_display_helper,
+            &manifest.code_signature.bundles.virtual_display_helper,
+            REMOTE_DESKTOP_MACOS_VIRTUAL_DISPLAY_HELPER_FILENAME,
+            MACOS_LIMIT_AUX,
+        ),
+    ];
+
+    let mut seen_bundles = HashSet::new();
+    for (comp, ident, expected_file, max_sz) in checks {
+        if comp.file_name != expected_file
+            || comp.size == 0
+            || comp.size > max_sz
+            || !is_valid_sha256_lower(&comp.sha256)
+            || !validate_notarization(&comp.notarization)
+        {
+            return Err(format!("macos_manifest_bad_component:{expected_file}"));
+        }
+        if !ident.hardened_runtime
+            || ident.bundle_identifier.is_empty()
+            || !seen_bundles.insert(ident.bundle_identifier.clone())
+        {
+            return Err(format!("macos_manifest_bad_bundle:{expected_file}"));
+        }
+        let expected_req =
+            apple_designated_requirement(&ident.bundle_identifier, &manifest.code_signature.team_id);
+        if ident.designated_requirement != expected_req {
+            return Err(format!("macos_manifest_designated_req_mismatch:{expected_file}"));
+        }
+    }
+
+    Ok(manifest)
+}
+
+pub trait MacosCodeSignVerifier: Send + Sync {
+    fn verify_component(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String>;
+}
+
+pub struct RealMacosCodeSignVerifier;
+
+impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
+    fn verify_component(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let verify_out = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("codesign_verify_exec:{e}"))?;
+            if !verify_out.status.success() {
+                return Err("codesign_verify_failed".to_string());
+            }
+
+            let req_out = std::process::Command::new("/usr/bin/codesign")
+                .args(["-d", "-r-"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("codesign_req_exec:{e}"))?;
+            if !req_out.status.success() {
+                return Err("codesign_req_failed".to_string());
+            }
+            let req_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&req_out.stdout),
+                String::from_utf8_lossy(&req_out.stderr)
+            );
+            if !req_text.contains(expected_designated_requirement) {
+                return Err("codesign_designated_requirement_mismatch".to_string());
+            }
+
+            let dv_out = std::process::Command::new("/usr/bin/codesign")
+                .args(["-dvv"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("codesign_dv_exec:{e}"))?;
+            if !dv_out.status.success() {
+                return Err("codesign_dv_failed".to_string());
+            }
+            let dv_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&dv_out.stdout),
+                String::from_utf8_lossy(&dv_out.stderr)
+            );
+            let expected_team_line = format!("TeamIdentifier={expected_team_id}");
+            if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
+                return Err("codesign_team_id_mismatch".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (path, expected_team_id, expected_designated_requirement);
+            Err("macos_codesign_requires_macos".to_string())
+        }
+    }
+}
+
+pub fn parse_and_extract_macos_component_set(
+    archive_bytes: &[u8],
+    expected_arch: Option<&str>,
+    dest_dir: &Path,
+    verifier: &dyn MacosCodeSignVerifier,
+) -> Result<(MacosWorkerManifest, String), String> {
+    if archive_bytes.len() < REMOTE_DESKTOP_MACOS_COMPONENT_SET_PREFIX_BYTES
+        || archive_bytes.len() > REMOTE_DESKTOP_MACOS_COMPONENT_SET_MAX_BYTES
+    {
+        return Err("macos_component_set_bad_size".to_string());
+    }
+    if &archive_bytes[..24] != REMOTE_DESKTOP_MACOS_COMPONENT_SET_ARCHIVE_MAGIC {
+        return Err("macos_component_set_bad_magic".to_string());
+    }
+    let manifest_size = u32::from_be_bytes(archive_bytes[24..28].try_into().unwrap()) as usize;
+    if manifest_size == 0 || manifest_size > REMOTE_DESKTOP_MACOS_COMPONENT_SET_MANIFEST_MAX_BYTES {
+        return Err("macos_component_set_bad_manifest_size".to_string());
+    }
+    let manifest_end = 28usize
+        .checked_add(manifest_size)
+        .ok_or("macos_component_set_overflow")?;
+    if archive_bytes.len() < manifest_end {
+        return Err("macos_component_set_truncated_manifest".to_string());
+    }
+    let manifest_bytes = &archive_bytes[28..manifest_end];
+    let manifest = parse_and_validate_macos_manifest(manifest_bytes, expected_arch)?;
+
+    let ordered = [
+        (
+            &manifest.components.worker,
+            &manifest.code_signature.bundles.worker,
+        ),
+        (
+            &manifest.components.launch_agent,
+            &manifest.code_signature.bundles.launch_agent,
+        ),
+        (
+            &manifest.components.disclosure,
+            &manifest.code_signature.bundles.disclosure,
+        ),
+        (
+            &manifest.components.virtual_display_helper,
+            &manifest.code_signature.bundles.virtual_display_helper,
+        ),
+    ];
+
+    let total_components: usize = ordered.iter().map(|(c, _)| c.size).sum();
+    let expected_total = manifest_end
+        .checked_add(total_components)
+        .ok_or("macos_component_set_total_overflow")?;
+    if expected_total != archive_bytes.len() {
+        return Err("macos_component_set_length_mismatch".to_string());
+    }
+
+    if is_symlink_path(dest_dir) {
+        return Err("macos_dest_dir_symlink_refused".to_string());
+    }
+    if let Some(parent) = dest_dir.parent() {
+        if has_symlink_component_from(parent, dest_dir) {
+            return Err("macos_dest_parent_symlink_refused".to_string());
+        }
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| format!("macos_mkdir:{e}"))?;
+    if is_symlink_path(dest_dir) {
+        return Err("macos_dest_dir_symlink_refused".to_string());
+    }
+
+    let mut offset = manifest_end;
+    for (comp, ident) in ordered {
+        let end = offset + comp.size;
+        let slice = &archive_bytes[offset..end];
+        let digest = sha256_hex(slice);
+        if digest != comp.sha256 {
+            return Err(format!("macos_component_sha256_mismatch:{}", comp.file_name));
+        }
+        let target_path = dest_dir.join(&comp.file_name);
+        if is_symlink_path(&target_path) {
+            return Err(format!("macos_component_symlink_refused:{}", comp.file_name));
+        }
+        atomic_write_bytes(&target_path, slice, true)?;
+        verifier.verify_component(
+            &target_path,
+            &manifest.code_signature.team_id,
+            &ident.designated_requirement,
+        )?;
+        offset = end;
+    }
+
+    let manifest_path = dest_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
+    if is_symlink_path(&manifest_path) {
+        return Err("macos_manifest_symlink_refused".to_string());
+    }
+    atomic_write_bytes(&manifest_path, manifest_bytes, false)?;
+    let set_sha = sha256_hex(archive_bytes);
+    Ok((manifest, set_sha))
+}
+
+pub fn parse_and_validate_windows_manifest(json_bytes: &[u8]) -> Result<WindowsWorkerManifest, String> {
+    let manifest: WindowsWorkerManifest = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("windows_manifest_parse:{e}"))?;
+    if manifest.manifest_version != 2 {
+        return Err("windows_manifest_bad_version".to_string());
+    }
+    if !validate_version_token(&manifest.worker_version) {
+        return Err("windows_manifest_bad_worker_version".to_string());
+    }
+    if manifest.protocol_version != REMOTE_DESKTOP_PROTOCOL_VERSION
+        || manifest.ipc_version != REMOTE_DESKTOP_WORKER_IPC_VERSION
+        || manifest.os != "win32"
+        || manifest.arch != "x64"
+        || manifest.file_name != REMOTE_DESKTOP_WIN_WORKER_FILENAME
+        || manifest.size == 0
+        || !is_valid_sha256_lower(&manifest.sha256)
+        || !is_valid_sha256_lower(&manifest.authenticode_signer_sha256)
+        || manifest.libwebrtc_revision != LIBWEBRTC_REVISION
+        || manifest.toolchain.depot_tools != DEPOT_TOOLS_REVISION
+        || manifest.virtual_display.archive_file_name != REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME
+        || manifest.virtual_display.package_manifest_file_name
+            != REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME
+        || manifest.virtual_display.size == 0
+        || !is_valid_sha256_lower(&manifest.virtual_display.sha256)
+    {
+        return Err("windows_manifest_field_mismatch".to_string());
+    }
+    if let Some(pin) = compiled_windows_signer_pin() {
+        if !manifest.authenticode_signer_sha256.eq_ignore_ascii_case(pin) {
+            return Err("windows_manifest_signer_pin_mismatch".to_string());
+        }
+    }
+    Ok(manifest)
+}
+
+pub fn parse_and_validate_linux_manifest(json_bytes: &[u8]) -> Result<LinuxWorkerManifest, String> {
+    let manifest: LinuxWorkerManifest = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("linux_manifest_parse:{e}"))?;
+    if manifest.schema_version != 1
+        || manifest.artifact.file_name != REMOTE_DESKTOP_LINUX_WORKER_FILENAME
+        || manifest.artifact.os != "linux"
+        || manifest.artifact.arch != "x64"
+        || manifest.artifact.size == 0
+        || !is_valid_sha256_lower(&manifest.artifact.sha256)
+        || !validate_version_token(&manifest.build.version)
+        || manifest.build.source.is_empty()
+    {
+        return Err("linux_manifest_invalid".to_string());
+    }
+    Ok(manifest)
+}
+
+pub trait WindowsAuthenticodeVerifier: Send + Sync {
+    fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String>;
+}
+
+pub struct RealWindowsAuthenticodeVerifier;
+
+impl WindowsAuthenticodeVerifier for RealWindowsAuthenticodeVerifier {
+    fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
+        let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "exe" || ext == "dll" {
+            verify_windows_pe_has_pkcs_signature(&bytes)?;
+        }
+        verify_windows_authenticode_trust(path, expected_signer_sha256)
+    }
+}
+
+pub fn validate_windows_worker_dir(
+    worker_dir: &Path,
+    verifier: &dyn WindowsAuthenticodeVerifier,
+) -> Result<WindowsWorkerManifest, String> {
+    if is_symlink_path(worker_dir) {
+        return Err("windows_worker_dir_symlink_refused".to_string());
+    }
+    let exe_path = worker_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+    let manifest_path = worker_dir.join(format!(
+        "{REMOTE_DESKTOP_WIN_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+    ));
+    let vd_zip_path = worker_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
+    let vd_dir = worker_dir.join("virtual-display");
+    let vd_manifest_path = vd_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME);
+
+    for p in [&exe_path, &manifest_path, &vd_zip_path, &vd_dir, &vd_manifest_path] {
+        if is_symlink_path(p) {
+            return Err("windows_worker_symlink_refused".to_string());
+        }
+    }
+
+    let manifest_bytes = fs::read(&manifest_path).map_err(|e| format!("win_manifest_read:{e}"))?;
+    let manifest = parse_and_validate_windows_manifest(&manifest_bytes)?;
+    let exe_bytes = fs::read(&exe_path).map_err(|e| format!("win_exe_read:{e}"))?;
+    if exe_bytes.len() != manifest.size || sha256_hex(&exe_bytes) != manifest.sha256 {
+        return Err("windows_worker_sha256_mismatch".to_string());
+    }
+    verifier.verify(&exe_path, &manifest.authenticode_signer_sha256)?;
+
+    let vd_zip_bytes = fs::read(&vd_zip_path).map_err(|e| format!("win_vd_zip_read:{e}"))?;
+    if vd_zip_bytes.len() != manifest.virtual_display.size
+        || sha256_hex(&vd_zip_bytes) != manifest.virtual_display.sha256
+    {
+        return Err("windows_vd_zip_mismatch".to_string());
+    }
+
+    let vd_manifest_bytes =
+        fs::read(&vd_manifest_path).map_err(|e| format!("win_vd_manifest_read:{e}"))?;
+    let vd_manifest: WindowsVirtualDisplayPackageManifest = serde_json::from_slice(&vd_manifest_bytes)
+        .map_err(|e| format!("win_vd_manifest_parse:{e}"))?;
+    if vd_manifest.manifest_version != 1
+        || vd_manifest.hardware_id != "ImcodesVirtualDisplay"
+        || vd_manifest.dll_signer_sha256 != manifest.authenticode_signer_sha256
+        || vd_manifest.catalog_signer_sha256 != manifest.authenticode_signer_sha256
+        || vd_manifest.files.len() != REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES.len()
+    {
+        return Err("windows_vd_manifest_mismatch".to_string());
+    }
+    let expected_names: HashSet<&str> = REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES.iter().copied().collect();
+    let mut seen_names = HashSet::new();
+    for entry in &vd_manifest.files {
+        if !expected_names.contains(entry.name.as_str()) || !seen_names.insert(entry.name.as_str())
+        {
+            return Err("windows_vd_unexpected_file".to_string());
+        }
+        let fp = vd_dir.join(&entry.name);
+        if is_symlink_path(&fp) {
+            return Err("windows_vd_file_symlink_refused".to_string());
+        }
+        let fbytes = fs::read(&fp).map_err(|e| format!("win_vd_file_read:{e}"))?;
+        if fbytes.len() != entry.size || sha256_hex(&fbytes) != entry.sha256 {
+            return Err(format!("windows_vd_file_sha256_mismatch:{}", entry.name));
+        }
+    }
+    verifier.verify(
+        &vd_dir.join("imcodes-virtual-display.dll"),
+        &manifest.authenticode_signer_sha256,
+    )?;
+    verifier.verify(
+        &vd_dir.join("imcodes-virtual-display.cat"),
+        &manifest.authenticode_signer_sha256,
+    )?;
+    Ok(manifest)
+}
+
+pub fn build_rd_artifact_url(
+    server_url: &str,
+    server_id: &str,
+    os: &str,
+    arch: &str,
+    asset: &str,
+) -> Result<String, String> {
+    let origin = normalize_server_origin(server_url)?;
+    let mut parsed = url::Url::parse(&origin).map_err(|e| format!("invalid_url:{e}"))?;
+    parsed.set_path("/api/enroll/v2/node-artifact");
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .append_pair("serverId", server_id)
+        .append_pair("os", os)
+        .append_pair("arch", arch)
+        .append_pair("abiProfile", ABI_PROFILE_EDGE)
+        .append_pair("asset", asset);
+    Ok(parsed.to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedRdArtifact {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub version: Option<String>,
+}
+
+pub async fn download_rd_artifact(
+    client: &reqwest::Client,
+    cred: &ControlledNodeCredential,
+    os: &str,
+    arch: &str,
+    asset: &str,
+    expected_file_name: Option<&str>,
+) -> Result<DownloadedRdArtifact, String> {
+    let url = build_rd_artifact_url(&cred.server_url, &cred.server_id, os, arch, asset)?;
+    let resp = client
+        .get(&url)
+        .bearer_auth(&cred.token)
+        .header(
+            "x-imcodes-remote-desktop-protocol-version",
+            REMOTE_DESKTOP_PROTOCOL_VERSION.to_string(),
+        )
+        .header("x-imcodes-node-runtime-arch", runtime_arch())
+        .send()
+        .await
+        .map_err(|e| format!("download_failed:{e}"))?;
+
+    let status = resp.status();
+    if status.as_u16() == 404 || status.as_u16() == 503 {
+        return Err(format!("not_available:http_{}", status.as_u16()));
+    }
+    if !status.is_success() && !status.is_redirection() {
+        return Err(format!("download_failed:http_{}", status.as_u16()));
+    }
+
+    let hdrs = resp.headers().clone();
+    if let Some(abi) = hdrs
+        .get("x-imcodes-node-artifact-abi-profile")
+        .and_then(|v| v.to_str().ok())
+    {
+        if abi.trim() != ABI_PROFILE_EDGE {
+            return Err(format!("verification_failed:abi_profile:{abi}"));
+        }
+    }
+    let expected_sha = hdrs
+        .get("x-imcodes-node-artifact-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_lower(s))
+        .ok_or_else(|| "verification_failed:missing_sha256_header".to_string())?;
+    let expected_size = hdrs
+        .get("x-imcodes-node-artifact-size-bytes")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    if let Some(exp_name) = expected_file_name {
+        if let Some(hdr_name) = hdrs
+            .get("x-imcodes-node-artifact-filename")
+            .and_then(|v| v.to_str().ok())
+        {
+            let base = Path::new(hdr_name.trim())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if base != exp_name {
+                return Err(format!("verification_failed:filename_mismatch:{base}"));
+            }
+        }
+    }
+    let version = hdrs
+        .get("x-imcodes-node-artifact-version")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let bytes = if status.is_redirection() {
+        let loc = hdrs
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "download_failed:missing_redirect_location".to_string())?;
+        let parsed =
+            url::Url::parse(loc).map_err(|_| "download_failed:invalid_redirect".to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("verification_failed:insecure_redirect".to_string());
+        }
+        let redir_resp = client
+            .get(loc)
+            .send()
+            .await
+            .map_err(|e| format!("download_failed:redirect:{e}"))?;
+        if !redir_resp.status().is_success() {
+            return Err(format!("download_failed:redirect_http_{}", redir_resp.status().as_u16()));
+        }
+        redir_resp
+            .bytes()
+            .await
+            .map_err(|e| format!("download_failed:redirect_read:{e}"))?
+            .to_vec()
+    } else {
+        resp.bytes()
+            .await
+            .map_err(|e| format!("download_failed:read:{e}"))?
+            .to_vec()
+    };
+
+    if let Some(sz) = expected_size {
+        if sz != bytes.len() {
+            return Err("verification_failed:size_mismatch".to_string());
+        }
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_sha {
+        return Err("verification_failed:sha256_mismatch".to_string());
+    }
+
+    Ok(DownloadedRdArtifact {
+        bytes,
+        sha256: actual_sha,
+        version,
+    })
+}
+
+pub struct InstalledWorkerState {
+    pub executable_path: Option<PathBuf>,
+    pub installed_version: Option<String>,
+    #[allow(dead_code)]
+    pub artifact_sha256: Option<String>,
+    pub capabilities: Vec<String>,
+    pub installable: bool,
+}
+
+pub fn discover_installed_worker_state(
+    state_dir: &Path,
+    feature_enabled: bool,
+    override_exe: Option<&Path>,
+) -> InstalledWorkerState {
+    if !feature_enabled {
+        return InstalledWorkerState {
+            executable_path: None,
+            installed_version: None,
+            artifact_sha256: None,
+            capabilities: Vec::new(),
+            installable: false,
+        };
+    }
+
+    let os = runtime_os();
+    let arch = runtime_arch();
+    match os {
+        "win" if arch == "x64" => {
+            if let Some(ov) = override_exe {
+                if let Some(dir) = ov.parent() {
+                    if let Ok(m) = validate_windows_worker_dir(dir, &RealWindowsAuthenticodeVerifier)
+                    {
+                        return InstalledWorkerState {
+                            executable_path: Some(ov.to_path_buf()),
+                            installed_version: Some(m.worker_version),
+                            artifact_sha256: Some(m.sha256),
+                            capabilities: windows_verified_capabilities(),
+                            installable: false,
+                        };
+                    }
+                }
+            }
+            let dir = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join("win32-x64");
+            if let Ok(m) = validate_windows_worker_dir(&dir, &RealWindowsAuthenticodeVerifier) {
+                return InstalledWorkerState {
+                    executable_path: Some(dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME)),
+                    installed_version: Some(m.worker_version),
+                    artifact_sha256: Some(m.sha256),
+                    capabilities: windows_verified_capabilities(),
+                    installable: false,
+                };
+            }
+            InstalledWorkerState {
+                executable_path: None,
+                installed_version: None,
+                artifact_sha256: None,
+                capabilities: vec![REMOTE_DESKTOP_INSTALLABLE_CAPABILITY.to_string()],
+                installable: true,
+            }
+        }
+        "mac" if arch == "arm64" || arch == "x64" => {
+            if let Some(ov) = override_exe {
+                if ov.is_file() && !is_symlink_path(ov) {
+                    return InstalledWorkerState {
+                        executable_path: Some(ov.to_path_buf()),
+                        installed_version: None,
+                        artifact_sha256: None,
+                        capabilities: macos_verified_capabilities(),
+                        installable: false,
+                    };
+                }
+            }
+            let store_root = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join(format!("darwin-{arch}"));
+            let current_sel = store_root.join("current");
+            if !is_symlink_path(&current_sel) {
+                if let Ok(rel_name) = fs::read_to_string(&current_sel) {
+                    let rel_name = rel_name.trim();
+                    let rel_dir = store_root.join("releases").join(rel_name);
+                    let m_path = rel_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
+                    if !has_symlink_component_from(&store_root, &m_path) {
+                        if let Ok(m_bytes) = fs::read(&m_path) {
+                            if let Ok(m) = parse_and_validate_macos_manifest(&m_bytes, Some(arch)) {
+                                let worker_bin = rel_dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME);
+                                if worker_bin.is_file() && !is_symlink_path(&worker_bin) {
+                                    return InstalledWorkerState {
+                                        executable_path: Some(worker_bin),
+                                        installed_version: Some(m.worker_version),
+                                        artifact_sha256: Some(m.components.worker.sha256),
+                                        capabilities: macos_verified_capabilities(),
+                                        installable: false,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            InstalledWorkerState {
+                executable_path: None,
+                installed_version: None,
+                artifact_sha256: None,
+                capabilities: vec![REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY.to_string()],
+                installable: true,
+            }
+        }
+        "linux" if arch == "x64" => {
+            if let Some(ov) = override_exe {
+                if ov.is_file() && !is_symlink_path(ov) {
+                    return InstalledWorkerState {
+                        executable_path: Some(ov.to_path_buf()),
+                        installed_version: None,
+                        artifact_sha256: None,
+                        capabilities: linux_verified_capabilities(),
+                        installable: false,
+                    };
+                }
+            }
+            let dir = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+            let bin = dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+            let m_path = dir.join(format!(
+                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            ));
+            if !has_symlink_component_from(state_dir, &bin) && bin.is_file() {
+                if let Ok(m_bytes) = fs::read(&m_path) {
+                    if let Ok(m) = parse_and_validate_linux_manifest(&m_bytes) {
+                        if let Ok(b) = fs::read(&bin) {
+                            if b.len() == m.artifact.size && sha256_hex(&b) == m.artifact.sha256 {
+                                return InstalledWorkerState {
+                                    executable_path: Some(bin),
+                                    installed_version: Some(m.build.version),
+                                    artifact_sha256: Some(m.artifact.sha256),
+                                    capabilities: linux_verified_capabilities(),
+                                    installable: false,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            InstalledWorkerState {
+                executable_path: None,
+                installed_version: None,
+                artifact_sha256: None,
+                capabilities: vec![CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string()],
+                installable: false,
+            }
+        }
+        _ => InstalledWorkerState {
+            executable_path: None,
+            installed_version: None,
+            artifact_sha256: None,
+            capabilities: Vec::new(),
+            installable: false,
+        },
+    }
+}
+
+pub fn windows_verified_capabilities() -> Vec<String> {
+    vec![
+        REMOTE_DESKTOP_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT.to_string(),
+        REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY.to_string(),
+        REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN.to_string(),
+        REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+    ]
+}
+
+pub fn macos_verified_capabilities() -> Vec<String> {
+    vec![
+        REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_PLATFORM_MAC.to_string(),
+        REMOTE_DESKTOP_CAPTURE_MAC_SCK.to_string(),
+        REMOTE_DESKTOP_ENCODER_H264.to_string(),
+        REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING.to_string(),
+        REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY.to_string(),
+        REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN.to_string(),
+        CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+    ]
+}
+
+pub fn linux_verified_capabilities() -> Vec<String> {
+    vec![
+        REMOTE_DESKTOP_SESSION_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_PLATFORM_LINUX.to_string(),
+        REMOTE_DESKTOP_CAPTURE_LINUX_X11.to_string(),
+        REMOTE_DESKTOP_ENCODER_H264.to_string(),
+        REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
+        CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerInstallOutcome {
+    pub updated: bool,
+    pub installed_version: Option<String>,
+    pub target_version: Option<String>,
+    pub artifact_sha256: Option<String>,
+    pub reason: String,
+    pub install_error_code: Option<&'static str>,
+}
+
+pub async fn install_or_refresh_platform_worker(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+) -> WorkerInstallOutcome {
+    let os = runtime_os();
+    let arch = runtime_arch();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return WorkerInstallOutcome {
+                updated: false,
+                installed_version: current_version.map(str::to_string),
+                target_version: None,
+                artifact_sha256: None,
+                reason: format!("http_client_init:{e}"),
+                install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+            };
+        }
+    };
+
+    match (os, arch) {
+        ("mac", "arm64" | "x64") => {
+            let expected_name = format!("imcodes-remote-desktop-darwin-{arch}.set");
+            let dl = match download_rd_artifact(
+                &client,
+                cred,
+                "mac",
+                arch,
+                ASSET_REMOTE_DESKTOP_MACOS_COMPONENT_SET,
+                Some(&expected_name),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(err) => {
+                    let code = if err.starts_with("not_available:") {
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_NOT_AVAILABLE
+                    } else if err.starts_with("verification_failed:") {
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED
+                    } else {
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED
+                    };
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: None,
+                        artifact_sha256: None,
+                        reason: err,
+                        install_error_code: Some(code),
+                    };
+                }
+            };
+
+            let store_root = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join(format!("darwin-{arch}"));
+            let releases_dir = store_root.join("releases");
+            let staging_dir = releases_dir.join(format!(".staging-{}", Uuid::new_v4()));
+            if let Err(e) = fs::create_dir_all(&releases_dir) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: dl.version,
+                    artifact_sha256: Some(dl.sha256),
+                    reason: format!("mkdir_releases:{e}"),
+                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                };
+            }
+            let verifier = RealMacosCodeSignVerifier;
+            let (manifest, set_sha) = match parse_and_extract_macos_component_set(
+                &dl.bytes,
+                Some(arch),
+                &staging_dir,
+                &verifier,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: dl.version,
+                        artifact_sha256: Some(dl.sha256),
+                        reason: err,
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ),
+                    };
+                }
+            };
+            let release_name = format!("sha256-{set_sha}");
+            let release_dir = releases_dir.join(&release_name);
+            if current_version == Some(manifest.worker_version.as_str()) && release_dir.is_dir() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: Some(manifest.worker_version.clone()),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(set_sha),
+                    reason: "worker_current".to_string(),
+                    install_error_code: None,
+                };
+            }
+            if !release_dir.exists() {
+                if let Err(e) = fs::rename(&staging_dir, &release_dir) {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.worker_version),
+                        artifact_sha256: Some(set_sha),
+                        reason: format!("promote_release:{e}"),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ),
+                    };
+                }
+            } else {
+                let _ = fs::remove_dir_all(&staging_dir);
+            }
+            let current_sel = store_root.join("current");
+            let lkg_sel = store_root.join("last-known-good");
+            if let Ok(prev) = fs::read_to_string(&current_sel) {
+                let prev = prev.trim();
+                if !prev.is_empty() && prev != release_name {
+                    let _ = atomic_write_bytes(&lkg_sel, format!("{prev}\n").as_bytes(), false);
+                }
+            }
+            if let Err(e) =
+                atomic_write_bytes(&current_sel, format!("{release_name}\n").as_bytes(), false)
+            {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(set_sha),
+                    reason: format!("write_selector:{e}"),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                    ),
+                };
+            }
+            WorkerInstallOutcome {
+                updated: true,
+                installed_version: Some(manifest.worker_version.clone()),
+                target_version: Some(manifest.worker_version),
+                artifact_sha256: Some(set_sha),
+                reason: "updated".to_string(),
+                install_error_code: None,
+            }
+        }
+        ("linux", "x64") => {
+            let manifest_file = format!(
+                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            );
+            let m_dl = match download_rd_artifact(
+                &client,
+                cred,
+                "linux",
+                "x64",
+                ASSET_REMOTE_DESKTOP_WORKER_MANIFEST,
+                Some(&manifest_file),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(err) => {
+                    return map_download_err(err, current_version);
+                }
+            };
+            let manifest = match parse_and_validate_linux_manifest(&m_dl.bytes) {
+                Ok(m) => m,
+                Err(err) => {
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: m_dl.version,
+                        artifact_sha256: None,
+                        reason: err,
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ),
+                    };
+                }
+            };
+            if current_version == Some(manifest.build.version.as_str()) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: Some(manifest.build.version.clone()),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(manifest.artifact.sha256),
+                    reason: "worker_current".to_string(),
+                    install_error_code: None,
+                };
+            }
+            let bin_dl = match download_rd_artifact(
+                &client,
+                cred,
+                "linux",
+                "x64",
+                ASSET_REMOTE_DESKTOP_WORKER,
+                Some(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(err) => return map_download_err(err, current_version),
+            };
+            if bin_dl.bytes.len() != manifest.artifact.size
+                || bin_dl.sha256 != manifest.artifact.sha256
+            {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: "linux_worker_manifest_mismatch".to_string(),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                };
+            }
+            let worker_dir = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+            if has_symlink_component_from(state_dir, &worker_dir) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: "linux_worker_symlink_refused".to_string(),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                };
+            }
+            if let Err(e) = fs::create_dir_all(&worker_dir) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: format!("linux_mkdir:{e}"),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                    ),
+                };
+            }
+            let bin_path = worker_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+            let m_path = worker_dir.join(&manifest_file);
+            if let Err(e) = atomic_write_bytes(&bin_path, &bin_dl.bytes, true)
+                .and_then(|_| atomic_write_bytes(&m_path, &m_dl.bytes, false))
+            {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: format!("linux_write:{e}"),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                    ),
+                };
+            }
+            WorkerInstallOutcome {
+                updated: true,
+                installed_version: Some(manifest.build.version.clone()),
+                target_version: Some(manifest.build.version),
+                artifact_sha256: Some(bin_dl.sha256),
+                reason: "updated".to_string(),
+                install_error_code: None,
+            }
+        }
+        ("win", "x64") => {
+            let manifest_file = format!(
+                "{REMOTE_DESKTOP_WIN_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            );
+            let m_dl = match download_rd_artifact(
+                &client,
+                cred,
+                "win",
+                "x64",
+                ASSET_REMOTE_DESKTOP_WORKER_MANIFEST,
+                Some(&manifest_file),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(err) => return map_download_err(err, current_version),
+            };
+            let manifest = match parse_and_validate_windows_manifest(&m_dl.bytes) {
+                Ok(m) => m,
+                Err(err) => {
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: m_dl.version,
+                        artifact_sha256: None,
+                        reason: err,
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ),
+                    };
+                }
+            };
+            if current_version == Some(manifest.worker_version.as_str()) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: Some(manifest.worker_version.clone()),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(manifest.sha256),
+                    reason: "worker_current".to_string(),
+                    install_error_code: None,
+                };
+            }
+            let exe_dl = match download_rd_artifact(
+                &client,
+                cred,
+                "win",
+                "x64",
+                ASSET_REMOTE_DESKTOP_WORKER,
+                Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(err) => return map_download_err(err, current_version),
+            };
+            if exe_dl.bytes.len() != manifest.size || exe_dl.sha256 != manifest.sha256 {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(exe_dl.sha256),
+                    reason: "windows_exe_manifest_mismatch".to_string(),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                };
+            }
+            let vd_dl = match download_rd_artifact(
+                &client,
+                cred,
+                "win",
+                "x64",
+                ASSET_REMOTE_DESKTOP_VIRTUAL_DISPLAY,
+                Some(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(err) => return map_download_err(err, current_version),
+            };
+            if vd_dl.bytes.len() != manifest.virtual_display.size
+                || vd_dl.sha256 != manifest.virtual_display.sha256
+            {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(exe_dl.sha256),
+                    reason: "windows_vd_zip_manifest_mismatch".to_string(),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                };
+            }
+            let stage_dir = std::env::temp_dir().join(format!("imcodes-win-rd-{}", Uuid::new_v4()));
+            if let Err(e) = fs::create_dir_all(stage_dir.join("virtual-display")) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(exe_dl.sha256),
+                    reason: format!("win_stage_mkdir:{e}"),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                    ),
+                };
+            }
+            let stage_exe = stage_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+            let stage_manifest = stage_dir.join(&manifest_file);
+            let stage_zip = stage_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
+            if let Err(e) = atomic_write_bytes(&stage_exe, &exe_dl.bytes, true)
+                .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
+                .and_then(|_| atomic_write_bytes(&stage_zip, &vd_dl.bytes, false))
+            {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(exe_dl.sha256),
+                    reason: format!("win_stage_write:{e}"),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                    ),
+                };
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let zip_s = stage_zip.to_string_lossy().replace('\'', "''");
+                let vd_s = stage_dir.join("virtual-display").to_string_lossy().replace('\'', "''");
+                let ps = format!(
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
+                );
+                let unzip_res = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                    .output();
+                if unzip_res.map(|o| !o.status.success()).unwrap_or(true) {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.worker_version),
+                        artifact_sha256: Some(exe_dl.sha256),
+                        reason: "windows_vd_unzip_failed".to_string(),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ),
+                    };
+                }
+            }
+            if let Err(e) = validate_windows_worker_dir(&stage_dir, &RealWindowsAuthenticodeVerifier) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(exe_dl.sha256),
+                    reason: e,
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                };
+            }
+            let dest_dir = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join("win32-x64");
+            let backup_dir = state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join(format!("win32-x64.bak-{}", now_epoch_ms()));
+            if let Some(parent) = dest_dir.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if dest_dir.exists() {
+                let _ = fs::rename(&dest_dir, &backup_dir);
+            }
+            match fs::rename(&stage_dir, &dest_dir) {
+                Ok(_) => {
+                    let _ = fs::remove_dir_all(&backup_dir);
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some(manifest.worker_version.clone()),
+                        target_version: Some(manifest.worker_version),
+                        artifact_sha256: Some(exe_dl.sha256),
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                }
+                Err(e) => {
+                    if backup_dir.exists() {
+                        let _ = fs::rename(&backup_dir, &dest_dir);
+                    }
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.worker_version),
+                        artifact_sha256: Some(exe_dl.sha256),
+                        reason: format!("win_swap:{e}"),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ),
+                    }
+                }
+            }
+        }
+        _ => WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_version.map(str::to_string),
+            target_version: None,
+            artifact_sha256: None,
+            reason: "unsupported_platform".to_string(),
+            install_error_code: Some(
+                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
+            ),
+        },
+    }
+}
+
+fn map_download_err(err: String, current_version: Option<&str>) -> WorkerInstallOutcome {
+    let code = if err.starts_with("not_available:") {
+        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_NOT_AVAILABLE
+    } else if err.starts_with("verification_failed:") {
+        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED
+    } else {
+        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED
+    };
+    WorkerInstallOutcome {
+        updated: false,
+        installed_version: current_version.map(str::to_string),
+        target_version: None,
+        artifact_sha256: None,
+        reason: err,
+        install_error_code: Some(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct MockMacosVerifier {
+        allow: bool,
+    }
+    impl MacosCodeSignVerifier for MockMacosVerifier {
+        fn verify_component(
+            &self,
+            _path: &Path,
+            _team: &str,
+            _req: &str,
+        ) -> Result<(), String> {
+            if self.allow {
+                Ok(())
+            } else {
+                Err("mock_codesign_rejected".to_string())
+            }
+        }
+    }
+
+    struct MockWinVerifier {
+        allow: bool,
+    }
+    impl WindowsAuthenticodeVerifier for MockWinVerifier {
+        fn verify(&self, _path: &Path, _expected_signer_sha256: &str) -> Result<(), String> {
+            if self.allow {
+                Ok(())
+            } else {
+                Err("mock_win_signer_rejected".to_string())
+            }
+        }
+    }
+
+    fn build_macos_component_set(team_id: &str) -> Vec<u8> {
+        let w = b"worker-bin-bytes".to_vec();
+        let la = b"agent-bin-bytes".to_vec();
+        let d = b"disclosure-bin-bytes".to_vec();
+        let vd = b"vdisplay-helper-bytes".to_vec();
+        let notarize = serde_json::json!({
+            "status": "accepted",
+            "submissionId": "11111111-1111-4111-8111-111111111111",
+            "ticketSha256": sha256_hex(b"ticket"),
+            "stapled": false,
+            "stapleValidated": false,
+            "unstapledReason": "artifact_format_cannot_carry_a_ticket"
+        });
+        let b_w = "cc.imcodes.node.remote-desktop-worker";
+        let b_la = "cc.imcodes.node.remote-desktop-agent";
+        let b_d = "cc.imcodes.node.remote-desktop-disclosure";
+        let b_vd = "cc.imcodes.node.virtual-display-helper";
+        let manifest = serde_json::json!({
+            "manifestVersion": 4,
+            "artifactKind": "macos-component-set",
+            "workerVersion": "0.1.200",
+            "protocolVersion": 2,
+            "ipcVersion": 1,
+            "os": "darwin",
+            "arch": "arm64",
+            "components": {
+                "worker": { "fileName": REMOTE_DESKTOP_MACOS_WORKER_FILENAME, "size": w.len(), "sha256": sha256_hex(&w), "notarization": notarize },
+                "launchAgent": { "fileName": REMOTE_DESKTOP_MACOS_LAUNCH_AGENT_FILENAME, "size": la.len(), "sha256": sha256_hex(&la), "notarization": notarize },
+                "disclosure": { "fileName": REMOTE_DESKTOP_MACOS_DISCLOSURE_FILENAME, "size": d.len(), "sha256": sha256_hex(&d), "notarization": notarize },
+                "virtualDisplayHelper": { "fileName": REMOTE_DESKTOP_MACOS_VIRTUAL_DISPLAY_HELPER_FILENAME, "size": vd.len(), "sha256": sha256_hex(&vd), "notarization": notarize }
+            },
+            "libwebrtcRevision": LIBWEBRTC_REVISION,
+            "minimumOsVersion": "14.0",
+            "codeSignature": {
+                "teamId": team_id,
+                "bundles": {
+                    "worker": { "bundleIdentifier": b_w, "designatedRequirement": apple_designated_requirement(b_w, team_id), "hardenedRuntime": true },
+                    "launchAgent": { "bundleIdentifier": b_la, "designatedRequirement": apple_designated_requirement(b_la, team_id), "hardenedRuntime": true },
+                    "disclosure": { "bundleIdentifier": b_d, "designatedRequirement": apple_designated_requirement(b_d, team_id), "hardenedRuntime": true },
+                    "virtualDisplayHelper": { "bundleIdentifier": b_vd, "designatedRequirement": apple_designated_requirement(b_vd, team_id), "hardenedRuntime": true }
+                }
+            },
+            "toolchain": { "xcode": "16.0", "macosSdk": "15.0", "clang": "16.0.0" }
+        });
+        let m_bytes = serde_json::to_vec(&manifest).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(REMOTE_DESKTOP_MACOS_COMPONENT_SET_ARCHIVE_MAGIC);
+        out.extend_from_slice(&(m_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&m_bytes);
+        out.extend_from_slice(&w);
+        out.extend_from_slice(&la);
+        out.extend_from_slice(&d);
+        out.extend_from_slice(&vd);
+        out
+    }
+
+    #[test]
+    fn apple_designated_requirement_matches_shared_contract() {
+        assert_eq!(code_requirement_literal("M675E26Q67"), "M675E26Q67");
+        assert_eq!(code_requirement_literal("_helper"), "\"_helper\"");
+        assert_eq!(
+            code_requirement_literal("cc.imcodes.node.remote-desktop-worker"),
+            "\"cc.imcodes.node.remote-desktop-worker\""
+        );
+        let req = apple_designated_requirement("cc.imcodes.node.remote-desktop-worker", "M675E26Q67");
+        assert!(req.starts_with("identifier \"cc.imcodes.node.remote-desktop-worker\" and anchor apple generic"));
+        assert!(req.ends_with("certificate leaf[subject.OU] = M675E26Q67"));
+    }
+
+    #[test]
+    fn macos_component_set_verifies_valid_and_rejects_foreign_team_truncation_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("rd_mac_art_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let good_archive = build_macos_component_set(REMOTE_DESKTOP_MACOS_TEAM_ID);
+        let extract_dir = dir.join("rel-ok");
+        let (manifest, set_sha) = parse_and_extract_macos_component_set(
+            &good_archive,
+            Some("arm64"),
+            &extract_dir,
+            &MockMacosVerifier { allow: true },
+        )
+        .unwrap();
+        assert_eq!(manifest.worker_version, "0.1.200");
+        assert_eq!(set_sha, sha256_hex(&good_archive));
+        assert!(extract_dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME).is_file());
+        assert!(extract_dir.join(REMOTE_DESKTOP_MACOS_VIRTUAL_DISPLAY_HELPER_FILENAME).is_file());
+
+        // Rejects foreign team ID
+        let bad_team = build_macos_component_set("FOREIGN123");
+        assert_eq!(
+            parse_and_extract_macos_component_set(
+                &bad_team,
+                Some("arm64"),
+                &dir.join("rel-bad-team"),
+                &MockMacosVerifier { allow: true }
+            )
+            .unwrap_err(),
+            "macos_manifest_team_id_mismatch"
+        );
+
+        // Rejects truncated archive
+        let truncated = &good_archive[..good_archive.len() - 3];
+        assert_eq!(
+            parse_and_extract_macos_component_set(
+                truncated,
+                Some("arm64"),
+                &dir.join("rel-trunc"),
+                &MockMacosVerifier { allow: true }
+            )
+            .unwrap_err(),
+            "macos_component_set_length_mismatch"
+        );
+
+        // Rejects bad codesign
+        assert_eq!(
+            parse_and_extract_macos_component_set(
+                &good_archive,
+                Some("arm64"),
+                &dir.join("rel-codesign-fail"),
+                &MockMacosVerifier { allow: false }
+            )
+            .unwrap_err(),
+            "mock_codesign_rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dest = dir.join("rel-symlink");
+            std::os::unix::fs::symlink(&extract_dir, &link_dest).unwrap();
+            assert_eq!(
+                parse_and_extract_macos_component_set(
+                    &good_archive,
+                    Some("arm64"),
+                    &link_dest,
+                    &MockMacosVerifier { allow: true }
+                )
+                .unwrap_err(),
+                "macos_dest_dir_symlink_refused"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_and_linux_manifests_validate_and_reject_tampering() {
+        let dir = std::env::temp_dir().join(format!("rd_win_art_{}", Uuid::new_v4()));
+        let vd_dir = dir.join("virtual-display");
+        fs::create_dir_all(&vd_dir).unwrap();
+
+        let signer = compiled_windows_signer_pin()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "a".repeat(64));
+
+        let exe_bytes = b"fake-signed-exe".to_vec();
+        let zip_bytes = b"fake-vd-zip".to_vec();
+        fs::write(dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME), &exe_bytes).unwrap();
+        fs::write(dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME), &zip_bytes).unwrap();
+
+        let mut vd_files = Vec::new();
+        for name in REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES {
+            let content = format!("content-{name}").into_bytes();
+            fs::write(vd_dir.join(name), &content).unwrap();
+            vd_files.push(serde_json::json!({
+                "name": name,
+                "size": content.len(),
+                "sha256": sha256_hex(&content)
+            }));
+        }
+        let vd_manifest = serde_json::json!({
+            "manifestVersion": 1,
+            "hardwareId": "ImcodesVirtualDisplay",
+            "dllSignerSha256": signer,
+            "catalogSignerSha256": signer,
+            "files": vd_files
+        });
+        fs::write(
+            vd_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME),
+            serde_json::to_vec(&vd_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let win_manifest = serde_json::json!({
+            "manifestVersion": 2,
+            "workerVersion": "0.1.200",
+            "protocolVersion": 2,
+            "ipcVersion": 1,
+            "os": "win32",
+            "arch": "x64",
+            "fileName": REMOTE_DESKTOP_WIN_WORKER_FILENAME,
+            "size": exe_bytes.len(),
+            "sha256": sha256_hex(&exe_bytes),
+            "authenticodeSignerSha256": signer,
+            "libwebrtcRevision": LIBWEBRTC_REVISION,
+            "virtualDisplay": {
+                "archiveFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+                "packageManifestFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
+                "size": zip_bytes.len(),
+                "sha256": sha256_hex(&zip_bytes)
+            },
+            "toolchain": {
+                "msvc": "14.42",
+                "windowsSdk": "10.0.22621.0",
+                "cmake": "3.30.0",
+                "ninja": "1.12.1",
+                "depotTools": DEPOT_TOOLS_REVISION
+            }
+        });
+        fs::write(
+            dir.join(format!(
+                "{REMOTE_DESKTOP_WIN_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            )),
+            serde_json::to_vec(&win_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let ok = validate_windows_worker_dir(&dir, &MockWinVerifier { allow: true }).unwrap();
+        assert_eq!(ok.worker_version, "0.1.200");
+        assert_eq!(
+            validate_windows_worker_dir(&dir, &MockWinVerifier { allow: false }).unwrap_err(),
+            "mock_win_signer_rejected"
+        );
+
+        let linux_m = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": 1024,
+                "sha256": sha256_hex(b"linux-bin")
+            },
+            "build": { "source": "ci", "version": "0.1.200" }
+        });
+        assert!(parse_and_validate_linux_manifest(&serde_json::to_vec(&linux_m).unwrap()).is_ok());
+        assert_eq!(
+            build_rd_artifact_url("https://im.example.com", "srv_1", "mac", "arm64", ASSET_REMOTE_DESKTOP_MACOS_COMPONENT_SET).unwrap(),
+            "https://im.example.com/api/enroll/v2/node-artifact?serverId=srv_1&os=mac&arch=arm64&abiProfile=edge&asset=remote-desktop-macos-component-set"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_rd_artifact_handles_real_server_headers_without_abi_header_and_blocks_insecure_redirect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = b"artifact-payload-bytes".to_vec();
+        let sha = sha256_hex(&body);
+        let sha_srv = sha.clone();
+
+        tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await.unwrap();
+                if i == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Filename: imcodes-linux-remote-desktop-worker\r\nX-IMCodes-Node-Artifact-Version: 0.1.200\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        sha_srv,
+                        body.len(),
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(&body).await.unwrap();
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nConnection: close\r\n\r\n",
+                        sha_srv
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok_test".into(),
+            install_id: "inst_1".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let dl = download_rd_artifact(
+            &client,
+            &cred,
+            "linux",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl.sha256, sha);
+        assert_eq!(dl.version.as_deref(), Some("0.1.200"));
+
+        let redir_err = download_rd_artifact(
+            &client,
+            &cred,
+            "linux",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(redir_err, "verification_failed:insecure_redirect");
+    }
+}
