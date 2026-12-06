@@ -681,7 +681,17 @@ describe('headless compatibility release wiring', () => {
       expect(workflow).toContain('dist-node-exe/${{ steps.compat.outputs.artifact }}.manifest.json');
     }
     const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
-    expect(workflow).toContain('release_version, controlled-node-executables, controlled-node-compat-executable]');
+    const parsedWorkflow = parseYaml(workflow) as {
+      jobs: { docker: { needs: string[] } };
+    };
+    expect(parsedWorkflow.jobs.docker.needs).toEqual(
+      expect.arrayContaining([
+        'release_version',
+        'controlled-node-executables',
+        'controlled-node-compat-executable',
+        'controlled-node-edge-executables',
+      ]),
+    );
     expect(workflow).toContain('imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217');
     expect(workflow).toContain('controlled-node-compat');
   });
