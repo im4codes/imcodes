@@ -417,8 +417,17 @@ describe('installExternalDeepLinkListener', () => {
     persistPendingWebDeepLink('https://evil.example/open?action=task-mode');
     expect(sessionStorage.getItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY)).toBeNull();
 
-    persistPendingWebDeepLink(expectedUrl, null, null);
-    expect(peekPendingWebDeepLink()?.rawUrl).toBe(expectedUrl);
+    persistPendingWebDeepLink(expectedUrl, null, null, 1_700_000_000_000);
+    expect(peekPendingWebDeepLink(1_700_000_000_100)?.rawUrl).toBe(expectedUrl);
+
+    // Re-binding identity preserves the original savedAt timestamp
+    persistPendingWebDeepLink(expectedUrl, 'user-a', window.location.origin, 1_700_000_000_000);
+    expect(peekPendingWebDeepLink(1_700_000_000_100)).toEqual({
+      rawUrl: expectedUrl,
+      savedAt: 1_700_000_000_000,
+      boundUserId: 'user-a',
+      boundBaseUrl: window.location.origin,
+    });
 
     const stored = JSON.parse(sessionStorage.getItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY)!) as {
       rawUrl: string;
@@ -433,5 +442,120 @@ describe('installExternalDeepLinkListener', () => {
     clearPendingWebDeepLink();
     expect(peekPendingWebDeepLink()).toBeNull();
     expect(originalUrl).toBeTruthy();
+  });
+
+  it('hands off launch URL to a newly mounted subscriber when mount 1 disposes before getLaunchUrl resolves', async () => {
+    const deliveries1: string[] = [];
+    const deliveries2: string[] = [];
+    let resolveLaunch!: (val: { url: string }) => void;
+    const launchPromise = new Promise<{ url: string }>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const fakeApp: CapacitorAppDeepLinkApi = {
+      getLaunchUrl: vi.fn(() => launchPromise),
+      addListener: vi.fn(async () => ({ remove: vi.fn() })),
+    };
+
+    const cleanup1 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url) => {
+        deliveries1.push(url);
+        return true;
+      },
+    });
+    await vi.waitFor(() => expect(fakeApp.getLaunchUrl).toHaveBeenCalledTimes(1));
+
+    // Mount 1 unmounts AND Mount 2 subscribes BEFORE getLaunchUrl resolves
+    cleanup1();
+    const cleanup2 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url) => {
+        deliveries2.push(url);
+        return true;
+      },
+    });
+
+    resolveLaunch({ url: 'https://app.im.codes/open?action=task-mode' });
+    await vi.waitFor(() => {
+      expect(deliveries2).toEqual(['https://app.im.codes/open?action=task-mode']);
+    });
+    expect(deliveries1).toEqual([]);
+    cleanup2();
+
+    // Subsequent remount must NOT re-read or replay launch URL
+    const deliveries3: string[] = [];
+    const cleanup3 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url) => {
+        deliveries3.push(url);
+        return true;
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
+    expect(deliveries3).toEqual([]);
+    cleanup3();
+  });
+
+  it('supersedes stale in-flight launch URL on warm external appUrlOpen, but ignores reserved routes', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    const listeners: Array<(event: { url?: string | null }) => void> = [];
+    let resolveLaunch!: (val: { url: string }) => void;
+    const launchPromise = new Promise<{ url: string }>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const fakeApp: CapacitorAppDeepLinkApi = {
+      getLaunchUrl: vi.fn(() => launchPromise),
+      addListener: vi.fn(async (_event, listener) => {
+        listeners.push(listener);
+        return { remove: vi.fn() };
+      }),
+    };
+
+    const cleanup = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url, source) => {
+        deliveries.push({ url, source });
+        return !url.startsWith('imcodes://auth');
+      },
+    });
+    await vi.waitFor(() => expect(listeners).toHaveLength(1));
+
+    // Reserved auth callback while getLaunchUrl is in flight must NOT suppress launch URL
+    listeners[0]!({ url: 'imcodes://auth?key=secret' });
+    expect(deliveries).toEqual([]);
+
+    // Active warm external deep link supersedes the older in-flight launch URL
+    listeners[0]!({ url: 'imcodes://open?action=cloud-doc&docId=warm-doc' });
+    resolveLaunch({ url: 'https://app.im.codes/open?action=task-mode' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(deliveries).toEqual([
+      { url: 'imcodes://open?action=cloud-doc&docId=warm-doc', source: 'open' },
+    ]);
+    cleanup();
+  });
+
+  it('does not invoke onHandledWebHref when onRawUrl rejects an invalid /open href', () => {
+    const handled = vi.fn();
+    const rawCalls: string[] = [];
+    const cleanup = installExternalDeepLinkListener({
+      isNative: false,
+      currentOrigin: 'https://app.im.codes',
+      currentHref: 'https://app.im.codes/open?action=unknown',
+      onRawUrl: (url) => {
+        rawCalls.push(url);
+        return false;
+      },
+      onHandledWebHref: handled,
+    });
+    expect(rawCalls).toEqual(['https://app.im.codes/open?action=unknown']);
+    expect(handled).not.toHaveBeenCalled();
+    cleanup();
   });
 });

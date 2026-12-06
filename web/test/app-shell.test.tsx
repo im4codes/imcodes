@@ -21073,4 +21073,129 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     view.unmount();
     nativeState.value = false;
   }, 20000);
+
+  it('binds an unauthenticated launch link to User A before servers settle, so auth expiry clears it before User B logs in', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: 'http://localhost' }));
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    getAuthKeyMock.mockResolvedValue('key-a');
+    getAuthKeyIdMock.mockResolvedValue('key-id-a');
+
+    let resolveUserAMe!: (val: unknown) => void;
+    let resolveUserAServers!: (val: unknown) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => {
+          resolveUserAMe = resolve;
+        });
+      }
+      if (path === '/api/server') {
+        return new Promise((resolve) => {
+          resolveUserAServers = resolve;
+        });
+      }
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    // Captured BEFORE /api/auth/user/me settles (boundUserId initially null)
+    capacitorAppState.launchUrl = 'https://app.im.codes/open?action=remote-desktop-wall';
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    await waitFor(() => expect(typeof resolveUserAMe).toBe('function'));
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+
+    // User A finishes /me verification while /api/server is STILL pending; dispatch effect binds the intent to User A
+    await act(async () => {
+      resolveUserAMe({ id: 'user-a' });
+    });
+    await waitFor(() => expect(typeof resolveUserAServers).toBe('function'));
+    expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+
+    // User A's session expires via 401 before /api/server settles -> clearAuthState MUST discard the bound link
+    await act(async () => {
+      authExpiredState.handler?.('401');
+    });
+    expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+
+    // User B logs in; User A's un-dispatched launch link MUST NOT leak to User B
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-b' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'login-page' }));
+
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/server'));
+    await Promise.resolve();
+    expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+
+    view.unmount();
+    nativeState.value = false;
+  }, 20000);
+
+  it('does not clobber a valid waiting deep link with reserved/untrusted events and leaves invalid web /open hrefs untouched', async () => {
+    // 1. Web invalid /open href must not clear window.location or write sessionStorage
+    history.replaceState(null, '', '/open?action=unknown');
+    vi.resetModules();
+    fetchMeMock.mockResolvedValue(null);
+    const { App: WebInvalidApp } = await importApp();
+    const webView = render(<WebInvalidApp />);
+    expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+    expect(window.location.pathname).toBe('/open');
+    expect(window.location.search).toBe('?action=unknown');
+    expect(sessionStorage.getItem('rcc_pending_external_deep_link')).toBeNull();
+    webView.unmount();
+    history.replaceState(null, '', '/');
+
+    // 2. Native valid waiting launch link must survive subsequent reserved/untrusted appUrlOpen events
+    vi.resetModules();
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    getAuthKeyMock.mockResolvedValue('key-1');
+    getAuthKeyIdMock.mockResolvedValue('key-id-1');
+
+    let resolveNativeMe!: (val: unknown) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => {
+          resolveNativeMe = resolve;
+        });
+      }
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    capacitorAppState.launchUrl = 'https://app.im.codes/open?action=task-mode';
+    const { App: NativeApp } = await importApp();
+    const nativeView = render(<NativeApp />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(typeof resolveNativeMe).toBe('function'));
+
+    // Fire reserved + untrusted events while valid task-mode launch is buffered waiting on /me
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'imcodes://auth?key=secret' });
+        listener({ url: 'imcodes://pro-voice?serverId=s1' });
+        listener({ url: 'https://app.im.codes/doc-share/doc123' });
+        listener({ url: 'https://evil.example/open?action=remote-desktop-wall' });
+      }
+    });
+
+    await act(async () => {
+      resolveNativeMe({ id: 'user-1' });
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+
+    nativeView.unmount();
+    nativeState.value = false;
+  }, 20000);
 });

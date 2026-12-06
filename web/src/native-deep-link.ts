@@ -28,6 +28,8 @@ export type ExternalDeepLinkIntent =
 export interface ParseExternalDeepLinkOptions {
   allowedHosts?: readonly string[];
   currentOrigin?: string | null;
+  /** Defer HTTPS host allowlist enforcement until native server configuration hydrates. */
+  deferHostTrustCheck?: boolean;
 }
 
 export interface PersistedPendingWebDeepLink {
@@ -51,7 +53,7 @@ export interface InstallExternalDeepLinkOptions {
   currentHref?: string | null;
   currentOrigin?: string | null;
   loadCapacitorApp?: () => Promise<CapacitorAppDeepLinkApi | null>;
-  onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => void;
+  onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => boolean | void;
   onIntent?: (intent: ExternalDeepLinkIntent, sourceUrl: string) => void;
   onHandledWebHref?: () => void;
 }
@@ -80,6 +82,11 @@ const ANY_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
 let nativeLaunchCheckStarted = false;
 let nativeLaunchCheckSettled = false;
 let pendingUnconsumedLaunchUrl: string | null = null;
+let hasReceivedActiveExternalOpen = false;
+let activeNativeSubscriber: {
+  disposed: boolean;
+  emit: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => boolean;
+} | null = null;
 const earlyAppUrlOpenUrls = new Set<string>();
 
 /** Reset launch-URL deduplication state between unit tests. */
@@ -87,6 +94,8 @@ export function __resetExternalDeepLinkStateForTests(): void {
   nativeLaunchCheckStarted = false;
   nativeLaunchCheckSettled = false;
   pendingUnconsumedLaunchUrl = null;
+  hasReceivedActiveExternalOpen = false;
+  activeNativeSubscriber = null;
   earlyAppUrlOpenUrls.clear();
   clearPendingWebDeepLink();
 }
@@ -223,8 +232,15 @@ function isTrustedHttpUrl(url: URL, options?: ParseExternalDeepLinkOptions): boo
     }
   }
 
-  if (url.protocol !== 'https:') return false;
   const urlHost = url.host.toLowerCase();
+  if (options?.deferHostTrustCheck) {
+    // Allow HTTPS and non-app.im.codes HTTP candidates while native server URL config is still loading;
+    // full trusted-host verification always runs before dispatch once config is ready.
+    if (url.protocol === 'https:') return true;
+    return url.protocol === 'http:' && url.hostname.toLowerCase() !== DEFAULT_UNIVERSAL_LINK_HOST;
+  }
+
+  if (url.protocol !== 'https:') return false;
   const urlHostname = url.hostname.toLowerCase();
   if (urlHost === DEFAULT_UNIVERSAL_LINK_HOST) return true;
 
@@ -255,6 +271,7 @@ export function persistPendingWebDeepLink(
   rawUrl: string,
   boundUserId: string | null = null,
   boundBaseUrl: string | null = null,
+  savedAt: number = Date.now(),
 ): void {
   if (typeof sessionStorage === 'undefined' || typeof window === 'undefined') return;
   if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > PENDING_EXTERNAL_DEEP_LINK_MAX_URL_LENGTH) {
@@ -267,7 +284,7 @@ export function persistPendingWebDeepLink(
     }
     const payload: PersistedPendingWebDeepLink = {
       rawUrl,
-      savedAt: Date.now(),
+      savedAt,
       boundUserId: boundUserId ?? null,
       boundBaseUrl: boundBaseUrl ?? null,
     };
@@ -338,6 +355,14 @@ export function isWebExternalDeepLinkHref(rawUrl: string | null | undefined): bo
   } catch {
     return false;
   }
+}
+
+/**
+ * True when `rawUrl` matches an external deep-link route shape and action (excluding
+ * reserved auth/Pro/share routes), before checking runtime HTTP host allowlists.
+ */
+export function isExternalDeepLinkRouteCandidate(rawUrl: string): boolean {
+  return parseExternalDeepLink(rawUrl, { deferHostTrustCheck: true }) !== null;
 }
 
 /**
@@ -546,25 +571,30 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
     currentOrigin: options.currentOrigin,
   };
 
-  const emitRaw = (rawUrl: string, source: ExternalDeepLinkCaptureSource) => {
-    options.onRawUrl?.(rawUrl, source);
+  const emitRaw = (rawUrl: string, source: ExternalDeepLinkCaptureSource): boolean => {
+    if (options.onRawUrl) {
+      const accepted = options.onRawUrl(rawUrl, source);
+      if (accepted === false) return false;
+    }
     if (options.onIntent) {
       const intent = parseExternalDeepLink(rawUrl, parseOptions);
-      if (intent) options.onIntent(intent, rawUrl);
+      if (!intent) return false;
+      options.onIntent(intent, rawUrl);
     }
+    return Boolean(options.onRawUrl || options.onIntent);
   };
+
+  const subscriber = options.isNative
+    ? { disposed: false, emit: emitRaw }
+    : null;
+  if (subscriber) {
+    activeNativeSubscriber = subscriber;
+  }
 
   if (options.currentHref && isWebExternalDeepLinkHref(options.currentHref)) {
     const trimmedHref = options.currentHref.trim();
-    if (options.onRawUrl) {
-      options.onRawUrl(trimmedHref, 'web');
+    if (emitRaw(trimmedHref, 'web')) {
       options.onHandledWebHref?.();
-    } else if (options.onIntent) {
-      const intent = parseExternalDeepLink(trimmedHref, parseOptions);
-      if (intent) {
-        options.onIntent(intent, trimmedHref);
-        options.onHandledWebHref?.();
-      }
     }
   }
 
@@ -586,11 +616,13 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
             const handle = await App.addListener('appUrlOpen', (event) => {
               if (disposed) return;
               const rawUrl = typeof event?.url === 'string' ? event.url.trim() : '';
-              if (!rawUrl) return;
+              if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
+              const accepted = emitRaw(rawUrl, 'open');
+              if (!accepted) return;
+              hasReceivedActiveExternalOpen = true;
               if (!nativeLaunchCheckSettled) {
                 earlyAppUrlOpenUrls.add(rawUrl);
               }
-              emitRaw(rawUrl, 'open');
             });
             if (disposed) {
               void Promise.resolve(handle?.remove()).catch(() => {});
@@ -602,11 +634,11 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
           }
         }
 
-        // Flush any launch URL captured before a StrictMode remount finished subscribing.
+        // Flush any launch URL captured while no subscriber was active (e.g., StrictMode gap).
         if (pendingUnconsumedLaunchUrl && !disposed) {
           const stashedUrl = pendingUnconsumedLaunchUrl;
           pendingUnconsumedLaunchUrl = null;
-          if (!earlyAppUrlOpenUrls.has(stashedUrl)) {
+          if (!hasReceivedActiveExternalOpen && !earlyAppUrlOpenUrls.has(stashedUrl)) {
             emitRaw(stashedUrl, 'launch');
           }
           nativeLaunchCheckSettled = true;
@@ -631,20 +663,18 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
         try {
           const launch = await App.getLaunchUrl();
           const rawUrl = typeof launch?.url === 'string' ? launch.url.trim() : '';
-          if (disposed) {
-            if (rawUrl) pendingUnconsumedLaunchUrl = rawUrl;
-            return;
-          }
-          if (rawUrl && !earlyAppUrlOpenUrls.has(rawUrl)) {
-            emitRaw(rawUrl, 'launch');
+          if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
+          if (hasReceivedActiveExternalOpen || earlyAppUrlOpenUrls.has(rawUrl)) return;
+          if (activeNativeSubscriber && !activeNativeSubscriber.disposed) {
+            activeNativeSubscriber.emit(rawUrl, 'launch');
+          } else {
+            pendingUnconsumedLaunchUrl = rawUrl;
           }
         } catch {
           // Keep startup non-blocking if getLaunchUrl rejects.
         } finally {
-          if (!disposed) {
-            nativeLaunchCheckSettled = true;
-            earlyAppUrlOpenUrls.clear();
-          }
+          nativeLaunchCheckSettled = true;
+          earlyAppUrlOpenUrls.clear();
         }
       })
       .catch(() => {});
@@ -652,6 +682,12 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
 
   return () => {
     disposed = true;
+    if (subscriber) {
+      subscriber.disposed = true;
+      if (activeNativeSubscriber === subscriber) {
+        activeNativeSubscriber = null;
+      }
+    }
     const handle = listenerHandle;
     listenerHandle = null;
     if (handle) {
