@@ -53,6 +53,8 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
 pub async fn handle_inbound_text_frame(
     txt: &str,
     session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
     cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
     cfg: &EdgeConfig,
     exec_worker: &MachineExecWorker,
@@ -79,12 +81,14 @@ pub async fn handle_inbound_text_frame(
 
         if abi != Some(ABI_PROFILE_EDGE) {
             eprintln!("imcodes-edge: heartbeat_ack missing or mismatched abiProfile");
+            let _ = auth_tx.send(false);
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
             return InboundDecision::Reconnect;
         }
         if ack_srv != Some(cred_snapshot.server_id.as_str()) {
             eprintln!("imcodes-edge: heartbeat_ack missing or mismatched serverId");
+            let _ = auth_tx.send(false);
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
             return InboundDecision::Reconnect;
@@ -93,6 +97,7 @@ pub async fn handle_inbound_text_frame(
             Some(nid) if is_valid_node_id(nid) => nid,
             _ => {
                 eprintln!("imcodes-edge: heartbeat_ack missing or invalid nodeId");
+                let _ = auth_tx.send(false);
                 *session = SessionAuthState::default();
                 exec_worker.cancel_all().await;
                 return InboundDecision::Reconnect;
@@ -101,6 +106,7 @@ pub async fn handle_inbound_text_frame(
         if let Some(ref existing_node) = cred_snapshot.node_id {
             if existing_node != valid_node {
                 eprintln!("imcodes-edge: heartbeat_ack nodeId conflict");
+                let _ = auth_tx.send(false);
                 *session = SessionAuthState::default();
                 exec_worker.cancel_all().await;
                 return InboundDecision::Reconnect;
@@ -122,30 +128,35 @@ pub async fn handle_inbound_text_frame(
         session.confirmed_server_id = Some(cred_snapshot.server_id);
         session.confirmed_node_id = Some(valid_node.to_string());
         session.confirmed_abi_profile = Some(ABI_PROFILE_EDGE.to_string());
+        let _ = auth_tx.send(true);
 
         let _ = write_health_lease(cfg);
         let _ = write_liveness_lease(cfg);
         upgrader
-            .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone())
+            .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
         return InboundDecision::Continue;
     }
 
-    if is_privileged_command(msg_type) && !session.authenticated {
+    if is_privileged_command(msg_type) && (!session.authenticated || !*auth_rx.borrow()) {
         eprintln!("imcodes-edge: rejected unauthenticated privileged message type={msg_type}");
         return InboundDecision::Continue;
     }
 
     if msg_type == "machine.exec" {
-        exec_worker.dispatch(parsed, out_tx.clone()).await;
+        exec_worker
+            .dispatch(parsed, out_tx.clone(), auth_rx.clone())
+            .await;
     } else if msg_type.starts_with("file.") {
-        handle_file_message(file_state.clone(), parsed, out_tx.clone()).await;
+        handle_file_message(file_state.clone(), parsed, out_tx.clone(), auth_rx.clone()).await;
     } else if msg_type == "daemon.upgrade" {
         upgrader
-            .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone())
+            .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
     } else if let Some(reply) = bridge.handle_command(msg_type, &parsed) {
-        let _ = out_tx.send(reply);
+        if *auth_rx.borrow() {
+            let _ = out_tx.send(reply);
+        }
     }
     InboundDecision::Continue
 }
@@ -177,8 +188,10 @@ pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<St
         "file.transfer.directory.query.v1".to_string(),
         "file.transfer.machine_direct.v1".to_string(),
         "file.transfer.machine_direct_fetch.v1".to_string(),
-        "controlled-node.safe-self-upgrade.v2".to_string(),
     ];
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        caps.push("controlled-node.safe-self-upgrade.v2".to_string());
+    }
     for extra in bridge.capabilities() {
         if !caps.contains(&extra) && caps.len() < MAX_AUTH_CAPABILITIES {
             caps.push(extra);
@@ -243,12 +256,14 @@ pub async fn run_ws_loop(
             Ok((ws_stream, _)) => {
                 let (mut ws_sink, mut ws_read) = ws_stream.split();
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                let (auth_tx, auth_rx) = watch::channel(false);
                 let auth_frame = build_auth_frame(&cred_snapshot, bridge.as_ref());
                 if ws_sink
                     .send(Message::Text(auth_frame.to_string().into()))
                     .await
                     .is_err()
                 {
+                    let _ = auth_tx.send(false);
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                     continue;
@@ -264,13 +279,18 @@ pub async fn run_ws_loop(
                     tokio::select! {
                         changed = shutdown_rx.changed() => {
                             if changed.is_ok() && *shutdown_rx.borrow() {
+                                let _ = auth_tx.send(false);
                                 let _ = ws_sink.close().await;
                                 exec_worker.cancel_all().await;
                                 return ConnectionExitReason::Shutdown;
                             }
                         }
                         Some(outbound) = out_rx.recv() => {
+                            if !*auth_rx.borrow() {
+                                continue;
+                            }
                             if ws_sink.send(Message::Text(outbound.to_string().into())).await.is_err() {
+                                let _ = auth_tx.send(false);
                                 break;
                             }
                         }
@@ -278,6 +298,7 @@ pub async fn run_ws_loop(
                             let _ = write_liveness_lease(&cfg);
                             if last_inbound.elapsed() > Duration::from_millis(SILENCE_TIMEOUT_MS) {
                                 eprintln!("imcodes-edge: ws silence timeout, reconnecting");
+                                let _ = auth_tx.send(false);
                                 session_auth = SessionAuthState::default();
                                 break;
                             }
@@ -287,6 +308,7 @@ pub async fn run_ws_loop(
                                 "sentAt": now_epoch_ms(),
                             });
                             if ws_sink.send(Message::Text(hb.to_string().into())).await.is_err() {
+                                let _ = auth_tx.send(false);
                                 session_auth = SessionAuthState::default();
                                 break;
                             }
@@ -299,6 +321,8 @@ pub async fn run_ws_loop(
                                     let decision = handle_inbound_text_frame(
                                         &txt,
                                         &mut session_auth,
+                                        &auth_tx,
+                                        &auth_rx,
                                         &cred_shared,
                                         &cfg,
                                         &exec_worker,
@@ -313,6 +337,7 @@ pub async fn run_ws_loop(
                                         backoff_ms = INITIAL_BACKOFF_MS;
                                     }
                                     if decision == InboundDecision::Reconnect {
+                                        let _ = auth_tx.send(false);
                                         let _ = ws_sink.close().await;
                                         break;
                                     }
@@ -322,6 +347,7 @@ pub async fn run_ws_loop(
                                     let _ = ws_sink.send(Message::Pong(p)).await;
                                 }
                                 Some(Ok(Message::Close(frame))) => {
+                                    let _ = auth_tx.send(false);
                                     session_auth = SessionAuthState::default();
                                     if let Some(cf) = frame {
                                         let code = u16::from(cf.code);
@@ -340,6 +366,7 @@ pub async fn run_ws_loop(
                                     break;
                                 }
                                 Some(Err(_)) | None => {
+                                    let _ = auth_tx.send(false);
                                     session_auth = SessionAuthState::default();
                                     break;
                                 }
@@ -349,6 +376,7 @@ pub async fn run_ws_loop(
                     }
                 }
 
+                let _ = auth_tx.send(false);
                 exec_worker.cancel_all().await;
                 if let Some(exit) = permanent_close {
                     return exit;
@@ -444,6 +472,7 @@ mod tests {
         let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, _rx) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(false);
         let mut session = SessionAuthState::default();
 
         // Pre-auth privileged messages must produce zero side effects
@@ -456,6 +485,8 @@ mod tests {
             let dec = handle_inbound_text_frame(
                 &payload.to_string(),
                 &mut session,
+                &auth_tx,
+                &auth_rx,
                 &cred_shared,
                 &cfg,
                 &exec_worker,
@@ -468,6 +499,7 @@ mod tests {
             .await;
             assert_eq!(dec, InboundDecision::Continue);
             assert!(!session.authenticated);
+            assert!(!*auth_rx.borrow());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(out_rx.try_recv().is_err());
@@ -484,6 +516,8 @@ mod tests {
             let dec = handle_inbound_text_frame(
                 &bad_ack.to_string(),
                 &mut session,
+                &auth_tx,
+                &auth_rx,
                 &cred_shared,
                 &cfg,
                 &exec_worker,
@@ -496,6 +530,7 @@ mod tests {
             .await;
             assert_eq!(dec, InboundDecision::Reconnect);
             assert!(!session.authenticated);
+            assert!(!*auth_rx.borrow());
         }
 
         // Valid heartbeat_ack authenticates session and unlocks commands
@@ -508,6 +543,8 @@ mod tests {
         let dec = handle_inbound_text_frame(
             &valid_ack.to_string(),
             &mut session,
+            &auth_tx,
+            &auth_rx,
             &cred_shared,
             &cfg,
             &exec_worker,
@@ -520,11 +557,14 @@ mod tests {
         .await;
         assert_eq!(dec, InboundDecision::Continue);
         assert!(session.authenticated);
+        assert!(*auth_rx.borrow());
 
         let dir_req = json!({ "type": "file.directory_list", "requestId": "req-auth", "path": dir.to_string_lossy() });
         handle_inbound_text_frame(
             &dir_req.to_string(),
             &mut session,
+            &auth_tx,
+            &auth_rx,
             &cred_shared,
             &cfg,
             &exec_worker,
@@ -538,7 +578,7 @@ mod tests {
         let reply = out_rx.recv().await.unwrap();
         assert_eq!(reply["type"], "file.directory_list_done");
 
-        // Later bad heartbeat_ack revokes authenticated state
+        // Later bad heartbeat_ack revokes authenticated state and flips auth_rx false
         let revoked_ack = json!({
             "type": "heartbeat_ack",
             "abiProfile": "edge",
@@ -548,6 +588,8 @@ mod tests {
         let dec2 = handle_inbound_text_frame(
             &revoked_ack.to_string(),
             &mut session,
+            &auth_tx,
+            &auth_rx,
             &cred_shared,
             &cfg,
             &exec_worker,
@@ -560,6 +602,7 @@ mod tests {
         .await;
         assert_eq!(dec2, InboundDecision::Reconnect);
         assert!(!session.authenticated);
+        assert!(!*auth_rx.borrow());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

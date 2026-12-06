@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::Duration;
 use uuid::Uuid;
 
@@ -423,6 +423,17 @@ pub struct UpgradeCoordinator {
     deferred_target: Arc<Mutex<Option<String>>>,
 }
 
+async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if !*auth_rx.borrow_and_update() {
+            return;
+        }
+        if auth_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 impl UpgradeCoordinator {
     pub fn new(
         cfg: EdgeConfig,
@@ -442,8 +453,12 @@ impl UpgradeCoordinator {
         &self,
         cmd: &Value,
         outbound_tx: mpsc::UnboundedSender<Value>,
-        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        shutdown_tx: watch::Sender<bool>,
+        auth_rx: watch::Receiver<bool>,
     ) {
+        if !*auth_rx.borrow() {
+            return;
+        }
         let target_version = cmd
             .get("targetVersion")
             .and_then(|v| v.as_str())
@@ -451,6 +466,15 @@ impl UpgradeCoordinator {
             .unwrap_or("latest")
             .to_string();
         let force = cmd.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+            let _ = outbound_tx.send(json!({
+                "type": "daemon.upgrade_blocked",
+                "reason": "unsupported_platform",
+                "targetVersion": target_version,
+            }));
+            return;
+        }
 
         if self.bridge.is_upgrade_blocked() && !force {
             *self.deferred_target.lock().await = Some(target_version.clone());
@@ -462,21 +486,26 @@ impl UpgradeCoordinator {
             return;
         }
 
-        self.start_upgrade(target_version, outbound_tx, shutdown_tx)
+        self.start_upgrade(target_version, outbound_tx, shutdown_tx, auth_rx)
             .await;
     }
 
     pub async fn retry_deferred_if_ready(
         &self,
         outbound_tx: mpsc::UnboundedSender<Value>,
-        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        shutdown_tx: watch::Sender<bool>,
+        auth_rx: watch::Receiver<bool>,
     ) {
-        if self.bridge.is_upgrade_blocked() {
+        if !*auth_rx.borrow() || self.bridge.is_upgrade_blocked() {
+            return;
+        }
+        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
             return;
         }
         let target = { self.deferred_target.lock().await.take() };
         if let Some(ver) = target {
-            self.start_upgrade(ver, outbound_tx, shutdown_tx).await;
+            self.start_upgrade(ver, outbound_tx, shutdown_tx, auth_rx)
+                .await;
         }
     }
 
@@ -484,16 +513,22 @@ impl UpgradeCoordinator {
         &self,
         target_version: String,
         outbound_tx: mpsc::UnboundedSender<Value>,
-        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        shutdown_tx: watch::Sender<bool>,
+        auth_rx: watch::Receiver<bool>,
     ) {
+        if !*auth_rx.borrow() {
+            return;
+        }
         {
             let mut lock = self.in_flight.lock().await;
             if *lock {
-                let _ = outbound_tx.send(json!({
-                    "type": "daemon.upgrade_blocked",
-                    "reason": "already_in_progress",
-                    "targetVersion": target_version,
-                }));
+                if *auth_rx.borrow() {
+                    let _ = outbound_tx.send(json!({
+                        "type": "daemon.upgrade_blocked",
+                        "reason": "already_in_progress",
+                        "targetVersion": target_version,
+                    }));
+                }
                 return;
             }
             *lock = true;
@@ -502,20 +537,22 @@ impl UpgradeCoordinator {
         let this = self.clone();
         tokio::spawn(async move {
             let res = this
-                .execute_upgrade(&target_version, &outbound_tx, &shutdown_tx)
+                .execute_upgrade(&target_version, &outbound_tx, &shutdown_tx, auth_rx)
                 .await;
             *this.in_flight.lock().await = false;
             if let Err(err) = res {
-                let _ = atomic_write_json(
-                    &this.cfg.upgrade_result_path(),
-                    &UpgradeResultRecord {
-                        version: target_version,
-                        ok: false,
-                        rolled_back: false,
-                        reason: Some(err),
-                        updated_at: now_epoch_ms(),
-                    },
-                );
+                if err != "session_revoked" {
+                    let _ = atomic_write_json(
+                        &this.cfg.upgrade_result_path(),
+                        &UpgradeResultRecord {
+                            version: target_version,
+                            ok: false,
+                            rolled_back: false,
+                            reason: Some(err),
+                            updated_at: now_epoch_ms(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -524,8 +561,16 @@ impl UpgradeCoordinator {
         &self,
         target_version: &str,
         outbound_tx: &mpsc::UnboundedSender<Value>,
-        shutdown_tx: &tokio::sync::watch::Sender<bool>,
+        shutdown_tx: &watch::Sender<bool>,
+        mut auth_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
+        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+            return Err("unsupported_platform".to_string());
+        }
+        if !*auth_rx.borrow() {
+            return Err("session_revoked".to_string());
+        }
+
         let cred = self.cred.lock().await.clone();
         let origin = normalize_server_origin(&cred.server_url)?;
         let os = runtime_os();
@@ -542,14 +587,15 @@ impl UpgradeCoordinator {
             "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
             cred.server_id
         );
-        let resp = client
-            .get(&artifact_url)
-            .bearer_auth(&cred.token)
-            .header("X-Server-Id", &cred.server_id)
-            .header("x-imcodes-node-runtime-arch", arch)
-            .send()
-            .await
-            .map_err(|e| format!("artifact_fetch:{e}"))?;
+        let resp = tokio::select! {
+            _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
+            r = client
+                .get(&artifact_url)
+                .bearer_auth(&cred.token)
+                .header("X-Server-Id", &cred.server_id)
+                .header("x-imcodes-node-runtime-arch", arch)
+                .send() => r.map_err(|e| format!("artifact_fetch:{e}"))?,
+        };
 
         let hdrs = parse_and_validate_artifact_headers(
             resp.headers(),
@@ -568,25 +614,29 @@ impl UpgradeCoordinator {
             if redir_parsed.scheme() != "https" {
                 return Err("insecure_external_redirect_scheme".to_string());
             }
-            let dl_resp = client
-                .get(location)
-                .send()
-                .await
-                .map_err(|e| format!("external_artifact_fetch:{e}"))?;
+            let dl_resp = tokio::select! {
+                _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
+                r = client.get(location).send() => r.map_err(|e| format!("external_artifact_fetch:{e}"))?,
+            };
             if !dl_resp.status().is_success() {
                 return Err(format!("external_artifact_http_{}", dl_resp.status().as_u16()));
             }
-            dl_resp
-                .bytes()
-                .await
-                .map_err(|e| format!("external_artifact_read:{e}"))?
+            tokio::select! {
+                _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
+                b = dl_resp.bytes() => b.map_err(|e| format!("external_artifact_read:{e}"))?,
+            }
         } else if resp.status().is_success() {
-            resp.bytes()
-                .await
-                .map_err(|e| format!("artifact_read:{e}"))?
+            tokio::select! {
+                _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
+                b = resp.bytes() => b.map_err(|e| format!("artifact_read:{e}"))?,
+            }
         } else {
             return Err(format!("artifact_http_{}", resp.status().as_u16()));
         };
+
+        if !*auth_rx.borrow() {
+            return Err("session_revoked".to_string());
+        }
 
         let staging_dir = std::env::temp_dir().join(format!("imcodes-edge-upgrade-{}", Uuid::new_v4()));
         fs::create_dir_all(&staging_dir).map_err(|e| format!("mkdir_stage:{e}"))?;
@@ -611,16 +661,26 @@ impl UpgradeCoordinator {
             .binary_path
             .clone()
             .or_else(|| std::env::current_exe().ok())
-            .ok_or("missing_current_exe")?;
+            .ok_or_else(|| {
+                let _ = fs::remove_dir_all(&staging_dir);
+                "missing_current_exe".to_string()
+            })?;
+
+        if !*auth_rx.borrow() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err("session_revoked".to_string());
+        }
 
         if self.bridge.is_upgrade_blocked() {
             let _ = fs::remove_dir_all(&staging_dir);
             *self.deferred_target.lock().await = Some(target_version.to_string());
-            let _ = outbound_tx.send(json!({
-                "type": "daemon.upgrade_blocked",
-                "reason": "session_busy",
-                "targetVersion": target_version,
-            }));
+            if *auth_rx.borrow() {
+                let _ = outbound_tx.send(json!({
+                    "type": "daemon.upgrade_blocked",
+                    "reason": "session_busy",
+                    "targetVersion": target_version,
+                }));
+            }
             return Ok(());
         }
 
@@ -640,7 +700,6 @@ impl UpgradeCoordinator {
                 authenticode_signer_sha256: hdrs.authenticode_signer_sha256.clone(),
             },
         };
-        let _ = atomic_write_json(&current_exe.with_extension("manifest.json"), &manifest);
 
         let _ = outbound_tx.send(json!({
             "type": "daemon.upgrading",
@@ -652,110 +711,41 @@ impl UpgradeCoordinator {
         // Close old WS loop before spawning the replacement so only the replacement holds the session.
         let _ = shutdown_tx.send(true);
 
-        #[cfg(windows)]
-        {
-            let ps_path = staging_dir.join("upgrade.ps1");
-            let backup_path = PathBuf::from(format!(
-                "{}{}",
-                current_exe.display(),
-                CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
-            ));
-            let expected_signer = hdrs.authenticode_signer_sha256.clone().unwrap_or_default();
-            let script = format!(
-                "$ErrorActionPreference = 'Stop'\r\n\
-                 $pidToWait = {}\r\n\
-                 $oldExe = '{}'\r\n\
-                 $bakExe = '{}'\r\n\
-                 $newExe = '{}'\r\n\
-                 $leasePath = '{}'\r\n\
-                 $resPath = '{}'\r\n\
-                 $expectedSigner = '{}'\r\n\
-                 $expectedVer = '{}'\r\n\
-                 while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 150 }}\r\n\
-                 $sig = Get-AuthenticodeSignature -LiteralPath $newExe\r\n\
-                 if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ throw 'invalid_signature' }}\r\n\
-                 if (Test-Path $bakExe) {{ Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }}\r\n\
-                 Move-Item -Force $oldExe $bakExe\r\n\
-                 Move-Item -Force $newExe $oldExe\r\n\
-                 $preMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()\r\n\
-                 $p = Start-Process -FilePath $oldExe -ArgumentList '--headless','--credential','{}','--state-dir','{}' -WindowStyle Hidden -PassThru\r\n\
-                 $healthy = $false\r\n\
-                 $deadline = [DateTime]::UtcNow.AddSeconds(20)\r\n\
-                 while ([DateTime]::UtcNow -lt $deadline) {{\r\n\
-                   if (Test-Path $leasePath) {{\r\n\
-                     try {{\r\n\
-                       $j = Get-Content -Raw $leasePath | ConvertFrom-Json\r\n\
-                       if ($j.version -eq 1 -and [int]$j.pid -eq $p.Id -and [int64]$j.updatedAt -ge $preMs) {{ $healthy = $true; break }}\r\n\
-                     }} catch {{}}\r\n\
-                   }}\r\n\
-                   if ($p.HasExited) {{ break }}\r\n\
-                   Start-Sleep -Milliseconds 150\r\n\
-                 }}\r\n\
-                 if (-not $healthy) {{\r\n\
-                   if (-not $p.HasExited) {{ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }}\r\n\
-                   if (Test-Path $bakExe) {{ Move-Item -Force $bakExe $oldExe }}\r\n\
-                   Start-Process -FilePath $oldExe -ArgumentList '--headless','--credential','{}','--state-dir','{}' -WindowStyle Hidden\r\n\
-                   @{{ version=$expectedVer; ok=$false; rolledBack=$true; reason='health_lease_timeout'; updatedAt=$preMs }} | ConvertTo-Json | Set-Content -Encoding UTF8 $resPath\r\n\
-                 }} else {{\r\n\
-                   @{{ version=$expectedVer; ok=$true; rolledBack=$false; updatedAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }} | ConvertTo-Json | Set-Content -Encoding UTF8 $resPath\r\n\
-                 }}\r\n",
-                std::process::id(),
-                current_exe.display(),
-                backup_path.display(),
-                staged_bin.display(),
-                self.cfg.health_lease_path().display(),
-                self.cfg.upgrade_result_path().display(),
-                expected_signer,
-                hdrs.version,
-                self.cfg.credential_path.display(),
-                self.cfg.state_dir.display(),
-                self.cfg.credential_path.display(),
-                self.cfg.state_dir.display(),
+        let cred_arg = self.cfg.credential_path.to_string_lossy().to_string();
+        let state_arg = self.cfg.state_dir.to_string_lossy().to_string();
+        let health_path = self.cfg.health_lease_path();
+        let res_path = self.cfg.upgrade_result_path();
+        let target_ver = hdrs.version.clone();
+        let manifest_path = current_exe.with_extension("manifest.json");
+        let spawn_args_owned = [
+            "--headless".to_string(),
+            "--credential".to_string(),
+            cred_arg,
+            "--state-dir".to_string(),
+            state_arg,
+        ];
+
+        let handle_res = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = spawn_args_owned.iter().map(|s| s.as_str()).collect();
+            let res = replace_relaunch_and_verify_health(
+                &current_exe,
+                &staged_bin,
+                &target_ver,
+                &health_path,
+                &res_path,
+                &refs,
+                DEFAULT_HEALTH_VERIFY_TIMEOUT_MS,
+                true,
             );
-            fs::write(&ps_path, crate::service::encode_utf16le_bom(&script))
-                .map_err(|e| format!("write_ps:{e}"))?;
-            let _ = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &ps_path.to_string_lossy()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            return Ok(());
-        }
-
-        #[cfg(not(windows))]
-        {
-            let cred_arg = self.cfg.credential_path.to_string_lossy().to_string();
-            let state_arg = self.cfg.state_dir.to_string_lossy().to_string();
-            let health_path = self.cfg.health_lease_path();
-            let res_path = self.cfg.upgrade_result_path();
-            let target_ver = hdrs.version.clone();
-            let spawn_args_owned = [
-                "--headless".to_string(),
-                "--credential".to_string(),
-                cred_arg,
-                "--state-dir".to_string(),
-                state_arg,
-            ];
-
-            let handle_res = tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = spawn_args_owned.iter().map(|s| s.as_str()).collect();
-                let res = replace_relaunch_and_verify_health(
-                    &current_exe,
-                    &staged_bin,
-                    &target_ver,
-                    &health_path,
-                    &res_path,
-                    &refs,
-                    DEFAULT_HEALTH_VERIFY_TIMEOUT_MS,
-                    true,
-                );
-                let _ = fs::remove_dir_all(&staging_dir);
-                res
-            })
-            .await
-            .map_err(|e| format!("upgrade_join:{e}"))?;
-            return handle_res;
-        }
+            let _ = fs::remove_dir_all(&staging_dir);
+            if res.is_ok() {
+                let _ = atomic_write_json(&manifest_path, &manifest);
+            }
+            res
+        })
+        .await
+        .map_err(|e| format!("upgrade_join:{e}"))?;
+        handle_res
     }
 }
 
@@ -864,13 +854,100 @@ mod tests {
         };
         let coord = UpgradeCoordinator::new(cfg, Arc::new(Mutex::new(cred)), Arc::new(BusyBridge));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (stx, _srx) = tokio::sync::watch::channel(false);
+        let (stx, _srx) = watch::channel(false);
+        let (_atx, arx) = watch::channel(true);
         coord
-            .handle_command(&json!({ "type": "daemon.upgrade", "targetVersion": "0.1.3" }), tx, stx)
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "0.1.3" }),
+                tx,
+                stx,
+                arx,
+            )
             .await;
         let reply = rx.recv().await.unwrap();
         assert_eq!(reply["type"], "daemon.upgrade_blocked");
         assert_eq!(reply["reason"], "session_busy");
+    }
+
+    #[tokio::test]
+    async fn revoked_session_aborts_in_flight_upgrade_fetch_without_swap_or_manifest() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("imcodes_upg_rev_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("imcodes-edge");
+        fs::write(&fake_exe, b"old-binary").unwrap();
+        let old_manifest = dir.join("imcodes-edge.manifest.json");
+        fs::write(&old_manifest, b"{\"build\":{\"version\":\"0.1.1\"}}").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      x-imcodes-node-artifact-abi-profile: edge\r\n\
+                      x-imcodes-node-artifact-sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\
+                      x-imcodes-node-artifact-version: 0.1.3\r\n\
+                      x-imcodes-node-artifact-size-bytes: 100\r\n\
+                      Content-Length: 100\r\n\r\npartial",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(fake_exe.clone()),
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: format!("http://127.0.0.1:{}", addr.port()),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let coord = UpgradeCoordinator::new(
+            cfg.clone(),
+            Arc::new(Mutex::new(cred)),
+            Arc::new(crate::extension::NoopRemoteDesktopBridge),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stx, _srx) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(true);
+
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "0.1.3" }),
+                tx,
+                stx,
+                auth_rx,
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = auth_tx.send(false);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(fs::read(&fake_exe).unwrap(), b"old-binary");
+        assert!(fs::read_to_string(&old_manifest).unwrap().contains("0.1.1"));
+        assert!(!cfg.upgrade_result_path().exists());
+        assert!(rx.try_recv().is_err());
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

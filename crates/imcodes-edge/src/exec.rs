@@ -44,7 +44,11 @@ impl MachineExecWorker {
         &self,
         cmd: Value,
         outbound_tx: mpsc::UnboundedSender<Value>,
+        mut auth_rx: watch::Receiver<bool>,
     ) {
+        if !*auth_rx.borrow() {
+            return;
+        }
         let correlation_id = match cmd.get("correlationId").and_then(|v| v.as_str()) {
             Some(s) if !s.trim().is_empty() && s.len() <= 128 => s.to_string(),
             _ => return,
@@ -54,15 +58,17 @@ impl MachineExecWorker {
         {
             let mut active = self.active.lock().await;
             if active.len() >= MAX_CONCURRENT_EXEC || active.contains_key(&correlation_id) {
-                let _ = outbound_tx.send(error_result(
-                    &correlation_id,
-                    if active.len() >= MAX_CONCURRENT_EXEC {
-                        "busy"
-                    } else {
-                        "duplicate_correlation_id"
-                    },
-                    0,
-                ));
+                if *auth_rx.borrow() {
+                    let _ = outbound_tx.send(error_result(
+                        &correlation_id,
+                        if active.len() >= MAX_CONCURRENT_EXEC {
+                            "busy"
+                        } else {
+                            "duplicate_correlation_id"
+                        },
+                        0,
+                    ));
+                }
                 return;
             }
             active.insert(correlation_id.clone(), cancel_tx);
@@ -70,10 +76,30 @@ impl MachineExecWorker {
 
         let worker = self.clone();
         tokio::spawn(async move {
-            let result = execute_single(&correlation_id, &cmd, outbound_tx.clone(), cancel_rx).await;
+            let result = execute_single(
+                &correlation_id,
+                &cmd,
+                outbound_tx.clone(),
+                cancel_rx,
+                &mut auth_rx,
+            )
+            .await;
             worker.active.lock().await.remove(&correlation_id);
-            let _ = outbound_tx.send(result);
+            if *auth_rx.borrow() {
+                let _ = outbound_tx.send(result);
+            }
         });
+    }
+}
+
+async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if !*auth_rx.borrow_and_update() {
+            return;
+        }
+        if auth_rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -213,6 +239,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
     correlation_id: String,
     outbound_tx: mpsc::UnboundedSender<Value>,
     seq_counter: Arc<Mutex<u64>>,
+    auth_rx: watch::Receiver<bool>,
 ) -> StreamCapture {
     let mut raw_buf = [0u8; 32 * 1024];
     let mut pending: Vec<u8> = Vec::new();
@@ -226,7 +253,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
             Ok(n) => n,
             Err(_) => break,
         };
-        if truncated {
+        if truncated || !*auth_rx.borrow() {
             // Drain remaining pipe data without allocating unbounded memory so child won't block.
             continue;
         }
@@ -248,6 +275,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
                     &correlation_id,
                     &outbound_tx,
                     &seq_counter,
+                    &auth_rx,
                     &mut acc,
                     &mut total_bytes,
                     &mut truncated,
@@ -263,6 +291,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
                 &correlation_id,
                 &outbound_tx,
                 &seq_counter,
+                &auth_rx,
                 &mut acc,
                 &mut total_bytes,
                 &mut truncated,
@@ -271,7 +300,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
         }
     }
 
-    if !pending.is_empty() && !truncated {
+    if !pending.is_empty() && !truncated && *auth_rx.borrow() {
         let text = String::from_utf8_lossy(&pending).into_owned();
         forward_text_pieces(
             &text,
@@ -279,6 +308,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
             &correlation_id,
             &outbound_tx,
             &seq_counter,
+            &auth_rx,
             &mut acc,
             &mut total_bytes,
             &mut truncated,
@@ -328,12 +358,17 @@ async fn forward_text_pieces(
     correlation_id: &str,
     outbound_tx: &mpsc::UnboundedSender<Value>,
     seq_counter: &Arc<Mutex<u64>>,
+    auth_rx: &watch::Receiver<bool>,
     acc: &mut String,
     total_bytes: &mut usize,
     truncated: &mut bool,
 ) {
     let mut offset = 0usize;
     while offset < text.len() && !*truncated {
+        if !*auth_rx.borrow() {
+            *truncated = true;
+            break;
+        }
         let remaining_cap = REMOTE_EXEC_MAX_OUTPUT_BYTES.saturating_sub(*total_bytes);
         if remaining_cap == 0 {
             *truncated = true;
@@ -354,13 +389,15 @@ async fn forward_text_pieces(
         *seq_guard += 1;
         drop(seq_guard);
 
-        let _ = outbound_tx.send(json!({
-            "type": "machine.exec_chunk",
-            "correlationId": correlation_id,
-            "seq": seq,
-            "stream": stream_name,
-            "chunk": piece,
-        }));
+        if *auth_rx.borrow() {
+            let _ = outbound_tx.send(json!({
+                "type": "machine.exec_chunk",
+                "correlationId": correlation_id,
+                "seq": seq,
+                "stream": stream_name,
+                "chunk": piece,
+            }));
+        }
 
         offset += rel;
         if *total_bytes >= REMOTE_EXEC_MAX_OUTPUT_BYTES && offset < text.len() {
@@ -374,7 +411,11 @@ async fn execute_single(
     cmd: &Value,
     outbound_tx: mpsc::UnboundedSender<Value>,
     mut cancel_rx: watch::Receiver<bool>,
+    auth_rx: &mut watch::Receiver<bool>,
 ) -> Value {
+    if !*auth_rx.borrow() {
+        return error_result(correlation_id, "cancelled", 0);
+    }
     let started = Instant::now();
     let shell = match cmd.get("shell").and_then(|v| v.as_str()) {
         Some(s) => s,
@@ -413,6 +454,7 @@ async fn execute_single(
         correlation_id.to_string(),
         outbound_tx.clone(),
         seq_counter.clone(),
+        auth_rx.clone(),
     ));
     let stderr_task = tokio::spawn(pump_stream(
         stderr_pipe,
@@ -420,6 +462,7 @@ async fn execute_single(
         correlation_id.to_string(),
         outbound_tx,
         seq_counter,
+        auth_rx.clone(),
     ));
 
     let mut timed_out = false;
@@ -434,6 +477,12 @@ async fn execute_single(
             None
         }
         _ = cancel_rx.changed() => {
+            cancelled = true;
+            kill_process_tree(&mut child).await;
+            let _ = child.wait().await;
+            None
+        }
+        _ = wait_auth_revoked(auth_rx) => {
             cancelled = true;
             kill_process_tree(&mut child).await;
             let _ = child.wait().await;
@@ -489,6 +538,7 @@ mod tests {
         #[cfg(not(windows))]
         let (shell, cmd_str) = ("sh", "printf 'hello-edge-测试\\n'");
 
+        let (_auth_tx, auth_rx) = watch::channel(true);
         worker
             .dispatch(
                 json!({
@@ -499,6 +549,7 @@ mod tests {
                     "timeoutMs": 5000
                 }),
                 tx,
+                auth_rx,
             )
             .await;
 
@@ -530,6 +581,7 @@ mod tests {
         #[cfg(windows)]
         let (shell, cmd_str) = ("cmd", "ping -n 15 127.0.0.1 >nul");
 
+        let (_auth_tx, auth_rx) = watch::channel(true);
         worker
             .dispatch(
                 json!({
@@ -540,6 +592,7 @@ mod tests {
                     "timeoutMs": 1000
                 }),
                 tx,
+                auth_rx,
             )
             .await;
 
@@ -565,6 +618,7 @@ mod tests {
         #[cfg(windows)]
         let (shell, cmd_str) = ("cmd", "ping -n 4 127.0.0.1 >nul");
 
+        let (_auth_tx, auth_rx) = watch::channel(true);
         for i in 0..10 {
             worker
                 .dispatch(
@@ -576,6 +630,7 @@ mod tests {
                         "timeoutMs": 5000
                     }),
                     tx.clone(),
+                    auth_rx.clone(),
                 )
                 .await;
         }
@@ -589,6 +644,7 @@ mod tests {
                     "timeoutMs": 5000
                 }),
                 tx,
+                auth_rx,
             )
             .await;
 
@@ -611,5 +667,43 @@ mod tests {
         let boundary = floor_char_boundary(&text, REMOTE_EXEC_MAX_CHUNK_BYTES);
         assert!(boundary <= REMOTE_EXEC_MAX_CHUNK_BYTES);
         assert_eq!(boundary % 4, 0);
+    }
+
+    #[tokio::test]
+    async fn revoked_session_kills_active_exec_and_suppresses_late_output() {
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        #[cfg(not(windows))]
+        let (shell, cmd_str) = ("sh", "sleep 5 && echo should-not-appear");
+        #[cfg(windows)]
+        let (shell, cmd_str) = ("cmd", "ping -n 6 127.0.0.1 >nul && echo should-not-appear");
+
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-rev-exec",
+                    "shell": shell,
+                    "command": cmd_str,
+                    "timeoutMs": 10_000
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(worker.active_count().await, 1);
+        let _ = auth_tx.send(false);
+
+        for _ in 0..30 {
+            if worker.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(worker.active_count().await, 0);
+        assert!(rx.try_recv().is_err(), "revoked session must suppress final exec_result");
     }
 }

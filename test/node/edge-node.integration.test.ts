@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -243,6 +243,15 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         res.end('uploaded-via-relay-edge');
         return;
       }
+      if (req.method === 'GET' && req.url === '/relay/slow-upload') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '200' });
+        res.write('partial-chunk');
+        const t = setTimeout(() => {
+          if (!res.destroyed) res.end();
+        }, 5000);
+        res.on('close', () => clearTimeout(t));
+        return;
+      }
       res.writeHead(404);
       res.end();
     });
@@ -439,10 +448,53 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       );
       expect(existsSync(upAtt.daemonPath)).toBe(false);
 
+      // Start in-flight exec and slow upload, then revoke via mismatched heartbeat_ack -> must abort cleanly
+      connectedWs!.send(JSON.stringify({
+        type: 'machine.exec',
+        correlationId: 'exec-revoked-live',
+        shell: execShell,
+        command: timeoutCmd,
+        timeoutMs: 10_000,
+      }));
+      connectedWs!.send(JSON.stringify({
+        type: 'file.upload_fetch',
+        uploadId: 'up-revoked-live',
+        filename: 'revoked-live.bin',
+        originalName: 'revoked-live.bin',
+        targetPath: sampleDir,
+        size: 200,
+        downloadUrl: `${serverUrl}/relay/slow-upload`,
+      }));
+      await waitFor(
+        () => inboundMessages.some((m) => m.type === 'file.upload_progress' && m.uploadId === 'up-revoked-live'),
+        10_000,
+        'in-flight upload progress before revocation',
+      );
+
+      const reconnectPromise = new Promise<WebSocket>((resolveWs) => {
+        wss.once('connection', (ws) => resolveWs(ws));
+      });
+      connectedWs!.send(JSON.stringify({
+        type: 'heartbeat_ack',
+        serverId: 'srv_mismatch_revoked',
+        abiProfile: 'edge',
+        nodeId: '9876543210',
+      }));
+      const reconnectedWs = await reconnectPromise;
+      await waitFor(
+        () => inboundMessages.filter((m) => m.type === 'auth').length >= 2,
+        10_000,
+        'reconnect auth frame after revocation',
+      );
+      expect(inboundMessages.some((m) => m.type === 'file.upload_done' && m.uploadId === 'up-revoked-live')).toBe(false);
+      expect(inboundMessages.some((m) => m.type === 'machine.exec_result' && m.correlationId === 'exec-revoked-live')).toBe(false);
+      const leftover = readdirSync(sampleDir);
+      expect(leftover.some((n) => n.includes('revoked-live.bin'))).toBe(false);
+
       const exitPromise = new Promise<number | null>((resolveExit) => {
         child.once('exit', (code) => resolveExit(code));
       });
-      connectedWs!.close(4003, 'revoked');
+      reconnectedWs.close(4003, 'revoked');
       const exitCode = await exitPromise;
       expect(exitCode).toBe(3);
     } finally {
@@ -586,6 +638,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       expect(resultRec.ok).toBe(true);
       expect(resultRec.rolledBack).toBe(false);
       expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(true);
+      expect(existsSync(`${stagedExeCopy.replace(/\.exe$/, '')}.manifest.json`)).toBe(true);
     } finally {
       if (prevExeDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
       else process.env.IMCODES_NODE_EXE_DIR = prevExeDir;
