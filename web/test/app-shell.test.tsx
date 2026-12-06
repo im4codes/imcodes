@@ -20345,7 +20345,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.waitingCount).toBe(0);
       expect(lastCall?.locale).toBe('en');
       expect(lastCall?.activeItems).toEqual([
-        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
       ]);
     });
 
@@ -20379,10 +20379,10 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.totalCount).toBe(5);
       expect(lastCall?.waitingCount).toBe(1);
       expect(lastCall?.activeItems).toEqual([
-        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
-        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
-        { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running' },
-        { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running' },
+        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting', serverId: 'srv-1', sessionName: 'deck_srv1_b' },
+        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
+        { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_c' },
+        { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_d' },
       ]);
     });
 
@@ -20579,6 +20579,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           round: 1,
           startedAt: 1_700_000_500_000,
           detail: 'Editing Pro bridge',
+          taskId: 'tsk_shared',
+          serverId: 'srv-1',
+          sessionName: 'deck_shared_brain',
         },
         {
           label: 'Remote shared task',
@@ -20588,6 +20591,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           stage: 'working',
           round: 1,
           startedAt: 1_700_000_600_000,
+          taskId: 'tsk_shared',
+          serverId: 'srv-2',
+          sessionName: 'deck_shared_brain',
         },
       ]);
     });
@@ -20654,6 +20660,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           startedAt: 1_700_000_500_000,
           detail: 'Confirm scope decision',
           isAbnormal: true,
+          taskId: 'tsk_shared',
+          serverId: 'srv-1',
+          sessionName: 'deck_shared_brain',
         },
         {
           label: 'Remote shared task',
@@ -20663,6 +20672,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           stage: 'working',
           round: 1,
           startedAt: 1_700_000_600_000,
+          taskId: 'tsk_shared',
+          serverId: 'srv-2',
+          sessionName: 'deck_shared_brain',
         },
       ]);
     });
@@ -21388,5 +21400,111 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
     view2.unmount();
     nativeState.value = false;
+  }, 20000);
+
+  it('handles proOpenTask, proOpenSession label/empty fallback, and proOpenVoice while Task Mode is open', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha Project', label: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_srv1_b', project_name: 'Beta Project', label: 'Beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    await waitFor(() => expect(proListeners.has('proOpenTask')).toBe(true));
+    expect(proListeners.has('proOpenSession')).toBe(true);
+    expect(proListeners.has('proOpenVoice')).toBe(true);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_srv1_a').getAttribute('data-is-active')).toBe('true'));
+
+    // 1. proOpenTask opens Global Task Mode cleanly
+    await act(async () => {
+      proListeners.get('proOpenTask')?.({ taskId: 'tsk_42', serverId: 'srv-1', sessionName: 'deck_srv1_b' });
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+
+    // 2. proOpenSession with fallback label dismisses Task Mode and selects matching session
+    await act(async () => {
+      proListeners.get('proOpenSession')?.({ label: 'Beta' });
+    });
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-is-active')).toBe('true');
+    });
+
+    // 3. Re-open Task Mode, then unknown label or empty {} dismisses Task Mode safely without crashing
+    await act(async () => {
+      proListeners.get('proOpenTask')?.({});
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    await act(async () => {
+      proListeners.get('proOpenSession')?.({ label: 'nonexistent-label' });
+    });
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-is-active')).toBe('true');
+
+    await act(async () => {
+      proListeners.get('proOpenTask')?.({});
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    await act(async () => {
+      proListeners.get('proOpenSession')?.({});
+    });
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+
+    // 4. proOpenVoice while Task Mode is open dismisses Task Mode and fires voice on active session
+    await act(async () => {
+      proListeners.get('proOpenTask')?.({});
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    await act(async () => {
+      proListeners.get('proOpenVoice')?.({});
+    });
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-voice-open-count')).toBe('1');
+    });
+
+    view.unmount();
+    globalTaskModeStore.clearSessionState();
+    nativeState.value = false;
+    vi.unstubAllGlobals();
   }, 20000);
 });

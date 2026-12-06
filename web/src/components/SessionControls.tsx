@@ -9397,9 +9397,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (typeof pendingVoiceOpenNonce !== 'number') return;
     if (consumedVoiceOpenNonceRef.current === pendingVoiceOpenNonce) return;
+    if (inputDisabled) return;
     consumedVoiceOpenNonceRef.current = pendingVoiceOpenNonce;
     onPendingVoiceOpenConsumed?.(pendingVoiceOpenNonce);
-    if (inputDisabled) return;
     if (inlineVoiceActiveRef.current) {
       focusComposerForTyping({ moveCursorToEnd: true });
       return;

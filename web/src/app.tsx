@@ -558,6 +558,7 @@ import {
 import {
   buildNativeProActiveItems,
   hasNativeProPlugin,
+  resolveProSessionLabelTarget,
   subscribeNativeProEvents,
   updateNativeProLiveActivity,
 } from './pro-extension.js';
@@ -2176,17 +2177,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const navigateToTargetServerAndSessionRef = useRef<
     (targetServerId?: string | null, targetSession?: string | null) => void
   >(() => {});
+  const dismissNotificationBlockingViewsRef = useRef<() => void>(() => {});
+  const handleSelectServerRef = useRef<(serverId: string) => Promise<void> | void>(() => {});
 
   useEffect(() => {
     if (!pendingProVoice) return;
     const timer = setTimeout(() => {
       updatePendingProVoice((prev) => (prev?.nonce === pendingProVoice.nonce ? null : prev));
-    }, 8000);
+    }, 20000);
     return () => clearTimeout(timer);
   }, [pendingProVoice, updatePendingProVoice]);
 
   useEffect(() => {
     return subscribeNativeProEvents((event) => {
+      if (event.event === 'proOpenTask') {
+        const targetServerId = typeof event.payload?.serverId === 'string' && event.payload.serverId.trim()
+          ? event.payload.serverId.trim()
+          : null;
+        updatePendingProVoice(null);
+        dismissNotificationBlockingViewsRef.current();
+        if (
+          targetServerId
+          && targetServerId !== selectedServerIdRef.current
+          && serversRef.current.some((s) => s.id === targetServerId)
+        ) {
+          void handleSelectServerRef.current(targetServerId);
+        }
+        setShowTaskMode(true);
+        return;
+      }
       if (event.event === 'proOpenSession') {
         const targetServerId = typeof event.payload?.serverId === 'string' && event.payload.serverId.trim()
           ? event.payload.serverId.trim()
@@ -2194,9 +2213,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
           ? event.payload.sessionName.trim()
           : null;
+        const targetLabel = typeof event.payload?.label === 'string' && event.payload.label.trim()
+          ? event.payload.label.trim()
+          : null;
         updatePendingProVoice(null);
+        dismissNotificationBlockingViewsRef.current();
         if (targetServerId || targetSession) {
           navigateToTargetServerAndSessionRef.current(targetServerId, targetSession);
+          return;
+        }
+        if (targetLabel) {
+          const resolved = resolveProSessionLabelTarget(targetLabel, {
+            servers: serversRef.current,
+            mainSessions: navigableMainSessionsRef.current,
+            subSessions: subSessionsRef.current,
+          });
+          if (resolved) {
+            navigateToTargetServerAndSessionRef.current(resolved.serverId, resolved.sessionName);
+          }
+          return;
+        }
+        if (
+          selectedServerIdRef.current
+          && !activeSessionRef.current
+          && navigableMainSessionsRef.current.length > 0
+        ) {
+          navigateToTargetServerAndSessionRef.current(
+            selectedServerIdRef.current,
+            navigableMainSessionsRef.current[0]!.name,
+          );
         }
         return;
       }
@@ -2207,13 +2252,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
           ? event.payload.sessionName.trim()
           : null;
+        dismissNotificationBlockingViewsRef.current();
+        const fallbackSession = (!targetServerId && !targetSession && !activeSessionRef.current)
+          ? (navigableMainSessionsRef.current[0]?.name ?? null)
+          : null;
+        const resolvedSession = targetSession ?? fallbackSession;
         const nextNonce = ++proVoiceNonceRef.current;
         updatePendingProVoice({
           serverId: targetServerId ?? selectedServerIdRef.current ?? null,
-          sessionName: targetSession,
+          sessionName: resolvedSession,
           nonce: nextNonce,
         });
-        navigateToTargetServerAndSessionRef.current(targetServerId, targetSession);
+        navigateToTargetServerAndSessionRef.current(targetServerId, resolvedSession);
         return;
       }
       if (event.event === 'proEntitlementChanged') {
@@ -11083,6 +11133,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     switchToOwnedServerInApp(serverId, serverName, options);
   }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, switchToOwnedServerInApp, writeSafeHashState]);
+  handleSelectServerRef.current = handleSelectServer;
 
   const handleSelectServerForShare = useCallback((serverId: string) => {
     if (!serverId || serverId === selectedServerIdRef.current) return;
@@ -11432,6 +11483,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowCloudDocs(false);
     setShowMobileServerMenu(false);
   }, [closeControlledNodes]);
+  dismissNotificationBlockingViewsRef.current = dismissNotificationBlockingViews;
 
   // Helper: navigate to a session (main or sub) without reload.
   // For sub-sessions, if sub-session data isn't loaded yet, queues a pending nav.
@@ -15453,7 +15505,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   : null}
                 onPendingTaskQuoteConsumed={consumePendingTaskQuote}
                 pendingVoiceOpenNonce={(!showTaskMode && s.name === activeSession)
-                  ? matchesPendingProVoiceTarget(selectedServerId, s.name, openSubIds.size === 0)
+                  ? matchesPendingProVoiceTarget(
+                    selectedServerId,
+                    s.name,
+                    openSubIds.size === 0 || (!isMobile && (!focusedSubId || !openSubIds.has(focusedSubId))),
+                  )
                   : null}
                 onPendingVoiceOpenConsumed={consumePendingProVoice}
                 pendingCollapseOverlay={matchesPendingTaskPanelCollapse(

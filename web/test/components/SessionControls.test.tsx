@@ -14040,7 +14040,7 @@ afterEach(() => {
       }
     });
 
-    it('launches inline composer voice for pendingVoiceOpenNonce when enabled, ignores inputDisabled, focuses if already active, and falls back once when unavailable', async () => {
+    it('launches inline composer voice for pendingVoiceOpenNonce when enabled, waits through inputDisabled until enabled, focuses if already active, and falls back once when unavailable', async () => {
       const onConsumed = vi.fn();
       const ws = makeWs();
       const view = render(
@@ -14054,23 +14054,23 @@ afterEach(() => {
         />,
       );
 
-      // When inputDisabled (!hasSession), nonce is consumed without starting inline voice or opening VoiceOverlay.
-      await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(1));
+      // While inputDisabled (!hasSession), nonce MUST NOT be consumed or discarded; voice waits until composer is enabled.
+      expect(onConsumed).not.toHaveBeenCalled();
       expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
       expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
 
-      // When an active enabled session receives a new nonce and VoiceInput is available, inline voice starts and composer is focused.
+      // Once active enabled session mounts with the same nonce (1), inline voice starts immediately and consumes nonce 1.
       view.rerender(
         <SessionControls
           ws={ws as any}
           connected
           activeSession={makeSession({ name: 'voice-enabled' })}
           quickData={makeQuickData() as any}
-          pendingVoiceOpenNonce={2}
+          pendingVoiceOpenNonce={1}
           onPendingVoiceOpenConsumed={onConsumed}
         />,
       );
-      await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(2));
+      await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(1));
       await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1));
       expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
       const input = screen.getByRole('textbox') as HTMLDivElement;

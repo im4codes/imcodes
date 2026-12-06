@@ -10,6 +10,7 @@ export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
 export const MAX_NATIVE_PRO_ACTIVE_ITEMS = 4;
 const MAX_NATIVE_PRO_ITEM_LABEL_LENGTH = 48;
 const MAX_NATIVE_PRO_ITEM_DETAIL_LENGTH = 120;
+const MAX_NATIVE_PRO_ID_LENGTH = 160;
 const POLISH_TIMEOUT_MS = 1500;
 
 export type NativeProLiveActivityStage = 'working' | 'auditing' | 'rework' | 'blocked' | 'waiting';
@@ -21,12 +22,17 @@ const VALID_NATIVE_PRO_STAGES = new Set<NativeProLiveActivityStage>([
   'waiting',
 ]);
 
-export type NativeProEventName = 'proEntitlementChanged' | 'proOpenVoice' | 'proOpenSession';
+export type NativeProEventName =
+  | 'proEntitlementChanged'
+  | 'proOpenVoice'
+  | 'proOpenSession'
+  | 'proOpenTask';
 
 export type NativeProEventPayload =
   | { event: 'proEntitlementChanged'; payload?: { active?: boolean } }
   | { event: 'proOpenVoice'; payload?: { serverId?: string; sessionName?: string } }
-  | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string } };
+  | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string; label?: string } }
+  | { event: 'proOpenTask'; payload?: { taskId?: string; serverId?: string; sessionName?: string } };
 
 export interface NativeProLiveActivityItem {
   label: string;
@@ -38,6 +44,9 @@ export interface NativeProLiveActivityItem {
   startedAt?: number;
   detail?: string;
   isAbnormal?: boolean;
+  taskId?: string;
+  serverId?: string;
+  sessionName?: string;
 }
 
 export interface NativeProLiveActivitySnapshot {
@@ -110,6 +119,13 @@ function cleanActiveItemDetail(raw: unknown): string | undefined {
   return compact.slice(0, MAX_NATIVE_PRO_ITEM_DETAIL_LENGTH);
 }
 
+function cleanActiveItemId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, MAX_NATIVE_PRO_ID_LENGTH);
+}
+
 function normalizePositiveEpochMs(raw: unknown): number | undefined {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
   return Math.floor(raw);
@@ -139,6 +155,9 @@ function toNativeProActiveItem(
     stage?: NativeProLiveActivityStage;
     detail?: string;
     isAbnormal?: boolean;
+    taskId?: string;
+    serverId?: string;
+    sessionName?: string;
   },
 ): NativeProLiveActivityItem {
   const badgeCfg = getAgentBadgeConfig(agentType);
@@ -149,6 +168,9 @@ function toNativeProActiveItem(
     ...(enrichment?.stage ? { stage: enrichment.stage } : {}),
     ...(enrichment?.detail ? { detail: enrichment.detail } : {}),
     ...(enrichment?.isAbnormal ? { isAbnormal: true } : {}),
+    ...(enrichment?.taskId ? { taskId: enrichment.taskId } : {}),
+    ...(enrichment?.serverId ? { serverId: enrichment.serverId } : {}),
+    ...(enrichment?.sessionName ? { sessionName: enrichment.sessionName } : {}),
   };
 }
 
@@ -289,6 +311,9 @@ function normalizeActiveTaskEntry(
   const serverScope = task.serverId?.trim() || '';
   const idPart = task.taskId?.trim() || rawLabel.toLowerCase();
   const key = `task:${buildServerScopedKey(serverScope, idPart)}`;
+  const taskId = cleanActiveItemId(task.taskId);
+  const resolvedServerId = cleanActiveItemId(task.serverId) ?? cleanActiveItemId(selectedServerId);
+  const resolvedSessionName = cleanActiveItemId(task.brainSession);
 
   return {
     key,
@@ -302,6 +327,9 @@ function normalizeActiveTaskEntry(
       ...(startedAt !== undefined ? { startedAt } : {}),
       ...(detail ? { detail } : {}),
       ...(isAbnormal ? { isAbnormal: true } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+      ...(resolvedSessionName ? { sessionName: resolvedSessionName } : {}),
     },
   };
 }
@@ -377,14 +405,19 @@ export function buildNativeProActiveItems(params: {
     if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
     if (!q.sessionName || seen.has(q.sessionName)) continue;
     seen.add(q.sessionName);
-    const questionEnrichment = hasTaskEnrichment
-      ? {
-          stage: 'waiting' as const,
-          detail: cleanActiveItemDetail(q.questions?.[0]?.question)
-            ?? cleanActiveItemDetail(q.questions?.[0]?.header),
-          isAbnormal: true,
-        }
-      : undefined;
+    const scopedServerId = cleanActiveItemId(selectedServerId);
+    const questionEnrichment = {
+      ...(hasTaskEnrichment
+        ? {
+            stage: 'waiting' as const,
+            detail: cleanActiveItemDetail(q.questions?.[0]?.question)
+              ?? cleanActiveItemDetail(q.questions?.[0]?.header),
+            isAbnormal: true,
+          }
+        : {}),
+      ...(scopedServerId ? { serverId: scopedServerId } : {}),
+      sessionName: cleanActiveItemId(q.sessionName),
+    };
     const main = mainByName.get(q.sessionName);
     if (main) {
       const label = main.label?.trim() || main.project?.trim() || main.name;
@@ -405,12 +438,18 @@ export function buildNativeProActiveItems(params: {
   pushTaskBucket(auditingTasks);
   pushTaskBucket(workingTasks);
 
+  const scopedServerId = cleanActiveItemId(selectedServerId);
   for (const session of params.runningMain) {
     if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
     if (!session.name || seen.has(session.name)) continue;
     seen.add(session.name);
     const label = session.label?.trim() || session.project?.trim() || session.name;
-    items.push(toNativeProActiveItem(label, session.agentType, 'running'));
+    items.push(
+      toNativeProActiveItem(label, session.agentType, 'running', {
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: cleanActiveItemId(session.name),
+      }),
+    );
   }
 
   for (const sub of params.runningSubs) {
@@ -418,7 +457,12 @@ export function buildNativeProActiveItems(params: {
     if (!sub.sessionName || seen.has(sub.sessionName)) continue;
     seen.add(sub.sessionName);
     const label = sub.label?.trim() || sub.sessionName;
-    items.push(toNativeProActiveItem(label, sub.type, 'running'));
+    items.push(
+      toNativeProActiveItem(label, sub.type, 'running', {
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: cleanActiveItemId(sub.sessionName),
+      }),
+    );
   }
 
   return items;
@@ -601,6 +645,9 @@ export async function updateNativeProLiveActivity(
               const round = normalizeTaskRound(item.round);
               const startedAt = normalizePositiveEpochMs(item.startedAt);
               const detail = cleanActiveItemDetail(item.detail);
+              const taskId = cleanActiveItemId(item.taskId);
+              const serverId = cleanActiveItemId(item.serverId);
+              const sessionName = cleanActiveItemId(item.sessionName);
               return {
                 label: cleanActiveItemLabel(item.label ?? ''),
                 ...(typeof item.badge === 'string' && item.badge.trim() ? { badge: item.badge.trim() } : {}),
@@ -611,6 +658,9 @@ export async function updateNativeProLiveActivity(
                 ...(startedAt !== undefined ? { startedAt } : {}),
                 ...(detail ? { detail } : {}),
                 ...(item.isAbnormal === true ? { isAbnormal: true } : {}),
+                ...(taskId ? { taskId } : {}),
+                ...(serverId ? { serverId } : {}),
+                ...(sessionName ? { sessionName } : {}),
               };
             }),
         }
@@ -664,6 +714,7 @@ export function subscribeNativeProEvents(
   register('proEntitlementChanged');
   register('proOpenVoice');
   register('proOpenSession');
+  register('proOpenTask');
 
   return () => {
     disposed = true;
@@ -675,4 +726,69 @@ export function subscribeNativeProEvents(
       }
     }
   };
+}
+
+/**
+ * Resolve a fallback display label emitted by iOS widgets (`proOpenSession?label=...`)
+ * against known main sessions, sub-sessions, or servers without modifying state on unknown labels.
+ */
+export function resolveProSessionLabelTarget(
+  rawLabel: string | null | undefined,
+  context: {
+    servers: ReadonlyArray<{ id: string; name?: string | null }>;
+    mainSessions: ReadonlyArray<{ name: string; label?: string | null; project?: string | null }>;
+    subSessions: ReadonlyArray<{ sessionName: string; label?: string | null }>;
+  },
+): { serverId: string | null; sessionName: string | null } | null {
+  const target = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  if (!target) return null;
+  const lowerTarget = target.toLowerCase();
+
+  for (const session of context.mainSessions) {
+    if (
+      session.label?.trim() === target
+      || session.project?.trim() === target
+      || session.name === target
+    ) {
+      return { serverId: null, sessionName: session.name };
+    }
+  }
+  for (const sub of context.subSessions) {
+    if (sub.label?.trim() === target || sub.sessionName === target) {
+      return { serverId: null, sessionName: sub.sessionName };
+    }
+  }
+  for (const server of context.servers) {
+    if (server.id === target || server.name?.trim() === target) {
+      return { serverId: server.id, sessionName: null };
+    }
+  }
+
+  for (const session of context.mainSessions) {
+    if (
+      session.label?.trim().toLowerCase() === lowerTarget
+      || session.project?.trim().toLowerCase() === lowerTarget
+      || session.name.toLowerCase() === lowerTarget
+    ) {
+      return { serverId: null, sessionName: session.name };
+    }
+  }
+  for (const sub of context.subSessions) {
+    if (
+      sub.label?.trim().toLowerCase() === lowerTarget
+      || sub.sessionName.toLowerCase() === lowerTarget
+    ) {
+      return { serverId: null, sessionName: sub.sessionName };
+    }
+  }
+  for (const server of context.servers) {
+    if (
+      server.id.toLowerCase() === lowerTarget
+      || server.name?.trim().toLowerCase() === lowerTarget
+    ) {
+      return { serverId: server.id, sessionName: null };
+    }
+  }
+
+  return null;
 }

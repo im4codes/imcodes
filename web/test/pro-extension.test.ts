@@ -11,6 +11,7 @@ import {
   openNativeProSettings,
   polishTranscriptViaNativePro,
   readSyncedCustomServersFromNativePro,
+  resolveProSessionLabelTarget,
   subscribeNativeProEvents,
   syncCustomServersToNativePro,
   triggerNativeProHapticSignature,
@@ -194,17 +195,19 @@ describe('pro-extension thin Capacitor bridge', () => {
 
     const received: unknown[] = [];
     const dispose = subscribeNativeProEvents((evt) => received.push(evt));
-    await vi.waitFor(() => expect(handlers.size).toBe(3));
+    await vi.waitFor(() => expect(handlers.size).toBe(4));
     handlers.get('proOpenSession')?.({ serverId: 'srv-1', sessionName: 'deck_app_brain' });
     handlers.get('proOpenVoice')?.({ sessionName: 'deck_app_brain' });
     handlers.get('proEntitlementChanged')?.({ active: true });
+    handlers.get('proOpenTask')?.({ taskId: 'tsk_1', serverId: 'srv-1' });
     expect(received).toEqual([
       { event: 'proOpenSession', payload: { serverId: 'srv-1', sessionName: 'deck_app_brain' } },
       { event: 'proOpenVoice', payload: { sessionName: 'deck_app_brain' } },
       { event: 'proEntitlementChanged', payload: { active: true } },
+      { event: 'proOpenTask', payload: { taskId: 'tsk_1', serverId: 'srv-1' } },
     ]);
     dispose();
-    expect(removeSpy).toHaveBeenCalledTimes(3);
+    expect(removeSpy).toHaveBeenCalledTimes(4);
 
     // Timeout and rejection fallback for transcript polish
     vi.useFakeTimers();
@@ -262,10 +265,10 @@ describe('pro-extension thin Capacitor bridge', () => {
     });
 
     expect(items).toEqual([
-      { label: 'Codex Sub', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
-      { label: 'Deploy Check', state: 'waiting' },
-      { label: 'Main Brain', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
-      { label: 'Worker 2', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+      { label: 'Codex Sub', badge: 'cx', colorHex: '#d97706', state: 'waiting', sessionName: 'deck_sub_1' },
+      { label: 'Deploy Check', state: 'waiting', sessionName: 'deck_orphan_q' },
+      { label: 'Main Brain', badge: 'cc', colorHex: '#7c3aed', state: 'running', sessionName: 'deck_m1' },
+      { label: 'Worker 2', badge: 'ag', colorHex: '#2563eb', state: 'running', sessionName: 'deck_m2' },
     ]);
     expect(items).toHaveLength(4);
   });
@@ -342,6 +345,8 @@ describe('pro-extension thin Capacitor bridge', () => {
         round: 1,
         detail: 'Needs API scope',
         isAbnormal: true,
+        taskId: 'tsk_blocked',
+        sessionName: 'deck_m1',
       },
       {
         label: 'Rework edge case',
@@ -353,6 +358,7 @@ describe('pro-extension thin Capacitor bridge', () => {
         startedAt: 1_700_000_300_000,
         detail: longAuditDetail.replace(/\s+/g, ' ').trim().slice(0, 120),
         isAbnormal: true,
+        taskId: 'tsk_rework',
       },
       {
         label: 'Audit verification',
@@ -363,6 +369,7 @@ describe('pro-extension thin Capacitor bridge', () => {
         round: 2,
         startedAt: 1_700_000_200_000,
         detail: 'Checking boundaries',
+        taskId: 'tsk_audit',
       },
       {
         label: 'Working implementation',
@@ -373,6 +380,7 @@ describe('pro-extension thin Capacitor bridge', () => {
         round: 1,
         startedAt: 1_700_000_100_000,
         detail: 'Editing bridge',
+        taskId: 'tsk_work',
       },
     ]);
     expect(items[1]!.detail!.length).toBeLessThanOrEqual(120);
@@ -396,6 +404,9 @@ describe('pro-extension thin Capacitor bridge', () => {
           startedAt: -5,
           detail: '  repeated whitespace   '.repeat(30),
           isAbnormal: true,
+          taskId: '  tsk_123  ',
+          serverId: '  srv-1  ',
+          sessionName: '  deck_m1  ',
         },
         {
           label: 'Invalid stage item',
@@ -405,6 +416,7 @@ describe('pro-extension thin Capacitor bridge', () => {
           startedAt: Number.NaN,
           detail: '   ',
           isAbnormal: false,
+          taskId: '   ',
         },
       ],
       updatedAt: 999,
@@ -423,6 +435,9 @@ describe('pro-extension thin Capacitor bridge', () => {
           ? expect.any(String)
           : undefined,
         isAbnormal: true,
+        taskId: 'tsk_123',
+        serverId: 'srv-1',
+        sessionName: 'deck_m1',
       },
       {
         label: 'Invalid stage item',
@@ -496,6 +511,9 @@ describe('pro-extension thin Capacitor bridge', () => {
         startedAt: 1_700_000_200_000,
         detail: 'Waiting on API key decision',
         isAbnormal: true,
+        taskId: 'tsk_rework_blocked',
+        serverId: 'srv-1',
+        sessionName: 'deck_app_brain',
       },
       {
         label: 'Exec',
@@ -505,6 +523,8 @@ describe('pro-extension thin Capacitor bridge', () => {
         stage: 'waiting',
         detail: 'Confirm production DB rollout? '.repeat(6).trim().slice(0, 120),
         isAbnormal: true,
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_exec',
       },
       {
         label: 'Normal rework task',
@@ -515,6 +535,8 @@ describe('pro-extension thin Capacitor bridge', () => {
         round: 2,
         startedAt: 1_700_000_100_000,
         isAbnormal: true,
+        taskId: 'tsk_rework_normal',
+        serverId: 'srv-1',
       },
       {
         label: 'Background audit',
@@ -524,6 +546,8 @@ describe('pro-extension thin Capacitor bridge', () => {
         stage: 'auditing',
         round: 1,
         startedAt: 1_700_000_300_000,
+        taskId: 'tsk_working_audit',
+        serverId: 'srv-1',
       },
     ]);
     expect(mixedItems[1]!.detail!.length).toBeLessThanOrEqual(120);
@@ -579,6 +603,9 @@ describe('pro-extension thin Capacitor bridge', () => {
         state: 'running',
         stage: 'auditing',
         startedAt: 1_700_000_300_000,
+        taskId: 'tsk_shared_id',
+        serverId: 'srv-3',
+        sessionName: 'deck_app_brain',
       },
       {
         label: 'Deploy shared task',
@@ -587,6 +614,9 @@ describe('pro-extension thin Capacitor bridge', () => {
         state: 'running',
         stage: 'working',
         startedAt: 1_700_000_100_000,
+        taskId: 'tsk_shared_id',
+        serverId: 'srv-1',
+        sessionName: 'deck_app_brain',
       },
       {
         label: 'Deploy shared task',
@@ -595,7 +625,60 @@ describe('pro-extension thin Capacitor bridge', () => {
         state: 'running',
         stage: 'working',
         startedAt: 1_700_000_200_000,
+        taskId: 'tsk_shared_id',
+        serverId: 'srv-2',
+        sessionName: 'deck_app_brain',
       },
     ]);
+  });
+
+  it('subscribes proOpenTask alongside proOpenSession/proOpenVoice and resolves label targets cleanly', async () => {
+    const listeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    const removed: string[] = [];
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: any, cb: (payload: Record<string, unknown>) => void) => {
+            listeners.set(eventName, cb);
+            return { remove: vi.fn(async () => { removed.push(eventName); }) };
+          }),
+        },
+      },
+    });
+
+    const received: unknown[] = [];
+    const unsubscribe = subscribeNativeProEvents((evt) => received.push(evt));
+    await Promise.resolve();
+
+    expect(Array.from(listeners.keys()).sort()).toEqual([
+      'proEntitlementChanged',
+      'proOpenSession',
+      'proOpenTask',
+      'proOpenVoice',
+    ]);
+
+    listeners.get('proOpenTask')?.({ taskId: 'tsk_1', serverId: 'srv-2', sessionName: 'deck_b' });
+    listeners.get('proOpenSession')?.({ label: 'Alpha Brain' });
+    expect(received).toEqual([
+      { event: 'proOpenTask', payload: { taskId: 'tsk_1', serverId: 'srv-2', sessionName: 'deck_b' } },
+      { event: 'proOpenSession', payload: { label: 'Alpha Brain' } },
+    ]);
+
+    unsubscribe();
+    await Promise.resolve();
+    expect(removed).toHaveLength(4);
+
+    const ctx = {
+      servers: [{ id: 'srv-1', name: 'Mac Studio' }],
+      mainSessions: [{ name: 'deck_alpha_brain', label: 'Alpha Brain', project: 'Alpha' }],
+      subSessions: [{ sessionName: 'deck_sub_worker', label: 'Worker Sub' }],
+    };
+    expect(resolveProSessionLabelTarget('Alpha Brain', ctx)).toEqual({ serverId: null, sessionName: 'deck_alpha_brain' });
+    expect(resolveProSessionLabelTarget('alpha', ctx)).toEqual({ serverId: null, sessionName: 'deck_alpha_brain' });
+    expect(resolveProSessionLabelTarget('Worker Sub', ctx)).toEqual({ serverId: null, sessionName: 'deck_sub_worker' });
+    expect(resolveProSessionLabelTarget('Mac Studio', ctx)).toEqual({ serverId: 'srv-1', sessionName: null });
+    expect(resolveProSessionLabelTarget('unknown-label', ctx)).toBeNull();
+    expect(resolveProSessionLabelTarget('   ', ctx)).toBeNull();
   });
 });
