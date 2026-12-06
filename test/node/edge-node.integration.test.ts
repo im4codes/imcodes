@@ -300,6 +300,14 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       for (const cap of caps) {
         expect(CONTROLLED_NODE_CAPABILITIES).toContain(cap);
       }
+      if (process.platform === 'win32') {
+        expect(caps.some((c) => c.startsWith('file.transfer.'))).toBe(false);
+        expect(caps).not.toContain('controlled-node.safe-self-upgrade.v2');
+      } else {
+        expect(caps).toContain('file.transfer.directory.v1');
+        expect(caps).toContain('file.transfer.upload_fetch.v1');
+        expect(caps).toContain('controlled-node.safe-self-upgrade.v2');
+      }
 
       // Pre-auth privileged messages sent BEFORE valid heartbeat_ack must produce ZERO responses
       connectedWs!.send(JSON.stringify({
@@ -384,119 +392,195 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       expect(timeoutRes.timedOut).toBe(true);
       expect(timeoutRes.error).toBe('timeout');
 
-      connectedWs!.send(JSON.stringify({
-        type: 'file.directory_list',
-        requestId: 'dl-dir-1',
-        path: sampleDir,
-      }));
-      const dirDone = await waitFor(
-        () => inboundMessages.find((m) => m.type === 'file.directory_list_done' && m.requestId === 'dl-dir-1'),
-        10_000,
-        'directory_list_done',
-      );
-      expect((dirDone.entries as Array<{ name: string }>).some((e) => e.name === 'hello.txt')).toBe(true);
+      if (process.platform === 'win32') {
+        connectedWs!.send(JSON.stringify({
+          type: 'file.directory_list',
+          requestId: 'win-deny-dir',
+          path: sampleDir,
+        }));
+        const dirDeny = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.directory_list_error' && m.requestId === 'win-deny-dir'),
+          10_000,
+          'windows directory_list fail-closed error',
+        );
+        expect(dirDeny.error).toBe('unsupported_platform');
 
-      connectedWs!.send(JSON.stringify({
-        type: 'file.path_handle',
-        requestId: 'ph-1',
-        path: sampleFile,
-      }));
-      const phDone = await waitFor(
-        () => inboundMessages.find((m) => m.type === 'file.path_handle_done' && m.requestId === 'ph-1'),
-        10_000,
-        'path_handle_done',
-      );
-      const localAttId = (phDone.attachment as { id: string }).id;
+        connectedWs!.send(JSON.stringify({
+          type: 'file.path_handle',
+          requestId: 'win-deny-ph',
+          path: sampleFile,
+        }));
+        const phDeny = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.path_handle_error' && m.requestId === 'win-deny-ph'),
+          10_000,
+          'windows path_handle fail-closed error',
+        );
+        expect(phDeny.error).toBe('unsupported_platform');
 
-      connectedWs!.send(JSON.stringify({
-        type: 'file.download',
-        downloadId: 'down-1',
-        attachmentId: localAttId,
-      }));
-      const dlDone = await waitFor(
-        () => inboundMessages.find((m) => m.type === 'file.download_done' && m.downloadId === 'down-1'),
-        10_000,
-        'download_done',
-      );
-      expect(Buffer.from(String(dlDone.content), 'base64').toString('utf8')).toBe('hello-from-edge-file');
+        connectedWs!.send(JSON.stringify({
+          type: 'file.upload_fetch',
+          uploadId: 'win-deny-up',
+          filename: 'win-deny.txt',
+          originalName: 'win-deny.txt',
+          targetPath: sampleDir,
+          size: 22,
+          downloadUrl: `${serverUrl}/relay/upload-src`,
+        }));
+        const upDeny = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.upload_error' && m.uploadId === 'win-deny-up'),
+          10_000,
+          'windows upload_fetch fail-closed error',
+        );
+        expect(upDeny.error).toBe('unsupported_platform');
+        expect(readdirSync(sampleDir).some((n) => n.includes('win-deny.txt'))).toBe(false);
 
-      connectedWs!.send(JSON.stringify({
-        type: 'file.upload_fetch',
-        uploadId: 'up-1',
-        filename: 'relay.txt',
-        originalName: 'relay.txt',
-        size: 22,
-        downloadUrl: `${serverUrl}/relay/upload-src`,
-      }));
-      const upDone = await waitFor(
-        () => inboundMessages.find((m) => m.type === 'file.upload_done' && m.uploadId === 'up-1'),
-        10_000,
-        'upload_done',
-      );
-      const upAtt = upDone.attachment as { id: string; daemonPath: string };
-      expect(await readFile(upAtt.daemonPath, 'utf8')).toBe('uploaded-via-relay-edge');
+        connectedWs!.send(JSON.stringify({
+          type: 'machine.exec',
+          correlationId: 'exec-revoked-live',
+          shell: execShell,
+          command: timeoutCmd,
+          timeoutMs: 10_000,
+        }));
+        await new Promise((r) => setTimeout(r, 80));
 
-      connectedWs!.send(JSON.stringify({
-        type: 'file.delete_attachment',
-        requestId: 'del-1',
-        attachmentId: upAtt.id,
-      }));
-      await waitFor(
-        () => inboundMessages.find((m) => m.type === 'file.delete_attachment_done' && m.requestId === 'del-1'),
-        10_000,
-        'file.delete_attachment_done',
-      );
-      expect(existsSync(upAtt.daemonPath)).toBe(false);
+        const reconnectPromise = new Promise<WebSocket>((resolveWs) => {
+          wss.once('connection', (ws) => resolveWs(ws));
+        });
+        connectedWs!.send(JSON.stringify({
+          type: 'heartbeat_ack',
+          serverId: 'srv_mismatch_revoked',
+          abiProfile: 'edge',
+          nodeId: '9876543210',
+        }));
+        const reconnectedWs = await reconnectPromise;
+        await waitFor(
+          () => inboundMessages.filter((m) => m.type === 'auth').length >= 2,
+          10_000,
+          'reconnect auth frame after revocation',
+        );
+        expect(inboundMessages.some((m) => m.type === 'machine.exec_result' && m.correlationId === 'exec-revoked-live')).toBe(false);
 
-      // Start in-flight exec and slow upload, then revoke via mismatched heartbeat_ack -> must abort cleanly
-      connectedWs!.send(JSON.stringify({
-        type: 'machine.exec',
-        correlationId: 'exec-revoked-live',
-        shell: execShell,
-        command: timeoutCmd,
-        timeoutMs: 10_000,
-      }));
-      connectedWs!.send(JSON.stringify({
-        type: 'file.upload_fetch',
-        uploadId: 'up-revoked-live',
-        filename: 'revoked-live.bin',
-        originalName: 'revoked-live.bin',
-        targetPath: sampleDir,
-        size: 200,
-        downloadUrl: `${serverUrl}/relay/slow-upload`,
-      }));
-      await waitFor(
-        () => inboundMessages.some((m) => m.type === 'file.upload_progress' && m.uploadId === 'up-revoked-live'),
-        10_000,
-        'in-flight upload progress before revocation',
-      );
+        const exitPromise = new Promise<number | null>((resolveExit) => {
+          child.once('exit', (code) => resolveExit(code));
+        });
+        reconnectedWs.close(4003, 'revoked');
+        const exitCode = await exitPromise;
+        expect(exitCode).toBe(3);
+      } else {
+        connectedWs!.send(JSON.stringify({
+          type: 'file.directory_list',
+          requestId: 'dl-dir-1',
+          path: sampleDir,
+        }));
+        const dirDone = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.directory_list_done' && m.requestId === 'dl-dir-1'),
+          10_000,
+          'directory_list_done',
+        );
+        expect((dirDone.entries as Array<{ name: string }>).some((e) => e.name === 'hello.txt')).toBe(true);
 
-      const reconnectPromise = new Promise<WebSocket>((resolveWs) => {
-        wss.once('connection', (ws) => resolveWs(ws));
-      });
-      connectedWs!.send(JSON.stringify({
-        type: 'heartbeat_ack',
-        serverId: 'srv_mismatch_revoked',
-        abiProfile: 'edge',
-        nodeId: '9876543210',
-      }));
-      const reconnectedWs = await reconnectPromise;
-      await waitFor(
-        () => inboundMessages.filter((m) => m.type === 'auth').length >= 2,
-        10_000,
-        'reconnect auth frame after revocation',
-      );
-      expect(inboundMessages.some((m) => m.type === 'file.upload_done' && m.uploadId === 'up-revoked-live')).toBe(false);
-      expect(inboundMessages.some((m) => m.type === 'machine.exec_result' && m.correlationId === 'exec-revoked-live')).toBe(false);
-      const leftover = readdirSync(sampleDir);
-      expect(leftover.some((n) => n.includes('revoked-live.bin'))).toBe(false);
+        connectedWs!.send(JSON.stringify({
+          type: 'file.path_handle',
+          requestId: 'ph-1',
+          path: sampleFile,
+        }));
+        const phDone = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.path_handle_done' && m.requestId === 'ph-1'),
+          10_000,
+          'path_handle_done',
+        );
+        const localAttId = (phDone.attachment as { id: string }).id;
 
-      const exitPromise = new Promise<number | null>((resolveExit) => {
-        child.once('exit', (code) => resolveExit(code));
-      });
-      reconnectedWs.close(4003, 'revoked');
-      const exitCode = await exitPromise;
-      expect(exitCode).toBe(3);
+        connectedWs!.send(JSON.stringify({
+          type: 'file.download',
+          downloadId: 'down-1',
+          attachmentId: localAttId,
+        }));
+        const dlDone = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.download_done' && m.downloadId === 'down-1'),
+          10_000,
+          'download_done',
+        );
+        expect(Buffer.from(String(dlDone.content), 'base64').toString('utf8')).toBe('hello-from-edge-file');
+
+        connectedWs!.send(JSON.stringify({
+          type: 'file.upload_fetch',
+          uploadId: 'up-1',
+          filename: 'relay.txt',
+          originalName: 'relay.txt',
+          size: 22,
+          downloadUrl: `${serverUrl}/relay/upload-src`,
+        }));
+        const upDone = await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.upload_done' && m.uploadId === 'up-1'),
+          10_000,
+          'upload_done',
+        );
+        const upAtt = upDone.attachment as { id: string; daemonPath: string };
+        expect(await readFile(upAtt.daemonPath, 'utf8')).toBe('uploaded-via-relay-edge');
+
+        connectedWs!.send(JSON.stringify({
+          type: 'file.delete_attachment',
+          requestId: 'del-1',
+          attachmentId: upAtt.id,
+        }));
+        await waitFor(
+          () => inboundMessages.find((m) => m.type === 'file.delete_attachment_done' && m.requestId === 'del-1'),
+          10_000,
+          'file.delete_attachment_done',
+        );
+        expect(existsSync(upAtt.daemonPath)).toBe(false);
+
+        // Start in-flight exec and slow upload, then revoke via mismatched heartbeat_ack -> must abort cleanly
+        connectedWs!.send(JSON.stringify({
+          type: 'machine.exec',
+          correlationId: 'exec-revoked-live',
+          shell: execShell,
+          command: timeoutCmd,
+          timeoutMs: 10_000,
+        }));
+        connectedWs!.send(JSON.stringify({
+          type: 'file.upload_fetch',
+          uploadId: 'up-revoked-live',
+          filename: 'revoked-live.bin',
+          originalName: 'revoked-live.bin',
+          targetPath: sampleDir,
+          size: 200,
+          downloadUrl: `${serverUrl}/relay/slow-upload`,
+        }));
+        await waitFor(
+          () => inboundMessages.some((m) => m.type === 'file.upload_progress' && m.uploadId === 'up-revoked-live'),
+          10_000,
+          'in-flight upload progress before revocation',
+        );
+
+        const reconnectPromise = new Promise<WebSocket>((resolveWs) => {
+          wss.once('connection', (ws) => resolveWs(ws));
+        });
+        connectedWs!.send(JSON.stringify({
+          type: 'heartbeat_ack',
+          serverId: 'srv_mismatch_revoked',
+          abiProfile: 'edge',
+          nodeId: '9876543210',
+        }));
+        const reconnectedWs = await reconnectPromise;
+        await waitFor(
+          () => inboundMessages.filter((m) => m.type === 'auth').length >= 2,
+          10_000,
+          'reconnect auth frame after revocation',
+        );
+        expect(inboundMessages.some((m) => m.type === 'file.upload_done' && m.uploadId === 'up-revoked-live')).toBe(false);
+        expect(inboundMessages.some((m) => m.type === 'machine.exec_result' && m.correlationId === 'exec-revoked-live')).toBe(false);
+        const leftover = readdirSync(sampleDir);
+        expect(leftover.some((n) => n.includes('revoked-live.bin'))).toBe(false);
+
+        const exitPromise = new Promise<number | null>((resolveExit) => {
+          child.once('exit', (code) => resolveExit(code));
+        });
+        reconnectedWs.close(4003, 'revoked');
+        const exitCode = await exitPromise;
+        expect(exitCode).toBe(3);
+      }
     } finally {
       if (child.exitCode === null) child.kill('SIGKILL');
       wss.close();
@@ -624,21 +708,35 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         targetVersion: pkgVersion,
       }));
 
-      await waitFor(
-        () => msgs.some((m) => m.type === 'daemon.upgrading'),
-        15_000,
-        'daemon.upgrading',
-      );
-      expect(artifactRouteHitCount).toBe(1);
+      if (process.platform === 'win32') {
+        const blocked = await waitFor(
+          () => msgs.find((m) => m.type === 'daemon.upgrade_blocked'),
+          10_000,
+          'windows daemon.upgrade_blocked unsupported_platform',
+        );
+        expect(blocked.reason).toBe('unsupported_platform');
+        expect(artifactRouteHitCount).toBe(0);
+        expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(false);
+        expect(existsSync(join(stateDir, 'last-upgrade-result.json'))).toBe(false);
+        firstWs!.close(4003, 'win_smoke_done');
+        await firstExit;
+      } else {
+        await waitFor(
+          () => msgs.some((m) => m.type === 'daemon.upgrading'),
+          15_000,
+          'daemon.upgrading',
+        );
+        expect(artifactRouteHitCount).toBe(1);
 
-      await waitFor(() => secondWsSeen, 20_000, 'relaunched upgraded node WSS reconnect');
-      await firstExit;
+        await waitFor(() => secondWsSeen, 20_000, 'relaunched upgraded node WSS reconnect');
+        await firstExit;
 
-      const resultRec = JSON.parse(await readFile(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
-      expect(resultRec.ok).toBe(true);
-      expect(resultRec.rolledBack).toBe(false);
-      expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(true);
-      expect(existsSync(`${stagedExeCopy.replace(/\.exe$/, '')}.manifest.json`)).toBe(true);
+        const resultRec = JSON.parse(await readFile(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
+        expect(resultRec.ok).toBe(true);
+        expect(resultRec.rolledBack).toBe(false);
+        expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(true);
+        expect(existsSync(`${stagedExeCopy.replace(/\.exe$/, '')}.manifest.json`)).toBe(true);
+      }
     } finally {
       if (prevExeDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
       else process.env.IMCODES_NODE_EXE_DIR = prevExeDir;

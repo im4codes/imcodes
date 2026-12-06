@@ -885,6 +885,17 @@ async fn handle_upload_fetch(
         _ => return,
     };
 
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        send_upload_error(
+            auth_rx,
+            tx,
+            upload_id,
+            "unsupported_platform",
+            Some("unsupported_platform"),
+        );
+        return;
+    }
+
     if let Some(client_upload_id) = msg.get("clientUploadId").and_then(|v| v.as_str()) {
         if let Some(existing) = state.client_uploads.lock().await.get(client_upload_id).cloned() {
             send_if_auth(
@@ -1157,6 +1168,18 @@ async fn handle_download_inline(
         Some(d) if !d.is_empty() => d,
         _ => return,
     };
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "unsupported_platform"
+            }),
+        );
+        return;
+    }
     let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
     let (entry, mut file, identity) = match resolve_and_open_download(state, attachment_id).await {
         Ok(v) => v,
@@ -1225,6 +1248,18 @@ async fn handle_download_stream(
         Some(d) if !d.is_empty() => d,
         _ => return,
     };
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        send_if_auth(
+            auth_rx,
+            tx,
+            json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "unsupported_platform"
+            }),
+        );
+        return;
+    }
     let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
     let upload_url = match msg.get("uploadUrl").and_then(|v| v.as_str()) {
         Some(u) if !u.is_empty() => u,
@@ -2007,6 +2042,9 @@ async fn execute_machine_direct_receive(
     if !is_auth_active(auth_rx) {
         return Err("session_revoked");
     }
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        return Err("unsupported_platform");
+    }
     let capability = msg
         .get("capability")
         .and_then(|v| v.as_str())
@@ -2467,6 +2505,7 @@ mod tests {
         assert!(decrypt_machine_direct_frame(&key, "req_1234567890abcdef", 1, &frame[4..]).is_err());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn directory_list_respects_512_cap_query_filter_and_symlink_rejection() {
         let dir = std::env::temp_dir().join(format!("imcodes_ft_test_{}", Uuid::new_v4()));
@@ -2670,6 +2709,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revoked_session_aborts_in_flight_upload_fetch_without_commit_or_reply() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2738,6 +2778,68 @@ mod tests {
         }
 
         server_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[tokio::test]
+    async fn non_posix_file_operations_fail_closed_without_side_effects() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ft_win_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(FileTransferState::new(
+            "srv_1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        handle_directory_list(
+            &state,
+            &json!({ "type": "file.directory_list", "requestId": "r-dir", "path": dir.to_string_lossy() }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let dir_err = rx.recv().await.unwrap();
+        assert_eq!(dir_err["type"], "file.directory_list_error");
+        assert_eq!(dir_err["error"], "unsupported_platform");
+
+        handle_path_handle(
+            &state,
+            &json!({ "type": "file.path_handle", "requestId": "r-ph", "path": dir.to_string_lossy() }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let ph_err = rx.recv().await.unwrap();
+        assert_eq!(ph_err["type"], "file.path_handle_error");
+        assert_eq!(ph_err["error"], "unsupported_platform");
+
+        handle_upload_fetch(
+            &state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "r-up",
+                "downloadUrl": "https://im.example.com/blob",
+                "filename": "deny.bin",
+                "size": 10
+            }),
+            &tx,
+            &mut auth_rx.clone(),
+        )
+        .await;
+        let up_err = rx.recv().await.unwrap();
+        assert_eq!(up_err["type"], "file.upload_error");
+        assert_eq!(up_err["error"], "unsupported_platform");
+        assert!(!state.cfg.upload_root_dir().exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

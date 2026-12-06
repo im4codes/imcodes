@@ -780,6 +780,7 @@ mod tests {
         assert!(parse_and_validate_artifact_headers(&missing_abi, "linux", "imcodes-edge-linux", Some("0.1.2")).is_err());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn rolls_back_when_replacement_runs_version_but_never_publishes_health_lease() {
         let dir = std::env::temp_dir().join(format!("imcodes_upg_health_test_{}", Uuid::new_v4()));
@@ -823,6 +824,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn upgrade_defers_with_session_busy_when_rd_fence_active() {
         struct BusyBridge;
@@ -869,6 +871,7 @@ mod tests {
         assert_eq!(reply["reason"], "session_busy");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revoked_session_aborts_in_flight_upgrade_fetch_without_swap_or_manifest() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -962,5 +965,51 @@ mod tests {
             verify_windows_pe_has_pkcs_signature(&pe).unwrap_err(),
             "missing_authenticode_signature"
         );
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[tokio::test]
+    async fn non_posix_upgrade_fails_closed_with_unsupported_platform() {
+        let dir = std::env::temp_dir().join(format!("imcodes_upg_win_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("imcodes-edge.exe");
+        fs::write(&fake_exe, b"old-binary").unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(fake_exe.clone()),
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let coord = UpgradeCoordinator::new(
+            cfg.clone(),
+            Arc::new(Mutex::new(cred)),
+            Arc::new(crate::extension::NoopRemoteDesktopBridge),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (stx, _srx) = watch::channel(false);
+        let (_atx, arx) = watch::channel(true);
+        coord
+            .handle_command(&json!({ "type": "daemon.upgrade", "targetVersion": "0.1.3" }), tx, stx, arx)
+            .await;
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply["type"], "daemon.upgrade_blocked");
+        assert_eq!(reply["reason"], "unsupported_platform");
+        assert_eq!(fs::read(&fake_exe).unwrap(), b"old-binary");
+        assert!(!cfg.upgrade_result_path().exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

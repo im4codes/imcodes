@@ -179,18 +179,22 @@ pub fn build_ws_url(server_url: &str, server_id: &str) -> Result<String, String>
     Ok(format!("{ws_scheme}://{host_fmt}{port_part}/api/server/{server_id}/ws"))
 }
 
-pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<String> {
-    let mut caps = vec![
-        "file.transfer.upload_fetch.v1".to_string(),
-        "file.transfer.download_stream.v1".to_string(),
-        "file.transfer.path_handle.v1".to_string(),
-        "file.transfer.directory.v1".to_string(),
-        "file.transfer.directory.query.v1".to_string(),
-        "file.transfer.machine_direct.v1".to_string(),
-        "file.transfer.machine_direct_fetch.v1".to_string(),
-    ];
-    if cfg!(any(target_os = "macos", target_os = "linux")) {
-        caps.push("controlled-node.safe-self-upgrade.v2".to_string());
+pub fn build_advertised_capabilities_for(
+    bridge: &dyn RemoteDesktopBridge,
+    posix_edge_supported: bool,
+) -> Vec<String> {
+    let mut caps = Vec::new();
+    if posix_edge_supported {
+        caps.extend([
+            "file.transfer.upload_fetch.v1".to_string(),
+            "file.transfer.download_stream.v1".to_string(),
+            "file.transfer.path_handle.v1".to_string(),
+            "file.transfer.directory.v1".to_string(),
+            "file.transfer.directory.query.v1".to_string(),
+            "file.transfer.machine_direct.v1".to_string(),
+            "file.transfer.machine_direct_fetch.v1".to_string(),
+            "controlled-node.safe-self-upgrade.v2".to_string(),
+        ]);
     }
     for extra in bridge.capabilities() {
         if !caps.contains(&extra) && caps.len() < MAX_AUTH_CAPABILITIES {
@@ -198,6 +202,10 @@ pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<St
         }
     }
     caps
+}
+
+pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<String> {
+    build_advertised_capabilities_for(bridge, cfg!(any(target_os = "macos", target_os = "linux")))
 }
 
 pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesktopBridge) -> Value {
@@ -438,7 +446,20 @@ mod tests {
         let auth = build_auth_frame(&cred, &NoopRemoteDesktopBridge);
         assert_eq!(auth["type"], "auth");
         assert_eq!(auth["abiProfile"], "edge");
-        assert!(auth["capabilities"].as_array().unwrap().len() <= MAX_AUTH_CAPABILITIES);
+        let caps = auth["capabilities"].as_array().unwrap();
+        assert!(caps.len() <= MAX_AUTH_CAPABILITIES);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(caps.iter().any(|c| c == "file.transfer.directory.v1"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            assert!(!caps.iter().any(|c| c.as_str().is_some_and(|s| s.starts_with("file.transfer."))));
+            assert!(!caps.iter().any(|c| c == "controlled-node.safe-self-upgrade.v2"));
+        }
+        let non_posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, false);
+        assert!(
+            non_posix_caps.is_empty(),
+            "non-POSIX auth must not advertise unimplemented file or self-upgrade capabilities"
+        );
     }
 
     #[tokio::test]
@@ -576,7 +597,13 @@ mod tests {
         )
         .await;
         let reply = out_rx.recv().await.unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert_eq!(reply["type"], "file.directory_list_done");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            assert_eq!(reply["type"], "file.directory_list_error");
+            assert_eq!(reply["error"], "unsupported_platform");
+        }
 
         // Later bad heartbeat_ack revokes authenticated state and flips auth_rx false
         let revoked_ack = json!({
