@@ -20903,4 +20903,174 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     view.unmount();
     nativeState.value = false;
   }, 20000);
+
+  it('preserves pre-login web /open?... link across login reload for one-shot post-login dispatch', async () => {
+    nativeState.value = false;
+    sessionStorage.clear();
+    history.replaceState(null, '', '/open?action=cloud-doc&docId=cdoc_prelogin');
+
+    // Unauthenticated boot: /me rejects -> LoginPage mounts while link stays queued in same-tab sessionStorage
+    fetchMeMock.mockRejectedValueOnce(new Error('unauthorized'));
+    const { App: PreLoginApp } = await importApp();
+    const firstView = render(<PreLoginApp />);
+    expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+    expect(window.location.pathname).toBe('/');
+    expect(firstView.container.querySelector('.floating-panel')).toBeNull();
+    firstView.unmount();
+
+    // Simulated LoginPage reload at / with authenticated session -> opens cdoc_prelogin ONCE and clears handoff
+    vi.resetModules();
+    fetchMeMock.mockResolvedValue({
+      id: 'user-1',
+      is_admin: true,
+      display_name: 'Ada',
+      username: 'ada',
+      has_password: true,
+    });
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      if (path.startsWith('/api/cloud-docs')) return Promise.resolve({ docs: [], folders: [] });
+      return Promise.resolve({});
+    });
+
+    const { App: PostLoginApp } = await importApp();
+    const secondView = render(<PostLoginApp />);
+    await waitFor(() => {
+      expect(secondView.container.querySelector('.floating-panel')).toBeTruthy();
+    });
+    secondView.unmount();
+
+    // Subsequent reload does NOT replay the already-consumed deep link
+    vi.resetModules();
+    const { App: ThirdApp } = await importApp();
+    const thirdView = render(<ThirdApp />);
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/server'));
+    await Promise.resolve();
+    expect(thirdView.container.querySelector('.floating-panel')).toBeNull();
+    thirdView.unmount();
+    history.replaceState(null, '', '/');
+  }, 20000);
+
+  it('defers custom-server native launch URL until nativeReady + /me finish without replaying warm lastURL on remount', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://custom.selfhost.dev' }));
+    const serverUrlResolvers: Array<(url: string) => void> = [];
+    getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+      serverUrlResolvers.push(resolve);
+    }));
+    getAuthKeyMock.mockResolvedValue('secret-api-key');
+
+    const nativeMeResolvers: Array<(val: unknown) => void> = [];
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => {
+          nativeMeResolvers.push(resolve);
+        });
+      }
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    capacitorAppState.launchUrl = 'https://custom.selfhost.dev/open?action=task-mode';
+    const { App } = await importApp();
+    const firstView = render(<App />);
+
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(serverUrlResolvers.length).toBeGreaterThanOrEqual(1));
+    // Must stay closed before native Preferences + /me resolve (even though rcc_auth was cached!)
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+
+    await act(async () => {
+      for (const resolve of serverUrlResolvers.splice(0)) resolve('https://custom.selfhost.dev');
+    });
+    await waitFor(() => expect(nativeMeResolvers.length).toBeGreaterThanOrEqual(1));
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+
+    await act(async () => {
+      for (const resolve of nativeMeResolvers.splice(0)) resolve({ id: 'user-1' });
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+
+    // Warm link updates iOS lastURL while running; closing Task Mode and remounting must NOT replay lastURL
+    fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    capacitorAppState.launchUrl = 'https://custom.selfhost.dev/open?action=task-mode';
+    firstView.unmount();
+
+    const secondView = render(<App />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(serverUrlResolvers.length).toBeGreaterThanOrEqual(1));
+    await act(async () => {
+      for (const resolve of serverUrlResolvers.splice(0)) resolve('https://custom.selfhost.dev');
+    });
+    await waitFor(() => expect(nativeMeResolvers.length).toBeGreaterThanOrEqual(1));
+    await act(async () => {
+      for (const resolve of nativeMeResolvers.splice(0)) resolve({ id: 'user-1' });
+    });
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/server'));
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+
+    secondView.unmount();
+    nativeState.value = false;
+  }, 20000);
+
+  it('discards a waiting authenticated deep link on explicit logout so a subsequent user never inherits it', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: 'http://localhost' }));
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    getAuthKeyMock.mockResolvedValue('key-a');
+    getAuthKeyIdMock.mockResolvedValue('key-id-a');
+
+    let resolveUserAServers!: (val: unknown) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-a' });
+      if (path === '/api/server') {
+        return new Promise((resolve) => {
+          resolveUserAServers = resolve;
+        });
+      }
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(typeof resolveUserAServers).toBe('function'));
+
+    // Trigger remote_desktop intent while User A's /api/server load is still pending
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://app.im.codes/open?action=remote-desktop-wall' });
+      }
+    });
+    expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+
+    // User A logs out explicitly before /api/server settles
+    fireEvent.click(await screen.findByText('Log Out'));
+    expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+
+    // User B logs in cleanly inside the same App tree; User A's waiting wall intent MUST NOT open
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-b' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'login-page' }));
+
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/server'));
+    await Promise.resolve();
+    expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+
+    view.unmount();
+    nativeState.value = false;
+  }, 20000);
 });

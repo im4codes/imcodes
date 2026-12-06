@@ -311,8 +311,12 @@ import { openRemoteDesktopReference } from './remote-desktop-open.js';
 import { buildMachineComposerReference } from '@shared/machine-reference.js';
 import { copyToClipboard } from './util/clipboard.js';
 import {
+  clearPendingWebDeepLink,
   installExternalDeepLinkListener,
-  type ExternalDeepLinkIntent,
+  parseExternalDeepLink,
+  peekPendingWebDeepLink,
+  persistPendingWebDeepLink,
+  type ExternalDeepLinkCaptureSource,
 } from './native-deep-link.js';
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
@@ -1367,6 +1371,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [initialAuthVerificationPending, setInitialAuthVerificationPending] = useState(
     () => !isNative(),
   );
+  const initialAuthVerificationPendingRef = useRef(initialAuthVerificationPending);
+  initialAuthVerificationPendingRef.current = initialAuthVerificationPending;
   // Set only once mount verification has actually concluded 401 AND a login
   // had just set `rcc_login_session_not_stuck` before its own reload -- never
   // on a bare 401 (that is the normal state of every logged-out visitor), and
@@ -1492,6 +1498,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (options?.preserveCredentials !== true) {
       clearCachedServerSessions();
     }
+    // Discard any identity-bound external deep link on auth failure/expiry while preserving unauthenticated startup launches.
+    if (pendingExternalDeepLinkRef.current?.boundUserId !== null) {
+      updatePendingExternalDeepLink(null);
+      clearPendingWebDeepLink();
+    }
     const activeAuthUserId = authRef.current?.userId ?? null;
     // A shared hash is only a navigation intent. Everything learned under the
     // expired identity is discarded before asynchronous credential cleanup.
@@ -1590,6 +1601,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const nativeServerUrlRef = useRef<string | null>(null);
   nativeServerUrlRef.current = nativeServerUrl;
   const [nativeReady, setNativeReady] = useState(!isNative()); // web is immediately ready
+  const nativeReadyRef = useRef(nativeReady);
+  nativeReadyRef.current = nativeReady;
   const [splashDone, setSplashDone] = useState(false);
 
   const connectNativeServer = useCallback(async (url: string) => {
@@ -2199,24 +2212,65 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
-  const [pendingExternalDeepLink, setPendingExternalDeepLink] = useState<ExternalDeepLinkIntent | null>(null);
+  interface PendingExternalDeepLinkState {
+    rawUrl: string;
+    source: ExternalDeepLinkCaptureSource;
+    boundUserId: string | null;
+    boundBaseUrl: string | null;
+  }
+  const [pendingExternalDeepLink, setPendingExternalDeepLinkState] = useState<PendingExternalDeepLinkState | null>(() => {
+    if (isNative()) return null;
+    const restored = peekPendingWebDeepLink();
+    if (!restored) return null;
+    return {
+      rawUrl: restored.rawUrl,
+      source: 'web',
+      boundUserId: restored.boundUserId,
+      boundBaseUrl: restored.boundBaseUrl,
+    };
+  });
+  const pendingExternalDeepLinkRef = useRef<PendingExternalDeepLinkState | null>(pendingExternalDeepLink);
+  const updatePendingExternalDeepLink = useCallback((next: PendingExternalDeepLinkState | null) => {
+    pendingExternalDeepLinkRef.current = next;
+    setPendingExternalDeepLinkState(next);
+  }, []);
+  const consumePendingExternalDeepLink = useCallback(() => {
+    clearPendingWebDeepLink();
+    updatePendingExternalDeepLink(null);
+  }, [updatePendingExternalDeepLink]);
   const initialExternalHrefCheckedRef = useRef(false);
   useEffect(() => {
-    const allowedHosts: string[] = [];
-    if (typeof window !== 'undefined' && window.location.host) {
-      allowedHosts.push(window.location.host);
-    }
-    const configuredServerUrl = getApiBaseUrl() || nativeServerUrlRef.current || authRef.current?.baseUrl;
-    if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
     const shouldCheckHref = !initialExternalHrefCheckedRef.current;
     initialExternalHrefCheckedRef.current = true;
     return installExternalDeepLinkListener({
       isNative: isNative(),
-      allowedHosts,
-      currentOrigin: typeof window !== 'undefined' ? window.location.origin : null,
-      currentHref: shouldCheckHref && typeof window !== 'undefined' ? window.location.href : null,
-      onIntent: (intent) => {
-        setPendingExternalDeepLink(intent);
+      currentHref: shouldCheckHref && !isNative() && typeof window !== 'undefined' ? window.location.href : null,
+      onRawUrl: (rawUrl, source) => {
+        const verifiedReady = Boolean(
+          authRef.current
+          && !initialAuthVerificationPendingRef.current
+          && (!isNative() || nativeReadyRef.current),
+        );
+        const boundUserId = verifiedReady ? authRef.current!.userId : null;
+        const boundBaseUrl = verifiedReady ? authRef.current!.baseUrl : null;
+        if (source === 'web' && !isNative() && typeof window !== 'undefined') {
+          const allowedHosts: string[] = [];
+          if (window.location.host) allowedHosts.push(window.location.host);
+          const configuredServerUrl = getApiBaseUrl() || nativeServerUrlRef.current || authRef.current?.baseUrl;
+          if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
+          const parsed = parseExternalDeepLink(rawUrl, {
+            allowedHosts,
+            currentOrigin: window.location.origin,
+          });
+          if (!parsed) return;
+          persistPendingWebDeepLink(rawUrl, boundUserId, boundBaseUrl);
+        }
+        updatePendingExternalDeepLink({
+          rawUrl,
+          source,
+          boundUserId,
+          boundBaseUrl,
+        });
       },
       onHandledWebHref: () => {
         if (typeof window !== 'undefined' && window.history?.replaceState) {
@@ -2225,7 +2279,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       },
     });
-  }, [auth?.baseUrl, nativeServerUrl]);
+  }, [updatePendingExternalDeepLink]);
 
   const [nativePlatformSnapshot, setNativePlatformSnapshot] = useState(() => ({
     mobile: isMobileDevice(),
@@ -10450,7 +10504,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowCloudDocs(false);
     setMobileSidebarOpen(false);
     setAddAccountMode(false);
-  }, [setActiveSession, setOpenSubIds]);
+    clearPendingWebDeepLink();
+    updatePendingExternalDeepLink(null);
+  }, [setActiveSession, setOpenSubIds, updatePendingExternalDeepLink]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -11674,18 +11730,43 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!pendingExternalDeepLink) return;
     if (!auth || initialAuthVerificationPending) return;
+    if (isNative() && !nativeReady) return;
 
-    const intent = pendingExternalDeepLink;
+    if (
+      pendingExternalDeepLink.boundUserId !== null
+      && (
+        pendingExternalDeepLink.boundUserId !== auth.userId
+        || (pendingExternalDeepLink.boundBaseUrl && pendingExternalDeepLink.boundBaseUrl !== auth.baseUrl)
+      )
+    ) {
+      consumePendingExternalDeepLink();
+      return;
+    }
+
+    const allowedHosts: string[] = [];
+    if (typeof window !== 'undefined' && window.location.host) {
+      allowedHosts.push(window.location.host);
+    }
+    const configuredServerUrl = getApiBaseUrl() || nativeServerUrl || auth.baseUrl;
+    if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
+    const intent = parseExternalDeepLink(pendingExternalDeepLink.rawUrl, {
+      allowedHosts,
+      currentOrigin: typeof window !== 'undefined' ? window.location.origin : null,
+    });
+    if (!intent) {
+      consumePendingExternalDeepLink();
+      return;
+    }
 
     if (intent.kind === 'task_mode') {
-      setPendingExternalDeepLink(null);
+      consumePendingExternalDeepLink();
       dismissNotificationBlockingViews();
       setShowTaskMode(true);
       return;
     }
 
     if (intent.kind === 'cloud_doc') {
-      setPendingExternalDeepLink(null);
+      consumePendingExternalDeepLink();
       dismissNotificationBlockingViews();
       openCloudDocPreview(intent.docId);
       return;
@@ -11693,7 +11774,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     if (intent.kind === 'remote_desktop') {
       if (!serversLoaded) return;
-      setPendingExternalDeepLink(null);
+      consumePendingExternalDeepLink();
       dismissNotificationBlockingViews();
       handleOpenRemoteDesktopRef(intent.targetId);
       return;
@@ -11701,7 +11782,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     if (intent.kind === 'remote_desktop_wall') {
       if (!serversLoaded) return;
-      setPendingExternalDeepLink(null);
+      consumePendingExternalDeepLink();
       dismissNotificationBlockingViews();
       openRemoteDesktopWall();
       return;
@@ -11711,7 +11792,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!serversLoaded) return;
       if (intent.serverId && intent.serverId !== selectedServerId) {
         if (!servers.some((s) => s.id === intent.serverId)) {
-          setPendingExternalDeepLink(null);
+          consumePendingExternalDeepLink();
           return;
         }
         dismissNotificationBlockingViews();
@@ -11720,7 +11801,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       if (!intent.serverId && !selectedServerId) {
         if (servers.length === 0) {
-          setPendingExternalDeepLink(null);
+          consumePendingExternalDeepLink();
           return;
         }
         if (manualDashboard) {
@@ -11730,7 +11811,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (selectedServerId && !sessionsLoaded) return;
-      setPendingExternalDeepLink(null);
+      consumePendingExternalDeepLink();
       dismissNotificationBlockingViews();
       const nextNonce = ++proVoiceNonceRef.current;
       updatePendingProVoice({
@@ -11748,7 +11829,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!serversLoaded) return;
       if (intent.serverId && intent.serverId !== selectedServerId) {
         if (!servers.some((s) => s.id === intent.serverId)) {
-          setPendingExternalDeepLink(null);
+          consumePendingExternalDeepLink();
           return;
         }
         dismissNotificationBlockingViews();
@@ -11757,7 +11838,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       if (!intent.serverId && !selectedServerId) {
         if (servers.length === 0) {
-          setPendingExternalDeepLink(null);
+          consumePendingExternalDeepLink();
           return;
         }
         if (manualDashboard) {
@@ -11772,7 +11853,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ?? activeSessionRef.current
         ?? navigableMainSessionsRef.current[0]?.name
         ?? null;
-      setPendingExternalDeepLink(null);
+      consumePendingExternalDeepLink();
       if (targetSession) {
         navigateToTargetServerAndSession(
           intent.serverId ?? selectedServerIdRef.current ?? null,
@@ -11791,11 +11872,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, [
     auth,
+    consumePendingExternalDeepLink,
     dismissNotificationBlockingViews,
     handleOpenRemoteDesktopRef,
     handleSelectServer,
     initialAuthVerificationPending,
     manualDashboard,
+    nativeReady,
+    nativeServerUrl,
     navigateToTargetServerAndSession,
     openCloudDocPreview,
     openRemoteDesktopWall,

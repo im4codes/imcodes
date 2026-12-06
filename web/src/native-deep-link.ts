@@ -5,6 +5,11 @@ import { formatCloudDocCitation, sanitizeCloudDocCitationId } from '@shared/clou
 export const DEFAULT_UNIVERSAL_LINK_HOST = 'app.im.codes';
 export const EXTERNAL_DEEP_LINK_MAX_ID_LENGTH = 256;
 export const EXTERNAL_DEEP_LINK_MAX_PREFILL_LENGTH = 32 * 1024;
+export const PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY = 'imcodes:pending_external_deep_link';
+export const PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS = 10 * 60 * 1000;
+const PENDING_EXTERNAL_DEEP_LINK_MAX_URL_LENGTH = 40 * 1024;
+
+export type ExternalDeepLinkCaptureSource = 'launch' | 'open' | 'web';
 
 export type ExternalDeepLinkIntent =
   | { kind: 'remote_desktop'; targetId: string }
@@ -25,6 +30,13 @@ export interface ParseExternalDeepLinkOptions {
   currentOrigin?: string | null;
 }
 
+export interface PersistedPendingWebDeepLink {
+  rawUrl: string;
+  savedAt: number;
+  boundUserId: string | null;
+  boundBaseUrl: string | null;
+}
+
 export interface CapacitorAppDeepLinkApi {
   getLaunchUrl?: () => Promise<{ url?: string | null } | null | undefined>;
   addListener?: (
@@ -39,7 +51,8 @@ export interface InstallExternalDeepLinkOptions {
   currentHref?: string | null;
   currentOrigin?: string | null;
   loadCapacitorApp?: () => Promise<CapacitorAppDeepLinkApi | null>;
-  onIntent: (intent: ExternalDeepLinkIntent, sourceUrl: string) => void;
+  onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => void;
+  onIntent?: (intent: ExternalDeepLinkIntent, sourceUrl: string) => void;
   onHandledWebHref?: () => void;
 }
 
@@ -64,15 +77,18 @@ const RESERVED_HTTP_PATH_PREFIXES = [
 const CONTROL_CHARS_WITHOUT_WHITESPACE_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 const ANY_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
 
-let consumedLaunchUrl: string | null = null;
-let lastDeliveredUrl: string | null = null;
-let lastDeliveredAt = 0;
+let nativeLaunchCheckStarted = false;
+let nativeLaunchCheckSettled = false;
+let pendingUnconsumedLaunchUrl: string | null = null;
+const earlyAppUrlOpenUrls = new Set<string>();
 
 /** Reset launch-URL deduplication state between unit tests. */
 export function __resetExternalDeepLinkStateForTests(): void {
-  consumedLaunchUrl = null;
-  lastDeliveredUrl = null;
-  lastDeliveredAt = 0;
+  nativeLaunchCheckStarted = false;
+  nativeLaunchCheckSettled = false;
+  pendingUnconsumedLaunchUrl = null;
+  earlyAppUrlOpenUrls.clear();
+  clearPendingWebDeepLink();
 }
 
 function safeDecodeSegment(segment: string): string {
@@ -232,6 +248,99 @@ function extractPathSegments(pathname: string): string[] {
 }
 
 /**
+ * Persist a same-origin, same-tab pending `/open?...` deep link across login reloads / OAuth redirects.
+ * Rejects oversized, invalid, or cross-origin URLs so untrusted data is never stored.
+ */
+export function persistPendingWebDeepLink(
+  rawUrl: string,
+  boundUserId: string | null = null,
+  boundBaseUrl: string | null = null,
+): void {
+  if (typeof sessionStorage === 'undefined' || typeof window === 'undefined') return;
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > PENDING_EXTERNAL_DEEP_LINK_MAX_URL_LENGTH) {
+    return;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.origin !== window.location.origin || !hasPathPrefix(parsed.pathname.toLowerCase(), '/open')) {
+      return;
+    }
+    const payload: PersistedPendingWebDeepLink = {
+      rawUrl,
+      savedAt: Date.now(),
+      boundUserId: boundUserId ?? null,
+      boundBaseUrl: boundBaseUrl ?? null,
+    };
+    sessionStorage.setItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / security / URL parse errors.
+  }
+}
+
+/** Read and validate a still-fresh same-origin pending web deep link from current-tab sessionStorage. */
+export function peekPendingWebDeepLink(now: number = Date.now()): PersistedPendingWebDeepLink | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPendingWebDeepLink> | null;
+    if (
+      !parsed
+      || typeof parsed.rawUrl !== 'string'
+      || parsed.rawUrl.length === 0
+      || parsed.rawUrl.length > PENDING_EXTERNAL_DEEP_LINK_MAX_URL_LENGTH
+      || typeof parsed.savedAt !== 'number'
+      || !Number.isFinite(parsed.savedAt)
+      || now - parsed.savedAt > PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS
+      || now - parsed.savedAt < -60_000
+    ) {
+      clearPendingWebDeepLink();
+      return null;
+    }
+    if (typeof window !== 'undefined') {
+      const url = new URL(parsed.rawUrl);
+      if (url.origin !== window.location.origin || !hasPathPrefix(url.pathname.toLowerCase(), '/open')) {
+        clearPendingWebDeepLink();
+        return null;
+      }
+    }
+    return {
+      rawUrl: parsed.rawUrl,
+      savedAt: parsed.savedAt,
+      boundUserId: typeof parsed.boundUserId === 'string' && parsed.boundUserId ? parsed.boundUserId : null,
+      boundBaseUrl: typeof parsed.boundBaseUrl === 'string' && parsed.boundBaseUrl ? parsed.boundBaseUrl : null,
+    };
+  } catch {
+    clearPendingWebDeepLink();
+    return null;
+  }
+}
+
+/** Clear any pending web deep-link handoff stored in current-tab sessionStorage. */
+export function clearPendingWebDeepLink(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+/**
+ * True when an initial browser href points at the `/open` deep-link web fallback path.
+ */
+export function isWebExternalDeepLinkHref(rawUrl: string | null | undefined): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const protocol = parsed.protocol.toLowerCase();
+    return protocol === 'imcodes:' || hasPathPrefix(parsed.pathname.toLowerCase(), '/open');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Extract an external deep-link intent from Universal Links (`https://app.im.codes/...`)
  * or parameterized `imcodes://` URIs while leaving auth/Pro/share routes untouched.
  */
@@ -317,13 +426,29 @@ export function parseExternalDeepLink(
 
   const params = url.searchParams;
   const queryAction = firstQueryId(params, ['action'])?.toLowerCase() ?? null;
+  const serverId = firstQueryId(params, ['serverId', 'server']);
+  const dedicatedSessionName = firstQueryId(params, ['session', 'sessionName']);
+  const rawPrefill = firstQueryPrefill(params, ['prefill', 'text', 'input', 'quote', 'q']);
+  const citationText = buildQueryCitationPrefill(params);
+  const prefill = mergeCitationAndPrefill(citationText, rawPrefill);
+  const explicitMountRd = firstQueryId(params, ['mountRemoteDesktop', 'openRemoteDesktop', 'remoteDesktop']);
 
   if (routeMode === 'remote-desktop-app') {
     if (queryAction === 'remote-desktop-wall' || queryAction === 'remote_desktop_wall') {
       return { kind: 'remote_desktop_wall' };
     }
-    const targetId = firstQueryId(params, ['target', 'machine', 'serverId', 'nodeId', 'id'])
+    const targetId = explicitMountRd
+      ?? firstQueryId(params, ['target', 'machine', 'serverId', 'nodeId', 'id'])
       ?? sanitizeIdValue(subSegments[0]);
+    if (dedicatedSessionName || prefill) {
+      return {
+        kind: 'session',
+        serverId,
+        sessionName: dedicatedSessionName,
+        prefill,
+        mountRemoteDesktopTargetId: targetId,
+      };
+    }
     return targetId
       ? { kind: 'remote_desktop', targetId }
       : { kind: 'remote_desktop_wall' };
@@ -342,8 +467,18 @@ export function parseExternalDeepLink(
     || effectiveAction === 'remote_desktop'
     || effectiveAction === 'rd'
   ) {
-    const targetId = firstQueryId(params, ['target', 'machine', 'serverId', 'nodeId', 'id'])
+    const targetId = explicitMountRd
+      ?? firstQueryId(params, ['target', 'machine', 'serverId', 'nodeId', 'id'])
       ?? sanitizeIdValue(positionalArg);
+    if (dedicatedSessionName || prefill) {
+      return {
+        kind: 'session',
+        serverId,
+        sessionName: dedicatedSessionName,
+        prefill,
+        mountRemoteDesktopTargetId: targetId,
+      };
+    }
     return targetId
       ? { kind: 'remote_desktop', targetId }
       : { kind: 'remote_desktop_wall' };
@@ -358,7 +493,6 @@ export function parseExternalDeepLink(
   }
 
   if (effectiveAction === 'voice') {
-    const serverId = firstQueryId(params, ['serverId', 'server']);
     const sessionName = firstQueryId(params, ['session', 'sessionName', 'target'])
       ?? sanitizeIdValue(positionalArg);
     return { kind: 'voice', serverId, sessionName };
@@ -375,15 +509,19 @@ export function parseExternalDeepLink(
     || effectiveAction === 'session'
     || effectiveAction === 'input'
   ) {
-    const serverId = firstQueryId(params, ['serverId', 'server']);
     const sessionName = firstQueryId(params, ['session', 'sessionName', 'target'])
       ?? (effectiveAction === 'session' ? sanitizeIdValue(positionalArg) : null);
-    const rawPrefill = firstQueryPrefill(params, ['prefill', 'text', 'input', 'quote', 'q']);
-    const citationText = buildQueryCitationPrefill(params);
-    const prefill = mergeCitationAndPrefill(citationText, rawPrefill);
-    const mountRemoteDesktopTargetId = firstQueryId(params, ['mountRemoteDesktop', 'openRemoteDesktop']);
-    if (!serverId && !sessionName && !prefill && !mountRemoteDesktopTargetId) return null;
-    return { kind: 'session', serverId, sessionName, prefill, mountRemoteDesktopTargetId };
+    if (explicitMountRd && effectiveAction === null && !serverId && !sessionName && !prefill) {
+      return { kind: 'remote_desktop', targetId: explicitMountRd };
+    }
+    if (!serverId && !sessionName && !prefill && !explicitMountRd) return null;
+    return {
+      kind: 'session',
+      serverId,
+      sessionName,
+      prefill,
+      mountRemoteDesktopTargetId: explicitMountRd,
+    };
   }
 
   return null;
@@ -396,8 +534,9 @@ function defaultLoadCapacitorAppBox(): Promise<{ app: CapacitorAppDeepLinkApi | 
 }
 
 /**
- * Subscribe to Capacitor `appUrlOpen`, check cold-launch URL once, and inspect
- * initial web `/open?...` URL fallback without throwing when native APIs are absent.
+ * Subscribe to Capacitor `appUrlOpen`, check cold-launch URL at most once per process,
+ * and inspect initial web `/open?...` URL fallback. Raw URLs are passed to `onRawUrl`
+ * (or parsed immediately if `onIntent` is provided) without throwing when native APIs fail.
  */
 export function installExternalDeepLinkListener(options: InstallExternalDeepLinkOptions): () => void {
   let disposed = false;
@@ -407,19 +546,25 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
     currentOrigin: options.currentOrigin,
   };
 
-  if (options.currentHref) {
-    try {
-      const parsedHref = new URL(options.currentHref);
-      const pathnameLower = parsedHref.pathname.toLowerCase();
-      if (parsedHref.protocol.toLowerCase() === 'imcodes:' || hasPathPrefix(pathnameLower, '/open')) {
-        const intent = parseExternalDeepLink(options.currentHref, parseOptions);
-        if (intent) {
-          options.onIntent(intent, options.currentHref);
-          options.onHandledWebHref?.();
-        }
+  const emitRaw = (rawUrl: string, source: ExternalDeepLinkCaptureSource) => {
+    options.onRawUrl?.(rawUrl, source);
+    if (options.onIntent) {
+      const intent = parseExternalDeepLink(rawUrl, parseOptions);
+      if (intent) options.onIntent(intent, rawUrl);
+    }
+  };
+
+  if (options.currentHref && isWebExternalDeepLinkHref(options.currentHref)) {
+    const trimmedHref = options.currentHref.trim();
+    if (options.onRawUrl) {
+      options.onRawUrl(trimmedHref, 'web');
+      options.onHandledWebHref?.();
+    } else if (options.onIntent) {
+      const intent = parseExternalDeepLink(trimmedHref, parseOptions);
+      if (intent) {
+        options.onIntent(intent, trimmedHref);
+        options.onHandledWebHref?.();
       }
-    } catch {
-      // Ignore malformed currentHref cleanly.
     }
   }
 
@@ -434,43 +579,72 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
       .then(async (box) => {
         const App = box?.app ?? null;
         if (disposed || !App) return;
-        const deliver = (rawUrl: string) => {
-          const now = Date.now();
-          if (lastDeliveredUrl === rawUrl && now - lastDeliveredAt < 1500) return;
-          const intent = parseExternalDeepLink(rawUrl, parseOptions);
-          if (!intent) return;
-          lastDeliveredUrl = rawUrl;
-          lastDeliveredAt = now;
-          options.onIntent(intent, rawUrl);
-        };
-        if (typeof App.getLaunchUrl === 'function') {
+
+        // Subscribe to appUrlOpen on every mount so warm/subsequent opens always arrive.
+        if (typeof App.addListener === 'function') {
           try {
-            const launch = await App.getLaunchUrl();
-            if (disposed) return;
-            const rawUrl = typeof launch?.url === 'string' ? launch.url.trim() : '';
-            if (rawUrl && rawUrl !== consumedLaunchUrl) {
-              consumedLaunchUrl = rawUrl;
-              deliver(rawUrl);
+            const handle = await App.addListener('appUrlOpen', (event) => {
+              if (disposed) return;
+              const rawUrl = typeof event?.url === 'string' ? event.url.trim() : '';
+              if (!rawUrl) return;
+              if (!nativeLaunchCheckSettled) {
+                earlyAppUrlOpenUrls.add(rawUrl);
+              }
+              emitRaw(rawUrl, 'open');
+            });
+            if (disposed) {
+              void Promise.resolve(handle?.remove()).catch(() => {});
+              return;
             }
+            listenerHandle = handle ?? null;
           } catch {
-            // Keep startup non-blocking if getLaunchUrl rejects.
+            // Keep startup non-blocking if listener registration fails.
           }
         }
-        if (disposed || typeof App.addListener !== 'function') return;
+
+        // Flush any launch URL captured before a StrictMode remount finished subscribing.
+        if (pendingUnconsumedLaunchUrl && !disposed) {
+          const stashedUrl = pendingUnconsumedLaunchUrl;
+          pendingUnconsumedLaunchUrl = null;
+          if (!earlyAppUrlOpenUrls.has(stashedUrl)) {
+            emitRaw(stashedUrl, 'launch');
+          }
+          nativeLaunchCheckSettled = true;
+          earlyAppUrlOpenUrls.clear();
+          return;
+        }
+
+        // Read getLaunchUrl() AT MOST ONCE per process lifetime; Capacitor iOS keeps
+        // ApplicationDelegateProxy.shared.lastURL populated across warm links, so calling
+        // getLaunchUrl() again on remount or auth config changes would replay warm links.
+        if (nativeLaunchCheckStarted || typeof App.getLaunchUrl !== 'function') {
+          if (!nativeLaunchCheckStarted) {
+            nativeLaunchCheckStarted = true;
+            nativeLaunchCheckSettled = true;
+            earlyAppUrlOpenUrls.clear();
+          }
+          return;
+        }
+
+        nativeLaunchCheckStarted = true;
+        nativeLaunchCheckSettled = false;
         try {
-          const handle = await App.addListener('appUrlOpen', (event) => {
-            if (disposed) return;
-            const rawUrl = typeof event?.url === 'string' ? event.url.trim() : '';
-            if (!rawUrl) return;
-            deliver(rawUrl);
-          });
+          const launch = await App.getLaunchUrl();
+          const rawUrl = typeof launch?.url === 'string' ? launch.url.trim() : '';
           if (disposed) {
-            void Promise.resolve(handle?.remove()).catch(() => {});
+            if (rawUrl) pendingUnconsumedLaunchUrl = rawUrl;
             return;
           }
-          listenerHandle = handle ?? null;
+          if (rawUrl && !earlyAppUrlOpenUrls.has(rawUrl)) {
+            emitRaw(rawUrl, 'launch');
+          }
         } catch {
-          // Keep startup non-blocking if listener registration fails.
+          // Keep startup non-blocking if getLaunchUrl rejects.
+        } finally {
+          if (!disposed) {
+            nativeLaunchCheckSettled = true;
+            earlyAppUrlOpenUrls.clear();
+          }
         }
       })
       .catch(() => {});

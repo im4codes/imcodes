@@ -1,10 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __resetExternalDeepLinkStateForTests,
+  clearPendingWebDeepLink,
   DEFAULT_UNIVERSAL_LINK_HOST,
   EXTERNAL_DEEP_LINK_MAX_PREFILL_LENGTH,
   installExternalDeepLinkListener,
   parseExternalDeepLink,
+  peekPendingWebDeepLink,
+  PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS,
+  PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY,
+  persistPendingWebDeepLink,
   type CapacitorAppDeepLinkApi,
   type ExternalDeepLinkIntent,
 } from '../src/native-deep-link.js';
@@ -46,6 +51,10 @@ describe('parseExternalDeepLink', () => {
     expect(parseExternalDeepLink('imcodes://remote-desktop?target=win-box')).toEqual({
       kind: 'remote_desktop',
       targetId: 'win-box',
+    });
+    expect(parseExternalDeepLink('https://app.im.codes/open?remoteDesktop=m6')).toEqual({
+      kind: 'remote_desktop',
+      targetId: 'm6',
     });
 
     expect(parseExternalDeepLink('https://app.im.codes/open?action=remote-desktop-wall')).toEqual({
@@ -128,7 +137,7 @@ describe('parseExternalDeepLink', () => {
     expect(parseExternalDeepLink('https://app.im.codes/open?action=cloud-doc')).toBeNull();
   });
 
-  it('formats validated node, alias, and cloud doc citation parameters and mounts remote desktop with session', () => {
+  it('formats validated node, alias, and cloud doc citation parameters and supports all combined RD mount + session forms', () => {
     const parsed = parseExternalDeepLink(
       'https://app.im.codes/open?action=session&serverId=srv-1&session=deck_proj_brain&quoteNode=1234567890&nodes=node_b,bad%20id,1234567890&quoteAlias=prod.env&aliases=bad:alias,db_pass,prod.env&quoteDoc=cdoc_abc123&cloudDoc=bad|id,cdoc_def456&prefill=run%20diagnostics&mountRemoteDesktop=1234567890',
     );
@@ -140,28 +149,63 @@ describe('parseExternalDeepLink', () => {
       mountRemoteDesktopTargetId: '1234567890',
     });
 
-    const mountOnly = parseExternalDeepLink(
-      'imcodes://open?sessionName=deck_main&openRemoteDesktop=host-1&node=node1&alias=ssh_prod&quoteDocs=cdoc_99',
-    );
-    expect(mountOnly).toEqual({
+    expect(
+      parseExternalDeepLink(
+        'imcodes://open?sessionName=deck_main&openRemoteDesktop=host-1&node=node1&alias=ssh_prod&quoteDocs=cdoc_99',
+      ),
+    ).toEqual({
       kind: 'session',
       serverId: null,
       sessionName: 'deck_main',
       prefill: '^^(node1) ;;(ssh_prod) [CloudDoc: cdoc_99 | id=cdoc_99]',
       mountRemoteDesktopTargetId: 'host-1',
     });
+
+    expect(
+      parseExternalDeepLink(
+        'https://app.im.codes/open?action=session&session=deck_main&remoteDesktop=host-2&prefill=inspect',
+      ),
+    ).toEqual({
+      kind: 'session',
+      serverId: null,
+      sessionName: 'deck_main',
+      prefill: 'inspect',
+      mountRemoteDesktopTargetId: 'host-2',
+    });
+
+    expect(
+      parseExternalDeepLink(
+        'https://app.im.codes/open?action=remote-desktop&target=rd_box&serverId=srv-2&session=deck_beta&prefill=check',
+      ),
+    ).toEqual({
+      kind: 'session',
+      serverId: 'srv-2',
+      sessionName: 'deck_beta',
+      prefill: 'check',
+      mountRemoteDesktopTargetId: 'rd_box',
+    });
+
+    expect(
+      parseExternalDeepLink(
+        'https://app.im.codes/remote-desktop/app/?machine=rd_mac&sessionName=deck_gamma&quoteNode=1234567890',
+      ),
+    ).toEqual({
+      kind: 'session',
+      serverId: null,
+      sessionName: 'deck_gamma',
+      prefill: '^^(1234567890)',
+      mountRemoteDesktopTargetId: 'rd_mac',
+    });
   });
 
   it('rejects untrusted hosts, invalid schemes, and leaves reserved native/web routes untouched', () => {
     expect(DEFAULT_UNIVERSAL_LINK_HOST).toBe('app.im.codes');
 
-    // Untrusted HTTPS hosts and downgrade / credential URLs
     expect(parseExternalDeepLink('https://evil.example/open?action=task-mode')).toBeNull();
     expect(parseExternalDeepLink('http://app.im.codes/open?action=task-mode')).toBeNull();
     expect(parseExternalDeepLink('https://user:pass@app.im.codes/open?action=task-mode')).toBeNull();
     expect(parseExternalDeepLink('javascript:alert(1)')).toBeNull();
 
-    // Custom allowed hosts & same-origin web fallback
     expect(
       parseExternalDeepLink('https://my.selfhost.dev/open?action=task-mode', {
         allowedHosts: ['https://my.selfhost.dev'],
@@ -173,7 +217,6 @@ describe('parseExternalDeepLink', () => {
       }),
     ).toEqual({ kind: 'task_mode' });
 
-    // Reserved native schemes
     expect(parseExternalDeepLink('imcodes://auth?key=secret')).toBeNull();
     expect(parseExternalDeepLink('imcodes:///auth?key=secret')).toBeNull();
     expect(parseExternalDeepLink('imcodes://password-setup?token=1')).toBeNull();
@@ -181,7 +224,6 @@ describe('parseExternalDeepLink', () => {
     expect(parseExternalDeepLink('imcodes://pro-voice?serverId=s1')).toBeNull();
     expect(parseExternalDeepLink('imcodes://pro-session?label=foo')).toBeNull();
 
-    // Reserved or unrelated web paths
     expect(parseExternalDeepLink('https://app.im.codes/remote-desktop/access?token=abc')).toBeNull();
     expect(parseExternalDeepLink('https://app.im.codes/doc-share/doc123')).toBeNull();
     expect(parseExternalDeepLink('https://app.im.codes/api/health')).toBeNull();
@@ -215,13 +257,14 @@ describe('installExternalDeepLinkListener', () => {
     __resetExternalDeepLinkStateForTests();
   });
 
-  it('delivers App.getLaunchUrl once across remounts, deduplicates immediate startup appUrlOpen, and supports warm resume', async () => {
-    const intents: ExternalDeepLinkIntent[] = [];
+  it('never replays lastURL on listener remount after warm appUrlOpen, while allowing repeated user taps', async () => {
+    const rawDeliveries: Array<{ url: string; source: string }> = [];
     const removeSpy = vi.fn();
     const listeners: Array<(event: { url?: string | null }) => void> = [];
+    let capacitorLastUrl: string | null = 'https://app.im.codes/open?action=remote-desktop&target=1234567890';
 
     const fakeApp: CapacitorAppDeepLinkApi = {
-      getLaunchUrl: vi.fn(async () => ({ url: 'https://app.im.codes/open?action=remote-desktop&target=1234567890' })),
+      getLaunchUrl: vi.fn(async () => (capacitorLastUrl ? { url: capacitorLastUrl } : null)),
       addListener: vi.fn(async (_event, listener) => {
         listeners.push(listener);
         return { remove: removeSpy };
@@ -231,44 +274,86 @@ describe('installExternalDeepLinkListener', () => {
     const cleanup1 = installExternalDeepLinkListener({
       isNative: true,
       loadCapacitorApp: async () => fakeApp,
-      onIntent: (intent) => intents.push(intent),
+      onRawUrl: (url, source) => rawDeliveries.push({ url, source }),
     });
 
     await vi.waitFor(() => {
-      expect(intents).toEqual([{ kind: 'remote_desktop', targetId: '1234567890' }]);
+      expect(rawDeliveries).toEqual([
+        { url: 'https://app.im.codes/open?action=remote-desktop&target=1234567890', source: 'launch' },
+      ]);
       expect(listeners).toHaveLength(1);
     });
+    expect(fakeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
 
-    // Duplicate appUrlOpen for the exact launch URL within startup window is suppressed
-    listeners[0]!({ url: 'https://app.im.codes/open?action=remote-desktop&target=1234567890' });
-    expect(intents).toHaveLength(1);
+    // Warm open updates iOS ApplicationDelegateProxy.lastURL and fires appUrlOpen twice for two user taps
+    capacitorLastUrl = 'imcodes://open?action=task-mode';
+    listeners[0]!({ url: capacitorLastUrl });
+    listeners[0]!({ url: capacitorLastUrl });
+    expect(rawDeliveries).toEqual([
+      { url: 'https://app.im.codes/open?action=remote-desktop&target=1234567890', source: 'launch' },
+      { url: 'imcodes://open?action=task-mode', source: 'open' },
+      { url: 'imcodes://open?action=task-mode', source: 'open' },
+    ]);
 
-    // StrictMode remount cleans up the first listener and does not replay getLaunchUrl
+    // Remount does not re-read getLaunchUrl() (even though capacitorLastUrl is now warm link)
     cleanup1();
-    expect(removeSpy).toHaveBeenCalledTimes(1);
-    listeners[0]!({ url: 'imcodes://open?action=task-mode' });
-    expect(intents).toHaveLength(1);
+    const cleanup2 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url, source) => rawDeliveries.push({ url, source }),
+    });
+    await vi.waitFor(() => {
+      expect(listeners).toHaveLength(2);
+    });
+    expect(fakeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
+    expect(rawDeliveries).toHaveLength(3);
+
+    // Warm resume continues working on the new listener
+    listeners[1]!({ url: 'https://custom.selfhost.dev/open?action=cloud-doc&docId=d1' });
+    expect(rawDeliveries).toHaveLength(4);
+    expect(rawDeliveries[3]).toEqual({
+      url: 'https://custom.selfhost.dev/open?action=cloud-doc&docId=d1',
+      source: 'open',
+    });
+
+    cleanup2();
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('delivers StrictMode launch URL if disposed before async getLaunchUrl resolves', async () => {
+    const rawDeliveries: string[] = [];
+    let resolveLaunch!: (val: { url: string }) => void;
+    const launchPromise = new Promise<{ url: string }>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const fakeApp: CapacitorAppDeepLinkApi = {
+      getLaunchUrl: vi.fn(() => launchPromise),
+      addListener: vi.fn(async () => ({ remove: vi.fn() })),
+    };
+
+    const cleanup1 = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url) => rawDeliveries.push(url),
+    });
+    await vi.waitFor(() => expect(fakeApp.getLaunchUrl).toHaveBeenCalledTimes(1));
+    cleanup1();
+
+    resolveLaunch({ url: 'https://custom.selfhost.dev/open?action=task-mode' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rawDeliveries).toEqual([]);
 
     const cleanup2 = installExternalDeepLinkListener({
       isNative: true,
       loadCapacitorApp: async () => fakeApp,
-      onIntent: (intent) => intents.push(intent),
+      onRawUrl: (url) => rawDeliveries.push(url),
     });
-
     await vi.waitFor(() => {
-      expect(listeners).toHaveLength(2);
+      expect(rawDeliveries).toEqual(['https://custom.selfhost.dev/open?action=task-mode']);
     });
-    expect(intents).toHaveLength(1);
-
-    // Warm resume opens a new deep link cleanly via the second active listener
-    listeners[1]!({ url: 'imcodes://open?action=task-mode' });
-    expect(intents).toEqual([
-      { kind: 'remote_desktop', targetId: '1234567890' },
-      { kind: 'task_mode' },
-    ]);
-
+    expect(fakeApp.getLaunchUrl).toHaveBeenCalledTimes(1);
     cleanup2();
-    expect(removeSpy).toHaveBeenCalledTimes(2);
   });
 
   it('does not throw or stall when @capacitor/app is missing or getLaunchUrl rejects', async () => {
@@ -324,5 +409,29 @@ describe('installExternalDeepLinkListener', () => {
     expect(intents).toHaveLength(1);
     expect(handled).toHaveBeenCalledTimes(1);
     cleanupRoot();
+  });
+
+  it('persists, validates same-origin/TTL, and clears pending web deep-link handoff cleanly', () => {
+    const originalUrl = window.location.href;
+    const expectedUrl = `${window.location.origin}/open?action=task-mode`;
+    persistPendingWebDeepLink('https://evil.example/open?action=task-mode');
+    expect(sessionStorage.getItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY)).toBeNull();
+
+    persistPendingWebDeepLink(expectedUrl, null, null);
+    expect(peekPendingWebDeepLink()?.rawUrl).toBe(expectedUrl);
+
+    const stored = JSON.parse(sessionStorage.getItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY)!) as {
+      rawUrl: string;
+      savedAt: number;
+    };
+    expect(
+      peekPendingWebDeepLink(stored.savedAt + PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS + 1),
+    ).toBeNull();
+    expect(sessionStorage.getItem(PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY)).toBeNull();
+
+    persistPendingWebDeepLink(expectedUrl, 'u1', window.location.origin);
+    clearPendingWebDeepLink();
+    expect(peekPendingWebDeepLink()).toBeNull();
+    expect(originalUrl).toBeTruthy();
   });
 });
