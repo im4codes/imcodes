@@ -115,25 +115,75 @@ export function buildMachineMarker(name: string): string {
   return `^^(${name})`;
 }
 
+function neutralizeUnbalancedParens(input: string): string {
+  if (!input.includes('(') && !input.includes(')')) return input;
+  const openStack: number[] = [];
+  const replaceFullwidth = new Set<number>();
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (ch === '(') {
+      openStack.push(i);
+    } else if (ch === ')') {
+      if (openStack.length > 0) {
+        openStack.pop();
+      } else {
+        replaceFullwidth.add(i);
+      }
+    }
+  }
+  for (const idx of openStack) {
+    replaceFullwidth.add(idx);
+  }
+  if (replaceFullwidth.size === 0) return input;
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    if (replaceFullwidth.has(i)) {
+      out += input[i] === '(' ? '\uFF08' : '\uFF09';
+    } else {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
 /**
  * Build the human-readable reference inserted by machine pickers.
  *
  * The stable marker remains the only routing identity. The mutable display name
  * is an explanatory suffix so two opaque refs are easy to distinguish in the
- * composer and timeline. Protocol-looking runs in the display name are rendered
- * with full-width sigils so an owner-authored note cannot forge another machine,
- * alias, or P2P target when the message is later parsed.
+ * composer and timeline. Protocol-looking runs and unmatched parentheses in the
+ * display name are normalized to full-width forms so any owner-allowed display
+ * name round-trips as a single reference token without forging extra markers.
  */
 export function buildMachineComposerReference(name: string, displayName?: string): string {
   const marker = buildMachineMarker(name);
   if (displayName == null) return marker;
   const normalized = normalizeMachineDisplayName(displayName);
   if (!normalized) return marker;
-  const safeNote = normalized
-    .split('^^(').join('＾＾(')
-    .split(';;(').join('；；(')
-    .split('@@').join('＠＠');
+  const safeNote = neutralizeUnbalancedParens(
+    normalized
+      .split('^^(').join('＾＾(')
+      .split(';;(').join('；；(')
+      .split('@@').join('＠＠'),
+  );
   return `${marker}-(${safeNote})`;
+}
+
+/**
+ * Format a composer reference from raw UI/citation metadata: strips control and
+ * bidi characters, clamps to `MACHINE_DISPLAY_NAME_MAX`, omits redundant labels
+ * equal to `targetId`, and preserves round-trippable balanced parentheses.
+ */
+export function formatMachineComposerReference(
+  targetId: string,
+  rawDisplayName?: string | null,
+): string {
+  if (typeof rawDisplayName !== 'string') return buildMachineComposerReference(targetId);
+  const cleaned = nfc(rawDisplayName).replace(CONTROL_BIDI_GLOBAL_RE, ' ').trim();
+  if (!cleaned || cleaned === targetId) return buildMachineComposerReference(targetId);
+  const clamped = [...cleaned].slice(0, MACHINE_DISPLAY_NAME_MAX).join('').trim();
+  if (!clamped || clamped === targetId) return buildMachineComposerReference(targetId);
+  return buildMachineComposerReference(targetId, clamped);
 }
 
 /**
@@ -145,11 +195,11 @@ export const MACHINE_MARKER_PREFIX = '^^(' as const;
 const MACHINE_ID_MAX_SCAN_UNITS = MACHINE_REF_NAME_MAX * 4;
 const MACHINE_NOTE_MAX_SCAN_CHARS = 512;
 
-type MachineReferenceScanResult =
+export type MachineReferenceScanResult =
   | { matched: true; end: number; targetId: string; name?: string }
   | { matched: false; nextScanFrom: number };
 
-function scanMachineReferenceAt(
+export function scanMachineReferenceAt(
   text: string,
   start: number,
   extraStopPrefix?: string,
@@ -286,13 +336,21 @@ export function splitTextByRemoteDesktopAndMachineReferences(text: string): Remo
   const segments: RemoteDesktopTextSegment[] = [];
   let lastEmit = 0;
   let scanFrom = 0;
+  let nextRd = text.indexOf(REMOTE_DESKTOP_CITATION_PREFIX, 0);
+  let nextMachine = text.indexOf(MACHINE_MARKER_PREFIX, 0);
 
-  while (scanFrom < text.length) {
-    const idxRd = text.indexOf(REMOTE_DESKTOP_CITATION_PREFIX, scanFrom);
-    const idxMachine = text.indexOf(MACHINE_MARKER_PREFIX, scanFrom);
-    if (idxRd === -1 && idxMachine === -1) break;
+  while (nextRd !== -1 || nextMachine !== -1) {
+    if (nextRd !== -1 && nextRd < scanFrom) {
+      nextRd = text.indexOf(REMOTE_DESKTOP_CITATION_PREFIX, scanFrom);
+      continue;
+    }
+    if (nextMachine !== -1 && nextMachine < scanFrom) {
+      nextMachine = text.indexOf(MACHINE_MARKER_PREFIX, scanFrom);
+      continue;
+    }
 
-    if (idxRd !== -1 && (idxMachine === -1 || idxRd < idxMachine)) {
+    if (nextRd !== -1 && (nextMachine === -1 || nextRd < nextMachine)) {
+      const idxRd = nextRd;
       const match = matchRemoteDesktopCitationAt(text, idxRd, MACHINE_MARKER_PREFIX);
       if (!match.matched) {
         scanFrom = match.nextScanFrom;
@@ -312,6 +370,7 @@ export function splitTextByRemoteDesktopAndMachineReferences(text: string): Remo
       lastEmit = match.end;
       scanFrom = match.end;
     } else {
+      const idxMachine = nextMachine;
       const match = scanMachineReferenceAt(text, idxMachine, REMOTE_DESKTOP_CITATION_PREFIX);
       if (!match.matched) {
         scanFrom = match.nextScanFrom;
@@ -349,11 +408,7 @@ export function convertRemoteDesktopCitationsToComposerReferences(text: string):
   for (const seg of splitTextByRemoteDesktopCitations(text)) {
     if (seg.type === 'remote_desktop' && seg.targetId && isValidMachineName(seg.targetId)) {
       const targetId = nfc(seg.targetId);
-      const rawName = seg.label?.trim();
-      const clampedName = rawName && rawName !== targetId
-        ? [...rawName].slice(0, MACHINE_DISPLAY_NAME_MAX).join('').trim()
-        : undefined;
-      out += buildMachineComposerReference(targetId, clampedName || undefined);
+      out += formatMachineComposerReference(targetId, seg.label);
     } else {
       out += seg.value;
     }
@@ -417,12 +472,19 @@ export function buildResolvedMachines(
   if (names.length === 0) return { text, resolvedMachines, ambiguous, unresolved };
 
   const byNodeId = new Map<string, string[]>();
+  const byServerId = new Map<string, string[]>();
   const byRef = new Map<string, string[]>();
   for (const m of machines) {
     if (isControlledNodeId(m.nodeId)) {
       const nodeIds = byNodeId.get(m.nodeId) ?? [];
       nodeIds.push(m.serverId);
       byNodeId.set(m.nodeId, nodeIds);
+    }
+    if (typeof m.serverId === 'string' && m.serverId.trim()) {
+      const sidKey = nfc(m.serverId.trim());
+      const serverIds = byServerId.get(sidKey) ?? [];
+      serverIds.push(m.serverId);
+      byServerId.set(sidKey, serverIds);
     }
     const key = nfc(m.refName);
     const list = byRef.get(key) ?? [];
@@ -433,7 +495,7 @@ export function buildResolvedMachines(
     const target = classifyMachineTarget(name);
     const ids = target?.kind === 'node_id'
       ? byNodeId.get(target.value)
-      : byRef.get(name);
+      : (byServerId.get(name) ?? byRef.get(name));
     if (!ids || ids.length === 0) unresolved.push(name);
     else if (ids.length > 1) ambiguous.push(name);
     else resolvedMachines[name] = ids[0];

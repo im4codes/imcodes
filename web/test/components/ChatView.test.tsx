@@ -3753,6 +3753,50 @@ describe('ChatView', () => {
     expect(onQuote).toHaveBeenNthCalledWith(2, '^^(5338050480)-(Host (win))');
   });
 
+  it('round-trips Markdown-punctuated and unmatched-paren display names in ChatView user and assistant messages as single chips', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onQuote = vi.fn();
+    const { container } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-punct',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:38:00Z').getTime(),
+            payload: { text: '^^(9535523706)-(Host *prod*) and ^^(6000000003)-(Host \uFF08west)' },
+          },
+          {
+            eventId: 'evt-assistant-punct',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:39:00Z').getTime(),
+            payload: { text: 'Connected ^^(9535523706)-(Host *prod*) and **bold**' },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+
+    const chips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip')) as HTMLElement[];
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      'Host *prod*',
+      'Host \uFF08west',
+      'Host *prod*',
+    ]);
+    expect(Array.from(container.querySelectorAll('strong')).map((el) => el.textContent)).toEqual(['bold']);
+    expect(container.querySelectorAll('em')).toHaveLength(0);
+
+    const quoteBtns = Array.from(container.querySelectorAll('[data-testid="chat-remote-desktop-quote-btn"]')) as HTMLElement[];
+    fireEvent.click(quoteBtns[0]!);
+    fireEvent.click(quoteBtns[1]!);
+    expect(onQuote).toHaveBeenNthCalledWith(1, '^^(9535523706)-(Host *prod*)');
+    expect(onQuote).toHaveBeenNthCalledWith(2, '^^(6000000003)-(Host \uFF08west)');
+  });
+
   it('hides split file panel toggle and right file browser when hideFilePanel is true', () => {
     const mockWs = {
       fsReadFile: vi.fn(),

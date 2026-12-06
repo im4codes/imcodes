@@ -249,3 +249,36 @@ describe('target machine send extra & pinned entries', () => {
     expect(webOnly.pinned[0]).toMatchObject({ nodeId: '1000000001', displayName: 'My PC' });
   });
 });
+
+describe('round-trip & multi-identity send resolution', () => {
+  it('neutralizes unmatched parens in buildMachineComposerReference while preserving balanced parens and Markdown punctuation', () => {
+    expect(buildMachineComposerReference('9535523706', 'Host (west *prod*')).toBe(
+      '^^(9535523706)-(Host \uFF08west *prod*)',
+    );
+    expect(buildMachineComposerReference('9535523706', 'Host west)')).toBe(
+      '^^(9535523706)-(Host west\uFF09)',
+    );
+    expect(buildMachineComposerReference('9535523706', 'Host (win)')).toBe(
+      '^^(9535523706)-(Host (win))',
+    );
+  });
+
+  it('builds send-extra resolvedMachines across canonical nodeId, controlled-node serverId, and unique refName while leaving unknown/ambiguous unresolved', () => {
+    const machines: Array<MachineRef & { nodeId?: string }> = [
+      { serverId: 'srv-cn-1', nodeId: '9535523706', refName: 'alias-cn-1', online: true },
+      { serverId: 'srv-dup-a', nodeId: '9535523707', refName: 'dup-alias', online: true },
+      { serverId: 'srv-dup-b', nodeId: '9535523708', refName: 'dup-alias', online: true },
+    ];
+    const extra = buildMachineSendExtra(
+      'Run ^^(9535523706)-(Node1) and ^^(srv-cn-1)-(SrvRef) and ^^(alias-cn-1)-(AliasRef) and ^^(dup-alias)-(Dup) and ^^(missing)',
+      machines,
+    );
+    expect(extra).toEqual({
+      resolvedMachines: {
+        '9535523706': 'srv-cn-1',
+        'srv-cn-1': 'srv-cn-1',
+        'alias-cn-1': 'srv-cn-1',
+      },
+    });
+  });
+});

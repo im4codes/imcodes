@@ -83,33 +83,37 @@ export function matchRemoteDesktopCitationAt(
   const bodyStart = start + REMOTE_DESKTOP_CITATION_PREFIX.length;
   const windowEnd = Math.min(text.length, bodyStart + REMOTE_DESKTOP_CITATION_MAX_BODY_CHARS);
   const window = text.slice(bodyStart, windowEnd);
-  const nextRdRel = window.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
-  const nextExtraRel = extraStopPrefix ? window.indexOf(extraStopPrefix) : -1;
-  const nextEarlierRel = nextRdRel !== -1 && nextExtraRel !== -1
-    ? Math.min(nextRdRel, nextExtraRel)
-    : (nextRdRel !== -1 ? nextRdRel : nextExtraRel);
-
   const closeRel = window.indexOf(']');
+
   if (closeRel === -1) {
+    const nextRdRel = window.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
+    const nextExtraRel = extraStopPrefix ? window.indexOf(extraStopPrefix) : -1;
+    const nextEarlierRel = nextRdRel !== -1 && nextExtraRel !== -1
+      ? Math.min(nextRdRel, nextExtraRel)
+      : (nextRdRel !== -1 ? nextRdRel : nextExtraRel);
     return {
       matched: false,
       nextScanFrom: nextEarlierRel !== -1 ? bodyStart + nextEarlierRel : windowEnd,
     };
   }
 
-  if (nextRdRel !== -1 && nextRdRel < closeRel) {
+  const body = window.slice(0, closeRel);
+  const nextRdRel = body.indexOf(REMOTE_DESKTOP_CITATION_PREFIX);
+  if (nextRdRel !== -1) {
+    const nextExtraRel = extraStopPrefix ? body.indexOf(extraStopPrefix) : -1;
+    const nextEarlierRel = nextExtraRel !== -1 && nextExtraRel < nextRdRel ? nextExtraRel : nextRdRel;
     return {
       matched: false,
-      nextScanFrom: nextEarlierRel !== -1 && nextEarlierRel < closeRel ? bodyStart + nextEarlierRel : bodyStart + nextRdRel,
+      nextScanFrom: bodyStart + nextEarlierRel,
     };
   }
 
-  const body = window.slice(0, closeRel);
   const parsed = parseRemoteDesktopCitationBody(body);
   if (!parsed) {
+    const nextExtraRel = extraStopPrefix ? body.indexOf(extraStopPrefix) : -1;
     return {
       matched: false,
-      nextScanFrom: nextExtraRel !== -1 && nextExtraRel < closeRel ? bodyStart + nextExtraRel : bodyStart,
+      nextScanFrom: nextExtraRel !== -1 ? bodyStart + nextExtraRel : bodyStart,
     };
   }
 

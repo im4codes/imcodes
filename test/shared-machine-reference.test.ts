@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import * as machineReference from '../shared/machine-reference.js';
 import {
   buildMachineMarker,
   buildMachineComposerReference,
+  formatMachineComposerReference,
   convertRemoteDesktopCitationsToComposerReferences,
   parseMachineMarkers,
   parseMachineReferenceTag,
@@ -19,6 +20,7 @@ import {
   MACHINE_NAME_PATTERN,
   type MachineRef,
 } from '../shared/machine-reference.js';
+import { formatRemoteDesktopCitation } from '../shared/remote-desktop-reference.js';
 
 describe('machine markers', () => {
   it('builds and parses a valid marker', () => {
@@ -211,5 +213,78 @@ describe('unified composer & citation machine references', () => {
       '9535523706',
     ]);
     expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it('guarantees strict O(n) single-pass prefix discovery across pathological mixed distributions', () => {
+    const manyMachineOneRd = `${'^^(1) '.repeat(20_000)}[RemoteDesktop: End | id=9535523706]`;
+    const manyRdOneMachine = `${'[RemoteDesktop: Box | id=1] '.repeat(20_000)}^^(9535523706)-(End)`;
+    const spy = vi.spyOn(String.prototype, 'indexOf');
+    try {
+      const segsA = splitTextByRemoteDesktopAndMachineReferences(manyMachineOneRd);
+      const callsA = spy.mock.calls.filter(([arg]) => arg === '[RemoteDesktop:' || arg === '^^(');
+      const rdCallsA = callsA.filter(([arg]) => arg === '[RemoteDesktop:');
+      expect(rdCallsA.length).toBeLessThanOrEqual(5);
+      expect(callsA.length).toBeLessThanOrEqual(20_010);
+      expect(segsA.filter((s) => s.type === 'remote_desktop').at(-1)?.targetId).toBe('9535523706');
+
+      spy.mockClear();
+      const segsB = splitTextByRemoteDesktopAndMachineReferences(manyRdOneMachine);
+      const callsB = spy.mock.calls.filter(([arg]) => arg === '[RemoteDesktop:' || arg === '^^(');
+      const machineCallsB = callsB.filter(([arg]) => arg === '^^(');
+      expect(machineCallsB.length).toBeLessThanOrEqual(5);
+      expect(callsB.length).toBeLessThanOrEqual(40_010);
+      expect(segsB.filter((s) => s.type === 'remote_desktop').at(-1)?.targetId).toBe('9535523706');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['unmatched open paren', 'Host (west', '^^(9535523706)-(Host \uFF08west)', 'Host \uFF08west'],
+    ['unmatched close paren', 'Host west)', '^^(9535523706)-(Host west\uFF09)', 'Host west\uFF09'],
+    ['reversed parens', 'Host )(', '^^(9535523706)-(Host \uFF09\uFF08)', 'Host \uFF09\uFF08'],
+    ['mixed balanced and unmatched', 'Host (a) (b', '^^(9535523706)-(Host (a) \uFF08b)', 'Host (a) \uFF08b'],
+    ['balanced paren', 'Host (win)', '^^(9535523706)-(Host (win))', 'Host (win)'],
+    ['markdown emphasis', 'Host *prod*', '^^(9535523706)-(Host *prod*)', 'Host *prod*'],
+    ['markdown underscore and backticks', 'Host _dev_ `tag`', '^^(9535523706)-(Host _dev_ `tag`)', 'Host _dev_ `tag`'],
+    ['markdown strike and link syntax', 'Host ~~old~~ (url)', '^^(9535523706)-(Host ~~old~~ (url))', 'Host ~~old~~ (url)'],
+    ['markdown brackets and link syntax', 'Host ~~old~~ [a](b)', '^^(9535523706)-(Host ~~old~~ [a](b))', 'Host ~~old~~ [a](b)'],
+  ])('round-trips formatted & converted references for %s display names', (_caseName, rawName, expectedFormatted, expectedParsedName) => {
+    const formatted = formatMachineComposerReference('9535523706', rawName);
+    expect(formatted).toBe(expectedFormatted);
+    expect(parseMachineReferenceTag(formatted)).toEqual({
+      targetId: '9535523706',
+      name: expectedParsedName,
+    });
+    expect(splitTextByRemoteDesktopAndMachineReferences(`See ${formatted} ok`)).toEqual([
+      { type: 'text', value: 'See ', start: 0, end: 4 },
+      { type: 'remote_desktop', value: expectedFormatted, start: 4, end: 4 + expectedFormatted.length, targetId: '9535523706', label: expectedParsedName },
+      { type: 'text', value: ' ok', start: 4 + expectedFormatted.length, end: 7 + expectedFormatted.length },
+    ]);
+    const citation = formatRemoteDesktopCitation(rawName, '9535523706');
+    const converted = convertRemoteDesktopCitationsToComposerReferences(`See ${citation} ok`);
+    expect(converted.startsWith('See ^^(9535523706)-(') && converted.endsWith(' ok')).toBe(true);
+    expect(parseMachineMarkers(converted)).toEqual(['9535523706']);
+    expect(parseMachineMarkers(formatted)).toEqual(['9535523706']);
+  });
+
+  it('resolves canonical nodeId (strict), serverId, and unique legacy refName in buildResolvedMachines without leaking ambiguous aliases', () => {
+    const refs: MachineRef[] = [
+      { serverId: 'srv-cn-42', nodeId: '9535523706', refName: 'legacy-42', online: true },
+      { serverId: 'srv-dup-a', nodeId: '9535523707', refName: 'shared-alias', online: true },
+      { serverId: 'srv-dup-b', nodeId: '9535523708', refName: 'shared-alias', online: false },
+      { serverId: 'srv-spoof', nodeId: '9999999999', refName: '9535523706', online: true },
+    ];
+    const resolved = buildResolvedMachines(
+      '^^(9535523706)-(Canonical) [RemoteDesktop: Srv | id=srv-cn-42] ^^(legacy-42)-(Alias) ^^(shared-alias)-(Dup) ^^(unknown-x)',
+      refs,
+    );
+    expect(resolved.resolvedMachines).toEqual({
+      '9535523706': 'srv-cn-42',
+      'srv-cn-42': 'srv-cn-42',
+      'legacy-42': 'srv-cn-42',
+    });
+    expect(resolved.ambiguous).toEqual(['shared-alias']);
+    expect(resolved.unresolved).toEqual(['unknown-x']);
   });
 });

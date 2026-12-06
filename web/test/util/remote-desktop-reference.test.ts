@@ -205,4 +205,95 @@ describe('remote desktop quote & open helpers', () => {
     })).toBe('nodes');
     expect(openControlledNodes).toHaveBeenCalledTimes(1);
   });
+
+  it('resolves unique legacy refName aliases while refusing ambiguous aliases and preserving canonical IDs', async () => {
+    const primaryNode = makeMachine({
+      serverId: 'cn_host_1',
+      nodeId: '6000000001',
+      refName: 'unique-legacy-alias',
+      displayName: 'Host (west *prod*',
+    });
+    const dupA = makeMachine({
+      serverId: 'cn_dup_a',
+      nodeId: '6000000011',
+      refName: 'shared-legacy-alias',
+      displayName: 'Dup A',
+    });
+    const dupB = makeMachine({
+      serverId: 'cn_dup_b',
+      nodeId: '6000000012',
+      refName: 'shared-legacy-alias',
+      displayName: 'Dup B',
+    });
+    const spoofedNode = makeMachine({
+      serverId: 'cn_spoof',
+      nodeId: '7000000001',
+      refName: '6000000001',
+      displayName: 'Spoofed Alias',
+    });
+
+    const openRemoteDesktop = vi.fn();
+    const openRemoteDesktopById = vi.fn();
+    const openControlledNodes = vi.fn();
+    const notifyUnavailable = vi.fn();
+
+    // Unique legacy refName resolves to owner's machine via refetch when initial machines list is empty.
+    expect(await openRemoteDesktopReference('unique-legacy-alias', {
+      workspace: createRemoteDesktopWorkspaceState(),
+      machines: [],
+      refetchMachines: async () => [primaryNode, dupA, dupB, spoofedNode],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('machine');
+    expect(openRemoteDesktop).toHaveBeenLastCalledWith(primaryNode);
+
+    // Canonical nodeId always wins over another machine's matching refName.
+    expect(await openRemoteDesktopReference('6000000001', {
+      workspace: createRemoteDesktopWorkspaceState(),
+      machines: [spoofedNode, primaryNode],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('machine');
+    expect(openRemoteDesktop).toHaveBeenLastCalledWith(primaryNode);
+
+    // Ambiguous legacy alias refuses to guess even when one conflicting machine is open in workspace.
+    openRemoteDesktop.mockClear();
+    const workspaceWithDupA = openRemoteDesktopWorkspaceHost(createRemoteDesktopWorkspaceState(), dupA);
+    expect(await openRemoteDesktopReference('shared-legacy-alias', {
+      workspace: workspaceWithDupA,
+      machines: [],
+      refetchMachines: async () => [dupA, dupB],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+      notifyUnavailable,
+    })).toBe('unavailable');
+    expect(openRemoteDesktop).not.toHaveBeenCalled();
+    expect(openRemoteDesktopById).not.toHaveBeenCalled();
+    expect(notifyUnavailable).toHaveBeenLastCalledWith({
+      reason: 'unavailable',
+      displayName: 'shared-legacy-alias',
+    });
+
+    // Ambiguous alias without notifyUnavailable falls back to Controlled Nodes panel without opening guest dialog.
+    expect(await openRemoteDesktopReference('shared-legacy-alias', {
+      workspace: createRemoteDesktopWorkspaceState(),
+      machines: [dupA, dupB],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('nodes');
+    expect(openRemoteDesktop).not.toHaveBeenCalled();
+    expect(openControlledNodes).toHaveBeenCalledTimes(1);
+
+    // Quote badge keeps unmatched paren & Markdown punctuation round-trippable.
+    expect(formatCloudDocQuoteBadge({
+      kind: 'remote_desktop',
+      id: 'unique-legacy-alias',
+      serverId: 'cn_host_1',
+      name: 'Host (west *prod*',
+    })).toBe('^^(unique-legacy-alias)-(Host \uFF08west *prod*)');
+  });
 });

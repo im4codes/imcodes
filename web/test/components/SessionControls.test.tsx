@@ -10199,6 +10199,36 @@ afterEach(() => {
     expect(uploadFileMock).not.toHaveBeenCalled();
   });
 
+  it('converts pasted [RemoteDesktop: <name> | id=<id>] with unmatched parens and Markdown punctuation into round-trippable ^^(<id>)-(<name>)', () => {
+    render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeSession()}
+        quickData={makeQuickData() as any}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.focus();
+    fireEvent.paste(input, {
+      clipboardData: {
+        getData: (type: string) => (
+          type === 'text/plain'
+            ? 'Run on [RemoteDesktop: Host (west *prod* | id=9535523706] and [RemoteDesktop: legacy-alias | id=legacy-alias]'
+            : ''
+        ),
+      },
+    });
+
+    expect(execCommandMock).toHaveBeenCalledWith(
+      'insertText',
+      false,
+      'Run on ^^(9535523706)-(Host \uFF08west *prod*) and ^^(legacy-alias)',
+    );
+    expect(input.textContent).toBe('Run on ^^(9535523706)-(Host \uFF08west *prod*) and ^^(legacy-alias)');
+  });
+
   it('uploads dropped files through the same composer attachment path as paste', async () => {
     uploadFileMock.mockResolvedValue({ attachment: { daemonPath: '/tmp/dropped-image.png' } });
     render(

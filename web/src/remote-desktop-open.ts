@@ -1,5 +1,6 @@
 import { sanitizeRemoteDesktopCitationId } from '../../shared/remote-desktop-reference.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
+import { nfc } from '../../shared/machine-reference.js';
 import { daemonRemoteDesktopMachine, type MachineListItem } from './api/machines.js';
 import { canOpenRemoteDesktopMachine } from './remote-desktop-profile.js';
 import { remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
@@ -32,33 +33,57 @@ export interface OpenRemoteDesktopReferenceDeps {
 
 const PUBLIC_GUEST_NODE_ID_RE = /^[5-9]\d{9}$/;
 
+type MachineRefMatchResult =
+  | { kind: 'match'; machine: MachineListItem; openable: boolean; explicitId: boolean }
+  | { kind: 'ambiguous' }
+  | null;
+
 function matchMachineByRefId(
   machines: readonly MachineListItem[],
   id: string,
-): { machine: MachineListItem; openable: boolean } | null {
+): MachineRefMatchResult {
   const byNodeId = machines.find((m) => m.nodeId === id);
-  if (byNodeId) return { machine: byNodeId, openable: canOpenRemoteDesktopMachine(byNodeId) };
+  if (byNodeId) return { kind: 'match', machine: byNodeId, openable: canOpenRemoteDesktopMachine(byNodeId), explicitId: true };
 
   const byHostLink = machines.find((m) => m.hostServerId === id && canOpenRemoteDesktopMachine(m));
-  if (byHostLink) return { machine: byHostLink, openable: true };
+  if (byHostLink) return { kind: 'match', machine: byHostLink, openable: true, explicitId: true };
 
   const byServerId = machines.find((m) => m.serverId === id);
-  if (byServerId) return { machine: byServerId, openable: canOpenRemoteDesktopMachine(byServerId) };
+  if (byServerId) return { kind: 'match', machine: byServerId, openable: canOpenRemoteDesktopMachine(byServerId), explicitId: true };
 
   const byRemoteDesktopHostId = machines.find((m) => m.remoteDesktopHostId === id);
   if (byRemoteDesktopHostId) {
-    return { machine: byRemoteDesktopHostId, openable: canOpenRemoteDesktopMachine(byRemoteDesktopHostId) };
+    return {
+      kind: 'match',
+      machine: byRemoteDesktopHostId,
+      openable: canOpenRemoteDesktopMachine(byRemoteDesktopHostId),
+      explicitId: true,
+    };
   }
 
   const byHostLinkAny = machines.find((m) => m.hostServerId === id);
-  if (byHostLinkAny) return { machine: byHostLinkAny, openable: false };
+  if (byHostLinkAny) return { kind: 'match', machine: byHostLinkAny, openable: false, explicitId: true };
+
+  const idNfc = nfc(id);
+  const byRefName = machines.filter((m) => typeof m.refName === 'string' && m.refName.length > 0 && nfc(m.refName) === idNfc);
+  if (byRefName.length === 1) {
+    return {
+      kind: 'match',
+      machine: byRefName[0]!,
+      openable: canOpenRemoteDesktopMachine(byRefName[0]!),
+      explicitId: false,
+    };
+  }
+  if (byRefName.length > 1) {
+    return { kind: 'ambiguous' };
+  }
 
   return null;
 }
 
 /**
  * Resolve a Remote Desktop reference ID (`nodeId`, `serverId`, `remoteDesktopHostId`,
- * or 10-digit public guest node ID) and open/focus its Remote Desktop window.
+ * unique legacy `refName`, or 10-digit public guest node ID) and open/focus its window.
  */
 export async function openRemoteDesktopReference(
   rawId: string,
@@ -68,11 +93,16 @@ export async function openRemoteDesktopReference(
   if (!id) return 'ignored';
 
   // 1. Check already-open workspace hosts first so clicking immediately focuses/unminimizes that tab.
+  //    For legacy alias (`refName`) matches, only short-circuit if the alias cannot be ambiguous in inventory.
   const openMachines = Object.values(deps.workspace.hosts).map((entry) => entry.machine);
   const openMatch = matchMachineByRefId(openMachines, id);
-  if (openMatch && deps.workspace.hosts[remoteDesktopHostKey(openMatch.machine)]) {
-    deps.openRemoteDesktop(openMatch.machine);
-    return 'workspace';
+  if (openMatch?.kind === 'match' && deps.workspace.hosts[remoteDesktopHostKey(openMatch.machine)]) {
+    const canShortCircuitAlias = openMatch.explicitId
+      || (!deps.refetchMachines && matchMachineByRefId(deps.machines, id)?.kind !== 'ambiguous');
+    if (canShortCircuitAlias) {
+      deps.openRemoteDesktop(openMatch.machine);
+      return 'workspace';
+    }
   }
 
   // 2. Check cached controlled-node machine inventory, refetching once if not yet matched.
@@ -90,7 +120,22 @@ export async function openRemoteDesktopReference(
     }
   }
 
-  if (match) {
+  if (match?.kind === 'ambiguous') {
+    if (deps.notifyUnavailable) {
+      deps.notifyUnavailable({
+        reason: 'unavailable',
+        displayName: id,
+      });
+      return 'unavailable';
+    }
+    if (deps.openControlledNodes) {
+      deps.openControlledNodes();
+      return 'nodes';
+    }
+    return 'ignored';
+  }
+
+  if (match?.kind === 'match') {
     if (match.openable) {
       deps.openRemoteDesktop(match.machine);
       return 'machine';

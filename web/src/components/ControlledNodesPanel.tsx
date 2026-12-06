@@ -74,7 +74,7 @@ import {
 } from '../controlled-node-remote-desktop.js';
 import {
   MACHINE_IDENTITY_UNAVAILABLE,
-  buildMachineComposerReference,
+  formatMachineComposerReference,
   normalizeMachineDisplayName,
 } from '@shared/machine-reference.js';
 import { formatByteSize } from '../util/byte-size.js';
@@ -1755,7 +1755,7 @@ export function ControlledNodesPanel({
                 <div class="controlled-nodes-machine-meta">
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   {m.nodeId && (() => {
-                    const nodeRef = buildMachineComposerReference(m.nodeId, m.displayName);
+                    const nodeRef = formatMachineComposerReference(m.nodeId, m.displayName);
                     const isNodeRefCopied = copiedNodeServerId === m.serverId;
                     const label = isNodeRefCopied ? t('common.copied') : `${t('common.copy')} ${nodeRef}`;
                     return (

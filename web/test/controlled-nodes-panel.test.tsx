@@ -3783,4 +3783,41 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       removeClipboardStub();
     }
   });
+
+  it('normalizes unmatched parens and preserves Markdown punctuation when copying a node reference', async () => {
+    const clipboard = installClipboardStub();
+    try {
+      machines = [
+        {
+          serverId: 'srv-node-punct',
+          nodeId: '9535523706',
+          displayName: 'Host (west *prod*',
+          os: 'linux',
+          arch: 'x64',
+          online: true,
+          execEnabled: true,
+          accessRole: 'owner',
+          capabilities: [],
+          createdAt: 1,
+          lastSeenAt: 1,
+        },
+      ];
+
+      const { unmount } = render(<ControlledNodesPanel />);
+      const copyBtn = await waitFor(() => {
+        const el = document.querySelector('[data-testid="controlled-node-copy-ref-srv-node-punct"]') as HTMLButtonElement | null;
+        if (!el) throw new Error('controlled-node copy-ref button not found');
+        return el;
+      });
+      expect(copyBtn.getAttribute('data-copy-text')).toBe('^^(9535523706)-(Host \uFF08west *prod*)');
+
+      await act(async () => {
+        fireEvent.click(copyBtn);
+      });
+      expect(clipboard.writeText).toHaveBeenCalledWith('^^(9535523706)-(Host \uFF08west *prod*)');
+      unmount();
+    } finally {
+      removeClipboardStub();
+    }
+  });
 });

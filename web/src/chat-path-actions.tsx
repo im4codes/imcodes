@@ -14,8 +14,7 @@ import {
   type CloudDocTextSegment,
 } from './cloud-docs-reference.js';
 import {
-  MACHINE_DISPLAY_NAME_MAX,
-  buildMachineComposerReference,
+  formatMachineComposerReference,
   splitTextByRemoteDesktopAndMachineReferences,
 } from '@shared/machine-reference.js';
 import { splitTextByHttpUrls } from './link-detection.js';
@@ -360,11 +359,7 @@ function ChatRemoteDesktopActions({
   }, []);
 
   const rawLabel = typeof content === 'string' ? content.trim() : '';
-  const clampedLabel = rawLabel ? [...rawLabel].slice(0, MACHINE_DISPLAY_NAME_MAX).join('').trim() : '';
-  const title = buildMachineComposerReference(
-    targetId,
-    clampedLabel && clampedLabel !== targetId ? clampedLabel : undefined,
-  );
+  const title = formatMachineComposerReference(targetId, rawLabel);
   const copyLabel = labels?.copy ?? 'Copy';
   const copiedLabel = labels?.copied ?? 'Copied!';
   const quoteLabel = labels?.quote ?? 'Quote';

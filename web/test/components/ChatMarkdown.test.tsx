@@ -931,6 +931,41 @@ describe('streaming render mode', () => {
     expect(container.querySelectorAll('tbody td')).toHaveLength(2);
   });
 
+  it('keeps single-chip rendering intact when display names contain Markdown punctuation or unmatched parens across prose, [RemoteDesktop: ...], and tables', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const { container } = render(
+      <ChatMarkdown
+        text={[
+          'See ^^(9535523706)-(Host *prod*) and [RemoteDesktop: Host _dev_ | id=5338050480] and ^^(6000000003)-(Host \uFF08west) and ^^(6000000004)-(Host `tag` ~~old~~ [a](b)) beside *normal*!',
+          '',
+          '| Host | Note |',
+          '| --- | --- |',
+          '| ^^(9535523706)-(Host *prod* | lab) | ok |',
+        ].join('\n')}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+      />,
+    );
+
+    const chips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip'));
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      'Host *prod*',
+      'Host _dev_',
+      'Host \uFF08west',
+      'Host `tag` ~~old~~ [a](b)',
+      'Host *prod* | lab',
+    ]);
+    expect(chips[0]?.getAttribute('data-copy-text')).toBe('^^(9535523706)-(Host *prod*)');
+    expect(chips[1]?.getAttribute('data-copy-text')).toBe('^^(5338050480)-(Host _dev_)');
+    expect(chips[2]?.getAttribute('data-copy-text')).toBe('^^(6000000003)-(Host \uFF08west)');
+    // Normal Markdown outside references still renders normally, without leaking split note fragments
+    expect(Array.from(container.querySelectorAll('em')).map((el) => el.textContent)).toEqual(['normal']);
+
+    fireEvent.click(chips[0]!);
+    fireEvent.click(chips[1]!);
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '9535523706');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, '5338050480');
+  });
+
   it('keeps [RemoteDesktop: ...] and [CloudDoc: ...] intact inside GFM tables without splitting or dropping trailing columns or paragraphs', () => {
     const onRemoteDesktopClick = vi.fn();
     const onCloudDocClick = vi.fn();

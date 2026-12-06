@@ -40,11 +40,13 @@ import {
 } from '../cloud-docs-reference.js';
 import {
   REMOTE_DESKTOP_CITATION_PREFIX,
+  matchRemoteDesktopCitationAt,
   parseRemoteDesktopCitationTag,
 } from '@shared/remote-desktop-reference.js';
 import {
   MACHINE_MARKER_PREFIX,
   parseMachineReferenceTag,
+  scanMachineReferenceAt,
   splitTextByRemoteDesktopAndMachineReferences,
 } from '@shared/machine-reference.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
@@ -250,6 +252,19 @@ function renderToken(
       // Plain text — apply path/URL detection IF NOT already inside a link
       if (inLink) return <span key={key}>{t.raw}</span>;
       return <span key={key}>{splitPathsAndUrlsInternal(t.raw, ctx)}</span>;
+    }
+
+    case 'remoteDesktopRef': {
+      const t = token as unknown as { raw: string; targetId: string; label?: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderRemoteDesktopAction({
+        key,
+        targetId: t.targetId,
+        content: t.label ?? t.targetId,
+        onRemoteDesktopClick: ctx.onRemoteDesktopClick,
+        onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
     }
 
     case 'strong': {
@@ -693,6 +708,7 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
+let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false };
 
 /**
  * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
@@ -861,6 +877,49 @@ const chatMarkdownLexer = new Marked({
       return token;
     },
   },
+  extensions: [
+    {
+      name: 'remoteDesktopRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.rdCitation && !activeRemoteDesktopScanFlags.machineRef) {
+          return undefined;
+        }
+        const idxRd = activeRemoteDesktopScanFlags.rdCitation
+          ? src.indexOf(REMOTE_DESKTOP_CITATION_PREFIX)
+          : -1;
+        const idxMachine = activeRemoteDesktopScanFlags.machineRef
+          ? src.indexOf(MACHINE_MARKER_PREFIX)
+          : -1;
+        if (idxRd === -1) return idxMachine;
+        if (idxMachine === -1) return idxRd;
+        return Math.min(idxRd, idxMachine);
+      },
+      tokenizer(src) {
+        if (activeRemoteDesktopScanFlags.rdCitation && src.startsWith(REMOTE_DESKTOP_CITATION_PREFIX)) {
+          const match = matchRemoteDesktopCitationAt(src, 0, MACHINE_MARKER_PREFIX);
+          if (!match.matched) return undefined;
+          return {
+            type: 'remoteDesktopRef',
+            raw: src.slice(0, match.end),
+            targetId: match.targetId,
+            label: match.name,
+          };
+        }
+        if (activeRemoteDesktopScanFlags.machineRef && src.startsWith(MACHINE_MARKER_PREFIX)) {
+          const match = scanMachineReferenceAt(src, 0, REMOTE_DESKTOP_CITATION_PREFIX);
+          if (!match.matched) return undefined;
+          return {
+            type: 'remoteDesktopRef',
+            raw: src.slice(0, match.end),
+            targetId: match.targetId,
+            ...(match.name ? { label: match.name } : {}),
+          };
+        }
+        return undefined;
+      },
+    },
+  ],
 });
 
 function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
@@ -873,12 +932,18 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
     return hit.tokens;
   }
   const previousBudget = activeFailedInlineScanBudget;
+  const previousScanFlags = activeRemoteDesktopScanFlags;
   activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
+  activeRemoteDesktopScanFlags = {
+    rdCitation: normalized.includes(REMOTE_DESKTOP_CITATION_PREFIX),
+    machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
+  };
   let tokens: Token[];
   try {
     tokens = chatMarkdownLexer.lexer(normalized);
   } finally {
     activeFailedInlineScanBudget = previousBudget;
+    activeRemoteDesktopScanFlags = previousScanFlags;
   }
   markdownTokenCache.set(key, { text: normalized, tokens });
   while (markdownTokenCache.size > MARKDOWN_CACHE_LIMIT) {
