@@ -20564,7 +20564,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     });
 
     // 2. Open and close Task Mode overlay: refcount goes 1 -> 2 -> 1 cleanly with zero second WS
-    fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
+    const taskModeBtn = screen.queryByTestId('desktop-task-mode-btn')
+      ?? await screen.findByTestId('mobile-task-mode-btn');
+    fireEvent.click(taskModeBtn);
     expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
     await waitFor(() => expect(storeInternals.activeConsumerCount).toBe(2));
     expect(taskWsInstances.length).toBe(1);
