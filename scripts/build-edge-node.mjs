@@ -87,22 +87,36 @@ function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha25
   if (process.platform !== 'win32') {
     throw new Error('Windows Authenticode signing requires a Windows host');
   }
-  const escapedExe = exePath.replace(/'/g, "''");
-  const escapedThumb = thumbprint.replace(/'/g, "''");
-  const psScript = [
-    `$ErrorActionPreference = 'Stop'`,
-    `$cert = Get-Item "Cert:\\CurrentUser\\My\\${escapedThumb}"`,
-    `$sig = Set-AuthenticodeSignature -LiteralPath '${escapedExe}' -Certificate $cert -TimestampServer 'http://timestamp.digicert.com' -HashAlgorithm SHA256`,
-    `if ($sig.Status -ne 'Valid') { throw "Authenticode signing failed: $($sig.Status) $($sig.StatusMessage)" }`,
-    `$verified = Get-AuthenticodeSignature -LiteralPath '${escapedExe}'`,
-    `if ($verified.Status -ne 'Valid' -or -not $verified.SignerCertificate) { throw "Authenticode verification failed: $($verified.Status)" }`,
-    `$sha = [System.Security.Cryptography.SHA256]::Create()`,
-    `try { $actual = [BitConverter]::ToString($sha.ComputeHash($verified.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }`,
-    `if ($actual -ne '${expectedSignerSha256.toLowerCase()}') { throw "Signer sha256 mismatch: $actual" }`,
-  ].join('\n');
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-    stdio: 'inherit',
-  });
+  if (!/^[a-f0-9]{40}$/i.test(thumbprint)) {
+    throw new Error('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT must be SHA-1 hex');
+  }
+  const systemRoot = process.env.SystemRoot?.trim();
+  if (!systemRoot) {
+    throw new Error('SystemRoot is required to locate Windows PowerShell');
+  }
+  execFileSync(
+    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      join(REPO_ROOT, 'scripts', 'windows-sign-release-artifact.ps1'),
+      '-Mode',
+      'Sign',
+      '-ArtifactPath',
+      exePath,
+      '-CodeSigningCertificateThumbprint',
+      thumbprint,
+      '-ExpectedSignerSha256',
+      expectedSignerSha256,
+      '-TimestampUrl',
+      process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL?.trim() || 'http://timestamp.digicert.com',
+    ],
+    { stdio: 'inherit' },
+  );
 }
 
 export async function buildEdgeArtifact({
