@@ -5,6 +5,9 @@ import StreamingSpeechPlugin
 import UserNotifications
 import WebKit
 import os.log
+#if canImport(IMCodesProKit)
+import IMCodesProKit
+#endif
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -75,6 +78,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.didBecomeActive(window: window)
+        #endif
         ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
 
         // Register local Capacitor plugins after the bridge initializes
@@ -144,6 +150,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             lastKeyboardScreenFrame = nil
             publishMacBottomInset(0)
         }
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.willResignActive(window: window)
+        #endif
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
@@ -161,6 +170,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
         // Called as part of the transition from the background to the active state; here you can undo many of the changes made on entering the background.
         self.configureMacHostAppearance()
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.willEnterForeground(window: window)
+        #endif
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
@@ -182,6 +194,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.didBecomeActive(window: window)
+        #endif
         ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
 
         DispatchQueue.main.async {
@@ -244,6 +259,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             ShareReceiverPlugin.shared.flushToWebView()
             return true
         }
+        #if canImport(IMCodesProKit)
+        if IMCodesProLifecycle.shared.handleOpenURL(url) {
+            return true
+        }
+        #endif
         // Called when the app was launched with a url. Feel free to add additional processing here,
         // but if you want the App API to support tracking app url opens, make sure to keep this call
         return ApplicationDelegateProxy.shared.application(UIApplication.shared, open: url, options: options)
@@ -254,6 +274,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleContinueUserActivity(_ userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
+        #if canImport(IMCodesProKit)
+        if IMCodesProLifecycle.shared.handleContinueUserActivity(userActivity) {
+            return true
+        }
+        #endif
         // Called when the app was launched with an activity, including Universal Links.
         // Feel free to add additional processing here, but if you want the App API to support
         // tracking app url opens, make sure to keep this call
@@ -290,6 +315,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             if bridge.plugin(withName: "StreamingSpeech") == nil {
                 bridge.registerPluginInstance(StreamingSpeechPlugin())
             }
+            #if canImport(IMCodesProKit)
+            if bridge.plugin(withName: "ImcodesPro") == nil {
+                bridge.registerPluginInstance(ImcodesProPlugin())
+            }
+            #endif
             didRegisterLocalPlugins = true
         }
 

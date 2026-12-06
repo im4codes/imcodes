@@ -24,10 +24,13 @@ import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 import { holdScreenAwake } from '../screen-awake.js';
 import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
 import {
+  getCompiledVoiceHotwordsForProject,
   hasVoiceHotwordsSettingsHandler,
+  normalizeVoiceHotwordProjectKey,
   openVoiceHotwordsSettings,
   type VoiceHotwordProjectInput,
 } from '../voice-hotwords.js';
+import { hasNativeProPlugin, polishTranscriptViaNativePro } from '../pro-extension.js';
 import {
   NOTEPAD_DRAFT_SAVE_INTERVAL_MS,
   buildNotepadInlineMessage,
@@ -844,6 +847,18 @@ export function VoiceOverlay({
     restartPausedRef.current = true;
   }
 
+  const resolvePolishContext = useCallback(() => {
+    const project = projectKey ? (normalizeVoiceHotwordProjectKey(projectKey) ?? undefined) : undefined;
+    const hotwords = project ? getCompiledVoiceHotwordsForProject(projectKey).terms : undefined;
+    const language = typeof document !== 'undefined' ? (document.documentElement?.lang?.trim() || undefined) : undefined;
+    if (!language && !project && (!hotwords || hotwords.length === 0)) return undefined;
+    return {
+      ...(language ? { language } : {}),
+      ...(project ? { project } : {}),
+      ...(hotwords && hotwords.length > 0 ? { hotwords } : {}),
+    };
+  }, [projectKey]);
+
   /**
    * End the notepad and show what will be sent. Nothing leaves the device
    * here; the draft is written so the review itself survives a crash.
@@ -851,15 +866,27 @@ export function VoiceOverlay({
   const openReview = useCallback(async () => {
     pendingResumeAfterStopRef.current = false;
     clearRestartTimer();
-    if (!await commitAndStop(true) || !openRef.current) return;
+    const reviewOpenSeq = openSeqRef.current;
+    if (!await commitAndStop(true) || !openRef.current || openSeqRef.current !== reviewOpenSeq) return;
+    const rawTranscript = taRef.current?.value ?? '';
+    let transcript = rawTranscript;
+    if (hasNativeProPlugin() && rawTranscript.trim()) {
+      transcript = await polishTranscriptViaNativePro(rawTranscript, resolvePolishContext());
+      if (!openRef.current || openSeqRef.current !== reviewOpenSeq) return;
+      if (taRef.current && transcript !== rawTranscript) {
+        programmaticWriteRef.current = true;
+        taRef.current.value = transcript;
+        programmaticWriteRef.current = false;
+      }
+    }
     waveformRef.current?.reset();
     setNotepadSendFailed(false);
     setReview({
       instruction: draftInstructionRef.current ?? t('voice.notepad_summary_instruction'),
-      transcript: taRef.current?.value ?? '',
+      transcript,
     });
     saveDraft();
-  }, [clearRestartTimer, commitAndStop, saveDraft, setReview, t]);
+  }, [clearRestartTimer, commitAndStop, resolvePolishContext, saveDraft, setReview, t]);
 
   /** Stop, commit, then restart at new cursor position */
   const restartAtCursor = useCallback(async (newPos: number) => {
@@ -1093,14 +1120,18 @@ export function VoiceOverlay({
         if (!await commitAndStop(true)) return;
       }
       if (!openRef.current || openSeqRef.current !== sendOpenSeq) return;
-      const transcript = (taRef.current?.value ?? '').trim();
-      if (!transcript) return;
+      const rawTranscript = (taRef.current?.value ?? '').trim();
+      if (!rawTranscript) return;
+      const transcript = hasNativeProPlugin()
+        ? (await polishTranscriptViaNativePro(rawTranscript, resolvePolishContext())).trim() || rawTranscript
+        : rawTranscript;
+      if (!openRef.current || openSeqRef.current !== sendOpenSeq) return;
       if (onSend(transcript) === 'accepted') {
         if (draftActiveRef.current) settleDraft();
         onClose();
       }
     } finally { voiceSendPendingRef.current = false; }
-  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, settleDraft]);
+  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, resolvePolishContext, settleDraft]);
 
   const endMicPress = useCallback((pointerId: number, cancelled = false) => {
     if (micPointerRef.current !== pointerId) return;

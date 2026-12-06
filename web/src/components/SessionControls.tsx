@@ -9291,6 +9291,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }), [handleMacVoiceShortcutStopOnly, handleMacVoiceShortcutTrigger]);
 
   useEffect(() => {
+    const onOpenVoice = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionName?: string }>).detail;
+      const requestedSession = typeof detail?.sessionName === 'string' && detail.sessionName.trim()
+        ? detail.sessionName.trim()
+        : null;
+      if (requestedSession) {
+        if (activeSession?.name !== requestedSession) return;
+      } else if (keyboardActiveRef.current === false) {
+        return;
+      }
+      if (inputDisabledRef.current) return;
+      setVoiceOverlayAutoStart(true);
+      setVoiceOpen(true);
+    };
+    window.addEventListener('imcodes:open-voice', onOpenVoice);
+    return () => window.removeEventListener('imcodes:open-voice', onOpenVoice);
+  }, [activeSession?.name]);
+
+  useEffect(() => {
     if (inputDisabled) {
       pendingDesktopVoiceFocusRef.current = false;
       updateComposerFocused(false);

@@ -2560,6 +2560,7 @@
     "email_send_failed": "確認メールの送信に失敗しました。",
     "privacy_policy": "プライバシーポリシー",
     "terms_of_service": "利用規約",
+    "pro_extension_manage": "iOS 拡張機能と同期",
     "appearance_title": "表示",
     "ui_scale_desc": "インターフェース全体（ボタン、サイドバー、アイコン、モーダル、文字）を均一に拡大・縮小します。",
     "global_font_size_desc": "アプリ全体のフォントサイズを調整します（+1 / -1 px）。",

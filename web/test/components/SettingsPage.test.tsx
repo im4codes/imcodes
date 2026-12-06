@@ -384,4 +384,47 @@ describe('SettingsPage', () => {
       expect(passwordChangeMock).toHaveBeenCalledWith('OldPass1!', 'NewPass2!', '654321');
     });
   });
+
+  it('hides Pro extension settings entry when ImcodesPro is absent and triggers openSettings when present', async () => {
+    const view1 = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="profile"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('pro-extension-settings-card')).toBeNull();
+    expect(screen.queryByText('settings.pro_extension_manage')).toBeNull();
+    view1.unmount();
+
+    const openSettings = vi.fn(async () => ({ opened: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { openSettings } },
+    });
+
+    try {
+      render(
+        <SettingsPage
+          displayName="Alice"
+          username="alice"
+          hasPassword
+          initialTab="profile"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+        />,
+      );
+      const manageBtn = screen.getByTestId('pro-extension-manage-btn');
+      expect(manageBtn.textContent).toBe('settings.pro_extension_manage');
+      fireEvent.click(manageBtn);
+      await waitFor(() => expect(openSettings).toHaveBeenCalledOnce());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

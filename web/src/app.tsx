@@ -534,6 +534,11 @@ import {
   type PendingSharedSessionUpload,
   type SharedPayload,
 } from './services/share-receiver.js';
+import {
+  hasNativeProPlugin,
+  subscribeNativeProEvents,
+  updateNativeProLiveActivity,
+} from './pro-extension.js';
 import { ShareTargetModal } from './components/ShareTargetModal.js';
 import { isIdleSessionStateTimelineEvent, noteLiveIdleSignal, isRunningTimelineEvent } from './timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
@@ -2068,6 +2073,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setPendingSharedPayloads((prev) => (
         prev.some((item) => item.id === payload.id) ? prev : [...prev, payload]
       ));
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeNativeProEvents((event) => {
+      if (event.event === 'proOpenSession') {
+        const targetServerId = typeof event.payload?.serverId === 'string' && event.payload.serverId.trim()
+          ? event.payload.serverId.trim()
+          : null;
+        const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
+          ? event.payload.sessionName.trim()
+          : null;
+        if (targetServerId) {
+          const nextAccountUserId = ownedServerIdsRef.current.has(targetServerId)
+            ? null
+            : (serversRef.current.find((s) => s.id === targetServerId)?.accountUserId ?? null);
+          const nextScope = { serverId: targetServerId, accountUserId: nextAccountUserId };
+          setSelectedServerAccountScopeState(nextScope);
+          setSelectedServerAccountScope(nextScope);
+          setSelectedServerId(targetServerId);
+        }
+        if (targetSession) {
+          navigateToSessionRef.current(targetSession);
+        }
+        return;
+      }
+      if (event.event === 'proOpenVoice') {
+        const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
+          ? event.payload.sessionName.trim()
+          : null;
+        if (targetSession) {
+          navigateToSessionRef.current(targetSession);
+        }
+        window.dispatchEvent(new CustomEvent('imcodes:open-voice', { detail: event.payload ?? {} }));
+        return;
+      }
+      if (event.event === 'proEntitlementChanged') {
+        window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: event.payload ?? {} }));
+      }
     });
   }, []);
 
@@ -13415,6 +13459,40 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subUsages.get(session.sessionName)?.model,
     ),
   })), [detectedModels, subSessions, subUsages]));
+  const lastNativeProLiveActivityKeyRef = useRef('');
+  useEffect(() => {
+    if (!hasNativeProPlugin()) return;
+    const runningMain = visibleMainSessions.filter((session) => isWorkingSessionState(session.state));
+    const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
+    const runningCount = runningMain.length + runningSubs.length;
+    const waitingCount = pendingQuestions.length;
+    const urgentPrompt = pendingQuestions[0]?.questions
+      .map((item) => item.question.trim())
+      .find(Boolean) || undefined;
+    const activeInfo = (activeSession
+      ? visibleMainSessions.find((session) => session.name === activeSession)
+      : undefined) ?? runningMain[0] ?? visibleMainSessions[0];
+    const activeLabel = activeInfo?.label?.trim()
+      || activeInfo?.project?.trim()
+      || activeInfo?.name
+      || runningSubs[0]?.label?.trim()
+      || runningSubs[0]?.sessionName
+      || undefined;
+    const snapshotKey = JSON.stringify([runningCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '']);
+    if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
+    const timer = setTimeout(() => {
+      lastNativeProLiveActivityKeyRef.current = snapshotKey;
+      void updateNativeProLiveActivity({
+        runningCount,
+        waitingCount,
+        ...(activeLabel ? { activeLabel } : {}),
+        ...(urgentPrompt ? { urgentPrompt } : {}),
+        updatedAt: Date.now(),
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [activeSession, pendingQuestions, subSessions, visibleMainSessions]);
+
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
     .filter((session) => session.executionCloneKind !== EXECUTION_CLONE_KIND && typeof session.parentRunId !== 'string')
     .map((session) => ({

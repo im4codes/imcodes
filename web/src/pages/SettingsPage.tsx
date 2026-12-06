@@ -28,6 +28,7 @@ import {
   type TtsResponseFormat,
 } from '@shared/tts-config.js';
 import { isNative } from '../native.js';
+import { hasNativeProPlugin, openNativeProSettings } from '../pro-extension.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import {
@@ -1773,6 +1774,21 @@ export function SettingsPage({
                     onSignOutAccount={onSignOutAccount}
                     onSignOutAll={onSignOutAll}
                   />
+                </div>
+              )}
+
+              {hasNativeProPlugin() && (
+                <div class="settings-card" data-testid="pro-extension-settings-card">
+                  <button
+                    type="button"
+                    class="settings-btn-secondary"
+                    data-testid="pro-extension-manage-btn"
+                    onClick={() => {
+                      void openNativeProSettings();
+                    }}
+                  >
+                    {t('settings.pro_extension_manage')}
+                  </button>
                 </div>
               )}
 

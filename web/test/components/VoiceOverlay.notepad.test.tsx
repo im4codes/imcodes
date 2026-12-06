@@ -1091,4 +1091,99 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     expect(reducedOverlaySelectorIdx).toBeGreaterThan(overlayAmbientIdx);
     expect(reducedHoldSelectorIdx).toBeGreaterThan(holdAmbientIdx);
   });
+
+  it('leaves raw transcript untouched without ImcodesPro and optionally polishes (failing open on timeout/error/close) when ImcodesPro is present', async () => {
+    const onSendNoPro = vi.fn(() => 'accepted' as const);
+    const view1 = render(
+      <VoiceOverlay
+        open
+        initialText="raw non pro transcript"
+        autoStartListening={false}
+        onSend={onSendNoPro}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent.click(screen.getByText('voice.send'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSendNoPro).toHaveBeenCalledWith('raw non pro transcript');
+    view1.unmount();
+
+    const polishTranscript = vi.fn(async ({ text }: { text: string }) => ({
+      text: `${text} -> clean`,
+      polished: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { polishTranscript } },
+    });
+
+    try {
+      const onSendPolished = vi.fn(() => 'accepted' as const);
+      const view2 = render(
+        <VoiceOverlay
+          open
+          initialText="dictated text"
+          autoStartListening={false}
+          projectKey={{ id: 'proj-1', name: 'myproj' } as never}
+          onSend={onSendPolished}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.send'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledWith(expect.objectContaining({ text: 'dictated text' }));
+      expect(onSendPolished).toHaveBeenCalledWith('dictated text -> clean');
+      view2.unmount();
+
+      // Timeout fails open to original raw transcript
+      polishTranscript.mockImplementationOnce(() => new Promise(() => { /* hangs */ }));
+      const onSendTimeout = vi.fn(() => 'accepted' as const);
+      const view3 = render(
+        <VoiceOverlay
+          open
+          initialText="fallback raw"
+          autoStartListening={false}
+          onSend={onSendTimeout}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.send'));
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(onSendTimeout).toHaveBeenCalledWith('fallback raw');
+      view3.unmount();
+
+      // Closing overlay while polish is in flight cancels send via openSeqRef
+      let resolvePending!: (val: { text: string }) => void;
+      polishTranscript.mockImplementationOnce(() => new Promise((r) => { resolvePending = r; }));
+      const onSendClosed = vi.fn(() => 'accepted' as const);
+      const view4 = render(
+        <VoiceOverlay
+          open
+          initialText="cancel in flight"
+          autoStartListening={false}
+          onSend={onSendClosed}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByText('voice.send'));
+      view4.rerender(
+        <VoiceOverlay
+          open={false}
+          initialText="cancel in flight"
+          autoStartListening={false}
+          onSend={onSendClosed}
+          onClose={vi.fn()}
+        />,
+      );
+      resolvePending({ text: 'should not send' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSendClosed).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

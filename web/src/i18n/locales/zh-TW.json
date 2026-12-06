@@ -2560,6 +2560,7 @@
     "email_send_failed": "發送驗證郵件失敗。",
     "privacy_policy": "隱私權政策",
     "terms_of_service": "服務條款",
+    "pro_extension_manage": "iOS 擴充與同步",
     "appearance_title": "外觀",
     "ui_scale_desc": "等比縮放整個介面（按鈕、側邊欄、圖示、彈窗與文字）。",
     "global_font_size_desc": "全域調整整個應用的字型大小（每次 +1 / -1 px）。",

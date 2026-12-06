@@ -2560,6 +2560,7 @@
     "email_send_failed": "Error al enviar el correo de verificación.",
     "privacy_policy": "Política de privacidad",
     "terms_of_service": "Términos de servicio",
+    "pro_extension_manage": "Extensiones de iOS y sincronización",
     "appearance_title": "Apariencia",
     "ui_scale_desc": "Escala de manera uniforme toda la interfaz (botones, barras laterales, iconos, modales y texto).",
     "global_font_size_desc": "Ajusta el tamaño de fuente en toda la aplicación (+1 / -1 px).",

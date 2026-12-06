@@ -2560,6 +2560,7 @@
     "email_send_failed": "验证邮件发送失败，请稍后重试。",
     "privacy_policy": "隐私政策",
     "terms_of_service": "服务条款",
+    "pro_extension_manage": "iOS 扩展与同步",
     "appearance_title": "外观",
     "ui_scale_desc": "等比缩放整个界面（按钮、侧边栏、图标、弹窗与文字）。",
     "global_font_size_desc": "全局调节整个应用的字体大小（每次 +1 / -1 px）。",
