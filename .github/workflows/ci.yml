@@ -784,7 +784,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: node scripts/build-edge-node.mjs --target linux-x64 --out-dir dist-edge
       - name: Run TS <-> compiled edge binary integration suite
-        run: npx vitest run --config vitest.integration.config.ts test/node/edge-node.integration.test.ts
+        run: npx vitest run --config vitest.edge.config.ts
 
   # ── Coverage ──────────────────────────────────────────────────────────────
 

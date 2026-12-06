@@ -11,7 +11,9 @@ export default defineConfig({
     // The isolated-home probes share this suffix but are owned by their harness,
     // which runs them with the setup they need. `exclude` replaces vitest's
     // defaults rather than extending them, so keep those explicitly.
-    exclude: [...configDefaults.exclude, HARNESS_OWNED_PROBE_FIXTURES],
+    // Rust edge binary integration suites run under `vitest.edge.config.ts`
+    // in jobs with Rust + cross-compile toolchains installed.
+    exclude: [...configDefaults.exclude, HARNESS_OWNED_PROBE_FIXTURES, 'test/node/**'],
     environment: 'node',
     globals: false,
     testTimeout: 30_000,

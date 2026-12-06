@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/ci-npm-ci.sh .
-          npx vitest run --config vitest.integration.config.ts test/node/edge-node.integration.test.ts
+          npx vitest run --config vitest.edge.config.ts
 
   build-edge:
     name: build-edge (${{ matrix.target }})
