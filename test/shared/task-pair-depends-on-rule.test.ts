@@ -8,6 +8,7 @@ import { join, relative, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   TASK_PAIR_EAGER_DEPENDS_ON_RULE,
+  TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE,
   TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
   buildTaskPairMarkerContract,
 } from '../../shared/task-pair.js';
@@ -51,6 +52,18 @@ describe('the "eager dependsOn task creation" owner rule', () => {
     expect(TASK_PAIR_EAGER_DEPENDS_ON_TOKEN).toBe(
       'eager_depends_on_create_immediately_when_waiting_for_upstream_pairs',
     );
+  });
+
+  it('defaults to parallel isolated worktrees for disjoint or mergeable work and limits dependsOn to genuine hard prerequisites', () => {
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_RULE).toContain('default to parallel pairs in isolated worktrees');
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_RULE).toContain('disjoint files or can merge/rebase cleanly');
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_RULE).toContain('use dependsOn only for genuine hard prerequisites');
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_RULE).not.toContain('e.g. file overlap');
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_RULE).not.toContain('phased delivery');
+
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE).toContain('Default to parallel pairs in isolated worktrees');
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE).toContain('use dependsOn only for genuine hard prerequisites');
+    expect(TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE).toContain('pair_create(dependsOn=[...])');
   });
 
   it('lives inside task_pair_markers_v1, both Brain pair contracts, and pair_create MCP schema', () => {

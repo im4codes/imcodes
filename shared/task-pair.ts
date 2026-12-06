@@ -937,22 +937,30 @@ export const TASK_PAIR_SPLIT_UNRELATED_TOKEN =
   'split_unrelated_tasks_into_separate_pairs_never_mix_unrelated_work_in_one_pair' as const;
 
 /**
- * Owner rule: when downstream or follow-up work must wait for upstream pairs
+ * Owner rule: Brain defaults to parallel pairs in isolated worktrees for disjoint
+ * or cleanly mergeable work, reserving dependsOn for genuine hard prerequisites.
+ * When downstream or follow-up work genuinely must wait for upstream pairs
  * to finish or merge, Brain MUST immediately create the dependent pair(s) via
  * pair_create(dependsOn=[...]) rather than verbally deferring creation, durably
  * queuing them so work is never forgotten across compactions and restarts.
  */
 export const TASK_PAIR_EAGER_DEPENDS_ON_RULE: string =
-  'Eager dependent task creation (Brain): whenever follow-up work must wait '
-  + 'for upstream pairs to finish or merge (e.g. file overlap, migration '
-  + 'sequencing, phased delivery), Brain MUST immediately create the downstream '
-  + 'pair(s) via pair_create(dependsOn=[...]) rather than verbally promising to create '
-  + 'them later; dependent tasks are durably queued by the scheduler until upstream '
+  'Eager dependent task creation (Brain): default to parallel pairs in isolated '
+  + 'worktrees whenever tasks touch disjoint files or can merge/rebase cleanly; '
+  + 'use dependsOn only for genuine hard prerequisites where downstream cannot '
+  + 'be implemented or verified until upstream lands (e.g. schema/API/ABI '
+  + 'prerequisites, migration sequencing, or heavy overlapping edits in the exact '
+  + 'same lines). Only when follow-up work genuinely must wait for upstream pairs '
+  + 'to finish or merge, Brain MUST immediately create the downstream pair(s) via '
+  + 'pair_create(dependsOn=[...]) rather than verbally promising to create them '
+  + 'later; dependent tasks are durably queued by the scheduler until upstream '
   + 'pairs reach accepted DONE, preventing forgotten follow-ups across context '
   + 'compactions and restarts.';
 
 export const TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE: string =
-  'When follow-up work must wait for upstream pairs, create it immediately via pair_create(dependsOn=[...]) instead of deferring verbally so it stays durably queued.';
+  'Default to parallel pairs in isolated worktrees for disjoint or mergeable work; '
+  + 'use dependsOn only for genuine hard prerequisites, creating them immediately '
+  + 'via pair_create(dependsOn=[...]) so they stay durably queued.';
 
 /** Compact snake_case token used by the Brain duty tables in supervision-prompts.ts. */
 export const TASK_PAIR_EAGER_DEPENDS_ON_TOKEN =
