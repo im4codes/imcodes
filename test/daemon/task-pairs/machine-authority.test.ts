@@ -1186,4 +1186,60 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       resetDaemonCliControlState();
     }
   });
+
+  it('retains and advances same-owner live tree authority cleanly across concurrent sub-session pairs and out-of-order token bindings', async () => {
+    const {
+      bindTreeTurnAuthority,
+      readActiveTreeAuthorityForSession,
+    } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const W1 = EXEC;
+    const W2 = AUDIT;
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'idle' }));
+    mocks.sessions.set(W1, sessionRecord(W1, 'w1', { parentSession: BRAIN, state: 'running' }));
+    mocks.sessions.set(W2, sessionRecord(W2, 'w2', { parentSession: BRAIN, state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    mocks.runtimes.set(W1, makeMockTransportRuntime(W1, capturedSends));
+    mocks.runtimes.set(W2, makeMockTransportRuntime(W2, capturedSends));
+
+    const store = getTaskPairStore();
+    const basePair = {
+      brain: BRAIN,
+      auditor: 'none',
+      status: 'working' as const,
+      round: 1,
+      flags: [],
+      flagSides: {},
+      blocking: [],
+      previousAuditors: [],
+      capCounts: {},
+      resourceClaims: [],
+      createdAt: 100,
+      updatedAt: 100,
+    };
+    store.savePair(PROJECT, { ...basePair, taskId: 'tsk_concurrent_1', title: 'Concurrent Pair 1', executor: W1 });
+    store.savePair(PROJECT, { ...basePair, taskId: 'tsk_concurrent_2', title: 'Concurrent Pair 2', executor: W2 });
+    store.recordPrivateAuthority(PROJECT, 'tsk_concurrent_1', { kind: 'owner', authority: 'imta_owner_t1' });
+    store.recordPrivateAuthority(PROJECT, 'tsk_concurrent_2', { kind: 'owner', authority: 'imta_owner_t1' });
+
+    // Pair 1 binds T1 (seq 10), then Pair 2 advances same-owner tree to T2 (seq 20).
+    bindTreeTurnAuthority(W1, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'imta_owner_t1' }, { issueSeq: 10 });
+    bindTreeTurnAuthority(W2, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'imta_owner_t2' }, { issueSeq: 20 });
+
+    // Out-of-order delayed admission with older T1 (seq 10) on BRAIN/W1 must NOT overwrite live T2.
+    bindTreeTurnAuthority(W1, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'imta_owner_t1_stale' }, { issueSeq: 10 });
+
+    expect(readActiveTreeAuthorityForSession(BRAIN)).toMatchObject({ kind: 'owner', authority: 'imta_owner_t2' });
+    expect(readActiveTreeAuthorityForSession(W1)).toMatchObject({ kind: 'owner', authority: 'imta_owner_t2' });
+    expect(readActiveTreeAuthorityForSession(W2)).toMatchObject({ kind: 'owner', authority: 'imta_owner_t2' });
+
+    // Both concurrent owner pairs deliver using live T2 without losing ownerMachineAuthority or poisoning into participant.
+    capturedSends.length = 0;
+    await sendTaskPairMessage(W1, 'tsk_concurrent_1', 'nudge', 'Check concurrent 1', 'c1');
+    await sendTaskPairMessage(W2, 'tsk_concurrent_2', 'nudge', 'Check concurrent 2', 'c2');
+    expect(capturedSends).toHaveLength(2);
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBe('imta_owner_t2');
+    expect(capturedSends[1]?.metadata.ownerMachineAuthority).toBe('imta_owner_t2');
+    expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
+    expect(capturedSends[1]?.metadata.sharedActor).toBeUndefined();
+  });
 });

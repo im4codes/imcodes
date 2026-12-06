@@ -12,7 +12,7 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../shared/shared-machine-authority.js';
-import { buildNonEnvelopeHttp403Diagnostic } from './machine-exec-client.js';
+import { buildNonEnvelopeHttpDiagnostic, buildTransportDiagnostic } from './machine-exec-client.js';
 
 export interface ComputerUseRemoteOptions {
   serverUrl: string;
@@ -84,21 +84,21 @@ export async function computerUseCall(opts: ComputerUseRemoteOptions): Promise<C
       }),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
-  } catch {
-    return { outcome: 'dispatched_no_result' };
+  } catch (err) {
+    return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
   }
-  const indeterminateFrom403 = (parsedBody?: unknown): ComputerUseRemoteResult => {
-    const diagnostic = buildNonEnvelopeHttp403Diagnostic(res, parsedBody);
+  const indeterminateFromHttp = (parsedBody?: unknown): ComputerUseRemoteResult => {
+    const diagnostic = buildNonEnvelopeHttpDiagnostic(res, parsedBody);
     return diagnostic
       ? { outcome: 'dispatched_no_result', diagnostic }
       : { outcome: 'dispatched_no_result' };
   };
   const text = await readBoundedText(res, COMPUTER_USE_HTTP_RESPONSE_MAX_BYTES);
-  if (text === null) return indeterminateFrom403();
+  if (text === null) return indeterminateFromHttp();
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return indeterminateFrom403(); }
+  try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
   const decoded = decodeComputerUseHttpEnvelope(parsed);
-  if (!decoded.ok) return indeterminateFrom403(parsed);
+  if (!decoded.ok) return indeterminateFromHttp(parsed);
   return {
     outcome: decoded.value.outcome,
     ...(decoded.value.result ? { result: decoded.value.result } : {}),

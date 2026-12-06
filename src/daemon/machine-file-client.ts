@@ -41,7 +41,7 @@ import {
   startMachineDirectFetchReceiver,
   startMachineDirectSender,
 } from './machine-direct-transfer.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { AUTHORITY_DENIAL_HEADER, SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
 
 const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
 
@@ -231,8 +231,14 @@ async function resolveReadableRegularFile(sourcePath: string): Promise<{
   };
 }
 
-function httpRejectionError(prefix: string, body: unknown, status?: number): MachineControlPlaneError {
-  const details = extractHttpErrorDetailsFromObject(body, status);
+function hasAuthorityInvalidationHeader(res?: Pick<Response, 'headers'>): boolean {
+  return res?.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+}
+
+function httpRejectionError(prefix: string, body: unknown, resOrStatus?: number | Pick<Response, 'status' | 'headers'>): MachineControlPlaneError {
+  const status = typeof resOrStatus === 'number' ? resOrStatus : resOrStatus?.status;
+  const headerInvalidated = typeof resOrStatus === 'number' ? false : hasAuthorityInvalidationHeader(resOrStatus);
+  const details = extractHttpErrorDetailsFromObject(body, status, headerInvalidated);
   const label = formatAllowlistedDiagnosticCode(details)
     ?? (status !== undefined ? `http_${status}` : 'file_transfer_rejected');
   return new MachineControlPlaneError('http_status', `${prefix}${label}`, details);
@@ -328,7 +334,7 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
         );
         if (response.status === 403) {
           const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
-          throw httpRejectionError('direct upload rejected at control response: ', forbiddenBody, 403);
+          throw httpRejectionError('direct upload rejected at control response: ', forbiddenBody, response);
         }
         const body = await readBoundedJson(response, controlSignal);
         const parsed = validateMachineDirectUploadResponse(body, validateAttachmentRef);
@@ -439,7 +445,7 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
       throw httpRejectionError(
         `${directFailure}; relay upload rejected at ${committedBytes}/${source.size} bytes: `,
         body,
-        response.status,
+        response,
       );
     }
     if (body.complete === false) {
@@ -535,7 +541,7 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
         });
         if (response.status === 403) {
           const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
-          throw httpRejectionError('direct fetch rejected at control response: ', forbiddenBody, 403);
+          throw httpRejectionError('direct fetch rejected at control response: ', forbiddenBody, response);
         }
         const body = await readBoundedJson(response, controlSignal);
         const terminal = validateMachineDirectFetchResponse(body);
@@ -599,7 +605,7 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
     if (details.serverError === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
       throw new MachineControlPlaneError('malformed', 'source file is too large for Server relay fallback');
     }
-    throw httpRejectionError(`${directFailure}; relay file handle rejected: `, handleBody, handleResponse.status);
+    throw httpRejectionError(`${directFailure}; relay file handle rejected: `, handleBody, handleResponse);
   }
   const attachment = parseAttachmentResponse(handleBody, handleResponse.status);
   const sourceIdentity = parseMachineFileSourceIdentity(handleBody, attachment);

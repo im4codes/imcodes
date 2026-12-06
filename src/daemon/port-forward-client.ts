@@ -51,6 +51,7 @@ export type OpenPortForwardResponse =
       authorityInvalidated?: boolean;
       httpStatus?: number;
       authorityClassification?: AuthorityDenialClassification;
+      diagnosticCode?: string;
     };
 
 export interface ListPortForwardsOptions extends PortForwardClientAuth {
@@ -66,6 +67,7 @@ export type ListPortForwardsResponse =
       authorityInvalidated?: boolean;
       httpStatus?: number;
       authorityClassification?: AuthorityDenialClassification;
+      diagnosticCode?: string;
     };
 
 export interface ClosePortForwardOptions extends PortForwardClientAuth {
@@ -83,6 +85,7 @@ export type ClosePortForwardResponse =
       authorityInvalidated?: boolean;
       httpStatus?: number;
       authorityClassification?: AuthorityDenialClassification;
+      diagnosticCode?: string;
     };
 
 function headersFor(opts: PortForwardClientAuth, withJson = false): Record<string, string> {
@@ -128,6 +131,7 @@ function errorFromPayload(
   authorityInvalidated?: boolean;
   httpStatus: number;
   authorityClassification: AuthorityDenialClassification;
+  diagnosticCode?: string;
 } {
   const status = res.status;
   const headerInvalidated = res.headers.get(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
@@ -160,6 +164,7 @@ function errorFromPayload(
     error,
     httpStatus: status,
     authorityClassification,
+    ...(diagnosticCode ? { diagnosticCode } : {}),
     ...(explicitInvalidation ? { authorityInvalidated: true } : {}),
   };
 }

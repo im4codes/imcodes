@@ -13,8 +13,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
-import { OWNER_MACHINE_AUTHORITY_TYPE, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
-import { machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
+import {
+  OWNER_MACHINE_AUTHORITY_TYPE,
+  PERMISSION_DENIED_REASON,
+  SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../shared/shared-machine-authority.js';
+import { MACHINE_DENIAL_REASON, machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
 import { NODE_ROLE, type MachineExecHttpReason } from '../../shared/remote-exec.js';
 import type { ComputerUseHttpReason } from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
@@ -22,6 +27,7 @@ import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js'
 import {
   classifyAuthorityDenial,
   formatAllowlistedDiagnosticCode,
+  formatRemoteControlGuidanceMessage,
   formatTurnAuthorityInvalidationMessage,
   execRemote as clientExecRemote,
   listMachines as clientListMachines,
@@ -105,11 +111,24 @@ function matchingMachines(all: readonly MachineListItem[], machine: string): Mac
 function machineDispatchFailureReason(
   reason: MachineExecHttpReason | ComputerUseHttpReason | undefined,
 ): MCPErrorReason {
-  if (reason === 'target_unavailable' || (reason as string | undefined) === MCP_ERROR_REASONS.EXEC_OFFLINE) {
+  if (
+    reason === 'target_unavailable'
+    || (reason as string | undefined) === 'daemon_offline'
+    || (reason as string | undefined) === MCP_ERROR_REASONS.EXEC_OFFLINE
+  ) {
     return MCP_ERROR_REASONS.EXEC_OFFLINE;
   }
   if (reason === 'exec_disabled') return MCP_ERROR_REASONS.EXEC_DISABLED;
-  if (reason === 'target_forbidden') return MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
+  if (
+    reason === 'target_forbidden'
+    || (reason as string | undefined) === PERMISSION_DENIED_REASON
+    || (reason as string | undefined) === SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON
+    || (reason as string | undefined) === MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST
+    || (reason as string | undefined) === MACHINE_DENIAL_REASON.EXECUTE_NOT_GRANTED
+    || (reason as string | undefined) === MACHINE_DENIAL_REASON.NO_ACCESS
+  ) {
+    return MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
+  }
   if (reason === 'scoped_auth' || (reason as string | undefined) === TURN_AUTHORITY_INVALIDATED_REASON) {
     return MCP_ERROR_REASONS.IDENTITY_REJECTED;
   }
@@ -190,6 +209,12 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     return machines;
   };
 
+  const resolveFreshRetryToken = async (usedToken: string | null): Promise<string | null> => {
+    const freshToken = await loadSharedMachineAuthority();
+    if (freshToken && freshToken !== usedToken) return freshToken;
+    return null;
+  };
+
   const listWithActiveAuthority = async (
     creds: DaemonCredential,
     includeOffline: boolean,
@@ -198,10 +223,23 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     // authority hand-off is unavailable must fail here rather than listing the
     // owner's devices and later falling back to an owner-authored action.
     const sharedMachineAuthority = await loadSharedMachineAuthority();
-    return {
-      machines: await listWithAuthority(creds, includeOffline, sharedMachineAuthority),
-      sharedMachineAuthority,
-    };
+    try {
+      return {
+        machines: await listWithAuthority(creds, includeOffline, sharedMachineAuthority),
+        sharedMachineAuthority,
+      };
+    } catch (err) {
+      if (err instanceof MachineControlPlaneError && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation') {
+        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
+        if (freshToken) {
+          return {
+            machines: await listWithAuthority(creds, includeOffline, freshToken),
+            sharedMachineAuthority: freshToken,
+          };
+        }
+      }
+      throw err;
+    }
   };
 
   const toSummary = (m: Awaited<ReturnType<typeof clientListMachines>>[number]): MachineSummaryForTool => ({
@@ -221,10 +259,11 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   ): string => {
     const classification = classifyAuthorityDenial(err);
     const code = formatAllowlistedDiagnosticCode(err.details) ?? err.kind;
-    if (classification === 'none') {
-      return `machine control plane: ${code}`;
-    }
-    return formatTurnAuthorityInvalidationMessage(`machine control plane: ${code}`, {
+    return formatRemoteControlGuidanceMessage(`machine control plane: ${code}`, {
+      reason: err.details?.serverReason,
+      error: err.details?.serverError,
+      status: err.details?.status,
+      kind: err.kind,
       classification,
       postDispatch: options?.postDispatch,
     });
@@ -246,7 +285,10 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         { classification: 'possible_turn_invalidation', postDispatch: false },
       );
     }
-    return `machine dispatch refused: ${httpReason ?? 'unknown'}`;
+    return formatRemoteControlGuidanceMessage(
+      `machine dispatch refused: ${httpReason ?? 'unknown'}`,
+      { reason: httpReason, postDispatch: false },
+    );
   };
 
   const formatPortForwardFailure = (res: {
@@ -255,6 +297,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     authorityInvalidated?: boolean;
     httpStatus?: number;
     authorityClassification?: AuthorityDenialClassification;
+    diagnosticCode?: string;
   }) => {
     const classification: AuthorityDenialClassification = res.authorityClassification ?? (
       res.authorityInvalidated || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
@@ -263,13 +306,23 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           ? 'possible_turn_invalidation'
           : 'none'
     );
+    const derivedError = res.diagnosticCode
+      ?? (res.error.includes(SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON)
+        ? SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON
+        : res.error.includes(MACHINE_DENIAL_REASON.EXEC_DISABLED)
+          ? MACHINE_DENIAL_REASON.EXEC_DISABLED
+          : undefined);
     const baseError = `[${res.reason}] ${res.error}`;
     return {
       ok: false as const,
       reason: portForwardFailureReason(res.reason as PortForwardErrorCode),
-      error: classification === 'none'
-        ? baseError
-        : formatTurnAuthorityInvalidationMessage(baseError, { classification, postDispatch: false }),
+      error: formatRemoteControlGuidanceMessage(baseError, {
+        reason: res.reason,
+        error: derivedError,
+        status: res.httpStatus,
+        classification,
+        postDispatch: false,
+      }),
     };
   };
 
@@ -287,26 +340,44 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       const reason = err instanceof MachineControlPlaneError && err.kind === 'unbound'
         ? MCP_ERROR_REASONS.FEATURE_DISABLED
         : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-      const error = err instanceof MachineControlPlaneError && classifyAuthorityDenial(err) !== 'none'
+      const error = err instanceof MachineControlPlaneError
         ? formatControlPlaneFailure(err, { postDispatch: false })
-        : 'machine control plane unavailable';
+        : formatRemoteControlGuidanceMessage('machine control plane unavailable', { kind: 'transport' });
       return { ok: false, result: { ok: false, reason, error } };
     }
     const matches = matchingMachines(all, machine);
     if (matches.length === 0) return { ok: false, result: { ok: false, reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` } };
     if (matches.length > 1) return { ok: false, result: { ok: false, reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` } };
     const target = matches[0]!;
-    if (!target.execEnabled) return { ok: false, result: { ok: false, reason: MCP_ERROR_REASONS.EXEC_DISABLED, error: `machine control is disabled for "${machine}"` } };
+    if (!target.execEnabled) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+          error: formatRemoteControlGuidanceMessage(`machine control is disabled for "${machine}"`, { reason: 'exec_disabled' }),
+        },
+      };
+    }
     return { ok: true, creds, targetServerId: target.serverId, sharedMachineAuthority };
   };
 
   const fileFailure = (err: unknown): MachineFileToolResult => {
     if (err instanceof MachineControlPlaneError) {
-      if (err.message === 'daemon_offline') {
-        return { ok: false, reason: MCP_ERROR_REASONS.EXEC_OFFLINE, error: 'machine is offline' };
+      const code = formatAllowlistedDiagnosticCode(err.details);
+      if (err.message === 'daemon_offline' || code === 'daemon_offline' || code === 'target_unavailable') {
+        return {
+          ok: false,
+          reason: MCP_ERROR_REASONS.EXEC_OFFLINE,
+          error: formatRemoteControlGuidanceMessage('machine is offline', { reason: 'daemon_offline' }),
+        };
       }
-      if (err.message === 'exec_disabled') {
-        return { ok: false, reason: MCP_ERROR_REASONS.EXEC_DISABLED, error: 'machine control is disabled' };
+      if (err.message === 'exec_disabled' || code === 'exec_disabled') {
+        return {
+          ok: false,
+          reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+          error: formatRemoteControlGuidanceMessage('machine control is disabled', { reason: 'exec_disabled' }),
+        };
       }
       const classification = classifyAuthorityDenial(err);
       if (classification !== 'none') {
@@ -332,15 +403,51 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         'source path is forbidden', 'source file is too large', 'destination already exists',
         'destination must be a regular file path', 'destination directory is unavailable or forbidden',
       ]);
+      if (err.kind === 'malformed' || validationErrors.has(err.message)) {
+        return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: err.message };
+      }
+      const policyDeniedCodes = new Set<string>([
+        'target_forbidden',
+        PERMISSION_DENIED_REASON,
+        SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+        MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
+        MACHINE_DENIAL_REASON.EXECUTE_NOT_GRANTED,
+        MACHINE_DENIAL_REASON.NO_ACCESS,
+        'relay_denied',
+      ]);
+      if (
+        (code && policyDeniedCodes.has(code))
+        || err.details?.serverReason && policyDeniedCodes.has(err.details.serverReason)
+        || err.details?.serverError && policyDeniedCodes.has(err.details.serverError)
+      ) {
+        return {
+          ok: false,
+          reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          error: formatRemoteControlGuidanceMessage(err.message, {
+            reason: err.details?.serverReason ?? code,
+            error: err.details?.serverError,
+            status: err.details?.status,
+            postDispatch: true,
+          }),
+        };
+      }
       return {
         ok: false,
-        reason: err.kind === 'malformed' || validationErrors.has(err.message)
-          ? MCP_ERROR_REASONS.VALIDATION_FAILED
-          : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
-        error: err.message,
+        reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+        error: formatRemoteControlGuidanceMessage(err.message, {
+          reason: err.details?.serverReason ?? code,
+          error: err.details?.serverError,
+          status: err.details?.status,
+          kind: err.kind,
+          postDispatch: true,
+        }),
       };
     }
-    return { ok: false, reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, error: 'machine file transfer failed' };
+    return {
+      ok: false,
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      error: formatRemoteControlGuidanceMessage('machine file transfer failed', { kind: 'transport' }),
+    };
   };
 
   return {
@@ -376,12 +483,18 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       if (matches.length === 0) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` };
       if (matches.length > 1) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` };
       const target = matches[0]!;
-      if (!target.execEnabled) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.EXEC_DISABLED, error: `remote exec is disabled for "${machine}"` };
-      const remote = await exec({
+      if (!target.execEnabled) {
+        return {
+          outcome: 'not_dispatched',
+          reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+          error: formatRemoteControlGuidanceMessage(`remote exec is disabled for "${machine}"`, { reason: 'exec_disabled' }),
+        };
+      }
+      const runExec = (authority: string | null) => exec({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
-        ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
         targetServerId: target.serverId,
         command,
         ...(shell ? { shell } : {}),
@@ -389,6 +502,16 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(signal ? { signal } : {}),
         ...(onOutput ? { onOutput } : {}),
       });
+      let remote = await runExec(sharedMachineAuthority);
+      if (
+        remote.outcome === 'not_dispatched'
+        && (remote.authorityInvalidated || (remote.reason as string | undefined) === TURN_AUTHORITY_INVALIDATED_REASON)
+      ) {
+        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
+        if (freshToken) {
+          remote = await runExec(freshToken);
+        }
+      }
       const { reason: httpReason, authorityInvalidated, ...result } = remote;
       return result.outcome === 'not_dispatched'
         ? {
@@ -402,18 +525,35 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     async sendFileToMachine({ machine, sourcePath, signal }): Promise<MachineFileToolResult> {
       const resolved = await resolveFileTarget(machine);
       if (!resolved.ok) return resolved.result;
+      const runSend = (authority: string | null) => sendFile({
+        serverUrl: resolved.creds.serverUrl,
+        sourceServerId: resolved.creds.serverId,
+        sourceToken: resolved.creds.token,
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
+        targetServerId: resolved.targetServerId,
+        sourcePath,
+        ...(signal ? { signal } : {}),
+      });
       try {
-        const result = await sendFile({
-          serverUrl: resolved.creds.serverUrl,
-          sourceServerId: resolved.creds.serverId,
-          sourceToken: resolved.creds.token,
-          ...(resolved.sharedMachineAuthority ? { sharedMachineAuthority: resolved.sharedMachineAuthority } : {}),
-          targetServerId: resolved.targetServerId,
-          sourcePath,
-          ...(signal ? { signal } : {}),
-        });
+        const result = await runSend(resolved.sharedMachineAuthority);
         return { ok: true, ...result };
       } catch (err) {
+        if (
+          err instanceof MachineControlPlaneError
+          && err.kind === 'http_status'
+          && err.details?.status === 403
+          && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
+        ) {
+          const freshToken = await resolveFreshRetryToken(resolved.sharedMachineAuthority);
+          if (freshToken) {
+            try {
+              const retryResult = await runSend(freshToken);
+              return { ok: true, ...retryResult };
+            } catch (retryErr) {
+              return fileFailure(retryErr);
+            }
+          }
+        }
         return fileFailure(err);
       }
     },
@@ -421,20 +561,37 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     async fetchFileFromMachine({ machine, sourcePath, destinationPath, overwrite, signal }): Promise<MachineFileToolResult> {
       const resolved = await resolveFileTarget(machine);
       if (!resolved.ok) return resolved.result;
+      const runFetch = (authority: string | null) => fetchFile({
+        serverUrl: resolved.creds.serverUrl,
+        sourceServerId: resolved.creds.serverId,
+        sourceToken: resolved.creds.token,
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
+        targetServerId: resolved.targetServerId,
+        sourcePath,
+        destinationPath,
+        ...(overwrite !== undefined ? { overwrite } : {}),
+        ...(signal ? { signal } : {}),
+      });
       try {
-        const result = await fetchFile({
-          serverUrl: resolved.creds.serverUrl,
-          sourceServerId: resolved.creds.serverId,
-          sourceToken: resolved.creds.token,
-          ...(resolved.sharedMachineAuthority ? { sharedMachineAuthority: resolved.sharedMachineAuthority } : {}),
-          targetServerId: resolved.targetServerId,
-          sourcePath,
-          destinationPath,
-          ...(overwrite !== undefined ? { overwrite } : {}),
-          ...(signal ? { signal } : {}),
-        });
+        const result = await runFetch(resolved.sharedMachineAuthority);
         return { ok: true, ...result };
       } catch (err) {
+        if (
+          err instanceof MachineControlPlaneError
+          && err.kind === 'http_status'
+          && err.details?.status === 403
+          && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
+        ) {
+          const freshToken = await resolveFreshRetryToken(resolved.sharedMachineAuthority);
+          if (freshToken) {
+            try {
+              const retryResult = await runFetch(freshToken);
+              return { ok: true, ...retryResult };
+            } catch (retryErr) {
+              return fileFailure(retryErr);
+            }
+          }
+        }
         return fileFailure(err);
       }
     },
@@ -478,15 +635,34 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         });
       }
       if (!creds) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+      let activeAuthority = sharedMachineAuthority;
       let all: Awaited<ReturnType<typeof list>>;
       try {
-        all = await listWithAuthority(creds, true, sharedMachineAuthority);
+        all = await listWithAuthority(creds, true, activeAuthority);
       } catch (err) {
-        if (err instanceof MachineControlPlaneError) {
+        if (err instanceof MachineControlPlaneError && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation') {
+          const freshToken = await resolveFreshRetryToken(activeAuthority);
+          if (freshToken) {
+            activeAuthority = freshToken;
+            try {
+              all = await listWithAuthority(creds, true, freshToken);
+            } catch (retryErr) {
+              if (retryErr instanceof MachineControlPlaneError) {
+                const reason = retryErr.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+                return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(retryErr) };
+              }
+              throw retryErr;
+            }
+          } else {
+            const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+            return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(err) };
+          }
+        } else if (err instanceof MachineControlPlaneError) {
           const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
           return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(err) };
+        } else {
+          throw err;
         }
-        throw err;
       }
       const matches = isLocalComputerUseTarget(machine, creds)
         ? all.filter((candidate) => candidate.serverId === creds.serverId)
@@ -495,13 +671,17 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       if (matches.length > 1) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` };
       const target = matches[0]!;
       if (machineActionRequiresExecute(machineActionForComputerUseTool(tool)) && !target.execEnabled) {
-        return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.EXEC_DISABLED, error: `machine control is disabled for "${machine}"` };
+        return {
+          outcome: 'not_dispatched',
+          reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+          error: formatRemoteControlGuidanceMessage(`machine control is disabled for "${machine}"`, { reason: 'exec_disabled' }),
+        };
       }
-      const remote = await computerUse({
+      const runComputerUse = (authority: string | null) => computerUse({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
-        ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
         targetServerId: target.serverId,
         tool,
         ...(args ? { arguments: args } : {}),
@@ -509,6 +689,16 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(signal ? { signal } : {}),
         ...(resourceOwner ? { resourceOwner } : {}),
       });
+      let remote = await runComputerUse(activeAuthority);
+      if (
+        remote.outcome === 'not_dispatched'
+        && (remote.authorityInvalidated || (remote.reason as string | undefined) === TURN_AUTHORITY_INVALIDATED_REASON)
+      ) {
+        const freshToken = await resolveFreshRetryToken(activeAuthority);
+        if (freshToken) {
+          remote = await runComputerUse(freshToken);
+        }
+      }
       const { reason: httpReason, authorityInvalidated, ...result } = remote;
       return result.outcome === 'not_dispatched'
         ? {
@@ -523,13 +713,21 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       const creds = await load();
       if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
       const sharedMachineAuthority = await loadSharedMachineAuthority();
-      const res = await pfOpen({
+      const runOpen = (authority: string | null) => pfOpen({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
-        ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
         ...input,
       });
+      let res = await runOpen(sharedMachineAuthority);
+      if (
+        !res.ok
+        && (res.authorityInvalidated || res.authorityClassification === 'confirmed_turn_invalidation' || (res.reason as string) === TURN_AUTHORITY_INVALIDATED_REASON)
+      ) {
+        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
+        if (freshToken) res = await runOpen(freshToken);
+      }
       if (!res.ok) {
         return formatPortForwardFailure(res);
       }
@@ -540,14 +738,22 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       const creds = await load();
       if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
       const sharedMachineAuthority = await loadSharedMachineAuthority();
-      const res = await pfList({
+      const runList = (authority: string | null) => pfList({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
-        ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
         ...(input?.node ? { node: input.node } : {}),
         ...(input?.signal ? { signal: input.signal } : {}),
       });
+      let res = await runList(sharedMachineAuthority);
+      if (
+        !res.ok
+        && (res.authorityInvalidated || res.authorityClassification === 'confirmed_turn_invalidation' || (res.reason as string) === TURN_AUTHORITY_INVALIDATED_REASON)
+      ) {
+        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
+        if (freshToken) res = await runList(freshToken);
+      }
       if (!res.ok) {
         return formatPortForwardFailure(res);
       }
@@ -558,16 +764,24 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       const creds = await load();
       if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
       const sharedMachineAuthority = await loadSharedMachineAuthority();
-      const res = await pfClose({
+      const runClose = (authority: string | null) => pfClose({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
         sourceToken: creds.token,
-        ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
         ...(input.tunnelId ? { tunnelId: input.tunnelId } : {}),
         ...(input.all ? { all: input.all } : {}),
         ...(input.node ? { node: input.node } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
+      let res = await runClose(sharedMachineAuthority);
+      if (
+        !res.ok
+        && (res.authorityInvalidated || res.authorityClassification === 'confirmed_turn_invalidation' || (res.reason as string) === TURN_AUTHORITY_INVALIDATED_REASON)
+      ) {
+        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
+        if (freshToken) res = await runClose(freshToken);
+      }
       if (!res.ok) {
         return formatPortForwardFailure(res);
       }

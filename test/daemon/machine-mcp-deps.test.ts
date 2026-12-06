@@ -537,7 +537,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(execForbidden).toMatchObject({
       outcome: 'not_dispatched',
       reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-      error: 'machine dispatch refused: target_forbidden',
+      error: expect.stringMatching(/^machine dispatch refused: target_forbidden .*waiting will not help/),
     });
 
     const cuGeneric = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
@@ -559,7 +559,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(cuDisabled).toMatchObject({
       outcome: 'not_dispatched',
       reason: MCP_ERROR_REASONS.EXEC_DISABLED,
-      error: 'machine dispatch refused: exec_disabled',
+      error: expect.stringMatching(/^machine dispatch refused: exec_disabled .*waiting will not help.*enable exec/),
     });
 
     const sendRestart = await deps.sendFileToMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a' });
@@ -580,8 +580,8 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     const fetchForbidden = await deps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a', destinationPath: '/tmp/b' });
     expect(fetchForbidden).toMatchObject({
       ok: false,
-      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
-      error: 'direct fetch rejected; relay file handle rejected: target_forbidden',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      error: expect.stringMatching(/^direct fetch rejected; relay file handle rejected: target_forbidden .*waiting will not help/),
     });
 
     const pfGeneric = await deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 });
@@ -600,10 +600,305 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     });
 
     const pfForbidden = await deps.portForwardList?.({});
-    expect(pfForbidden).toEqual({
+    expect(pfForbidden).toMatchObject({
       ok: false,
       reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-      error: '[target_forbidden] failed to list port forwards: target_forbidden (HTTP 403)',
+      error: expect.stringMatching(/^\[target_forbidden\] failed to list port forwards: target_forbidden \(HTTP 403\) .*waiting will not help/),
     });
+  });
+
+  it('auto-retries ONCE on 403 turn_authority_invalidated when loadSharedMachineAuthority yields a distinct newer token across all pre-dispatch/read tools', async () => {
+    const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
+
+    let currentAuth: string | null = 'imta_g1';
+    const invalidatedErr = () => new MachineControlPlaneError(
+      'http_status',
+      'machines API returned http_403 (turn_authority_invalidated)',
+      { status: 403, serverReason: 'turn_authority_invalidated', authorityInvalidatedHeader: true },
+    );
+
+    const seenListTokens: Array<string | undefined> = [];
+    const seenExecTokens: Array<string | undefined> = [];
+    const seenSendTokens: Array<string | undefined> = [];
+    const seenFetchTokens: Array<string | undefined> = [];
+    const seenCuTokens: Array<string | undefined> = [];
+    const seenPfOpenTokens: Array<string | undefined> = [];
+    const seenPfListTokens: Array<string | undefined> = [];
+    const seenPfCloseTokens: Array<string | undefined> = [];
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => currentAuth,
+      listMachines: async ({ sharedMachineAuthority }) => {
+        seenListTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g1') {
+          currentAuth = 'imta_g2';
+          throw invalidatedErr();
+        }
+        return [m({ serverId: 'srv-1', refName: 'win-1' })];
+      },
+      execRemote: async ({ sharedMachineAuthority }) => {
+        seenExecTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g2') {
+          currentAuth = 'imta_g3';
+          return { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true };
+        }
+        return { outcome: 'completed', ok: true, exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+      },
+      sendFileToMachine: async ({ sharedMachineAuthority }) => {
+        seenSendTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g3') {
+          currentAuth = 'imta_g4';
+          throw new MachineControlPlaneError('http_status', 'relay upload rejected: turn_authority_invalidated', {
+            status: 403,
+            serverReason: 'turn_authority_invalidated',
+            authorityInvalidatedHeader: true,
+          });
+        }
+        return { size: 5, attachmentId: 'a'.repeat(32), transport: 'relay' as const };
+      },
+      fetchFileFromMachine: async ({ sharedMachineAuthority, destinationPath }) => {
+        seenFetchTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g4') {
+          currentAuth = 'imta_g5';
+          throw new MachineControlPlaneError('http_status', 'relay file handle rejected: turn_authority_invalidated', {
+            status: 403,
+            serverReason: 'turn_authority_invalidated',
+            authorityInvalidatedHeader: true,
+          });
+        }
+        return { size: 5, attachmentId: 'b'.repeat(32), transport: 'relay' as const, destinationPath };
+      },
+      computerUseCall: async ({ sharedMachineAuthority }) => {
+        seenCuTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g5') {
+          currentAuth = 'imta_g6';
+          return { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true };
+        }
+        return { outcome: 'completed', result: { ok: true } as never };
+      },
+      openPortForward: async ({ sharedMachineAuthority }) => {
+        seenPfOpenTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g6') {
+          currentAuth = 'imta_g7';
+          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true };
+        }
+        return { ok: true, tunnel: { tunnelId: 'tun_1' } as never };
+      },
+      listPortForwards: async ({ sharedMachineAuthority }) => {
+        seenPfListTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g7') {
+          currentAuth = 'imta_g8';
+          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true };
+        }
+        return { ok: true, tunnels: [] };
+      },
+      closePortForward: async ({ sharedMachineAuthority }) => {
+        seenPfCloseTokens.push(sharedMachineAuthority);
+        if (sharedMachineAuthority === 'imta_g8') {
+          currentAuth = 'imta_g9';
+          return { ok: false, reason: 'scoped_auth', error: 'failed: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true };
+        }
+        return { ok: true, closedCount: 1, closedTunnelIds: ['tun_1'] };
+      },
+    });
+
+    const listRes = await deps.listMachines({});
+    expect(listRes).toHaveLength(1);
+    expect(seenListTokens).toEqual(['imta_g1', 'imta_g2']);
+
+    const execRes = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' });
+    expect(execRes).toMatchObject({ outcome: 'completed', stdout: 'ok' });
+    expect(seenExecTokens).toEqual(['imta_g2', 'imta_g3']);
+
+    const sendRes = await deps.sendFileToMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a' });
+    expect(sendRes).toMatchObject({ ok: true, transport: 'relay' });
+    expect(seenSendTokens).toEqual(['imta_g3', 'imta_g4']);
+
+    const fetchRes = await deps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a', destinationPath: '/tmp/b' });
+    expect(fetchRes).toMatchObject({ ok: true, transport: 'relay' });
+    expect(seenFetchTokens).toEqual(['imta_g4', 'imta_g5']);
+
+    const cuRes = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
+    expect(cuRes).toMatchObject({ outcome: 'completed' });
+    expect(seenCuTokens).toEqual(['imta_g5', 'imta_g6']);
+
+    const pfOpenRes = await deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 });
+    expect(pfOpenRes).toMatchObject({ ok: true });
+    expect(seenPfOpenTokens).toEqual(['imta_g6', 'imta_g7']);
+
+    const pfListRes = await deps.portForwardList?.({});
+    expect(pfListRes).toMatchObject({ ok: true, tunnels: [] });
+    expect(seenPfListTokens).toEqual(['imta_g7', 'imta_g8']);
+
+    const pfCloseRes = await deps.portForwardClose?.({ tunnelId: 'tun_1' });
+    expect(pfCloseRes).toMatchObject({ ok: true, closedCount: 1 });
+    expect(seenPfCloseTokens).toEqual(['imta_g8', 'imta_g9']);
+  });
+
+  it('never retries more than once, never retries with identical/null token, and NEVER retries dispatched_no_result or permanent ACL/exec_disabled failures', async () => {
+    const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
+
+    let seq = 0;
+    const sameTokenExec = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, authorityInvalidated: true }));
+    const depsSameToken = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => 'imta_same',
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: sameTokenExec,
+    });
+    const rSame = await depsSameToken.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' });
+    expect(rSame.outcome).toBe('not_dispatched');
+    expect(sameTokenExec).toHaveBeenCalledTimes(1);
+
+    const execTwiceFail = vi.fn(async () => ({ outcome: 'not_dispatched' as const, reason: 'scoped_auth' as const, authorityInvalidated: true }));
+    const depsTwoChanges = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_v${++seq}`,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: execTwiceFail,
+    });
+    const rCap = await depsTwoChanges.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' });
+    expect(rCap).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+    });
+    expect(execTwiceFail).toHaveBeenCalledTimes(2);
+
+    const execDispatched = vi.fn(async () => ({
+      outcome: 'dispatched_no_result' as const,
+      diagnostic: 'HTTP 403 (turn_authority_invalidated) (transient interruption)',
+    }));
+    const cuDispatched = vi.fn(async () => ({
+      outcome: 'dispatched_no_result' as const,
+      diagnostic: 'HTTP 403 (turn_authority_invalidated) (transient interruption)',
+    }));
+    const depsDispatched = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_new_${++seq}`,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: execDispatched,
+      computerUseCall: cuDispatched as never,
+    });
+    expect((await depsDispatched.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'rm -rf' })).outcome).toBe('dispatched_no_result');
+    expect((await depsDispatched.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'click' }))?.outcome).toBe('dispatched_no_result');
+    expect(execDispatched).toHaveBeenCalledTimes(1);
+    expect(cuDispatched).toHaveBeenCalledTimes(1);
+
+    const listPerm = vi.fn(async () => {
+      throw new MachineControlPlaneError('http_status', 'machines API returned http_403 (permission_denied)', {
+        status: 403,
+        serverReason: 'permission_denied',
+      });
+    });
+    const depsPerm = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => `imta_perm_${++seq}`,
+      listMachines: listPerm,
+    });
+    await expect(depsPerm.listMachines({})).rejects.toThrow();
+    expect(listPerm).toHaveBeenCalledTimes(1);
+  });
+
+  it('clearly distinguishes waitable offline/transient errors vs non-waitable permission/disablement/shared-host denials across all 6 remote-control tool families', async () => {
+    const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
+    const { computerUseCall: realComputerUseCall } = await import('../../src/daemon/computer-use-client.js');
+
+    const offlineDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: async () => ({ outcome: 'not_dispatched', reason: 'target_unavailable' }),
+      computerUseCall: async () => ({ outcome: 'not_dispatched', reason: 'target_unavailable' }),
+      sendFileToMachine: async () => {
+        throw new MachineControlPlaneError('http_status', 'daemon_offline', { status: 503, serverReason: 'daemon_offline' });
+      },
+      fetchFileFromMachine: async () => {
+        throw new MachineControlPlaneError('transport', 'relay timeout');
+      },
+      openPortForward: async () => ({ ok: false, reason: 'node_offline', error: 'node offline', httpStatus: 503 }),
+    });
+
+    expect(await offlineDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' })).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.EXEC_OFFLINE,
+      error: expect.stringContaining('controlled node is temporarily offline or reconnecting — wait briefly and retry'),
+    });
+    expect(await offlineDeps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' })).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.EXEC_OFFLINE,
+      error: expect.stringContaining('controlled node is temporarily offline or reconnecting — wait briefly and retry'),
+    });
+    expect(await offlineDeps.sendFileToMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a' })).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.EXEC_OFFLINE,
+      error: expect.stringContaining('wait briefly and retry'),
+    });
+    expect(await offlineDeps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a', destinationPath: '/tmp/b' })).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      error: expect.stringContaining('temporary Server or network unavailability — wait briefly and retry'),
+    });
+    expect(await offlineDeps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 })).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.EXEC_OFFLINE,
+      error: expect.stringContaining('controlled node is temporarily offline or reconnecting — wait briefly and retry'),
+    });
+
+    const deniedDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [m({ serverId: 'srv-1', execEnabled: false })],
+      openPortForward: async () => ({
+        ok: false,
+        reason: 'target_forbidden',
+        error: 'failed to open port forward: shared_host_daemon_authority_required (HTTP 403)',
+        httpStatus: 403,
+        diagnosticCode: 'shared_host_daemon_authority_required',
+      }),
+    });
+
+    expect(await deniedDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' })).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+      error: expect.stringContaining('waiting will not help'),
+    });
+    expect(await deniedDeps.sendFileToMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a' })).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+      error: expect.stringContaining('waiting will not help'),
+    });
+    expect(await deniedDeps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'click' })).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+      error: expect.stringContaining('waiting will not help'),
+    });
+    expect(await deniedDeps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 })).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      error: expect.stringContaining('start a fresh normal user message/turn'),
+    });
+
+    // Non-envelope 5xx/429/transport on real computerUseCall preserves dispatched_no_result + diagnostic
+    const cu502 = await realComputerUseCall({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 's1',
+      sourceToken: 't1',
+      targetServerId: 'tgt',
+      tool: 'list_apps',
+      fetchImpl: (async () => new Response('Bad Gateway', { status: 502 })) as unknown as typeof fetch,
+    });
+    expect(cu502.outcome).toBe('dispatched_no_result');
+    expect(cu502.diagnostic).toMatch(/HTTP 502.*wait briefly and retry.*verify remote state before repeating/);
+
+    const cuTransport = await realComputerUseCall({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 's1',
+      sourceToken: 't1',
+      targetServerId: 'tgt',
+      tool: 'list_apps',
+      fetchImpl: (async () => { throw new Error('ECONNREFUSED imta_secret999'); }) as unknown as typeof fetch,
+    });
+    expect(cuTransport.outcome).toBe('dispatched_no_result');
+    expect(cuTransport.diagnostic).toContain('wait briefly and retry');
+    expect(cuTransport.diagnostic).not.toContain('imta_secret999');
   });
 });

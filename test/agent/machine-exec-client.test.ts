@@ -306,7 +306,8 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'permission_denied' })),
     }).catch((e) => e as MachineControlPlaneError);
     expect(permDenied.details?.serverReason).toBe('permission_denied');
-    expect(permDenied.message).toBe('machines API returned http_403 (permission_denied)');
+    expect(permDenied.message).toContain('machines API returned http_403 (permission_denied)');
+    expect(permDenied.message).toContain('waiting will not help');
     expect(permDenied.message).not.toContain('Server restart');
     expect(permDenied.message).not.toContain('transient interruption');
 
@@ -330,7 +331,8 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       ...opts,
       fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' })),
     }).catch((e) => e as MachineControlPlaneError);
-    expect(sharedHostErr.message).toBe('machines API returned http_403 (shared_host_daemon_authority_required)');
+    expect(sharedHostErr.message).toContain('machines API returned http_403 (shared_host_daemon_authority_required)');
+    expect(sharedHostErr.message).toContain('start a fresh normal user message/turn');
     expect(sharedHostErr.message).not.toContain('Server restart');
 
     const privateBlockedErr = await listMachines({
@@ -339,7 +341,8 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
     }).catch((e) => e as MachineControlPlaneError);
     expect(privateBlockedErr.details?.serverReason).toBe('target_forbidden');
     expect(privateBlockedErr.details?.serverError).toBe('private_device_blocked_for_host');
-    expect(privateBlockedErr.message).toBe('machines API returned http_403 (private_device_blocked_for_host)');
+    expect(privateBlockedErr.message).toContain('machines API returned http_403 (private_device_blocked_for_host)');
+    expect(privateBlockedErr.message).toContain('waiting will not help');
     expect(privateBlockedErr.message).not.toContain('Server restart');
   });
 
@@ -416,6 +419,69 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       command: 'pwd',
       fetchImpl: raw(502, 'Bad Gateway'),
     });
-    expect(badGateway).toEqual({ outcome: 'dispatched_no_result' });
+    expect(badGateway.outcome).toBe('dispatched_no_result');
+    expect(badGateway.diagnostic).toContain('HTTP 502');
+    expect(badGateway.diagnostic).toContain('wait briefly and retry');
+    expect(badGateway.diagnostic).toContain('verify remote state before repeating');
+  });
+
+  it('adds clear wait/retry vs permission diagnostics for non-envelope 429/5xx/401 and transport errors while preserving dispatched_no_result and token redaction', async () => {
+    const rateLimited = await execRemote({
+      ...base,
+      command: 'pwd',
+      fetchImpl: raw(429, JSON.stringify({ error: 'rate_limited' })),
+    });
+    expect(rateLimited.outcome).toBe('dispatched_no_result');
+    expect(rateLimited.diagnostic).toMatch(/HTTP 429 \(rate_limited\).*wait briefly before retrying.*verify remote state before repeating/);
+
+    const svcUnavailable = await execRemote({
+      ...base,
+      command: 'pwd',
+      fetchImpl: raw(503, JSON.stringify({ error: 'service_unavailable' })),
+    });
+    expect(svcUnavailable.outcome).toBe('dispatched_no_result');
+    expect(svcUnavailable.diagnostic).toMatch(/HTTP 503 \(service_unavailable\).*wait briefly and retry.*verify remote state before repeating/);
+
+    const unauth = await execRemote({
+      ...base,
+      command: 'pwd',
+      fetchImpl: raw(401, JSON.stringify({ error: 'unauthorized' })),
+    });
+    expect(unauth.outcome).toBe('dispatched_no_result');
+    expect(unauth.diagnostic).toMatch(/HTTP 401 \(unauthorized\).*waiting will not help.*verify remote state before repeating/);
+
+    const transportErr = await execRemote({
+      ...base,
+      command: 'pwd',
+      fetchImpl: (async () => {
+        throw new Error('connect ETIMEDOUT imta_super_secret_token');
+      }) as unknown as typeof fetch,
+    });
+    expect(transportErr.outcome).toBe('dispatched_no_result');
+    expect(transportErr.diagnostic).toContain('wait briefly and retry');
+    expect(transportErr.diagnostic).toContain('verify remote state before repeating');
+    expect(transportErr.diagnostic).not.toContain('imta_super_secret_token');
+
+    const list503 = await listMachines({
+      ...base,
+      fetchImpl: raw(503, JSON.stringify({ error: 'service_unavailable' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(list503.message).toMatch(/http_503 \(service_unavailable\).*wait briefly and retry/);
+
+    const list429 = await listMachines({
+      ...base,
+      fetchImpl: raw(429, JSON.stringify({ error: 'rate_limited' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(list429.message).toMatch(/http_429 \(rate_limited\).*wait briefly before retrying/);
+
+    const listTransport = await listMachines({
+      ...base,
+      fetchImpl: (async () => {
+        throw new Error('socket hang up Bearer secret-bearer-123');
+      }) as unknown as typeof fetch,
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(listTransport.kind).toBe('transport');
+    expect(listTransport.message).toContain('wait briefly and retry');
+    expect(listTransport.message).not.toContain('secret-bearer-123');
   });
 });

@@ -132,11 +132,27 @@ const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
   'sensitive_path_forbidden',
   'request_id_conflict',
   'internal_error',
+  'intent_unavailable',
   'relay_denied',
+  'service_unavailable',
+  'unavailable',
   'file_too_large',
   'invalid_body',
   'request_too_large',
 ]);
+
+const EXEC_DISABLED_HINT =
+  "remote control/exec is disabled on target controlled node — waiting will not help; enable exec/remote control on that node's settings";
+const SHARED_HOST_TURN_REQUIRED_HINT =
+  'no active turn-authority grant on this turn (non-turn trigger or local auto-continue on shared host) — waiting or retrying inside this turn will not help; start a fresh normal user message/turn';
+const PERMISSION_DENIED_HINT =
+  'permission denied or access policy blocked — waiting will not help; verify machine ownership, share/execute grants, or host access settings';
+const NODE_OFFLINE_HINT =
+  'controlled node is temporarily offline or reconnecting — wait briefly and retry';
+const RATE_LIMITED_HINT =
+  'rate limited — wait briefly before retrying';
+const CONTROL_PLANE_TRANSIENT_HINT =
+  'temporary Server or network unavailability — wait briefly and retry';
 
 const TURN_AUTHORITY_CONFIRMED_PRE_DISPATCH_HINT =
   'transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; retry once reconnected or in a new turn';
@@ -161,7 +177,8 @@ export function allowlistedControlPlaneCode(value: unknown): string | undefined 
 export function sanitizeDiagnosticText(value: unknown): string {
   if (typeof value !== 'string') return 'request_failed';
   const cleaned = value
-    .replace(new RegExp(`${TURN_AUTHORITY_TOKEN_PREFIX}[A-Za-z0-9_-]+`, 'g'), '[redacted_token]')
+    .replace(new RegExp(`(?:${TURN_AUTHORITY_TOKEN_PREFIX}|imta_)[A-Za-z0-9_-]+`, 'g'), '[redacted_token]')
+    .replace(/\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}\b/g, '[redacted_jwt]')
     .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
     .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
     .trim()
@@ -267,20 +284,130 @@ export function classifyAuthorityDenial(err: MachineControlPlaneError): Authorit
  * (for example legacy Servers or proxies rejecting before emitting a structured envelope),
  * preserving `dispatched_no_result` uncertainty while surfacing turn-invalidation vs policy codes.
  */
-export function buildNonEnvelopeHttp403Diagnostic(
+export function buildNonEnvelopeHttpDiagnostic(
   res: Pick<Response, 'status' | 'headers'>,
   parsedJson: unknown,
 ): string | undefined {
-  if (res.status !== 403) return undefined;
+  if (res.status < 400) return undefined;
   const headerInvalidated = res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
-  const details = extractHttpErrorDetailsFromObject(parsedJson, 403, headerInvalidated);
-  const classification = classifyAuthorityDetails(details);
+  const details = extractHttpErrorDetailsFromObject(parsedJson, res.status, headerInvalidated);
   const code = formatAllowlistedDiagnosticCode(details);
-  const prefix = code ? `HTTP 403 (${code})` : 'HTTP 403';
-  if (classification !== 'none') {
-    return formatTurnAuthorityInvalidationMessage(prefix, { classification, postDispatch: true });
+  const prefix = code ? `HTTP ${res.status} (${code})` : `HTTP ${res.status}`;
+  if (res.status === 403) {
+    const classification = classifyAuthorityDetails(details);
+    if (classification !== 'none') {
+      return formatTurnAuthorityInvalidationMessage(prefix, { classification, postDispatch: true });
+    }
+    const guided = formatRemoteControlGuidanceMessage(prefix, {
+      reason: details.serverReason,
+      error: details.serverError,
+      status: res.status,
+      postDispatch: true,
+    });
+    return `${guided}; dispatch outcome is indeterminate — verify remote state before repeating`;
   }
-  return `${prefix}; dispatch outcome is indeterminate — verify remote state before repeating`;
+  if (res.status === 429) {
+    return `${prefix} (${RATE_LIMITED_HINT}; dispatch outcome is indeterminate — verify remote state before repeating)`;
+  }
+  if (res.status >= 500) {
+    return `${prefix} (${CONTROL_PLANE_TRANSIENT_HINT}; dispatch outcome is indeterminate — verify remote state before repeating)`;
+  }
+  if (res.status === 401) {
+    return `${prefix} (${PERMISSION_DENIED_HINT}; dispatch outcome is indeterminate — verify remote state before repeating)`;
+  }
+  return undefined;
+}
+
+export const buildNonEnvelopeHttp403Diagnostic = buildNonEnvelopeHttpDiagnostic;
+
+export function buildTransportDiagnostic(err: unknown): string {
+  const detail = sanitizeDiagnosticText((err as Error | undefined)?.message);
+  return `${formatRemoteControlGuidanceMessage(`transport error: ${detail}`, { kind: 'transport', postDispatch: true })}; dispatch outcome is indeterminate — verify remote state before repeating`;
+}
+
+const OFFLINE_CODES = new Set<string>([
+  'target_unavailable',
+  'daemon_offline',
+  'node_offline',
+  'exec_offline',
+]);
+
+const PERMISSION_CODES = new Set<string>([
+  'target_forbidden',
+  PERMISSION_DENIED_REASON,
+  'not_authorized_for_server',
+  MACHINE_DENIAL_REASON.NO_ACCESS,
+  MACHINE_DENIAL_REASON.EXECUTE_NOT_GRANTED,
+  MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
+  'relay_denied',
+  'daemon_token_route_not_allowed',
+  'forbidden',
+  'unauthorized',
+]);
+
+const TRANSIENT_CODES = new Set<string>([
+  'intent_unavailable',
+  'internal_error',
+  'service_unavailable',
+  'unavailable',
+  'direct_timeout',
+  'direct_failed',
+  'upload_timeout',
+  'upload_failed',
+  'download_timeout',
+  'download_failed',
+  'p2p_failed',
+  'timeout',
+]);
+
+export function formatRemoteControlGuidanceMessage(
+  prefix: string,
+  options: {
+    reason?: string;
+    error?: string;
+    status?: number;
+    kind?: 'unbound' | 'transport' | 'http_status' | 'malformed';
+    classification?: AuthorityDenialClassification;
+    postDispatch?: boolean;
+  } = {},
+): string {
+  if (
+    prefix.includes('turn-authority grant is missing')
+    || prefix.includes('possible transient interruption')
+    || prefix.includes('waiting will not help')
+    || prefix.includes('waiting or retrying inside this turn will not help')
+    || prefix.includes('wait briefly and retry')
+    || prefix.includes('wait briefly before retrying')
+  ) {
+    return prefix;
+  }
+  const classification = options.classification ?? 'none';
+  if (classification !== 'none') {
+    return formatTurnAuthorityInvalidationMessage(prefix, {
+      classification,
+      postDispatch: options.postDispatch,
+    });
+  }
+  const codes = [options.reason, options.error].filter((v): v is string => typeof v === 'string' && v.length > 0);
+  if (codes.includes(SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON)) {
+    return `${prefix} (${SHARED_HOST_TURN_REQUIRED_HINT})`;
+  }
+  if (codes.includes(MACHINE_DENIAL_REASON.EXEC_DISABLED) || codes.includes('exec_disabled')) {
+    return `${prefix} (${EXEC_DISABLED_HINT})`;
+  }
+  if (codes.some((code) => OFFLINE_CODES.has(code))) {
+    return `${prefix} (${NODE_OFFLINE_HINT})`;
+  }
+  if (options.status === 429 || codes.includes('rate_limited')) {
+    return `${prefix} (${RATE_LIMITED_HINT})`;
+  }
+  if (codes.some((code) => PERMISSION_CODES.has(code)) || options.status === 401 || options.status === 403) {
+    return `${prefix} (${PERMISSION_DENIED_HINT})`;
+  }
+  if (options.kind === 'transport' || (options.status !== undefined && options.status >= 500) || codes.some((code) => TRANSIENT_CODES.has(code))) {
+    return `${prefix} (${CONTROL_PLANE_TRANSIENT_HINT})`;
+  }
+  return prefix;
 }
 
 export function isTurnAuthorityInvalidationError(err: MachineControlPlaneError): boolean {
@@ -456,26 +583,26 @@ export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteRes
       }),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
-  } catch {
+  } catch (err) {
     // Transport failed AFTER the request may have been sent → indeterminate.
-    return { outcome: 'dispatched_no_result' };
+    return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
   }
-  const indeterminateFrom403 = (parsedBody?: unknown): ExecRemoteResult => {
-    const diagnostic = buildNonEnvelopeHttp403Diagnostic(res, parsedBody);
+  const indeterminateFromHttp = (parsedBody?: unknown): ExecRemoteResult => {
+    const diagnostic = buildNonEnvelopeHttpDiagnostic(res, parsedBody);
     return diagnostic
       ? { outcome: 'dispatched_no_result', diagnostic }
       : { outcome: 'dispatched_no_result' };
   };
   const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
   if (contentType.includes(MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE)) {
-    return await readExecStream(res, opts.onOutput) ?? indeterminateFrom403();
+    return await readExecStream(res, opts.onOutput) ?? indeterminateFromHttp();
   }
   const text = await readBoundedText(res, MACHINE_EXEC_HTTP_RESPONSE_MAX_BYTES);
-  if (text === null) return indeterminateFrom403();
+  if (text === null) return indeterminateFromHttp();
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return indeterminateFrom403(); }
+  try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
   const decoded = decodeMachineExecHttpEnvelope(parsed);
-  if (!decoded.ok) return indeterminateFrom403(parsed);
+  if (!decoded.ok) return indeterminateFromHttp(parsed);
   const result = resultFromEnvelope(decoded.value);
   if (
     result.outcome === 'not_dispatched'
@@ -537,7 +664,13 @@ export async function listMachines(opts: {
       headers: authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
     });
   } catch (err) {
-    throw new MachineControlPlaneError('transport', `machines API unreachable: ${(err as Error).message}`);
+    throw new MachineControlPlaneError(
+      'transport',
+      formatRemoteControlGuidanceMessage(
+        `machines API unreachable: ${sanitizeDiagnosticText((err as Error).message)}`,
+        { kind: 'transport' },
+      ),
+    );
   }
   if (!res.ok) {
     const details = await parseControlPlaneHttpError(res);
@@ -546,14 +679,16 @@ export async function listMachines(opts: {
     const baseMessage = `machines API returned http_${res.status}${reasonLabel ? ` (${reasonLabel})` : ''}`;
     const err = new MachineControlPlaneError('http_status', baseMessage, details);
     const classification = classifyAuthorityDenial(err);
-    if (classification !== 'none') {
-      throw new MachineControlPlaneError(
-        'http_status',
-        formatTurnAuthorityInvalidationMessage(baseMessage, { classification }),
-        details,
-      );
-    }
-    throw err;
+    throw new MachineControlPlaneError(
+      'http_status',
+      formatRemoteControlGuidanceMessage(baseMessage, {
+        reason: details.serverReason,
+        error: details.serverError,
+        status: res.status,
+        classification,
+      }),
+      details,
+    );
   }
   const text = await readBoundedText(res, MAX_LIST_RESPONSE_BYTES);
   if (text === null) throw new MachineControlPlaneError('malformed', 'machines API response exceeded byte cap or was unreadable');
