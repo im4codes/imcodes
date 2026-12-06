@@ -49,6 +49,16 @@ pub trait RemoteDesktopBridge: Send + Sync {
 
     fn on_disconnected(&self) {}
 
+    fn on_auth_revoked(&self) {
+        self.on_disconnected();
+    }
+
+    fn try_begin_node_upgrade_commit(&self) -> bool {
+        !self.is_upgrade_blocked()
+    }
+
+    fn end_node_upgrade_commit(&self) {}
+
     fn capability_watch(&self) -> Option<watch::Receiver<u64>> {
         None
     }

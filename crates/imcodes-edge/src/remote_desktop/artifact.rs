@@ -629,6 +629,30 @@ pub fn validate_windows_worker_dir(
         }
     }
 
+    let manifest_entry_name =
+        format!("{REMOTE_DESKTOP_WIN_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}");
+    let expected_platform_entries: HashSet<&str> = [
+        REMOTE_DESKTOP_WIN_WORKER_FILENAME,
+        manifest_entry_name.as_str(),
+        REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+        "virtual-display",
+    ]
+    .into_iter()
+    .collect();
+    let entries = fs::read_dir(worker_dir).map_err(|e| format!("win_readdir:{e}"))?;
+    let mut seen_platform = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("win_readdir_entry:{e}"))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !expected_platform_entries.contains(name.as_str()) {
+            return Err(format!("windows_worker_unexpected_entry:{name}"));
+        }
+        seen_platform.insert(name);
+    }
+    if seen_platform.len() != expected_platform_entries.len() {
+        return Err("windows_worker_missing_entries".to_string());
+    }
+
     let manifest_bytes = fs::read(&manifest_path).map_err(|e| format!("win_manifest_read:{e}"))?;
     let manifest = parse_and_validate_windows_manifest(&manifest_bytes)?;
     let exe_bytes = fs::read(&exe_path).map_err(|e| format!("win_exe_read:{e}"))?;
@@ -835,10 +859,124 @@ pub struct InstalledWorkerState {
     pub installable: bool,
 }
 
+pub fn is_valid_macos_release_name(name: &str) -> bool {
+    name.strip_prefix("sha256-")
+        .is_some_and(is_valid_sha256_lower)
+}
+
+pub fn verify_installed_macos_release_dir(
+    release_dir: &Path,
+    expected_arch: &str,
+    verifier: &dyn MacosCodeSignVerifier,
+) -> Result<MacosWorkerManifest, String> {
+    if is_symlink_path(release_dir) || !release_dir.is_dir() {
+        return Err("macos_release_dir_invalid".to_string());
+    }
+    let m_path = release_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
+    if is_symlink_path(&m_path) {
+        return Err("macos_manifest_symlink_refused".to_string());
+    }
+    let m_bytes = fs::read(&m_path).map_err(|e| format!("macos_manifest_read:{e}"))?;
+    let manifest = parse_and_validate_macos_manifest(&m_bytes, Some(expected_arch))?;
+
+    let checks = [
+        (
+            &manifest.components.worker,
+            &manifest.code_signature.bundles.worker,
+        ),
+        (
+            &manifest.components.launch_agent,
+            &manifest.code_signature.bundles.launch_agent,
+        ),
+        (
+            &manifest.components.disclosure,
+            &manifest.code_signature.bundles.disclosure,
+        ),
+        (
+            &manifest.components.virtual_display_helper,
+            &manifest.code_signature.bundles.virtual_display_helper,
+        ),
+    ];
+
+    for (comp, ident) in checks {
+        let comp_path = release_dir.join(&comp.file_name);
+        if is_symlink_path(&comp_path) {
+            return Err(format!("macos_component_symlink_refused:{}", comp.file_name));
+        }
+        let meta = fs::symlink_metadata(&comp_path)
+            .map_err(|e| format!("macos_component_stat:{}:{e}", comp.file_name))?;
+        if !meta.is_file() {
+            return Err(format!("macos_component_not_file:{}", comp.file_name));
+        }
+        let bytes = fs::read(&comp_path)
+            .map_err(|e| format!("macos_component_read:{}:{e}", comp.file_name))?;
+        if bytes.len() != comp.size || sha256_hex(&bytes) != comp.sha256 {
+            return Err(format!("macos_component_sha256_mismatch:{}", comp.file_name));
+        }
+        verifier.verify_component(
+            &comp_path,
+            &manifest.code_signature.team_id,
+            &ident.designated_requirement,
+        )?;
+    }
+
+    Ok(manifest)
+}
+
+pub fn verify_linux_worker_dir(
+    worker_dir: &Path,
+    expected_arch: &str,
+) -> Result<LinuxWorkerManifest, String> {
+    if is_symlink_path(worker_dir) || !worker_dir.is_dir() {
+        return Err("linux_worker_dir_invalid".to_string());
+    }
+    let bin = worker_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+    let m_path = worker_dir.join(format!(
+        "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+    ));
+    if is_symlink_path(&bin) || is_symlink_path(&m_path) {
+        return Err("linux_worker_symlink_refused".to_string());
+    }
+    let m_bytes = fs::read(&m_path).map_err(|e| format!("linux_manifest_read:{e}"))?;
+    let manifest = parse_and_validate_linux_manifest(&m_bytes)?;
+    if manifest.artifact.arch != expected_arch {
+        return Err("linux_manifest_arch_mismatch".to_string());
+    }
+    let meta = fs::symlink_metadata(&bin).map_err(|e| format!("linux_bin_stat:{e}"))?;
+    if !meta.is_file() {
+        return Err("linux_bin_not_file".to_string());
+    }
+    let bytes = fs::read(&bin).map_err(|e| format!("linux_bin_read:{e}"))?;
+    if bytes.len() != manifest.artifact.size || sha256_hex(&bytes) != manifest.artifact.sha256 {
+        return Err("linux_worker_sha256_mismatch".to_string());
+    }
+    Ok(manifest)
+}
+
 pub fn discover_installed_worker_state(
     state_dir: &Path,
     feature_enabled: bool,
     override_exe: Option<&Path>,
+) -> InstalledWorkerState {
+    discover_installed_worker_state_for_target(
+        state_dir,
+        feature_enabled,
+        override_exe,
+        runtime_os(),
+        runtime_arch(),
+        &RealMacosCodeSignVerifier,
+        &RealWindowsAuthenticodeVerifier,
+    )
+}
+
+pub fn discover_installed_worker_state_for_target(
+    state_dir: &Path,
+    feature_enabled: bool,
+    override_exe: Option<&Path>,
+    os: &str,
+    arch: &str,
+    macos_verifier: &dyn MacosCodeSignVerifier,
+    win_verifier: &dyn WindowsAuthenticodeVerifier,
 ) -> InstalledWorkerState {
     if !feature_enabled {
         return InstalledWorkerState {
@@ -850,35 +988,46 @@ pub fn discover_installed_worker_state(
         };
     }
 
-    let os = runtime_os();
-    let arch = runtime_arch();
     match os {
         "win" if arch == "x64" => {
             if let Some(ov) = override_exe {
-                if let Some(dir) = ov.parent() {
-                    if let Ok(m) = validate_windows_worker_dir(dir, &RealWindowsAuthenticodeVerifier)
-                    {
-                        return InstalledWorkerState {
-                            executable_path: Some(ov.to_path_buf()),
-                            installed_version: Some(m.worker_version),
-                            artifact_sha256: Some(m.sha256),
-                            capabilities: windows_verified_capabilities(),
-                            installable: false,
-                        };
+                if !is_symlink_path(ov)
+                    && ov.file_name().and_then(|s| s.to_str())
+                        == Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME)
+                {
+                    if let Some(dir) = ov.parent() {
+                        if let Ok(m) = validate_windows_worker_dir(dir, win_verifier) {
+                            return InstalledWorkerState {
+                                executable_path: Some(dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME)),
+                                installed_version: Some(m.worker_version),
+                                artifact_sha256: Some(m.sha256),
+                                capabilities: windows_verified_capabilities(),
+                                installable: false,
+                            };
+                        }
                     }
                 }
+                return InstalledWorkerState {
+                    executable_path: None,
+                    installed_version: None,
+                    artifact_sha256: None,
+                    capabilities: Vec::new(),
+                    installable: false,
+                };
             }
             let dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join("win32-x64");
-            if let Ok(m) = validate_windows_worker_dir(&dir, &RealWindowsAuthenticodeVerifier) {
-                return InstalledWorkerState {
-                    executable_path: Some(dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME)),
-                    installed_version: Some(m.worker_version),
-                    artifact_sha256: Some(m.sha256),
-                    capabilities: windows_verified_capabilities(),
-                    installable: false,
-                };
+            if !has_symlink_component_from(state_dir, &dir) {
+                if let Ok(m) = validate_windows_worker_dir(&dir, win_verifier) {
+                    return InstalledWorkerState {
+                        executable_path: Some(dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME)),
+                        installed_version: Some(m.worker_version),
+                        artifact_sha256: Some(m.sha256),
+                        capabilities: windows_verified_capabilities(),
+                        installable: false,
+                    };
+                }
             }
             InstalledWorkerState {
                 executable_path: None,
@@ -890,38 +1039,55 @@ pub fn discover_installed_worker_state(
         }
         "mac" if arch == "arm64" || arch == "x64" => {
             if let Some(ov) = override_exe {
-                if ov.is_file() && !is_symlink_path(ov) {
-                    return InstalledWorkerState {
-                        executable_path: Some(ov.to_path_buf()),
-                        installed_version: None,
-                        artifact_sha256: None,
-                        capabilities: macos_verified_capabilities(),
-                        installable: false,
-                    };
+                if !is_symlink_path(ov)
+                    && ov.file_name().and_then(|s| s.to_str())
+                        == Some(REMOTE_DESKTOP_MACOS_WORKER_FILENAME)
+                {
+                    if let Some(dir) = ov.parent() {
+                        if let Ok(m) = verify_installed_macos_release_dir(dir, arch, macos_verifier)
+                        {
+                            return InstalledWorkerState {
+                                executable_path: Some(
+                                    dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME),
+                                ),
+                                installed_version: Some(m.worker_version),
+                                artifact_sha256: Some(m.components.worker.sha256),
+                                capabilities: macos_verified_capabilities(),
+                                installable: false,
+                            };
+                        }
+                    }
                 }
+                return InstalledWorkerState {
+                    executable_path: None,
+                    installed_version: None,
+                    artifact_sha256: None,
+                    capabilities: Vec::new(),
+                    installable: false,
+                };
             }
             let store_root = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(format!("darwin-{arch}"));
             let current_sel = store_root.join("current");
-            if !is_symlink_path(&current_sel) {
+            if !has_symlink_component_from(state_dir, &current_sel) {
                 if let Ok(rel_name) = fs::read_to_string(&current_sel) {
                     let rel_name = rel_name.trim();
-                    let rel_dir = store_root.join("releases").join(rel_name);
-                    let m_path = rel_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
-                    if !has_symlink_component_from(&store_root, &m_path) {
-                        if let Ok(m_bytes) = fs::read(&m_path) {
-                            if let Ok(m) = parse_and_validate_macos_manifest(&m_bytes, Some(arch)) {
-                                let worker_bin = rel_dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME);
-                                if worker_bin.is_file() && !is_symlink_path(&worker_bin) {
-                                    return InstalledWorkerState {
-                                        executable_path: Some(worker_bin),
-                                        installed_version: Some(m.worker_version),
-                                        artifact_sha256: Some(m.components.worker.sha256),
-                                        capabilities: macos_verified_capabilities(),
-                                        installable: false,
-                                    };
-                                }
+                    if is_valid_macos_release_name(rel_name) {
+                        let rel_dir = store_root.join("releases").join(rel_name);
+                        if !has_symlink_component_from(&store_root, &rel_dir) {
+                            if let Ok(m) =
+                                verify_installed_macos_release_dir(&rel_dir, arch, macos_verifier)
+                            {
+                                return InstalledWorkerState {
+                                    executable_path: Some(
+                                        rel_dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME),
+                                    ),
+                                    installed_version: Some(m.worker_version),
+                                    artifact_sha256: Some(m.components.worker.sha256),
+                                    capabilities: macos_verified_capabilities(),
+                                    installable: false,
+                                };
                             }
                         }
                     }
@@ -937,38 +1103,44 @@ pub fn discover_installed_worker_state(
         }
         "linux" if arch == "x64" => {
             if let Some(ov) = override_exe {
-                if ov.is_file() && !is_symlink_path(ov) {
-                    return InstalledWorkerState {
-                        executable_path: Some(ov.to_path_buf()),
-                        installed_version: None,
-                        artifact_sha256: None,
-                        capabilities: linux_verified_capabilities(),
-                        installable: false,
-                    };
+                if !is_symlink_path(ov)
+                    && ov.file_name().and_then(|s| s.to_str())
+                        == Some(REMOTE_DESKTOP_LINUX_WORKER_FILENAME)
+                {
+                    if let Some(dir) = ov.parent() {
+                        if let Ok(m) = verify_linux_worker_dir(dir, arch) {
+                            return InstalledWorkerState {
+                                executable_path: Some(
+                                    dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+                                ),
+                                installed_version: Some(m.build.version),
+                                artifact_sha256: Some(m.artifact.sha256),
+                                capabilities: linux_verified_capabilities(),
+                                installable: false,
+                            };
+                        }
+                    }
                 }
+                return InstalledWorkerState {
+                    executable_path: None,
+                    installed_version: None,
+                    artifact_sha256: None,
+                    capabilities: Vec::new(),
+                    installable: false,
+                };
             }
             let dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
-            let bin = dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
-            let m_path = dir.join(format!(
-                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
-            ));
-            if !has_symlink_component_from(state_dir, &bin) && bin.is_file() {
-                if let Ok(m_bytes) = fs::read(&m_path) {
-                    if let Ok(m) = parse_and_validate_linux_manifest(&m_bytes) {
-                        if let Ok(b) = fs::read(&bin) {
-                            if b.len() == m.artifact.size && sha256_hex(&b) == m.artifact.sha256 {
-                                return InstalledWorkerState {
-                                    executable_path: Some(bin),
-                                    installed_version: Some(m.build.version),
-                                    artifact_sha256: Some(m.artifact.sha256),
-                                    capabilities: linux_verified_capabilities(),
-                                    installable: false,
-                                };
-                            }
-                        }
-                    }
+            if !has_symlink_component_from(state_dir, &dir) {
+                if let Ok(m) = verify_linux_worker_dir(&dir, arch) {
+                    return InstalledWorkerState {
+                        executable_path: Some(dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME)),
+                        installed_version: Some(m.build.version),
+                        artifact_sha256: Some(m.artifact.sha256),
+                        capabilities: linux_verified_capabilities(),
+                        installable: false,
+                    };
                 }
             }
             InstalledWorkerState {
@@ -987,6 +1159,17 @@ pub fn discover_installed_worker_state(
             installable: false,
         },
     }
+}
+
+pub fn verify_worker_executable_for_launch(
+    state_dir: &Path,
+    feature_enabled: bool,
+    override_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let state = discover_installed_worker_state(state_dir, feature_enabled, override_exe);
+    state
+        .executable_path
+        .ok_or_else(|| "remote_desktop_worker_trust_verification_failed".to_string())
 }
 
 pub fn windows_verified_capabilities() -> Vec<String> {
@@ -1041,11 +1224,22 @@ pub struct WorkerInstallOutcome {
     pub install_error_code: Option<&'static str>,
 }
 
-pub async fn install_or_refresh_platform_worker(
+pub async fn install_or_refresh_platform_worker_cancellable(
     state_dir: &Path,
     cred: &ControlledNodeCredential,
     current_version: Option<&str>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> WorkerInstallOutcome {
+    if is_cancelled() {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_version.map(str::to_string),
+            target_version: None,
+            artifact_sha256: None,
+            reason: "session_revoked".to_string(),
+            install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+        };
+    }
     let os = runtime_os();
     let arch = runtime_arch();
     let client = match reqwest::Client::builder()
@@ -1102,6 +1296,16 @@ pub async fn install_or_refresh_platform_worker(
             let store_root = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(format!("darwin-{arch}"));
+            if is_cancelled() {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: dl.version,
+                    artifact_sha256: Some(dl.sha256),
+                    reason: "session_revoked".to_string(),
+                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                };
+            }
             let releases_dir = store_root.join("releases");
             let staging_dir = releases_dir.join(format!(".staging-{}", Uuid::new_v4()));
             if let Err(e) = fs::create_dir_all(&releases_dir) {
@@ -1137,6 +1341,17 @@ pub async fn install_or_refresh_platform_worker(
                 }
             };
             let release_name = format!("sha256-{set_sha}");
+            if is_cancelled() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(set_sha),
+                    reason: "session_revoked".to_string(),
+                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                };
+            }
             let release_dir = releases_dir.join(&release_name);
             if current_version == Some(manifest.worker_version.as_str()) && release_dir.is_dir() {
                 let _ = fs::remove_dir_all(&staging_dir);
@@ -1271,6 +1486,16 @@ pub async fn install_or_refresh_platform_worker(
             let worker_dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+            if is_cancelled() {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: "session_revoked".to_string(),
+                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                };
+            }
             if has_symlink_component_from(state_dir, &worker_dir) {
                 return WorkerInstallOutcome {
                     updated: false,
@@ -1486,6 +1711,17 @@ pub async fn install_or_refresh_platform_worker(
             let dest_dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join("win32-x64");
+            if is_cancelled() {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.worker_version),
+                    artifact_sha256: Some(exe_dl.sha256),
+                    reason: "session_revoked".to_string(),
+                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                };
+            }
             let backup_dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(format!("win32-x64.bak-{}", now_epoch_ms()));
@@ -1909,5 +2145,218 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(redir_err, "verification_failed:insecure_redirect");
+    }
+
+    #[test]
+    fn uniform_discovery_verifies_installed_components_and_overrides_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("rd_disc_trust_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let good_archive = build_macos_component_set(REMOTE_DESKTOP_MACOS_TEAM_ID);
+        let mac_store = dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join("darwin-arm64");
+        let rel_sha = sha256_hex(&good_archive);
+        let rel_name = format!("sha256-{rel_sha}");
+        let rel_dir = mac_store.join("releases").join(&rel_name);
+        parse_and_extract_macos_component_set(
+            &good_archive,
+            Some("arm64"),
+            &rel_dir,
+            &MockMacosVerifier { allow: true },
+        )
+        .unwrap();
+        fs::write(mac_store.join("current"), format!("{rel_name}\n")).unwrap();
+
+        // 1. Valid macOS release passes uniform discovery with codesign + sha256 verification
+        let mac_ok = discover_installed_worker_state_for_target(
+            &dir,
+            true,
+            None,
+            "mac",
+            "arm64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+        );
+        assert_eq!(
+            mac_ok.executable_path,
+            Some(rel_dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME))
+        );
+        assert!(mac_ok
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
+
+        // 2. Codesign rejection withdraws runnable state cleanly
+        let mac_bad_sig = discover_installed_worker_state_for_target(
+            &dir,
+            true,
+            None,
+            "mac",
+            "arm64",
+            &MockMacosVerifier { allow: false },
+            &MockWinVerifier { allow: true },
+        );
+        assert!(mac_bad_sig.executable_path.is_none());
+        assert!(!mac_bad_sig
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
+
+        // 3. Tampering an extracted macOS component fails discovery (even if manifest untouched)
+        fs::write(rel_dir.join(REMOTE_DESKTOP_MACOS_DISCLOSURE_FILENAME), b"tampered").unwrap();
+        let mac_tampered = discover_installed_worker_state_for_target(
+            &dir,
+            true,
+            None,
+            "mac",
+            "arm64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+        );
+        assert!(mac_tampered.executable_path.is_none());
+        assert!(!mac_tampered
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
+
+        // 4. Unverified override binaries on macOS, Linux, and Windows MUST fail closed (no runnable caps)
+        let bogus_bin = dir.join("rogue-worker");
+        fs::write(&bogus_bin, b"rogue").unwrap();
+        for (os, arch, bogus_name) in [
+            ("mac", "arm64", REMOTE_DESKTOP_MACOS_WORKER_FILENAME),
+            ("linux", "x64", REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+            ("win", "x64", REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+        ] {
+            let ov_dir = dir.join(format!("ov-{os}"));
+            fs::create_dir_all(&ov_dir).unwrap();
+            let ov_path = ov_dir.join(bogus_name);
+            fs::write(&ov_path, b"unverified-override").unwrap();
+            let st = discover_installed_worker_state_for_target(
+                &dir,
+                true,
+                Some(&ov_path),
+                os,
+                arch,
+                &MockMacosVerifier { allow: true },
+                &MockWinVerifier { allow: true },
+            );
+            assert!(st.executable_path.is_none(), "unverified {os} override must fail closed");
+            assert!(st.capabilities.is_empty(), "unverified {os} override must advertise nothing");
+        }
+
+        // 5. Verified Linux directory passes, tampered Linux binary fails
+        let linux_dir = dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+        fs::create_dir_all(&linux_dir).unwrap();
+        let lbytes = b"verified-linux-worker".to_vec();
+        fs::write(linux_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME), &lbytes).unwrap();
+        let lman = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": lbytes.len(),
+                "sha256": sha256_hex(&lbytes)
+            },
+            "build": { "source": "ci", "version": "0.1.200" }
+        });
+        fs::write(
+            linux_dir.join(format!(
+                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            )),
+            serde_json::to_vec(&lman).unwrap(),
+        )
+        .unwrap();
+        let lin_ok = discover_installed_worker_state_for_target(
+            &dir,
+            true,
+            None,
+            "linux",
+            "x64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+        );
+        assert_eq!(
+            lin_ok.executable_path,
+            Some(linux_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME))
+        );
+        assert!(lin_ok
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
+
+        fs::write(linux_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME), b"tampered").unwrap();
+        let lin_bad = discover_installed_worker_state_for_target(
+            &dir,
+            true,
+            None,
+            "linux",
+            "x64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+        );
+        assert!(lin_bad.executable_path.is_none());
+        assert!(!lin_bad
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancellable_install_aborts_before_writing_state_dir() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("rd_cancel_inst_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let good_archive = build_macos_component_set(REMOTE_DESKTOP_MACOS_TEAM_ID);
+        let sha = sha256_hex(&good_archive);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_srv = Arc::clone(&cancelled);
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                // Flip cancellation before completing response so download/write aborts cleanly
+                cancelled_srv.store(true, Ordering::Release);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Version: 0.1.200\r\nConnection: close\r\n\r\n",
+                    good_archive.len(),
+                    sha,
+                    good_archive.len(),
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&good_archive).await;
+            }
+        });
+
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let is_cancelled = || cancelled.load(Ordering::Acquire);
+        let outcome =
+            install_or_refresh_platform_worker_cancellable(&dir, &cred, None, &is_cancelled).await;
+        assert!(!outcome.updated);
+        assert_eq!(outcome.reason, "session_revoked");
+        assert!(!dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

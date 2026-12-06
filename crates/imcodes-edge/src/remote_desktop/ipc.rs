@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
 
 pub const REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES: usize = 512 * 1024;
@@ -194,6 +194,7 @@ impl RemoteDesktopWorkerCore {
         !self.sessions.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
     }
@@ -1044,31 +1045,50 @@ pub trait WorkerLauncher: Send + Sync {
         event_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>>;
 
+    #[allow(dead_code)]
     fn runtime_capabilities(&self) -> Vec<String>;
 }
 
+pub type LaunchTrustVerifier = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+
 pub struct PlatformWorkerLauncher {
-    worker_executable: Arc<Mutex<Option<PathBuf>>>,
     #[allow(dead_code)]
     state_dir: PathBuf,
+    launch_verifier: LaunchTrustVerifier,
+    #[allow(dead_code)]
     capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    #[cfg(test)]
+    spawn_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 
 impl PlatformWorkerLauncher {
     pub fn new(
-        worker_executable: Option<PathBuf>,
         state_dir: PathBuf,
+        launch_verifier: LaunchTrustVerifier,
         capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
         Self {
-            worker_executable: Arc::new(Mutex::new(worker_executable)),
             state_dir,
+            launch_verifier,
             capabilities_provider,
+            #[cfg(test)]
+            spawn_hook: None,
         }
     }
 
-    pub async fn set_worker_executable(&self, path: Option<PathBuf>) {
-        *self.worker_executable.lock().await = path;
+    #[cfg(test)]
+    pub fn with_spawn_hook_for_test(
+        state_dir: PathBuf,
+        launch_verifier: LaunchTrustVerifier,
+        capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        spawn_hook: Arc<dyn Fn(&Path) + Send + Sync>,
+    ) -> Self {
+        Self {
+            state_dir,
+            launch_verifier,
+            capabilities_provider,
+            spawn_hook: Some(spawn_hook),
+        }
     }
 }
 
@@ -1079,14 +1099,14 @@ impl WorkerLauncher for PlatformWorkerLauncher {
         event_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>> {
         Box::pin(async move {
-            let exe = self
-                .worker_executable
-                .lock()
-                .await
-                .clone()
-                .ok_or_else(|| "remote_desktop_worker_not_installed".to_string())?;
-            if !exe.is_file() {
-                return Err("remote_desktop_worker_missing".to_string());
+            // Re-verify artifact trust on disk at launch time before ANY spawn.
+            let exe = (self.launch_verifier)()?;
+            if !exe.is_file() || crate::remote_desktop::is_symlink_path(&exe) {
+                return Err("remote_desktop_worker_trust_verification_failed".to_string());
+            }
+            #[cfg(test)]
+            if let Some(ref hook) = self.spawn_hook {
+                hook(&exe);
             }
 
             #[cfg(target_os = "windows")]
@@ -1533,6 +1553,33 @@ mod tests {
             }
             WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn platform_launcher_rechecks_trust_at_launch_and_refuses_spawn_when_unverified() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("rd_launch_trust_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_cb = Arc::clone(&spawns);
+        let launcher = PlatformWorkerLauncher::with_spawn_hook_for_test(
+            dir.clone(),
+            Arc::new(|| Err("remote_desktop_worker_trust_verification_failed".to_string())),
+            Arc::new(Vec::new),
+            Arc::new(move |_path| {
+                spawns_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let err = launcher.start_worker(1, ev_tx).await.unwrap_err();
+        assert_eq!(err, "remote_desktop_worker_trust_verification_failed");
+        assert_eq!(
+            spawns.load(Ordering::Acquire),
+            0,
+            "unverified worker must never reach spawn"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

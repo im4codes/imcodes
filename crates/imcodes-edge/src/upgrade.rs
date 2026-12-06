@@ -692,7 +692,14 @@ impl UpgradeCoordinator {
             return Err("session_revoked".to_string());
         }
 
-        if self.bridge.is_upgrade_blocked() {
+        struct NodeUpgradeCommitGuard<'a>(&'a dyn RemoteDesktopBridge);
+        impl Drop for NodeUpgradeCommitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.end_node_upgrade_commit();
+            }
+        }
+
+        if !self.bridge.try_begin_node_upgrade_commit() {
             let _ = fs::remove_dir_all(&staging_dir);
             *self.deferred_target.lock().await = Some(target_version.to_string());
             if *auth_rx.borrow() {
@@ -704,6 +711,7 @@ impl UpgradeCoordinator {
             }
             return Ok(());
         }
+        let _upgrade_commit_guard = NodeUpgradeCommitGuard(self.bridge.as_ref());
 
         let manifest = ArtifactManifest {
             schema_version: 1,
@@ -1087,6 +1095,104 @@ mod tests {
             .await
             .expect("wait_idle should finish after idle transition")
             .expect("wait_idle task panicked");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn execute_upgrade_defers_atomically_when_bridge_rejects_commit_reservation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct LateFenceBridge {
+            blocked: AtomicBool,
+            commit_attempts: AtomicUsize,
+        }
+        impl RemoteDesktopBridge for LateFenceBridge {
+            fn is_upgrade_blocked(&self) -> bool {
+                false
+            }
+            fn try_begin_node_upgrade_commit(&self) -> bool {
+                self.commit_attempts.fetch_add(1, Ordering::AcqRel);
+                !self.blocked.load(Ordering::Acquire)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_upg_atomic_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("imcodes-edge");
+        fs::write(&fake_exe, b"old-exe").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"new-edge-binary-payload".to_vec();
+        let sha = sha256_hex(&payload);
+        let expected_name = expected_edge_artifact(runtime_os(), runtime_arch()).unwrap().0;
+        let bridge = Arc::new(LateFenceBridge {
+            blocked: AtomicBool::new(true),
+            commit_attempts: AtomicUsize::new(0),
+        });
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Abi-Profile: edge\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Filename: {}\r\nX-IMCodes-Node-Artifact-Version: 9.9.9\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    sha,
+                    payload.len(),
+                    expected_name
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+            }
+        });
+
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(fake_exe.clone()),
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_atom".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let coord = UpgradeCoordinator::new(cfg, Arc::new(Mutex::new(cred)), bridge.clone());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
+                out_tx,
+                shutdown_tx,
+                auth_rx,
+            )
+            .await;
+
+        let msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg["type"], "daemon.upgrade_blocked");
+        assert_eq!(msg["reason"], "session_busy");
+        assert_eq!(bridge.commit_attempts.load(Ordering::Acquire), 1);
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(fs::read(&fake_exe).unwrap(), b"old-exe");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -90,7 +90,7 @@ pub async fn handle_inbound_text_frame(
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
             pf_manager.close_all("auth_revoked").await;
-            bridge.on_disconnected();
+            bridge.on_auth_revoked();
             return InboundDecision::Reconnect;
         }
         if ack_srv != Some(cred_snapshot.server_id.as_str()) {
@@ -99,7 +99,7 @@ pub async fn handle_inbound_text_frame(
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
             pf_manager.close_all("auth_revoked").await;
-            bridge.on_disconnected();
+            bridge.on_auth_revoked();
             return InboundDecision::Reconnect;
         }
         let valid_node = match ack_node {
@@ -472,7 +472,11 @@ pub async fn run_ws_loop(
                 }
 
                 let _ = auth_tx.send(false);
-                bridge.on_disconnected();
+                if permanent_close.is_some() {
+                    bridge.on_auth_revoked();
+                } else {
+                    bridge.on_disconnected();
+                }
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("ws_disconnected").await;
                 if let Some(exit) = permanent_close {

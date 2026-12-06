@@ -77,6 +77,7 @@ pub const REMOTE_DESKTOP_WORKER_CRASH_TYPE: &str = "remote_desktop.worker_crash"
 #[allow(dead_code)]
 pub const REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER: &str = "stopped_by_controller";
 pub const REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE: &str = "capability_unavailable";
+pub const REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED: &str = "authority_revoked";
 pub const REMOTE_DESKTOP_TERMINAL_WORKER_FAILED: &str = "worker_failed";
 pub const REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR: &str = "protocol_error";
 pub const REMOTE_DESKTOP_TERMINAL_BROWSER_DISCONNECTED: &str = "browser_disconnected";
