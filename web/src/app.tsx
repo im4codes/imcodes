@@ -4208,8 +4208,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) ?? navigableCached[0]!.name;
   });
 
-  // Sync URL hash with current server + session so each tab has its own URL
+  // Sync URL hash with current server + session so each tab has its own URL.
+  // Never overwrite the browser hash with the outgoing selection while an
+  // async owned/external server switch is in flight (or a stale delayed effect
+  // flush could clobber the pending route and cancel the in-flight switch).
   useEffect(() => {
+    if (externalRouteInFlightKeyRef.current !== null || ownedSwitchInFlightRef.current !== null) {
+      return;
+    }
     writeSafeHashState(selectedServerId, activeSession, selectedSharedEntryId);
   }, [activeSession, selectedServerId, selectedSharedEntryId, writeSafeHashState]);
 
@@ -6569,14 +6575,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!isIncogPreferred && !remembered && preferred === initialHashStateRef.current.sessionName) {
       writeServerSession(serverId, preferred);
     }
+    const canSyncHash = externalRouteInFlightKeyRef.current === null && ownedSwitchInFlightRef.current === null;
     if (isIncogPreferred) {
       if (initialHashStateRef.current.serverId !== serverId || initialHashStateRef.current.sessionName !== null) {
         initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: null };
-        writeSafeHashState(serverId, null);
+        if (canSyncHash) writeSafeHashState(serverId, null);
       }
     } else if (preferred !== initialHashStateRef.current.sessionName) {
       initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: preferred };
-      writeSafeHashState(serverId, preferred);
+      if (canSyncHash) writeSafeHashState(serverId, preferred);
     }
     return preferred;
   };
@@ -12048,6 +12055,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cancelDowngradedFallbackRecovery();
         const switchingServers = ownedServer.id !== selectedServerIdRef.current;
         const commitExternalOwnedRoute = (prefetchedSessions?: SessionInfo[]) => {
+          if (externalRouteInFlightKeyRef.current === routeKey) {
+            externalRouteInFlightKeyRef.current = null;
+          }
           if (switchingServers) {
             flushPendingTimelineSnapshotWrites();
             prewarmServerTimeline(ownedServer.id);
