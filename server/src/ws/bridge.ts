@@ -8603,25 +8603,32 @@ export class WsBridge {
           }
           let stampedMsg = capturedMsg;
           let stampedRaw = capturedRaw;
-          const expectedGen = this.daemonConnectionGeneration();
-          const canMintTurnAuthority = this.isDaemonConnected() && this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1);
-          if (canMintTurnAuthority && targetSession && this.db && this.directFileTransferTicketSigningKey && userId) {
-            const token = isOwnerTurnCommand
-              ? await issueOwnerMachineAuthorityForSession(this.db, {
-                  actorUserId: userId,
-                  sourceServerId: this.serverId,
-                  sessionName: targetSession,
-                  projectName: this.activeMainSessions.get(targetSession)?.project,
-                  actionId: commandId || `${browserMessageType === ASK_ANSWER_COMMAND ? 'owner-ask' : 'owner-send'}-${randomHex(8)}`,
-                  signingKey: this.directFileTransferTicketSigningKey,
-                })
-              : await this.ownerInputMachineAuthority(ws, userId, targetSession);
-            if (token) {
-              if (!this.isDaemonConnected() || this.daemonConnectionGeneration() !== expectedGen) {
-                revokeTurnAuthorityGrantByToken(this.serverId, token);
+          if (targetSession && this.db && this.directFileTransferTicketSigningKey && userId) {
+            const actionId = commandId || `${browserMessageType === ASK_ANSWER_COMMAND ? 'owner-ask' : 'owner-send'}-${randomHex(8)}`;
+            const maxAttempts = !isTrackedAckTurn && isOwnerTurnCommand ? 2 : 1;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              const expectedWs = this.daemonWs;
+              const expectedGen = this.daemonConnectionGeneration();
+              if (!expectedWs || !this.isDaemonConnected()) break;
+              const token = isOwnerTurnCommand
+                ? await this.mintOwnerTurnAuthority(userId, targetSession, actionId, { ws: expectedWs, generation: expectedGen })
+                : await this.ownerInputMachineAuthority(ws, userId, targetSession);
+              if (token) {
+                if (!this.isDaemonConnected() || this.daemonWs !== expectedWs || this.daemonConnectionGeneration() !== expectedGen) {
+                  revokeTurnAuthorityGrantByToken(this.serverId, token);
+                } else {
+                  stampedMsg = { ...capturedMsg, [OWNER_MACHINE_AUTHORITY_FIELD]: token };
+                  stampedRaw = JSON.stringify(stampedMsg);
+                  break;
+                }
+              } else if (
+                !this.isDaemonConnected()
+                || this.daemonWs !== expectedWs
+                || this.daemonConnectionGeneration() !== expectedGen
+              ) {
+                continue;
               } else {
-                stampedMsg = { ...capturedMsg, [OWNER_MACHINE_AUTHORITY_FIELD]: token };
-                stampedRaw = JSON.stringify(stampedMsg);
+                break;
               }
             }
           }
@@ -9025,16 +9032,70 @@ export class WsBridge {
     const signingKey = this.directFileTransferTicketSigningKey;
     if (!signingKey || !this.db) return null;
     if (!this.isDaemonConnected() || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) return null;
+    const expectedWs = this.daemonWs;
     const expectedGen = this.daemonConnectionGeneration();
-    const token = await issueSharedMachineAuthorityForSession(this.db, {
-      actorUserId: actor.actorUserId,
-      sourceServerId: this.serverId,
-      sessionName,
-      shareTarget: actor.snapshot.target,
-      actionId: actor.actionId,
-      signingKey,
-    });
-    if (token && (!this.isDaemonConnected() || this.daemonConnectionGeneration() !== expectedGen)) {
+    const isSameLiveConnection = (): boolean => (
+      this.isDaemonConnected()
+      && this.daemonWs === expectedWs
+      && this.daemonConnectionGeneration() === expectedGen
+    );
+    let token: string | null = null;
+    try {
+      token = await issueSharedMachineAuthorityForSession(this.db, {
+        actorUserId: actor.actorUserId,
+        sourceServerId: this.serverId,
+        sessionName,
+        shareTarget: actor.snapshot.target,
+        actionId: actor.actionId,
+        signingKey,
+        shouldCommit: isSameLiveConnection,
+      });
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to mint share machine authority');
+      return null;
+    }
+    if (token && !isSameLiveConnection()) {
+      revokeTurnAuthorityGrantByToken(this.serverId, token);
+      return null;
+    }
+    return token;
+  }
+
+  private async mintOwnerTurnAuthority(
+    userId: string,
+    sessionName: string,
+    actionId: string,
+    expectedConnection?: { ws: WebSocket; generation: number } | null,
+  ): Promise<string | null> {
+    if (!this.db || !this.directFileTransferTicketSigningKey || !sessionName || !userId) return null;
+    if (!this.isDaemonConnected() || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) return null;
+    const bound = expectedConnection ?? (
+      this.daemonWs
+        ? { ws: this.daemonWs, generation: this.daemonGeneration }
+        : null
+    );
+    if (!bound || this.daemonWs !== bound.ws || this.daemonGeneration !== bound.generation) return null;
+    const isSameBoundConnection = (): boolean => (
+      this.isDaemonConnected()
+      && this.daemonWs === bound.ws
+      && this.daemonConnectionGeneration() === bound.generation
+    );
+    let token: string | null = null;
+    try {
+      token = await issueOwnerMachineAuthorityForSession(this.db, {
+        actorUserId: userId,
+        sourceServerId: this.serverId,
+        sessionName,
+        projectName: this.activeMainSessions.get(sessionName)?.project,
+        actionId,
+        signingKey: this.directFileTransferTicketSigningKey,
+        shouldCommit: isSameBoundConnection,
+      });
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to mint owner machine authority');
+      return null;
+    }
+    if (token && !isSameBoundConnection()) {
       revokeTurnAuthorityGrantByToken(this.serverId, token);
       return null;
     }
@@ -9117,7 +9178,13 @@ export class WsBridge {
     if (inFlight) return inFlight;
     const db = this.db;
     const signingKey = this.directFileTransferTicketSigningKey;
+    const expectedWs = this.daemonWs;
     const expectedGen = this.daemonConnectionGeneration();
+    const isSameInputConnection = (): boolean => (
+      this.isDaemonConnected()
+      && this.daemonWs === expectedWs
+      && this.daemonConnectionGeneration() === expectedGen
+    );
     const run = issueOwnerMachineAuthorityForSession(db, {
       actorUserId: userId,
       sourceServerId: this.serverId,
@@ -9125,10 +9192,11 @@ export class WsBridge {
       actionId: `owner-input-${randomHex(8)}`,
       signingKey,
       now,
+      shouldCommit: isSameInputConnection,
     })
       .catch(() => null)
       .then((token) => {
-        if (token && (!this.isDaemonConnected() || this.daemonConnectionGeneration() !== expectedGen)) {
+        if (token && !isSameInputConnection()) {
           revokeTurnAuthorityGrantByToken(this.serverId, token);
           return null;
         }
@@ -13174,7 +13242,7 @@ export class WsBridge {
       return;
     }
 
-    if (this.isDaemonConnected()) {
+    if (this.isDaemonConnected() && this.daemonWs) {
       const entry: InflightCommand = {
         commandId,
         sessionName,
@@ -13187,7 +13255,8 @@ export class WsBridge {
         share: this.inflightShareMetadata(ws),
       };
       this.inflightCommands.set(commandId, entry);
-      void this.dispatchInflightToDaemon(entry, false);
+      const expectedConnection = { ws: this.daemonWs, generation: this.daemonGeneration };
+      void this.dispatchInflightToDaemon(entry, false, expectedConnection);
       this.startAckHousekeepingIfNeeded();
       return;
     }
@@ -13255,35 +13324,84 @@ export class WsBridge {
     }
   }
 
+  private settleAbortedInflightDispatch(entry: InflightCommand): void {
+    const active = this.inflightCommands.get(entry.commandId);
+    if (active !== entry || entry.state === 'acked') return;
+    if (this.isDaemonConnected()) {
+      return;
+    }
+    if (this.graceTimer || this.daemonWs) {
+      if (entry.timeoutTimer) {
+        clearTimeout(entry.timeoutTimer);
+        entry.timeoutTimer = null;
+      }
+      entry.state = 'buffered';
+      return;
+    }
+    this.emitInflightFailure(entry, entry.share ? SHARE_REASONS.TARGET_UNAVAILABLE : ACK_FAILURE_DAEMON_OFFLINE);
+    this.removeInflight(entry.commandId);
+  }
+
   private async dispatchInflightToDaemon(
     entry: InflightCommand,
     markBridgeRetry: boolean,
     expectedConnection?: { ws: WebSocket; generation: number },
   ): Promise<void> {
-    if (
-      expectedConnection
-      && (
-        this.daemonWs !== expectedConnection.ws
-        || this.daemonGeneration !== expectedConnection.generation
-      )
-    ) return;
-    if (!await this.revalidateInflightShareCommand(entry)) return;
-    // Share revalidation can await DB/coverage work. If auth was replaced while
-    // it was pending, leave the entry for the new generation's replay rather
-    // than sending it through the replacement socket from a stale auth flow.
-    if (
-      expectedConnection
-      && (
-        this.daemonWs !== expectedConnection.ws
-        || this.daemonGeneration !== expectedConnection.generation
-      )
-    ) return;
+    const boundConnection = expectedConnection ?? (
+      this.daemonWs
+        ? { ws: this.daemonWs, generation: this.daemonGeneration }
+        : null
+    );
+    const isBoundConnectionAlive = (): boolean => (
+      boundConnection !== null
+      && this.isDaemonConnected()
+      && this.daemonWs === boundConnection.ws
+      && this.daemonGeneration === boundConnection.generation
+    );
+    if (!isBoundConnectionAlive()) {
+      this.settleAbortedInflightDispatch(entry);
+      return;
+    }
+    let shareStillValid = false;
+    try {
+      shareStillValid = await this.revalidateInflightShareCommand(entry);
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, commandId: entry.commandId, sessionName: entry.sessionName }, 'revalidateInflightShareCommand failed');
+      if (!isBoundConnectionAlive()) {
+        this.settleAbortedInflightDispatch(entry);
+        return;
+      }
+      this.emitInflightFailure(entry, SHARE_REASONS.TARGET_UNAVAILABLE);
+      this.removeInflight(entry.commandId);
+      return;
+    }
+    if (!shareStillValid) return;
+    // Share revalidation can await DB/coverage work. If auth was replaced or dropped
+    // while it was pending, leave the entry for the new generation's replay rather
+    // than sending it through a stale or replacement socket.
+    if (!isBoundConnectionAlive()) {
+      this.settleAbortedInflightDispatch(entry);
+      return;
+    }
     let effectiveRawPayload = entry.rawPayload;
     const isRetryDispatch = markBridgeRetry || entry.dispatchAttempts > 0;
     const inflightType = this.rawPayloadType(effectiveRawPayload);
     if (this.isTurnAuthorityCommandType(inflightType)) {
+      let parsed: Record<string, unknown> | null = null;
       try {
-        const parsed = JSON.parse(effectiveRawPayload) as Record<string, unknown>;
+        const candidate = JSON.parse(effectiveRawPayload) as unknown;
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON payload fallback
+      }
+      if (!parsed && entry.share) {
+        this.emitInflightFailure(entry, SHARE_REASONS.TARGET_UNAVAILABLE);
+        this.removeInflight(entry.commandId);
+        return;
+      }
+      if (parsed) {
         if (entry.share) {
           const actor = parsed.sharedActor as SharedActorEnvelope | undefined;
           const existingToken = typeof parsed[SHARED_MACHINE_AUTHORITY_FIELD] === 'string'
@@ -13298,15 +13416,16 @@ export class WsBridge {
               entry.rawPayload = effectiveRawPayload;
             }
           } else if (!existingToken || !isTurnAuthorityGrantActive(existingToken, shareClockNow())) {
-            const minted = actor ? await this.issueShareMachineAuthority(actor, entry.sessionName) : null;
-            if (
-              expectedConnection
-              && (
-                this.daemonWs !== expectedConnection.ws
-                || this.daemonGeneration !== expectedConnection.generation
-              )
-            ) {
+            let minted: string | null = null;
+            try {
+              minted = actor ? await this.issueShareMachineAuthority(actor, entry.sessionName) : null;
+            } catch (err) {
+              logger.warn({ err, serverId: this.serverId, commandId: entry.commandId, sessionName: entry.sessionName }, 'issueShareMachineAuthority threw during inflight dispatch');
+              minted = null;
+            }
+            if (!isBoundConnectionAlive()) {
               if (minted) revokeTurnAuthorityGrantByToken(this.serverId, minted);
+              this.settleAbortedInflightDispatch(entry);
               return;
             }
             if (!minted) {
@@ -13327,30 +13446,18 @@ export class WsBridge {
               effectiveRawPayload = JSON.stringify(withoutOwnerToken);
               entry.rawPayload = effectiveRawPayload;
             }
-          } else if (
-            this.isDaemonConnected()
-            && this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)
-            && this.db
-            && this.directFileTransferTicketSigningKey
-          ) {
+          } else if (!existingOwnerToken || !isTurnAuthorityGrantActive(existingOwnerToken, shareClockNow())) {
             const ownerUserId = this.daemonOwnerUserId;
-            if ((!existingOwnerToken || !isTurnAuthorityGrantActive(existingOwnerToken, shareClockNow())) && ownerUserId) {
-              const mintedOwner = await issueOwnerMachineAuthorityForSession(this.db, {
-                actorUserId: ownerUserId,
-                sourceServerId: this.serverId,
-                sessionName: entry.sessionName,
-                projectName: this.activeMainSessions.get(entry.sessionName)?.project,
-                actionId: entry.commandId,
-                signingKey: this.directFileTransferTicketSigningKey,
-              });
-              if (
-                expectedConnection
-                && (
-                  this.daemonWs !== expectedConnection.ws
-                  || this.daemonGeneration !== expectedConnection.generation
-                )
-              ) {
+            if (ownerUserId) {
+              const mintedOwner = await this.mintOwnerTurnAuthority(
+                ownerUserId,
+                entry.sessionName,
+                entry.commandId,
+                boundConnection,
+              );
+              if (!isBoundConnectionAlive()) {
                 if (mintedOwner) revokeTurnAuthorityGrantByToken(this.serverId, mintedOwner);
+                this.settleAbortedInflightDispatch(entry);
                 return;
               }
               if (mintedOwner) {
@@ -13360,9 +13467,11 @@ export class WsBridge {
             }
           }
         }
-      } catch {
-        // Non-JSON payload fallback
       }
+    }
+    if (!isBoundConnectionAlive()) {
+      this.settleAbortedInflightDispatch(entry);
+      return;
     }
     const rawPayload = markBridgeRetry
       ? this.withBridgeRetryMarker(effectiveRawPayload, entry.dispatchAttempts + 1)
@@ -13487,7 +13596,7 @@ export class WsBridge {
     const entry = this.inflightCommands.get(commandId);
     if (!entry) return;
     if (entry.state === 'acked') return;
-    if (this.isDaemonConnected() && entry.dispatchAttempts <= ACK_TIMEOUT_RETRY_LIMIT) {
+    if (this.isDaemonConnected() && this.daemonWs && entry.dispatchAttempts <= ACK_TIMEOUT_RETRY_LIMIT) {
       logger.warn(
         {
           serverId: this.serverId,
@@ -13498,7 +13607,8 @@ export class WsBridge {
         },
         'command.ack timeout — retrying reliable session command',
       );
-      void this.dispatchInflightToDaemon(entry, true);
+      const expectedConnection = { ws: this.daemonWs, generation: this.daemonGeneration };
+      void this.dispatchInflightToDaemon(entry, true, expectedConnection);
       return;
     }
     if (!this.isDaemonConnected() && this.graceTimer) {

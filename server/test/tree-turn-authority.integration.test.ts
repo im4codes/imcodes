@@ -1419,12 +1419,12 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       const newerFrame = await waitForDaemonAsk(daemonWs1, (m) => m.commandId === 'cmd-after-ask-turn');
       const tokNew = String(newerFrame[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
       expect(tokNew.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
-      expect(tokNew).not.toBe(partTok1);
+      expect(tokNew !== partTok1).toBe(true);
       daemonWs1.sent.length = 0;
       (bridge as unknown as { onAckTimeout(commandId: string): void }).onAckTimeout('cmd-ask-part-live');
       const retryAsk = await waitForDaemonAsk(daemonWs1, (m) => m.commandId === 'cmd-ask-part-live' && m.__bridgeRetry === true);
-      expect(retryAsk[SHARED_MACHINE_AUTHORITY_FIELD]).toBeUndefined();
-      expect(retryAsk[OWNER_MACHINE_AUTHORITY_FIELD]).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(retryAsk, SHARED_MACHINE_AUTHORITY_FIELD)).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(retryAsk, OWNER_MACHINE_AUTHORITY_FIELD)).toBe(false);
       await expect(resolveSharedMachineAuthority(db, {
         token: tokNew,
         authenticatedSourceServerId: M_SHARED,
@@ -1527,6 +1527,177 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       partSrvWs.close();
       daemonWs1.close();
       daemonWs2?.close();
+      await db.execute(`DELETE FROM server_shares WHERE id = $1`, [srvShareId]);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  });
+
+  it('fails closed on buffered share ask.answer DB errors and enforces connection/generation constraint across direct-dispatch owner remints', async () => {
+    const srvShareId = `sh-ask-err-${tag}`;
+    const serverTarget = { kind: 'server' as const, serverId: M_SHARED };
+    await createOrUpdateShare(db, {
+      id: srvShareId,
+      target: serverTarget,
+      targetUserId: PART_P1,
+      role: 'participant',
+      createdBy: OWNER_O,
+      now: Date.now(),
+    });
+    const bridge = WsBridge.get(M_SHARED);
+
+    const waitForDaemonAsk = async (
+      sock: FakeWs,
+      predicate: (m: Record<string, unknown>) => boolean,
+    ): Promise<Record<string, unknown>> => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const hit = sock.sent
+          .map((s) => JSON.parse(s) as Record<string, unknown>)
+          .find(predicate);
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('Timed out waiting for daemon ask.answer frame');
+    };
+
+    const connectDaemonWithHello = async (
+      daemonDb: Database,
+      helloEpoch: number,
+    ): Promise<FakeWs> => {
+      const sock = new FakeWs();
+      bridge.handleDaemonConnection(sock as never, daemonDb, { JWT_SIGNING_KEY: JWT_KEY } as never);
+      sock.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
+      sock.emit('message', Buffer.from(JSON.stringify({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: M_SHARED,
+        helloEpoch,
+        sentAt: Date.now(),
+        capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+      })), false);
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (bridge.isDaemonConnected() && bridge.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)) {
+          return sock;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error('Timed out waiting for daemon auth + hello capabilities');
+    };
+
+    const grantStore = (globalThis as Record<symbol, { grantsByHash: Map<string, { serverId: string; actionId: string }> } | undefined>)[
+      Symbol.for('imcodes.server.turnAuthorityGrantStore.v1')
+    ]!;
+
+    const partSrvWs = new FakeWs();
+    bridge.handleShareBrowserConnection(partSrvWs as never, PART_P1, db, {
+      ticketId: `tkt-ask-err-${tag}`,
+      target: serverTarget,
+      snapshot: {
+        target: serverTarget,
+        effectiveRole: 'participant',
+        serverParticipantAuthority: true,
+        historyCutoffAt: 0,
+        coveringShareIds: [srvShareId],
+        authorizedAt: Date.now(),
+        nextCoverageRecheckAt: null,
+      },
+    });
+
+    const raceOwnerWs = new FakeWs();
+    let d1: FakeWs | null = null;
+    let d2: FakeWs | null = null;
+    let dA: FakeWs | null = null;
+    let dB: FakeWs | null = null;
+    let dC: FakeWs | null = null;
+    try {
+      // 1. Buffered share ask.answer: isolated DB throw in issueSharedMachineAuthorityForSession MUST fail closed (TARGET_UNAVAILABLE), never forward without authority
+      d1 = await connectDaemonWithHello(db, 10);
+      d1.close();
+      await new Promise((r) => setTimeout(r, 20));
+      partSrvWs.sent.length = 0;
+      partSrvWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ1_MAIN,
+        commandId: 'cmd-ask-part-db-throw',
+        toolUseId: 'toolu_ask_db_throw',
+        answer: 'Should fail closed',
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+      const failingShareDb: Database = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
+        async queryOne(sql: string, params?: unknown[]) {
+          if (sql.includes('SELECT project_name FROM sessions WHERE server_id = $1 AND name = $2')) {
+            throw new Error('simulated session binding db outage');
+          }
+          return db.queryOne(sql, params);
+        },
+      }) as Database;
+      d2 = await connectDaemonWithHello(failingShareDb, 11);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(partSrvWs.sent.some((s) => s.includes('cmd-ask-part-db-throw') && s.includes(SHARE_REASONS.TARGET_UNAVAILABLE))).toBe(true);
+      expect(d2.sent.some((s) => s.includes('cmd-ask-part-db-throw'))).toBe(false);
+      d2.close();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 2. Direct-dispatch owner remint replacement:
+      //    enqueueOwnerCommand on dA pauses -> replaced by dB -> enqueueOwnerCommand revokes dA token and dispatches via dB ->
+      //    direct dispatchInflightToDaemon on dB pauses -> replaced by dC -> dB token is revoked & never sent, dC delivers once with 1 live grant
+      let releaseCall1!: () => void;
+      let releaseCall2!: () => void;
+      let callCount = 0;
+      const raceOwnerDb: Database = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
+        async queryOne(sql: string, params?: unknown[]) {
+          if (sql.includes('FROM servers s')) {
+            callCount += 1;
+            const currentCall = callCount;
+            if (currentCall === 1) {
+              await new Promise<void>((res) => { releaseCall1 = res; });
+            } else if (currentCall === 2) {
+              await new Promise<void>((res) => { releaseCall2 = res; });
+            }
+          }
+          return db.queryOne(sql, params);
+        },
+      }) as Database;
+
+      dA = await connectDaemonWithHello(raceOwnerDb, 12);
+      bridge.handleBrowserConnection(raceOwnerWs as never, OWNER_O, raceOwnerDb);
+      raceOwnerWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ2_MAIN,
+        commandId: 'cmd-ask-replace-race',
+        toolUseId: 'toolu_ask_replace_race',
+        answer: 'Connection swap',
+      }));
+      while (!releaseCall1) await new Promise((r) => setTimeout(r, 5));
+
+      // Replace dA with dB while first mint (enqueueOwnerCommand) is in flight
+      dB = await connectDaemonWithHello(raceOwnerDb, 13);
+      releaseCall1();
+      while (!releaseCall2) await new Promise((r) => setTimeout(r, 5));
+
+      // Replace dB with dC while direct-dispatch remint (dispatchInflightToDaemon) is in flight
+      dC = await connectDaemonWithHello(raceOwnerDb, 14);
+      releaseCall2();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const deliveredOnC = await waitForDaemonAsk(dC, (m) => m.type === ASK_ANSWER_COMMAND && m.commandId === 'cmd-ask-replace-race');
+      const deliveredTokC = String(deliveredOnC[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(deliveredTokC.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_SHARED, TOK_SHARED, deliveredTokC) })).status).toBe(200);
+      expect(dA.sent.some((s) => s.includes('cmd-ask-replace-race'))).toBe(false);
+      expect(dB.sent.some((s) => s.includes('cmd-ask-replace-race'))).toBe(false);
+      const matchingGrants = [...grantStore.grantsByHash.values()].filter(
+        (g) => g.serverId === M_SHARED && g.actionId === 'cmd-ask-replace-race',
+      );
+      expect(matchingGrants.length).toBe(1);
+    } finally {
+      raceOwnerWs.close();
+      partSrvWs.close();
+      d1?.close();
+      d2?.close();
+      dA?.close();
+      dB?.close();
+      dC?.close();
       await db.execute(`DELETE FROM server_shares WHERE id = $1`, [srvShareId]);
       await new Promise((r) => setTimeout(r, 20));
     }

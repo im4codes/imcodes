@@ -419,10 +419,13 @@ export async function issueSharedMachineAuthorityForSession(
     actionId: string;
     signingKey?: string;
     now?: number;
+    /** Optional synchronous pre-commit guard checked atomically right before replacing any live tree grant. */
+    shouldCommit?: () => boolean;
   },
 ): Promise<string | null> {
   const binding = await readSessionBinding(db, input.sourceServerId, input.sessionName);
   if (!binding || !targetCoversBinding(input.shareTarget, input.sessionName, binding)) return null;
+  if (input.shouldCommit && !input.shouldCommit()) return null;
   return mintTreeAuthorityGrant({
     serverId: input.sourceServerId,
     rootSessionName: binding.rootSessionName,
@@ -447,6 +450,8 @@ export async function issueOwnerMachineAuthorityForSession(
     actionId: string;
     signingKey?: string;
     now?: number;
+    /** Optional synchronous pre-commit guard checked atomically right before replacing any live tree grant. */
+    shouldCommit?: () => boolean;
   },
 ): Promise<string | null> {
   const now = input.now ?? Date.now();
@@ -457,6 +462,7 @@ export async function issueOwnerMachineAuthorityForSession(
   const binding = (!hasExplicitProjectName || isSubSession)
     ? await readSessionBinding(db, input.sourceServerId, input.sessionName)
     : null;
+  if (input.shouldCommit && !input.shouldCommit()) return null;
   const rootSessionName = binding?.rootSessionName ?? input.sessionName;
   const resolvedProjectName = hasExplicitProjectName
     ? input.projectName!
