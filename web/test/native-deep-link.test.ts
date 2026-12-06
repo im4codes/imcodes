@@ -13,6 +13,7 @@ import {
   persistPendingWebDeepLink,
   type CapacitorAppDeepLinkApi,
   type ExternalDeepLinkIntent,
+  type PcAppDeepLinkApi,
 } from '../src/native-deep-link.js';
 
 describe('parseExternalDeepLink', () => {
@@ -653,6 +654,122 @@ describe('installExternalDeepLinkListener', () => {
     expect(deliveries).toEqual([
       { url: 'https://custom.selfhost.dev/open?action=remote-desktop-wall', source: 'open' },
       { url: 'imcodes://open?action=cloud-doc&docId=next', source: 'open' },
+    ]);
+    cleanup();
+  });
+
+  it('rejects reserved pro-task custom-scheme host', () => {
+    expect(parseExternalDeepLink('imcodes://pro-task?id=tsk_1')).toBeNull();
+    expect(parseExternalDeepLink('imcodes:///pro-task?id=tsk_1')).toBeNull();
+  });
+
+  it('integrates Electron PC App imcodesPcDeepLink bridge for single-shot launch consume, warm subscribe, cleanup, and superseding stale launch', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    const subscribers = new Set<(rawUrl: string) => void>();
+    const unsubscribeSpy = vi.fn();
+
+    const fakeBridge: PcAppDeepLinkApi = {
+      consumeLaunchUrl: vi.fn(async () => 'imcodes://open?session=deck_pc_1&prefill=hello%20pc'),
+      subscribe: vi.fn((listener) => {
+        subscribers.add(listener);
+        return () => {
+          unsubscribeSpy();
+          subscribers.delete(listener);
+        };
+      }),
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevBridge = g.imcodesPcDeepLink;
+    const prevRoot = g.__IMCODES_PC_APP__;
+    g.imcodesPcDeepLink = fakeBridge;
+    g.__IMCODES_PC_APP__ = { deepLink: fakeBridge };
+
+    try {
+      const cleanup1 = installExternalDeepLinkListener({
+        isNative: false,
+        onRawUrl: (url, source) => deliveries.push({ url, source }),
+      });
+
+      await vi.waitFor(() => {
+        expect(deliveries).toEqual([
+          { url: 'imcodes://open?session=deck_pc_1&prefill=hello%20pc', source: 'launch' },
+        ]);
+      });
+      expect(fakeBridge.consumeLaunchUrl).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(subscribers.size).toBe(1));
+
+      // Warm events can repeat without dedupe blocking.
+      for (const listener of subscribers) {
+        listener('imcodes://open?action=remote-desktop&target=node-42');
+      }
+      expect(deliveries).toEqual([
+        { url: 'imcodes://open?session=deck_pc_1&prefill=hello%20pc', source: 'launch' },
+        { url: 'imcodes://open?action=remote-desktop&target=node-42', source: 'open' },
+      ]);
+
+      // Remount does not re-consume launch URL, only re-subscribes warm opens.
+      cleanup1();
+      expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+
+      const cleanup2 = installExternalDeepLinkListener({
+        isNative: false,
+        onRawUrl: (url, source) => deliveries.push({ url, source }),
+      });
+      expect(fakeBridge.consumeLaunchUrl).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(subscribers.size).toBe(1));
+
+      for (const listener of subscribers) {
+        listener('imcodes://open?action=cloud-doc&docId=cdoc_7');
+      }
+      expect(deliveries).toHaveLength(3);
+      expect(deliveries[2]).toEqual({
+        url: 'imcodes://open?action=cloud-doc&docId=cdoc_7',
+        source: 'open',
+      });
+      cleanup2();
+      expect(unsubscribeSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevBridge === undefined) delete g.imcodesPcDeepLink;
+      else g.imcodesPcDeepLink = prevBridge;
+      if (prevRoot === undefined) delete g.__IMCODES_PC_APP__;
+      else g.__IMCODES_PC_APP__ = prevRoot;
+    }
+  });
+
+  it('drops late PC App consumeLaunchUrl when a warm subscribe event already committed', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    const subscribers = new Set<(rawUrl: string) => void>();
+    let resolveLaunch!: (val: string | null) => void;
+    const launchPromise = new Promise<string | null>((resolve) => {
+      resolveLaunch = resolve;
+    });
+
+    const fakeBridge: PcAppDeepLinkApi = {
+      consumeLaunchUrl: vi.fn(() => launchPromise),
+      subscribe: vi.fn((listener) => {
+        subscribers.add(listener);
+        return () => subscribers.delete(listener);
+      }),
+    };
+
+    const cleanup = installExternalDeepLinkListener({
+      isNative: false,
+      loadPcAppDeepLink: () => fakeBridge,
+      onRawUrl: (url, source) => deliveries.push({ url, source }),
+    });
+
+    await vi.waitFor(() => expect(subscribers.size).toBe(1));
+    for (const listener of subscribers) {
+      listener('imcodes://open?action=task-mode');
+    }
+
+    resolveLaunch('imcodes://open?action=voice');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(deliveries).toEqual([
+      { url: 'imcodes://open?action=task-mode', source: 'open' },
     ]);
     cleanup();
   });

@@ -52,6 +52,11 @@ import {
   type PcAppClipboardController,
 } from './clipboard-ipc.js';
 import {
+  createPcAppDeepLinkController,
+  type PcAppDeepLinkController,
+  type PcAppDeepLinkSource,
+} from './deep-link.js';
+import {
   PC_APP_TCP_TUNNEL_CHANNELS,
   appendLoopbackFrameSrcToCsp,
   createPcAppTcpTunnelController,
@@ -207,6 +212,7 @@ export interface PcAppShellInstance {
   voice: ReturnType<typeof createPcAppVoiceController>;
   downloads: PcAppDownloadController;
   clipboard: PcAppClipboardController;
+  deepLink: PcAppDeepLinkController;
   auth: PcAppAuthController;
   tcpTunnel: PcAppTcpTunnelController;
   localNode: PcAppLocalNodeController;
@@ -215,6 +221,8 @@ export interface PcAppShellInstance {
   getMainWindow: () => ShellWindowLike | null;
   ensureWindow: () => Promise<ShellWindowLike>;
   focusWindow: () => Promise<ShellWindowLike | null>;
+  handleExternalDeepLink: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
+  handleExternalArgv: (argv: readonly string[], source?: PcAppDeepLinkSource) => Promise<boolean>;
   showServerPicker: () => Promise<void>;
   addAndSelectServer: (rawUrl: string, label?: string) => Promise<string>;
   selectServer: (origin: string) => Promise<string>;
@@ -237,6 +245,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let mainWindow: ShellWindowLike | null = null;
   const controller = new TrustedOriginController(store, () => mainWindow);
   let localNodeControllerRef: PcAppLocalNodeController | null = null;
+  let deepLinkControllerRef: PcAppDeepLinkController | null = null;
   const bind = new BindCoordinator({
     keptBindingStorePath: path.join(deps.userDataDir, 'kept-bindings.json'),
     ...(deps.bindDeps ?? {}),
@@ -355,6 +364,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const loadWelcomeOrLastServer = async (win: ShellWindowLike) => {
+    const pendingOrigin = deepLinkControllerRef?.peekPendingTargetOrigin() ?? null;
+    if (pendingOrigin && store.trustedOrigins().has(pendingOrigin)) {
+      await selectTrustedServer(pendingOrigin);
+      return;
+    }
     const lastOrigin = store.getLastOrigin();
     if (lastOrigin && store.trustedOrigins().has(lastOrigin)) {
       await selectTrustedServer(lastOrigin);
@@ -364,6 +378,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const showServerPicker = async () => {
+    deepLinkControllerRef?.clearPending();
     const win = await ensureWindow();
     await loadWelcomeScreen(win);
     rebuildMenu();
@@ -383,6 +398,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const handleSelectServer = async (origin: string): Promise<string> => {
+    deepLinkControllerRef?.clearPending();
     await ensureWindow();
     const selected = await selectTrustedServer(origin);
     rebuildMenu();
@@ -690,11 +706,23 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     ...(deps.localNodeDeps ?? {}),
   });
   localNodeControllerRef = localNodeController;
+  const deepLinkController = createPcAppDeepLinkController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getTrustedOrigins: () => store.trustedOrigins(),
+    getLastOrigin: () => store.getLastOrigin(),
+    getFirstSavedOrigin: () => store.list()[0]?.origin ?? null,
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    getMainWindow: () => mainWindow,
+    focusWindow: () => focusWindow(),
+    selectTrustedServer,
+  });
+  deepLinkControllerRef = deepLinkController;
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
     deps.autoUpdater?.registerIpc(deps.ipcMain, isTrustedMainWindowSender);
     clipboardController.registerIpc(deps.ipcMain);
+    deepLinkController.registerIpc(deps.ipcMain);
     authController.registerIpc(deps.ipcMain);
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
@@ -857,6 +885,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
     win.webContents.on('did-navigate', () => {
       controller.notifyDidNavigate();
+      deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       if (!controller.currentTrustedOrigin()) {
         void voice.stopListening({ abort: true });
@@ -879,6 +908,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (origin) {
         void syncLocaleFromOriginCookies(origin);
       }
+      deepLinkController.onDidFinishLoad(origin);
       localNodeController.notifyChanged();
     });
 
@@ -943,6 +973,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const dispose = async (): Promise<void> => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
+      deepLinkController.clearPending();
       allowedDownloadWebContents.clear();
       mainWindow = null;
       await Promise.allSettled([
@@ -957,6 +988,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         downloads.unregisterIpc(deps.ipcMain);
         deps.autoUpdater?.unregisterIpc(deps.ipcMain);
         clipboardController.unregisterIpc(deps.ipcMain);
+        deepLinkController.unregisterIpc(deps.ipcMain);
         authController.unregisterIpc(deps.ipcMain);
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
@@ -972,6 +1004,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     voice,
     downloads,
     clipboard: clipboardController,
+    deepLink: deepLinkController,
     auth: authController,
     tcpTunnel: tcpTunnelController,
     localNode: localNodeController,
@@ -980,8 +1013,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getMainWindow: () => mainWindow,
     ensureWindow,
     focusWindow,
+    handleExternalDeepLink: (rawUrl, source = 'open') => deepLinkController.handleExternalUrl(rawUrl, source),
+    handleExternalArgv: (argv, source = 'open') => deepLinkController.handleArgv(argv, source),
     showServerPicker,
     addAndSelectServer: async (rawUrl, label) => {
+      deepLinkController.clearPending();
       await ensureWindow();
       const saved = store.addServer(rawUrl, label);
       const origin = await controller.selectServer(saved.origin);

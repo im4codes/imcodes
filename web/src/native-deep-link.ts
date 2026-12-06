@@ -1,6 +1,7 @@
 import { buildMachineComposerReference, isValidMachineName, nfc } from '@shared/machine-reference.js';
 import { buildAliasMarker, isValidMarkerName } from '@shared/alias-types.js';
 import { formatCloudDocCitation, sanitizeCloudDocCitationId } from '@shared/cloud-docs.js';
+import { getPcAppBridge, type PcAppDeepLinkBridge } from './native-platform.js';
 
 export const DEFAULT_UNIVERSAL_LINK_HOST = 'app.im.codes';
 export const EXTERNAL_DEEP_LINK_MAX_ID_LENGTH = 256;
@@ -48,12 +49,15 @@ export interface CapacitorAppDeepLinkApi {
   ) => Promise<{ remove: () => Promise<void> | void }> | { remove: () => Promise<void> | void };
 }
 
+export type PcAppDeepLinkApi = PcAppDeepLinkBridge;
+
 export interface InstallExternalDeepLinkOptions {
   isNative: boolean;
   allowedHosts?: readonly string[];
   currentHref?: string | null;
   currentOrigin?: string | null;
   loadCapacitorApp?: () => Promise<CapacitorAppDeepLinkApi | null>;
+  loadPcAppDeepLink?: () => PcAppDeepLinkApi | null;
   onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => ExternalDeepLinkRawHandlerResult;
   onIntent?: (intent: ExternalDeepLinkIntent, sourceUrl: string) => void;
   onHandledWebHref?: () => void;
@@ -65,6 +69,7 @@ const RESERVED_NATIVE_HOSTS = new Set([
   'share-inbox',
   'pro-voice',
   'pro-session',
+  'pro-task',
 ]);
 
 const RESERVED_HTTP_PATH_PREFIXES = [
@@ -569,10 +574,32 @@ function defaultLoadCapacitorAppBox(): Promise<{ app: CapacitorAppDeepLinkApi | 
     .catch(() => ({ app: null }));
 }
 
+function defaultLoadPcAppDeepLink(): PcAppDeepLinkApi | null {
+  const bridge = getPcAppBridge()?.deepLink;
+  if (bridge && (typeof bridge.consumeLaunchUrl === 'function' || typeof bridge.subscribe === 'function')) {
+    return bridge;
+  }
+  const winBridge = (globalThis as { imcodesPcDeepLink?: PcAppDeepLinkApi }).imcodesPcDeepLink;
+  if (
+    winBridge
+    && typeof winBridge === 'object'
+    && (typeof winBridge.consumeLaunchUrl === 'function' || typeof winBridge.subscribe === 'function')
+  ) {
+    return winBridge;
+  }
+  return null;
+}
+
+interface ExternalDeepLinkRuntimeAdapter {
+  subscribe?: (onUrl: (rawUrl: unknown) => void) => Promise<{ remove: () => Promise<void> | void } | null>;
+  consumeLaunchUrl?: () => Promise<unknown>;
+}
+
 /**
- * Subscribe to Capacitor `appUrlOpen`, check cold-launch URL at most once per process,
- * and inspect initial web `/open?...` URL fallback. Raw URLs are passed to `onRawUrl`
- * (or parsed immediately if `onIntent` is provided) without throwing when native APIs fail.
+ * Subscribe to Capacitor `appUrlOpen` or Electron PC App `imcodesPcDeepLink`,
+ * check cold-launch URL at most once per process, and inspect initial web `/open?...` fallback.
+ * Raw URLs are passed to `onRawUrl` (or parsed immediately if `onIntent` is provided)
+ * without throwing when native or desktop APIs fail.
  */
 export function installExternalDeepLinkListener(options: InstallExternalDeepLinkOptions): () => void {
   let disposed = false;
@@ -598,7 +625,12 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
     return rawOutcome;
   };
 
-  const subscriber = options.isNative
+  const pcAppApi = !options.isNative
+    ? (options.loadPcAppDeepLink ? options.loadPcAppDeepLink() : defaultLoadPcAppDeepLink())
+    : null;
+  const usesExternalAdapter = options.isNative || pcAppApi !== null;
+
+  const subscriber = usesExternalAdapter
     ? { disposed: false, emit: emitRaw }
     : null;
   if (subscriber) {
@@ -612,36 +644,62 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
     }
   }
 
-  if (options.isNative) {
-    const loadAppBox = options.loadCapacitorApp
-      ? () => Promise.resolve()
-          .then(() => options.loadCapacitorApp!())
-          .then((app) => ({ app }))
-      : defaultLoadCapacitorAppBox;
-    void Promise.resolve()
-      .then(() => loadAppBox())
-      .then(async (box) => {
+  if (usesExternalAdapter) {
+    const loadAdapter = async (): Promise<ExternalDeepLinkRuntimeAdapter | null> => {
+      if (options.isNative) {
+        const box = options.loadCapacitorApp
+          ? await Promise.resolve().then(() => options.loadCapacitorApp!()).then((app) => ({ app }))
+          : await defaultLoadCapacitorAppBox();
         const App = box?.app ?? null;
-        if (disposed || !App) return;
+        if (!App) return null;
+        return {
+          subscribe: typeof App.addListener === 'function'
+            ? async (onUrl) => (await App.addListener!('appUrlOpen', (event) => onUrl(event?.url))) ?? null
+            : undefined,
+          consumeLaunchUrl: typeof App.getLaunchUrl === 'function'
+            ? async () => (await App.getLaunchUrl!())?.url
+            : undefined,
+        };
+      }
+      if (!pcAppApi) return null;
+      return {
+        subscribe: typeof pcAppApi.subscribe === 'function'
+          ? async (onUrl) => {
+              const unsubscribe = pcAppApi.subscribe!((rawUrl) => onUrl(rawUrl));
+              return typeof unsubscribe === 'function' ? { remove: unsubscribe } : null;
+            }
+          : undefined,
+        consumeLaunchUrl: typeof pcAppApi.consumeLaunchUrl === 'function'
+          ? () => pcAppApi.consumeLaunchUrl!()
+          : undefined,
+      };
+    };
 
-        // Subscribe to appUrlOpen on every mount so warm/subsequent opens always arrive.
-        if (typeof App.addListener === 'function') {
+    const handleOpenCandidate = (rawCandidate: unknown): void => {
+      if (disposed) return;
+      const rawUrl = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+      if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
+      const accepted = emitRaw(rawUrl, 'open');
+      if (!accepted) return;
+      // Only definitively trusted/accepted warm events suppress an in-flight or stashed cold-launch URL;
+      // deferred candidates (awaiting native host hydration) must not drop a valid cold launch.
+      if (accepted !== 'deferred') {
+        hasReceivedActiveExternalOpen = true;
+        if (!nativeLaunchCheckSettled) {
+          earlyAppUrlOpenUrls.add(rawUrl);
+        }
+      }
+    };
+
+    void Promise.resolve()
+      .then(() => loadAdapter())
+      .then(async (adapter) => {
+        if (disposed || !adapter) return;
+
+        // Subscribe to warm open events on every mount so subsequent opens always arrive.
+        if (adapter.subscribe) {
           try {
-            const handle = await App.addListener('appUrlOpen', (event) => {
-              if (disposed) return;
-              const rawUrl = typeof event?.url === 'string' ? event.url.trim() : '';
-              if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
-              const accepted = emitRaw(rawUrl, 'open');
-              if (!accepted) return;
-              // Only definitively trusted/accepted warm events suppress an in-flight or stashed cold-launch URL;
-              // deferred candidates (awaiting native host hydration) must not drop a valid cold launch.
-              if (accepted !== 'deferred') {
-                hasReceivedActiveExternalOpen = true;
-                if (!nativeLaunchCheckSettled) {
-                  earlyAppUrlOpenUrls.add(rawUrl);
-                }
-              }
-            });
+            const handle = await adapter.subscribe(handleOpenCandidate);
             if (disposed) {
               void Promise.resolve(handle?.remove()).catch(() => {});
               return;
@@ -664,10 +722,10 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
           return;
         }
 
-        // Read getLaunchUrl() AT MOST ONCE per process lifetime; Capacitor iOS keeps
-        // ApplicationDelegateProxy.shared.lastURL populated across warm links, so calling
-        // getLaunchUrl() again on remount or auth config changes would replay warm links.
-        if (nativeLaunchCheckStarted || typeof App.getLaunchUrl !== 'function') {
+        // Read cold launch URL AT MOST ONCE per process lifetime; Capacitor iOS keeps
+        // ApplicationDelegateProxy.shared.lastURL populated across warm links, and PC App
+        // consumes its buffered startup deep link cleanly once.
+        if (nativeLaunchCheckStarted || !adapter.consumeLaunchUrl) {
           if (!nativeLaunchCheckStarted) {
             nativeLaunchCheckStarted = true;
             nativeLaunchCheckSettled = true;
@@ -679,8 +737,8 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
         nativeLaunchCheckStarted = true;
         nativeLaunchCheckSettled = false;
         try {
-          const launch = await App.getLaunchUrl();
-          const rawUrl = typeof launch?.url === 'string' ? launch.url.trim() : '';
+          const launchCandidate = await adapter.consumeLaunchUrl();
+          const rawUrl = typeof launchCandidate === 'string' ? launchCandidate.trim() : '';
           if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
           if (hasReceivedActiveExternalOpen || earlyAppUrlOpenUrls.has(rawUrl)) return;
           if (activeNativeSubscriber && !activeNativeSubscriber.disposed) {
@@ -689,7 +747,7 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
             pendingUnconsumedLaunchUrl = rawUrl;
           }
         } catch {
-          // Keep startup non-blocking if getLaunchUrl rejects.
+          // Keep startup non-blocking if launch URL read rejects.
         } finally {
           nativeLaunchCheckSettled = true;
           earlyAppUrlOpenUrls.clear();

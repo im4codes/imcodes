@@ -17,6 +17,7 @@ import {
 } from 'electron';
 import electronUpdater from 'electron-updater';
 import { createPcAppAutoUpdater } from './auto-updater.js';
+import { registerPcAppProtocolClient } from './deep-link.js';
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
 import { createPcAppShell, type PcAppShellInstance } from './shell.js';
@@ -38,7 +39,45 @@ function resolveRuntimePreloadPath(): string | undefined {
 }
 
 export async function startPcApp(): Promise<void> {
+  const gotSingleInstanceLock = typeof app.requestSingleInstanceLock === 'function'
+    ? app.requestSingleInstanceLock()
+    : true;
+  if (!gotSingleInstanceLock) {
+    app.quit();
+    return;
+  }
+
+  let shellInstance: PcAppShellInstance | null = null;
+  const preReadyOpenUrls: string[] = [];
+  const preReadySecondInstanceArgvs: string[][] = [];
+
+  // Register open-url and second-instance before whenReady so macOS cold-launch URLs
+  // and concurrent secondary-instance launches are never dropped during startup.
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (shellInstance) {
+      void shellInstance.handleExternalDeepLink(url, 'open');
+    } else if (typeof url === 'string' && url.trim()) {
+      preReadyOpenUrls.push(url);
+    }
+  });
+
+  app.on('second-instance', (_event, argv) => {
+    if (shellInstance) {
+      void shellInstance.handleExternalArgv(argv, 'open').then((handled) => {
+        if (!handled) {
+          void shellInstance?.focusWindow();
+        }
+      });
+      return;
+    }
+    if (Array.isArray(argv) && argv.length > 0) {
+      preReadySecondInstanceArgvs.push(argv);
+    }
+  });
+
   await app.whenReady();
+  registerPcAppProtocolClient(app, Boolean(process.defaultApp), process.argv, process.execPath);
 
   const appVersion = app.getVersion();
   if (appVersion) {
@@ -50,7 +89,6 @@ export async function startPcApp(): Promise<void> {
     app.dock?.setIcon(runtimeIconPath);
   }
 
-  let shellInstance: PcAppShellInstance | null = null;
   let globalVoice: PcAppGlobalVoiceController | null = null;
   const voiceHud = createPcAppVoiceHud({
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),
@@ -235,10 +273,23 @@ export async function startPcApp(): Promise<void> {
       }
     },
   });
+  pcShell.deepLink.queueInitialFromArgv(process.argv);
+  for (const url of preReadyOpenUrls) {
+    pcShell.deepLink.queueInitialUrl(url);
+  }
+  for (const argv of preReadySecondInstanceArgvs) {
+    pcShell.deepLink.queueInitialFromArgv(argv);
+  }
+  preReadyOpenUrls.length = 0;
+  preReadySecondInstanceArgvs.length = 0;
+
   pcShell.rebuildMenu();
   globalVoice.start();
 
   await pcShell.ensureWindow();
+  if (pcShell.deepLink.peekPendingTargetOrigin() !== null) {
+    await pcShell.focusWindow();
+  }
   await pcShell.checkLaunchAgent();
   autoUpdaterController.start();
 

@@ -64,6 +64,11 @@ const LOCAL_NODE_CHANNELS = {
   changed: 'imcodes:pc-local-node:changed',
 } as const;
 
+const DEEP_LINK_CHANNELS = {
+  consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
+  openEvent: 'imcodes:pc-deep-link:open',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -210,10 +215,27 @@ if (isHttpContext) {
     },
   });
 
+  const deepLinkBridge = Object.freeze({
+    consumeLaunchUrl: () => ipcRenderer.invoke(DEEP_LINK_CHANNELS.consumeLaunchUrl),
+    subscribe: (listener: (rawUrl: string) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, rawUrl: unknown) => {
+        if (typeof rawUrl === 'string' && rawUrl.length > 0) {
+          listener(rawUrl);
+        }
+      };
+      ipcRenderer.on(DEEP_LINK_CHANNELS.openEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handler);
+      };
+    },
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
 
+  contextBridge.exposeInMainWorld('imcodesPcDeepLink', deepLinkBridge);
   contextBridge.exposeInMainWorld('__IMCODES_PC_APP__', Object.freeze({
     platform: process.platform,
     isElectron: true,
@@ -225,5 +247,6 @@ if (isHttpContext) {
     auth: authBridge,
     localTunnel: localTunnelBridge,
     localNode: localNodeBridge,
+    deepLink: deepLinkBridge,
   }));
 }

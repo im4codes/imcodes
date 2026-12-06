@@ -198,6 +198,11 @@ export interface PcAppLocalNodeBridge {
   onChanged?: (listener: (status: PcAppLocalNodeStatus) => void) => () => void;
 }
 
+export interface PcAppDeepLinkBridge {
+  consumeLaunchUrl?: () => Promise<string | null>;
+  subscribe?: (listener: (rawUrl: string) => void) => () => void;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
@@ -208,6 +213,7 @@ export interface PcAppBridge {
   auth?: PcAppAuthBridge;
   localTunnel?: PcAppLocalTunnelBridge;
   localNode?: PcAppLocalNodeBridge;
+  deepLink?: PcAppDeepLinkBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;
@@ -276,6 +282,7 @@ export function getPcAppBridge(env: NativePlatformEnvironment = readNativePlatfo
     && typeof bridge.downloads !== 'object'
     && typeof bridge.updater !== 'object'
     && typeof bridge.clipboard !== 'object'
+    && typeof bridge.deepLink !== 'object'
   ) return null;
   return bridge;
 }
