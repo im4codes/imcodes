@@ -106,6 +106,8 @@ import { mergePairIntoProject } from './git-init.js';
 import { copyTaskPairOutput, describeKeptTaskPairWorkspace, gitBranch as gitBranchOf, listTaskPairSiblingWorktrees, provisionTaskPairWorkspace, releaseTaskPairWorkspace, rehomeTaskPairWorkspace, type TaskPairWorkspaceRelease, type TaskPairWorkspaceRevisionSource } from './workspace.js';
 import { createTaskPairBranchPatchCache, type TaskPairBranchPatchCache } from '../supervision-worktree-gc.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderOwnerMachineAuthority, readSenderParticipantTurn } from '../sender-participant-turn.js';
+import { hasActiveSharedParticipantTurnInSessions, isCliControlExternalTurnBypassable } from '../cli-control-state.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from '../../../shared/shared-machine-authority.js';
 import type { McpRuntimeCaller } from '../memory-mcp-caller.js';
 import { clearTaskPairProviderError, noteTaskPairProviderError } from './provider-errors.js';
@@ -560,12 +562,24 @@ export function captureTaskPairCallerAuthority(
   }
   const participantTurn = readSenderParticipantTurn(callerSessionName);
   if (participantTurn) {
-    store.recordPrivateAuthority(project, taskId, {
-      kind: 'participant',
-      actorUserId: participantTurn.actorUserId,
-      authority: participantTurn.authority,
-    });
-    return;
+    const isNonHumanTurn = participantTurn.hasHumanParticipant === false
+      || participantTurn.pureExternalCli === true
+      || participantTurn.actorUserId === IMCODES_EXTERNAL_CLI_SENDER;
+    const anyHumanSessionActive = hasActiveSharedParticipantTurnInSessions(listSessions(), readSenderParticipantTurn);
+    const isBypassedByVerifiedCaller = options?.caller?.isParticipantTurn === false
+      && isNonHumanTurn
+      && !anyHumanSessionActive;
+    const isBypassedLocally = options?.caller?.isParticipantTurn === undefined
+      && isNonHumanTurn
+      && isCliControlExternalTurnBypassable(participantTurn, listSessions(), readSenderParticipantTurn);
+    if (!isBypassedByVerifiedCaller && !isBypassedLocally) {
+      store.recordPrivateAuthority(project, taskId, {
+        kind: 'participant',
+        actorUserId: isNonHumanTurn ? IMCODES_EXTERNAL_CLI_SENDER : participantTurn.actorUserId,
+        authority: participantTurn.authority,
+      });
+      return;
+    }
   }
   const stamped = options?.stamped;
   if (stamped) {

@@ -359,8 +359,8 @@ function isPureExternalCliTurnSummary(turn: TurnParticipantSummary | undefined):
  * either:
  * - a strictly proven pure external-CLI turn (`pureExternalCli === true`) is authorized by
  *   `cli_control_enabled` or an explicitly confirmed unshared host (`sharedHost === false`), OR
- * - a local non-human mixed turn (`hasHumanParticipant === false`) runs on a confirmed
- *   unshared host (`sharedHost === false`).
+ * - a local non-human mixed turn (`hasHumanParticipant === false`, zero real human collaborators)
+ *   runs under `cli_control_enabled` or a confirmed unshared host (`sharedHost === false`).
  */
 export function isCliControlExternalTurnBypassable(
   turn: TurnParticipantSummary | undefined,
@@ -371,10 +371,10 @@ export function isCliControlExternalTurnBypassable(
   if (!turn || turn.authority) return false;
   if (hasActiveSharedParticipantTurnInSessions(sessions, readTurn)) return false;
   const now = options?.now ?? Date.now();
-  if (isPureExternalCliTurnSummary(turn)) {
+  if (isPureExternalCliTurnSummary(turn) || turn.hasHumanParticipant === false) {
     return isDaemonCliControlEnabled(now) || isUnsharedHostCliBypassActive(now);
   }
-  return turn.hasHumanParticipant === false && isUnsharedHostCliBypassActive(now);
+  return false;
 }
 
 /**
@@ -396,10 +396,7 @@ export async function verifyCliControlExternalTurnBypassable(
   const initialEligible = Boolean(
     initialTurn
     && !initialTurn.authority
-    && (
-      isPureExternalCliTurnSummary(initialTurn)
-      || (initialTurn.hasHumanParticipant === false && sharedHostPolicy === false && !sharedHostConfirmationFailed)
-    ),
+    && (isPureExternalCliTurnSummary(initialTurn) || initialTurn.hasHumanParticipant === false),
   );
   if (
     !initialEligible

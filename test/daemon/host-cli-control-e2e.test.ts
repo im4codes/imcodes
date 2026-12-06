@@ -635,4 +635,146 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     })).toBe(false);
     expect(isUnsharedHostCliBypassActive()).toBe(false);
   });
+
+  it('allows owner + external-CLI mixed tree (hasHumanParticipant=false) when cliControlEnabled=true on sharedHost=true, while failing closed on unconfirmed/disabled or real human mix', async () => {
+    const authorityHome = mkdtempSync(join(tmpdir(), 'cli-ctrl-mixed-e2e-'));
+    cleanups.push(async () => {
+      rmSync(authorityHome, { recursive: true, force: true });
+    });
+
+    sessionsMap.set('deck_main', {
+      name: 'deck_main',
+      projectName: 'proj',
+      projectDir: '/tmp/proj',
+      state: 'running',
+      sessionInstanceId: 'inst-main',
+      runtimeEpoch: 'epoch-main',
+      hookCredential: 'cred-main',
+      contextNamespace: { scope: 'user_private', userId: 'owner-1' },
+    });
+    sessionsMap.set('deck_sub', {
+      name: 'deck_sub',
+      projectName: 'proj',
+      projectDir: '/tmp/proj',
+      parentSession: 'deck_main',
+      state: 'running',
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+      hookCredential: 'cred-sub',
+      contextNamespace: { scope: 'user_private', userId: 'owner-1' },
+    });
+
+    let verifyResult: CliControlVerifyResult = { enabled: true, sharedHost: true };
+    const { server, port } = await startHookServer(() => {}, {
+      authorityHome,
+      bindListener: listenEphemeral,
+      memoryMcpServerId: 'srv-local',
+      verifyCliControl: async () => verifyResult,
+      invokeMemoryMcpTool: async (caller, tool) => ({ status: 'ok', userId: caller.userId, tool }),
+    });
+    cleanups.unshift(async () => {
+      await closeHookServer(server).catch(() => {});
+    });
+
+    const connectSub = async () => {
+      const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
+        requestInit: {
+          headers: {
+            [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_sub',
+            [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-sub',
+            [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-sub',
+          },
+        },
+      });
+      const client = new Client({ name: 'e2e-mixed-sub', version: '1' });
+      await client.connect(transport);
+      cleanups.unshift(async () => {
+        await client.close().catch(() => {});
+      });
+      return client;
+    };
+    const subClient = await connectSub();
+
+    // 1. Owner + __imcodes_external_cli__ mixed tree on sharedHost=true with cliControlEnabled=true
+    setDaemonCliControlEnabled(true, { sharedHost: true });
+    expect(isDaemonHostShared()).toBe(true);
+    bindProcessSharedMachineActivity(
+      'deck_main',
+      { sessionInstanceId: 'inst-main', runtimeEpoch: 'epoch-main' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'tok-owner-1' },
+    );
+    bindProcessSharedMachineActivity(
+      'deck_sub',
+      { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    );
+    expect(readSenderParticipantTurn('deck_sub')).toMatchObject({
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+      hasHumanParticipant: false,
+    });
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+    }, 'deck_sub', 'cred-sub')).toEqual({
+      status: 200,
+      body: { ok: true, required: false, isParticipantScoped: false, authority: null },
+    });
+    expect(await subClient.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      arguments: { text: 'cli control mixed non-human ok' },
+    })).toMatchObject({ structuredContent: { status: 'ok', userId: 'owner-1' } });
+
+    // 2. Unconfirmed / disabled CLI control on sharedHost=true MUST fail closed
+    verifyResult = { enabled: false, sharedHost: true };
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+    }, 'deck_sub', 'cred-sub')).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+    expect(await subClient.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      arguments: { text: 'blocked when disabled on shared host' },
+    })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+
+    await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => { throw new Error('offline'); },
+    });
+    setDaemonCliControlEnabled(true, { sharedHost: true });
+    await refreshDaemonCliControlState({
+      loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+      fetchImpl: async () => new Response('err', { status: 503 }),
+    });
+    expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+    }, 'deck_sub', 'cred-sub')).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+
+    // 3. Real human collaborator combined with IMCODES_EXTERNAL_CLI_SENDER MUST fail closed even when cliControlEnabled=true & sharedHost=false
+    setDaemonCliControlEnabled(true, { sharedHost: false });
+    verifyResult = { enabled: true, sharedHost: false };
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindSdkTurnOriginsAuthority('deck_sub', [
+      { sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER } },
+      { sharedActor: { effectiveActorRole: 'participant', actorUserId: 'human-collab-1' }, sharedMachineAuthority: 'sma.human.1' },
+    ]);
+    expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+      sessionInstanceId: 'inst-sub',
+      runtimeEpoch: 'epoch-sub',
+    }, 'deck_sub', 'cred-sub')).toEqual({
+      status: 403,
+      body: { ok: false, error: 'shared_machine_authority_unavailable' },
+    });
+    expect(await subClient.callTool({
+      name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+      arguments: { text: 'blocked on real human mix' },
+    })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+  });
 });

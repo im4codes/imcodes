@@ -50,12 +50,14 @@ vi.mock('../../src/util/logger.js', () => ({
 import {
   CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
   getDaemonCliControlRuntimeStatus,
+  isCliControlExternalTurnBypassable,
   isDaemonCliControlEnabled,
   isDaemonHostShared,
   isUnsharedHostCliBypassActive,
   refreshDaemonCliControlState,
   resetDaemonCliControlState,
   setDaemonCliControlEnabled,
+  verifyCliControlExternalTurnBypassable,
 } from '../../src/daemon/cli-control-state.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { dispatchHookSend } from '../../src/daemon/send-tool.js';
@@ -400,5 +402,58 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false }, mockLink);
     expect(isDaemonHostShared()).toBe(true);
     expect(isUnsharedHostCliBypassActive()).toBe(false);
+  });
+
+  it('treats non-human external-CLI turns (hasHumanParticipant=false) as bypassable under CLI control even on shared hosts while failing closed on unconfirmed/disabled/human turns', async () => {
+    const { handleWebCommand } = await import('../../src/daemon/command-handler.js');
+    const mockLink = { trySend: () => true, isConnected: () => true } as never;
+
+    // Shared host with CLI control enabled: hasHumanParticipant=false is bypassable (both local & verified), even without pureExternalCli=true
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: true, sharedHost: true }, mockLink);
+    const mixedNonHumanTurn = {
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+      hasHumanParticipant: false,
+    };
+    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(true);
+    expect(await verifyCliControlExternalTurnBypassable(
+      mixedNonHumanTurn,
+      () => [],
+      () => null,
+      { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
+    )).toBe(true);
+
+    // Real human collaborator or missing hasHumanParticipant=false must still fail closed
+    expect(isCliControlExternalTurnBypassable({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+      hasHumanParticipant: true,
+    }, [], () => null)).toBe(false);
+    expect(await verifyCliControlExternalTurnBypassable({
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+    }, () => [], () => null, { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) })).toBe(false);
+
+    // Disabled policy on shared host must fail closed for mixed non-human turns
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: false, sharedHost: true }, mockLink);
+    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(false);
+    expect(await verifyCliControlExternalTurnBypassable(
+      mixedNonHumanTurn,
+      () => [],
+      () => null,
+      { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
+    )).toBe(false);
+
+    // Unconfirmed policy (previously enabled, refresh fails) must fail closed
+    handleWebCommand({ type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY, enabled: true, sharedHost: true }, mockLink);
+    await refreshDaemonCliControlState({ loadCreds: async () => null });
+    expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+    expect(isCliControlExternalTurnBypassable(mixedNonHumanTurn, [], () => null)).toBe(false);
+    expect(await verifyCliControlExternalTurnBypassable(
+      mixedNonHumanTurn,
+      () => [],
+      () => null,
+      { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
+    )).toBe(false);
   });
 });

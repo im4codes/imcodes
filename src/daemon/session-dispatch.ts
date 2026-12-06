@@ -230,7 +230,18 @@ export function buildServerMemberSharedActorOption(
   if (!caller.sessionName || !isValidImcodesSessionName(caller.sessionName)) return {};
   const senderTurn = readSenderParticipantTurn(caller.sessionName);
   if (senderTurn) {
-    const stamped = buildServerMemberActorEnvelope(caller, callerRecord, target, actionId, now, senderTurn.actorUserId, 'participant');
+    // Non-human external-CLI turns (including local mixed owner + __imcodes_external_cli__
+    // trees with hasHumanParticipant === false) must preserve IMCODES_EXTERNAL_CLI_SENDER
+    // rather than stamping `'participant'`, which would otherwise escalate the receiver's
+    // tree to `hasHumanParticipant: true`.
+    const actorUserId = (
+      senderTurn.pureExternalCli === true
+      || senderTurn.hasHumanParticipant === false
+      || senderTurn.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+    )
+      ? IMCODES_EXTERNAL_CLI_SENDER
+      : senderTurn.actorUserId;
+    const stamped = buildServerMemberActorEnvelope(caller, callerRecord, target, actionId, now, actorUserId, 'participant');
     return {
       sharedActor: stamped,
       ...(senderTurn.authority ? { sharedMachineAuthority: senderTurn.authority } : {}),

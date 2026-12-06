@@ -17,10 +17,12 @@ import { timelineEmitter } from '../timeline-emitter.js';
 import { getTransportRuntime } from '../../agent/session-manager.js';
 import { dispatchSessionMessage, type SessionDispatchActorOption } from '../session-dispatch.js';
 import {
+  AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
   markTreeSessionActive,
   markTreeSessionIdleIfInactive,
   readActiveTreeAuthorityForSession,
 } from '../shared-machine-authority-context.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import { createSendDispatchId, type SendMessageId } from '../../../shared/send-message-id.js';
 import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../../shared/memory-mcp-contracts.js';
 import type { SharedActorEnvelope } from '../../../shared/tab-sharing.js';
@@ -129,6 +131,29 @@ function buildTaskPairParticipantActor(
   };
 }
 
+function resolveLiveTreeActorUserId(
+  liveTree: NonNullable<ReturnType<typeof readActiveTreeAuthorityForSession>>,
+  resolved: ReturnType<ReturnType<typeof getTaskPairStore>['getPrivateAuthorityForDelivery']>,
+): string {
+  const resolvedHasRealHuman = Boolean(
+    resolved?.kind === 'participant' && resolved.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER,
+  );
+  if (resolvedHasRealHuman && resolved?.kind === 'participant') {
+    return (liveTree.actorUserId && liveTree.actorUserId !== AMBIGUOUS_TREE_PARTICIPANT_ACTOR
+      && liveTree.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER)
+      ? liveTree.actorUserId
+      : resolved.actorUserId;
+  }
+  if (
+    liveTree.hasHumanParticipant === false
+    || liveTree.pureExternalCli === true
+    || liveTree.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+  ) {
+    return IMCODES_EXTERNAL_CLI_SENDER;
+  }
+  return liveTree.actorUserId || AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
+}
+
 function resolveTaskPairDeliveryAuthority(
   target: string,
   taskId: string,
@@ -150,7 +175,7 @@ function resolveTaskPairDeliveryAuthority(
     return {
       sharedActor: buildTaskPairParticipantActor(
         target,
-        liveTree.actorUserId || (resolved?.kind === 'participant' ? resolved.actorUserId : '') || 'participant',
+        resolveLiveTreeActorUserId(liveTree, resolved),
         actionId,
         now,
       ),
@@ -158,6 +183,7 @@ function resolveTaskPairDeliveryAuthority(
     };
   }
   if (liveTree?.kind === 'participant') {
+    const actorUserId = resolveLiveTreeActorUserId(liveTree, resolved);
     if (
       resolved && (
         resolved.kind === 'owner'
@@ -165,12 +191,12 @@ function resolveTaskPairDeliveryAuthority(
       )
     ) {
       return {
-        sharedActor: buildTaskPairParticipantActor(target, liveTree.actorUserId || 'participant', actionId, now),
+        sharedActor: buildTaskPairParticipantActor(target, actorUserId, actionId, now),
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
       };
     }
     return {
-      sharedActor: buildTaskPairParticipantActor(target, liveTree.actorUserId || 'participant', actionId, now),
+      sharedActor: buildTaskPairParticipantActor(target, actorUserId, actionId, now),
       ...(liveTree.authority ? { sharedMachineAuthority: liveTree.authority } : {}),
       deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
     };

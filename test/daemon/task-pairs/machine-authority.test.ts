@@ -798,4 +798,154 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
     expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({ effectiveActorRole: 'participant', actorUserId: 'human-p1' });
   });
+
+  it('prevents task-pair delivery & captureTaskPairCallerAuthority from poisoning pairs with "participant" on non-human external-CLI turns', async () => {
+    const { bindTreeTurnAuthority, readActiveTreeAuthorityForSession } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const { setDaemonCliControlEnabled, resetDaemonCliControlState } = await import('../../../src/daemon/cli-control-state.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+
+    try {
+      const store = getTaskPairStore();
+      mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'running' }));
+      mocks.sessions.set(EXEC, sessionRecord(EXEC, 'w1', { parentSession: BRAIN, state: 'idle' }));
+      mocks.sessions.set('deck_other_target', sessionRecord('deck_other_target', 'brain', { projectName: 'other', state: 'idle' }));
+      mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+      mocks.runtimes.set(EXEC, makeMockTransportRuntime(EXEC, capturedSends));
+      mocks.runtimes.set('deck_other_target', makeMockTransportRuntime('deck_other_target', capturedSends));
+
+      // 1. Task-pair delivery during non-human mixed tree WITHOUT stored owner authority must stamp IMCODES_EXTERNAL_CLI_SENDER (not 'participant')
+      store.savePair(PROJECT, {
+        taskId: 'tsk_nonhuman_no_resolved',
+        title: 'Mixed external CLI without resolved owner',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 40,
+        updatedAt: 40,
+      });
+      bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-1' });
+      bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_nonhuman_no_resolved', 'nudge', 'Check progress');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        effectiveActorRole: 'participant',
+      });
+      expect(readActiveTreeAuthorityForSession(EXEC)).toMatchObject({ kind: 'mixed', hasHumanParticipant: false });
+
+      // 2. captureTaskPairCallerAuthority with HTTP caller.isParticipantTurn=false on mixed non-human turn must NOT poison SQLite with 'participant'
+      store.savePair(PROJECT, {
+        taskId: 'tsk_bypassed_http',
+        title: 'Bypassed HTTP create',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 41,
+        updatedAt: 41,
+      });
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_bypassed_http', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_bypassed_http')).toBeUndefined();
+
+      // 3. captureTaskPairCallerAuthority without options.caller:
+      //    - skips when cliControlEnabled=true on sharedHost=true
+      //    - records IMCODES_EXTERNAL_CLI_SENDER (NEVER 'participant') when disabled/unconfirmed on sharedHost=true
+      store.savePair(PROJECT, {
+        taskId: 'tsk_cli_enabled_internal',
+        title: 'CLI control enabled internal call',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 42,
+        updatedAt: 42,
+      });
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_enabled_internal', EXEC);
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_enabled_internal')).toBeUndefined();
+
+      store.savePair(PROJECT, {
+        taskId: 'tsk_cli_disabled_internal',
+        title: 'CLI control disabled fail closed',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 43,
+        updatedAt: 43,
+      });
+      resetDaemonCliControlState();
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_disabled_internal', EXEC);
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_disabled_internal')).toMatchObject({
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // 4. Real human collaborator MUST fail closed even if caller passes isParticipantTurn=false!
+      store.savePair(PROJECT, {
+        taskId: 'tsk_human_lock',
+        title: 'Human collaborator fail closed',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 44,
+        updatedAt: 44,
+      });
+      bindTreeTurnAuthority(BRAIN, {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'human-p1',
+        authority: 'sma.human.p1',
+      });
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_human_lock', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_human_lock')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-p1',
+      });
+    } finally {
+      resetDaemonCliControlState();
+    }
+  });
 });
