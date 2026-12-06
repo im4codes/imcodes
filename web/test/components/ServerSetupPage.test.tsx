@@ -313,4 +313,45 @@ describe('ServerSetupPage locale-default servers', () => {
     await Promise.resolve();
     expect(onConnect).not.toHaveBeenCalledWith('https://blocked-second.example.com');
   });
+
+  it('does not resurrect a locally removed server when an older in-flight native cloud snapshot resolves afterward', async () => {
+    let resolveSynced!: (v: { urls: string[] }) => void;
+    const syncCustomServers = vi.fn(async () => undefined);
+    stubNativeCapacitor({
+      ImcodesPro: {
+        getSyncedCustomServers: vi.fn(
+          () =>
+            new Promise<{ urls: string[] }>((r) => {
+              resolveSynced = r;
+            }),
+        ),
+        syncCustomServers,
+      },
+    });
+
+    await addServerToList('https://removed-a.example.com');
+    render(<ServerSetupPage onConnect={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByText('https://removed-a.example.com')).toBeTruthy());
+    await waitFor(() => expect(resolveSynced).toBeTypeOf('function'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('https://removed-a.example.com')).toBeNull();
+      expect(syncCustomServers).toHaveBeenCalledTimes(1);
+    });
+    expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: [] });
+
+    // Resolve the stale in-flight cloud snapshot that still includes the removed URL.
+    resolveSynced({ urls: ['https://removed-a.example.com'] });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(screen.queryByText('https://removed-a.example.com')).toBeNull();
+    const { getServerList } = await import('../../src/native.js');
+    expect(await getServerList('zh-CN')).not.toContain('https://removed-a.example.com');
+    for (const [arg] of syncCustomServers.mock.calls as Array<[{ urls: string[] }]>) {
+      expect(arg.urls).not.toContain('https://removed-a.example.com');
+    }
+  });
 });

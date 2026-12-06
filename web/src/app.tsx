@@ -2083,11 +2083,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }
   const [pendingProVoice, setPendingProVoice] = useState<PendingProVoiceIntent | null>(null);
   const pendingProVoiceRef = useRef<PendingProVoiceIntent | null>(pendingProVoice);
-  pendingProVoiceRef.current = pendingProVoice;
   const proVoiceNonceRef = useRef(0);
-  const consumePendingProVoice = useCallback((nonce: number) => {
-    setPendingProVoice((prev) => (prev?.nonce === nonce ? null : prev));
+  const updatePendingProVoice = useCallback((
+    next:
+      | PendingProVoiceIntent
+      | null
+      | ((prev: PendingProVoiceIntent | null) => PendingProVoiceIntent | null),
+  ) => {
+    if (typeof next === 'function') {
+      setPendingProVoice((prev) => {
+        const resolved = next(prev);
+        pendingProVoiceRef.current = resolved;
+        return resolved;
+      });
+      return;
+    }
+    pendingProVoiceRef.current = next;
+    setPendingProVoice(next);
   }, []);
+  const consumePendingProVoice = useCallback((nonce: number) => {
+    updatePendingProVoice((prev) => (prev?.nonce === nonce ? null : prev));
+  }, [updatePendingProVoice]);
   const navigateToTargetServerAndSessionRef = useRef<
     (targetServerId?: string | null, targetSession?: string | null) => void
   >(() => {});
@@ -2095,10 +2111,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!pendingProVoice) return;
     const timer = setTimeout(() => {
-      setPendingProVoice((prev) => (prev?.nonce === pendingProVoice.nonce ? null : prev));
+      updatePendingProVoice((prev) => (prev?.nonce === pendingProVoice.nonce ? null : prev));
     }, 8000);
     return () => clearTimeout(timer);
-  }, [pendingProVoice]);
+  }, [pendingProVoice, updatePendingProVoice]);
 
   useEffect(() => {
     return subscribeNativeProEvents((event) => {
@@ -2109,6 +2125,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
           ? event.payload.sessionName.trim()
           : null;
+        updatePendingProVoice(null);
         if (targetServerId || targetSession) {
           navigateToTargetServerAndSessionRef.current(targetServerId, targetSession);
         }
@@ -2122,7 +2139,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ? event.payload.sessionName.trim()
           : null;
         const nextNonce = ++proVoiceNonceRef.current;
-        setPendingProVoice({
+        updatePendingProVoice({
           serverId: targetServerId ?? selectedServerIdRef.current ?? null,
           sessionName: targetSession,
           nonce: nextNonce,
@@ -10810,9 +10827,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!options?.preserveDashboardTabCandidate) {
       pendingDashboardTabCandidateRef.current = null;
     }
-    if (pendingProVoiceRef.current?.serverId && pendingProVoiceRef.current.serverId !== serverId) {
-      setPendingProVoice(null);
-    }
+    updatePendingProVoice((prev) => (prev?.serverId && prev.serverId !== serverId ? null : prev));
     const hadPendingSharedNavigation = Boolean(
       sharedOpenAbortRef.current
       || sharedOpenIntentRef.current

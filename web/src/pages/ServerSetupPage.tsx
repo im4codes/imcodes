@@ -36,30 +36,82 @@ export function ServerSetupPage({ onConnect }: Props) {
   serversRef.current = servers;
   const baseListLoadedRef = useRef(false);
   const addRequestGenRef = useRef(0);
+  const listMutationGenRef = useRef(0);
+  const removedUrlsInSessionRef = useRef<Set<string>>(new Set());
+  const outboundSyncChainRef = useRef<Promise<void>>(Promise.resolve());
   const addPanelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const scheduleNativeCustomServersSync = (locale: string | undefined, expectedGen: number) => {
+    if (!hasNativeProPlugin()) return;
+    outboundSyncChainRef.current = outboundSyncChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (listMutationGenRef.current !== expectedGen) return;
+        const updatedList = await getServerList(locale);
+        if (listMutationGenRef.current !== expectedGen) return;
+        await syncCustomServersToNativePro(
+          updatedList.filter(
+            (u) => !isDefaultServerUrl(u, locale) && !removedUrlsInSessionRef.current.has(u),
+          ),
+        );
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
     let cancelled = false;
     baseListLoadedRef.current = false;
+    const mountListGen = listMutationGenRef.current;
     getServerList(activeLocale).then((list) => {
       if (cancelled) return;
       baseListLoadedRef.current = true;
-      setServers(list);
+      const visibleBase = list.filter((u) => !removedUrlsInSessionRef.current.has(u));
+      setServers((prev) => {
+        if (listMutationGenRef.current === mountListGen) return visibleBase;
+        const merged = [...visibleBase];
+        for (const u of prev) {
+          if (!removedUrlsInSessionRef.current.has(u) && !merged.includes(u)) merged.push(u);
+        }
+        return merged;
+      });
       if (!hasNativeProPlugin()) return;
       void readSyncedCustomServersFromNativePro().then(async (synced) => {
-        if (cancelled || synced.length === 0) return;
-        const extraSynced = synced.filter((url) => isValidServerUrl(url) && !serversRef.current.includes(url));
+        if (cancelled || synced.length === 0 || listMutationGenRef.current !== mountListGen) return;
+        const extraSynced = synced.filter(
+          (url) =>
+            isValidServerUrl(url)
+            && !serversRef.current.includes(url)
+            && !removedUrlsInSessionRef.current.has(url),
+        );
         if (extraSynced.length === 0) return;
+        const persistedNow: string[] = [];
         for (const url of extraSynced) {
-          if (cancelled) return;
+          if (cancelled || listMutationGenRef.current !== mountListGen || removedUrlsInSessionRef.current.has(url)) {
+            break;
+          }
           await addServerToList(url);
+          persistedNow.push(url);
+          if (cancelled || listMutationGenRef.current !== mountListGen || removedUrlsInSessionRef.current.has(url)) {
+            if (removedUrlsInSessionRef.current.has(url)) {
+              await removeServerFromList(url).catch(() => {});
+            }
+            for (const addedUrl of persistedNow) {
+              if (removedUrlsInSessionRef.current.has(addedUrl)) {
+                await removeServerFromList(addedUrl).catch(() => {});
+              }
+            }
+            scheduleNativeCustomServersSync(activeLocale, listMutationGenRef.current);
+            return;
+          }
         }
-        if (cancelled) return;
+        if (cancelled || listMutationGenRef.current !== mountListGen) return;
         setServers((prev) => {
-          const next = [...prev];
+          const next = prev.filter((u) => !removedUrlsInSessionRef.current.has(u));
           for (const url of extraSynced) {
-            if (!next.includes(url)) next.push(url);
+            if (!removedUrlsInSessionRef.current.has(url) && !next.includes(url)) {
+              next.push(url);
+            }
           }
           return next;
         });
@@ -100,12 +152,11 @@ export function ServerSetupPage({ onConnect }: Props) {
         const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(8000) });
         if (!res.ok) throw new Error('not_ok');
       }
+      const normalized = url.trim().replace(/\/+$/, '');
+      removedUrlsInSessionRef.current.delete(normalized);
+      const mutationGen = ++listMutationGenRef.current;
       await addServerToList(url);
-      if (hasNativeProPlugin()) {
-        void getServerList(activeLocale).then((updatedList) => (
-          syncCustomServersToNativePro(updatedList.filter((u) => !isDefaultServerUrl(u, activeLocale)))
-        )).catch(() => {});
-      }
+      scheduleNativeCustomServersSync(activeLocale, mutationGen);
       await setServerUrl(url);
       await onConnect(url);
     } catch {
@@ -172,13 +223,12 @@ export function ServerSetupPage({ onConnect }: Props) {
 
   const handleRemove = async (url: string, e: MouseEvent) => {
     e.stopPropagation();
+    const normalized = url.trim().replace(/\/+$/, '');
+    removedUrlsInSessionRef.current.add(normalized);
+    const mutationGen = ++listMutationGenRef.current;
     await removeServerFromList(url);
     setServers((prev) => prev.filter((u) => u !== url));
-    if (hasNativeProPlugin()) {
-      void getServerList(activeLocale).then((updatedList) => (
-        syncCustomServersToNativePro(updatedList.filter((u) => !isDefaultServerUrl(u, activeLocale)))
-      )).catch(() => {});
-    }
+    scheduleNativeCustomServersSync(activeLocale, mutationGen);
   };
 
   const handlePaste = async () => {

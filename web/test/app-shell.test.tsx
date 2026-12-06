@@ -20075,4 +20075,108 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
     vi.unstubAllGlobals();
   }, 20000);
+
+  it('keeps the latest cross-server proOpenVoice intent when a second server target arrives before the first hydrates', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    let resolveSrv2Rest!: (data: { sessions: unknown[] }) => void;
+    let resolveSrv3Rest!: (data: { sessions: unknown[] }) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-3', name: 'Server Three', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'a', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv2Rest = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path === '/api/server/srv-3/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv3Rest = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    await waitFor(() => expect(proListeners.has('proOpenVoice')).toBe(true));
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_srv1_a').getAttribute('data-is-active')).toBe('true'));
+
+    // First cross-server voice intent targets srv-2 while srv-2 is still unhydrated.
+    await act(async () => {
+      proListeners.get('proOpenVoice')?.({ serverId: 'srv-2', sessionName: 'deck_srv2_b' });
+    });
+
+    // Before srv-2 hydrates, a second cross-server voice intent overrides it for srv-3.
+    await act(async () => {
+      proListeners.get('proOpenVoice')?.({ serverId: 'srv-3', sessionName: 'deck_srv3_c' });
+    });
+
+    // Old srv-2 hydration arrives first -> must not activate or trigger voice.
+    await act(async () => {
+      resolveSrv2Rest?.({
+        sessions: [
+          { name: 'deck_srv2_a', project_name: 's2a', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          { name: 'deck_srv2_b', project_name: 's2b', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+        ],
+      });
+    });
+    expect(screen.queryByTestId('session-pane-deck_srv2_b')).toBeNull();
+
+    // Target srv-3 hydrates -> deck_srv3_c activates and opens voice once.
+    await act(async () => {
+      resolveSrv3Rest?.({
+        sessions: [
+          { name: 'deck_srv3_a', project_name: 's3a', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          { name: 'deck_srv3_c', project_name: 's3c', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_srv3_c').getAttribute('data-is-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_srv3_c').getAttribute('data-voice-open-count')).toBe('1');
+    });
+    expect(screen.getByTestId('session-pane-deck_srv3_a').getAttribute('data-voice-open-count')).toBe('0');
+
+    view.unmount();
+    nativeState.value = false;
+    vi.unstubAllGlobals();
+  }, 20000);
 });
