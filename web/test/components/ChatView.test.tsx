@@ -3642,7 +3642,7 @@ describe('ChatView', () => {
     expect(assistantQuoteBtn).toBeTruthy();
 
     fireEvent.click(userQuoteBtn!);
-    expect(onQuote).toHaveBeenCalledWith('[RemoteDesktop: Alpha Node | id=6000000001]');
+    expect(onQuote).toHaveBeenCalledWith('^^(6000000001)-(Alpha Node)');
     expect(onRemoteDesktopClick).not.toHaveBeenCalled();
 
     // Verify ClipboardEvent copy over the assistant message preserves citation + path while excluding download/preview/copy/quote glyphs
@@ -3657,7 +3657,7 @@ describe('ChatView', () => {
     Object.defineProperty(copy, 'clipboardData', { value: { setData } });
     try {
       expect(fireEvent(document.body, copy)).toBe(false);
-      expect(setData).toHaveBeenCalledWith('text/plain', '已连接 [RemoteDesktop: Beta Host | id=srv_beta_01] 并生成 ./demo.html');
+      expect(setData).toHaveBeenCalledWith('text/plain', '已连接 ^^(srv_beta_01)-(Beta Host) 并生成 ./demo.html');
     } finally {
       selection.removeAllRanges();
     }
@@ -3700,6 +3700,57 @@ describe('ChatView', () => {
     );
     expect(container.querySelector('[data-testid="chat-remote-desktop-quote-btn"]')).toBeNull();
     expect(container.querySelector('[data-testid="chat-remote-desktop-copy-btn"]')).toBeTruthy();
+  });
+
+  it('renders ^^(<id>)-(<name>), ^^(<id>), and balanced-paren ^^(<id>)-(<name>) in ChatView user and assistant messages as clickable chips', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onQuote = vi.fn();
+    const { container } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-composer-ref',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:36:00Z').getTime(),
+            payload: { text: '^^(9535523706)-(211) 与 ^^(6000000002) 请看下 ^^(bad id)' },
+          },
+          {
+            eventId: 'evt-assistant-composer-ref',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:37:00Z').getTime(),
+            payload: { text: '已连上 ^^(5338050480)-(Host (win)) 与 `^^(9535523706)-(211)`。' },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+
+    const chips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip')) as HTMLElement[];
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      '211',
+      '6000000002',
+      'Host (win)',
+      '211',
+    ]);
+    expect(container.querySelector('.chat-user')?.textContent).toContain('^^(bad id)');
+
+    fireEvent.click(chips[0]!);
+    fireEvent.click(chips[1]!);
+    fireEvent.click(chips[2]!);
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '9535523706');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, '6000000002');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(3, '5338050480');
+
+    const quoteBtns = Array.from(container.querySelectorAll('[data-testid="chat-remote-desktop-quote-btn"]')) as HTMLElement[];
+    fireEvent.click(quoteBtns[1]!);
+    fireEvent.click(quoteBtns[2]!);
+    expect(onQuote).toHaveBeenNthCalledWith(1, '^^(6000000002)');
+    expect(onQuote).toHaveBeenNthCalledWith(2, '^^(5338050480)-(Host (win))');
   });
 
   it('hides split file panel toggle and right file browser when hideFilePanel is true', () => {

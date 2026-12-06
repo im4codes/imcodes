@@ -10168,6 +10168,37 @@ afterEach(() => {
     expect(uploadFileMock).not.toHaveBeenCalled();
   });
 
+  it('converts pasted [RemoteDesktop: <name> | id=<id>] citations to ^^(<id>)-(<name>) in the composer', () => {
+    render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeSession()}
+        quickData={makeQuickData() as any}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.focus();
+    fireEvent.paste(input, {
+      clipboardData: {
+        getData: (type: string) => (
+          type === 'text/plain'
+            ? 'Check [RemoteDesktop: 211 | id=9535523706] and [RemoteDesktop: Host (win) | id=5338050480]'
+            : ''
+        ),
+      },
+    });
+
+    expect(execCommandMock).toHaveBeenCalledWith(
+      'insertText',
+      false,
+      'Check ^^(9535523706)-(211) and ^^(5338050480)-(Host (win))',
+    );
+    expect(input.textContent).toBe('Check ^^(9535523706)-(211) and ^^(5338050480)-(Host (win))');
+    expect(uploadFileMock).not.toHaveBeenCalled();
+  });
+
   it('uploads dropped files through the same composer attachment path as paste', async () => {
     uploadFileMock.mockResolvedValue({ attachment: { daemonPath: '/tmp/dropped-image.png' } });
     render(

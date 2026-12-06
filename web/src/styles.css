@@ -6676,6 +6676,28 @@ html.native-ios-mac .chat-dl-btn {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.controlled-nodes-copy-ref-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.56);
+  color: #94a3b8;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.controlled-nodes-copy-ref-btn:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #e2e8f0;
+}
+.controlled-nodes-copy-ref-btn.is-copied {
+  border-color: rgba(52, 211, 153, 0.5);
+  color: #34d399;
+}
 .controlled-nodes-machine-meta span {
   flex: 0 0 auto;
   padding: 2px 6px;

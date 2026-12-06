@@ -3,6 +3,7 @@ import {
   REMOTE_DESKTOP_CHAT_CITATION_PATTERN,
   REMOTE_DESKTOP_CITATION_PREFIX,
   formatRemoteDesktopCitation,
+  matchRemoteDesktopCitationAt,
   parseRemoteDesktopCitationTag,
   sanitizeRemoteDesktopCitationId,
   sanitizeRemoteDesktopCitationName,
@@ -75,5 +76,21 @@ describe('remote-desktop-reference', () => {
       },
     ]);
     expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it('supports matchRemoteDesktopCitationAt with optional extraStopPrefix without backtracking', () => {
+    const line = '[RemoteDesktop: Alpha | id=123]^^(456)-(Beta)';
+    expect(matchRemoteDesktopCitationAt(line, 0, '^^(')).toEqual({
+      matched: true,
+      end: 31,
+      targetId: '123',
+      name: 'Alpha',
+      nextScanFrom: 31,
+    });
+    const broken = '[RemoteDesktop: broken^^(456)-(Beta)';
+    expect(matchRemoteDesktopCitationAt(broken, 0, '^^(')).toEqual({
+      matched: false,
+      nextScanFrom: broken.indexOf('^^('),
+    });
   });
 });

@@ -1,4 +1,10 @@
 import { isControlledNodeId, type ControlledNodeId } from './controlled-node-identity.js';
+import {
+  REMOTE_DESKTOP_CITATION_PREFIX,
+  matchRemoteDesktopCitationAt,
+  splitTextByRemoteDesktopCitations,
+  type RemoteDesktopTextSegment,
+} from './remote-desktop-reference.js';
 
 // Machine quick-reference protocol shared by daemon, server, and web.
 //
@@ -135,19 +141,239 @@ export function buildMachineComposerReference(name: string, displayName?: string
  * `[^()]*` structurally rejects an inner `(`, so `^^(na(me)` is not a marker.
  */
 export const MACHINE_MARKER_REGEX = /\^\^\(([^()]*)\)/g;
+export const MACHINE_MARKER_PREFIX = '^^(' as const;
+const MACHINE_ID_MAX_SCAN_UNITS = MACHINE_REF_NAME_MAX * 4;
+const MACHINE_NOTE_MAX_SCAN_CHARS = 512;
+
+type MachineReferenceScanResult =
+  | { matched: true; end: number; targetId: string; name?: string }
+  | { matched: false; nextScanFrom: number };
+
+function scanMachineReferenceAt(
+  text: string,
+  start: number,
+  extraStopPrefix?: string,
+): MachineReferenceScanResult {
+  const idStart = start + MACHINE_MARKER_PREFIX.length;
+  const idScanEnd = Math.min(text.length, idStart + MACHINE_ID_MAX_SCAN_UNITS);
+  let closeIdx = -1;
+  for (let i = idStart; i < idScanEnd; i += 1) {
+    const ch = text[i]!;
+    if (ch === ')') {
+      closeIdx = i;
+      break;
+    }
+    if (
+      ch === '('
+      || ch === '\n'
+      || ch === '\r'
+      || /\s/.test(ch)
+      || text.startsWith(MACHINE_MARKER_PREFIX, i)
+      || (extraStopPrefix && text.startsWith(extraStopPrefix, i))
+    ) {
+      return { matched: false, nextScanFrom: i === idStart ? idStart : i };
+    }
+  }
+  if (closeIdx === -1) {
+    return { matched: false, nextScanFrom: idStart };
+  }
+  const rawId = text.slice(idStart, closeIdx);
+  if (!isValidMachineName(rawId)) {
+    return { matched: false, nextScanFrom: closeIdx + 1 };
+  }
+  const targetId = nfc(rawId);
+  const idEnd = closeIdx + 1;
+
+  if (!text.startsWith('-(', idEnd)) {
+    return { matched: true, end: idEnd, targetId };
+  }
+
+  const noteStart = idEnd + 2;
+  const noteEndLimit = Math.min(text.length, noteStart + MACHINE_NOTE_MAX_SCAN_CHARS);
+  let depth = 1;
+  for (let j = noteStart; j < noteEndLimit; j += 1) {
+    const ch = text[j]!;
+    if (ch === '\n' || ch === '\r') break;
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        const rawNote = text.slice(noteStart, j);
+        const trimmed = rawNote.trim();
+        if (!trimmed || CONTROL_BIDI_RE.test(trimmed)) {
+          return { matched: true, end: idEnd, targetId };
+        }
+        return { matched: true, end: j + 1, targetId, name: nfc(trimmed) };
+      }
+    }
+  }
+  return { matched: true, end: idEnd, targetId };
+}
 
 /**
- * Extract distinct valid machine identities referenced by `^^(name)` markers,
- * in first-occurrence order. Invalid markers (spaces, inner `(`, empty, too long,
- * disallowed chars) are ignored and left literal.
+ * Parse an exact `^^(<id>)` or `^^(<id>)-(<name>)` composer reference token
+ * (optionally surrounded by whitespace), supporting balanced parentheses inside `<name>`.
+ */
+export function parseMachineReferenceTag(text: string): { targetId: string; name?: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(MACHINE_MARKER_PREFIX)) return null;
+  const match = scanMachineReferenceAt(trimmed, 0);
+  if (!match.matched || match.end !== trimmed.length) return null;
+  return {
+    targetId: match.targetId,
+    ...(match.name ? { name: match.name } : {}),
+  };
+}
+
+/**
+ * Split text by `^^(<id>)` / `^^(<id>)-(<name>)` composer references in strict O(n)
+ * linear time with balanced-parenthesis note parsing.
+ */
+export function splitTextByMachineReferences(text: string): RemoteDesktopTextSegment[] {
+  if (!text) return [];
+  if (!text.includes(MACHINE_MARKER_PREFIX)) {
+    return [{ type: 'text', value: text, start: 0, end: text.length }];
+  }
+
+  const segments: RemoteDesktopTextSegment[] = [];
+  let lastEmit = 0;
+  let scanFrom = 0;
+
+  while (scanFrom < text.length) {
+    const start = text.indexOf(MACHINE_MARKER_PREFIX, scanFrom);
+    if (start === -1) break;
+    const match = scanMachineReferenceAt(text, start);
+    if (!match.matched) {
+      scanFrom = match.nextScanFrom;
+      continue;
+    }
+    if (start > lastEmit) {
+      segments.push({ type: 'text', value: text.slice(lastEmit, start), start: lastEmit, end: start });
+    }
+    segments.push({
+      type: 'remote_desktop',
+      value: text.slice(start, match.end),
+      start,
+      end: match.end,
+      targetId: match.targetId,
+      ...(match.name ? { label: match.name } : {}),
+    });
+    lastEmit = match.end;
+    scanFrom = match.end;
+  }
+
+  if (lastEmit < text.length) {
+    segments.push({ type: 'text', value: text.slice(lastEmit), start: lastEmit, end: text.length });
+  }
+  return segments;
+}
+
+/**
+ * Single-pass O(n) splitter recognizing both `[RemoteDesktop: <name> | id=<id>]`
+ * agent citations and `^^(<id>)-(<name>)` / `^^(<id>)` composer references.
+ */
+export function splitTextByRemoteDesktopAndMachineReferences(text: string): RemoteDesktopTextSegment[] {
+  if (!text) return [];
+  const hasRd = text.includes(REMOTE_DESKTOP_CITATION_PREFIX);
+  const hasMachine = text.includes(MACHINE_MARKER_PREFIX);
+  if (!hasRd && !hasMachine) {
+    return [{ type: 'text', value: text, start: 0, end: text.length }];
+  }
+  if (hasRd && !hasMachine) return splitTextByRemoteDesktopCitations(text);
+  if (hasMachine && !hasRd) return splitTextByMachineReferences(text);
+
+  const segments: RemoteDesktopTextSegment[] = [];
+  let lastEmit = 0;
+  let scanFrom = 0;
+
+  while (scanFrom < text.length) {
+    const idxRd = text.indexOf(REMOTE_DESKTOP_CITATION_PREFIX, scanFrom);
+    const idxMachine = text.indexOf(MACHINE_MARKER_PREFIX, scanFrom);
+    if (idxRd === -1 && idxMachine === -1) break;
+
+    if (idxRd !== -1 && (idxMachine === -1 || idxRd < idxMachine)) {
+      const match = matchRemoteDesktopCitationAt(text, idxRd, MACHINE_MARKER_PREFIX);
+      if (!match.matched) {
+        scanFrom = match.nextScanFrom;
+        continue;
+      }
+      if (idxRd > lastEmit) {
+        segments.push({ type: 'text', value: text.slice(lastEmit, idxRd), start: lastEmit, end: idxRd });
+      }
+      segments.push({
+        type: 'remote_desktop',
+        value: text.slice(idxRd, match.end),
+        start: idxRd,
+        end: match.end,
+        targetId: match.targetId,
+        label: match.name,
+      });
+      lastEmit = match.end;
+      scanFrom = match.end;
+    } else {
+      const match = scanMachineReferenceAt(text, idxMachine, REMOTE_DESKTOP_CITATION_PREFIX);
+      if (!match.matched) {
+        scanFrom = match.nextScanFrom;
+        continue;
+      }
+      if (idxMachine > lastEmit) {
+        segments.push({ type: 'text', value: text.slice(lastEmit, idxMachine), start: lastEmit, end: idxMachine });
+      }
+      segments.push({
+        type: 'remote_desktop',
+        value: text.slice(idxMachine, match.end),
+        start: idxMachine,
+        end: match.end,
+        targetId: match.targetId,
+        ...(match.name ? { label: match.name } : {}),
+      });
+      lastEmit = match.end;
+      scanFrom = match.end;
+    }
+  }
+
+  if (lastEmit < text.length) {
+    segments.push({ type: 'text', value: text.slice(lastEmit), start: lastEmit, end: text.length });
+  }
+  return segments;
+}
+
+/**
+ * Convert `[RemoteDesktop: <name> | id=<id>]` citations in pasted/imported text
+ * into canonical composer `^^(<id>)-(<name>)` references (or `^^(<id>)` when nameless).
+ */
+export function convertRemoteDesktopCitationsToComposerReferences(text: string): string {
+  if (!text || !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)) return text;
+  let out = '';
+  for (const seg of splitTextByRemoteDesktopCitations(text)) {
+    if (seg.type === 'remote_desktop' && seg.targetId && isValidMachineName(seg.targetId)) {
+      const targetId = nfc(seg.targetId);
+      const rawName = seg.label?.trim();
+      const clampedName = rawName && rawName !== targetId
+        ? [...rawName].slice(0, MACHINE_DISPLAY_NAME_MAX).join('').trim()
+        : undefined;
+      out += buildMachineComposerReference(targetId, clampedName || undefined);
+    } else {
+      out += seg.value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract distinct valid machine identities referenced by `^^(name)` markers
+ * or `[RemoteDesktop: <name> | id=<id>]` citations, in first-occurrence order.
+ * Invalid markers (spaces, inner `(`, empty, too long, disallowed chars) are
+ * ignored and left literal.
  */
 export function parseMachineMarkers(text: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const match of text.matchAll(MACHINE_MARKER_REGEX)) {
-    const raw = match[1];
-    if (!isValidMachineName(raw)) continue;
-    const name = nfc(raw);
+  for (const seg of splitTextByRemoteDesktopAndMachineReferences(text)) {
+    if (seg.type !== 'remote_desktop' || !seg.targetId) continue;
+    if (!isValidMachineName(seg.targetId)) continue;
+    const name = nfc(seg.targetId);
     if (seen.has(name)) continue;
     seen.add(name);
     out.push(name);

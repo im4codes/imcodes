@@ -3732,4 +3732,55 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     });
     unmount();
   });
+
+  it('copies ^^(<nodeId>)-(<name>) from the Controlled Nodes list and omits copy-ref when nodeId is missing', async () => {
+    const clipboard = installClipboardStub();
+    try {
+      machines = [
+        {
+          serverId: 'srv-node-copy',
+          nodeId: '9535523706',
+          displayName: 'Host (win)',
+          os: 'windows',
+          arch: 'x64',
+          online: true,
+          execEnabled: true,
+          accessRole: 'owner',
+          capabilities: [],
+          createdAt: 1,
+          lastSeenAt: 1,
+        },
+        {
+          serverId: 'srv-no-nodeid',
+          displayName: 'Unassigned Box',
+          os: 'linux',
+          arch: 'x64',
+          online: false,
+          execEnabled: false,
+          accessRole: 'owner',
+          capabilities: [],
+          createdAt: 1,
+          lastSeenAt: 1,
+        },
+      ];
+
+      const { unmount } = render(<ControlledNodesPanel />);
+      const copyBtn = await waitFor(() => {
+        const el = document.querySelector('[data-testid="controlled-node-copy-ref-srv-node-copy"]') as HTMLButtonElement | null;
+        if (!el) throw new Error('controlled-node copy-ref button not found');
+        return el;
+      });
+      expect(copyBtn.getAttribute('data-copy-text')).toBe('^^(9535523706)-(Host (win))');
+      expect(document.querySelector('[data-testid="controlled-node-copy-ref-srv-no-nodeid"]')).toBeNull();
+
+      await act(async () => {
+        fireEvent.click(copyBtn);
+      });
+      expect(clipboard.writeText).toHaveBeenCalledWith('^^(9535523706)-(Host (win))');
+      expect(copyBtn.classList.contains('is-copied')).toBe(true);
+      unmount();
+    } finally {
+      removeClipboardStub();
+    }
+  });
 });

@@ -14,9 +14,10 @@ import {
   type CloudDocTextSegment,
 } from './cloud-docs-reference.js';
 import {
-  formatRemoteDesktopCitation,
-  splitTextByRemoteDesktopCitations,
-} from '@shared/remote-desktop-reference.js';
+  MACHINE_DISPLAY_NAME_MAX,
+  buildMachineComposerReference,
+  splitTextByRemoteDesktopAndMachineReferences,
+} from '@shared/machine-reference.js';
 import { splitTextByHttpUrls } from './link-detection.js';
 import { formatCopyReference } from './util/dom-to-text.js';
 import {
@@ -358,8 +359,12 @@ function ChatRemoteDesktopActions({
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
   }, []);
 
-  const labelText = typeof content === 'string' ? content : targetId;
-  const title = formatRemoteDesktopCitation(labelText, targetId);
+  const rawLabel = typeof content === 'string' ? content.trim() : '';
+  const clampedLabel = rawLabel ? [...rawLabel].slice(0, MACHINE_DISPLAY_NAME_MAX).join('').trim() : '';
+  const title = buildMachineComposerReference(
+    targetId,
+    clampedLabel && clampedLabel !== targetId ? clampedLabel : undefined,
+  );
   const copyLabel = labels?.copy ?? 'Copy';
   const copiedLabel = labels?.copied ?? 'Copied!';
   const quoteLabel = labels?.quote ?? 'Quote';
@@ -486,13 +491,13 @@ export function splitTextWithCloudDocsAndUrls(
       continue;
     }
 
-    for (const rdSeg of splitTextByRemoteDesktopCitations(quoteSeg.value)) {
+    for (const rdSeg of splitTextByRemoteDesktopAndMachineReferences(quoteSeg.value)) {
       const rdBase = quoteSeg.start + rdSeg.start;
       if (rdSeg.type === 'remote_desktop' && rdSeg.targetId) {
         parts.push(renderRemoteDesktopAction({
           key: `rd${rdBase}`,
           targetId: rdSeg.targetId,
-          content: rdSeg.label ?? rdSeg.value,
+          content: rdSeg.label ?? rdSeg.targetId,
           onRemoteDesktopClick: options.onRemoteDesktopClick,
           onRemoteDesktopQuote: options.onRemoteDesktopQuote,
           labels: options.remoteDesktopLabels,

@@ -870,7 +870,7 @@ describe('CloudDocsMainChatFloat', () => {
 
     fireEvent.click(screen.getByTestId('cloud-docs-main-chat-fab'));
     await waitFor(() => expect(screen.getByTestId('mini-quote-pill-0')).toBeTruthy());
-    expect(screen.getByTestId('mini-quote-pill-0').textContent).toContain('[RemoteDesktop: Studio Mac 01 | id=6000000099]');
+    expect(screen.getByTestId('mini-quote-pill-0').textContent).toContain('^^(6000000099)-(Studio Mac 01)');
 
     fireEvent.click(screen.getByTestId('mini-quote-remove-0'));
     await waitFor(() => expect(screen.queryByTestId('mini-quote-pill-0')).toBeNull());
@@ -884,7 +884,7 @@ describe('CloudDocsMainChatFloat', () => {
     await waitFor(() => expect(screen.queryByTestId('mini-quote-pill-0')).toBeNull());
     await waitFor(() => {
       const lastEvents = (chatViewPropsSpy.mock.calls.at(-1)?.[0] as { events?: Array<{ payload?: { text?: string } }> })?.events ?? [];
-      expect(lastEvents.some((ev) => String(ev.payload?.text ?? '').includes('[RemoteDesktop: Studio Mac 01 | id=6000000099]'))).toBe(true);
+      expect(lastEvents.some((ev) => String(ev.payload?.text ?? '').includes('^^(6000000099)-(Studio Mac 01)'))).toBe(true);
     });
 
     // Switching to another remote desktop re-attaches without carrying over dismissal
@@ -900,7 +900,7 @@ describe('CloudDocsMainChatFloat', () => {
         onRemoteDesktopClick={onRemoteDesktopClick}
       />,
     );
-    await waitFor(() => expect(screen.getByTestId('mini-quote-pill-0').textContent).toContain('[RemoteDesktop: Win Server 02 | id=srv-win-02]'));
+    await waitFor(() => expect(screen.getByTestId('mini-quote-pill-0').textContent).toContain('^^(srv-win-02)-(Win Server 02)'));
     expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]?.onRemoteDesktopClick).toBe(onRemoteDesktopClick);
   });
 

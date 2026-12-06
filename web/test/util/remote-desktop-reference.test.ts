@@ -37,8 +37,8 @@ describe('remote desktop quote & open helpers', () => {
       name: 'Mac "Mini" [Lab]\n| 01',
     };
     expect(getCloudDocQuoteKey(target)).toBe('remote_desktop:5123456789');
-    expect(formatCloudDocQuoteBadge(target)).toBe('[RemoteDesktop: Mac "Mini" Lab 01 | id=5123456789]');
-    expect(formatCloudDocQuoteText(target)).toBe('[RemoteDesktop: Mac "Mini" Lab 01 | id=5123456789] ');
+    expect(formatCloudDocQuoteBadge(target)).toBe('^^(5123456789)-(Mac "Mini" Lab 01)');
+    expect(formatCloudDocQuoteText(target)).toBe('^^(5123456789)-(Mac "Mini" Lab 01) ');
   });
 
   it('opens an already-open workspace host immediately without fetching machines', async () => {

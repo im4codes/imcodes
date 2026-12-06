@@ -41,8 +41,12 @@ import {
 import {
   REMOTE_DESKTOP_CITATION_PREFIX,
   parseRemoteDesktopCitationTag,
-  splitTextByRemoteDesktopCitations,
 } from '@shared/remote-desktop-reference.js';
+import {
+  MACHINE_MARKER_PREFIX,
+  parseMachineReferenceTag,
+  splitTextByRemoteDesktopAndMachineReferences,
+} from '@shared/machine-reference.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
 import {
   ChatLoopbackLink,
@@ -276,12 +280,12 @@ function renderToken(
             onCloudDocClick: ctx.onCloudDocClick,
           });
         }
-        const rdTag = parseRemoteDesktopCitationTag(t.text);
+        const rdTag = parseRemoteDesktopCitationTag(t.text) ?? parseMachineReferenceTag(t.text);
         if (rdTag) {
           return renderRemoteDesktopAction({
             key,
             targetId: rdTag.targetId,
-            content: rdTag.name,
+            content: rdTag.name ?? rdTag.targetId,
             onRemoteDesktopClick: ctx.onRemoteDesktopClick,
             onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
             labels: ctx.remoteDesktopLabels,
@@ -538,7 +542,7 @@ function splitPathsAndUrlsInternal(
   ctx: RenderContext,
 ): h.JSX.Element[] {
   const hasCloudDocText = text.includes('cdoc_') || text.includes('[CloudDoc:');
-  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX);
+  const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
   const hasAnyHandler = Boolean(
     ctx.onPathClick
     || ctx.onUrlClick
@@ -730,7 +734,7 @@ function isSingleLineSinglePipeToken(value: string): boolean {
 }
 
 function protectCitationPipesInTableLine(line: string): string {
-  if (!line.includes('[CloudDoc:') && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX)) {
+  if (!line.includes('[CloudDoc:') && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX) && !line.includes(MACHINE_MARKER_PREFIX)) {
     return line;
   }
   let out = '';
@@ -741,7 +745,7 @@ function protectCitationPipesInTableLine(line: string): string {
         : quoteSeg.value;
       continue;
     }
-    for (const rdSeg of splitTextByRemoteDesktopCitations(quoteSeg.value)) {
+    for (const rdSeg of splitTextByRemoteDesktopAndMachineReferences(quoteSeg.value)) {
       out += rdSeg.type === 'remote_desktop' && isSingleLineSinglePipeToken(rdSeg.value)
         ? escapeUnescapedPipes(rdSeg.value)
         : rdSeg.value;
@@ -751,7 +755,7 @@ function protectCitationPipesInTableLine(line: string): string {
 }
 
 function protectCitationPipesInTableText(text: string): string {
-  if (!text.includes('[CloudDoc:') && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)) {
+  if (!text.includes('[CloudDoc:') && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX) && !text.includes(MACHINE_MARKER_PREFIX)) {
     return text;
   }
   return text.includes('\n')

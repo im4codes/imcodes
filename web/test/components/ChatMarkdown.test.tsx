@@ -880,6 +880,57 @@ describe('streaming render mode', () => {
     expect(onPathClick).not.toHaveBeenCalled();
   });
 
+  it('renders ^^(<id>)-(<name>), ^^(<id>), balanced-paren ^^(<id>)-(<name>), and codespans as chips while keeping malformed ^^(...) literal', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const { container } = render(
+      <ChatMarkdown
+        text={[
+          '连接到 ^^(9535523706)-(211)、^^(6000000002)、^^(5338050480)-(Host (win)) 与 `^^(9535523706)-(211)` 以及 `^^(6000000003)`。',
+          '',
+          '非法片段保持纯文本：^^(bad id) 和 ^^() 与 ^^。',
+        ].join('\n')}
+        serverId="srv-1"
+        onRemoteDesktopClick={onRemoteDesktopClick}
+      />,
+    );
+
+    const chips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip'));
+    expect(chips.map((c) => c.textContent?.trim())).toEqual([
+      '211',
+      '6000000002',
+      'Host (win)',
+      '211',
+      '6000000003',
+    ]);
+    expect(container.textContent).toContain('^^(bad id)');
+    expect(container.textContent).toContain('^^()');
+
+    fireEvent.click(chips[0]!);
+    fireEvent.click(chips[1]!);
+    fireEvent.click(chips[2]!);
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '9535523706');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, '6000000002');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(3, '5338050480');
+  });
+
+  it('keeps ^^(...) with pipes and [RemoteDesktop: ...] intact inside GFM tables', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const { container } = render(
+      <ChatMarkdown
+        text={[
+          '| Host | Inline |',
+          '| --- | --- |',
+          '| ^^(9535523706)-(A | B) | `^^(5338050480)-(Host (win))` |',
+        ].join('\n')}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+      />,
+    );
+    const rdChips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip'));
+    expect(rdChips.map((el) => el.textContent?.trim())).toEqual(['A | B', 'Host (win)']);
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(container.querySelectorAll('tbody td')).toHaveLength(2);
+  });
+
   it('keeps [RemoteDesktop: ...] and [CloudDoc: ...] intact inside GFM tables without splitting or dropping trailing columns or paragraphs', () => {
     const onRemoteDesktopClick = vi.fn();
     const onCloudDocClick = vi.fn();
@@ -1521,16 +1572,16 @@ describe('streaming render mode', () => {
     await act(async () => {
       fireEvent.click(copyBtns[0]!);
     });
-    expect(writeText).toHaveBeenCalledWith('[RemoteDesktop: Mac Studio | id=6000000001]');
+    expect(writeText).toHaveBeenCalledWith('^^(6000000001)-(Mac Studio)');
     await waitFor(() => expect(copyBtns[0]?.classList.contains('is-copied')).toBe(true));
 
     fireEvent.click(quoteBtns[1]!);
-    expect(onRemoteDesktopQuote).toHaveBeenCalledWith('[RemoteDesktop: Prod Win | id=srv_win_01]');
+    expect(onRemoteDesktopQuote).toHaveBeenCalledWith('^^(srv_win_01)-(Prod Win)');
     expect(onRemoteDesktopClick).not.toHaveBeenCalled();
 
     // Plain DOM copy preserves citations and file path while stripping Copy/Quote/Download/Preview/CodeCopy glyphs
     expect(domNodeToPlainText(container)).toBe(
-      '查看 [RemoteDesktop: Mac Studio | id=6000000001] 与 [RemoteDesktop: Prod Win | id=srv_win_01] 以及 ./report.html\n\nconst ok = true;',
+      '查看 ^^(6000000001)-(Mac Studio) 与 ^^(srv_win_01)-(Prod Win) 以及 ./report.html\n\nconst ok = true;',
     );
 
     // Fenced code blocks containing RemoteDesktop citations and downloadable/previewable file paths strip chrome buttons and preserve indentation & full citations
@@ -1539,6 +1590,7 @@ describe('streaming render mode', () => {
         text={[
           '```sh',
           '  connect [RemoteDesktop: Mac Studio | id=6000000001]',
+          '  ping ^^(5338050480)-(Host (win))',
           '    open ./report.html',
           '```',
         ].join('\n')}
@@ -1552,7 +1604,7 @@ describe('streaming render mode', () => {
     expect(container.querySelector('pre code [data-testid="chat-remote-desktop-copy-btn"]')).not.toBeNull();
     expect(container.querySelector('pre code .chat-html-preview-btn')).not.toBeNull();
     expect(domNodeToPlainText(container)).toBe(
-      'connect [RemoteDesktop: Mac Studio | id=6000000001]\n    open ./report.html',
+      'connect ^^(6000000001)-(Mac Studio)\n  ping ^^(5338050480)-(Host (win))\n    open ./report.html',
     );
 
     // Without onRemoteDesktopQuote (e.g. preview mode), quote button is omitted while copy button stays available even when chip click is disabled

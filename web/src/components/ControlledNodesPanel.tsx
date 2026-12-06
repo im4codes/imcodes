@@ -72,9 +72,13 @@ import {
   shouldPollConfiguringMachine,
   useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
-import { MACHINE_IDENTITY_UNAVAILABLE, normalizeMachineDisplayName } from '@shared/machine-reference.js';
+import {
+  MACHINE_IDENTITY_UNAVAILABLE,
+  buildMachineComposerReference,
+  normalizeMachineDisplayName,
+} from '@shared/machine-reference.js';
 import { formatByteSize } from '../util/byte-size.js';
-import { copyToClipboardWhenReady } from '../util/clipboard.js';
+import { copyToClipboard, copyToClipboardWhenReady } from '../util/clipboard.js';
 import { useMachines } from '../hooks/useMachines.js';
 import { isNative } from '../native.js';
 import { ShareSessionDialog } from './ShareSessionDialog.js';
@@ -326,8 +330,14 @@ export function ControlledNodesPanel({
   const [commandKey, setCommandKey] = useState<string | null>(null);
   const [copiedCommandKey, setCopiedCommandKey] = useState<string | null>(null);
   const [linkExpiryByKey, setLinkExpiryByKey] = useState<Partial<Record<string, number>>>({});
+  const [copiedNodeServerId, setCopiedNodeServerId] = useState<string | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedNodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revokedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (copiedNodeTimerRef.current) clearTimeout(copiedNodeTimerRef.current);
+  }, []);
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [presenceRefreshFailed, setPresenceRefreshFailed] = useState(error != null);
@@ -1744,6 +1754,43 @@ export function ControlledNodesPanel({
                 </div>
                 <div class="controlled-nodes-machine-meta">
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
+                  {m.nodeId && (() => {
+                    const nodeRef = buildMachineComposerReference(m.nodeId, m.displayName);
+                    const isNodeRefCopied = copiedNodeServerId === m.serverId;
+                    const label = isNodeRefCopied ? t('common.copied') : `${t('common.copy')} ${nodeRef}`;
+                    return (
+                      <button
+                        type="button"
+                        class={`controlled-nodes-copy-ref-btn${isNodeRefCopied ? ' is-copied' : ''}`}
+                        data-testid={`controlled-node-copy-ref-${m.serverId}`}
+                        data-copy-text={nodeRef}
+                        title={label}
+                        aria-label={label}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          copyToClipboard(nodeRef, () => {
+                            setCopiedNodeServerId(m.serverId);
+                            if (copiedNodeTimerRef.current) clearTimeout(copiedNodeTimerRef.current);
+                            copiedNodeTimerRef.current = setTimeout(() => {
+                              copiedNodeTimerRef.current = null;
+                              setCopiedNodeServerId(null);
+                            }, 2000);
+                          });
+                        }}
+                      >
+                        {isNodeRefCopied ? (
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <polyline points="20 6 9 17 4 12" />
+                          </svg>
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="9" y="9" width="11" height="11" rx="2" ry="2" />
+                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                          </svg>
+                        )}
+                      </button>
+                    );
+                  })()}
                   {m.os && <span class="controlled-nodes-meta-os">{m.os.toUpperCase()}</span>}
                   {m.daemonVersion
                     ? (

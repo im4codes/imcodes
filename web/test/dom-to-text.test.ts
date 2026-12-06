@@ -215,7 +215,7 @@ describe('domNodeToPlainText', () => {
       '<div class="chat-event chat-assistant">' +
         '<div class="chat-rich-text">' +
           '<p>Node: <span class="chat-remote-desktop-actions-wrap">' +
-            '<button class="chat-remote-desktop-chip" data-copy-text="[RemoteDesktop: Mac Studio | id=6000000001]">Mac Studio</button>' +
+            '<button class="chat-remote-desktop-chip" data-copy-text="^^(6000000001)-(Mac Studio)">Mac Studio</button>' +
             '<span class="chat-remote-desktop-actions" data-copy-ignore="true">' +
               '<button class="chat-remote-desktop-action-btn is-copy" data-copy-ignore="true">Copy</button>' +
               '<button class="chat-remote-desktop-action-btn is-quote" data-copy-ignore="true">Quote</button>' +
@@ -245,8 +245,8 @@ describe('domNodeToPlainText', () => {
       '</div>';
 
     const el = makeEl(html);
-    expect(domNodeToPlainText(el)).toBe('Node: [RemoteDesktop: Mac Studio | id=6000000001] and ./report.html\n\nAudit note');
-    expect(readChatClipboardText(html, 'fallback')).toBe('Node: [RemoteDesktop: Mac Studio | id=6000000001] and ./report.html\n\nAudit note');
+    expect(domNodeToPlainText(el)).toBe('Node: ^^(6000000001)-(Mac Studio) and ./report.html\n\nAudit note');
+    expect(readChatClipboardText(html, 'fallback')).toBe('Node: ^^(6000000001)-(Mac Studio) and ./report.html\n\nAudit note');
 
     document.body.appendChild(el);
     const selection = window.getSelection()!;
@@ -259,7 +259,7 @@ describe('domNodeToPlainText', () => {
       range.setEnd(chipLabel, 3);
       selection.removeAllRanges();
       selection.addRange(range);
-      expect(selectionToPlainText(selection)).toBe('Node: [RemoteDesktop: Mac Studio | id=6000000001]');
+      expect(selectionToPlainText(selection)).toBe('Node: ^^(6000000001)-(Mac Studio)');
 
       // Selection strictly inside copy button or download button yields empty text
       const copyBtn = el.querySelector('.chat-remote-desktop-action-btn.is-copy')!;
@@ -286,7 +286,7 @@ describe('domNodeToPlainText', () => {
       '<div class="chat-code-block">' +
         '<div class="chat-code-header"><div class="chat-code-titlebar"><button class="chat-code-copy-btn" data-copy-ignore="true">Copy</button></div></div>' +
         '<pre><code>  echo <span class="chat-remote-desktop-actions-wrap">' +
-          '<button class="chat-remote-desktop-chip" data-copy-text="[RemoteDesktop: Mac Studio | id=6000000001]">Mac Studio</button>' +
+          '<button class="chat-remote-desktop-chip" data-copy-text="^^(6000000001)-(Mac Studio)">Mac Studio</button>' +
           '<span class="chat-remote-desktop-actions" data-copy-ignore="true">' +
             '<button class="chat-remote-desktop-action-btn is-copy" data-copy-ignore="true">Copy</button>' +
             '<button class="chat-remote-desktop-action-btn is-quote" data-copy-ignore="true">Quote</button>' +
@@ -298,19 +298,19 @@ describe('domNodeToPlainText', () => {
         '</span></code></pre>' +
       '</div>',
     );
-    expect(domNodeToPlainText(el)).toBe('echo [RemoteDesktop: Mac Studio | id=6000000001]\n    cat ./report.html');
+    expect(domNodeToPlainText(el)).toBe('echo ^^(6000000001)-(Mac Studio)\n    cat ./report.html');
   });
 
   it('does not leak unselected citations across action-button and chip boundaries in selectionToPlainText', () => {
     const el = makeEl(
       '<p>before <span class="chat-remote-desktop-actions-wrap">' +
-        '<button class="chat-remote-desktop-chip" data-copy-text="[RemoteDesktop: Alpha | id=1]">Alpha</button>' +
+        '<button class="chat-remote-desktop-chip" data-copy-text="^^(1)-(Alpha)">Alpha</button>' +
         '<span class="chat-remote-desktop-actions" data-copy-ignore="true">' +
           '<button class="chat-remote-desktop-action-btn is-copy" data-copy-ignore="true">Copy</button>' +
           '<button class="chat-remote-desktop-action-btn is-quote" data-copy-ignore="true">Quote</button>' +
         '</span>' +
       '</span> mid <span class="chat-remote-desktop-actions-wrap">' +
-        '<button class="chat-remote-desktop-chip" data-copy-text="[RemoteDesktop: Beta | id=2]">Beta</button>' +
+        '<button class="chat-remote-desktop-chip" data-copy-text="^^(2)-(Beta)">Beta</button>' +
         '<span class="chat-remote-desktop-actions" data-copy-ignore="true">' +
           '<button class="chat-remote-desktop-action-btn is-copy" data-copy-ignore="true">Copy</button>' +
           '<button class="chat-remote-desktop-action-btn is-quote" data-copy-ignore="true">Quote</button>' +
@@ -346,7 +346,7 @@ describe('domNodeToPlainText', () => {
       r2.setEnd(copyBtns[0]!.firstChild!, 2);
       selection.removeAllRanges();
       selection.addRange(r2);
-      expect(selectionToPlainText(selection)).toBe('before [RemoteDesktop: Alpha | id=1]');
+      expect(selectionToPlainText(selection)).toBe('before ^^(1)-(Alpha)');
 
       // 3. Multi-citation: Alpha Copy -> Beta Quote includes Beta only, excludes Alpha and buttons
       const r3 = document.createRange();
@@ -354,7 +354,7 @@ describe('domNodeToPlainText', () => {
       r3.setEnd(quoteBtns[1]!.firstChild!, 2);
       selection.removeAllRanges();
       selection.addRange(r3);
-      expect(selectionToPlainText(selection)).toBe('mid [RemoteDesktop: Beta | id=2]');
+      expect(selectionToPlainText(selection)).toBe('mid ^^(2)-(Beta)');
 
       // 4. Both endpoints inside actions (Alpha Copy -> Alpha Quote) yields empty
       const r4 = document.createRange();
@@ -405,6 +405,17 @@ describe('domNodeToPlainText', () => {
       selection.removeAllRanges();
       el.remove();
     }
+  });
+
+  it('preserves balanced-parenthesis ^^(<id>)-(<name>) citations from chat selection and DOM plain text', () => {
+    const html =
+      '<div class="chat-event chat-assistant"><div class="chat-rich-text"><p>Check '
+      + '<span class="chat-remote-desktop-actions-wrap">'
+      + '<button class="chat-remote-desktop-chip" data-copy-text="^^(5338050480)-(Host (win))">Host (win)</button>'
+      + '<span class="chat-remote-desktop-actions" data-copy-ignore="true">'
+      + '<button class="chat-remote-desktop-action-btn is-copy" data-copy-ignore="true">Copy</button>'
+      + '</span></span> now.</p></div></div>';
+    expect(readChatClipboardText(html, 'fallback')).toBe('Check ^^(5338050480)-(Host (win)) now.');
   });
 
   it('never falls back to unfiltered plainText when sanitized chat HTML consists only of ignored controls', () => {

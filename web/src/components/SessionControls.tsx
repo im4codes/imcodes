@@ -101,7 +101,10 @@ import { insertMachineMarkerAtCaret, insertPlainTextAtCaret } from '../util/mach
 import { buildMachineSendExtra } from '../util/machine-send.js';
 import { buildPinnedMachineEntries, type PinnedMachineEntry } from '../util/machine-targets.js';
 import { matchInlineMachineTrigger, stripInlineMachineTrigger } from '../util/machine-trigger.js';
-import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
+import {
+  MACHINE_IDENTITY_UNAVAILABLE,
+  convertRemoteDesktopCitationsToComposerReferences,
+} from '@shared/machine-reference.js';
 import type { MachineListItem } from '../api/machines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
@@ -11803,8 +11806,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       requestOrUploadFiles(files, 'paste');
       return;
     }
-    const text = chatText ?? plainText;
-    if (!text) return;
+    const rawText = chatText ?? plainText;
+    if (!rawText) return;
+    const text = convertRemoteDesktopCitationsToComposerReferences(rawText);
     if (text.length > INLINE_PASTE_TEXT_CHAR_LIMIT && !isShellLike) {
       if (!serverId) {
         showSendWarning(t('upload.long_text_requires_attachment'));
