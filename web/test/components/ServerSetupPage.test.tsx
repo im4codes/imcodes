@@ -354,4 +354,74 @@ describe('ServerSetupPage locale-default servers', () => {
       expect(arg.urls).not.toContain('https://removed-a.example.com');
     }
   });
+
+  it('serializes in-flight inbound add read-modify-write before local remove so Preferences never resurrects removed A', async () => {
+    const { Preferences } = await import('@capacitor/preferences');
+    const syncCustomServers = vi.fn(async () => undefined);
+    stubNativeCapacitor({
+      ImcodesPro: {
+        getSyncedCustomServers: vi.fn(async () => ({
+          urls: ['https://cloud-b.example.com'],
+        })),
+        syncCustomServers,
+      },
+    });
+
+    await addServerToList('https://saved-a.example.com');
+
+    // Hold Preferences.get on the 3rd read call (first read inside addServerToList(cloud-b)),
+    // while mount's initial getServerList consumes calls 1..2.
+    let releaseDeferredAddRead!: () => void;
+    let deferredAddEntered = false;
+    let getCallIndex = 0;
+    const origGet = vi.mocked(Preferences.get).getMockImplementation()!;
+    const getSpy = vi.mocked(Preferences.get).mockImplementation(async (opts: { key: string }) => {
+      getCallIndex += 1;
+      if (getCallIndex === 3 && opts.key === 'deck_server_list') {
+        const snapshot = { value: preferenceState.store.get(opts.key) ?? null };
+        deferredAddEntered = true;
+        await new Promise<void>((r) => {
+          releaseDeferredAddRead = r;
+        });
+        return snapshot;
+      }
+      return origGet(opts);
+    });
+
+    try {
+      render(<ServerSetupPage onConnect={vi.fn()} />);
+
+      await waitFor(() => expect(screen.getByText('https://saved-a.example.com')).toBeTruthy());
+      await waitFor(() => expect(deferredAddEntered).toBe(true));
+
+      // User removes saved-a while cloud-b's read inside addServerToList is suspended.
+      fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Release suspended Preferences.get (carrying stale snapshot containing saved-a).
+      releaseDeferredAddRead();
+
+      await waitFor(() => {
+        expect(screen.queryByText('https://saved-a.example.com')).toBeNull();
+        expect(screen.getByText('https://cloud-b.example.com')).toBeTruthy();
+        expect(syncCustomServers).toHaveBeenCalled();
+      });
+
+      const { getServerList } = await import('../../src/native.js');
+      const finalPersisted = await getServerList('zh-CN');
+      expect(finalPersisted).not.toContain('https://saved-a.example.com');
+      expect(finalPersisted).toContain('https://cloud-b.example.com');
+      expect(JSON.parse(preferenceState.store.get('deck_server_list') ?? '[]')).not.toContain(
+        'https://saved-a.example.com',
+      );
+      expect(JSON.parse(preferenceState.store.get('deck_server_list') ?? '[]')).toContain(
+        'https://cloud-b.example.com',
+      );
+      expect(syncCustomServers).toHaveBeenLastCalledWith({
+        urls: ['https://cloud-b.example.com'],
+      });
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
 });

@@ -38,9 +38,17 @@ export function ServerSetupPage({ onConnect }: Props) {
   const addRequestGenRef = useRef(0);
   const listMutationGenRef = useRef(0);
   const removedUrlsInSessionRef = useRef<Set<string>>(new Set());
+  const localWriteChainRef = useRef<Promise<void>>(Promise.resolve());
   const outboundSyncChainRef = useRef<Promise<void>>(Promise.resolve());
   const addPanelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const runLocalListWrite = <T,>(fn: () => Promise<T>): Promise<T> => {
+    if (!hasNativeProPlugin()) return fn();
+    const task = localWriteChainRef.current.catch(() => {}).then(fn);
+    localWriteChainRef.current = task.then(() => undefined, () => undefined);
+    return task;
+  };
 
   const scheduleNativeCustomServersSync = (locale: string | undefined, expectedGen: number) => {
     if (!hasNativeProPlugin()) return;
@@ -48,8 +56,11 @@ export function ServerSetupPage({ onConnect }: Props) {
       .catch(() => {})
       .then(async () => {
         if (listMutationGenRef.current !== expectedGen) return;
-        const updatedList = await getServerList(locale);
-        if (listMutationGenRef.current !== expectedGen) return;
+        const updatedList = await runLocalListWrite(async () => {
+          if (listMutationGenRef.current !== expectedGen) return null;
+          return getServerList(locale);
+        });
+        if (!updatedList || listMutationGenRef.current !== expectedGen) return;
         await syncCustomServersToNativePro(
           updatedList.filter(
             (u) => !isDefaultServerUrl(u, locale) && !removedUrlsInSessionRef.current.has(u),
@@ -85,30 +96,26 @@ export function ServerSetupPage({ onConnect }: Props) {
             && !removedUrlsInSessionRef.current.has(url),
         );
         if (extraSynced.length === 0) return;
-        const persistedNow: string[] = [];
+        const persistedUrls: string[] = [];
         for (const url of extraSynced) {
           if (cancelled || listMutationGenRef.current !== mountListGen || removedUrlsInSessionRef.current.has(url)) {
             break;
           }
-          await addServerToList(url);
-          persistedNow.push(url);
-          if (cancelled || listMutationGenRef.current !== mountListGen || removedUrlsInSessionRef.current.has(url)) {
-            if (removedUrlsInSessionRef.current.has(url)) {
-              await removeServerFromList(url).catch(() => {});
+          const persisted = await runLocalListWrite(async () => {
+            if (cancelled || listMutationGenRef.current !== mountListGen || removedUrlsInSessionRef.current.has(url)) {
+              return false;
             }
-            for (const addedUrl of persistedNow) {
-              if (removedUrlsInSessionRef.current.has(addedUrl)) {
-                await removeServerFromList(addedUrl).catch(() => {});
-              }
-            }
-            scheduleNativeCustomServersSync(activeLocale, listMutationGenRef.current);
-            return;
-          }
+            await addServerToList(url);
+            return true;
+          });
+          if (!persisted) break;
+          persistedUrls.push(url);
+          if (cancelled || listMutationGenRef.current !== mountListGen) break;
         }
-        if (cancelled || listMutationGenRef.current !== mountListGen) return;
+        if (cancelled || persistedUrls.length === 0) return;
         setServers((prev) => {
           const next = prev.filter((u) => !removedUrlsInSessionRef.current.has(u));
-          for (const url of extraSynced) {
+          for (const url of persistedUrls) {
             if (!removedUrlsInSessionRef.current.has(url) && !next.includes(url)) {
               next.push(url);
             }
@@ -155,9 +162,11 @@ export function ServerSetupPage({ onConnect }: Props) {
       const normalized = url.trim().replace(/\/+$/, '');
       removedUrlsInSessionRef.current.delete(normalized);
       const mutationGen = ++listMutationGenRef.current;
-      await addServerToList(url);
+      await runLocalListWrite(async () => {
+        await addServerToList(url);
+        await setServerUrl(url);
+      });
       scheduleNativeCustomServersSync(activeLocale, mutationGen);
-      await setServerUrl(url);
       await onConnect(url);
     } catch {
       setError(t('serverSetup.error'));
@@ -226,7 +235,7 @@ export function ServerSetupPage({ onConnect }: Props) {
     const normalized = url.trim().replace(/\/+$/, '');
     removedUrlsInSessionRef.current.add(normalized);
     const mutationGen = ++listMutationGenRef.current;
-    await removeServerFromList(url);
+    await runLocalListWrite(() => removeServerFromList(url));
     setServers((prev) => prev.filter((u) => u !== url));
     scheduleNativeCustomServersSync(activeLocale, mutationGen);
   };
