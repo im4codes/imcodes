@@ -1383,6 +1383,15 @@ export function CloudDocsPanel({
     [editableSharedFolders, isSharedFolderDescendant],
   );
 
+  const resolveInitialSharedMoveTargetId = useCallback(
+    (preferredId: string | null | undefined, allowedTargets: readonly SharedCloudFolderItem[]): string => (
+      preferredId && allowedTargets.some((candidate) => candidate.id === preferredId)
+        ? preferredId
+        : allowedTargets[0]?.id ?? ''
+    ),
+    [],
+  );
+
   const buildSharedFolderDocItem = useCallback(
     (doc: CloudDocItem, parentFolder: SharedCloudFolderItem): SharedCloudDocItem => ({
       ...doc,
@@ -2170,7 +2179,9 @@ export function CloudDocsPanel({
     setError(null);
     try {
       if (movingTarget.kind === 'shared-folder') {
-        if (!movingFolderTargetId) return;
+        const folder = sharedFolderMap.get(movingTarget.id) ?? null;
+        const allowedTargets = folder ? getMovableSharedFolderTargets(folder) : [];
+        if (!movingFolderTargetId || !allowedTargets.some((c) => c.id === movingFolderTargetId)) return;
         const res = await updateCloudDocFolderApi(
           movingTarget.id,
           { parentId: movingFolderTargetId },
@@ -2181,7 +2192,9 @@ export function CloudDocsPanel({
           f.id === movingTarget.id ? { ...f, parentId: res?.folder?.parentId ?? movingFolderTargetId } : f
         )));
       } else if (movingTarget.kind === 'shared-doc') {
-        if (!movingFolderTargetId) return;
+        const sharedDoc = sharedDocs.find((d) => d.id === movingTarget.id) ?? null;
+        const allowedTargets = sharedDoc ? editableSharedFolders.filter((f) => f.userId === sharedDoc.userId) : [];
+        if (!movingFolderTargetId || !allowedTargets.some((f) => f.id === movingFolderTargetId)) return;
         const res = await updateCloudDocApi(
           movingTarget.id,
           { folderId: movingFolderTargetId },
@@ -2900,7 +2913,7 @@ export function CloudDocsPanel({
                 disabled={busy}
                 onClick={() => runAction(() => {
                   setMovingTarget({ kind: 'shared-doc', id: doc.id });
-                  setMovingFolderTargetId(doc.folderId ?? sameOwnerFolders[0]!.id);
+                  setMovingFolderTargetId(resolveInitialSharedMoveTargetId(doc.folderId, sameOwnerFolders));
                 })}
               >
                 <MoveFolderIcon />
@@ -2950,10 +2963,7 @@ export function CloudDocsPanel({
                 disabled={busy}
                 onClick={() => runAction(() => {
                   setMovingTarget({ kind: 'shared-folder', id: folder.id });
-                  const initialParent = folder.parentId && movableTargets.some((candidate) => candidate.id === folder.parentId)
-                    ? folder.parentId
-                    : movableTargets[0]!.id;
-                  setMovingFolderTargetId(initialParent);
+                  setMovingFolderTargetId(resolveInitialSharedMoveTargetId(folder.parentId, movableTargets));
                 })}
               >
                 <MoveFolderIcon />
@@ -3399,6 +3409,8 @@ export function CloudDocsPanel({
     : movingSharedFolder
       ? getMovableSharedFolderTargets(movingSharedFolder)
       : [];
+  const movingTargetHasValidSharedSelection = movingTarget?.kind === 'doc'
+    || (Boolean(movingFolderTargetId) && movingSharedTargetFolders.some((f) => f.id === movingFolderTargetId));
 
   return (
     <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
@@ -3900,7 +3912,7 @@ export function CloudDocsPanel({
             type="submit"
             class="cloud-docs-btn is-primary"
             data-testid="cloud-docs-move-submit"
-            disabled={busy || (movingTarget.kind !== 'doc' && !movingFolderTargetId)}
+            disabled={busy || !movingTargetHasValidSharedSelection}
           >
             {t('cloud_docs.actions.move', 'Move')}
           </button>
@@ -4183,10 +4195,7 @@ export function CloudDocsPanel({
                                     onClick={() => {
                                       setOpenMenu(null);
                                       setMovingTarget({ kind: 'shared-folder', id: folder.id });
-                                      const initialParent = folder.parentId && movableTargets.some((c) => c.id === folder.parentId)
-                                        ? folder.parentId
-                                        : movableTargets[0]!.id;
-                                      setMovingFolderTargetId(initialParent);
+                                      setMovingFolderTargetId(resolveInitialSharedMoveTargetId(folder.parentId, movableTargets));
                                     }}
                                   >
                                     {t('cloud_docs.actions.move', 'Move')}
@@ -4329,7 +4338,7 @@ export function CloudDocsPanel({
                                   onClick={() => {
                                     setOpenMenu(null);
                                     setMovingTarget({ kind: 'shared-doc', id: doc.id });
-                                    setMovingFolderTargetId(doc.folderId ?? sameOwnerFolders[0]!.id);
+                                    setMovingFolderTargetId(resolveInitialSharedMoveTargetId(doc.folderId, sameOwnerFolders));
                                   }}
                                 >
                                   {t('cloud_docs.actions.move', 'Move')}

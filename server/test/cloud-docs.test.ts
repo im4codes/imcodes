@@ -788,6 +788,15 @@ function createInMemoryCloudDocsDb() {
         return { changes: 1 };
       }
 
+      if (s.startsWith('UPDATE cloud_doc_shares SET revoked_at = $1, updated_at = $2 WHERE id = $3 AND revoked_at IS NULL')) {
+        const [revoked_at, updated_at, id] = params as [number, number, string];
+        const row = shares.get(id);
+        if (!row || row.revoked_at !== null) return { changes: 0 };
+        row.revoked_at = revoked_at;
+        row.updated_at = updated_at;
+        return { changes: 1 };
+      }
+
       if (s.startsWith('UPDATE cloud_doc_shares SET revoked_at = $1, updated_at = $2 WHERE id = $3 AND created_by = $4')) {
         const [revoked_at, updated_at, id, created_by] = params as [number, number, string, string];
         const row = shares.get(id);
@@ -2766,6 +2775,171 @@ describe('cloud docs & recent documents', () => {
       body: JSON.stringify({ folderId: null }),
     });
     expect(bobToRoot.status).toBe(403);
+  });
+
+  it('transfers share management exclusively to new owner, validates retained direct shares against target policy, and rolls back atomically on policy denial', async () => {
+    // owner-1 creates editable shared folder for user-bob; user-carol has editable folder for owner-1
+    const aliceFolderRes = await app.request('/api/cloud-docs/folders', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'AliceTeamFolder' }),
+    });
+    const aliceFolder = (await aliceFolderRes.json()).folder as { id: string };
+    await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'folder', targetId: aliceFolder.id, targetUsername: 'bob', role: 'editor', allowDownload: true }),
+    });
+
+    const carolFolderRes = await app.request('/api/cloud-docs/folders', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-carol'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'CarolSharedSpace' }),
+    });
+    const carolFolder = (await carolFolderRes.json()).folder as { id: string };
+    await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-carol'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'folder', targetId: carolFolder.id, targetUsername: 'alice', role: 'editor', allowDownload: true }),
+    });
+
+    // Bob creates a doc and shares it directly with Carol (viewer) and Alice (editor)
+    const bobDocRes = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'HandoverDoc', type: 'md', content: 'Handover body' }),
+    });
+    const bobDoc = (await bobDocRes.json()).doc as { id: string };
+
+    const shareCarolRes = await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'doc', targetId: bobDoc.id, targetUsername: 'carol', role: 'viewer', allowDownload: true }),
+    });
+    const shareCarol = (await shareCarolRes.json()).share as { id: string };
+    const shareAliceRes = await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'doc', targetId: bobDoc.id, targetUsername: 'alice', role: 'editor', allowDownload: true }),
+    });
+    const shareAlice = (await shareAliceRes.json()).share as { id: string };
+
+    // 1. Enterprise policy permits Bob->Alice transfer but forbids Alice->Carol direct share retention -> must roll back atomically!
+    const policyMock: EnterpriseServerPlugin = {
+      name: 'test-enterprise',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+      registerRoutes: () => {},
+      authorizeCloudDocShareInTx: async (_tx, ctx) => {
+        if (ctx.actorUserId === 'owner-1' && ctx.targetUserId === 'user-carol') {
+          return { allowed: false, status: 403, error: 'enterprise_cross_tenant_share_forbidden' };
+        }
+        return { allowed: true };
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(policyMock);
+    memDb.setAppliedEeMigration(1);
+    try {
+      const rejectedTransfer = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+        method: 'PATCH',
+        headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderId: aliceFolder.id }),
+      });
+      expect(rejectedTransfer.status).toBe(403);
+      expect(await rejectedTransfer.json()).toEqual({ error: 'enterprise_cross_tenant_share_forbidden' });
+      expect(memDb.docs.get(bobDoc.id)?.user_id).toBe('user-bob');
+      expect(memDb.docs.get(bobDoc.id)?.folder_id).toBeNull();
+      expect(memDb.shares.get(shareCarol.id)?.revoked_at).toBeNull();
+      expect(memDb.shares.get(shareAlice.id)?.revoked_at).toBeNull();
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(0);
+    }
+
+    // 2. Team-share eligibility check: owner-1 creates a doc shared with team-1 (Carol is NOT in team-1) -> transfer to Carol's folder is rejected (403)
+    const teamDocRes = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'TeamDoc', type: 'md', content: 'Ops only' }),
+    });
+    const teamDoc = (await teamDocRes.json()).doc as { id: string };
+    await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'team', targetKind: 'doc', targetId: teamDoc.id, targetTeamId: 'team-1', role: 'viewer', allowDownload: true }),
+    });
+    const ineligibleTeamTransfer = await app.request(`/api/cloud-docs/${teamDoc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: carolFolder.id }),
+    });
+    expect(ineligibleTeamTransfer.status).toBe(403);
+    expect(memDb.docs.get(teamDoc.id)?.user_id).toBe('owner-1');
+
+    // 3. Successful transfer from Bob to Alice's editable folder:
+    // - Self-share to Alice is cleanly revoked; shareCarol keeps historical created_by='user-bob'
+    // - Former owner/creator Bob CANNOT list/update/revoke shareCarol (403)
+    // - New owner Alice CAN list, update, and revoke shareCarol (200), removing Carol's access
+    const revokeHookCalls: string[] = [];
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'test-enterprise',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+      registerRoutes: () => {},
+      onCloudDocShareChangedInTx: async (_tx, change) => {
+        revokeHookCalls.push(`${change.changeKind}:${change.shareId}`);
+      },
+    });
+    memDb.setAppliedEeMigration(1);
+    try {
+      const okTransfer = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+        method: 'PATCH',
+        headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderId: aliceFolder.id }),
+      });
+      expect(okTransfer.status).toBe(200);
+      expect((await okTransfer.json()).doc.userId).toBe('owner-1');
+      expect(memDb.shares.get(shareAlice.id)?.revoked_at).not.toBeNull();
+      expect(memDb.shares.get(shareCarol.id)?.revoked_at).toBeNull();
+      expect(memDb.shares.get(shareCarol.id)?.created_by).toBe('user-bob');
+      expect(revokeHookCalls).toContain(`revoke:${shareAlice.id}`);
+
+      // Former owner/creator Bob (now only folder editor) is forbidden from managing shares on bobDoc
+      expect((await app.request(`/api/cloud-docs/shares/doc/${bobDoc.id}`, { headers: bearerHeader('user-bob') })).status).toBe(403);
+      expect(
+        (
+          await app.request(`/api/cloud-docs/shares/${shareCarol.id}`, {
+            method: 'DELETE',
+            headers: bearerHeader('user-bob'),
+          })
+        ).status,
+      ).toBe(403);
+
+      // New owner Alice lists, updates, and revokes Carol's retained share cleanly (despite created_by='user-bob')
+      const aliceSharesRes = await app.request(`/api/cloud-docs/shares/doc/${bobDoc.id}`, {
+        headers: bearerHeader('owner-1'),
+      });
+      expect(aliceSharesRes.status).toBe(200);
+      const aliceShares = (await aliceSharesRes.json()).shares as Array<{ id: string }>;
+      expect(aliceShares.map((s) => s.id)).toEqual([shareCarol.id]);
+
+      const aliceUpdateRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shareMode: 'user', targetKind: 'doc', targetId: bobDoc.id, targetUsername: 'carol', role: 'editor', allowDownload: true }),
+      });
+      expect(aliceUpdateRes.status).toBe(201);
+
+      const aliceRevokeRes = await app.request(`/api/cloud-docs/shares/${shareCarol.id}`, {
+        method: 'DELETE',
+        headers: bearerHeader('owner-1'),
+      });
+      expect(aliceRevokeRes.status).toBe(200);
+      expect(memDb.shares.get(shareCarol.id)?.revoked_at).not.toBeNull();
+      expect(revokeHookCalls).toContain(`revoke:${shareCarol.id}`);
+      expect((await app.request(`/api/cloud-docs/${bobDoc.id}/content`, { headers: bearerHeader('user-carol') })).status).toBe(404);
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(0);
+    }
   });
 
   it('supports OOXML & text content read/write, optimistic CAS, unsupported format error, and storage/DB rollback', async () => {

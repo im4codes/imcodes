@@ -220,6 +220,7 @@ import {
   type CloudDocFolderGenerateSummariesResponse,
   type CloudDocGenerateSummaryResponse,
   type CloudDocOpsResponse,
+  type CloudDocShareRecord,
   type CloudDocTeamOption,
   type RecentDocumentAccessReason,
   type RecentDocumentItem,
@@ -2633,10 +2634,19 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           throw new CloudDocShareRouteAbortError(404, 'not_found');
         }
         // Preserve parent-before-share lock ordering to serialize concurrent share mutations on the same doc/folder and with subscribe FOR SHARE locks.
+        let targetOwnerId: string | null = null;
         if (initialShare.target_kind === 'doc') {
-          await getCloudDocByIdForUpdate(tx, initialShare.target_id);
+          const lockedDoc = await getCloudDocByIdForUpdate(tx, initialShare.target_id);
+          targetOwnerId = lockedDoc?.user_id ?? null;
         } else {
-          await getCloudDocFolderByIdForUpdate(tx, initialShare.target_id);
+          const lockedFolder = await getCloudDocFolderByIdForUpdate(tx, initialShare.target_id);
+          targetOwnerId = lockedFolder?.user_id ?? null;
+        }
+        if (!targetOwnerId) {
+          throw new CloudDocShareRouteAbortError(404, initialShare.target_kind === 'doc' ? 'not_found' : 'folder_not_found');
+        }
+        if (targetOwnerId !== auth.userId) {
+          throw new CloudDocShareRouteAbortError(403, 'forbidden');
         }
 
         const existingShare = await getCloudDocShareById(tx, shareId);
@@ -2646,13 +2656,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
         const revoked = await revokeCloudDocShare(tx, {
           shareId,
-          createdBy: auth.userId,
+          ownerUserId: auth.userId,
         });
         if (!revoked) {
-          const targetAccess = existingShare.target_kind === 'doc'
-            ? await resolveCloudDocAccess(tx, existingShare.target_id, auth.userId)
-            : await resolveCloudDocFolderAccess(tx, existingShare.target_id, auth.userId);
-          throw new CloudDocShareRouteAbortError(targetAccess.allowed ? 403 : 404, targetAccess.allowed ? 'forbidden' : 'not_found');
+          throw new CloudDocShareRouteAbortError(404, 'not_found');
         }
 
         if (plugin?.onCloudDocShareChangedInTx) {
@@ -6173,6 +6180,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
             const liveTargetOwnerId = liveFolderAccess.folder.user_id;
             const nextOwnerUserId = liveTargetOwnerId !== liveAccess.doc.user_id ? liveTargetOwnerId : undefined;
+            let selfSharesToRevoke: CloudDocShareRecord[] = [];
             if (nextOwnerUserId !== undefined) {
               const targetOwner = await tx.queryOne<{ id: string; status: string }>(
                 'SELECT id, status FROM users WHERE id = $1',
@@ -6193,6 +6201,60 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
                   throw new CloudDocShareRouteAbortError(decision.status, decision.error);
                 }
               }
+
+              // Validate all retained direct doc shares against the target owner's eligibility and enterprise policy atomically.
+              const activeDirectShares = await listCloudDocSharesForTarget(tx, 'doc', docId);
+              let cachedTargetOwnerTeams: CloudDocTeamOption[] | null = null;
+              for (const directShare of activeDirectShares) {
+                if (directShare.shareMode === 'team') {
+                  if (!directShare.targetTeamId) {
+                    throw new CloudDocShareRouteAbortError(403, 'forbidden');
+                  }
+                  if (!cachedTargetOwnerTeams) {
+                    cachedTargetOwnerTeams = await listShareableTeams(tx, nextOwnerUserId);
+                  }
+                  if (!cachedTargetOwnerTeams.some((team) => team.id === directShare.targetTeamId)) {
+                    throw new CloudDocShareRouteAbortError(403, 'forbidden');
+                  }
+                  if (plugin?.authorizeCloudDocShareInTx) {
+                    const shareDecision = await plugin.authorizeCloudDocShareInTx(tx, {
+                      actorUserId: nextOwnerUserId,
+                      shareMode: 'team',
+                      targetTeamId: directShare.targetTeamId,
+                      targetUserId: null,
+                    });
+                    if (!shareDecision.allowed) {
+                      throw new CloudDocShareRouteAbortError(shareDecision.status, shareDecision.error);
+                    }
+                  }
+                } else {
+                  if (!directShare.targetUserId) {
+                    throw new CloudDocShareRouteAbortError(403, 'forbidden');
+                  }
+                  if (directShare.targetUserId === nextOwnerUserId) {
+                    selfSharesToRevoke.push(directShare);
+                    continue;
+                  }
+                  const recipient = await tx.queryOne<{ id: string; status: string }>(
+                    'SELECT id, status FROM users WHERE id = $1',
+                    [directShare.targetUserId],
+                  );
+                  if (!recipient || (recipient.status && recipient.status !== 'active')) {
+                    throw new CloudDocShareRouteAbortError(403, 'forbidden');
+                  }
+                  if (plugin?.authorizeCloudDocShareInTx) {
+                    const shareDecision = await plugin.authorizeCloudDocShareInTx(tx, {
+                      actorUserId: nextOwnerUserId,
+                      shareMode: 'user',
+                      targetTeamId: null,
+                      targetUserId: directShare.targetUserId,
+                    });
+                    if (!shareDecision.allowed) {
+                      throw new CloudDocShareRouteAbortError(shareDecision.status, shareDecision.error);
+                    }
+                  }
+                }
+              }
             }
 
             const row = await updateCloudDocMetadata(tx, {
@@ -6210,6 +6272,30 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             });
             if (!row) {
               return { status: 'conflict' as const, currentVersion: liveVersion };
+            }
+            if (nextOwnerUserId !== undefined && selfSharesToRevoke.length > 0) {
+              for (const selfShare of selfSharesToRevoke) {
+                const revokedSelf = await revokeCloudDocShare(tx, {
+                  shareId: selfShare.id,
+                  ownerUserId: nextOwnerUserId,
+                });
+                if (revokedSelf && plugin?.onCloudDocShareChangedInTx) {
+                  await plugin.onCloudDocShareChangedInTx(tx, {
+                    changeKind: 'revoke',
+                    actorUserId: auth.userId,
+                    targetKind: 'doc',
+                    targetId: docId,
+                    shareId: selfShare.id,
+                    shareMode: selfShare.shareMode,
+                    targetTeamId: selfShare.targetTeamId,
+                    targetUserId: selfShare.targetUserId,
+                    previousRole: selfShare.role,
+                    newRole: null,
+                    previousAllowDownload: Boolean(selfShare.allowDownload),
+                    newAllowDownload: null,
+                  });
+                }
+              }
             }
             return { status: 'ok' as const, row };
           });

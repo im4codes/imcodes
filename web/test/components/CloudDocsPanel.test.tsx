@@ -3700,4 +3700,62 @@ describe('CloudDocsPanel', () => {
       expect(updateCloudDocApiMock).toHaveBeenCalledWith('owned-1', { folderId: 'sfld-edit' });
     });
   });
+
+  it('normalizes shared-doc Move picker initial selection when the doc lives in a non-editable parent folder', async () => {
+    const aliceFolderA: SharedCloudFolderItem = {
+      id: 'sfld-a',
+      userId: 'alice-1',
+      name: 'Editable A',
+      parentId: null,
+      createdAt: 1,
+      updatedAt: 1,
+      aiIndexMode: 'auto',
+      role: 'editor',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedTeamName: null,
+    };
+    const directSharedDocInPrivateFolder: SharedCloudDocItem = {
+      id: 'sdoc-direct',
+      userId: 'alice-1',
+      folderId: 'fld-unshared-private',
+      name: 'DirectGrant.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 512,
+      docVersion: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      role: 'editor',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedVia: 'doc',
+      sharedTeamName: null,
+      folderName: 'Private',
+    };
+
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [],
+      docs: [],
+      sharedFolders: [aliceFolderA],
+      sharedDocs: [directSharedDocInPrivateFolder],
+    });
+    updateCloudDocApiMock.mockResolvedValueOnce({ doc: { ...directSharedDocInPrivateFolder, folderId: 'sfld-a' } });
+
+    render(<CloudDocsPanel initialTab="shared" />);
+    await screen.findByTestId('shared-cloud-doc-row-sdoc-direct');
+
+    fireEvent.click(screen.getByTestId('shared-cloud-doc-more-sdoc-direct'));
+    fireEvent.click(screen.getByTestId('move-shared-cloud-doc-sdoc-direct'));
+
+    const moveSelect = screen.getByTestId('cloud-docs-move-select') as HTMLSelectElement;
+    expect(moveSelect.value).toBe('sfld-a');
+    expect((screen.getByTestId('cloud-docs-move-submit') as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId('cloud-docs-move-submit'));
+    await waitFor(() => {
+      expect(updateCloudDocApiMock).toHaveBeenCalledWith('sdoc-direct', { folderId: 'sfld-a' });
+    });
+  });
 });

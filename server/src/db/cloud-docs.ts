@@ -1496,25 +1496,36 @@ export async function getCloudDocShareById(
 
 export async function revokeCloudDocShare(
   db: Database,
-  params: { shareId: string; createdBy: string },
+  params: { shareId: string; ownerUserId?: string; createdBy?: string },
 ): Promise<boolean> {
+  const actorOwnerId = params.ownerUserId ?? params.createdBy;
+  if (!actorOwnerId) {
+    return false;
+  }
   return runInTx(db, async (tx) => {
     const existing = await getCloudDocShareById(tx, params.shareId);
     if (!existing || existing.revoked_at !== null) {
       return false;
     }
-    // Parent-before-share lock ordering: serializes revoke with concurrent subscribe FOR SHARE chain.
+    // Parent-before-share lock ordering: serializes revoke with concurrent subscribe FOR SHARE chain,
+    // and authorizes against the locked target's current owner (keeping created_by strictly historical).
+    let currentTargetOwnerId: string | null = null;
     if (existing.target_kind === 'doc') {
-      await getCloudDocByIdForUpdate(tx, existing.target_id);
+      const doc = await getCloudDocByIdForUpdate(tx, existing.target_id);
+      currentTargetOwnerId = doc?.user_id ?? null;
     } else {
-      await getCloudDocFolderByIdForUpdate(tx, existing.target_id);
+      const folder = await getCloudDocFolderByIdForUpdate(tx, existing.target_id);
+      currentTargetOwnerId = folder?.user_id ?? null;
+    }
+    if (!currentTargetOwnerId || currentTargetOwnerId !== actorOwnerId) {
+      return false;
     }
     const now = Date.now();
     const res = await tx.execute(
       `UPDATE cloud_doc_shares
        SET revoked_at = $1, updated_at = $2
-       WHERE id = $3 AND created_by = $4 AND revoked_at IS NULL`,
-      [now, now, params.shareId, params.createdBy],
+       WHERE id = $3 AND revoked_at IS NULL`,
+      [now, now, params.shareId],
     );
     return res.changes > 0;
   });
