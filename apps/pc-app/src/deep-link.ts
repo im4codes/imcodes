@@ -4,8 +4,18 @@ import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 export const PC_APP_DEEP_LINK_CHANNELS = Object.freeze({
   consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
   setReady: 'imcodes:pc-deep-link:set-ready',
+  ackOpen: 'imcodes:pc-deep-link:ack',
   openEvent: 'imcodes:pc-deep-link:open',
 } as const);
+
+export interface PcAppDeepLinkOpenPayload {
+  url: string;
+  seq: number;
+}
+
+export type PcAppDeepLinkPreReadyEvent =
+  | { kind: 'open-url'; url: string }
+  | { kind: 'second-instance'; argv: readonly string[] };
 
 export const PC_APP_PROTOCOL_SCHEME = 'imcodes';
 export const PC_APP_DEEP_LINK_MAX_AGE_MS = 10 * 60 * 1000;
@@ -68,12 +78,19 @@ export interface PcAppDeepLinkControllerDeps {
   maxAgeMs?: number;
 }
 
+export interface PendingPcAppDeepLinkSummary {
+  targetOrigin: string | null;
+  seq: number;
+}
+
 export interface PcAppDeepLinkController {
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
   queueInitialUrl: (rawUrl: string) => boolean;
   queueInitialFromArgv: (argv: readonly string[]) => boolean;
+  peekPending: () => PendingPcAppDeepLinkSummary | null;
   peekPendingTargetOrigin: () => string | null;
+  clearPendingIfSeq: (seq: number) => void;
   handleExternalUrl: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
   handleArgv: (argv: readonly string[], source?: PcAppDeepLinkSource) => Promise<boolean>;
   onDidNavigate: (trustedOrigin: string | null) => void;
@@ -359,6 +376,7 @@ export function createPcAppDeepLinkController(
   let pendingLaunch: PendingPcAppDeepLink | null = null;
   let rendererReadyOrigin: string | null = null;
   let consumedInCurrentNavigation = false;
+  let lastDeliveredSeqInReadySession: number | null = null;
   let latestRequestSeq = 0;
 
   const isExpired = (entry: PendingPcAppDeepLink): boolean => {
@@ -393,13 +411,14 @@ export function createPcAppDeepLinkController(
     }
   };
 
-  const tryDeliverOverOpenEvent = (rawUrl: string, origin: string): boolean => {
+  const tryDeliverOverOpenEvent = (payload: PcAppDeepLinkOpenPayload, origin: string): boolean => {
     const win = deps.getMainWindow();
     if (!win || win.isDestroyed() || typeof win.webContents.send !== 'function') {
       return false;
     }
     try {
-      win.webContents.send(PC_APP_DEEP_LINK_CHANNELS.openEvent, rawUrl);
+      win.webContents.send(PC_APP_DEEP_LINK_CHANNELS.openEvent, payload);
+      lastDeliveredSeqInReadySession = payload.seq;
       return true;
     } catch (err) {
       deps.onError?.('deliver', err, origin);
@@ -407,7 +426,7 @@ export function createPcAppDeepLinkController(
     }
   };
 
-  const flushPendingToReadyRenderer = (current: string): boolean => {
+  const flushPendingToReadyRenderer = (current: string, allowResendToSameSession = false): boolean => {
     if (!pendingLaunch) return false;
     if (isExpired(pendingLaunch)) {
       pendingLaunch = null;
@@ -422,14 +441,15 @@ export function createPcAppDeepLinkController(
     if (rendererReadyOrigin !== current) {
       return false;
     }
-    const candidate = pendingLaunch;
-    if (!tryDeliverOverOpenEvent(candidate.rawUrl, current)) {
+    if (!allowResendToSameSession && lastDeliveredSeqInReadySession === pendingLaunch.seq) {
       return false;
     }
-    if (pendingLaunch?.seq === candidate.seq) {
-      pendingLaunch = null;
-    }
-    return true;
+    // Keep pendingLaunch until the active renderer explicitly acks consumption (or navigation changes),
+    // so an in-flight unsubscribe/disposed gap never silently loses the event.
+    return tryDeliverOverOpenEvent(
+      { url: pendingLaunch.rawUrl, seq: pendingLaunch.seq },
+      current,
+    );
   };
 
   const queueInitialUrl = (rawUrl: string): boolean => {
@@ -448,13 +468,21 @@ export function createPcAppDeepLinkController(
     return true;
   };
 
-  const peekPendingTargetOrigin = (): string | null => {
+  const peekPending = (): PendingPcAppDeepLinkSummary | null => {
     if (!pendingLaunch) return null;
     if (isExpired(pendingLaunch)) {
       pendingLaunch = null;
       return null;
     }
-    return pendingLaunch.targetOrigin;
+    return { targetOrigin: pendingLaunch.targetOrigin, seq: pendingLaunch.seq };
+  };
+
+  const peekPendingTargetOrigin = (): string | null => {
+    return peekPending()?.targetOrigin ?? null;
+  };
+
+  const clearPendingIfSeq = (seq: number): void => {
+    clearIfSeq(seq);
   };
 
   const handleExternalUrl = async (
@@ -474,6 +502,7 @@ export function createPcAppDeepLinkController(
           await deps.selectTrustedServer(desiredOrigin);
         } catch (err) {
           clearIfSeq(requestSeq);
+          if (requestSeq !== latestRequestSeq) return false;
           deps.onError?.('navigate', err, desiredOrigin);
           return false;
         }
@@ -485,6 +514,7 @@ export function createPcAppDeepLinkController(
       await deps.focusWindow();
     } catch (err) {
       clearIfSeq(requestSeq);
+      if (requestSeq !== latestRequestSeq) return false;
       deps.onError?.('focus', err, parsed.targetOrigin);
       return false;
     }
@@ -501,6 +531,7 @@ export function createPcAppDeepLinkController(
         await deps.selectTrustedServer(desiredOrigin);
       } catch (err) {
         clearIfSeq(requestSeq);
+        if (requestSeq !== latestRequestSeq) return false;
         deps.onError?.('navigate', err, desiredOrigin);
         return false;
       }
@@ -509,18 +540,15 @@ export function createPcAppDeepLinkController(
       }
       const nextCurrent = deps.getCurrentTrustedOrigin();
       if (nextCurrent && rendererReadyOrigin === nextCurrent && consumedInCurrentNavigation) {
-        flushPendingToReadyRenderer(nextCurrent);
+        flushPendingToReadyRenderer(nextCurrent, false);
       }
       return true;
     }
 
-    if (current && rendererReadyOrigin === current && tryDeliverOverOpenEvent(parsed.rawUrl, current)) {
-      // Warm delivery succeeds over an active renderer subscription; supersede any unconsumed pending launch.
-      pendingLaunch = null;
-      return true;
-    }
-
     storePending(parsed, desiredOrigin, requestSeq);
+    if (current && rendererReadyOrigin === current) {
+      tryDeliverOverOpenEvent({ url: parsed.rawUrl, seq: requestSeq }, current);
+    }
     return true;
   };
 
@@ -572,22 +600,61 @@ export function createPcAppDeepLinkController(
     const isReady = ready === true;
     if (!isReady) {
       rendererReadyOrigin = null;
+      lastDeliveredSeqInReadySession = null;
       return { ok: true };
     }
     const current = deps.getCurrentTrustedOrigin();
     if (!current) {
       rendererReadyOrigin = null;
+      lastDeliveredSeqInReadySession = null;
       return { ok: false };
     }
     rendererReadyOrigin = current;
+    // New active subscription can receive any previously unacked pending event.
+    lastDeliveredSeqInReadySession = null;
     if (consumedInCurrentNavigation) {
-      flushPendingToReadyRenderer(current);
+      flushPendingToReadyRenderer(current, true);
     }
     return { ok: true };
   };
 
+  const handleAckOpen = async (
+    event: PcAppIpcInvokeEventLike,
+    payload: unknown,
+  ): Promise<{ ok: boolean }> => {
+    if (!deps.isTrustedSender(event)) {
+      return { ok: false };
+    }
+    const current = deps.getCurrentTrustedOrigin();
+    if (!current || !pendingLaunch) {
+      return { ok: false };
+    }
+    let ackSeq: number | null = null;
+    let ackUrl: string | null = null;
+    if (typeof payload === 'string') {
+      ackUrl = payload;
+    } else if (payload && typeof payload === 'object') {
+      const obj = payload as { url?: unknown; seq?: unknown };
+      if (typeof obj.url === 'string') ackUrl = obj.url;
+      if (typeof obj.seq === 'number' && Number.isSafeInteger(obj.seq)) ackSeq = obj.seq;
+    }
+    if (ackSeq !== null) {
+      if (pendingLaunch.seq === ackSeq) {
+        pendingLaunch = null;
+        return { ok: true };
+      }
+      return { ok: false };
+    }
+    if (ackUrl !== null && pendingLaunch.rawUrl === ackUrl) {
+      pendingLaunch = null;
+      return { ok: true };
+    }
+    return { ok: false };
+  };
+
   const onDidNavigate = (trustedOrigin: string | null): void => {
     rendererReadyOrigin = null;
+    lastDeliveredSeqInReadySession = null;
     consumedInCurrentNavigation = false;
     if (
       pendingLaunch
@@ -601,12 +668,13 @@ export function createPcAppDeepLinkController(
 
   const onDidFinishLoad = (trustedOrigin: string | null): void => {
     if (trustedOrigin && rendererReadyOrigin === trustedOrigin && consumedInCurrentNavigation) {
-      flushPendingToReadyRenderer(trustedOrigin);
+      flushPendingToReadyRenderer(trustedOrigin, false);
     }
   };
 
   const clearRendererReady = (): void => {
     rendererReadyOrigin = null;
+    lastDeliveredSeqInReadySession = null;
   };
 
   const clearPending = (): void => {
@@ -617,6 +685,7 @@ export function createPcAppDeepLinkController(
   const unregisterIpc = (ipcMain: PcAppIpcMainLike): void => {
     ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl);
     ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.setReady);
+    ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.ackOpen);
     if (registeredIpc === ipcMain) {
       registeredIpc = null;
     }
@@ -628,8 +697,10 @@ export function createPcAppDeepLinkController(
     }
     ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl);
     ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.setReady);
+    ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.ackOpen);
     ipcMain.handle(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl, handleConsumeLaunchUrl);
     ipcMain.handle(PC_APP_DEEP_LINK_CHANNELS.setReady, handleSetReady);
+    ipcMain.handle(PC_APP_DEEP_LINK_CHANNELS.ackOpen, handleAckOpen);
     registeredIpc = ipcMain;
   };
 
@@ -638,7 +709,9 @@ export function createPcAppDeepLinkController(
     unregisterIpc,
     queueInitialUrl,
     queueInitialFromArgv,
+    peekPending,
     peekPendingTargetOrigin,
+    clearPendingIfSeq,
     handleExternalUrl,
     handleArgv,
     onDidNavigate,
@@ -646,4 +719,23 @@ export function createPcAppDeepLinkController(
     clearRendererReady,
     clearPending,
   };
+}
+
+/**
+ * Replay launch-time argv and buffered pre-ready OS events (`open-url` / `second-instance`)
+ * strictly in arrival order so the latest external activation wins cleanly.
+ */
+export function replayPreReadyDeepLinkEvents(
+  controller: Pick<PcAppDeepLinkController, 'queueInitialFromArgv' | 'queueInitialUrl'>,
+  initialArgv: readonly string[],
+  preReadyEvents: readonly PcAppDeepLinkPreReadyEvent[],
+): void {
+  controller.queueInitialFromArgv(initialArgv);
+  for (const event of preReadyEvents) {
+    if (event.kind === 'open-url') {
+      controller.queueInitialUrl(event.url);
+    } else {
+      controller.queueInitialFromArgv(event.argv);
+    }
+  }
 }

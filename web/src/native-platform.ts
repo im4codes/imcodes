@@ -200,6 +200,7 @@ export interface PcAppLocalNodeBridge {
 
 export interface PcAppDeepLinkBridge {
   consumeLaunchUrl?: () => Promise<string | null>;
+  ack?: (rawUrl: string) => Promise<unknown> | unknown;
   subscribe?: (listener: (rawUrl: string) => void) => () => void;
 }
 

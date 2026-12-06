@@ -678,8 +678,12 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
     const handleOpenCandidate = (rawCandidate: unknown): void => {
       if (disposed) return;
       const rawUrl = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
-      if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) return;
+      if (!rawUrl || !isExternalDeepLinkRouteCandidate(rawUrl)) {
+        if (rawUrl) void Promise.resolve(pcAppApi?.ack?.(rawUrl)).catch(() => {});
+        return;
+      }
       const accepted = emitRaw(rawUrl, 'open');
+      void Promise.resolve(pcAppApi?.ack?.(rawUrl)).catch(() => {});
       if (!accepted) return;
       // Only definitively trusted/accepted warm events suppress an in-flight or stashed cold-launch URL;
       // deferred candidates (awaiting native host hydration) must not drop a valid cold launch.

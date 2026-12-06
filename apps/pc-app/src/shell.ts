@@ -364,22 +364,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const loadWelcomeOrLastServer = async (win: ShellWindowLike) => {
-    const pendingOrigin = deepLinkControllerRef?.peekPendingTargetOrigin() ?? null;
-    if (pendingOrigin && store.trustedOrigins().has(pendingOrigin)) {
+    const pending = deepLinkControllerRef?.peekPending() ?? null;
+    if (pending?.targetOrigin && store.trustedOrigins().has(pending.targetOrigin)) {
+      const attemptNavSeq = controller.getNavSeq();
       try {
-        await selectTrustedServer(pendingOrigin);
+        await selectTrustedServer(pending.targetOrigin);
         return;
       } catch (err) {
-        deepLinkControllerRef?.clearPending();
-        voice.appendLog(`deep-link startup load failed origin=${pendingOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
+        deepLinkControllerRef?.clearPendingIfSeq(pending.seq);
+        if (controller.getNavSeq() !== attemptNavSeq + 1) {
+          // A newer navigation superseded this startup attempt — never fall back over it.
+          return;
+        }
+        voice.appendLog(`deep-link startup load failed origin=${pending.targetOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
       }
     }
     const lastOrigin = store.getLastOrigin();
     if (lastOrigin && store.trustedOrigins().has(lastOrigin)) {
+      const attemptNavSeq = controller.getNavSeq();
       try {
         await selectTrustedServer(lastOrigin);
         return;
       } catch (err) {
+        if (controller.getNavSeq() !== attemptNavSeq + 1) {
+          return;
+        }
         voice.appendLog(`startup server load failed origin=${lastOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
       }
     }

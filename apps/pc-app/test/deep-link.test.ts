@@ -10,6 +10,7 @@ import {
   extractDeepLinkFromArgv,
   filterPcAppDeepLinkUrl,
   registerPcAppProtocolClient,
+  replayPreReadyDeepLinkEvents,
 } from '../src/deep-link.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import { ServerStore } from '../src/servers.js';
@@ -282,17 +283,20 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
     controller.registerIpc(ipcMain);
     const consumeHandler = handlers.get(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl)!;
     const setReadyHandler = handlers.get(PC_APP_DEEP_LINK_CHANNELS.setReady)!;
+    const ackHandler = handlers.get(PC_APP_DEEP_LINK_CHANNELS.ackOpen)!;
     expect(typeof consumeHandler).toBe('function');
     expect(typeof setReadyHandler).toBe('function');
+    expect(typeof ackHandler).toBe('function');
 
     // Cold launch queues URL without premature IPC event during navigation.
     expect(controller.queueInitialUrl('imcodes://open?kind=session&session=s1')).toBe(true);
     expect(controller.peekPendingTargetOrigin()).toBe('https://alpha.example.com');
 
-    // Untrusted sender / missing active origin cannot consume or mark ready.
+    // Untrusted sender / missing active origin cannot consume, mark ready, or ack.
     trustedSender = false;
     await expect(consumeHandler({})).resolves.toBeNull();
     await expect(setReadyHandler({}, true)).resolves.toEqual({ ok: false });
+    await expect(ackHandler({}, { url: 'imcodes://open?kind=session&session=s1', seq: 1 })).resolves.toEqual({ ok: false });
     trustedSender = true;
     await expect(consumeHandler({})).resolves.toBeNull();
     await expect(setReadyHandler({}, true)).resolves.toEqual({ ok: false });
@@ -310,17 +314,50 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
     await expect(consumeHandler({})).resolves.toBeNull();
 
     // Reverse race: consumeLaunchUrl() ran (setting consumedInCurrentNavigation=true), then a new link arrives
-    // BEFORE setReady(true) (or during StrictMode remount unsubscribe gap). Subsequent setReady(true) flushes it via openEvent!
+    // BEFORE setReady(true). Subsequent setReady(true) flushes it via openEvent!
     await expect(controller.handleExternalUrl('imcodes://open?session=reverse-race', 'open')).resolves.toBe(true);
     expect(send).not.toHaveBeenCalled();
     await expect(setReadyHandler({}, true)).resolves.toEqual({ ok: true });
-    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://open?session=reverse-race');
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://open?session=reverse-race',
+      seq: 3,
+    });
+    await expect(ackHandler({}, { url: 'imcodes://open?session=reverse-race', seq: 3 })).resolves.toEqual({ ok: true });
     send.mockClear();
 
-    // Warm open on already-ready renderer pushes immediately via webContents.send and focuses window.
+    // Async IPC unsubscribe / disposed gap: if renderer unmounted BEFORE setReady(false) reaches main,
+    // main still sees ready=true and sends { url, seq }, keeping pending until ackOpen arrives!
+    // Unacked send is cleanly replayed on remount setReady(true) after delayed setReady(false).
+    await expect(controller.handleExternalUrl('imcodes://open?session=ipc-gap', 'open')).resolves.toBe(true);
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://open?session=ipc-gap',
+      seq: 4,
+    });
+    // No ack arrives (renderer disposed during unmount gap); delayed setReady(false) then Mount 2 setReady(true):
+    send.mockClear();
+    await expect(setReadyHandler({}, false)).resolves.toEqual({ ok: true });
+    await expect(setReadyHandler({}, true)).resolves.toEqual({ ok: true });
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://open?session=ipc-gap',
+      seq: 4,
+    });
+
+    // Stale ack (wrong seq) does NOT clear newer duplicate click!
+    await expect(controller.handleExternalUrl('imcodes://open?session=ipc-gap', 'open')).resolves.toBe(true);
+    await expect(ackHandler({}, { url: 'imcodes://open?session=ipc-gap', seq: 4 })).resolves.toEqual({ ok: false });
+    expect(controller.peekPending()?.seq).toBe(5);
+    await expect(ackHandler({}, { url: 'imcodes://open?session=ipc-gap', seq: 5 })).resolves.toEqual({ ok: true });
+    expect(controller.peekPending()).toBeNull();
+    send.mockClear();
+
+    // Warm open on already-ready renderer pushes immediately via webContents.send and clears cleanly on ack.
     await expect(controller.handleExternalUrl('imcodes://voice', 'open')).resolves.toBe(true);
-    expect(focusWindow).toHaveBeenCalledTimes(3);
-    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://voice');
+    expect(focusWindow).toHaveBeenCalledTimes(5);
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://voice',
+      seq: 6,
+    });
+    await expect(ackHandler({}, { url: 'imcodes://voice', seq: 6 })).resolves.toEqual({ ok: true });
 
     // Listener detach revokes readiness so subsequent opens queue instead of firing into void.
     send.mockClear();
@@ -328,7 +365,11 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
     await expect(controller.handleExternalUrl('imcodes://task-mode', 'open')).resolves.toBe(true);
     expect(send).not.toHaveBeenCalled();
     await expect(setReadyHandler({}, true)).resolves.toEqual({ ok: true });
-    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://task-mode');
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://task-mode',
+      seq: 7,
+    });
+    await expect(ackHandler({}, { url: 'imcodes://task-mode', seq: 7 })).resolves.toEqual({ ok: true });
 
     // Targeted HTTPS deep link for Beta while on Alpha resets readiness across navigation and delivers via launch queue.
     send.mockClear();
@@ -380,11 +421,16 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
     const { ipcMain, handlers } = createMockIpcMain();
     controller.registerIpc(ipcMain);
     await handlers.get(PC_APP_DEEP_LINK_CHANNELS.setReady)!({}, true);
+    const ackHandler = handlers.get(PC_APP_DEEP_LINK_CHANNELS.ackOpen)!;
 
     // Slow first deep link targeting Beta starts awaiting focusWindow; newer Alpha link arrives concurrently and wins.
     const slowFirst = controller.handleExternalUrl('https://beta.example.com/open?session=old', 'open');
     await expect(controller.handleExternalUrl('imcodes://voice', 'open')).resolves.toBe(true);
-    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://voice');
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://voice',
+      seq: 2,
+    });
+    await expect(ackHandler({}, { url: 'imcodes://voice', seq: 2 })).resolves.toEqual({ ok: true });
 
     releaseFirstFocus();
     await expect(slowFirst).resolves.toBe(false);
@@ -400,7 +446,159 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
     expect(currentTrustedOrigin).toBe('https://alpha.example.com');
 
     await expect(controller.handleExternalUrl('imcodes://task-mode', 'open')).resolves.toBe(true);
-    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://task-mode');
+    expect(send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://task-mode',
+      seq: 4,
+    });
+  });
+
+  it('replays mixed pre-ready open-url and second-instance events strictly in arrival order', async () => {
+    const controller = createPcAppDeepLinkController({
+      isTrustedSender: () => true,
+      getTrustedOrigins: () => new Set(['https://alpha.example.com']),
+      getLastOrigin: () => 'https://alpha.example.com',
+      getFirstSavedOrigin: () => 'https://alpha.example.com',
+      getCurrentTrustedOrigin: () => 'https://alpha.example.com',
+      getMainWindow: () => null,
+      focusWindow: async () => {},
+      selectTrustedServer: async (o) => o,
+    });
+
+    const { ipcMain, handlers } = createMockIpcMain();
+    controller.registerIpc(ipcMain);
+
+    // Arrival order: initial argv -> open-url(first) -> second-instance -> open-url(latest).
+    replayPreReadyDeepLinkEvents(
+      controller,
+      ['/usr/bin/imcodes', 'imcodes://open?session=from-argv'],
+      [
+        { kind: 'open-url', url: 'imcodes://open?session=early-open-url' },
+        { kind: 'second-instance', argv: ['/usr/bin/imcodes', 'imcodes://open?session=mid-second-instance'] },
+        { kind: 'open-url', url: 'imcodes://open?session=latest-open-url' },
+      ],
+    );
+
+    await expect(handlers.get(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl)!({})).resolves.toBe(
+      'imcodes://open?session=latest-open-url',
+    );
+  });
+
+  it('preserves newer navigation and pending deep link when an aborted older navigation fails', async () => {
+    const store = new ServerStore(tempDir);
+    const serverA = store.addServer('https://alpha.example.com', 'Alpha').origin;
+    const serverB = store.addServer('https://beta.example.com', 'Beta').origin;
+    store.setLastOrigin(serverA);
+
+    let releaseFirstLoad!: () => void;
+    let blockNextAlphaLoad = false;
+    const { ipcMain, handlers } = createMockIpcMain();
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({
+          webPreferences: opts.webPreferences,
+          loadSpy: async (u) => {
+            if (u === serverA && blockNextAlphaLoad) {
+              blockNextAlphaLoad = false;
+              await new Promise<void>((_resolve, reject) => {
+                releaseFirstLoad = () => reject(new Error('ERR_ABORTED'));
+              });
+            }
+          },
+        });
+        return createdWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: vi.fn(),
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    await shell.ensureWindow();
+    // Start slow selectServer(Alpha), then overlap with deep link switching to Beta!
+    blockNextAlphaLoad = true;
+    const abortedNav = shell.selectServer(serverA).catch((e) => e);
+    await expect(shell.handleExternalDeepLink(`${serverB}/open?session=new-beta`, 'open')).resolves.toBe(true);
+
+    // Aborted older loadURL rejects now -> MUST NOT wipe Beta activeOrigin, lastOrigin, or pending Beta link!
+    releaseFirstLoad();
+    await abortedNav;
+    expect(shell.controller.currentTrustedOrigin()).toBe(serverB);
+    expect(shell.store.getLastOrigin()).toBe(serverB);
+    expect(shell.deepLink.peekPendingTargetOrigin()).toBe(serverB);
+
+    createdWin.setUrlForTest(serverB);
+    createdWin.webContentsEmitter.emit('did-navigate', {}, serverB);
+    createdWin.webContentsEmitter.emit('did-finish-load');
+    await expect(
+      handlers.get(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl)!({
+        sender: createdWin.webContents,
+        senderFrame: (createdWin.webContents as { mainFrame: { parent: null; url: string } }).mainFrame,
+      } as PcAppIpcInvokeEventLike),
+    ).resolves.toBe(`${serverB}/open?session=new-beta`);
+
+    await shell.dispose();
+  });
+
+  it('does not fall back to Welcome or clear newer deep link when startup server load is superseded mid-flight', async () => {
+    const store = new ServerStore(tempDir);
+    const serverA = store.addServer('https://alpha.example.com', 'Alpha').origin;
+    const serverB = store.addServer('https://beta.example.com', 'Beta').origin;
+    store.setLastOrigin(null);
+
+    let rejectStartupLoad!: () => void;
+    const loadHistory: string[] = [];
+    const { ipcMain } = createMockIpcMain();
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain,
+      createMainWindow: (opts) =>
+        createFakeShellWindow({
+          webPreferences: opts.webPreferences,
+          loadSpy: async (u) => {
+            loadHistory.push(u);
+            if (u === serverA) {
+              await new Promise<void>((_resolve, reject) => {
+                rejectStartupLoad = () => reject(new Error('ERR_ABORTED'));
+              });
+            }
+          },
+        }),
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: vi.fn(),
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    expect(shell.deepLink.queueInitialUrl(`${serverA}/open?session=cold-old`)).toBe(true);
+    const startupPromise = shell.ensureWindow();
+    // Wait a microtask for ensureWindow -> selectTrustedServer(serverA) to enter loadURL(serverA).
+    await vi.waitFor(() => expect(loadHistory).toEqual([serverA]));
+
+    // Overlapping warm deep link targeting Beta interrupts startup Alpha load:
+    await expect(shell.handleExternalDeepLink(`${serverB}/open?session=hot-new`, 'open')).resolves.toBe(true);
+    rejectStartupLoad();
+    await startupPromise;
+
+    // Startup catch MUST NOT fall back to Welcome/lastOrigin or clear Beta's pending deep link!
+    expect(loadHistory).toEqual([serverA, serverB]);
+    expect(shell.controller.currentTrustedOrigin()).toBe(serverB);
+    expect(shell.deepLink.peekPendingTargetOrigin()).toBe(serverB);
+    await shell.dispose();
   });
 
   it('recovers in createPcAppShell when initial deep-link server load fails and preserves prior origin on loadURL error', async () => {
@@ -461,7 +659,10 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
     await expect(shell.handleExternalDeepLink(`${serverB}/open?session=still-offline`, 'open')).resolves.toBe(false);
     expect(shell.controller.currentTrustedOrigin()).toBe(serverA);
     await expect(shell.handleExternalDeepLink('imcodes://voice', 'open')).resolves.toBe(true);
-    expect(createdWin.send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://voice');
+    expect(createdWin.send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://voice',
+      seq: expect.any(Number),
+    });
 
     // Once Beta recovers online, external deep link switches and delivers cleanly.
     failBeta = false;
@@ -562,7 +763,10 @@ describe('PC App deep-link validation, protocol registration, and shell delivery
 
     // Warm imcodes:// deep link on already-loaded Server B emits push event immediately.
     await expect(shell.handleExternalDeepLink('imcodes://task-mode?serverId=srv2', 'open')).resolves.toBe(true);
-    expect(createdWin.send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, 'imcodes://task-mode?serverId=srv2');
+    expect(createdWin.send).toHaveBeenCalledWith(PC_APP_DEEP_LINK_CHANNELS.openEvent, {
+      url: 'imcodes://task-mode?serverId=srv2',
+      seq: expect.any(Number),
+    });
 
     // Welcome screen (`data:` URL) never receives the bridge / consumes pending launches.
     await shell.showServerPicker();

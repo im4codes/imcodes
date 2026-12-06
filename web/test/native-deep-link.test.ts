@@ -826,4 +826,67 @@ describe('installExternalDeepLinkListener', () => {
     expect(fakeBridge.consumeLaunchUrl).toHaveBeenCalledTimes(1);
     cleanup2();
   });
+
+  it('skips ack when PC App listener already disposed before remove completes so remount still receives the link', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    const ackSpy = vi.fn();
+    let activeListener: ((rawUrl: string) => void) | null = null;
+    let unackedUrl: string | null = 'imcodes://open?session=disposed-gap';
+    let delayedRemove = false;
+
+    const fakeBridge: PcAppDeepLinkApi = {
+      consumeLaunchUrl: vi.fn(async () => null),
+      ack: vi.fn((rawUrl) => {
+        ackSpy(rawUrl);
+        if (unackedUrl === rawUrl) unackedUrl = null;
+      }),
+      subscribe: vi.fn((listener) => {
+        activeListener = listener;
+        if (unackedUrl) {
+          const url = unackedUrl;
+          queueMicrotask(() => activeListener?.(url));
+        }
+        return () => {
+          if (!delayedRemove && activeListener === listener) {
+            activeListener = null;
+          }
+        };
+      }),
+    };
+
+    // Start mount 1, let initial subscribe run with consumeLaunchUrl already done cleanly on next scenario:
+    unackedUrl = null;
+    const cleanup1 = installExternalDeepLinkListener({
+      isNative: false,
+      loadPcAppDeepLink: () => fakeBridge,
+      onRawUrl: (url, source) => deliveries.push({ url, source }),
+    });
+    await vi.waitFor(() => expect(activeListener).not.toBeNull());
+    const mount1Listener = activeListener!;
+
+    // Simulate cleanup() firing synchronously while IPC remove is delayed, then event arrives on stale listener:
+    delayedRemove = true;
+    cleanup1();
+    unackedUrl = 'imcodes://open?session=disposed-gap';
+    mount1Listener(unackedUrl);
+    expect(deliveries).toEqual([]);
+    expect(ackSpy).not.toHaveBeenCalled();
+    expect(unackedUrl).toBe('imcodes://open?session=disposed-gap');
+
+    // Mount 2 subscribes, receives unacked link, and calls ack once accepted:
+    delayedRemove = false;
+    const cleanup2 = installExternalDeepLinkListener({
+      isNative: false,
+      loadPcAppDeepLink: () => fakeBridge,
+      onRawUrl: (url, source) => deliveries.push({ url, source }),
+    });
+    await vi.waitFor(() => {
+      expect(deliveries).toEqual([
+        { url: 'imcodes://open?session=disposed-gap', source: 'open' },
+      ]);
+      expect(ackSpy).toHaveBeenCalledWith('imcodes://open?session=disposed-gap');
+    });
+    expect(unackedUrl).toBeNull();
+    cleanup2();
+  });
 });

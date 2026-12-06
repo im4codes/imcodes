@@ -67,6 +67,7 @@ const LOCAL_NODE_CHANNELS = {
 const DEEP_LINK_CHANNELS = {
   consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
   setReady: 'imcodes:pc-deep-link:set-ready',
+  ackOpen: 'imcodes:pc-deep-link:ack',
   openEvent: 'imcodes:pc-deep-link:open',
 } as const;
 
@@ -217,9 +218,24 @@ if (isHttpContext) {
   });
 
   const deepLinkListeners = new Set<(rawUrl: string) => void>();
+  const pendingAckSeqsByUrl = new Map<string, number[]>();
   let deepLinkIpcAttached = false;
-  const handleDeepLinkIpcEvent = (_ipcEvent: unknown, rawUrl: unknown) => {
-    if (typeof rawUrl !== 'string' || rawUrl.length === 0) return;
+  const handleDeepLinkIpcEvent = (_ipcEvent: unknown, payload: unknown) => {
+    let rawUrl = '';
+    let seq: number | null = null;
+    if (typeof payload === 'string') {
+      rawUrl = payload;
+    } else if (payload && typeof payload === 'object') {
+      const candidate = payload as { url?: unknown; seq?: unknown };
+      if (typeof candidate.url === 'string') rawUrl = candidate.url;
+      if (typeof candidate.seq === 'number' && Number.isSafeInteger(candidate.seq)) seq = candidate.seq;
+    }
+    if (!rawUrl) return;
+    if (seq !== null) {
+      const queue = pendingAckSeqsByUrl.get(rawUrl) ?? [];
+      queue.push(seq);
+      pendingAckSeqsByUrl.set(rawUrl, queue);
+    }
     for (const listener of [...deepLinkListeners]) {
       try {
         listener(rawUrl);
@@ -232,6 +248,7 @@ if (isHttpContext) {
     void ipcRenderer.invoke(DEEP_LINK_CHANNELS.setReady, ready).catch(() => {});
   };
   const teardownDeepLinkListeners = () => {
+    pendingAckSeqsByUrl.clear();
     if (!deepLinkIpcAttached) return;
     deepLinkIpcAttached = false;
     deepLinkListeners.clear();
@@ -247,6 +264,15 @@ if (isHttpContext) {
 
   const deepLinkBridge = Object.freeze({
     consumeLaunchUrl: () => ipcRenderer.invoke(DEEP_LINK_CHANNELS.consumeLaunchUrl),
+    ack: (rawUrl: string) => {
+      if (typeof rawUrl !== 'string' || rawUrl.length === 0) return Promise.resolve({ ok: false });
+      const queue = pendingAckSeqsByUrl.get(rawUrl);
+      const seq = queue && queue.length > 0 ? queue.shift() : undefined;
+      if (queue && queue.length === 0) pendingAckSeqsByUrl.delete(rawUrl);
+      return ipcRenderer
+        .invoke(DEEP_LINK_CHANNELS.ackOpen, seq !== undefined ? { url: rawUrl, seq } : { url: rawUrl })
+        .catch(() => ({ ok: false }));
+    },
     subscribe: (listener: (rawUrl: string) => void) => {
       if (typeof listener !== 'function') return () => {};
       const wasEmpty = deepLinkListeners.size === 0;
@@ -263,6 +289,7 @@ if (isHttpContext) {
         deepLinkListeners.delete(listener);
         if (deepLinkListeners.size === 0 && deepLinkIpcAttached) {
           deepLinkIpcAttached = false;
+          pendingAckSeqsByUrl.clear();
           ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
           notifyDeepLinkReady(false);
         }

@@ -17,7 +17,11 @@ import {
 } from 'electron';
 import electronUpdater from 'electron-updater';
 import { createPcAppAutoUpdater } from './auto-updater.js';
-import { registerPcAppProtocolClient } from './deep-link.js';
+import {
+  registerPcAppProtocolClient,
+  replayPreReadyDeepLinkEvents,
+  type PcAppDeepLinkPreReadyEvent,
+} from './deep-link.js';
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
 import { createPcAppShell, type PcAppShellInstance } from './shell.js';
@@ -48,11 +52,10 @@ export async function startPcApp(): Promise<void> {
   }
 
   let shellInstance: PcAppShellInstance | null = null;
-  const preReadyOpenUrls: string[] = [];
-  const preReadySecondInstanceArgvs: string[][] = [];
+  const preReadyEvents: PcAppDeepLinkPreReadyEvent[] = [];
 
   // Register open-url and second-instance before whenReady so macOS cold-launch URLs
-  // and concurrent secondary-instance launches are never dropped during startup.
+  // and concurrent secondary-instance launches stay in exact arrival order.
   app.on('open-url', (event, url) => {
     event.preventDefault();
     if (shellInstance) {
@@ -60,7 +63,7 @@ export async function startPcApp(): Promise<void> {
         console.error('[pc-app deep-link] open-url failed:', err);
       });
     } else if (typeof url === 'string' && url.trim()) {
-      preReadyOpenUrls.push(url);
+      preReadyEvents.push({ kind: 'open-url', url });
     }
   });
 
@@ -80,7 +83,7 @@ export async function startPcApp(): Promise<void> {
       return;
     }
     if (Array.isArray(argv) && argv.length > 0) {
-      preReadySecondInstanceArgvs.push(argv);
+      preReadyEvents.push({ kind: 'second-instance', argv });
     }
   });
 
@@ -281,15 +284,8 @@ export async function startPcApp(): Promise<void> {
       }
     },
   });
-  pcShell.deepLink.queueInitialFromArgv(process.argv);
-  for (const url of preReadyOpenUrls) {
-    pcShell.deepLink.queueInitialUrl(url);
-  }
-  for (const argv of preReadySecondInstanceArgvs) {
-    pcShell.deepLink.queueInitialFromArgv(argv);
-  }
-  preReadyOpenUrls.length = 0;
-  preReadySecondInstanceArgvs.length = 0;
+  replayPreReadyDeepLinkEvents(pcShell.deepLink, process.argv, preReadyEvents);
+  preReadyEvents.length = 0;
 
   pcShell.rebuildMenu();
   globalVoice.start();
