@@ -71,7 +71,7 @@ export function createControlledNodeInstallCommandRoutes(
     if (row.os === 'win') {
       const dir = artifactDirectory();
       if (!dir) return c.text('not found\n', 404);
-      const verified = await artifactCatalog.ensureVerified(dir, row.os, row.arch);
+      const verified = await artifactCatalog.ensureVerified(dir, row.os, row.arch, abiProfile);
       if (!verified.ok
         || verified.descriptor.sha256 !== row.artifact_sha256
         || !verified.descriptor.authenticodeSignerSha256

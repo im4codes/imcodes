@@ -20,7 +20,7 @@ import {
   downloadControlledNodeExecutable,
   ApiError,
 } from '../src/api.js';
-import { CONTROLLED_NODE_ABI_GLIBC217 } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217 } from '../../shared/controlled-node-abi.js';
 import { buildControlledNodeDownloadTargets } from '../src/api/machines.js';
 
 afterEach(() => {
@@ -60,6 +60,28 @@ describe('buildControlledNodeDownloadTargets', () => {
       { os: 'win', arch: 'x64' },
       { os: 'mac', arch: 'universal' },
       { os: 'linux', arch: 'x64' },
+    ]);
+  });
+
+  it('keeps modern, glibc217, and edge artifacts as distinct targets in canonical order', () => {
+    const targets = buildControlledNodeDownloadTargets({
+      available: ['win', 'mac', 'linux'],
+      artifacts: [
+        { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 15, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 10, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 20, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 14, sha256: VALID_SHA256 },
+        { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 12, sha256: VALID_SHA256 },
+        { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 11, sha256: VALID_SHA256 },
+      ],
+    });
+    expect(targets).toEqual([
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'linux', arch: 'x64' },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217 },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     ]);
   });
 

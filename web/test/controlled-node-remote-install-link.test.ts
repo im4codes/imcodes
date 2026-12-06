@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.fn();
@@ -215,5 +215,17 @@ describe('ABI-scoped browser tickets', () => {
   it('refuses an older server dropping the requested profile', async () => {
     apiFetch.mockResolvedValueOnce(ticketResponse({ os: 'linux', arch: 'x64' }));
     await expect(mintControlledNodeExecutableTicket(selection)).rejects.toThrow('invalid_ticket_response');
+  });
+
+  it('mints and revokes remote install links for linux arm64 edge', async () => {
+    const edgeSelection = { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE } as const;
+    apiFetch.mockResolvedValueOnce(ticketResponse({ ...edgeSelection, delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK }));
+    const link = await mintControlledNodeRemoteInstallLink(edgeSelection);
+    expect(sentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(new URL(link.url).hash).toContain(`${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`);
+
+    apiFetch.mockResolvedValueOnce({ revoked: true });
+    expect(await revokeControlledNodeRemoteInstallLink(edgeSelection)).toBe(true);
+    expect(sentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
   });
 });

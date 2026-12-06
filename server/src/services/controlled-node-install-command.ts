@@ -1,5 +1,11 @@
 import { linuxControlledNodeAbiDetectionScript } from './controlled-node-abi-detection.js';
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD, type ControlledNodeAbiProfile } from '../../../shared/controlled-node-abi.js';
+import {
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD,
+  normalizeControlledNodeAbiProfile,
+  type ControlledNodeAbiProfile,
+} from '../../../shared/controlled-node-abi.js';
 /**
  * One-line install commands for controlled nodes.
  *
@@ -97,6 +103,7 @@ function renderShellScript(
   serverUrl: string,
   installCode: string,
   os: ControlledNodeOs,
+  arch: ControlledNodeArtifactArch,
   abiProfile?: ControlledNodeAbiProfile,
 ): string {
   const expectOs = os === 'mac' ? 'mac' : 'linux';
@@ -306,7 +313,7 @@ imcodes_install() {
   echo "IM.codes: downloading..."
   if command -v curl >/dev/null 2>&1; then
     set -- --data-urlencode "__TICKET_FIELD__=$imcodes_code"
-    if [ "$imcodes_abi" = '__COMPAT_ABI__' ]; then
+    if [ "$imcodes_abi" != '__MODERN_ABI__' ]; then
       set -- "$@" --data-urlencode "__ABI_FIELD__=$imcodes_abi"
     fi
     curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__ __SCRIPT_CURL_TIMEOUT_FLAGS__ \
@@ -324,7 +331,7 @@ imcodes_install() {
       exit 1
     fi
     imcodes_post_data="__TICKET_FIELD__=$imcodes_code"
-    if [ "$imcodes_abi" = '__COMPAT_ABI__' ]; then
+    if [ "$imcodes_abi" != '__MODERN_ABI__' ]; then
       imcodes_post_data="$imcodes_post_data&__ABI_FIELD__=$imcodes_abi"
     fi
     imcodes_wget --post-data="$imcodes_post_data" \
@@ -419,7 +426,7 @@ imcodes_install() {
     *) exit 1 ;;
   esac
 
-  if [ "$imcodes_abi" = '__COMPAT_ABI__' ] && [ "$imcodes_response_abi" != "$imcodes_abi" ]; then
+  if [ "$imcodes_abi" != '__MODERN_ABI__' ] && [ "$imcodes_response_abi" != "$imcodes_abi" ]; then
     echo "IM.codes: server did not acknowledge the requested ABI; refusing to execute." >&2
     exit 1
   fi
@@ -474,8 +481,9 @@ imcodes_install() {
 
 imcodes_install
 `
-    .replace('__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile))
+    .replace('__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile, arch))
     .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
+    .replace(/__MODERN_ABI__/g, CONTROLLED_NODE_ABI_MODERN)
     .replace(/__COMPAT_ABI__/g, CONTROLLED_NODE_ABI_GLIBC217)
     .replace(/__SERVER_URL__/g, serverUrl)
     .replace(/__INSTALL_CODE__/g, installCode)
@@ -506,10 +514,19 @@ function renderPowerShellScript(
   installCode: string,
   arch: ControlledNodeArtifactArch,
   expectedSignerSha256: string,
+  abiProfile?: ControlledNodeAbiProfile,
 ): string {
   if (!SHA256_RE.test(expectedSignerSha256)) {
     throw new Error('invalid_windows_release_signer_sha256');
   }
+  const normalizedAbi = normalizeControlledNodeAbiProfile(abiProfile) ?? CONTROLLED_NODE_ABI_MODERN;
+  const nonModernAbi = normalizedAbi !== CONTROLLED_NODE_ABI_MODERN ? normalizedAbi : null;
+  const payloadPostBody = nonModernAbi
+    ? `@{ __TICKET_FIELD__ = $code; __ABI_FIELD__ = '${nonModernAbi}' }`
+    : `@{ __TICKET_FIELD__ = $code }`;
+  const responseAbiCheck = nonModernAbi
+    ? `\n    if ([string]$payload.__ABI_FIELD__ -cne '${nonModernAbi}') {\n      Write-Host 'IM.codes: server did not acknowledge the requested ABI; refusing to execute.' -ForegroundColor Red\n      return\n    }`
+    : '';
   const expectArch = arch === CONTROLLED_NODE_ARCH_ARM64 ? 'ARM64' : 'AMD64';
   const publisherTrustScript = buildWindowsReleasePublisherTrustScriptForVariable(
     'binary',
@@ -560,7 +577,7 @@ function Invoke-ImcodesInstall {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Write-Host 'IM.codes: downloading...'
     try {
-      $payloadResponse = Invoke-WebRequest -Uri ($server + '__PAYLOAD_PATH__') -Method Post -Body @{ __TICKET_FIELD__ = $code } -UseBasicParsing -MaximumRedirection 0
+      $payloadResponse = Invoke-WebRequest -Uri ($server + '__PAYLOAD_PATH__') -Method Post -Body __PAYLOAD_POST_BODY__ -UseBasicParsing -MaximumRedirection 0
       $payload = $payloadResponse.Content | ConvertFrom-Json
     } catch {
       Write-Host 'IM.codes: download failed. The install command may have been revoked or used up.' -ForegroundColor Red
@@ -570,7 +587,7 @@ function Invoke-ImcodesInstall {
     if (-not $payload -or -not $payload.artifactUrl -or -not $payload.sha256 -or -not $payload.enrollment) {
       Write-Host 'IM.codes: invalid enrollment payload from server.' -ForegroundColor Red
       return
-    }
+    }__RESPONSE_ABI_CHECK__
     $artifactUri = $null
     if (-not [Uri]::TryCreate([string]$payload.artifactUrl, [System.UriKind]::Absolute, [ref]$artifactUri)) {
       Write-Host 'IM.codes: invalid artifact URL from server.' -ForegroundColor Red
@@ -657,6 +674,9 @@ Invoke-ImcodesInstall
     .replace(/__INSTALL_CODE__/g, installCode)
     .replace(/__EXPECT_ARCH__/g, expectArch)
     .replace('__PUBLISHER_TRUST_SCRIPT__', publisherTrustScript)
+    .replace('__PAYLOAD_POST_BODY__', payloadPostBody)
+    .replace('__RESPONSE_ABI_CHECK__', responseAbiCheck)
+    .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
     .replace(/__PAYLOAD_PATH__/g, CONTROLLED_NODE_INSTALL_PAYLOAD_PATH)
     .replace(/__TICKET_FIELD__/g, CONTROLLED_NODE_INSTALL_TICKET_FIELD)
     .replace(/__INSTALL_SUBCMD__/g, CONTROLLED_NODE_INSTALL_SUBCOMMAND)
@@ -687,11 +707,12 @@ export function renderControlledNodeInstallScript(input: {
         input.installCode,
         input.arch,
         input.windowsAuthenticodeSignerSha256 ?? '',
+        input.abiProfile,
       ),
       contentType: 'text/plain; charset=utf-8',
     }
     : {
-      body: renderShellScript(input.serverUrl, input.installCode, input.os, input.abiProfile),
+      body: renderShellScript(input.serverUrl, input.installCode, input.os, input.arch, input.abiProfile),
       contentType: 'text/plain; charset=utf-8',
     };
 }

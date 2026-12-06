@@ -4,8 +4,10 @@
 // binary while the enrolled machine still reports its real runtime architecture.
 
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILES,
   isControlledNodeAbiTarget,
   normalizeControlledNodeAbiProfile,
   type ControlledNodeAbiProfile,
@@ -51,7 +53,44 @@ export const CONTROLLED_NODE_CANONICAL_ARTIFACTS: readonly ControlledNodeArtifac
 export const CONTROLLED_NODE_ARTIFACT_VARIANTS: readonly ControlledNodeArtifactPair[] = [
   ...CONTROLLED_NODE_CANONICAL_ARTIFACTS,
   { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_GLIBC217 },
+  { os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_MAC, arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
+  { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_ARM64, abiProfile: CONTROLLED_NODE_ABI_EDGE },
 ];
+
+export const CONTROLLED_NODE_MODERN_FILENAMES = {
+  [`${CONTROLLED_NODE_OS_WIN}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-node.exe',
+  [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: 'imcodes-node-macos',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-node-linux',
+} as const;
+
+export const CONTROLLED_NODE_EDGE_FILENAMES = {
+  [`${CONTROLLED_NODE_OS_WIN}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge.exe',
+  [`${CONTROLLED_NODE_OS_MAC}:${CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL}`]: 'imcodes-edge-macos',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_X64}`]: 'imcodes-edge-linux',
+  [`${CONTROLLED_NODE_OS_LINUX}:${CONTROLLED_NODE_ARCH_ARM64}`]: 'imcodes-edge-linux-arm64',
+} as const;
+
+/** Resolve the exact packaged executable filename for a canonical artifact target, or null if unsupported. */
+export function controlledNodeArtifactFilename(
+  os: string,
+  arch: string,
+  abiProfile?: unknown,
+): string | null {
+  const profile = normalizeControlledNodeAbiProfile(abiProfile);
+  if (!profile) return null;
+  if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
+    return os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64
+      ? CONTROLLED_NODE_ABI_PROFILES.GLIBC217.fileName
+      : null;
+  }
+  const key = `${os}:${arch}`;
+  if (profile === CONTROLLED_NODE_ABI_EDGE) {
+    return (CONTROLLED_NODE_EDGE_FILENAMES as Record<string, string | undefined>)[key] ?? null;
+  }
+  return (CONTROLLED_NODE_MODERN_FILENAMES as Record<string, string | undefined>)[key] ?? null;
+}
 
 export const CONTROLLED_NODE_OS_ORDER: readonly ControlledNodeOs[] = [
   CONTROLLED_NODE_OS_WIN,
@@ -288,7 +327,7 @@ export function controlledNodeArtifactKey(
 
 export function isCanonicalControlledNodePair(os: string, arch: string, abiProfile?: unknown): boolean {
   if (!isControlledNodeAbiTarget(os, arch, abiProfile)) return false;
-  return CONTROLLED_NODE_CANONICAL_ARTIFACTS.some((pair) => pair.os === os && pair.arch === arch);
+  return controlledNodeArtifactFilename(os, arch, abiProfile) !== null;
 }
 
 /** Normalize a current artifact target or a legacy macOS runtime target. */
@@ -297,6 +336,19 @@ export function normalizeControlledNodeArtifactPair(os: string, arch: string, ab
   if (!profile || !isControlledNodeAbiTarget(os, arch, profile)) return null;
   if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
     return { os: CONTROLLED_NODE_OS_LINUX, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: profile };
+  }
+  if (profile === CONTROLLED_NODE_ABI_EDGE) {
+    if (os === CONTROLLED_NODE_OS_MAC
+      && (arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL || arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64)) {
+      return { os: CONTROLLED_NODE_OS_MAC, arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL, abiProfile: profile };
+    }
+    if (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64) {
+      return { os: CONTROLLED_NODE_OS_WIN, arch: CONTROLLED_NODE_ARCH_X64, abiProfile: profile };
+    }
+    if (os === CONTROLLED_NODE_OS_LINUX && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64)) {
+      return { os: CONTROLLED_NODE_OS_LINUX, arch, abiProfile: profile };
+    }
+    return null;
   }
   const canonical = CONTROLLED_NODE_CANONICAL_ARTIFACTS.find((pair) => pair.os === os && pair.arch === arch);
   if (canonical) return canonical;
@@ -307,7 +359,19 @@ export function normalizeControlledNodeArtifactPair(os: string, arch: string, ab
   return null;
 }
 
-export function isControlledNodeRuntimePair(os: string, arch: string): boolean {
+export function isControlledNodeRuntimePair(os: string, arch: string, abiProfile?: unknown): boolean {
+  const profile = normalizeControlledNodeAbiProfile(abiProfile);
+  if (!profile) return false;
+  if (profile === CONTROLLED_NODE_ABI_EDGE) {
+    return (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64)
+      || (os === CONTROLLED_NODE_OS_MAC
+        && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64))
+      || (os === CONTROLLED_NODE_OS_LINUX
+        && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64));
+  }
+  if (profile === CONTROLLED_NODE_ABI_GLIBC217) {
+    return os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64;
+  }
   return (os === CONTROLLED_NODE_OS_WIN && arch === CONTROLLED_NODE_ARCH_X64)
     || (os === CONTROLLED_NODE_OS_MAC
       && (arch === CONTROLLED_NODE_ARCH_X64 || arch === CONTROLLED_NODE_ARCH_ARM64))
@@ -319,14 +383,21 @@ export function isControlledNodeArtifactCompatibleWithRuntime(
   artifactArch: string,
   runtimeOs: string,
   runtimeArch: string,
+  abiProfile?: unknown,
 ): boolean {
-  if (!isControlledNodeRuntimePair(runtimeOs, runtimeArch) || artifactOs !== runtimeOs) return false;
+  if (!isControlledNodeRuntimePair(runtimeOs, runtimeArch, abiProfile) || artifactOs !== runtimeOs) return false;
   // Preserve redemption of already-downloaded legacy per-architecture packages.
   if (artifactArch === runtimeArch) return true;
   return artifactOs === CONTROLLED_NODE_OS_MAC
     && artifactArch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL
-    && isCanonicalControlledNodePair(artifactOs, artifactArch);
+    && isCanonicalControlledNodePair(artifactOs, artifactArch, abiProfile);
 }
+
+const ABI_PROFILE_SORT_ORDER = new Map<ControlledNodeAbiProfile, number>([
+  [CONTROLLED_NODE_ABI_MODERN, 0],
+  [CONTROLLED_NODE_ABI_GLIBC217, 1],
+  [CONTROLLED_NODE_ABI_EDGE, 2],
+]);
 
 export function compareControlledNodeArtifactPairs(
   a: ControlledNodeArtifactPair,
@@ -336,7 +407,9 @@ export function compareControlledNodeArtifactPairs(
   if (osCmp !== 0) return osCmp;
   const archCmp = CONTROLLED_NODE_ARCH_ORDER.indexOf(a.arch) - CONTROLLED_NODE_ARCH_ORDER.indexOf(b.arch);
   if (archCmp !== 0) return archCmp;
-  return Number(a.abiProfile === CONTROLLED_NODE_ABI_GLIBC217) - Number(b.abiProfile === CONTROLLED_NODE_ABI_GLIBC217);
+  const aRank = ABI_PROFILE_SORT_ORDER.get(a.abiProfile ?? CONTROLLED_NODE_ABI_MODERN) ?? 0;
+  const bRank = ABI_PROFILE_SORT_ORDER.get(b.abiProfile ?? CONTROLLED_NODE_ABI_MODERN) ?? 0;
+  return aRank - bRank;
 }
 
 /* ────────────────────────────────────────────────────────────────────────── */

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_PROFILES,
@@ -736,5 +737,53 @@ describe('controlled-node upgrade artifact availability', () => {
         os: CONTROLLED_NODE_OS_MAC, arch, artifactDir: dir, artifactCatalog: catalog,
       })).toEqual({ configured: true, available: false, reason: 'desktop_release_manifest_invalid' });
     }
+  });
+
+  it('verifies edge upgrade availability across win:x64, mac:universal, linux:x64, and linux:arm64 without Node desktop worker lockstep', async () => {
+    const dir = makeTempDir();
+    const catalog = new ArtifactCatalog();
+    const version = '2026.12.1-edge.1';
+    const edgeSpecs = [
+      { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64' },
+      { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64' },
+      { fileName: 'imcodes-edge-macos', os: 'mac', arch: 'universal' },
+      { fileName: 'imcodes-edge.exe', os: 'win', arch: 'x64', signer: 'a'.repeat(64) },
+    ] as const;
+
+    for (const spec of edgeSpecs) {
+      const bytes = Buffer.from(`edge-${spec.fileName}-${version}`);
+      writeFileSync(join(dir, spec.fileName), bytes);
+      writeFileSync(join(dir, `${spec.fileName}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: spec.os,
+          arch: spec.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          fileName: spec.fileName,
+          size: bytes.length,
+          sha256: sha256(bytes),
+          ...('signer' in spec ? { authenticodeSignerSha256: spec.signer } : {}),
+        },
+        build: { version },
+      }));
+    }
+
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+
+    // linux:arm64 stays rejected for modern and glibc217.
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
   });
 });

@@ -12,6 +12,7 @@ import { ApiError, configureExpectedUserId } from '../src/api.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildControlledNodeDownloadTargets, type ControlledNodeAvailability, type MachineListItem } from '../src/api/machines.js';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
   normalizeControlledNodeAbiProfile,
@@ -2354,6 +2355,31 @@ it('renders distinct Linux modern and glibc217 compat cards with separate sizes 
   expect(metas[0]).not.toBe(metas[1]);
   expect(metas[0]).toContain('10.0 MB');
   expect(metas[1]).toContain('22.0 MB');
+
+  const daemonTargets = buildControlledNodeDownloadTargets(availability)
+    .filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
+  expect(daemonTargets).toEqual([{ os: 'linux', arch: 'x64' }]);
+});
+
+it('renders distinct edge cards alongside modern and glibc217 while keeping DaemonRemoteDesktopSetup modern-only', async () => {
+  const availability: ControlledNodeAvailability = {
+    available: ['win', 'mac', 'linux'],
+    artifacts: [
+      { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 10 * 1024 * 1024, sha256: '1'.repeat(64) },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4 * 1024 * 1024, sha256: '3'.repeat(64) },
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4 * 1024 * 1024, sha256: '4'.repeat(64) },
+    ],
+  };
+  listAvailableExecutables.mockResolvedValueOnce(availability);
+
+  const { container } = renderInstallTab();
+  await waitFor(() => {
+    expect(container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(3);
+  });
+
+  const titles = Array.from(container.querySelectorAll('.controlled-nodes-download-item.is-linux .controlled-nodes-platform-copy strong'))
+    .map((el) => el.textContent);
+  expect(titles).toEqual(['Linux', 'controlled_nodes.edge_target', 'controlled_nodes.edge_target']);
 
   const daemonTargets = buildControlledNodeDownloadTargets(availability)
     .filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);

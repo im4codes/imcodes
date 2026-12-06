@@ -4580,6 +4580,7 @@
     },
     "short": "ノード",
     "linux_compat_headless": "Linux（glibc 2.17、デスクトップなし）",
+    "edge_target": "{{os}}（Edge）",
     "add_title": "マシンを追加",
     "os_win": "Windows 版をダウンロード",
     "os_mac": "macOS 版をダウンロード",

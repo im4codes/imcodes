@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArtifactCatalog } from '../src/services/controlled-node-artifact-catalog.js';
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILES } from '../../shared/controlled-node-abi.js';
+import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILES,
+} from '../../shared/controlled-node-abi.js';
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))); });
@@ -67,5 +72,87 @@ describe('ABI-partitioned artifact catalog', () => {
     expect(await catalog.ensureVerified(dir, 'linux', 'x64')).toMatchObject({ ok: false });
     await writeFile(join(dir, CONTROLLED_NODE_ABI_PROFILES.GLIBC217.fileName), 'broken');
     expect(await catalog.ensureVerified(dir, 'linux', 'x64', CONTROLLED_NODE_ABI_GLIBC217)).toMatchObject({ ok: false, reason: 'mismatch' });
+  });
+
+  it('verifies all four edge targets without Node glibc217 toolchain fields while requiring Windows Authenticode signer', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-test-artifact-edge-'));
+    dirs.push(dir);
+    const catalog = new ArtifactCatalog();
+
+    const targets = [
+      { os: 'linux', arch: 'x64', manifestOs: 'linux', fileName: 'imcodes-edge-linux' },
+      { os: 'linux', arch: 'arm64', manifestOs: 'linux', fileName: 'imcodes-edge-linux-arm64' },
+      { os: 'mac', arch: 'universal', manifestOs: 'darwin', fileName: 'imcodes-edge-macos' },
+      { os: 'win', arch: 'x64', manifestOs: 'win32', fileName: 'imcodes-edge.exe', signer: 'a'.repeat(64) },
+    ] as const;
+
+    for (const target of targets) {
+      const bytes = `edge-${target.fileName}`;
+      await writeFile(join(dir, target.fileName), bytes);
+      await writeFile(join(dir, `${target.fileName}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: target.manifestOs,
+          arch: target.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          fileName: target.fileName,
+          size: bytes.length,
+          sha256: createHash('sha256').update(bytes).digest('hex'),
+          ...('signer' in target ? { authenticodeSignerSha256: target.signer } : {}),
+        },
+        build: { version: '2026.12.1' },
+      }));
+    }
+
+    const available = await catalog.listAvailable(dir);
+    expect(available).toHaveLength(4);
+    for (const target of targets) {
+      expect(await catalog.ensureVerified(dir, target.os, target.arch, CONTROLLED_NODE_ABI_EDGE)).toMatchObject({
+        ok: true,
+        descriptor: {
+          os: target.os,
+          arch: target.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          filename: target.fileName,
+        },
+      });
+    }
+
+    // linux:arm64 stays rejected for modern and glibc217.
+    expect(await catalog.ensureVerified(dir, 'linux', 'arm64', CONTROLLED_NODE_ABI_MODERN)).toMatchObject({ ok: false });
+    expect(await catalog.ensureVerified(dir, 'linux', 'arm64', CONTROLLED_NODE_ABI_GLIBC217)).toMatchObject({ ok: false });
+
+    // Windows edge fails closed without a valid authenticodeSignerSha256.
+    const winBytes = 'edge-imcodes-edge.exe';
+    await writeFile(join(dir, 'imcodes-edge.exe.manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        os: 'win32',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        fileName: 'imcodes-edge.exe',
+        size: winBytes.length,
+        sha256: createHash('sha256').update(winBytes).digest('hex'),
+      },
+      build: { version: '2026.12.1' },
+    }));
+    expect(await catalog.ensureVerified(dir, 'win', 'x64', CONTROLLED_NODE_ABI_EDGE)).toMatchObject({ ok: false });
+
+    // Mislabeled edge manifest fails closed without affecting valid variants.
+    const linuxBytes = 'edge-imcodes-edge-linux';
+    await writeFile(join(dir, 'imcodes-edge-linux.manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        fileName: 'imcodes-edge-linux',
+        size: linuxBytes.length,
+        sha256: createHash('sha256').update(linuxBytes).digest('hex'),
+      },
+      build: { version: '2026.12.1' },
+    }));
+    expect(await catalog.ensureVerified(dir, 'linux', 'x64', CONTROLLED_NODE_ABI_EDGE)).toMatchObject({ ok: false });
+    expect(await catalog.ensureVerified(dir, 'linux', 'arm64', CONTROLLED_NODE_ABI_EDGE)).toMatchObject({ ok: true });
   });
 });

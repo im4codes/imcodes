@@ -9,7 +9,7 @@ import {
 import { withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { machineGroupInvalidationReady, machineGroupInvalidationRevision } from '../services/machine-group-invalidation.js';
 import {
-  CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_PROFILE_FIELD, normalizeControlledNodeAbiProfile, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
 /**
@@ -2317,7 +2317,7 @@ function heartbeatAckWithClock(
   const sentAt = heartbeat[CLOCK_SYNC_FIELD.SENT_AT];
   return {
     type: 'heartbeat_ack',
-    ...(abiProfile === CONTROLLED_NODE_ABI_GLIBC217 ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: abiProfile } : {}),
+    ...(abiProfile && abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: abiProfile } : {}),
     ...(publicUrls && publicUrls.length > 0 ? { [CONTROLLED_NODE_ACK_SERVER_URLS_FIELD]: publicUrls } : {}),
     ...(controlledNodeId && serverId
       ? { [CONTROLLED_NODE_ACK_NODE_ID_FIELD]: controlledNodeId, [CONTROLLED_NODE_ACK_SERVER_ID_FIELD]: serverId }

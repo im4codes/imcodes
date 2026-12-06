@@ -4580,6 +4580,7 @@
     },
     "short": "Узлы",
     "linux_compat_headless": "Linux (glibc 2.17, без рабочего стола)",
+    "edge_target": "{{os}} (Edge)",
     "add_title": "Добавить машину",
     "os_win": "Скачать для Windows",
     "os_mac": "Скачать для macOS",

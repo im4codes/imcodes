@@ -1,5 +1,5 @@
 import {
-  CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, normalizeControlledNodeAbiProfile,
+  CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, normalizeControlledNodeAbiProfile,
   isControlledNodeAbiTarget, enrollmentAbiDigest, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
 import { activeUserExistsSql } from '../security/user-status.js';
@@ -397,19 +397,36 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   // A stable remote link keeps the original owner/OS/CPU binding (including
   // old servers' conflict target). Its explicitly requested ABI is a verified
   // variant, not a new permission, fake arch or replacement of its old URL.
-  const ticketProfile = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
-    ? CONTROLLED_NODE_ABI_MODERN : abiProfile;
-  const v = await artifactCatalog.ensureVerified(dir, os, arch, ticketProfile);
+  const isRemoteLink = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK;
+  let ticketProfile: ControlledNodeAbiProfile = isRemoteLink && abiProfile === CONTROLLED_NODE_ABI_GLIBC217
+    ? CONTROLLED_NODE_ABI_MODERN
+    : abiProfile;
+  let v = await artifactCatalog.ensureVerified(dir, os, arch, ticketProfile);
+  const abiVariants: Partial<Record<ControlledNodeAbiProfile, string>> = {};
+  let requestedDescriptor = v.ok ? v.descriptor : null;
+  if (isRemoteLink && abiProfile === CONTROLLED_NODE_ABI_EDGE) {
+    if (!v.ok) return c.json({ error: 'executable_not_built', os, arch, abiProfile }, 503);
+    requestedDescriptor = v.descriptor;
+    if (!(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
+      const modernCandidate = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_MODERN);
+      if (modernCandidate.ok) {
+        ticketProfile = CONTROLLED_NODE_ABI_MODERN;
+        abiVariants[CONTROLLED_NODE_ABI_EDGE] = v.descriptor.sha256;
+        v = modernCandidate;
+      }
+    }
+  }
   if (!v.ok) return c.json({ error: 'executable_not_built', os, arch }, 503);
+  if (!requestedDescriptor) requestedDescriptor = v.descriptor;
   // Persist the descriptor so /v2/availability and downstream tooling can
   // read it without re-hashing. Best-effort; not on the critical mint path.
   await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
+  if (requestedDescriptor.sha256 !== v.descriptor.sha256) {
+    await artifactCatalog.persistDescriptor(c.env.DB as Database, requestedDescriptor).catch(() => {});
+  }
 
-  const abiVariants: Partial<Record<ControlledNodeAbiProfile, string>> = {};
-  let requestedDescriptor = v.descriptor;
   if (os === CONTROLLED_NODE_OS_LINUX && arch === 'x64'
-    && (delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
-      || delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK)
+    && (delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND || isRemoteLink)
     && ticketProfile === CONTROLLED_NODE_ABI_MODERN) {
     const legacy = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_GLIBC217);
     if (legacy.ok) {
@@ -590,7 +607,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
         os,
         arch,
         abiProfile,
-        windowsAuthenticodeSignerSha256: os === 'win' ? v.descriptor.authenticodeSignerSha256 : undefined,
+        windowsAuthenticodeSignerSha256: os === 'win' ? requestedDescriptor.authenticodeSignerSha256 : undefined,
       }).body,
     )
     : null;
@@ -2140,7 +2157,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       ? resolveControlledNodeRuntimeArch(server.arch)
       : server.arch;
     if ((server.os && compatServerArch
-        && !isControlledNodeArtifactCompatibleWithRuntime(artifactTarget!.os, artifactTarget!.arch, server.os, compatServerArch))
+        && !isControlledNodeArtifactCompatibleWithRuntime(artifactTarget!.os, artifactTarget!.arch, server.os, compatServerArch, abiProfile))
       || (server.os && !compatServerArch && server.os !== artifactTarget!.os)
       || (!server.os && server.arch)) {
       return c.json({ error: 'platform_mismatch' }, 403);
@@ -2523,7 +2540,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
   }
   const v = await artifactCatalog.ensureVerified(dir, artifactTarget.os, artifactTarget.arch, abiProfile);
   if (!v.ok) return c.json({ error: 'executable_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
-  if (artifactTarget.os === CONTROLLED_NODE_OS_WIN && artifactTarget.arch === 'x64') {
+  if (artifactTarget.os === CONTROLLED_NODE_OS_WIN && artifactTarget.arch === 'x64' && abiProfile === CONTROLLED_NODE_ABI_MODERN) {
     // Old deployed upgraders download the main executable first and used to
     // treat a missing worker as optional. Refuse to publish the executable
     // until the complete same-version Windows release unit is available, so
@@ -2719,11 +2736,12 @@ enrollRoutes.post('/v2/redeem', async (c) => {
   const parsed = REDEEM_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const { enrollToken, installId, nodeTokenHash, hostname, os, arch } = parsed.data;
-  if (!isControlledNodeOs(os) || !isControlledNodeArch(arch) || !isControlledNodeRuntimePair(os, arch)) {
+  const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
+  if (!abiProfile || !isControlledNodeOs(os) || !isControlledNodeArch(arch)
+    || !isControlledNodeRuntimePair(os, arch, abiProfile)
+    || !isControlledNodeAbiTarget(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
-  const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
-  if (!abiProfile || !isControlledNodeAbiTarget(os, arch, abiProfile)) return c.json({ error: 'invalid_body' }, 400);
   const codeHash = sha256Hex(enrollToken);
 
   const now = Date.now();
@@ -2801,7 +2819,7 @@ enrollRoutes.post('/v2/redeem', async (c) => {
           WHERE install.enrollment_id = $1 AND install.install_id = $2`,
         [row.id, installId],
       );
-      const runtimeMatchesTicket = isControlledNodeArtifactCompatibleWithRuntime(row.os, row.arch, os, arch)
+      const runtimeMatchesTicket = isControlledNodeArtifactCompatibleWithRuntime(row.os, row.arch, os, arch, abiProfile)
         && (normalizeControlledNodeAbiProfile(row.abi_profile) === abiProfile || enrollmentAbiDigest({
           os: row.os, arch: row.arch, abiProfile: row.abi_profile, sha256: row.artifact_sha256,
           variants: row.abi_variants, allowVariants: row.delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
@@ -3037,11 +3055,10 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
 
   const { installId, nodeTokenHash, hostname, os, arch, hostServerId } = parsed.data;
-  if (!isControlledNodeOs(os) || !isControlledNodeArch(arch) || !isControlledNodeRuntimePair(os, arch)) {
-    return c.json({ error: 'invalid_body' }, 400);
-  }
   const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
-  if (!abiProfile || !isControlledNodeAbiTarget(os, arch, abiProfile)) {
+  if (!abiProfile || !isControlledNodeOs(os) || !isControlledNodeArch(arch)
+    || !isControlledNodeRuntimePair(os, arch, abiProfile)
+    || !isControlledNodeAbiTarget(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
   if (hostServerId && !isPlausibleServerId(hostServerId)) {

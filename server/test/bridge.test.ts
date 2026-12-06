@@ -59,6 +59,12 @@ import {
   CONTROLLED_NODE_WORKER_REFRESH_MSG,
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
 } from '../../shared/controlled-node-worker-refresh.js';
+import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_GLIBC217,
+  CONTROLLED_NODE_ABI_MODERN,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD,
+} from '../../shared/controlled-node-abi.js';
 import { listControlledMachines } from '../src/routes/machines.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTION,
@@ -256,6 +262,7 @@ function makeDb(
   ownerUserId?: string,
   controlledUpgrade?: { status: string; target: string | null; reason?: string | null },
   nodeId?: string | null,
+  abiProfile?: unknown,
 ) {
   const db = {
     queryOne: async (sql?: string, params: unknown[] = []) => {
@@ -272,6 +279,7 @@ function makeDb(
         node_role: nodeRole,
         revoked_at: null,
         os,
+        ...(abiProfile !== undefined ? { abi_profile: abiProfile } : {}),
         ...(nodeId !== undefined ? { node_id: nodeId } : {}),
         ...(ownerUserId ? { user_id: ownerUserId } : {}),
         ...(controlledUpgrade
@@ -790,6 +798,65 @@ describe('WsBridge', () => {
           expect(await ackAfterHeartbeat(makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_WIN))).not.toHaveProperty('serverUrls');
           process.env.IMCODES_PUBLIC_URLS = 'https://im.example';
           expect(await ackAfterHeartbeat(makeDb('valid-hash', 'full', null))).not.toHaveProperty('serverUrls');
+        });
+      });
+
+      describe('edge ABI profile authentication and heartbeat_ack echo', () => {
+        it('authenticates an edge controlled node and echoes abiProfile in heartbeat_ack', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          bridge.handleDaemonConnection(
+            ws as never,
+            makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE),
+            {} as never,
+          );
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(false);
+          expect(bridge.isDaemonConnected()).toBe(true);
+          ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+          await flushAsync();
+          const acks = ws.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+          expect(acks[acks.length - 1]).toMatchObject({
+            type: 'heartbeat_ack',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            nodeId: '9909368908',
+            serverId,
+          });
+        });
+
+        it.each([
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: undefined },
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: CONTROLLED_NODE_ABI_MODERN },
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: CONTROLLED_NODE_ABI_GLIBC217 },
+          { stored: CONTROLLED_NODE_ABI_EDGE, advertised: 'unknown' },
+          { stored: CONTROLLED_NODE_ABI_MODERN, advertised: CONTROLLED_NODE_ABI_EDGE },
+          { stored: CONTROLLED_NODE_ABI_GLIBC217, advertised: CONTROLLED_NODE_ABI_EDGE },
+        ])('rejects mismatched ABI profile %j with 4002 abi_profile_mismatch', async ({ stored, advertised }) => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          bridge.handleDaemonConnection(
+            ws as never,
+            makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', stored),
+            {} as never,
+          );
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            ...(advertised !== undefined ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: advertised } : {}),
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(4002);
+          expect(ws.closeReason).toBe('abi_profile_mismatch');
         });
       });
     });

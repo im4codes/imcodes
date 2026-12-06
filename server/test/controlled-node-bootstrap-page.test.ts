@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD,
 } from '../../shared/controlled-node-abi.js';
 import { CONTROLLED_NODE_INSTALL_PAYLOAD_PATH, type ControlledNodeInstallPayloadResponse } from '../../shared/controlled-node-install.js';
@@ -209,5 +210,15 @@ describe('bootstrap ABI compatibility fence', () => {
     const page = runPage({ fragment: '#ticket=' + ticket + '&' + CONTROLLED_NODE_ABI_PROFILE_FIELD + '=' + profile });
     expect(page.requests).toHaveLength(0);
     expect(page.replaced).toHaveLength(1);
+  });
+
+  it('supports edge fragment ABI acknowledgement end-to-end', async () => {
+    const edgeFragment = '#ticket=' + ticket + '&' + CONTROLLED_NODE_ABI_PROFILE_FIELD + '=' + CONTROLLED_NODE_ABI_EDGE;
+    const page = runPage({ fragment: edgeFragment });
+    expect(page.requests[0]?.body).toBe('ticket=' + ticket + '&' + CONTROLLED_NODE_ABI_PROFILE_FIELD + '=' + CONTROLLED_NODE_ABI_EDGE);
+    const enrollment = { ...payload.enrollment, abiProfile: CONTROLLED_NODE_ABI_EDGE };
+    page.requests[0]!.finish(200, { ...payload, abiProfile: CONTROLLED_NODE_ABI_EDGE, enrollment });
+    (await getRequest(page, 1)).finish(200, bytes.buffer);
+    expect(await readDownload(page)).toEqual(Buffer.concat([bytes, encodeEnrollmentTrailer(enrollment)]));
   });
 });

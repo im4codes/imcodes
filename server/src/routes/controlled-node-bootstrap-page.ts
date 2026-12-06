@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../../shared/controlled-node-abi.js';
 import {
   CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH,
   CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM,
@@ -33,10 +33,11 @@ export function buildControlledNodeBootstrapPage(nonce: string): string {
   var abiField=${JSON.stringify(CONTROLLED_NODE_ABI_PROFILE_FIELD)};
   var modernAbi=${JSON.stringify(CONTROLLED_NODE_ABI_MODERN)};
   var compatAbi=${JSON.stringify(CONTROLLED_NODE_ABI_GLIBC217)};
+  var edgeAbi=${JSON.stringify(CONTROLLED_NODE_ABI_EDGE)};
   var fragments=new URLSearchParams(location.hash.slice(1));
   var profiles=fragments.getAll(abiField);
   var abiProfile=profiles.length===0?modernAbi:profiles.length===1?profiles[0]:null;
-  var abiValid=abiProfile===modernAbi||abiProfile===compatAbi;
+  var abiValid=abiProfile===modernAbi||abiProfile===compatAbi||abiProfile===edgeAbi;
   var ticketMatch=location.hash.slice(1).match(/(?:^|&)ticket=([A-Za-z0-9_-]{8,128})(?:&|$)/);
   var ticket=ticketMatch&&ticketMatch[1]||'';
   var fragmentScrubbed=true;

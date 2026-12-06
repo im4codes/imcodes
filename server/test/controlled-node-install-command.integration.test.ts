@@ -36,6 +36,7 @@ import {
   renderControlledNodeInstallScript,
 } from '../src/services/controlled-node-install-command.js';
 import { CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE } from '../../shared/controlled-node-install.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
 
 let db: Database;
 const hex = (n: number) => randomBytes(n).toString('hex');
@@ -64,9 +65,11 @@ function buildApp(routes = controlledNodeInstallCommandRoutes) {
 
 async function windowsArtifactFixture(input: {
   signerSha256?: string;
+  fileName?: string;
+  abiProfile?: string;
 } = {}): Promise<{ dir: string; sha256: string }> {
   const dir = await mkdtemp(join(tmpdir(), 'imcodes-install-command-win-'));
-  const filename = 'imcodes-node.exe';
+  const filename = input.fileName ?? 'imcodes-node.exe';
   await writeFile(join(dir, filename), WINDOWS_ARTIFACT);
   await writeFile(join(dir, `${filename}.manifest.json`), JSON.stringify({
     schemaVersion: 1,
@@ -74,6 +77,7 @@ async function windowsArtifactFixture(input: {
       fileName: filename,
       os: 'win32',
       arch: 'x64',
+      ...(input.abiProfile ? { abiProfile: input.abiProfile } : {}),
       size: WINDOWS_ARTIFACT.length,
       sha256: sha256(WINDOWS_ARTIFACT),
       ...(input.signerSha256 === undefined
@@ -89,7 +93,7 @@ async function windowsArtifactFixture(input: {
 
 /** Seed an enrolment addressable by a known install code. */
 async function seedInstallCode(opts: {
-  code: string; os?: string; arch?: string; expiresInMs?: number; revoked?: boolean;
+  code: string; os?: string; arch?: string; abiProfile?: string; expiresInMs?: number; revoked?: boolean;
   artifactSha256?: string;
 }): Promise<void> {
   const now = Date.now();
@@ -99,14 +103,15 @@ async function seedInstallCode(opts: {
     `INSERT INTO controlled_node_enrollments_v2
        (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
         encrypted_code, consumed_count, max_consumes, ticket_expires_at,
-        expires_at, reusable, created_at, install_code_hash, revoked_at)
-     VALUES ($1, $2, $3, $4, $5, $6, 'test-only', 0, $7, $8, NULL, TRUE, $9, $10, $11)`,
+        expires_at, reusable, created_at, install_code_hash, revoked_at, abi_profile)
+     VALUES ($1, $2, $3, $4, $5, $6, 'test-only', 0, $7, $8, NULL, TRUE, $9, $10, $11, $12)`,
     [
       sha256(hex(16)), sha256(hex(16)), ownerUserId,
       opts.os ?? 'linux', opts.arch ?? 'x64', opts.artifactSha256 ?? sha256(hex(32)),
       CONTROLLED_NODE_TICKET_MAX_CONSUMES[CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND],
       now + (opts.expiresInMs ?? 60_000), now,
       sha256(opts.code), opts.revoked ? now : null,
+      opts.abiProfile ?? 'modern',
     ],
   );
 }
@@ -318,6 +323,13 @@ describe('rendered installer script', () => {
     expect(win).toContain("if ($nextUri.Scheme -cne 'https')");
     expect(win).toContain('if ($nextUri.UserInfo)');
     expect(win).toContain('if ($hop -ge 5)');
+
+    const winEdge = renderControlledNodeInstallScript({
+      serverUrl: SERVER_URL, installCode: code, os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      windowsAuthenticodeSignerSha256: WINDOWS_SIGNER_SHA256,
+    }).body;
+    expect(winEdge).toContain(`-Method Post -Body @{ ticket = $code; ${CONTROLLED_NODE_ABI_PROFILE_FIELD} = '${CONTROLLED_NODE_ABI_EDGE}' }`);
+    expect(winEdge).toContain(`$payload.${CONTROLLED_NODE_ABI_PROFILE_FIELD} -cne '${CONTROLLED_NODE_ABI_EDGE}'`);
   });
 });
 
@@ -335,6 +347,27 @@ describe('GET /i/:code', () => {
     expect(res.headers.get('cache-control')).toContain('no-store');
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+
+  it('serves PowerShell for a windows edge code', async () => {
+    const fixture = await windowsArtifactFixture({ fileName: 'imcodes-edge.exe', abiProfile: CONTROLLED_NODE_ABI_EDGE });
+    const app = buildApp(createControlledNodeInstallCommandRoutes(
+      createArtifactCatalog(),
+      () => fixture.dir,
+    ));
+    const code = freshCode();
+    try {
+      await seedInstallCode({
+        code, os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactSha256: fixture.sha256,
+      });
+      const response = await app.request(`/i/${code}`);
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).toContain('Invoke-ImcodesInstall');
+      expect(body).toContain(`${CONTROLLED_NODE_ABI_PROFILE_FIELD} = '${CONTROLLED_NODE_ABI_EDGE}'`);
+    } finally {
+      await rm(fixture.dir, { recursive: true, force: true });
+    }
   });
 
   it('serves PowerShell for a windows code', async () => {
@@ -643,14 +676,19 @@ describe('generated installer runs against a loopback HTTP origin', () => {
             res.write('{');
             return;
           }
+          const requestedParams = new URLSearchParams(body);
+          const responseAbi = requestedParams.get(CONTROLLED_NODE_ABI_PROFILE_FIELD) === CONTROLLED_NODE_ABI_EDGE
+            ? CONTROLLED_NODE_ABI_EDGE
+            : 'modern';
           const json = JSON.stringify({
             artifactUrl: `${origin}/api/enroll/v2/install-executable?token=mocktok`,
             sha256: sha256(PAYLOAD),
             sizeBytes: Buffer.byteLength(PAYLOAD),
-            abiProfile: 'modern',
+            abiProfile: responseAbi,
             enrollment: {
               serverUrl: origin,
               enrollToken: 'tok_loopback_secret',
+              ...(responseAbi !== 'modern' ? { abiProfile: responseAbi } : {}),
               ownerName: 'Alice { } "Desk"',
             },
           });
@@ -743,6 +781,30 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     expect(run.stdout).toContain('"ownerName":"Alice { } \\"Desk\\""');
     expect(run.stdout).toContain('INSTALLED-OK');
     expect(run.code).toBe(0);
+  }, 40_000);
+
+  it('executes edge installer on linux x86_64 and aarch64 without glibc checks and rejects mismatched arch', async () => {
+    for (const { targetArch, hostUnameM, mismatchUnameM } of [
+      { targetArch: 'x64', hostUnameM: 'x86_64', mismatchUnameM: 'aarch64' },
+      { targetArch: 'arm64', hostUnameM: 'aarch64', mismatchUnameM: 'x86_64' },
+    ] as const) {
+      const { body } = renderControlledNodeInstallScript({
+        serverUrl: origin,
+        installCode: freshCode(),
+        os: 'linux',
+        arch: targetArch,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      });
+      const okRun = await runScript(body, { arch: hostUnameM, glibc: '2.12', kernel: '3.10.0', glibcxx: '3.4.15' });
+      expect(okRun.code, okRun.stderr).toBe(0);
+      expect(okRun.stdout).toContain('INSTALLED-OK');
+      expect(okRun.stdout).toContain(`"abiProfile":"${CONTROLLED_NODE_ABI_EDGE}"`);
+
+      const wrongArch = await runScript(body, { arch: mismatchUnameM });
+      expect(wrongArch.code).not.toBe(0);
+      expect(wrongArch.stdout).not.toContain('INSTALLED-OK');
+      expect(wrongArch.stdout).not.toContain('downloading');
+    }
   }, 40_000);
 
   it.each([

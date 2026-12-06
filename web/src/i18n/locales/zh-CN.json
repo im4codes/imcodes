@@ -4580,6 +4580,7 @@
     },
     "short": "节点",
     "linux_compat_headless": "Linux（glibc 2.17，无桌面）",
+    "edge_target": "{{os}}（Edge）",
     "add_title": "添加机器",
     "os_win": "下载 Windows 版",
     "os_mac": "下载 macOS 版",

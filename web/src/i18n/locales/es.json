@@ -4580,6 +4580,7 @@
     },
     "short": "Nodos",
     "linux_compat_headless": "Linux (glibc 2.17, sin escritorio)",
+    "edge_target": "{{os}} (Edge)",
     "add_title": "Añadir una máquina",
     "os_win": "Descargar para Windows",
     "os_mac": "Descargar para macOS",

@@ -4580,6 +4580,7 @@
     },
     "short": "Nodes",
     "linux_compat_headless": "Linux (glibc 2.17, headless)",
+    "edge_target": "{{os}} (Edge)",
     "add_title": "Add a machine",
     "os_win": "Download for Windows",
     "os_mac": "Download for macOS",

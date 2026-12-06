@@ -21,6 +21,7 @@ import {
   CONTROLLED_NODE_OS_LINUX,
   CONTROLLED_NODE_OS_MAC,
   CONTROLLED_NODE_OS_WIN,
+  controlledNodeArtifactFilename,
   controlledNodeArtifactKey,
   controlledNodeDaemonRuntimeTarget,
   controlledNodeReleaseArtifactEntryKey,
@@ -115,12 +116,6 @@ interface CacheEntry {
 const NEGATIVE_TTL_MS = 30_000;
 const HASH_BUFFER_BYTES = 64 * 1024;
 
-const NODE_EXE_FILENAMES = new Map<string, string>([
-  ['win:x64', 'imcodes-node.exe'],
-  ['mac:universal', 'imcodes-node-macos'],
-  ['linux:x64', 'imcodes-node-linux'],
-]);
-
 function cacheKey(dir: string, os: SupportedOs, arch: SupportedArch, abiProfile?: ControlledNodeAbiProfile): string {
   return `${dir}::${controlledNodeArtifactKey(os, arch, abiProfile)}`;
 }
@@ -160,9 +155,7 @@ async function probeArtifact(
   arch: SupportedArch,
   abiProfile: ControlledNodeAbiProfile,
 ): Promise<ArtifactProbe | null> {
-  const filename = abiProfile === CONTROLLED_NODE_ABI_GLIBC217
-    ? (os === 'linux' && arch === 'x64' ? CONTROLLED_NODE_ABI_PROFILES.GLIBC217.fileName : undefined)
-    : NODE_EXE_FILENAMES.get(`${os}:${arch}`);
+  const filename = controlledNodeArtifactFilename(os, arch, abiProfile);
   if (!filename) return null;
   const manifestPath = join(dir, `${filename}.manifest.json`);
   const artifactPath = join(dir, filename);
@@ -376,6 +369,7 @@ export class ArtifactCatalog {
     const available = descriptors.filter((value): value is ArtifactDescriptor => value !== null);
     if (db) {
       await Promise.all(available.map(async (descriptor) => {
+        const useVariantsTable = Boolean(descriptor.abiProfile && descriptor.abiProfile !== CONTROLLED_NODE_ABI_MODERN);
         const existing = await db.queryOne<{
           filename: string;
           size_bytes: number;
@@ -383,10 +377,10 @@ export class ArtifactCatalog {
           source: string;
         }>(
           `SELECT filename, size_bytes, sha256, source
-             FROM ${descriptor.abiProfile === CONTROLLED_NODE_ABI_GLIBC217
+             FROM ${useVariantsTable
                ? 'controlled_node_artifact_variants' : 'controlled_node_artifact_manifests'}
-            WHERE os = $1 AND arch = $2${descriptor.abiProfile === CONTROLLED_NODE_ABI_GLIBC217 ? ' AND abi_profile = $3' : ''}`,
-          descriptor.abiProfile === CONTROLLED_NODE_ABI_GLIBC217
+            WHERE os = $1 AND arch = $2${useVariantsTable ? ' AND abi_profile = $3' : ''}`,
+          useVariantsTable
             ? [descriptor.os, descriptor.arch, descriptor.abiProfile] : [descriptor.os, descriptor.arch],
         );
         if (existing
@@ -406,19 +400,19 @@ export class ArtifactCatalog {
 
   async persistDescriptor(db: Database, descriptor: ArtifactDescriptor): Promise<void> {
     const now = Date.now();
-    const compat = descriptor.abiProfile === CONTROLLED_NODE_ABI_GLIBC217;
+    const useVariantsTable = Boolean(descriptor.abiProfile && descriptor.abiProfile !== CONTROLLED_NODE_ABI_MODERN);
     await db.execute(
-      `INSERT INTO ${compat ? 'controlled_node_artifact_variants' : 'controlled_node_artifact_manifests'}
-         (os, arch, filename, size_bytes, sha256, source, created_at, updated_at${compat ? ', abi_profile' : ''})
-       VALUES ($1, $2, $3, $4, $5, 'manifest_json', $6, $6${compat ? ', $7' : ''})
-       ON CONFLICT (os, arch${compat ? ', abi_profile' : ''}) DO UPDATE
+      `INSERT INTO ${useVariantsTable ? 'controlled_node_artifact_variants' : 'controlled_node_artifact_manifests'}
+         (os, arch, filename, size_bytes, sha256, source, created_at, updated_at${useVariantsTable ? ', abi_profile' : ''})
+       VALUES ($1, $2, $3, $4, $5, 'manifest_json', $6, $6${useVariantsTable ? ', $7' : ''})
+       ON CONFLICT (os, arch${useVariantsTable ? ', abi_profile' : ''}) DO UPDATE
          SET filename = EXCLUDED.filename,
              size_bytes = EXCLUDED.size_bytes,
              sha256 = EXCLUDED.sha256,
              source = EXCLUDED.source,
              updated_at = EXCLUDED.updated_at`,
       [descriptor.os, descriptor.arch, descriptor.filename, descriptor.sizeBytes, descriptor.sha256, now,
-        ...(compat ? [descriptor.abiProfile] : [])],
+        ...(useVariantsTable ? [descriptor.abiProfile] : [])],
     );
   }
 
@@ -1086,7 +1080,9 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
     return { configured: true, available: false, reason: 'executable_not_built' };
   }
 
-  if (artifactTarget.os === CONTROLLED_NODE_OS_WIN && artifactTarget.arch === CONTROLLED_NODE_ARCH_X64) {
+  if (targetAbi === CONTROLLED_NODE_ABI_MODERN
+    && artifactTarget.os === CONTROLLED_NODE_OS_WIN
+    && artifactTarget.arch === CONTROLLED_NODE_ARCH_X64) {
     const workerRelease = await openRemoteDesktopWorkerArtifact(
       dir,
       CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,

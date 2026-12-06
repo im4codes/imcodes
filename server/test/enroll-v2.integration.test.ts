@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_PROFILES } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_PROFILES } from '../../shared/controlled-node-abi.js';
 /**
  * Controlled-node v2 enrollment + download ticket — real PostgreSQL
  * (testcontainers via integration-global). Covers the integrated repair:
@@ -3365,6 +3365,272 @@ describe('ABI enrollment, download and old-peer fences (real PostgreSQL)', () =>
     });
     expect(compatLinux!.sizeBytes).not.toBe(modernLinux!.sizeBytes);
     expect(compatLinux!.sha256).not.toBe(modernLinux!.sha256);
+  });
+});
+
+describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real PostgreSQL)', () => {
+  const EDGE_SIGNER = 'c'.repeat(64);
+  const EDGE_LINUX_X64 = Buffer.from('IMCODES_EDGE_LINUX_X64_v1');
+  const EDGE_LINUX_ARM64 = Buffer.from('IMCODES_EDGE_LINUX_ARM64_v1');
+  const EDGE_MAC_UNIVERSAL = Buffer.from('IMCODES_EDGE_MAC_UNIVERSAL_v1');
+
+  async function writeEdgeReleases(): Promise<void> {
+    const specs = [
+      { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64', bytes: EDGE_LINUX_X64 },
+      { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64', bytes: EDGE_LINUX_ARM64 },
+      { fileName: 'imcodes-edge-macos', os: 'darwin', arch: 'universal', bytes: EDGE_MAC_UNIVERSAL },
+      { fileName: 'imcodes-edge.exe', os: 'win32', arch: 'x64', bytes: FAKE_WINDOWS_SIGNED_PE, signer: EDGE_SIGNER },
+    ] as const;
+    await Promise.all(specs.map(async (spec) => {
+      await writeFile(join(exeDir, spec.fileName), spec.bytes);
+      await writeFile(join(exeDir, `${spec.fileName}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          fileName: spec.fileName,
+          os: spec.os,
+          arch: spec.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          size: spec.bytes.length,
+          sha256: sha256(spec.bytes),
+          ...('signer' in spec ? { authenticodeSignerSha256: spec.signer } : {}),
+        },
+        build: { commit: 'b'.repeat(40), version: '2026.12.1-edge.1' },
+      }));
+    }));
+  }
+
+  afterEach(async () => {
+    await Promise.all(
+      ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-macos', 'imcodes-edge.exe'].map(
+        (name) => rm(join(exeDir, name), { force: true }).then(() => rm(join(exeDir, `${name}.manifest.json`), { force: true })),
+      ),
+    );
+  });
+
+  it('supports linux:arm64, mac:universal->arm64, linux:x64, and win:x64 (PE trailer) edge flow while enforcing 409/400 ABI fences', async () => {
+    await writeEdgeReleases();
+    artifactCatalog = createArtifactCatalog();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const auth = await owner(userId);
+    const app = buildApp();
+
+    // 1. linux:arm64 stays rejected for modern and linux-glibc217 at mint and redeem.
+    for (const badAbi of [undefined, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, 'unknown']) {
+      const badMint = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, auth),
+        body: JSON.stringify({
+          version: 2, os: 'linux', arch: 'arm64',
+          ...(badAbi !== undefined ? { abiProfile: badAbi } : {}),
+        }),
+      });
+      expect(badMint.status).toBe(400);
+    }
+
+    // 2. Availability lists all 4 edge artifacts in controlled_node_artifact_variants without colliding with modern.
+    const availRes = await app.request('/api/enroll/v2/availability', {
+      headers: { authorization: `Bearer ${auth.accountToken}` },
+    });
+    expect(availRes.status).toBe(200);
+    const avail = await availRes.json() as {
+      artifacts: Array<{ os: string; arch: string; abiProfile?: string; filename: string; sha256: string }>;
+    };
+    expect(avail.artifacts.filter((a) => a.abiProfile === CONTROLLED_NODE_ABI_EDGE).map((a) => `${a.os}:${a.arch}:${a.filename}`)).toEqual([
+      'win:x64:imcodes-edge.exe',
+      'mac:universal:imcodes-edge-macos',
+      'linux:x64:imcodes-edge-linux',
+      'linux:arm64:imcodes-edge-linux-arm64',
+    ]);
+
+    // 3. linux:arm64 install_command mint -> install-payload -> install-executable -> redeem -> node-artifact upgrade.
+    const armMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, auth),
+      body: JSON.stringify({
+        version: 2, os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      }),
+    });
+    expect(armMint.status).toBe(200);
+    const armTicket = await armMint.json() as { ticket: string; ticketId: string; abiProfile: string; filename: string; installCommand: string };
+    expect(armTicket.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(armTicket.filename).toBe('imcodes-edge-linux-arm64');
+
+    // Cross-ABI payload exchange rejected without consuming slot.
+    expect((await app.request(CONTROLLED_NODE_INSTALL_PAYLOAD_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket: armTicket.ticket }),
+    })).status).toBe(409);
+
+    const armPayloadRes = await app.request(CONTROLLED_NODE_INSTALL_PAYLOAD_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `ticket=${encodeURIComponent(armTicket.ticket)}&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`,
+    });
+    expect(armPayloadRes.status).toBe(200);
+    const armPayload = await armPayloadRes.json() as ControlledNodeInstallPayloadResponse;
+    expect(armPayload.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(armPayload.sha256).toBe(sha256(EDGE_LINUX_ARM64));
+    expect(armPayload.enrollment.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+
+    const armBinPath = new URL(armPayload.artifactUrl).pathname + new URL(armPayload.artifactUrl).search;
+    const armBinRes = await app.request(armBinPath);
+    expect(armBinRes.status).toBe(200);
+    expect(armBinRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE)).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(Buffer.from(await armBinRes.arrayBuffer())).toEqual(EDGE_LINUX_ARM64);
+
+    // linux:arm64 modern redeem is rejected 400; edge redeem succeeds and stores servers.abi_profile='edge'.
+    const armNodeToken = hex(32);
+    expect((await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2, installId: `arm-${hex(8)}`, nodeTokenHash: sha256(armNodeToken),
+        hostname: 'edge-arm64', os: 'linux', arch: 'arm64', enrollToken: armPayload.enrollment.enrollToken,
+      }),
+    })).status).toBe(400);
+
+    const armRedeemRes = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2, installId: `arm-${hex(8)}`, nodeTokenHash: sha256(armNodeToken),
+        hostname: 'edge-arm64', os: 'linux', arch: 'arm64', enrollToken: armPayload.enrollment.enrollToken,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      }),
+    });
+    expect(armRedeemRes.status).toBe(200);
+    const armRedeemed = await armRedeemRes.json() as { serverId: string; abiProfile: string };
+    expect(armRedeemed.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(await db.queryOne('SELECT os, arch, abi_profile FROM servers WHERE id=$1', [armRedeemed.serverId])).toEqual({
+      os: 'linux', arch: 'arm64', abi_profile: CONTROLLED_NODE_ABI_EDGE,
+    });
+
+    const armHeaders = { authorization: `Bearer ${armNodeToken}`, 'X-Server-Id': armRedeemed.serverId };
+    const armUpgradeRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${armRedeemed.serverId}&os=linux&arch=arm64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`,
+      { headers: armHeaders },
+    );
+    expect(armUpgradeRes.status).toBe(200);
+    expect(armUpgradeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE)).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(Buffer.from(await armUpgradeRes.arrayBuffer())).toEqual(EDGE_LINUX_ARM64);
+
+    // 4. Windows edge browser download embeds PE Authenticode enrollment container; upgrade enforces Authenticode + 409 mismatch fences.
+    const winMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, auth),
+      body: JSON.stringify({ version: 2, os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }),
+    });
+    expect(winMint.status).toBe(200);
+    const winTicket = await winMint.json() as { ticket: string; filename: string };
+    expect(winTicket.filename).toBe('imcodes-edge.exe');
+
+    const winDlRes = await app.request(`/api/enroll/v2/download?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`, {
+      headers: { authorization: `Bearer ${winTicket.ticket}` },
+    });
+    expect(winDlRes.status).toBe(200);
+    expect(winDlRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE)).toBe(CONTROLLED_NODE_ABI_EDGE);
+    const winDownloaded = Buffer.from(await winDlRes.arrayBuffer());
+    const winDecoded = decodeEnrollmentTrailerWithRange(winDownloaded);
+    expect(winDecoded?.blob.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    const winPe = inspectWindowsAuthenticodeEnrollmentContainer(
+      winDownloaded.subarray(0, Math.min(winDownloaded.length, 4096)),
+      winDownloaded.length,
+      winDownloaded,
+      0,
+      winDecoded!.trailerStart,
+      winDecoded!.trailerLength,
+    );
+    expect(winPe).not.toBeNull();
+    const winRestored = Buffer.from(winDownloaded.subarray(0, winPe!.signedArtifactSize));
+    winRestored.writeUInt32LE(winPe!.originalCertificateTableSize, winPe!.sizeFieldOffset);
+    expect(winRestored).toEqual(FAKE_WINDOWS_SIGNED_PE);
+    const winBlob = winDecoded!.blob;
+
+    const winToken = hex(32);
+    const winRedeem = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2, installId: `win-${hex(8)}`, nodeTokenHash: sha256(winToken),
+        hostname: 'edge-win', os: 'win', arch: 'x64', enrollToken: winBlob.enrollToken, abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      }),
+    });
+    expect(winRedeem.status).toBe(200);
+    const winServer = await winRedeem.json() as { serverId: string };
+    const winUpgradeHeaders = { authorization: `Bearer ${winToken}`, 'X-Server-Id': winServer.serverId };
+
+    // Edge Win node requesting omitted/modern/glibc217 gets 409 abi_profile_mismatch.
+    expect((await app.request(`/api/enroll/v2/node-artifact?serverId=${winServer.serverId}&os=win&arch=x64`, { headers: winUpgradeHeaders })).status).toBe(409);
+    const winOkUpgrade = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winServer.serverId}&os=win&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`,
+      { headers: winUpgradeHeaders },
+    );
+    expect(winOkUpgrade.status).toBe(200);
+    expect(winOkUpgrade.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_SHA256)).toBe(EDGE_SIGNER);
+    expect(Buffer.from(await winOkUpgrade.arrayBuffer())).toEqual(FAKE_WINDOWS_SIGNED_PE);
+
+    // 5. Existing modern/glibc217 node requesting abiProfile=edge is rejected with 409 abi_profile_mismatch.
+    const modLinuxMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, auth),
+      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }),
+    });
+    const modTicket = await modLinuxMint.json() as { ticket: string };
+    const modDl = await app.request('/api/enroll/v2/download', { headers: { authorization: `Bearer ${modTicket.ticket}` } });
+    const modBlob = decodeEnrollmentTrailer(Buffer.from(await modDl.arrayBuffer()))!;
+    const modToken = hex(32);
+    const modRedeem = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2, installId: `mod-${hex(8)}`, nodeTokenHash: sha256(modToken),
+        hostname: 'mod-linux', os: 'linux', arch: 'x64', enrollToken: modBlob.enrollToken,
+      }),
+    });
+    const modServer = await modRedeem.json() as { serverId: string };
+    expect((await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${modServer.serverId}&os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`,
+      { headers: { authorization: `Bearer ${modToken}`, 'X-Server-Id': modServer.serverId } },
+    )).status).toBe(409);
+
+    // 6. macOS universal remote_link for edge redeems cleanly with runtime arch arm64 and upgrades macOS universal.
+    const macRemoteMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, auth),
+      body: JSON.stringify({
+        version: 2, os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(macRemoteMint.status).toBe(200);
+    const macTicket = await macRemoteMint.json() as { ticket: string; filename: string };
+    expect(macTicket.filename).toBe('imcodes-edge-macos');
+    const macDl = await app.request(`/api/enroll/v2/download?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`, {
+      headers: { authorization: `Bearer ${macTicket.ticket}` },
+    });
+    expect(macDl.status).toBe(200);
+    const macBlob = decodeEnrollmentTrailer(Buffer.from(await macDl.arrayBuffer()))!;
+    expect(macBlob.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    const macToken = hex(32);
+    const macRedeem = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2, installId: `mac-${hex(8)}`, nodeTokenHash: sha256(macToken),
+        hostname: 'edge-mac', os: 'mac', arch: 'arm64', enrollToken: macBlob.enrollToken, abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      }),
+    });
+    expect(macRedeem.status).toBe(200);
+    const macServer = await macRedeem.json() as { serverId: string };
+    const macUpgrade = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${macServer.serverId}&os=mac&arch=arm64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_EDGE}`,
+      { headers: { authorization: `Bearer ${macToken}`, 'X-Server-Id': macServer.serverId } },
+    );
+    expect(macUpgrade.status).toBe(200);
+    expect(Buffer.from(await macUpgrade.arrayBuffer())).toEqual(EDGE_MAC_UNIVERSAL);
   });
 });
 

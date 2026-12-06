@@ -357,4 +357,59 @@ describe('generate-controlled-node-manifest script', () => {
     expect(() => generateControlledNodeReleaseManifest({ artifactsDir, version: releaseVersion }))
       .toThrow('desktop_release_manifest_git_sha_mismatch:linux-x64');
   });
+
+  it('includes edge artifacts for win:x64, mac:universal, linux:x64, and linux:arm64 while skipping mislabeled edge manifests', () => {
+    const root = mkdtempSync(join(tmpdir(), 'imcodes-release-manifest-edge-'));
+    tempDirs.push(root);
+    const artifactsDir = join(root, 'artifacts');
+    const stageDir = join(root, 'stage');
+    mkdirSync(artifactsDir, { recursive: true });
+
+    const edgeSpecs = [
+      { filename: 'imcodes-edge.exe', os: 'win32', arch: 'x64', key: 'node:win:x64:edge', signer: 'e'.repeat(64) },
+      { filename: 'imcodes-edge-macos', os: 'darwin', arch: 'universal', key: 'node:mac:universal:edge' },
+      { filename: 'imcodes-edge-linux', os: 'linux', arch: 'x64', key: 'node:linux:x64:edge' },
+      { filename: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64', key: 'node:linux:arm64:edge' },
+    ];
+    for (const spec of edgeSpecs) {
+      const bytes = Buffer.from(`bytes-${spec.filename}`);
+      writeFileSync(join(artifactsDir, spec.filename), bytes);
+      writeFileSync(
+        join(artifactsDir, `${spec.filename}.manifest.json`),
+        JSON.stringify({
+          schemaVersion: 1,
+          build: { version: '2026.12.1-edge.1' },
+          artifact: {
+            fileName: spec.filename,
+            os: spec.os,
+            arch: spec.arch,
+            abiProfile: 'edge',
+            size: bytes.length,
+            sha256: sha256(bytes),
+            ...(spec.signer ? { authenticodeSignerSha256: spec.signer } : {}),
+          },
+        }),
+      );
+    }
+
+    const { manifest } = generateControlledNodeReleaseManifest({ artifactsDir, stageDir });
+    expect(manifest.artifacts['node:win:x64:edge']).toMatchObject({
+      assetFilename: 'imcodes-edge.exe',
+      abiProfile: 'edge',
+      authenticodeSignerSha256: 'e'.repeat(64),
+    });
+    expect(manifest.artifacts['node:mac:universal:edge']).toMatchObject({
+      assetFilename: 'imcodes-edge-macos',
+      abiProfile: 'edge',
+    });
+    expect(manifest.artifacts['node:linux:x64:edge']).toMatchObject({
+      assetFilename: 'imcodes-edge-linux',
+      abiProfile: 'edge',
+    });
+    expect(manifest.artifacts['node:linux:arm64:edge']).toMatchObject({
+      assetFilename: 'imcodes-edge-linux-arm64',
+      abiProfile: 'edge',
+    });
+    expect(existsSync(join(stageDir, 'imcodes-edge-linux-arm64'))).toBe(true);
+  });
 });
