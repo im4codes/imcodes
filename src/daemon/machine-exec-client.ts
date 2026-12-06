@@ -47,6 +47,7 @@ import {
 } from '../../shared/shared-machine-authority.js';
 import { MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
 import { PORT_FORWARD_ERRORS } from '../../shared/port-forward.js';
+import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 
 export interface ExecRemoteOptions {
   serverUrl: string;
@@ -119,7 +120,7 @@ const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
   'daemon_offline',
   'capability_unavailable',
   'rate_limited',
-  'invalid_request',
+  FS_GENERIC_ERROR_CODES.INVALID_REQUEST,
   'forbidden',
   'unauthorized',
   'not_found',
@@ -130,14 +131,14 @@ const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
   'download_failed',
   'download_timeout',
   'handle_expired',
-  'sensitive_path_forbidden',
+  FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
   'request_id_conflict',
-  'internal_error',
+  FS_GENERIC_ERROR_CODES.INTERNAL_ERROR,
   'intent_unavailable',
   'relay_denied',
   'service_unavailable',
   'unavailable',
-  'file_too_large',
+  FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE,
   'invalid_body',
   'request_too_large',
 ]);
@@ -258,7 +259,7 @@ const GENERIC_CONTROL_PLANE_WRAPPER_CODES: ReadonlySet<string> = new Set([
   'unauthorized',
   'target_forbidden',
   'scoped_auth',
-  'internal_error',
+  FS_GENERIC_ERROR_CODES.INTERNAL_ERROR,
 ]);
 
 /**
@@ -356,7 +357,7 @@ const PERMISSION_CODES = new Set<string>([
 
 const TRANSIENT_CODES = new Set<string>([
   'intent_unavailable',
-  'internal_error',
+  FS_GENERIC_ERROR_CODES.INTERNAL_ERROR,
   'service_unavailable',
   'unavailable',
   'direct_timeout',

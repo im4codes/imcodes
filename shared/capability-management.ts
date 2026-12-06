@@ -1019,19 +1019,19 @@ export const CAPABILITY_MCP_TOOL_CONTRACTS: Readonly<Record<CapabilityMcpToolNam
   },
   [CAPABILITY_MCP_TOOL.INSTALL]: {
     name: CAPABILITY_MCP_TOOL.INSTALL,
-    description: 'Install MCP service on this machine: compose source.kind=mcp_config (stdio/http/sse) or source.kind=url; writes to all detected agent configs. Final result (Skills use npx skills add).',
+    description: "Install MCP service on this machine: compose source.kind=mcp_config (stdio/http/sse) or source.kind=url; writes to every agent's own MCP config. The result is final (Skills use npx skills add).",
     inputSchema: objectSchema('Capability install request.', {
       capabilityId: stringSchema('Exact capability id when updating.'),
       bindingId: stringSchema('Exact binding id required with capabilityId.'),
       kind: kindSchema,
       source: objectSchema('Source descriptor (compose mcp_config for MCP; no raw secrets).', {
-        kind: { type: 'string', enum: Object.values(CAPABILITY_SOURCE_KIND), description: 'mcp_config for composed MCP definition; url for HTTP endpoint or Skill.' },
+        kind: { type: 'string', enum: Object.values(CAPABILITY_SOURCE_KIND), description: 'Use mcp_config for composed MCP definition; url for HTTP endpoint or Skill.' },
         value: stringSchema(`Streamable HTTP endpoint or Skill locator (<= ${CAPABILITY_LIMITS.SOURCE_CHARS} chars).`, { maxLength: CAPABILITY_LIMITS.SOURCE_CHARS }),
         repositorySubdir: stringSchema('Repo-relative Skill dir (traversal and absolute paths forbidden).', { maxLength: CAPABILITY_LIMITS.PATH_BYTES }),
         inlineFiles: { type: 'object', description: `Skill file map including SKILL.md (<= ${CAPABILITY_LIMITS.INLINE_PACKAGE_BYTES} bytes).`, additionalProperties: stringSchema('UTF-8 content.') },
         mcpConfig: {
           type: 'object',
-          description: 'Normalized credential-free stdio/Streamable HTTP MCP config (no credentialRef/tokens).',
+          description: 'Normalized credential-free stdio/Streamable HTTP MCP config; this is the normal MCP install input. Registry credential store is not ready: credentialRef/tokens are rejected with runtime_pending.',
           properties: {
             name: stringSchema('Server name (optional).'),
             transport: stringSchema('stdio, http (streamable-http), or sse.'),
