@@ -21290,4 +21290,103 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     view2.unmount();
     nativeState.value = false;
   }, 20000);
+
+  it('prevents a late getLaunchUrl from re-navigating after a deferred warm click already dispatched, and ignores stale cached auth baseUrl before real server URL resolves', async () => {
+    const capAppMod = await import('@capacitor/app');
+    const getLaunchUrlSpy = vi.mocked(capAppMod.App.getLaunchUrl);
+
+    // 1. Reverse settlement order: subscribe -> deferred warm custom-host tap -> config/auth settle AND warm tap executes ->
+    //    late getLaunchUrl settles AFTER warm tap was already consumed -> NO second navigation.
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://custom.selfhost.dev' }));
+    const serverUrlResolvers1: Array<(url: string) => void> = [];
+    getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+      serverUrlResolvers1.push(resolve);
+    }));
+    getAuthKeyMock.mockResolvedValue('secret-key-1');
+    getAuthKeyIdMock.mockResolvedValue('secret-key-id-1');
+    let resolveLaunch1!: (val: { url: string }) => void;
+    getLaunchUrlSpy.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveLaunch1 = resolve;
+    }));
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    const { App: App1 } = await importApp();
+    const view1 = render(<App1 />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(typeof resolveLaunch1).toBe('function'));
+    await waitFor(() => expect(serverUrlResolvers1.length).toBeGreaterThanOrEqual(1));
+
+    // Fire warm custom-host link BEFORE getServerUrl and BEFORE getLaunchUrl resolve
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://custom.selfhost.dev/open?action=remote-desktop-wall' });
+      }
+    });
+
+    // Config + /me + /api/server settle FIRST -> warm intent dispatches and clears buffer while launch is STILL pending
+    await act(async () => {
+      for (const resolve of serverUrlResolvers1.splice(0)) resolve('https://custom.selfhost.dev');
+    });
+    expect(await screen.findByTestId('remote-desktop-wall')).toBeTruthy();
+
+    // Now the stale cold launch resolves AFTER warm intent was already executed & consumed -> MUST NOT navigate again!
+    await act(async () => {
+      resolveLaunch1({ url: 'https://app.im.codes/open?action=task-mode' });
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+    view1.unmount();
+
+    // 2. Stale cached localStorage baseUrl mismatch with real getServerUrl():
+    //    warm event matching ONLY stale cache must stay deferred; once real server URL resolves differently,
+    //    the stale-host warm candidate is rejected and valid cold launch still dispatches.
+    vi.resetModules();
+    capacitorAppState.appUrlListeners.clear();
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://stale-cached.example' }));
+    const serverUrlResolvers2: Array<(url: string) => void> = [];
+    getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+      serverUrlResolvers2.push(resolve);
+    }));
+    let resolveLaunch2!: (val: { url: string }) => void;
+    getLaunchUrlSpy.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveLaunch2 = resolve;
+    }));
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      return Promise.resolve({});
+    });
+
+    const { App: App2 } = await importApp();
+    const view2 = render(<App2 />);
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(typeof resolveLaunch2).toBe('function'));
+    await waitFor(() => expect(serverUrlResolvers2.length).toBeGreaterThanOrEqual(1));
+
+    // Matches stale rcc_auth.baseUrl only, while getServerUrl() hasn't resolved yet
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://stale-cached.example/open?action=remote-desktop-wall' });
+      }
+    });
+    // Real server URL differs from stale cache -> stale-cached.example rejected, cold launch wins
+    await act(async () => {
+      for (const resolve of serverUrlResolvers2.splice(0)) resolve('https://real-server.example');
+    });
+    await act(async () => {
+      resolveLaunch2({ url: 'https://app.im.codes/open?action=task-mode' });
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+    view2.unmount();
+    nativeState.value = false;
+  }, 20000);
 });

@@ -5,6 +5,7 @@ import {
   DEFAULT_UNIVERSAL_LINK_HOST,
   EXTERNAL_DEEP_LINK_MAX_PREFILL_LENGTH,
   installExternalDeepLinkListener,
+  markExternalLaunchSuperseded,
   parseExternalDeepLink,
   peekPendingWebDeepLink,
   PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS,
@@ -608,5 +609,51 @@ describe('installExternalDeepLinkListener', () => {
       ]);
     });
     cleanup2();
+  });
+
+  it('drops late-resolving getLaunchUrl after markExternalLaunchSuperseded() while keeping subsequent warm appUrlOpen working', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    const listeners: Array<(event: { url?: string | null }) => void> = [];
+    let resolveLaunch!: (val: { url: string }) => void;
+    const launchPromise = new Promise<{ url: string }>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const fakeApp: CapacitorAppDeepLinkApi = {
+      getLaunchUrl: vi.fn(() => launchPromise),
+      addListener: vi.fn(async (_event, listener) => {
+        listeners.push(listener);
+        return { remove: vi.fn() };
+      }),
+    };
+
+    const cleanup = installExternalDeepLinkListener({
+      isNative: true,
+      loadCapacitorApp: async () => fakeApp,
+      onRawUrl: (url, source) => {
+        deliveries.push({ url, source });
+        return source === 'open' ? 'deferred' : true;
+      },
+    });
+    await vi.waitFor(() => expect(listeners).toHaveLength(1));
+
+    // Deferred custom-host warm event arrives and later gets confirmed/committed by App before launch resolves
+    listeners[0]!({ url: 'https://custom.selfhost.dev/open?action=remote-desktop-wall' });
+    markExternalLaunchSuperseded();
+
+    // Late cold launch resolves afterwards -> must NOT deliver
+    resolveLaunch({ url: 'https://app.im.codes/open?action=task-mode' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(deliveries).toEqual([
+      { url: 'https://custom.selfhost.dev/open?action=remote-desktop-wall', source: 'open' },
+    ]);
+
+    // Subsequent warm user click still works normally
+    listeners[0]!({ url: 'imcodes://open?action=cloud-doc&docId=next' });
+    expect(deliveries).toEqual([
+      { url: 'https://custom.selfhost.dev/open?action=remote-desktop-wall', source: 'open' },
+      { url: 'imcodes://open?action=cloud-doc&docId=next', source: 'open' },
+    ]);
+    cleanup();
   });
 });

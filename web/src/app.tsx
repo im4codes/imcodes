@@ -314,6 +314,7 @@ import {
   clearPendingWebDeepLink,
   installExternalDeepLinkListener,
   isExternalDeepLinkRouteCandidate,
+  markExternalLaunchSuperseded,
   parseExternalDeepLink,
   peekPendingWebDeepLink,
   persistPendingWebDeepLink,
@@ -2259,13 +2260,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       onRawUrl: (rawUrl, source) => {
         const trustReady = !isNative() || nativeServerUrlLoadedRef.current || nativeReadyRef.current;
         const allowedHosts: string[] = [];
-        if (typeof window !== 'undefined' && window.location.host) {
-          allowedHosts.push(window.location.host);
+        if (trustReady) {
+          if (!isNative() && typeof window !== 'undefined' && window.location.host) {
+            allowedHosts.push(window.location.host);
+          }
+          const configuredServerUrl = isNative()
+            ? (nativeResolvedServerUrlRef.current || nativeServerUrlRef.current)
+            : (getApiBaseUrl() || authRef.current?.baseUrl);
+          if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
         }
-        const configuredServerUrl = getApiBaseUrl() || nativeResolvedServerUrlRef.current || nativeServerUrlRef.current || authRef.current?.baseUrl;
-        if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
-        const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+        const currentOrigin = trustReady && !isNative() && typeof window !== 'undefined'
+          ? window.location.origin
+          : null;
 
+        // Before native trust config loads (`!trustReady`), never read cached `rcc_auth` or `getApiBaseUrl()`
+        // as an allowed host; only built-in `imcodes://` and `https://app.im.codes` resolve immediately.
         const strictParsed = parseExternalDeepLink(rawUrl, {
           allowedHosts,
           currentOrigin,
@@ -11781,12 +11790,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (isNative() && !nativeReady) return;
 
     const allowedHosts: string[] = [];
-    if (typeof window !== 'undefined' && window.location.host) {
+    if (!isNative() && typeof window !== 'undefined' && window.location.host) {
       allowedHosts.push(window.location.host);
     }
-    const configuredServerUrl = getApiBaseUrl() || nativeResolvedServerUrlRef.current || nativeServerUrl || auth.baseUrl;
+    const configuredServerUrl = isNative()
+      ? (nativeResolvedServerUrlRef.current || nativeServerUrl)
+      : (getApiBaseUrl() || auth.baseUrl);
     if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
-    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+    const currentOrigin = !isNative() && typeof window !== 'undefined' ? window.location.origin : null;
 
     let activeEntry: PendingExternalDeepLinkState | null = null;
     let intent: ExternalDeepLinkIntent | null = null;
@@ -11814,6 +11825,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!activeEntry || !intent) {
       consumePendingExternalDeepLink();
       return;
+    }
+
+    // Commit supersession of any still-in-flight cold launch once a validated warm `appUrlOpen` wins,
+    // before awaiting workspace hydration or clearing the pending buffer, so late `getLaunchUrl()` cannot replay.
+    if (activeEntry.source === 'open') {
+      markExternalLaunchSuperseded();
     }
 
     // Bind unauthenticated startup launches to the first verified auth identity immediately —

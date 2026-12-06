@@ -101,6 +101,16 @@ export function __resetExternalDeepLinkStateForTests(): void {
   clearPendingWebDeepLink();
 }
 
+/**
+ * Commit that a validated warm external `appUrlOpen` intent has taken precedence over startup
+ * launch arbitration so any still-in-flight or stashed cold `getLaunchUrl()` result is ignored.
+ */
+export function markExternalLaunchSuperseded(): void {
+  hasReceivedActiveExternalOpen = true;
+  pendingUnconsumedLaunchUrl = null;
+  earlyAppUrlOpenUrls.clear();
+}
+
 function safeDecodeSegment(segment: string): string {
   try {
     return decodeURIComponent(segment);
