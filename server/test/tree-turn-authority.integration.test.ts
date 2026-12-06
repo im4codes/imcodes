@@ -1158,4 +1158,45 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       })).status).toBe(503);
     }
   });
+
+  it('returns fail-closed 403 with explicit turn-authority invalidation reason across machine routes when RAM trg_ grant is cleared (Server restart)', async () => {
+    const restartedToken = `${TURN_AUTHORITY_TOKEN_PREFIX}restarted_wiped_ram_grant_0001`;
+    const restartedHdrs = daemonHeaders(M_SHARED, TOK_SHARED, restartedToken);
+
+    const machinesRes = await pfApp.request('/api/machines', { headers: restartedHdrs });
+    expect(machinesRes.status).toBe(403);
+    expect(await machinesRes.json()).toEqual({ error: 'forbidden', reason: 'turn_authority_invalidated' });
+
+    const execRes = await pfApp.request(`/api/machine/exec?serverId=${CTL_O.id}`, {
+      method: 'POST',
+      headers: { ...restartedHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ command: 'pwd' }),
+    });
+    expect(execRes.status).toBe(403);
+    expect(await execRes.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+
+    const cuRes = await pfApp.request(`/api/machine/computer-use?serverId=${CTL_O.id}`, {
+      method: 'POST',
+      headers: { ...restartedHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ tool: 'list_apps' }),
+    });
+    expect(cuRes.status).toBe(403);
+    expect(await cuRes.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+
+    const fileRes = await app.request(`/api/server/${CTL_O.id}/machine-file-handle`, {
+      method: 'POST',
+      headers: { ...restartedHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: '/tmp/a.txt' }),
+    });
+    expect(fileRes.status).toBe(403);
+    expect(await fileRes.json()).toEqual({ error: 'turn_authority_invalidated', reason: 'turn_authority_invalidated' });
+
+    const pfRes = await pfApp.request(PORT_FORWARD_API_PATH, { headers: restartedHdrs });
+    expect(pfRes.status).toBe(403);
+    expect(await pfRes.json()).toMatchObject({
+      ok: false,
+      reason: PORT_FORWARD_ERRORS.SCOPED_AUTH,
+      error: expect.stringContaining('turn_authority_invalidated'),
+    });
+  });
 });

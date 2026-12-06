@@ -3,6 +3,7 @@ import type { ContextNamespace } from '../../shared/context-types.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { createMemoryMcpToolHandlers, type MachineToolDeps } from '../../src/daemon/memory-mcp-tools.js';
+import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 
 function caller(): McpRuntimeCaller {
@@ -191,5 +192,37 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
     expect(await handlers[computerUseCall]({ machine: 'offline', tool: 'list_apps' })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.EXEC_OFFLINE });
     const r = await handlers[computerUseCall]({ machine: 'win', tool: 'list_apps', arguments: {}, timeoutMs: 5000 });
     expect(r).toMatchObject({ status: 'ok', outcome: 'completed', result: { ok: true, content: [{ text: 'apps' }] } });
+  });
+
+  it('list_machines surfaces transient Server-restart hint on 403 turn_authority_invalidated without masking 503', async () => {
+    const machineDeps403: MachineToolDeps = {
+      listMachines: async () => {
+        throw new MachineControlPlaneError(
+          'http_status',
+          'machines API returned http_403 (turn_authority_invalidated)',
+          { status: 403, serverError: 'forbidden', serverReason: 'turn_authority_invalidated' },
+        );
+      },
+      execRemote: async () => ({ outcome: 'completed' as const }),
+    };
+    const handlers403 = createMemoryMcpToolHandlers(caller(), { machineDeps: machineDeps403 });
+    expect(await handlers403[listMachines]({})).toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      message: expect.stringMatching(/http_403.*turn_authority_invalidated.*Server restart/),
+    });
+
+    const machineDeps503: MachineToolDeps = {
+      listMachines: async () => {
+        throw new MachineControlPlaneError('http_status', 'machines API returned http_503', { status: 503 });
+      },
+      execRemote: async () => ({ outcome: 'completed' as const }),
+    };
+    const handlers503 = createMemoryMcpToolHandlers(caller(), { machineDeps: machineDeps503 });
+    expect(await handlers503[listMachines]({})).toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      message: 'machines API returned http_503',
+    });
   });
 });

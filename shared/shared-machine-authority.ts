@@ -22,6 +22,8 @@ export const CRON_RESTRICTED_ACTOR_HEADER = 'x-imcodes-cron-actor' as const;
 export const CRON_RESTRICTED_ACTOR_EXTERNAL_CLI = 'external_cli' as const;
 /** Hook response used when a stdio child still carries a pre-restart epoch. */
 export const SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR = 'shared_machine_authority_stale_runtime' as const;
+/** Server HTTP 403 `reason` when an opaque turn-authority grant (`trg_...`) is missing/expired/superseded (e.g. Server restart). */
+export const TURN_AUTHORITY_INVALIDATED_REASON = 'turn_authority_invalidated' as const;
 
 export const SHARED_MACHINE_AUTHORITY_ACTOR_KIND = {
   OWNER: 'owner',

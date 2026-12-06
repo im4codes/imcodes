@@ -130,7 +130,8 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       return c.json(
         pre(gate.wireReason === 'exec_disabled' ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
           : gate.wireReason === 'target_unavailable' ? COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE
-            : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN),
+            : gate.wireReason === 'scoped_auth' ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
+              : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN),
         gate.status,
       );
     }
@@ -158,7 +159,10 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
       if (!recheck.ok) {
         return c.json(pre(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
-          ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
+          ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
+          : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+            ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
+            : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
       }
     }
 

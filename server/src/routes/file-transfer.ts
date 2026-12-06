@@ -89,10 +89,10 @@ import {
 } from '../share/machine-access.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
 import { recordMachineActionAuthorized } from '../security/machine-exec-audit.js';
-import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_INTERACTIVE_SOURCE, evaluateMachineAction, type MachineAction } from '../../../shared/machine-access-policy.js';
+import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_DENIAL_REASON, MACHINE_INTERACTIVE_SOURCE, evaluateMachineAction, type MachineAction } from '../../../shared/machine-access-policy.js';
 import { admitMachineAction, type MachineActionAdmissionInput } from '../share/shared-machine-authority.js';
 import { resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../../shared/shared-machine-authority.js';
 import { sanitizeUploadFilename } from '../../../shared/upload-filename.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { type EffectiveCoverage, type SharedActorEnvelope } from '../../../shared/tab-sharing.js';
@@ -738,7 +738,7 @@ fileTransferRoutes.use('/:id/uploads/:attachmentId/download', async (c, next) =>
 
 type ControlledTargetGate =
   | { ok: true; bridge: ReturnType<typeof WsBridge.get>; controlled: boolean; daemonGeneration?: number; delegatedActorUserId?: string; admission?: ControlledFileAdmission; accessSource?: string | null }
-  | { ok: false; reason: 'scoped_auth' | 'target_forbidden' | 'exec_disabled' | 'daemon_offline' | 'capability_unavailable' | 'rate_limited' };
+  | { ok: false; reason: 'scoped_auth' | typeof TURN_AUTHORITY_INVALIDATED_REASON | 'target_forbidden' | 'exec_disabled' | 'daemon_offline' | 'capability_unavailable' | 'rate_limited' };
 
 /**
  * What each file capability DOES on the node. All file operations (fetch/send/handle and directory listing) are
@@ -805,7 +805,16 @@ async function authorizeControlledFileTarget(
     payload: describeActionPayload(`${action}:${capability}`),
   });
   if (!gate.ok) {
-    return { ok: false, reason: gate.status === 429 ? 'rate_limited' : gate.wireReason === 'exec_disabled' ? 'exec_disabled' : 'target_forbidden' };
+    return {
+      ok: false,
+      reason: gate.status === 429
+        ? 'rate_limited'
+        : gate.wireReason === 'exec_disabled'
+          ? 'exec_disabled'
+          : gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+            ? TURN_AUTHORITY_INVALIDATED_REASON
+            : 'target_forbidden',
+    };
   }
   const operational = gate.admission;
   // Recorded before the transfer starts, fail closed: a file operation that cannot be audited does not start.
@@ -841,10 +850,30 @@ async function authorizeControlledFileTarget(
   };
 }
 
+async function currentControlledFileAccessFailure(
+  c: Context,
+  gate: Extract<ControlledTargetGate, { ok: true }>,
+): Promise<'target_forbidden' | typeof TURN_AUTHORITY_INVALIDATED_REASON | null> {
+  if (!gate.controlled) return null;
+  if (!gate.admission) return 'target_forbidden';
+  const admission = await admitMachineAction(c.env.DB, { ...gate.admission, signingKey: c.env.JWT_SIGNING_KEY, now: Date.now() });
+  if (admission.ok) return null;
+  return admission.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+    ? TURN_AUTHORITY_INVALIDATED_REASON
+    : 'target_forbidden';
+}
+
 async function hasCurrentControlledFileAccess(c: Context, gate: Extract<ControlledTargetGate, { ok: true }>): Promise<boolean> {
-  if (!gate.controlled) return true;
-  if (!gate.admission) return false;
-  return (await admitMachineAction(c.env.DB, { ...gate.admission, signingKey: c.env.JWT_SIGNING_KEY, now: Date.now() })).ok;
+  return (await currentControlledFileAccessFailure(c, gate)) === null;
+}
+
+function controlledFileAccessFailureResponse(
+  c: Context,
+  reason: 'target_forbidden' | typeof TURN_AUTHORITY_INVALIDATED_REASON,
+): Response {
+  return reason === TURN_AUTHORITY_INVALIDATED_REASON
+    ? c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403)
+    : c.json({ error: 'target_forbidden' }, 403);
 }
 
 /** Recheck live resource/provenance after body staging, immediately before dispatch, and before consuming a device result. */
@@ -852,11 +881,13 @@ async function sendControlledFileRequest(
   c: Context, gate: Extract<ControlledTargetGate, { ok: true }>,
   ...args: Parameters<ReturnType<typeof WsBridge.get>['sendFileTransferRequest']>
 ): Promise<Record<string, unknown>> {
-  if (!await hasCurrentControlledFileAccess(c, gate)) throw new Error('target_forbidden');
+  const preFailure = await currentControlledFileAccessFailure(c, gate);
+  if (preFailure) throw new Error(preFailure);
   const result = await (gate.controlled
     ? gate.bridge.sendFileTransferRequest(args[0], args[1], args[2], args[3], gate.daemonGeneration ?? args[4])
     : gate.bridge.sendFileTransferRequest(...args));
-  if (!await hasCurrentControlledFileAccess(c, gate)) throw new Error('target_forbidden');
+  const postFailure = await currentControlledFileAccessFailure(c, gate);
+  if (postFailure) throw new Error(postFailure);
   return result;
 }
 
@@ -893,6 +924,9 @@ function controlledTargetGateError(c: Context, reason: Exclude<ControlledTargetG
   }
   if (reason === 'daemon_offline') return c.json({ error: reason }, 503);
   if (reason === 'capability_unavailable') return c.json({ error: reason }, 409);
+  if (reason === TURN_AUTHORITY_INVALIDATED_REASON) {
+    return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+  }
   return c.json({ error: reason }, 403);
 }
 
@@ -1373,6 +1407,9 @@ fileTransferRoutes.post('/:id/machine-file-handle', async (c) => {
     return c.json({ ok: true, attachment, sourceIdentity });
   } catch (err) {
     const reason = err instanceof Error ? err.message : 'path_handle_failed';
+    if (reason === TURN_AUTHORITY_INVALIDATED_REASON) {
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
     if (reason === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
     if (reason === 'daemon_offline' || reason === 'daemon_disconnected' || reason === 'daemon_generation_changed') {
       return c.json({ error: 'daemon_offline' }, 503);
@@ -1538,6 +1575,9 @@ fileTransferRoutes.post('/:id/machine-direct-upload', async (c) => {
     return c.json({ type: MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE, requestId: forwarded.requestId, attachment });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (message === TURN_AUTHORITY_INVALIDATED_REASON) {
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
     if (message === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
     if (message === 'timeout') return c.json({ error: 'direct_timeout' }, 504);
     if (message === 'request_id_conflict') return c.json({ error: message }, 409);
@@ -1570,6 +1610,9 @@ fileTransferRoutes.post('/:id/machine-direct-fetch', async (c) => {
     return c.json({ type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_DONE, requestId: forwarded.requestId, size: result.size });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (message === TURN_AUTHORITY_INVALIDATED_REASON) {
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
     if (message === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
     if (message === 'timeout') return c.json({ error: 'direct_timeout' }, 504);
     if (message === 'request_id_conflict') return c.json({ error: message }, 409);
@@ -1692,7 +1735,8 @@ fileTransferRoutes.post('/:id/upload', async (c) => {
   let stagedDir: string;
   let stagedPath: string;
   let stagedSize: number;
-  if (!await hasCurrentControlledFileAccess(c, controlledGate)) return c.json({ error: 'target_forbidden' }, 403);
+  const preUploadFailure = await currentControlledFileAccessFailure(c, controlledGate);
+  if (preUploadFailure) return controlledFileAccessFailureResponse(c, preUploadFailure);
   if (resumableRequested) {
     let accepted;
     try {
@@ -1710,14 +1754,18 @@ fileTransferRoutes.post('/:id/upload', async (c) => {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'upload_failed';
-      if (message === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
+      if (message === 'target_forbidden') {
+        const failure = await currentControlledFileAccessFailure(c, controlledGate);
+        return controlledFileAccessFailureResponse(c, failure ?? 'target_forbidden');
+      }
       const committedBytes = (error as { committedBytes?: unknown } | null)?.committedBytes;
       return c.json({
         error: message,
         ...(typeof committedBytes === 'number' ? { committedBytes } : {}),
       }, message === 'upload_offset_mismatch' ? 409 : 400);
     }
-    if (!await hasCurrentControlledFileAccess(c, controlledGate)) return c.json({ error: 'target_forbidden' }, 403);
+    const postUploadFailure = await currentControlledFileAccessFailure(c, controlledGate);
+    if (postUploadFailure) return controlledFileAccessFailureResponse(c, postUploadFailure);
     if (!accepted.complete) {
       return c.json({ ok: true, complete: false, committedBytes: accepted.committedBytes });
     }
@@ -2001,6 +2049,9 @@ fileTransferRoutes.delete('/:id/uploads/:attachmentId', async (c) => {
     return c.json({ error: reason }, reason === FILE_TRANSFER_DELETE_ERROR.FORBIDDEN ? 403 : 500);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    if (reason === TURN_AUTHORITY_INVALIDATED_REASON) {
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
     if (reason === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
     if (reason === 'daemon_offline' || reason === 'daemon_disconnected' || reason === 'daemon_generation_changed') {
       return c.json({ error: 'daemon_offline' }, 503);

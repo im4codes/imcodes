@@ -159,7 +159,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     await expect(deps.computerUseCall?.({ machine: 'self', tool: 'get_app_state' }))
       .resolves.toMatchInlineSnapshot(`
         {
-          "error": "machine control plane: http_status",
+          "error": "machine control plane: http_status (transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; retry once reconnected or in a new turn)",
           "outcome": "not_dispatched",
           "reason": "control_plane_unavailable",
         }
@@ -467,5 +467,96 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     });
     expect(localComputerUse).toHaveBeenCalledTimes(1);
     expect(listMachines).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces transient Server-restart hints on turn_authority_invalidated / scoped_auth without masking target_forbidden or exec_disabled', async () => {
+    const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => 'trg_turn_tok',
+      listMachines: async () => [m({ serverId: 'srv-1', refName: 'win-1' })],
+      execRemote: async ({ command }) => (
+        command === 'perm-denied'
+          ? { outcome: 'not_dispatched', reason: 'target_forbidden' }
+          : { outcome: 'not_dispatched', reason: 'scoped_auth' }
+      ),
+      computerUseCall: async ({ tool }) => (
+        tool === 'click'
+          ? { outcome: 'not_dispatched', reason: 'exec_disabled' }
+          : { outcome: 'not_dispatched', reason: 'scoped_auth' }
+      ),
+      sendFileToMachine: async () => {
+        throw new MachineControlPlaneError(
+          'http_status',
+          'direct upload rejected; relay upload rejected: turn_authority_invalidated',
+          { status: 403, serverError: 'turn_authority_invalidated', serverReason: 'turn_authority_invalidated' },
+        );
+      },
+      fetchFileFromMachine: async () => {
+        throw new MachineControlPlaneError(
+          'http_status',
+          'direct fetch rejected; relay file handle rejected: target_forbidden',
+          { status: 403, serverError: 'target_forbidden' },
+        );
+      },
+      openPortForward: async () => ({ ok: false, reason: 'scoped_auth', error: 'turn_authority_invalidated: invalid or expired turn authority' }),
+      listPortForwards: async () => ({ ok: false, reason: 'target_forbidden', error: 'not owner' }),
+    });
+
+    const execRestart = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'whoami' });
+    expect(execRestart).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('Server restart'),
+    });
+
+    const execForbidden = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'perm-denied' });
+    expect(execForbidden).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      error: 'machine dispatch refused: target_forbidden',
+    });
+
+    const cuRestart = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
+    expect(cuRestart).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('Server restart'),
+    });
+
+    const cuDisabled = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'click', arguments: { x: 1, y: 1 } });
+    expect(cuDisabled).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+      error: 'machine dispatch refused: exec_disabled',
+    });
+
+    const sendRestart = await deps.sendFileToMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a' });
+    expect(sendRestart).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('Server restart'),
+    });
+
+    const fetchForbidden = await deps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a', destinationPath: '/tmp/b' });
+    expect(fetchForbidden).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      error: 'direct fetch rejected; relay file handle rejected: target_forbidden',
+    });
+
+    const pfRestart = await deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 });
+    expect(pfRestart).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('Server restart'),
+    });
+
+    const pfForbidden = await deps.portForwardList?.({});
+    expect(pfForbidden).toEqual({
+      ok: false,
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      error: '[target_forbidden] not owner',
+    });
   });
 });

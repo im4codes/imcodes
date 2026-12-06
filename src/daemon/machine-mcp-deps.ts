@@ -13,13 +13,19 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
-import { OWNER_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
+import { OWNER_MACHINE_AUTHORITY_TYPE, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
 import { machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
 import { NODE_ROLE, type MachineExecHttpReason } from '../../shared/remote-exec.js';
 import type { ComputerUseHttpReason } from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
-import { execRemote as clientExecRemote, listMachines as clientListMachines, MachineControlPlaneError } from './machine-exec-client.js';
+import {
+  formatTurnAuthorityInvalidationMessage,
+  isTurnAuthorityInvalidationError,
+  execRemote as clientExecRemote,
+  listMachines as clientListMachines,
+  MachineControlPlaneError,
+} from './machine-exec-client.js';
 import { computerUseCall as clientComputerUseCall } from './computer-use-client.js';
 import { fetchFileFromMachine as clientFetchFileFromMachine, sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
 import {
@@ -102,7 +108,9 @@ function machineDispatchFailureReason(
   }
   if (reason === 'exec_disabled') return MCP_ERROR_REASONS.EXEC_DISABLED;
   if (reason === 'target_forbidden') return MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
-  if (reason === 'scoped_auth') return MCP_ERROR_REASONS.IDENTITY_REJECTED;
+  if (reason === 'scoped_auth' || (reason as string | undefined) === TURN_AUTHORITY_INVALIDATED_REASON) {
+    return MCP_ERROR_REASONS.IDENTITY_REJECTED;
+  }
   if (reason === FS_GENERIC_ERROR_CODES.INVALID_REQUEST) return MCP_ERROR_REASONS.VALIDATION_FAILED;
   return MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
 }
@@ -126,6 +134,7 @@ function portForwardFailureReason(reason: PortForwardErrorCode): MCPErrorReason 
     case PORT_FORWARD_ERRORS.TARGET_FORBIDDEN:
       return MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
     case PORT_FORWARD_ERRORS.SCOPED_AUTH:
+    case TURN_AUTHORITY_INVALIDATED_REASON as PortForwardErrorCode:
       return MCP_ERROR_REASONS.IDENTITY_REJECTED;
     case PORT_FORWARD_ERRORS.RATE_LIMITED:
     case PORT_FORWARD_ERRORS.LIMIT_EXCEEDED:
@@ -204,6 +213,26 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     role: NODE_ROLE.CONTROLLED,
   });
 
+  const formatControlPlaneFailure = (err: MachineControlPlaneError): string => (
+    isTurnAuthorityInvalidationError(err)
+      ? formatTurnAuthorityInvalidationMessage(`machine control plane: ${err.details?.serverReason ?? err.kind}`)
+      : `machine control plane: ${err.kind}`
+  );
+
+  const formatDispatchRefusalError = (httpReason: string | undefined): string => (
+    httpReason === 'scoped_auth' || httpReason === TURN_AUTHORITY_INVALIDATED_REASON
+      ? formatTurnAuthorityInvalidationMessage(`machine dispatch refused: ${httpReason}`)
+      : `machine dispatch refused: ${httpReason ?? 'unknown'}`
+  );
+
+  const formatPortForwardFailure = (res: { reason: PortForwardErrorCode | string; error: string }) => ({
+    ok: false as const,
+    reason: portForwardFailureReason(res.reason as PortForwardErrorCode),
+    error: res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
+      ? formatTurnAuthorityInvalidationMessage(`[${res.reason}] ${res.error}`)
+      : `[${res.reason}] ${res.error}`,
+  });
+
   const resolveFileTarget = async (machine: string): Promise<
     | { ok: true; creds: DaemonCredential; targetServerId: string; sharedMachineAuthority: string | null }
     | { ok: false; result: MachineFileToolResult }
@@ -218,7 +247,10 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       const reason = err instanceof MachineControlPlaneError && err.kind === 'unbound'
         ? MCP_ERROR_REASONS.FEATURE_DISABLED
         : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-      return { ok: false, result: { ok: false, reason, error: 'machine control plane unavailable' } };
+      const error = err instanceof MachineControlPlaneError && isTurnAuthorityInvalidationError(err)
+        ? formatControlPlaneFailure(err)
+        : 'machine control plane unavailable';
+      return { ok: false, result: { ok: false, reason, error } };
     }
     const matches = matchingMachines(all, machine);
     if (matches.length === 0) return { ok: false, result: { ok: false, reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` } };
@@ -235,6 +267,17 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       }
       if (err.message === 'exec_disabled') {
         return { ok: false, reason: MCP_ERROR_REASONS.EXEC_DISABLED, error: 'machine control is disabled' };
+      }
+      if (isTurnAuthorityInvalidationError(err)) {
+        const hasTurnAuthReason = err.details?.serverReason === TURN_AUTHORITY_INVALIDATED_REASON
+          || err.details?.serverError === TURN_AUTHORITY_INVALIDATED_REASON
+          || err.details?.serverReason === 'scoped_auth'
+          || err.details?.serverError === 'scoped_auth';
+        return {
+          ok: false,
+          reason: hasTurnAuthReason ? MCP_ERROR_REASONS.IDENTITY_REJECTED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+          error: formatTurnAuthorityInvalidationMessage(err.message),
+        };
       }
       const validationErrors = new Set([
         FS_GENERIC_ERROR_CODES.INVALID_REQUEST,
@@ -283,7 +326,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       } catch (err) {
         if (err instanceof MachineControlPlaneError) {
           const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-          return { outcome: 'not_dispatched', reason, error: `machine control plane: ${err.kind}` };
+          return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(err) };
         }
         throw err;
       }
@@ -309,7 +352,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ? {
             ...result,
             reason: machineDispatchFailureReason(httpReason),
-            error: `machine dispatch refused: ${httpReason ?? 'unknown'}`,
+            error: formatDispatchRefusalError(httpReason),
           }
         : result;
     },
@@ -399,7 +442,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       } catch (err) {
         if (err instanceof MachineControlPlaneError) {
           const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-          return { outcome: 'not_dispatched', reason, error: `machine control plane: ${err.kind}` };
+          return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(err) };
         }
         throw err;
       }
@@ -429,7 +472,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ? {
             ...result,
             reason: machineDispatchFailureReason(httpReason),
-            error: `machine dispatch refused: ${httpReason ?? 'unknown'}`,
+            error: formatDispatchRefusalError(httpReason),
           }
         : result;
     },
@@ -446,7 +489,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...input,
       });
       if (!res.ok) {
-        return { ok: false, reason: portForwardFailureReason(res.reason), error: `[${res.reason}] ${res.error}` };
+        return formatPortForwardFailure(res);
       }
       return { ok: true, tunnel: res.tunnel };
     },
@@ -464,7 +507,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(input?.signal ? { signal: input.signal } : {}),
       });
       if (!res.ok) {
-        return { ok: false, reason: portForwardFailureReason(res.reason), error: `[${res.reason}] ${res.error}` };
+        return formatPortForwardFailure(res);
       }
       return { ok: true, tunnels: res.tunnels };
     },
@@ -484,7 +527,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(input.signal ? { signal: input.signal } : {}),
       });
       if (!res.ok) {
-        return { ok: false, reason: portForwardFailureReason(res.reason), error: `[${res.reason}] ${res.error}` };
+        return formatPortForwardFailure(res);
       }
       return { ok: true, closedCount: res.closedCount, closedTunnelIds: res.closedTunnelIds };
     },

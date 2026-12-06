@@ -17,7 +17,7 @@ import {
   listHostCliControlledMachines,
   resolveMachineTargetServerId,
 } from '../share/machine-access.js';
-import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
+import { resolveMachineOperationalUserWithReason } from '../share/shared-machine-authority.js';
 import {
   isControlledTargetWithinHostCliControlPolicy,
   resolveHostCliControlPolicy,
@@ -219,7 +219,9 @@ async function resolveEndpointServer(
         ? PORT_FORWARD_ERRORS.RATE_LIMITED
         : gate.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
           ? PORT_FORWARD_ERRORS.EXEC_DISABLED
-          : PORT_FORWARD_ERRORS.TARGET_FORBIDDEN;
+          : gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+            ? PORT_FORWARD_ERRORS.SCOPED_AUTH
+            : PORT_FORWARD_ERRORS.TARGET_FORBIDDEN;
       return {
         ok: false,
         status: gate.status,
@@ -314,21 +316,26 @@ export function createPortForwardRoutes(
     }
     const now = Date.now();
     const sharedMachineAuthorityHeader = c.req.header(SHARED_MACHINE_AUTHORITY_HEADER);
-    const operational = await resolveMachineOperationalUser(c.env.DB, {
+    const operationalResolution = await resolveMachineOperationalUserWithReason(c.env.DB, {
       token: sharedMachineAuthorityHeader,
       signingKey: c.env.JWT_SIGNING_KEY,
       authenticatedSourceServerId: auth.serverId,
       sourceOwnerUserId: auth.userId,
       now,
     });
-    if (!operational) {
+    if (!operationalResolution.ok) {
       return {
         ok: false as const,
         status: 403 as const,
-        reason: PORT_FORWARD_ERRORS.SCOPED_AUTH,
-        error: 'invalid shared machine authority',
+        reason: operationalResolution.invalidReason === 'turn_authority_invalidated'
+          ? PORT_FORWARD_ERRORS.SCOPED_AUTH
+          : PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
+        error: operationalResolution.invalidReason === 'turn_authority_invalidated'
+          ? 'turn_authority_invalidated: invalid or expired turn authority (possible Server restart)'
+          : 'invalid shared machine authority',
       };
     }
+    const operational = operationalResolution.user;
     const cliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
       sourceServerId: auth.serverId,
       sourceOwnerUserId: operational.userId,

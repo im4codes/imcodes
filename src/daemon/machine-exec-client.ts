@@ -37,7 +37,11 @@ import {
 } from '../../shared/remote-exec.js';
 import { isValidMachineName } from '../../shared/machine-reference.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import {
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+  TURN_AUTHORITY_TOKEN_PREFIX,
+} from '../../shared/shared-machine-authority.js';
 
 export interface ExecRemoteOptions {
   serverUrl: string;
@@ -66,15 +70,83 @@ export interface ExecRemoteResult {
   error?: string;
 }
 
+export interface ControlPlaneHttpErrorDetails {
+  status?: number;
+  serverError?: string;
+  serverReason?: string;
+}
+
 /** Machine control-plane call failed or returned an unusable response (distinct from "no machines"). */
 export class MachineControlPlaneError extends Error {
   constructor(
     public readonly kind: 'unbound' | 'transport' | 'http_status' | 'malformed',
     message: string,
+    public readonly details?: ControlPlaneHttpErrorDetails,
   ) {
     super(message);
     this.name = 'MachineControlPlaneError';
   }
+}
+
+const MAX_ERROR_BODY_BYTES = 16_384;
+const MAX_ERROR_LABEL_CHARS = 120;
+const TURN_AUTHORITY_TRANSIENT_HINT =
+  'transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; retry once reconnected or in a new turn';
+
+function sanitizeErrorLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  // Never echo raw turn-authority tokens, bearer headers, or control characters in diagnostics.
+  const redacted = trimmed
+    .replace(new RegExp(`${TURN_AUTHORITY_TOKEN_PREFIX}[A-Za-z0-9_-]+`, 'g'), '[redacted_token]')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+    .slice(0, MAX_ERROR_LABEL_CHARS)
+    .trim();
+  return redacted || undefined;
+}
+
+export function extractHttpErrorDetailsFromObject(
+  value: unknown,
+  status?: number,
+): ControlPlaneHttpErrorDetails {
+  const details: ControlPlaneHttpErrorDetails = {
+    ...(status !== undefined ? { status } : {}),
+  };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return details;
+  const record = value as Record<string, unknown>;
+  const serverError = sanitizeErrorLabel(record.error);
+  const serverReason = sanitizeErrorLabel(record.reason);
+  if (serverError) details.serverError = serverError;
+  if (serverReason) details.serverReason = serverReason;
+  return details;
+}
+
+export async function parseControlPlaneHttpError(res: Response): Promise<ControlPlaneHttpErrorDetails> {
+  const text = await readBoundedText(res, MAX_ERROR_BODY_BYTES);
+  if (!text) return { status: res.status };
+  try {
+    return extractHttpErrorDetailsFromObject(JSON.parse(text), res.status);
+  } catch {
+    return { status: res.status };
+  }
+}
+
+export function isTurnAuthorityInvalidationError(err: MachineControlPlaneError): boolean {
+  const serverReason = err.details?.serverReason;
+  const serverError = err.details?.serverError;
+  if (serverReason === TURN_AUTHORITY_INVALIDATED_REASON || serverReason === 'scoped_auth') return true;
+  if (serverError === TURN_AUTHORITY_INVALIDATED_REASON || serverError === 'scoped_auth') return true;
+  const explicitOtherReason = serverReason ?? (serverError && serverError !== 'forbidden' ? serverError : undefined);
+  if (explicitOtherReason) return false;
+  if (err.details?.status === 403) return true;
+  return /\bhttp_403\b/.test(err.message);
+}
+
+export function formatTurnAuthorityInvalidationMessage(prefix: string): string {
+  if (prefix.includes('turn-authority grant is missing')) return prefix;
+  return `${prefix} (${TURN_AUTHORITY_TRANSIENT_HINT})`;
 }
 
 /** List responses are small JSON; bound independently of the exec output envelope. */
@@ -301,7 +373,21 @@ export async function listMachines(opts: {
   } catch (err) {
     throw new MachineControlPlaneError('transport', `machines API unreachable: ${(err as Error).message}`);
   }
-  if (!res.ok) throw new MachineControlPlaneError('http_status', `machines API returned http_${res.status}`);
+  if (!res.ok) {
+    const details = await parseControlPlaneHttpError(res);
+    const reasonLabel = details.serverReason
+      ?? (details.serverError && details.serverError !== 'forbidden' ? details.serverError : undefined);
+    const baseMessage = `machines API returned http_${res.status}${reasonLabel ? ` (${reasonLabel})` : ''}`;
+    const err = new MachineControlPlaneError('http_status', baseMessage, details);
+    if (isTurnAuthorityInvalidationError(err)) {
+      throw new MachineControlPlaneError(
+        'http_status',
+        formatTurnAuthorityInvalidationMessage(baseMessage),
+        details,
+      );
+    }
+    throw err;
+  }
   const text = await readBoundedText(res, MAX_LIST_RESPONSE_BYTES);
   if (text === null) throw new MachineControlPlaneError('malformed', 'machines API response exceeded byte cap or was unreadable');
   let data: unknown;

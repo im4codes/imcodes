@@ -17,7 +17,11 @@ import {
 } from '../../shared/transport/file-transfer.js';
 import { withPreConnectRetry, type PreConnectRetryOptions } from '../util/pre-connect-retry.js';
 import { isFilePreviewPathAllowed } from './file-preview-path-policy.js';
-import { MachineControlPlaneError } from './machine-exec-client.js';
+import {
+  extractHttpErrorDetailsFromObject,
+  MachineControlPlaneError,
+  parseControlPlaneHttpError,
+} from './machine-exec-client.js';
 import {
   MACHINE_FILE_TRANSFER_TRANSPORT,
   MACHINE_DIRECT_FILE_TRANSFER_LIMITS,
@@ -225,9 +229,22 @@ async function resolveReadableRegularFile(sourcePath: string): Promise<{
   };
 }
 
-function parseAttachmentResponse(value: Record<string, unknown>): AttachmentRef {
+function httpRejectionError(prefix: string, body: unknown, status?: number): MachineControlPlaneError {
+  const details = extractHttpErrorDetailsFromObject(body, status);
+  const label = details.serverReason
+    ?? details.serverError
+    ?? (status !== undefined ? `http_${status}` : 'file transfer rejected');
+  return new MachineControlPlaneError('http_status', `${prefix}${label}`, details);
+}
+
+function parseAttachmentResponse(value: Record<string, unknown>, status?: number): AttachmentRef {
   if (value.ok !== true || !Object.prototype.hasOwnProperty.call(value, 'attachment')) {
-    throw new MachineControlPlaneError('http_status', typeof value.error === 'string' ? value.error : 'file transfer rejected');
+    const details = extractHttpErrorDetailsFromObject(value, status);
+    throw new MachineControlPlaneError(
+      'http_status',
+      details.serverError ?? details.serverReason ?? 'file transfer rejected',
+      details,
+    );
   }
   const attachment = validateAttachmentRef(value.attachment);
   if (!attachment) throw new MachineControlPlaneError('malformed', 'malformed attachment response');
@@ -408,9 +425,10 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
         committedBytes = receiverOffset;
         continue;
       }
-      throw new MachineControlPlaneError(
-        'http_status',
-        `${directFailure}; relay upload rejected at ${committedBytes}/${source.size} bytes: ${typeof body.error === 'string' ? body.error : `http_${response.status}`}`,
+      throw httpRejectionError(
+        `${directFailure}; relay upload rejected at ${committedBytes}/${source.size} bytes: `,
+        body,
+        response.status,
       );
     }
     if (body.complete === false) {
@@ -422,7 +440,7 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
       committedBytes = receiverOffset;
       continue;
     }
-    attachment = parseAttachmentResponse(body);
+    attachment = parseAttachmentResponse(body, response.status);
   }
   if (!attachment) throw new MachineControlPlaneError('malformed', 'missing upload attachment');
   return {
@@ -558,13 +576,13 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
   }
   const handleBody = await readBoundedJson(handleResponse, handleSignal);
   if (!handleResponse.ok) {
-    const reason = typeof handleBody.error === 'string' ? handleBody.error : `http_${handleResponse.status}`;
-    if (reason === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
+    const details = extractHttpErrorDetailsFromObject(handleBody, handleResponse.status);
+    if (details.serverError === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
       throw new MachineControlPlaneError('malformed', 'source file is too large for Server relay fallback');
     }
-    throw new MachineControlPlaneError('http_status', `${directFailure}; relay file handle rejected: ${reason}`);
+    throw httpRejectionError(`${directFailure}; relay file handle rejected: `, handleBody, handleResponse.status);
   }
-  const attachment = parseAttachmentResponse(handleBody);
+  const attachment = parseAttachmentResponse(handleBody, handleResponse.status);
   const sourceIdentity = parseMachineFileSourceIdentity(handleBody, attachment);
 
   let file;
@@ -603,7 +621,16 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
         signal: boundedTransferSignal(options.signal, FILE_TRANSFER_LIMITS.DOWNLOAD_TIMEOUT_MS),
       },
     ), timeouts.preConnectRetry);
-    if (!response.ok || !response.body) {
+    if (!response.ok) {
+      const details = await parseControlPlaneHttpError(response);
+      const label = details.serverReason ?? (details.serverError && details.serverError !== 'forbidden' ? details.serverError : undefined);
+      throw new MachineControlPlaneError(
+        'http_status',
+        `file download rejected: http_${response.status}${label ? ` (${label})` : ''}`,
+        details,
+      );
+    }
+    if (!response.body) {
       throw new MachineControlPlaneError('http_status', `file download rejected: http_${response.status}`);
     }
     if (resumeOffset > 0) {

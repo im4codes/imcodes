@@ -187,7 +187,8 @@ describe('port forwarding MCP tools & discovery', () => {
   it('maps server denial reasons and validates arguments strictly fail-closed', async () => {
     const fetchDenied = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'exec_disabled', error: 'node disabled' }), { status: 403 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'node_offline', error: 'node offline' }), { status: 503 }));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'node_offline', error: 'node offline' }), { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'scoped_auth', error: 'turn_authority_invalidated: invalid or expired turn authority (possible Server restart)' }), { status: 403 }));
 
     const deps = createDaemonMachineToolDeps({
       loadCredential: async () => ({ serverUrl: 'https://example.invalid', serverId: 'srv_full_1', token: 'tok_secret' }),
@@ -210,6 +211,17 @@ describe('port forwarding MCP tools & discovery', () => {
       });
       expect(offline.isError).toBe(true);
       expect(mcpToolPayload(offline)).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.EXEC_OFFLINE });
+
+      const restarted = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
+        arguments: { targetNode: '1234567890', targetPort: 8080 },
+      });
+      expect(restarted.isError).toBe(true);
+      expect(mcpToolPayload(restarted)).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+        message: expect.stringMatching(/scoped_auth.*Server restart/),
+      });
 
       const missingCloseArgs = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,

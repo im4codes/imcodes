@@ -273,4 +273,40 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       fetchImpl: (async () => new Response(JSON.stringify({ machines: [], extra: true }), { status: 200 })) as unknown as typeof fetch,
     })).rejects.toBeInstanceOf(MachineControlPlaneError);
   });
+
+  it('surfaces explicit transient Server-restart hint on 403 turn_authority_invalidated and bare 403, redacting tokens without masking other denials', async () => {
+    await expect(listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'turn_authority_invalidated' })),
+    })).rejects.toMatchObject({
+      name: 'MachineControlPlaneError',
+      kind: 'http_status',
+      details: { status: 403, serverError: 'forbidden', serverReason: 'turn_authority_invalidated' },
+      message: expect.stringMatching(/http_403.*turn_authority_invalidated.*Server restart/),
+    });
+
+    await expect(listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden' })),
+    })).rejects.toMatchObject({
+      name: 'MachineControlPlaneError',
+      kind: 'http_status',
+      details: { status: 403, serverError: 'forbidden' },
+      message: expect.stringMatching(/http_403.*Server restart/),
+    });
+
+    const tokenErr = await listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden trg_secret123456', reason: 'turn_authority_invalidated' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(tokenErr.message).not.toContain('trg_secret123456');
+    expect(tokenErr.details?.serverError).not.toContain('trg_secret123456');
+
+    const sharedHostErr = await listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(sharedHostErr.message).toBe('machines API returned http_403 (shared_host_daemon_authority_required)');
+    expect(sharedHostErr.message).not.toContain('Server restart');
+  });
 });

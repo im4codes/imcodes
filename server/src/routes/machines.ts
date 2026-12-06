@@ -75,8 +75,8 @@ import {
   setControlledNodeHost,
 } from '../services/controlled-node-host-link.js';
 import { isControlledNodeId } from '../../../shared/controlled-node-identity.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
-import { listActorOperableMachineAccess, resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../../shared/shared-machine-authority.js';
+import { listActorOperableMachineAccess, resolveMachineOperationalUserWithReason } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import {
   CONTROLLED_NODE_UPGRADE_STATUS,
@@ -319,14 +319,22 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
   let hostCliPolicy: HostCliControlPolicy | undefined;
   if (authenticatedDaemon) {
     sourceServerId = c.get('authServerId') as string;
-    const operational = await resolveMachineOperationalUser(c.env.DB, {
+    const operationalResolution = await resolveMachineOperationalUserWithReason(c.env.DB, {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
       signingKey: c.env.JWT_SIGNING_KEY,
       authenticatedSourceServerId: sourceServerId,
       sourceOwnerUserId: userId,
       now,
     });
-    if (!operational) return c.json({ error: 'forbidden' }, 403);
+    if (!operationalResolution.ok) {
+      return c.json(
+        operationalResolution.invalidReason === 'turn_authority_invalidated'
+          ? { error: 'forbidden', reason: TURN_AUTHORITY_INVALIDATED_REASON }
+          : { error: 'forbidden' },
+        403,
+      );
+    }
+    const operational = operationalResolution.user;
     hostCliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
       sourceServerId,
       sourceOwnerUserId: operational.userId,

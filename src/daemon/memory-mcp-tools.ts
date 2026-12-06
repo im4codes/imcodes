@@ -274,6 +274,11 @@ import {
   type AliasMcpClientOptions,
 } from './alias-mcp-client.js';
 import {
+  formatTurnAuthorityInvalidationMessage,
+  isTurnAuthorityInvalidationError,
+  MachineControlPlaneError,
+} from './machine-exec-client.js';
+import {
   SESSION_IDENTITY_SOURCE_FILE_MAX_BYTES,
   SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS,
   SESSION_IDENTITY_SCOPE_LIST,
@@ -5923,7 +5928,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       } catch (err) {
         const kind = (err as { kind?: string }).kind;
         const reason = kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-        return error(reason, err instanceof Error ? err.message : 'machine control plane unavailable');
+        const message = err instanceof MachineControlPlaneError && isTurnAuthorityInvalidationError(err)
+          ? formatTurnAuthorityInvalidationMessage(err.message)
+          : err instanceof Error ? err.message : 'machine control plane unavailable';
+        return error(reason, message);
       }
       const parsedMachines = machineListDependencyResultSchema.safeParse(machines);
       if (!parsedMachines.success) {

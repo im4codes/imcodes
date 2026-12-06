@@ -498,6 +498,16 @@ export type SharedMachineAuthorityDecision =
       grantCreatedAt: number;
     };
 
+export type SharedMachineAuthorityInvalidReason = 'turn_authority_invalidated' | 'permission_denied';
+
+const invalidReasonForDecision = new WeakMap<object, SharedMachineAuthorityInvalidReason>();
+
+function invalidAuthorityDecision(reason: SharedMachineAuthorityInvalidReason): SharedMachineAuthorityDecision {
+  const decision: SharedMachineAuthorityDecision = { kind: 'invalid' };
+  invalidReasonForDecision.set(decision, reason);
+  return decision;
+}
+
 /**
  * Verify the server-stateful in-memory opaque turn grant (single-process RAM Map)
  * and re-read the live share grant or owner identity from DB. Reconfirms live grant presence
@@ -519,27 +529,29 @@ export async function resolveSharedMachineAuthority(
   const grant = grantsByHash.get(tokenHash);
 
   if (!grant || grant.serverId !== input.authenticatedSourceServerId) {
-    return { kind: 'invalid' };
+    return invalidAuthorityDecision('turn_authority_invalidated');
   }
   if (grant.expiresAt !== null && grant.expiresAt <= now) {
     deleteGrantByHash(tokenHash);
-    return { kind: 'invalid' };
+    return invalidAuthorityDecision('turn_authority_invalidated');
   }
 
   if (grant.kind === 'owner') {
     if (input.sourceOwnerUserId && grant.actorUserId !== input.sourceOwnerUserId) {
-      return { kind: 'invalid' };
+      return invalidAuthorityDecision('permission_denied');
     }
     if (!await isVerifiedRealServerOwner(db, input.authenticatedSourceServerId, grant.actorUserId, now)) {
-      return { kind: 'invalid' };
+      return invalidAuthorityDecision('permission_denied');
     }
     if (grant.projectName) {
       const binding = await readSessionBinding(db, input.authenticatedSourceServerId, grant.sessionName);
       if (binding && binding.projectName && binding.projectName !== grant.projectName) {
-        return { kind: 'invalid' };
+        return invalidAuthorityDecision('permission_denied');
       }
     }
-    if (!confirmAndSlideLocalGrantRecord(tokenHash, grant, now)) return { kind: 'invalid' };
+    if (!confirmAndSlideLocalGrantRecord(tokenHash, grant, now)) {
+      return invalidAuthorityDecision('turn_authority_invalidated');
+    }
     return {
       kind: 'owner',
       actorUserId: grant.actorUserId,
@@ -553,16 +565,16 @@ export async function resolveSharedMachineAuthority(
 
   const shareTarget = grant.shareTarget;
   if (!shareTarget || shareTarget.serverId !== input.authenticatedSourceServerId) {
-    return { kind: 'invalid' };
+    return invalidAuthorityDecision('permission_denied');
   }
   if (!grant.projectName && shareTarget.kind !== 'subsession') {
-    return { kind: 'invalid' };
+    return invalidAuthorityDecision('permission_denied');
   }
   const binding = await readSessionBinding(db, input.authenticatedSourceServerId, grant.sessionName);
   if (!binding
     || (grant.projectName && binding.projectName && binding.projectName !== grant.projectName)
     || !targetCoversBinding(shareTarget, grant.sessionName, binding)) {
-    return { kind: 'invalid' };
+    return invalidAuthorityDecision('permission_denied');
   }
   const coverage = await resolveEffectiveShareCoverage(db, {
     userId: grant.actorUserId,
@@ -571,9 +583,11 @@ export async function resolveSharedMachineAuthority(
   });
   if (!coverage || coverage.effectiveRole !== 'participant') {
     deleteGrantByHash(tokenHash);
-    return { kind: 'invalid' };
+    return invalidAuthorityDecision('permission_denied');
   }
-  if (!confirmAndSlideLocalGrantRecord(tokenHash, grant, now)) return { kind: 'invalid' };
+  if (!confirmAndSlideLocalGrantRecord(tokenHash, grant, now)) {
+    return invalidAuthorityDecision('turn_authority_invalidated');
+  }
   return {
     kind: 'participant',
     actorUserId: grant.actorUserId,
@@ -595,6 +609,10 @@ interface DetailedOperationalUser {
   grantCreatedAt?: number;
 }
 
+type DetailedOperationalResolution =
+  | { ok: true; user: DetailedOperationalUser }
+  | { ok: false; invalidReason: SharedMachineAuthorityInvalidReason };
+
 async function resolveMachineOperationalUserDetailed(
   db: Database,
   input: {
@@ -604,27 +622,60 @@ async function resolveMachineOperationalUserDetailed(
     sourceOwnerUserId: string;
     now: number;
   },
-): Promise<DetailedOperationalUser | null> {
+): Promise<DetailedOperationalResolution> {
   const delegated = await resolveSharedMachineAuthority(db, input);
-  if (delegated.kind === 'invalid') return null;
+  if (delegated.kind === 'invalid') {
+    return { ok: false, invalidReason: invalidReasonForDecision.get(delegated) ?? 'turn_authority_invalidated' };
+  }
   if (delegated.kind === 'participant') {
     return {
-      userId: input.sourceOwnerUserId,
-      delegatedActorUserId: delegated.actorUserId,
-      authorityKind: 'participant',
-      tokenHash: delegated.tokenHash,
-      grantCreatedAt: delegated.grantCreatedAt,
+      ok: true,
+      user: {
+        userId: input.sourceOwnerUserId,
+        delegatedActorUserId: delegated.actorUserId,
+        authorityKind: 'participant',
+        tokenHash: delegated.tokenHash,
+        grantCreatedAt: delegated.grantCreatedAt,
+      },
     };
   }
   if (delegated.kind === 'owner') {
     return {
-      userId: input.sourceOwnerUserId,
-      authorityKind: 'owner',
-      tokenHash: delegated.tokenHash,
-      grantCreatedAt: delegated.grantCreatedAt,
+      ok: true,
+      user: {
+        userId: input.sourceOwnerUserId,
+        authorityKind: 'owner',
+        tokenHash: delegated.tokenHash,
+        grantCreatedAt: delegated.grantCreatedAt,
+      },
     };
   }
-  return { userId: input.sourceOwnerUserId, authorityKind: 'absent' };
+  return { ok: true, user: { userId: input.sourceOwnerUserId, authorityKind: 'absent' } };
+}
+
+export async function resolveMachineOperationalUserWithReason(
+  db: Database,
+  input: {
+    token: string | undefined;
+    signingKey: string;
+    authenticatedSourceServerId: string;
+    sourceOwnerUserId: string;
+    now: number;
+  },
+): Promise<
+  | { ok: true; user: { userId: string; delegatedActorUserId?: string; authorityKind: 'absent' | 'owner' | 'participant' } }
+  | { ok: false; invalidReason: SharedMachineAuthorityInvalidReason }
+> {
+  const detailed = await resolveMachineOperationalUserDetailed(db, input);
+  if (!detailed.ok) return detailed;
+  return {
+    ok: true,
+    user: {
+      userId: detailed.user.userId,
+      ...(detailed.user.delegatedActorUserId ? { delegatedActorUserId: detailed.user.delegatedActorUserId } : {}),
+      authorityKind: detailed.user.authorityKind,
+    },
+  };
 }
 
 export async function resolveMachineOperationalUser(
@@ -637,13 +688,8 @@ export async function resolveMachineOperationalUser(
     now: number;
   },
 ): Promise<{ userId: string; delegatedActorUserId?: string; authorityKind: 'absent' | 'owner' | 'participant' } | null> {
-  const detailed = await resolveMachineOperationalUserDetailed(db, input);
-  if (!detailed) return null;
-  return {
-    userId: detailed.userId,
-    ...(detailed.delegatedActorUserId ? { delegatedActorUserId: detailed.delegatedActorUserId } : {}),
-    authorityKind: detailed.authorityKind,
-  };
+  const detailed = await resolveMachineOperationalUserWithReason(db, input);
+  return detailed.ok ? detailed.user : null;
 }
 
 /**
@@ -715,9 +761,18 @@ export async function admitMachineAction(
   db: Database,
   input: MachineActionAdmissionInput,
 ): Promise<MachineActionAdmission> {
-  const operational = await resolveMachineOperationalUserDetailed(db, input);
+  const operationalResolution = await resolveMachineOperationalUserDetailed(db, input);
   // An invalid / expired / foreign turn authority never falls back to the owner.
-  if (!operational) return { ok: false, reason: MACHINE_DENIAL_REASON.NO_ACCESS, accessSource: null };
+  if (!operationalResolution.ok) {
+    return {
+      ok: false,
+      reason: operationalResolution.invalidReason === 'turn_authority_invalidated'
+        ? MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+        : MACHINE_DENIAL_REASON.NO_ACCESS,
+      accessSource: null,
+    };
+  }
+  const operational = operationalResolution.user;
   const delegatedActorUserId = operational.delegatedActorUserId;
   const deny = (reason: MachineDenialReason, accessSource: string | null): MachineActionAdmission => ({
     ok: false, reason, accessSource, ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
@@ -752,7 +807,7 @@ export async function admitMachineAction(
         expectedCreatedAt: operational.grantCreatedAt,
         now: input.now,
       });
-      if (!stillLive) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
+      if (!stillLive) return deny(MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED, null);
     }
     return {
       ok: true,
@@ -803,7 +858,7 @@ export async function admitMachineAction(
       expectedCreatedAt: operational.grantCreatedAt,
       now: input.now,
     });
-    if (!stillLive) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
+    if (!stillLive) return deny(MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED, null);
   }
   return { ok: true, target, ...(delegatedActorUserId ? { delegatedActorUserId } : {}) };
 }

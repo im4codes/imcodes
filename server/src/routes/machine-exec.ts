@@ -267,7 +267,12 @@ export function createMachineExecRoutes(
         await intentStore.settle(c.env.DB, correlationId, 'not_dispatched', { exitCode: null, timedOut: false, durationMs: 0 })
           .catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle a refused exec intent'));
       }
-      return c.json(preDispatchEnvelope(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED ? 'exec_disabled' : 'target_forbidden'), 403);
+      const recheckReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+        ? 'exec_disabled'
+        : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          ? 'scoped_auth'
+          : 'target_forbidden';
+      return c.json(preDispatchEnvelope(recheckReason), 403);
     }
 
     const nodeTimeout = Math.min(v.value.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT_MS, REMOTE_EXEC_MAX_TIMEOUT_MS);

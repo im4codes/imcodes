@@ -73,6 +73,8 @@ export const MACHINE_DENIAL_REASON = {
   EXECUTE_NOT_GRANTED: 'execute_not_granted',
   /** The actor blocked this source host from accessing their own unshared private devices. */
   PRIVATE_DEVICE_BLOCKED_FOR_HOST: 'private_device_blocked_for_host',
+  /** A presented per-turn authority grant (`trg_...`) was missing/expired/superseded (e.g. Server restart). */
+  TURN_AUTHORITY_INVALIDATED: 'turn_authority_invalidated',
   /** The action is unknown to this table. */
   UNKNOWN_ACTION: 'unknown_action',
 } as const;
