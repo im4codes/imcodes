@@ -1201,6 +1201,36 @@ function detectExternalDocShareRouteToken(): string | null {
   return null;
 }
 
+interface AuthoritativeMainCatalogState {
+  serverId: string;
+  complete: boolean;
+  confirmedMainNames: ReadonlySet<string> | null;
+}
+
+function filterConfirmedMainSessions(
+  sessionsList: readonly SessionInfo[],
+  catalog: AuthoritativeMainCatalogState | null,
+  serverId: string | null,
+): readonly SessionInfo[] {
+  if (!serverId || catalog?.serverId !== serverId) return [];
+  if (catalog.complete || !catalog.confirmedMainNames) return sessionsList;
+  const confirmed = catalog.confirmedMainNames;
+  return sessionsList.filter((s) => confirmed.has(s.name));
+}
+
+function isMainSessionConfirmedByCatalog(
+  sessionName: string,
+  sessionsList: readonly SessionInfo[],
+  catalog: AuthoritativeMainCatalogState | null,
+  serverId: string | null,
+): boolean {
+  if (!serverId || catalog?.serverId !== serverId) return false;
+  if (catalog.complete || !catalog.confirmedMainNames) {
+    return sessionsList.some((s) => s.name === sessionName);
+  }
+  return catalog.confirmedMainNames.has(sessionName) && sessionsList.some((s) => s.name === sessionName);
+}
+
 export function App() {
   const [accountRemountKey, setAccountRemountKey] = useState(0);
   const [externalDocShareToken, setExternalDocShareToken] = useState<string | null>(() =>
@@ -2374,7 +2404,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (mainCatalogReady) {
             const mainMatch = resolveProSessionLabelTarget(targetLabel, {
               servers: [],
-              mainSessions: navigableMainSessionsRef.current,
+              mainSessions: filterConfirmedMainSessions(navigableMainSessionsRef.current, mainCatalog, currentSid),
               subSessions: [],
             });
             if (mainMatch) {
@@ -2441,21 +2471,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           });
           return;
         }
-        if (
+        const confirmedFallbackMains = (
           authRef.current
           && serversLoadedRef.current
           && selectedServerIdRef.current
           && serversRef.current.some((s) => s.id === selectedServerIdRef.current)
-          && authoritativeMainCatalogRef.current?.serverId === selectedServerIdRef.current
+        )
+          ? filterConfirmedMainSessions(
+              navigableMainSessionsRef.current,
+              authoritativeMainCatalogRef.current,
+              selectedServerIdRef.current,
+            )
+          : [];
+        if (
+          authRef.current
+          && selectedServerIdRef.current
           && !activeSessionRef.current
-          && navigableMainSessionsRef.current.length > 0
+          && confirmedFallbackMains.length > 0
         ) {
           const nextNonce = ++proRouteNonceRef.current;
           const fallbackUserId = authRef.current.userId;
           activeNativeProSessionTapRef.current = { nonce: nextNonce, userId: fallbackUserId };
           navigateToTargetServerAndSessionRef.current(
             selectedServerIdRef.current,
-            navigableMainSessionsRef.current[0]!.name,
+            confirmedFallbackMains[0]!.name,
             undefined,
             undefined,
             undefined,
@@ -2553,17 +2592,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           nonce: nextNonce,
           routePending: false,
         });
-        if (
+        const confirmedVoiceFallbackMains = (
           serversReady
           && selectedServerIdRef.current
           && serversRef.current.some((s) => s.id === selectedServerIdRef.current)
-          && authoritativeMainCatalogRef.current?.serverId === selectedServerIdRef.current
+        )
+          ? filterConfirmedMainSessions(
+              navigableMainSessionsRef.current,
+              authoritativeMainCatalogRef.current,
+              selectedServerIdRef.current,
+            )
+          : [];
+        if (
+          selectedServerIdRef.current
           && !activeSessionRef.current
-          && navigableMainSessionsRef.current.length > 0
+          && confirmedVoiceFallbackMains.length > 0
         ) {
           navigateToTargetServerAndSessionRef.current(
             selectedServerIdRef.current,
-            navigableMainSessionsRef.current[0]!.name,
+            confirmedVoiceFallbackMains[0]!.name,
             undefined,
             undefined,
             undefined,
@@ -3959,6 +4006,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const restConfirmedNormalNames = mapped
         .filter((session) => isNavigableMainSession(session) && session.incognito !== true)
         .map((session) => session.name);
+      const restConfirmedNames = new Set<string>([
+        ...mapped.map((session) => session.name),
+        ...preservedIncognito.map((session) => session.name),
+      ]);
       // Only mark loaded if we got data — empty means daemon hasn't synced yet,
       // so wait for WS session_list to avoid flashing "No active sessions"
       if (mapped.length > 0 || preservedIncognito.length > 0) {
@@ -3966,7 +4017,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setAuthoritativeMainCatalog((prev) => (
           prev?.serverId === targetServerId && prev.complete
             ? prev
-            : { serverId: targetServerId, complete: false }
+            : { serverId: targetServerId, complete: false, confirmedMainNames: restConfirmedNames }
         ));
       }
       // Restore the last tab for this server, never the global session value
@@ -4083,10 +4134,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [sessionsLoaded, setSessionsLoadedRaw] = useState(false);
   const sessionsLoadedRef = useRef(false);
   const authoritativeSubSessionsServerIdRef = useRef<string | null>(null);
-  interface AuthoritativeMainCatalogState {
-    serverId: string;
-    complete: boolean;
-  }
   const [authoritativeMainCatalog, setAuthoritativeMainCatalogRaw] = useState<AuthoritativeMainCatalogState | null>(null);
   const authoritativeMainCatalogRef = useRef<AuthoritativeMainCatalogState | null>(null);
   const setAuthoritativeMainCatalog = useCallback((
@@ -7610,7 +7657,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessionsRef.current = mappedSessions;
       setSessions(mappedSessions);
       setSessionsLoaded(true);
-      setAuthoritativeMainCatalog({ serverId: opened.server.id, complete: true });
+      setAuthoritativeMainCatalog({ serverId: opened.server.id, complete: true, confirmedMainNames: null });
       hydrateSharedSubSessions(opened.server.id, opened.subSessions);
 
       const openedTarget = opened.target;
@@ -9208,7 +9255,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           writeCachedServerSessions(selectedServerId, mergedSessionList);
         }
         setSessionsLoaded(true);
-        setAuthoritativeMainCatalog({ serverId: selectedServerId, complete: true });
+        setAuthoritativeMainCatalog({ serverId: selectedServerId, complete: true, confirmedMainNames: null });
         const postMergeNavigable = isRestrictedSharedUpdate
           ? mergeSharedServerSessions({
               serverId: selectedServerId,
@@ -12028,7 +12075,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (authoritativeMainCatalog?.serverId !== selectedServerId) return;
-      const existsInMain = sessions.some((s) => s.name === pendingNav.session);
+      const existsInMain = isMainSessionConfirmedByCatalog(
+        pendingNav.session,
+        sessions,
+        authoritativeMainCatalog,
+        selectedServerId,
+      );
       if (existsInMain) {
         navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
         updatePendingNav(null);
@@ -12171,7 +12223,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ? authoritativeSubSessionsServerIdRef.current === scopedServerId
                 && Boolean(resolveNavigationSubSession(session, subSessionsRef.current).sub)
               : (authoritativeMainCatalogRef.current?.serverId === scopedServerId
-                && (sessionsRef.current.some((s) => s.name === session)
+                && (isMainSessionConfirmedByCatalog(
+                  session,
+                  sessionsRef.current,
+                  authoritativeMainCatalogRef.current,
+                  scopedServerId,
+                )
                   || authoritativeMainCatalogRef.current?.complete)))
             : true),
         )
@@ -12211,7 +12268,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (nativeProOrigin && session) {
       const targetExists = isSubSessionName(session)
         ? Boolean(resolveNavigationSubSession(session, subSessionsRef.current).sub)
-        : sessionsRef.current.some((s) => s.name === session);
+        : isMainSessionConfirmedByCatalog(
+            session,
+            sessionsRef.current,
+            authoritativeMainCatalogRef.current,
+            scopedServerId ?? null,
+          );
       if (!targetExists) {
         updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
         if (nativeProOrigin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === nativeProOrigin.nonce) {
@@ -12345,7 +12407,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (mainCatalogReady) {
       const mainMatch = resolveProSessionLabelTarget(label, {
         servers: [],
-        mainSessions: navigableMainSessions,
+        mainSessions: filterConfirmedMainSessions(navigableMainSessions, authoritativeMainCatalog, selectedServerId),
         subSessions: [],
       });
       if (mainMatch) {
@@ -12488,8 +12550,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!pendingProVoice || pendingProVoice.routePending) return null;
     if (!auth || !serversLoaded) return null;
     if (!currentServerId || !servers.some((s) => s.id === currentServerId)) return null;
-    if (authoritativeMainCatalog?.serverId !== currentServerId) return null;
-    if (isSubSessionName(sessionName) && !subSessionsAuthoritativelyLoaded) return null;
+    if (isSubSessionName(sessionName)) {
+      if (!subSessionsAuthoritativelyLoaded) return null;
+      if (!pendingProVoice.sessionName && authoritativeMainCatalog?.serverId !== currentServerId) return null;
+    } else if (!isMainSessionConfirmedByCatalog(sessionName, sessions, authoritativeMainCatalog, currentServerId)) {
+      return null;
+    }
     if (pendingProVoice.userId && pendingProVoice.userId !== auth.userId) return null;
     if (pendingProVoice.serverId && currentServerId !== pendingProVoice.serverId) return null;
     if (pendingNavRef.current?.session) return null;
@@ -12689,6 +12755,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       updatePendingProVoice({
         serverId: intent.serverId ?? selectedServerIdRef.current ?? null,
         sessionName: intent.sessionName,
+        userId: auth.userId ?? null,
         nonce: nextNonce,
       });
       if (intent.sessionName || intent.serverId) {

@@ -22015,4 +22015,158 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       vi.unstubAllGlobals();
     }
   }, 20000);
+
+  it('does not treat unconfirmed preservedCached rows from partial REST as authoritative for native voice or label routes', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    // Cached session A stays displayed after partial REST returns only B
+    writeCachedServerSessions('srv-1', [
+      {
+        name: 'deck_srv1_cached_a',
+        project: 'Cached Alpha',
+        label: 'Cached Alpha',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+      } as any,
+    ]);
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_b', project_name: 'Beta Project', label: 'Beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_cached_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(proListeners.has('proOpenVoice')).toBe(true));
+      // Both B (from REST) and preservedCached A are mounted, with A still active to prevent flicker
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_srv1_cached_a').getAttribute('data-is-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_srv1_b')).toBeTruthy();
+      });
+
+      // 1. Generic proOpenVoice({}) while unconfirmed cached A is active must NOT consume voice on A
+      await act(async () => {
+        proListeners.get('proOpenVoice')?.({});
+      });
+      expect(screen.getByTestId('session-pane-deck_srv1_cached_a').getAttribute('data-voice-open-count')).toBe('0');
+
+      // 2. Authoritative WS session_list arrives with only B (A is confirmed absent):
+      // A is removed per existing policy and voice was NEVER consumed on unconfirmed A.
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_b', project: 'Beta Project', label: 'Beta', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('session-pane-deck_srv1_cached_a')).toBeNull();
+      });
+      expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-voice-open-count')).toBe('0');
+
+      // 3. Partial REST with cached C (active from cache) + REST D:
+      // - proOpenVoice({}) must stay at 0 while C is unconfirmed, then fire on C when WS confirms C.
+      // - proOpenSession({ label: 'Cached C' }) while D is active must wait until WS confirms C.
+      writeCachedServerSessions('srv-1', [
+        {
+          name: 'deck_srv1_cached_c',
+          project: 'Cached C',
+          label: 'Cached C',
+          role: 'brain',
+          agentType: 'claude-code-sdk',
+          state: 'idle',
+        } as any,
+      ]);
+      view.unmount();
+      proListeners.clear();
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+        if (path === '/api/server') {
+          return Promise.resolve({
+            servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+          });
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return Promise.resolve({
+            sessions: [
+              { name: 'deck_srv1_d', project_name: 'Delta', label: 'Delta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+            ],
+          });
+        }
+        if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+        return Promise.resolve({});
+      });
+      localStorage.setItem('rcc_session', 'deck_srv1_d');
+      window.history.replaceState(null, '', '#srv-1/deck_srv1_d');
+      const view2 = render(<App />);
+      try {
+        await waitFor(() => expect(proListeners.has('proOpenSession')).toBe(true));
+        await waitFor(() => {
+          expect(screen.getByTestId('session-pane-deck_srv1_d').getAttribute('data-is-active')).toBe('true');
+          expect(screen.getByTestId('session-pane-deck_srv1_cached_c')).toBeTruthy();
+        });
+        await act(async () => {
+          proListeners.get('proOpenSession')?.({ label: 'Cached C' });
+        });
+        // Cached C is NOT REST-confirmed yet, so Delta must stay active while C stays pending
+        expect(screen.getByTestId('session-pane-deck_srv1_d').getAttribute('data-is-active')).toBe('true');
+
+        const ws2 = await getActiveWsClient();
+        await act(async () => {
+          ws2.emit({
+            type: 'session_list',
+            sessions: [
+              { name: 'deck_srv1_d', project: 'Delta', label: 'Delta', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+              { name: 'deck_srv1_cached_c', project: 'Cached C', label: 'Cached C', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+            ],
+          });
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('session-pane-deck_srv1_cached_c').getAttribute('data-is-active')).toBe('true');
+        });
+      } finally {
+        view2.unmount();
+      }
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
 });
