@@ -8,6 +8,9 @@ import os.log
 #if canImport(IMCodesProKit)
 import IMCodesProKit
 #endif
+#if canImport(ImcodesProPlugin)
+import ImcodesProPlugin
+#endif
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -315,7 +318,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             if bridge.plugin(withName: "StreamingSpeech") == nil {
                 bridge.registerPluginInstance(StreamingSpeechPlugin())
             }
-            #if canImport(IMCodesProKit)
+            #if canImport(ImcodesProPlugin)
             if bridge.plugin(withName: "ImcodesPro") == nil {
                 bridge.registerPluginInstance(ImcodesProPlugin())
             }
