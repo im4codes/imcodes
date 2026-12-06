@@ -3,8 +3,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildNativeProActiveItems,
   checkCanAddCustomServer,
   hasNativeProPlugin,
+  MAX_NATIVE_PRO_ACTIVE_ITEMS,
   openNativeProPaywall,
   openNativeProSettings,
   polishTranscriptViaNativePro,
@@ -161,6 +163,32 @@ describe('pro-extension thin Capacitor bridge', () => {
       updatedAt: 456,
     });
 
+    await updateNativeProLiveActivity({
+      runningCount: 5,
+      totalCount: 8,
+      waitingCount: 1,
+      activeItems: [
+        { label: 'W1', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
+        { label: 'R1', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+        { label: 'R2', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+        { label: 'R3', badge: 'sh', colorHex: '#475569', state: 'running' },
+        { label: 'R4-overflow', badge: 'mu', colorHex: '#0081fb', state: 'running' },
+      ],
+      updatedAt: 789,
+    });
+    expect(mockPlugin.updateLiveActivity).toHaveBeenLastCalledWith({
+      runningCount: 5,
+      totalCount: 8,
+      waitingCount: 1,
+      activeItems: [
+        { label: 'W1', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
+        { label: 'R1', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+        { label: 'R2', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+        { label: 'R3', badge: 'sh', colorHex: '#475569', state: 'running' },
+      ],
+      updatedAt: 789,
+    });
+
     await triggerNativeProHapticSignature('warning');
     expect(mockPlugin.triggerHapticSignature).toHaveBeenCalledWith({ kind: 'warning' });
 
@@ -194,5 +222,51 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(await polishTranscriptViaNativePro('fallback on blank')).toBe('fallback on blank');
     vi.mocked(mockPlugin.canAddCustomServer).mockRejectedValueOnce(new Error('bridge error'));
     expect(await checkCanAddCustomServer(99)).toEqual({ allowed: true });
+  });
+
+  it('derives up to 4 activeItems prioritizing waiting over running main and sub-sessions with agent badges', () => {
+    expect(MAX_NATIVE_PRO_ACTIVE_ITEMS).toBe(4);
+    expect(
+      buildNativeProActiveItems({
+        visibleMainSessions: [{ name: 'deck_m1', project: 'Alpha', agentType: 'claude-code-sdk' }],
+        subSessions: [{ sessionName: 'deck_sub_1', label: 'Sub1', type: 'codex-sdk' }],
+        runningMain: [],
+        runningSubs: [],
+        pendingQuestions: [],
+      }),
+    ).toEqual([]);
+
+    const items = buildNativeProActiveItems({
+      visibleMainSessions: [
+        { name: 'deck_m1', label: 'Main Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+        { name: 'deck_m2', project: 'Worker 2', agentType: 'agy-sdk' },
+      ],
+      subSessions: [
+        { sessionName: 'deck_sub_1', label: 'Codex Sub', type: 'codex-sdk' },
+        { sessionName: 'deck_sub_2', label: 'Shell Sub', type: 'shell' },
+        { sessionName: 'deck_sub_3', label: 'Unknown Sub', type: 'custom-unknown' },
+      ],
+      runningMain: [
+        { name: 'deck_m1', label: 'Main Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+        { name: 'deck_m2', project: 'Worker 2', agentType: 'agy-sdk' },
+      ],
+      runningSubs: [
+        { sessionName: 'deck_sub_1', label: 'Codex Sub', type: 'codex-sdk' },
+        { sessionName: 'deck_sub_2', label: 'Shell Sub', type: 'shell' },
+        { sessionName: 'deck_sub_3', label: 'Unknown Sub', type: 'custom-unknown' },
+      ],
+      pendingQuestions: [
+        { sessionName: 'deck_sub_1' }, // waiting AND running -> appears once first as waiting
+        { sessionName: 'deck_orphan_q', questions: [{ header: 'Deploy Check' }] },
+      ],
+    });
+
+    expect(items).toEqual([
+      { label: 'Codex Sub', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
+      { label: 'Deploy Check', state: 'waiting' },
+      { label: 'Main Brain', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+      { label: 'Worker 2', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+    ]);
+    expect(items).toHaveLength(4);
   });
 });

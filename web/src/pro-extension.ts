@@ -1,7 +1,10 @@
 import type { PluginListenerHandle } from '@capacitor/core';
+import { getAgentBadgeConfig } from './agent-display.js';
 import { isNative, isValidServerUrl } from './native.js';
 
 export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
+export const MAX_NATIVE_PRO_ACTIVE_ITEMS = 4;
+const MAX_NATIVE_PRO_ITEM_LABEL_LENGTH = 48;
 const POLISH_TIMEOUT_MS = 1500;
 
 export type NativeProEventName = 'proEntitlementChanged' | 'proOpenVoice' | 'proOpenSession';
@@ -11,6 +14,13 @@ export type NativeProEventPayload =
   | { event: 'proOpenVoice'; payload?: { serverId?: string; sessionName?: string } }
   | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string } };
 
+export interface NativeProLiveActivityItem {
+  label: string;
+  badge?: string;
+  colorHex?: string;
+  state: 'running' | 'waiting';
+}
+
 export interface NativeProLiveActivitySnapshot {
   runningCount: number;
   totalCount?: number;
@@ -18,7 +28,106 @@ export interface NativeProLiveActivitySnapshot {
   activeLabel?: string;
   urgentPrompt?: string;
   locale?: string;
+  activeItems?: NativeProLiveActivityItem[];
   updatedAt: number;
+}
+
+export interface NativeProActiveMainSessionLike {
+  name: string;
+  label?: string | null;
+  project?: string | null;
+  agentType?: string | null;
+}
+
+export interface NativeProActiveSubSessionLike {
+  sessionName: string;
+  label?: string | null;
+  type?: string | null;
+}
+
+export interface NativeProPendingQuestionLike {
+  sessionName: string;
+  questions?: ReadonlyArray<{ header?: string | null }>;
+}
+
+function cleanActiveItemLabel(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.slice(0, MAX_NATIVE_PRO_ITEM_LABEL_LENGTH);
+}
+
+function toNativeProActiveItem(
+  rawLabel: string,
+  agentType: string | null | undefined,
+  state: 'running' | 'waiting',
+): NativeProLiveActivityItem {
+  const badgeCfg = getAgentBadgeConfig(agentType);
+  return {
+    label: cleanActiveItemLabel(rawLabel),
+    ...(badgeCfg ? { badge: badgeCfg.label, colorHex: badgeCfg.color } : {}),
+    state,
+  };
+}
+
+/**
+ * Derive up to 4 live active items prioritizing pending-question waiting sessions,
+ * then running main sessions, then running sub-sessions.
+ */
+export function buildNativeProActiveItems(params: {
+  visibleMainSessions: ReadonlyArray<NativeProActiveMainSessionLike>;
+  subSessions: ReadonlyArray<NativeProActiveSubSessionLike>;
+  runningMain: ReadonlyArray<NativeProActiveMainSessionLike>;
+  runningSubs: ReadonlyArray<NativeProActiveSubSessionLike>;
+  pendingQuestions: ReadonlyArray<NativeProPendingQuestionLike>;
+}): NativeProLiveActivityItem[] {
+  const mainByName = new Map<string, NativeProActiveMainSessionLike>();
+  for (const session of params.visibleMainSessions) {
+    mainByName.set(session.name, session);
+  }
+  const subByName = new Map<string, NativeProActiveSubSessionLike>();
+  for (const sub of params.subSessions) {
+    subByName.set(sub.sessionName, sub);
+  }
+
+  const items: NativeProLiveActivityItem[] = [];
+  const seen = new Set<string>();
+
+  for (const q of params.pendingQuestions) {
+    if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
+    if (!q.sessionName || seen.has(q.sessionName)) continue;
+    seen.add(q.sessionName);
+    const main = mainByName.get(q.sessionName);
+    if (main) {
+      const label = main.label?.trim() || main.project?.trim() || main.name;
+      items.push(toNativeProActiveItem(label, main.agentType, 'waiting'));
+      continue;
+    }
+    const sub = subByName.get(q.sessionName);
+    if (sub) {
+      const label = sub.label?.trim() || sub.sessionName;
+      items.push(toNativeProActiveItem(label, sub.type, 'waiting'));
+      continue;
+    }
+    const fallbackLabel = q.questions?.[0]?.header?.trim() || q.sessionName;
+    items.push(toNativeProActiveItem(fallbackLabel, undefined, 'waiting'));
+  }
+
+  for (const session of params.runningMain) {
+    if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
+    if (!session.name || seen.has(session.name)) continue;
+    seen.add(session.name);
+    const label = session.label?.trim() || session.project?.trim() || session.name;
+    items.push(toNativeProActiveItem(label, session.agentType, 'running'));
+  }
+
+  for (const sub of params.runningSubs) {
+    if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
+    if (!sub.sessionName || seen.has(sub.sessionName)) continue;
+    seen.add(sub.sessionName);
+    const label = sub.label?.trim() || sub.sessionName;
+    items.push(toNativeProActiveItem(label, sub.type, 'running'));
+  }
+
+  return items;
 }
 
 export type NativeProHapticKind = 'success' | 'warning' | 'step';
@@ -188,7 +297,20 @@ export async function updateNativeProLiveActivity(
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.updateLiveActivity !== 'function') return;
   try {
-    await plugin.updateLiveActivity(snapshot);
+    const normalizedSnapshot: NativeProLiveActivitySnapshot = Array.isArray(snapshot.activeItems)
+      ? {
+          ...snapshot,
+          activeItems: snapshot.activeItems
+            .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS)
+            .map((item) => ({
+              label: cleanActiveItemLabel(item.label ?? ''),
+              ...(typeof item.badge === 'string' && item.badge.trim() ? { badge: item.badge.trim() } : {}),
+              ...(typeof item.colorHex === 'string' && item.colorHex.trim() ? { colorHex: item.colorHex.trim() } : {}),
+              state: item.state === 'waiting' ? 'waiting' : 'running',
+            })),
+        }
+      : snapshot;
+    await plugin.updateLiveActivity(normalizedSnapshot);
   } catch {
     // Optional extension bridge must fail open.
   }

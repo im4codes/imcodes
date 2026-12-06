@@ -20315,6 +20315,46 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.totalCount).toBe(3);
       expect(lastCall?.waitingCount).toBe(0);
       expect(lastCall?.locale).toBe('en');
+      expect(lastCall?.activeItems).toEqual([
+        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+      ]);
+    });
+
+    // Adding a pending question on Beta + 4 running sessions prioritizes waiting and caps activeItems at 4
+    await act(async () => {
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+          { name: 'deck_srv1_b', project: 'Beta', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          { name: 'deck_srv1_c', project: 'Gamma', role: 'brain', agentType: 'agy-sdk', runtimeType: 'transport', state: 'running' },
+          { name: 'deck_srv1_d', project: 'Delta', role: 'brain', agentType: 'shell', runtimeType: 'process', state: 'running' },
+          { name: 'deck_srv1_e', project: 'Echo', role: 'brain', agentType: 'script', runtimeType: 'process', state: 'running' },
+        ],
+      });
+      ws1.emit({
+        type: 'timeline.event',
+        event: {
+          id: 'evt-beta-live-ask',
+          ts: Date.now(),
+          sessionId: 'deck_srv1_b',
+          type: 'ask.question',
+          payload: { toolUseId: 'toolu_srv1_b', waitMs: 60_000, questions: [{ question: 'Approve Beta?' }] },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(lastCall?.runningCount).toBe(4);
+      expect(lastCall?.totalCount).toBe(5);
+      expect(lastCall?.waitingCount).toBe(1);
+      expect(lastCall?.activeItems).toEqual([
+        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
+        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+        { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+        { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running' },
+      ]);
     });
 
     view.unmount();

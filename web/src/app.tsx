@@ -535,6 +535,7 @@ import {
   type SharedPayload,
 } from './services/share-receiver.js';
 import {
+  buildNativeProActiveItems,
   hasNativeProPlugin,
   subscribeNativeProEvents,
   updateNativeProLiveActivity,
@@ -13534,7 +13535,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || runningSubs[0]?.label?.trim()
       || runningSubs[0]?.sessionName
       || undefined;
-    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '']);
+    const activeItems = buildNativeProActiveItems({
+      visibleMainSessions,
+      subSessions,
+      runningMain,
+      runningSubs,
+      pendingQuestions,
+    });
+    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
     const timer = setTimeout(() => {
       lastNativeProLiveActivityKeyRef.current = snapshotKey;
@@ -13545,6 +13553,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(activeLabel ? { activeLabel } : {}),
         ...(urgentPrompt ? { urgentPrompt } : {}),
         ...(locale ? { locale } : {}),
+        activeItems,
         updatedAt: Date.now(),
       });
     }, 250);
