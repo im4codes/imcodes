@@ -420,6 +420,7 @@ pub struct UpgradeCoordinator {
     cred: Arc<Mutex<ControlledNodeCredential>>,
     bridge: Arc<dyn RemoteDesktopBridge>,
     in_flight: Arc<Mutex<bool>>,
+    in_flight_tx: Arc<watch::Sender<bool>>,
     deferred_target: Arc<Mutex<Option<String>>>,
 }
 
@@ -440,12 +441,23 @@ impl UpgradeCoordinator {
         cred: Arc<Mutex<ControlledNodeCredential>>,
         bridge: Arc<dyn RemoteDesktopBridge>,
     ) -> Self {
+        let (in_flight_tx, _rx) = watch::channel(false);
         Self {
             cfg,
             cred,
             bridge,
             in_flight: Arc::new(Mutex::new(false)),
+            in_flight_tx: Arc::new(in_flight_tx),
             deferred_target: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub async fn wait_idle(&self) {
+        let mut rx = self.in_flight_tx.subscribe();
+        while *rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -532,6 +544,7 @@ impl UpgradeCoordinator {
                 return;
             }
             *lock = true;
+            let _ = self.in_flight_tx.send(true);
         }
 
         let this = self.clone();
@@ -539,7 +552,6 @@ impl UpgradeCoordinator {
             let res = this
                 .execute_upgrade(&target_version, &outbound_tx, &shutdown_tx, auth_rx)
                 .await;
-            *this.in_flight.lock().await = false;
             if let Err(err) = res {
                 if err != "session_revoked" {
                     let _ = atomic_write_json(
@@ -554,6 +566,8 @@ impl UpgradeCoordinator {
                     );
                 }
             }
+            *this.in_flight.lock().await = false;
+            let _ = this.in_flight_tx.send(false);
         });
     }
 

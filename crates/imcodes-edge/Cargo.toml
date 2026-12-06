@@ -24,6 +24,12 @@ hex = "0.4"
 base64 = "0.22"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+hmac = "0.12"
+aes-gcm = "0.10"
+rand = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

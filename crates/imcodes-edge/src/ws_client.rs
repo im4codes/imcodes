@@ -6,10 +6,12 @@ use crate::enrollment::{
 use crate::exec::MachineExecWorker;
 use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
+use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::service::{write_health_lease, write_liveness_lease};
 use crate::upgrade::UpgradeCoordinator;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{Duration, Instant};
@@ -47,6 +49,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type == "daemon.upgrade"
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
+        || msg_type.starts_with("port_forward.")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -59,6 +62,7 @@ pub async fn handle_inbound_text_frame(
     cfg: &EdgeConfig,
     exec_worker: &MachineExecWorker,
     file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
     upgrader: &UpgradeCoordinator,
     bridge: &Arc<dyn RemoteDesktopBridge>,
     out_tx: &mpsc::UnboundedSender<Value>,
@@ -84,6 +88,7 @@ pub async fn handle_inbound_text_frame(
             let _ = auth_tx.send(false);
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
+            pf_manager.close_all("auth_revoked").await;
             return InboundDecision::Reconnect;
         }
         if ack_srv != Some(cred_snapshot.server_id.as_str()) {
@@ -91,6 +96,7 @@ pub async fn handle_inbound_text_frame(
             let _ = auth_tx.send(false);
             *session = SessionAuthState::default();
             exec_worker.cancel_all().await;
+            pf_manager.close_all("auth_revoked").await;
             return InboundDecision::Reconnect;
         }
         let valid_node = match ack_node {
@@ -100,6 +106,7 @@ pub async fn handle_inbound_text_frame(
                 let _ = auth_tx.send(false);
                 *session = SessionAuthState::default();
                 exec_worker.cancel_all().await;
+                pf_manager.close_all("auth_revoked").await;
                 return InboundDecision::Reconnect;
             }
         };
@@ -109,6 +116,7 @@ pub async fn handle_inbound_text_frame(
                 let _ = auth_tx.send(false);
                 *session = SessionAuthState::default();
                 exec_worker.cancel_all().await;
+                pf_manager.close_all("auth_revoked").await;
                 return InboundDecision::Reconnect;
             }
         } else {
@@ -149,6 +157,8 @@ pub async fn handle_inbound_text_frame(
             .await;
     } else if msg_type.starts_with("file.") {
         handle_file_message(file_state.clone(), parsed, out_tx.clone(), auth_rx.clone()).await;
+    } else if msg_type.starts_with("port_forward.") {
+        pf_manager.handle_inbound_message(&parsed).await;
     } else if msg_type == "daemon.upgrade" {
         upgrader
             .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
@@ -265,6 +275,21 @@ pub async fn run_ws_loop(
                 let (mut ws_sink, mut ws_read) = ws_stream.split();
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
                 let (auth_tx, auth_rx) = watch::channel(false);
+                let ws_buffered_bytes = Arc::new(AtomicUsize::new(0));
+                let pf_manager = match PortForwardManager::new(
+                    cfg.state_dir.clone(),
+                    out_tx.clone(),
+                    Arc::clone(&ws_buffered_bytes),
+                    ManagerOptions::default(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("imcodes-edge: failed to initialize port-forward manager: {e}");
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+                        continue;
+                    }
+                };
                 let auth_frame = build_auth_frame(&cred_snapshot, bridge.as_ref());
                 if ws_sink
                     .send(Message::Text(auth_frame.to_string().into()))
@@ -290,14 +315,27 @@ pub async fn run_ws_loop(
                                 let _ = auth_tx.send(false);
                                 let _ = ws_sink.close().await;
                                 exec_worker.cancel_all().await;
+                                pf_manager.close_all("shutdown").await;
+                                upgrader.wait_idle().await;
                                 return ConnectionExitReason::Shutdown;
                             }
                         }
                         Some(outbound) = out_rx.recv() => {
+                            let is_relay = outbound.get("type").and_then(|v| v.as_str()) == Some("port_forward.relay_frame");
+                            let text = outbound.to_string();
+                            let text_len = text.len();
+                            if is_relay {
+                                let _ = ws_buffered_bytes.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |cur| Some(cur.saturating_sub(text_len)),
+                                );
+                                pf_manager.notify_ws_flushed();
+                            }
                             if !*auth_rx.borrow() {
                                 continue;
                             }
-                            if ws_sink.send(Message::Text(outbound.to_string().into())).await.is_err() {
+                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
                                 let _ = auth_tx.send(false);
                                 break;
                             }
@@ -335,6 +373,7 @@ pub async fn run_ws_loop(
                                         &cfg,
                                         &exec_worker,
                                         &file_state,
+                                        &pf_manager,
                                         &upgrader,
                                         &bridge,
                                         &out_tx,
@@ -386,6 +425,7 @@ pub async fn run_ws_loop(
 
                 let _ = auth_tx.send(false);
                 exec_worker.cancel_all().await;
+                pf_manager.close_all("ws_disconnected").await;
                 if let Some(exit) = permanent_close {
                     return exit;
                 }
@@ -492,6 +532,13 @@ mod tests {
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
         let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
         let (shutdown_tx, _rx) = watch::channel(false);
         let (auth_tx, auth_rx) = watch::channel(false);
         let mut session = SessionAuthState::default();
@@ -502,6 +549,7 @@ mod tests {
             json!({ "type": "file.directory_list", "requestId": "req-unauth", "path": dir.to_string_lossy() }),
             json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
             json!({ "type": "remote_desktop.prepare", "sessionId": "rd-1" }),
+            json!({ "type": "port_forward.prepare", "tunnelId": "tun-unauth-12345678", "role": "listen" }),
         ] {
             let dec = handle_inbound_text_frame(
                 &payload.to_string(),
@@ -512,6 +560,7 @@ mod tests {
                 &cfg,
                 &exec_worker,
                 &file_state,
+                &pf_manager,
                 &upgrader,
                 &bridge,
                 &out_tx,
@@ -543,6 +592,7 @@ mod tests {
                 &cfg,
                 &exec_worker,
                 &file_state,
+                &pf_manager,
                 &upgrader,
                 &bridge,
                 &out_tx,
@@ -570,6 +620,7 @@ mod tests {
             &cfg,
             &exec_worker,
             &file_state,
+            &pf_manager,
             &upgrader,
             &bridge,
             &out_tx,
@@ -590,6 +641,7 @@ mod tests {
             &cfg,
             &exec_worker,
             &file_state,
+            &pf_manager,
             &upgrader,
             &bridge,
             &out_tx,
@@ -621,6 +673,7 @@ mod tests {
             &cfg,
             &exec_worker,
             &file_state,
+            &pf_manager,
             &upgrader,
             &bridge,
             &out_tx,
