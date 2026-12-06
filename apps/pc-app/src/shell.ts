@@ -366,13 +366,22 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const loadWelcomeOrLastServer = async (win: ShellWindowLike) => {
     const pendingOrigin = deepLinkControllerRef?.peekPendingTargetOrigin() ?? null;
     if (pendingOrigin && store.trustedOrigins().has(pendingOrigin)) {
-      await selectTrustedServer(pendingOrigin);
-      return;
+      try {
+        await selectTrustedServer(pendingOrigin);
+        return;
+      } catch (err) {
+        deepLinkControllerRef?.clearPending();
+        voice.appendLog(`deep-link startup load failed origin=${pendingOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     const lastOrigin = store.getLastOrigin();
     if (lastOrigin && store.trustedOrigins().has(lastOrigin)) {
-      await selectTrustedServer(lastOrigin);
-      return;
+      try {
+        await selectTrustedServer(lastOrigin);
+        return;
+      } catch (err) {
+        voice.appendLog(`startup server load failed origin=${lastOrigin} reason=${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     await loadWelcomeScreen(win);
   };
@@ -715,6 +724,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getMainWindow: () => mainWindow,
     focusWindow: () => focusWindow(),
     selectTrustedServer,
+    onError: (stage, error, origin) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      voice.appendLog(`deep-link stage=${stage} origin=${origin ?? 'none'} error=${msg}`);
+    },
   });
   deepLinkControllerRef = deepLinkController;
   if (deps.ipcMain) {
@@ -898,6 +911,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
+      deepLinkController.clearRendererReady();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void authController.dispose('renderer_gone');
       void tcpTunnelController.closeAll();
@@ -940,6 +954,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     win.on('closed', () => {
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
+      deepLinkController.clearRendererReady();
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void downloads.cleanupOriginMismatch(null);

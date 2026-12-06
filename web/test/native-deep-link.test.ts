@@ -773,4 +773,57 @@ describe('installExternalDeepLinkListener', () => {
     ]);
     cleanup();
   });
+
+  it('delivers PC App deep link queued after consumeLaunchUrl via setReady-triggered subscribe flush on remount', async () => {
+    const deliveries: Array<{ url: string; source: string }> = [];
+    let pending: string | null = null;
+    let consumed = false;
+    const subscribers = new Set<(rawUrl: string) => void>();
+
+    const fakeBridge: PcAppDeepLinkApi = {
+      consumeLaunchUrl: vi.fn(async () => {
+        consumed = true;
+        const url = pending;
+        pending = null;
+        return url;
+      }),
+      subscribe: vi.fn((listener) => {
+        subscribers.add(listener);
+        if (consumed && pending) {
+          const url = pending;
+          pending = null;
+          queueMicrotask(() => {
+            if (subscribers.has(listener)) listener(url);
+          });
+        }
+        return () => subscribers.delete(listener);
+      }),
+    };
+
+    const cleanup1 = installExternalDeepLinkListener({
+      isNative: false,
+      loadPcAppDeepLink: () => fakeBridge,
+      onRawUrl: (url, source) => deliveries.push({ url, source }),
+    });
+    await vi.waitFor(() => expect(fakeBridge.consumeLaunchUrl).toHaveBeenCalledTimes(1));
+
+    // Unmount (e.g., StrictMode/navigation): new link arrives while unsubscribed after consumeLaunchUrl already ran.
+    cleanup1();
+    pending = 'imcodes://open?session=after-consume-gap';
+
+    // Remount only calls subscribe (nativeLaunchCheckStarted prevents calling consumeLaunchUrl again);
+    // setReady-style subscribe flush delivers the queued link cleanly.
+    const cleanup2 = installExternalDeepLinkListener({
+      isNative: false,
+      loadPcAppDeepLink: () => fakeBridge,
+      onRawUrl: (url, source) => deliveries.push({ url, source }),
+    });
+    await vi.waitFor(() => {
+      expect(deliveries).toEqual([
+        { url: 'imcodes://open?session=after-consume-gap', source: 'open' },
+      ]);
+    });
+    expect(fakeBridge.consumeLaunchUrl).toHaveBeenCalledTimes(1);
+    cleanup2();
+  });
 });

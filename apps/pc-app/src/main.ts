@@ -56,7 +56,9 @@ export async function startPcApp(): Promise<void> {
   app.on('open-url', (event, url) => {
     event.preventDefault();
     if (shellInstance) {
-      void shellInstance.handleExternalDeepLink(url, 'open');
+      void shellInstance.handleExternalDeepLink(url, 'open').catch((err) => {
+        console.error('[pc-app deep-link] open-url failed:', err);
+      });
     } else if (typeof url === 'string' && url.trim()) {
       preReadyOpenUrls.push(url);
     }
@@ -64,11 +66,17 @@ export async function startPcApp(): Promise<void> {
 
   app.on('second-instance', (_event, argv) => {
     if (shellInstance) {
-      void shellInstance.handleExternalArgv(argv, 'open').then((handled) => {
-        if (!handled) {
-          void shellInstance?.focusWindow();
-        }
-      });
+      void shellInstance
+        .handleExternalArgv(argv, 'open')
+        .then((handled) => {
+          if (!handled) {
+            return shellInstance?.focusWindow();
+          }
+          return undefined;
+        })
+        .catch((err) => {
+          console.error('[pc-app deep-link] second-instance failed:', err);
+        });
       return;
     }
     if (Array.isArray(argv) && argv.length > 0) {
@@ -286,9 +294,13 @@ export async function startPcApp(): Promise<void> {
   pcShell.rebuildMenu();
   globalVoice.start();
 
-  await pcShell.ensureWindow();
-  if (pcShell.deepLink.peekPendingTargetOrigin() !== null) {
-    await pcShell.focusWindow();
+  try {
+    await pcShell.ensureWindow();
+    if (pcShell.deepLink.peekPendingTargetOrigin() !== null) {
+      await pcShell.focusWindow();
+    }
+  } catch (err) {
+    console.error('[pc-app startup] window initialization failed:', err);
   }
   await pcShell.checkLaunchAgent();
   autoUpdaterController.start();
@@ -302,9 +314,13 @@ export async function startPcApp(): Promise<void> {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      void pcShell.ensureWindow();
+      void pcShell.ensureWindow().catch((err) => {
+        console.error('[pc-app activate] ensureWindow failed:', err);
+      });
     } else {
-      void pcShell.focusWindow();
+      void pcShell.focusWindow().catch((err) => {
+        console.error('[pc-app activate] focusWindow failed:', err);
+      });
     }
   });
 

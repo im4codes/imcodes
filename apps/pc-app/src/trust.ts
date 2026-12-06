@@ -103,9 +103,32 @@ export class TrustedOriginController {
     if (!win || win.isDestroyed()) {
       throw new Error('Main window is not available');
     }
+    const prevOrigin = this.activeOrigin;
+    const prevLastOrigin = this.store.getLastOrigin();
     this.activeOrigin = origin;
     this.store.setLastOrigin(origin);
-    await win.loadURL(origin);
+    try {
+      await win.loadURL(origin);
+    } catch (err) {
+      const liveUrl = win && !win.isDestroyed() ? win.webContents.getURL() : '';
+      let reverted = false;
+      if (prevOrigin && liveUrl) {
+        try {
+          if (new URL(liveUrl).origin === prevOrigin) {
+            this.activeOrigin = prevOrigin;
+            this.store.setLastOrigin(prevLastOrigin ?? prevOrigin);
+            reverted = true;
+          }
+        } catch {
+          // Non-URL / error page remains fail-closed below.
+        }
+      }
+      if (!reverted) {
+        this.activeOrigin = null;
+        this.store.setLastOrigin(prevLastOrigin);
+      }
+      throw err;
+    }
     return origin;
   }
 

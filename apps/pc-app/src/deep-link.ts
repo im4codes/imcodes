@@ -3,6 +3,7 @@ import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
 export const PC_APP_DEEP_LINK_CHANNELS = Object.freeze({
   consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
+  setReady: 'imcodes:pc-deep-link:set-ready',
   openEvent: 'imcodes:pc-deep-link:open',
 } as const);
 
@@ -62,6 +63,7 @@ export interface PcAppDeepLinkControllerDeps {
   getMainWindow: () => PcAppDeepLinkWindowLike | null;
   focusWindow: () => Promise<unknown>;
   selectTrustedServer: (origin: string) => Promise<string>;
+  onError?: (stage: 'focus' | 'navigate' | 'deliver', error: unknown, origin: string | null) => void;
   now?: () => number;
   maxAgeMs?: number;
 }
@@ -76,6 +78,7 @@ export interface PcAppDeepLinkController {
   handleArgv: (argv: readonly string[], source?: PcAppDeepLinkSource) => Promise<boolean>;
   onDidNavigate: (trustedOrigin: string | null) => void;
   onDidFinishLoad: (trustedOrigin: string | null) => void;
+  clearRendererReady: () => void;
   clearPending: () => void;
 }
 
@@ -236,7 +239,10 @@ export function filterPcAppDeepLinkUrl(
           return null;
         }
         const canonicalOrigin = `https://${DEFAULT_UNIVERSAL_LINK_HOST}`;
-        targetOrigin = trustedOrigins.has(canonicalOrigin) ? canonicalOrigin : null;
+        if (!trustedOrigins.has(canonicalOrigin)) {
+          return null;
+        }
+        targetOrigin = canonicalOrigin;
       } else if (hostLower === 'open') {
         routeMode = 'open';
         subSegments = segments;
@@ -259,7 +265,7 @@ export function filterPcAppDeepLinkUrl(
         subSegments = segments.slice(1);
       }
     }
-  } else if (protocol === 'https:' || protocol === 'http:') {
+  } else if (protocol === 'https:') {
     if (!trustedOrigins.has(url.origin)) {
       return null;
     }
@@ -334,12 +340,14 @@ export function registerPcAppProtocolClient(
 interface PendingPcAppDeepLink {
   rawUrl: string;
   targetOrigin: string | null;
+  explicitOrigin: boolean;
   capturedAt: number;
+  seq: number;
 }
 
 /**
  * Coordinate PC App deep-link validation, trusted server selection, cold-launch queuing,
- * warm window delivery, and top-frame HTTPS-only `consumeLaunchUrl()` IPC handoff.
+ * warm window delivery, error recovery, and top-frame HTTPS-only renderer handshake.
  */
 export function createPcAppDeepLinkController(
   deps: PcAppDeepLinkControllerDeps,
@@ -349,7 +357,9 @@ export function createPcAppDeepLinkController(
 
   let registeredIpc: PcAppIpcMainLike | null = null;
   let pendingLaunch: PendingPcAppDeepLink | null = null;
-  let loadedOrigin: string | null = null;
+  let rendererReadyOrigin: string | null = null;
+  let consumedInCurrentNavigation = false;
+  let latestRequestSeq = 0;
 
   const isExpired = (entry: PendingPcAppDeepLink): boolean => {
     const delta = now() - entry.capturedAt;
@@ -363,25 +373,78 @@ export function createPcAppDeepLinkController(
     return deps.getCurrentTrustedOrigin() ?? deps.getLastOrigin() ?? deps.getFirstSavedOrigin();
   };
 
-  const storePending = (parsed: ValidatedPcAppDeepLink, targetOrigin: string | null): void => {
+  const storePending = (
+    parsed: ValidatedPcAppDeepLink,
+    targetOrigin: string | null,
+    seq: number,
+  ): void => {
     pendingLaunch = {
       rawUrl: parsed.rawUrl,
       targetOrigin,
+      explicitOrigin: parsed.targetOrigin !== null,
       capturedAt: now(),
+      seq,
     };
+  };
+
+  const clearIfSeq = (seq: number): void => {
+    if (pendingLaunch?.seq === seq) {
+      pendingLaunch = null;
+    }
+  };
+
+  const tryDeliverOverOpenEvent = (rawUrl: string, origin: string): boolean => {
+    const win = deps.getMainWindow();
+    if (!win || win.isDestroyed() || typeof win.webContents.send !== 'function') {
+      return false;
+    }
+    try {
+      win.webContents.send(PC_APP_DEEP_LINK_CHANNELS.openEvent, rawUrl);
+      return true;
+    } catch (err) {
+      deps.onError?.('deliver', err, origin);
+      return false;
+    }
+  };
+
+  const flushPendingToReadyRenderer = (current: string): boolean => {
+    if (!pendingLaunch) return false;
+    if (isExpired(pendingLaunch)) {
+      pendingLaunch = null;
+      return false;
+    }
+    if (pendingLaunch.targetOrigin !== null && pendingLaunch.targetOrigin !== current) {
+      if (pendingLaunch.explicitOrigin) {
+        pendingLaunch = null;
+      }
+      return false;
+    }
+    if (rendererReadyOrigin !== current) {
+      return false;
+    }
+    const candidate = pendingLaunch;
+    if (!tryDeliverOverOpenEvent(candidate.rawUrl, current)) {
+      return false;
+    }
+    if (pendingLaunch?.seq === candidate.seq) {
+      pendingLaunch = null;
+    }
+    return true;
   };
 
   const queueInitialUrl = (rawUrl: string): boolean => {
     const parsed = filterPcAppDeepLinkUrl(rawUrl, deps.getTrustedOrigins());
     if (!parsed) return false;
-    storePending(parsed, resolveDesiredOrigin(parsed));
+    const seq = ++latestRequestSeq;
+    storePending(parsed, resolveDesiredOrigin(parsed), seq);
     return true;
   };
 
   const queueInitialFromArgv = (argv: readonly string[]): boolean => {
     const parsed = extractDeepLinkFromArgv(argv, deps.getTrustedOrigins());
     if (!parsed) return false;
-    storePending(parsed, resolveDesiredOrigin(parsed));
+    const seq = ++latestRequestSeq;
+    storePending(parsed, resolveDesiredOrigin(parsed), seq);
     return true;
   };
 
@@ -401,36 +464,63 @@ export function createPcAppDeepLinkController(
     const parsed = filterPcAppDeepLinkUrl(rawUrl, deps.getTrustedOrigins());
     if (!parsed) return false;
 
-    const desiredOrigin = resolveDesiredOrigin(parsed);
+    const requestSeq = ++latestRequestSeq;
     if (source === 'launch') {
-      storePending(parsed, desiredOrigin);
+      const desiredOrigin = resolveDesiredOrigin(parsed);
+      storePending(parsed, desiredOrigin, requestSeq);
       const current = deps.getCurrentTrustedOrigin();
       if (desiredOrigin && current !== desiredOrigin && deps.getMainWindow()) {
-        loadedOrigin = null;
+        try {
+          await deps.selectTrustedServer(desiredOrigin);
+        } catch (err) {
+          clearIfSeq(requestSeq);
+          deps.onError?.('navigate', err, desiredOrigin);
+          return false;
+        }
+      }
+      return requestSeq === latestRequestSeq;
+    }
+
+    try {
+      await deps.focusWindow();
+    } catch (err) {
+      clearIfSeq(requestSeq);
+      deps.onError?.('focus', err, parsed.targetOrigin);
+      return false;
+    }
+    if (requestSeq !== latestRequestSeq) {
+      return false;
+    }
+
+    const current = deps.getCurrentTrustedOrigin();
+    const desiredOrigin = resolveDesiredOrigin(parsed);
+
+    if (desiredOrigin && current !== desiredOrigin) {
+      storePending(parsed, desiredOrigin, requestSeq);
+      try {
         await deps.selectTrustedServer(desiredOrigin);
+      } catch (err) {
+        clearIfSeq(requestSeq);
+        deps.onError?.('navigate', err, desiredOrigin);
+        return false;
+      }
+      if (requestSeq !== latestRequestSeq) {
+        return false;
+      }
+      const nextCurrent = deps.getCurrentTrustedOrigin();
+      if (nextCurrent && rendererReadyOrigin === nextCurrent && consumedInCurrentNavigation) {
+        flushPendingToReadyRenderer(nextCurrent);
       }
       return true;
     }
 
-    await deps.focusWindow();
-    const current = deps.getCurrentTrustedOrigin();
-
-    if (desiredOrigin && current !== desiredOrigin) {
-      storePending(parsed, desiredOrigin);
-      loadedOrigin = null;
-      await deps.selectTrustedServer(desiredOrigin);
-      return true;
-    }
-
-    const win = deps.getMainWindow();
-    if (current && loadedOrigin === current && win && !win.isDestroyed()) {
-      // Warm delivery to an already-loaded trusted page supersedes any unconsumed cold launch.
+    if (current && rendererReadyOrigin === current && tryDeliverOverOpenEvent(parsed.rawUrl, current)) {
+      // Warm delivery succeeds over an active renderer subscription; supersede any unconsumed pending launch.
       pendingLaunch = null;
-      win.webContents.send?.(PC_APP_DEEP_LINK_CHANNELS.openEvent, parsed.rawUrl);
       return true;
     }
 
-    storePending(parsed, desiredOrigin);
+    storePending(parsed, desiredOrigin, requestSeq);
     return true;
   };
 
@@ -449,6 +539,11 @@ export function createPcAppDeepLinkController(
     if (!deps.isTrustedSender(event)) {
       return null;
     }
+    const current = deps.getCurrentTrustedOrigin();
+    if (!current) {
+      return null;
+    }
+    consumedInCurrentNavigation = true;
     if (!pendingLaunch) {
       return null;
     }
@@ -456,12 +551,10 @@ export function createPcAppDeepLinkController(
       pendingLaunch = null;
       return null;
     }
-    const current = deps.getCurrentTrustedOrigin();
-    if (!current) {
-      return null;
-    }
     if (pendingLaunch.targetOrigin !== null && pendingLaunch.targetOrigin !== current) {
-      pendingLaunch = null;
+      if (pendingLaunch.explicitOrigin) {
+        pendingLaunch = null;
+      }
       return null;
     }
     const rawUrl = pendingLaunch.rawUrl;
@@ -469,8 +562,33 @@ export function createPcAppDeepLinkController(
     return rawUrl;
   };
 
+  const handleSetReady = async (
+    event: PcAppIpcInvokeEventLike,
+    ready: unknown,
+  ): Promise<{ ok: boolean }> => {
+    if (!deps.isTrustedSender(event)) {
+      return { ok: false };
+    }
+    const isReady = ready === true;
+    if (!isReady) {
+      rendererReadyOrigin = null;
+      return { ok: true };
+    }
+    const current = deps.getCurrentTrustedOrigin();
+    if (!current) {
+      rendererReadyOrigin = null;
+      return { ok: false };
+    }
+    rendererReadyOrigin = current;
+    if (consumedInCurrentNavigation) {
+      flushPendingToReadyRenderer(current);
+    }
+    return { ok: true };
+  };
+
   const onDidNavigate = (trustedOrigin: string | null): void => {
-    loadedOrigin = null;
+    rendererReadyOrigin = null;
+    consumedInCurrentNavigation = false;
     if (
       pendingLaunch
       && pendingLaunch.targetOrigin !== null
@@ -482,15 +600,23 @@ export function createPcAppDeepLinkController(
   };
 
   const onDidFinishLoad = (trustedOrigin: string | null): void => {
-    loadedOrigin = trustedOrigin;
+    if (trustedOrigin && rendererReadyOrigin === trustedOrigin && consumedInCurrentNavigation) {
+      flushPendingToReadyRenderer(trustedOrigin);
+    }
+  };
+
+  const clearRendererReady = (): void => {
+    rendererReadyOrigin = null;
   };
 
   const clearPending = (): void => {
+    latestRequestSeq += 1;
     pendingLaunch = null;
   };
 
   const unregisterIpc = (ipcMain: PcAppIpcMainLike): void => {
     ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl);
+    ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.setReady);
     if (registeredIpc === ipcMain) {
       registeredIpc = null;
     }
@@ -501,7 +627,9 @@ export function createPcAppDeepLinkController(
       unregisterIpc(registeredIpc);
     }
     ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl);
+    ipcMain.removeHandler?.(PC_APP_DEEP_LINK_CHANNELS.setReady);
     ipcMain.handle(PC_APP_DEEP_LINK_CHANNELS.consumeLaunchUrl, handleConsumeLaunchUrl);
+    ipcMain.handle(PC_APP_DEEP_LINK_CHANNELS.setReady, handleSetReady);
     registeredIpc = ipcMain;
   };
 
@@ -515,6 +643,7 @@ export function createPcAppDeepLinkController(
     handleArgv,
     onDidNavigate,
     onDidFinishLoad,
+    clearRendererReady,
     clearPending,
   };
 }

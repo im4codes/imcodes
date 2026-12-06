@@ -66,6 +66,7 @@ const LOCAL_NODE_CHANNELS = {
 
 const DEEP_LINK_CHANNELS = {
   consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
+  setReady: 'imcodes:pc-deep-link:set-ready',
   openEvent: 'imcodes:pc-deep-link:open',
 } as const;
 
@@ -215,18 +216,56 @@ if (isHttpContext) {
     },
   });
 
+  const deepLinkListeners = new Set<(rawUrl: string) => void>();
+  let deepLinkIpcAttached = false;
+  const handleDeepLinkIpcEvent = (_ipcEvent: unknown, rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0) return;
+    for (const listener of [...deepLinkListeners]) {
+      try {
+        listener(rawUrl);
+      } catch {
+        // Isolate subscriber errors so remaining listeners still receive events.
+      }
+    }
+  };
+  const notifyDeepLinkReady = (ready: boolean) => {
+    void ipcRenderer.invoke(DEEP_LINK_CHANNELS.setReady, ready).catch(() => {});
+  };
+  const teardownDeepLinkListeners = () => {
+    if (!deepLinkIpcAttached) return;
+    deepLinkIpcAttached = false;
+    deepLinkListeners.clear();
+    ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
+    notifyDeepLinkReady(false);
+  };
+  const globalListenerTarget = globalThis as unknown as {
+    addEventListener?: (ev: string, fn: () => void) => void;
+  };
+  if (typeof globalListenerTarget.addEventListener === 'function') {
+    globalListenerTarget.addEventListener('pagehide', teardownDeepLinkListeners);
+  }
+
   const deepLinkBridge = Object.freeze({
     consumeLaunchUrl: () => ipcRenderer.invoke(DEEP_LINK_CHANNELS.consumeLaunchUrl),
     subscribe: (listener: (rawUrl: string) => void) => {
       if (typeof listener !== 'function') return () => {};
-      const handler = (_ipcEvent: unknown, rawUrl: unknown) => {
-        if (typeof rawUrl === 'string' && rawUrl.length > 0) {
-          listener(rawUrl);
-        }
-      };
-      ipcRenderer.on(DEEP_LINK_CHANNELS.openEvent, handler);
+      const wasEmpty = deepLinkListeners.size === 0;
+      deepLinkListeners.add(listener);
+      if (wasEmpty && !deepLinkIpcAttached) {
+        deepLinkIpcAttached = true;
+        ipcRenderer.on(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
+        notifyDeepLinkReady(true);
+      }
+      let removed = false;
       return () => {
-        ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handler);
+        if (removed) return;
+        removed = true;
+        deepLinkListeners.delete(listener);
+        if (deepLinkListeners.size === 0 && deepLinkIpcAttached) {
+          deepLinkIpcAttached = false;
+          ipcRenderer.removeListener(DEEP_LINK_CHANNELS.openEvent, handleDeepLinkIpcEvent);
+          notifyDeepLinkReady(false);
+        }
       };
     },
   });
