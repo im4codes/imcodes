@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -231,6 +231,8 @@ import { buildSubSessionSyncPayload } from '../../src/daemon/subsession-sync.js'
 import { putTaskPairFixture } from '../helpers/task-pair-fixture.js';
 import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 import { markDaemonProcess, resetProcessRoleForTests } from '../../src/daemon/process-role.js';
+import { CROSS_VENDOR_HANDOFF_DEFAULTS } from '../../shared/cross-vendor-handoff.js';
+import { countTokensAsync } from '../../src/context/tokenizer.js';
 
 const PROJECT = 'clawd';
 const BRAIN = 'deck_clawd_brain';
@@ -249,8 +251,14 @@ const caller = {
 let home: string;
 let unsubTimeline: (() => void) | undefined;
 
+const WAIT_FOR_TIMEOUT_MS = Math.max(5_000, CROSS_VENDOR_HANDOFF_DEFAULTS.timeoutMs + 2_000);
+
+async function waitForCondition<T>(assertion: () => T | Promise<T>): Promise<T> {
+  return vi.waitFor(assertion, { timeout: WAIT_FOR_TIMEOUT_MS });
+}
+
 async function waitForHandoffComplete(sessionName: string): Promise<void> {
-  await vi.waitFor(() => {
+  await waitForCondition(() => {
     expect(getTransportRuntime(sessionName)?.providerSessionId).toBeTruthy();
     expect(
       mocks.emits.some(
@@ -270,6 +278,10 @@ function makeServerLink() {
 
 describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, and 5s restore backoff', () => {
   let previousEngine: string | undefined;
+
+  beforeAll(async () => {
+    await countTokensAsync('warmup');
+  });
 
   beforeEach(async () => {
     markDaemonProcess();
@@ -517,8 +529,9 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
       handleWebCommand({ type: 'session.send', session: AG5, text: 'msg-1 first send', commandId: 'cmd-1' }, link),
       handleWebCommand({ type: 'session.send', session: AG5, text: 'msg-2 concurrent send', commandId: 'cmd-2' }, link),
     ]);
-    await vi.waitFor(() => expect(getResendCount(AG5)).toBe(0));
-    await vi.waitFor(() => expect(mocks.sentPayloads.map((p) => p.payload).join('\n')).toContain('msg-2 concurrent send'));
+    await waitForCondition(() => expect(getResendCount(AG5)).toBe(0));
+    await waitForCondition(() => expect(mocks.sentPayloads.map((p) => p.payload).join('\n')).toContain('msg-2 concurrent send'));
+    await waitForPendingSessionRelaunchForTests(AG5);
 
     // Exactly ONE handoff fresh launch (no SESSION_AUTO_RESUME_FAILED)
     expect(mocks.createSessionCalls.length).toBe(1);
@@ -591,7 +604,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     // Once provider recovers & record updates (or new send retries), backoff clears & queued message delivers
     mocks.createSessionFails = false;
     await ensureTransportRuntimeForPendingResend(AG5, { bypassBackoff: true });
-    await vi.waitFor(() => expect(mocks.sentPayloads.length).toBe(1));
+    await waitForCondition(() => expect(mocks.sentPayloads.length).toBe(1));
     expect(mocks.sentPayloads[0]!.payload).toContain('important queued work');
     expect(getResendCount(AG5)).toBe(0);
   });
@@ -611,7 +624,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     }).accepted).toBe(true);
 
     await ensureTransportRuntimeForPendingResend(AG5, { bypassBackoff: true });
-    await vi.waitFor(() => {
+    await waitForCondition(() => {
       expect(mocks.createSessionCalls).toHaveLength(1);
       expect(mocks.sentPayloads).toHaveLength(1);
       expect(getResendCount(AG5)).toBe(0);
@@ -661,7 +674,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     await waitForHandoffComplete(prevName);
     expect(getTransportRuntime(prevName)?.providerSessionId).toBeTruthy();
     handleWebCommand({ type: 'session.send', session: prevName, text: 'successor own message', commandId: 'cmd-succ' }, makeServerLink());
-    await vi.waitFor(() => {
+    await waitForCondition(() => {
       expect(mocks.sentPayloads.map((p) => p.payload).join('\n')).toContain('successor own message');
       expect(getResendCount(prevName)).toBe(0);
     });
@@ -679,7 +692,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     mocks.createSessionCalls.length = 0;
     mocks.sentPayloads.length = 0;
     handleWebCommand({ type: 'session.send', session: transientName, text: 'after transient disconnect', commandId: 'cmd-tr' }, makeServerLink());
-    await vi.waitFor(() => {
+    await waitForCondition(() => {
       expect(mocks.sentPayloads.some((p) => p.payload.includes('after transient disconnect'))).toBe(true);
       expect(getResendCount(transientName)).toBe(0);
     });
@@ -694,7 +707,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     seedLegacyAg5({ name: 'deck_sub_live_pre_id', agyNativeSessionState: AGY_NATIVE_SESSION_STATE.UNSTARTED });
     const link = makeServerLink();
     handleWebCommand({ type: 'session.send', session: 'deck_sub_live_pre_id', text: 'normal first send', commandId: 'cmd-unstarted' }, link);
-    await vi.waitFor(() => {
+    await waitForCondition(() => {
       expect(mocks.sentPayloads.length).toBeGreaterThanOrEqual(1);
       expect(getResendCount('deck_sub_live_pre_id')).toBe(0);
       expect(store.getSession('deck_sub_live_pre_id')?.agyNativeSessionState).toBe(AGY_NATIVE_SESSION_STATE.STARTED);
@@ -831,7 +844,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     const link = makeServerLink();
     const listCallsBeforeB = mocks.listSessionsCalls;
     handleWebCommand({ type: 'session.send', session: withRouteName, text: 'send during transient list outage', commandId: 'cmd-tr-send' }, link);
-    await vi.waitFor(() => {
+    await waitForCondition(() => {
       expect(mocks.listSessionsCalls).toBeGreaterThanOrEqual(listCallsBeforeB + 1);
       expect(
         mocks.emits.some(
@@ -876,7 +889,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     mocks.listSessionsResult = [];
     const listCallsBeforeC = mocks.listSessionsCalls;
     handleWebCommand({ type: 'session.send', session: unboundRuntimeName, text: 'unbound runtime transient send', commandId: 'cmd-tr-unbound' }, link);
-    await vi.waitFor(() => {
+    await waitForCondition(() => {
       expect(mocks.listSessionsCalls).toBeGreaterThanOrEqual(listCallsBeforeC + 1);
       expect(
         mocks.emits.some(
@@ -907,10 +920,10 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     await ensureTransportRuntimeForPendingResend(noRouteName, { bypassBackoff: true });
     await ensureTransportRuntimeForPendingResend(withRouteName, { bypassBackoff: true });
     await ensureTransportRuntimeForPendingResend(unboundRuntimeName, { bypassBackoff: true });
-    await vi.waitFor(() => expect(getResendCount(noRouteName)).toBe(0));
-    await vi.waitFor(() => expect(getResendCount(withRouteName)).toBe(0));
-    await vi.waitFor(() => expect(getResendCount(unboundRuntimeName)).toBe(0));
-    await vi.waitFor(() => expect(mocks.sentPayloads.length).toBeGreaterThanOrEqual(3));
+    await waitForCondition(() => expect(getResendCount(noRouteName)).toBe(0));
+    await waitForCondition(() => expect(getResendCount(withRouteName)).toBe(0));
+    await waitForCondition(() => expect(getResendCount(unboundRuntimeName)).toBe(0));
+    await waitForCondition(() => expect(mocks.sentPayloads.length).toBeGreaterThanOrEqual(3));
 
     expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(0);
     expect(mocks.createSessionCalls.map((c) => c.resumeId)).toEqual(
@@ -938,7 +951,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     const freshCallsBeforeFail = mocks.createSessionCalls.filter((c) => c.fresh).length;
     try {
       handleWebCommand({ type: 'session.send', session: failHandoffName, text: 'send when handoff fails', commandId: 'cmd-hf-fail' }, link);
-      await vi.waitFor(() => {
+      await waitForCondition(() => {
         expect(
           mocks.emits.some(
             (e) =>
@@ -1003,7 +1016,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
       const gateANew = seedLegacyAg5({ name: gateAName, agyNativeSessionState: AGY_NATIVE_SESSION_STATE.STARTED });
       expect(gateANew.sessionInstanceId).not.toBe(gateAOld.sessionInstanceId);
       prefGate.resolve();
-      await vi.waitFor(() => {
+      await waitForCondition(() => {
         expect(link.send).toHaveBeenCalledWith(
           expect.objectContaining({
             type: 'command.ack',
@@ -1081,11 +1094,11 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
         clientMessageId: 'msg-stop-send',
       }, link);
       await stopListEntered.promise;
-      await vi.waitFor(() => expect(getResendCount(stopName)).toBe(1));
+      await waitForCondition(() => expect(getResendCount(stopName)).toBe(1));
 
       // User clicks STOP while listSessions() is still running
       handleWebCommand({ type: 'session.cancel', session: stopName, commandId: 'cmd-stop-cancel' }, link);
-      await vi.waitFor(() => expect(getResendCount(stopName)).toBe(0));
+      await waitForCondition(() => expect(getResendCount(stopName)).toBe(0));
 
       stopListGate.resolve();
       mocks.listSessionsGate = undefined;
@@ -1110,7 +1123,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
       commandId: 'cmd-after-stop',
       clientMessageId: 'msg-after-stop',
     }, link);
-    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(1));
+    await waitForCondition(() => expect(mocks.sentPayloads).toHaveLength(1));
     expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(1);
     expect(mocks.sentPayloads[0]!.payload).toBe('new message after stop');
   });
@@ -1144,7 +1157,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
       await createEntered.promise;
       // Wait for the real resolveCrossVendorHandoffPack promise to finish with a non-empty pack
       // while createSession is still blocked on createGate; pending pack must remain unpersisted pre-commit.
-      await vi.waitFor(() => expect(mocks.handoffPackPromises.length).toBeGreaterThan(packCountBeforeCase1));
+      await waitForCondition(() => expect(mocks.handoffPackPromises.length).toBeGreaterThan(packCountBeforeCase1));
       const settledPack = await mocks.handoffPackPromises[packCountBeforeCase1]!;
       expect(settledPack?.text).toContain('Prior summary before early pack commit');
       expect(store.getSession(earlyName)?.crossVendorHandoff?.pending).toBeUndefined();
@@ -1159,13 +1172,13 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     expect(store.getSession(earlyName)?.crossVendorHandoff?.pending?.text).toContain('Prior summary before early pack commit');
     const link = makeServerLink();
     await handleWebCommand({ type: 'session.send', session: earlyName, text: 'turn 1 after relaunch', commandId: 'cmd-e1' }, link);
-    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(1));
+    await waitForCondition(() => expect(mocks.sentPayloads).toHaveLength(1));
     expect(mocks.sentPayloads[0]!.payload).toContain('Prior summary before early pack commit');
     expect(mocks.sentPayloads[0]!.payload).toContain('turn 1 after relaunch');
-    await vi.waitFor(() => expect(store.getSession(earlyName)?.crossVendorHandoff?.pending).toBeUndefined());
+    await waitForCondition(() => expect(store.getSession(earlyName)?.crossVendorHandoff?.pending).toBeUndefined());
 
     await handleWebCommand({ type: 'session.send', session: earlyName, text: 'turn 2 clean', commandId: 'cmd-e2' }, link);
-    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(2));
+    await waitForCondition(() => expect(mocks.sentPayloads).toHaveLength(2));
     expect(mocks.sentPayloads[1]!.payload).toBe('turn 2 clean');
 
     // Case 2: First queued message consumes handoff BEFORE relaunch returns -> Turn 2 MUST NOT inject pack a second time
@@ -1186,12 +1199,12 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     }).accepted).toBe(true);
     mocks.sentPayloads.length = 0;
     await relaunchSessionWithSettings(consumedRec, { fresh: true, handoff: true });
-    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(1));
+    await waitForCondition(() => expect(mocks.sentPayloads).toHaveLength(1));
     expect(mocks.sentPayloads[0]!.payload).toContain('Consumed-during-relaunch context');
-    await vi.waitFor(() => expect(store.getSession(consumedName)?.crossVendorHandoff?.pending).toBeUndefined());
+    await waitForCondition(() => expect(store.getSession(consumedName)?.crossVendorHandoff?.pending).toBeUndefined());
 
     await handleWebCommand({ type: 'session.send', session: consumedName, text: 'turn 2 after early consume', commandId: 'cmd-ce2' }, link);
-    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(2));
+    await waitForCondition(() => expect(mocks.sentPayloads).toHaveLength(2));
     expect(mocks.sentPayloads[1]!.payload).toBe('turn 2 after early consume');
 
     // Case 3: Replacement happens while handoff pack build is still pending -> aborted cleanly, zero leak onto successor
@@ -1214,7 +1227,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     try {
       const oldRelaunch = relaunchSessionWithSettings(buildOldRec, { fresh: true, handoff: true }).catch(() => {});
       await tlEntered.promise;
-      await vi.waitFor(() => expect(mocks.handoffPackPromises.length).toBeGreaterThan(packCountBeforeCase3));
+      await waitForCondition(() => expect(mocks.handoffPackPromises.length).toBeGreaterThan(packCountBeforeCase3));
       const oldPackPromise = mocks.handoffPackPromises[packCountBeforeCase3]!;
       store.removeSession(buildGateName);
       const buildNewRec = seedLegacyAg5({
@@ -1234,7 +1247,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     }
     expect(store.getSession(buildGateName)?.crossVendorHandoff?.pending).toBeUndefined();
     await handleWebCommand({ type: 'session.send', session: buildGateName, text: 'successor first clean send', commandId: 'cmd-bn' }, link);
-    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(1));
+    await waitForCondition(() => expect(mocks.sentPayloads).toHaveLength(1));
     expect(mocks.sentPayloads[0]!.payload).toBe('successor first clean send');
   });
 });
