@@ -77,7 +77,6 @@ import { getSupervisionTaskRegistry, resetSupervisionTaskRegistryForTests } from
 import { resolveSupervisionAssignmentWorktree } from '../../src/daemon/supervision-worktree-inspector.js';
 import { postToHookServer } from '../../src/cli/hook-client.js';
 import {
-  CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
   resetDaemonCliControlState,
   setDaemonCliControlEnabled,
   type CliControlVerifyResult,
@@ -1513,10 +1512,10 @@ describe('Hook server /send endpoint', () => {
     });
   });
 
-  // ── External local bridge delivery during unrelated participant turns (tsk_e7cb17693f) ──
+  // ── External local bridge delivery during unrelated participant turns ──
 
-  describe('external CLI ordinary delivery during unrelated shared participant turns', () => {
-    it('delivers external alerts to idle and queued busy targets on confirmed unshared host while blocking shared/unknown hosts', async () => {
+  describe('external CLI delivery during unrelated shared participant turns', () => {
+    it('delivers external alerts to idle and busy targets regardless of sharedHost or unknown host state', async () => {
       const lunaDispatches: Array<{ message: string; options: Record<string, unknown> }> = [];
       let nextSendDisposition: 'sent' | 'queued' = 'sent';
       const luna = makeSession({
@@ -1584,36 +1583,22 @@ describe('Hook server /send endpoint', () => {
         { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
       );
 
-      // 1. Default unknown/shared host still blocks external CLI sends during another session's participant turn.
-      const blockedOnShared = await postToHookServer(port, '/send', {
+      // 1. Default unknown host delivers external alert normally during another session's participant turn.
+      const deliveredOnUnknown = await postToHookServer(port, '/send', {
         from: IMCODES_EXTERNAL_CLI_SENDER,
         to: luna.name,
-        message: '微信告警：主机未确认',
+        message: '微信告警：未确认主机正常投递',
         depth: 0,
       });
-      expect(blockedOnShared).toEqual({
-        ok: false,
-        error: 'external_send_blocked_during_participant_turn',
-      });
-      expect(lunaDispatches).toHaveLength(0);
-
-      // 2. Confirmed personal unshared host (`sharedHost: false`) delivers ordinary alert to idle Luna with external provenance.
-      setDaemonCliControlEnabled(false, { sharedHost: false });
-      const deliveredRes = await postToHookServer(port, '/send', {
-        from: IMCODES_EXTERNAL_CLI_SENDER,
-        to: luna.name,
-        message: '微信告警：请处理异常节点',
-        depth: 0,
-      });
-      expect(deliveredRes).toMatchObject({
+      expect(deliveredOnUnknown).toMatchObject({
         ok: true,
         delivered: true,
         target: luna.name,
       });
-      expect(typeof deliveredRes.dispatchId).toBe('string');
-      expect(typeof deliveredRes.messageId).toBe('string');
+      expect(typeof deliveredOnUnknown.dispatchId).toBe('string');
+      expect(typeof deliveredOnUnknown.messageId).toBe('string');
       expect(lunaDispatches).toHaveLength(1);
-      expect(lunaDispatches[0]?.message).toContain('微信告警：请处理异常节点');
+      expect(lunaDispatches[0]?.message).toContain('微信告警：未确认主机正常投递');
       expect(lunaDispatches[0]?.options).toMatchObject({
         [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
         sharedActor: {
@@ -1622,7 +1607,23 @@ describe('Hook server /send endpoint', () => {
         },
       });
 
-      // 3. Busy transport Luna follows non-destructive FIFO queuing: preserves existing pending work with ZERO stop/clear side effects.
+      // 2. Confirmed shared host (`sharedHost: true`) ALSO delivers normally to idle Luna with external provenance.
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      const deliveredOnShared = await postToHookServer(port, '/send', {
+        from: IMCODES_EXTERNAL_CLI_SENDER,
+        to: luna.name,
+        message: '微信告警：共享主机正常投递',
+        depth: 0,
+      });
+      expect(deliveredOnShared).toMatchObject({
+        ok: true,
+        delivered: true,
+        target: luna.name,
+      });
+      expect(lunaDispatches).toHaveLength(2);
+
+      // 3. Busy transport Luna (`sharedHost: false`) delivers/queues cleanly and preserves existing pending entries & external provenance.
+      setDaemonCliControlEnabled(false, { sharedHost: false });
       luna.state = 'running';
       nextSendDisposition = 'queued';
       getTransportQueueStore().enqueue({
@@ -1635,7 +1636,7 @@ describe('Hook server /send endpoint', () => {
       const queuedRes = await postToHookServer(port, '/send', {
         from: IMCODES_EXTERNAL_CLI_SENDER,
         to: luna.name,
-        message: '微信告警：第二条排队告警',
+        message: '微信告警：忙时排队投递',
         depth: 0,
       });
       expect(queuedRes).toMatchObject({
@@ -1643,13 +1644,10 @@ describe('Hook server /send endpoint', () => {
         queued: true,
         target: luna.name,
       });
-      expect(lunaRuntime.appendExternalMessageToActiveTurn).not.toHaveBeenCalled();
-      expect(lunaRuntime.clearPendingMessages).not.toHaveBeenCalled();
-      expect(stopSessionNowMock).not.toHaveBeenCalled();
       const snap = getTransportQueueStore().readSnapshot(luna.name);
       expect(snap.pendingMessageEntries.map((e) => e.clientMessageId)).toEqual(['existing-pending-1', String(queuedRes.messageId)]);
-      expect(lunaDispatches).toHaveLength(2);
-      expect(lunaDispatches[1]?.options).toMatchObject({
+      expect(lunaDispatches).toHaveLength(3);
+      expect(lunaDispatches[2]?.options).toMatchObject({
         [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
         sharedActor: {
           actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
@@ -1657,7 +1655,8 @@ describe('Hook server /send endpoint', () => {
         },
       });
 
-      // 4. Busy process Luna (`state: 'running'`) queues with deliveryMode=queue and NEVER cancels/stops the active process turn.
+      // 4. Busy process Luna (`state: 'running'`) queues cleanly on shared host too.
+      setDaemonCliControlEnabled(false, { sharedHost: true });
       sendProcessSessionMessageForAutomationMock.mockResolvedValueOnce('queued');
       const procQueuedRes = await postToHookServer(port, '/send', {
         from: IMCODES_EXTERNAL_CLI_SENDER,
@@ -1670,18 +1669,22 @@ describe('Hook server /send endpoint', () => {
         queued: true,
         target: busyProcessLuna.name,
       });
-      expect(stopSessionNowMock).not.toHaveBeenCalled();
       expect(sendProcessSessionMessageForAutomationMock).toHaveBeenCalledWith(
         busyProcessLuna.name,
-        expect.stringContaining('微信告警：进程会话忙时排队'),
-        expect.objectContaining({ deliveryMode: 'queue' }),
+        '微信告警：进程会话忙时排队',
+        expect.objectContaining({
+          userMessageMetadata: { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM },
+        }),
       );
     });
 
-    it('enforces target resolution, sensitive commands, credentials, stale-lease refresh, and dynamic sharedHost revocation', async () => {
-      let verifyResult: CliControlVerifyResult = { enabled: false, sharedHost: false };
+    it('permits normal /send-command and /stop even when sharedHost=true or verifyCliControl fails, while preserving exact-target and credential checks', async () => {
+      let verifyResult: CliControlVerifyResult | 'throw' = { enabled: false, sharedHost: true };
       const custom = await startHookServer(hookCallback, {
-        verifyCliControl: async () => verifyResult,
+        verifyCliControl: async () => {
+          if (verifyResult === 'throw') throw new Error('offline');
+          return verifyResult;
+        },
       });
       const customPort = custom.port;
       try {
@@ -1728,67 +1731,47 @@ describe('Hook server /send endpoint', () => {
           { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
         );
 
-        // Stale unshared lease (>15s old) recovers via live verifyCliControl confirmation.
-        setDaemonCliControlEnabled(false, {
-          sharedHost: false,
-          now: Date.now() - CLI_CONTROL_POSITIVE_CACHE_TTL_MS - 5_000,
-        });
-        const staleRecovered = await postSend(customPort, {
+        // Failed verifyCliControl check or sharedHost=true never blocks external /send.
+        verifyResult = 'throw';
+        setDaemonCliControlEnabled(false, { sharedHost: true });
+        const offlineDelivered = await postSend(customPort, {
           from: IMCODES_EXTERNAL_CLI_SENDER,
           to: luna.name,
-          message: 'stale lease alert',
+          message: 'offline host alert',
         });
-        expect(staleRecovered.status).toBe(200);
-        expect(staleRecovered.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
+        expect(offlineDelivered.status).toBe(200);
+        expect(offlineDelivered.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
 
-        // Label / broadcast / missing targets stay blocked with 403 (never leak available list).
+        // Label / broadcast / missing targets return 404 (external callers only address exact active session names, never leak or trigger 403 block).
         for (const badTarget of ['Luna', '*', 'deck_missing']) {
           const badRes = await postSend(customPort, {
             from: IMCODES_EXTERNAL_CLI_SENDER,
             to: badTarget,
             message: 'probe',
           });
-          expect(badRes, badTarget).toEqual({
-            status: 403,
-            body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
-          });
+          expect(badRes.status, badTarget).toBe(404);
+          expect(badRes.body.error).not.toBe('external_send_blocked_during_participant_turn');
         }
 
-        // Control commands stay blocked even on confirmed personal host (`sharedHost=false`).
+        // Control commands and /stop take normal delivery/stop paths during participant turns even on sharedHost=true.
+        verifyResult = { enabled: false, sharedHost: true };
         for (const [path, body] of [
           [SEND_COMMAND_HOOK_PATH, { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/status' }],
-          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/stop' }],
           ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/clear' }],
-          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/handoff' }],
           ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/model sonnet' }],
-          ['/stop', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name }],
         ] as const) {
           const ctrlRaw = await postRaw(customPort, path, JSON.stringify(body), 'application/json');
-          expect(ctrlRaw.status, `${path}:${'message' in body ? body.message : ''}`).toBe(403);
-          expect(JSON.parse(ctrlRaw.body)).toEqual({ ok: false, error: 'external_send_blocked_during_participant_turn' });
+          expect(ctrlRaw.status, `${path}:${body.message}`).toBe(200);
         }
-
-        // Destructive or privileged delivery options stay blocked even on confirmed personal host (`sharedHost=false`).
-        for (const destructiveBody of [
-          { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: 'preempt', emergency: true },
-          { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: 'preempt', enmergency: true },
-          { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: 'preempt', enmergacy: true },
-          { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: 'append', deliveryMode: 'append' },
-          { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: 'reply', reply: true },
-          {
-            from: IMCODES_EXTERNAL_CLI_SENDER,
-            to: luna.name,
-            message: 'sup',
-            supervision: { taskId: 'tsk_ext', assignmentId: 'asg_ext' },
-          },
-        ]) {
-          const blockedOpt = await postSend(customPort, destructiveBody);
-          expect(blockedOpt).toEqual({
-            status: 403,
-            body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
-          });
+        for (const [path, body] of [
+          ['/send', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name, message: '/stop' }],
+          ['/stop', { from: IMCODES_EXTERNAL_CLI_SENDER, to: luna.name }],
+        ] as const) {
+          const stopRaw = await postRaw(customPort, path, JSON.stringify(body), 'application/json');
+          expect(stopRaw.status, `${path}:stop`).toBe(200);
+          expect(JSON.parse(stopRaw.body)).toEqual({ ok: true, stopped: true, target: luna.name });
         }
-        expect(stopSessionNowMock).not.toHaveBeenCalled();
+        expect(stopSessionNowMock).toHaveBeenCalledTimes(2);
 
         // Invalid hookCredential is always rejected with HOOK_SESSION_CREDENTIAL_ERROR.
         const badCred = await postSend(customPort, {
@@ -1809,178 +1792,6 @@ describe('Hook server /send endpoint', () => {
         }, { 'x-imcodes-hook-credential': 'cred-w1' });
         expect(goodSibling.status).toBe(200);
         expect(goodSibling.body).toMatchObject({ ok: true, delivered: true, target: luna.name });
-
-        // Dynamic server flip to sharedHost=true (even with cli_control_enabled=true) immediately re-blocks external sends.
-        verifyResult = { enabled: true, sharedHost: true };
-        const tightened = await postSend(customPort, {
-          from: IMCODES_EXTERNAL_CLI_SENDER,
-          to: luna.name,
-          message: 'blocked after share',
-        });
-        expect(tightened).toEqual({
-          status: 403,
-          body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
-        });
-      } finally {
-        await closeHookServer(custom.server).catch(() => {});
-      }
-    });
-
-    it('re-verifies logical target instance after async authorization wait and rejects deleted/stopped/replaced targets', async () => {
-      let releaseAuth: ((value: CliControlVerifyResult) => void) | null = null;
-      const custom = await startHookServer(hookCallback, {
-        verifyCliControl: () => new Promise<CliControlVerifyResult>((resolve) => {
-          releaseAuth = resolve;
-        }),
-      });
-      const customPort = custom.port;
-      try {
-        let currentLuna: ReturnType<typeof makeSession> | null = makeSession({
-          name: 'deck_alerts_luna',
-          projectName: 'alerts',
-          role: 'brain',
-          agentType: 'codex-sdk',
-          runtimeType: 'transport',
-          label: 'Luna',
-          state: 'idle',
-          createdAt: 1_000,
-          sessionInstanceId: 'inst-luna-1',
-          runtimeEpoch: 'epoch-luna-1',
-          hookCredential: 'cred-luna-1',
-        });
-        const sharedOther = makeSession({
-          name: 'deck_collab_main',
-          projectName: 'collab',
-          role: 'brain',
-          agentType: 'claude-code',
-          state: 'running',
-          sessionInstanceId: 'inst-collab',
-          runtimeEpoch: 'epoch-collab',
-          hookCredential: 'cred-collab',
-        });
-        getSessionMock.mockImplementation((name: string) => {
-          if (name === 'deck_alerts_luna') return currentLuna;
-          if (name === sharedOther.name) return sharedOther;
-          return null;
-        });
-        listSessionsMock.mockImplementation(() => [currentLuna, sharedOther].filter(Boolean));
-        const dispatched: string[] = [];
-        const lunaRuntime = {
-          providerSessionId: 'luna-provider-session',
-          getStatus: vi.fn(() => (currentLuna?.state === 'running' ? 'running' : 'idle')),
-          appendExternalMessageToActiveTurn: vi.fn().mockResolvedValue('unsupported'),
-          send: vi.fn((message: string, clientMessageId?: string) => {
-            dispatched.push(message);
-            if (currentLuna?.state === 'running' && clientMessageId) {
-              getTransportQueueStore().enqueue({
-                sessionName: 'deck_alerts_luna',
-                clientMessageId,
-                commandId: clientMessageId,
-                text: message,
-                now: Date.now(),
-              });
-              return 'queued';
-            }
-            return 'sent';
-          }),
-        };
-        getTransportRuntimeMock.mockImplementation((name: string) => (name === 'deck_alerts_luna' ? lunaRuntime : undefined));
-
-        bindProcessSharedMachineActivity(
-          sharedOther.name,
-          { sessionInstanceId: 'inst-collab', runtimeEpoch: 'epoch-collab' },
-          { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-part-other', authority: 'sma.other.1' },
-        );
-
-        // 1. Target replaced with a new logical instance under the same name during async auth -> must reject 409 with zero side effects.
-        setDaemonCliControlEnabled(false, { sharedHost: false });
-        releaseAuth = null;
-        const replacedPromise = postSend(customPort, {
-          from: IMCODES_EXTERNAL_CLI_SENDER,
-          to: 'deck_alerts_luna',
-          message: 'stale instance alert',
-        });
-        await vi.waitFor(() => expect(releaseAuth).not.toBeNull());
-        currentLuna = makeSession({
-          name: 'deck_alerts_luna',
-          projectName: 'alerts',
-          role: 'brain',
-          agentType: 'codex-sdk',
-          runtimeType: 'transport',
-          label: 'Luna',
-          state: 'idle',
-          createdAt: 2_000,
-          sessionInstanceId: 'inst-luna-2',
-          runtimeEpoch: 'epoch-luna-2',
-          hookCredential: 'cred-luna-2',
-        });
-        releaseAuth!({ enabled: false, sharedHost: false });
-        const replacedRes = await replacedPromise;
-        expect(replacedRes).toEqual({
-          status: 409,
-          body: { ok: false, error: 'target_session_identity_changed' },
-        });
-        expect(dispatched).toHaveLength(0);
-        expect(stopSessionNowMock).not.toHaveBeenCalled();
-
-        // 2. Target deleted/stopped during async auth -> must reject 404 with zero side effects.
-        currentLuna = makeSession({
-          name: 'deck_alerts_luna',
-          projectName: 'alerts',
-          role: 'brain',
-          agentType: 'codex-sdk',
-          runtimeType: 'transport',
-          label: 'Luna',
-          state: 'idle',
-          createdAt: 2_000,
-          sessionInstanceId: 'inst-luna-2',
-          runtimeEpoch: 'epoch-luna-2',
-          hookCredential: 'cred-luna-2',
-        });
-        releaseAuth = null;
-        const deletedPromise = postSend(customPort, {
-          from: IMCODES_EXTERNAL_CLI_SENDER,
-          to: 'deck_alerts_luna',
-          message: 'deleted instance alert',
-        });
-        await vi.waitFor(() => expect(releaseAuth).not.toBeNull());
-        currentLuna = null;
-        releaseAuth!({ enabled: false, sharedHost: false });
-        const deletedRes = await deletedPromise;
-        expect(deletedRes).toEqual({
-          status: 404,
-          body: { ok: false, error: 'target session is no longer active' },
-        });
-        expect(dispatched).toHaveLength(0);
-
-        // 3. Same logical instance transitions idle -> running during async auth -> delivers non-destructively (queued, zero stop).
-        currentLuna = makeSession({
-          name: 'deck_alerts_luna',
-          projectName: 'alerts',
-          role: 'brain',
-          agentType: 'codex-sdk',
-          runtimeType: 'transport',
-          label: 'Luna',
-          state: 'idle',
-          createdAt: 3_000,
-          sessionInstanceId: 'inst-luna-3',
-          runtimeEpoch: 'epoch-luna-3',
-          hookCredential: 'cred-luna-3',
-        });
-        releaseAuth = null;
-        const busyTransitionPromise = postSend(customPort, {
-          from: IMCODES_EXTERNAL_CLI_SENDER,
-          to: 'deck_alerts_luna',
-          message: 'same instance became busy',
-        });
-        await vi.waitFor(() => expect(releaseAuth).not.toBeNull());
-        currentLuna.state = 'running';
-        releaseAuth!({ enabled: false, sharedHost: false });
-        const busyTransitionRes = await busyTransitionPromise;
-        expect(busyTransitionRes.status).toBe(200);
-        expect(busyTransitionRes.body).toMatchObject({ ok: true, queued: true, target: 'deck_alerts_luna' });
-        expect(dispatched).toHaveLength(1);
-        expect(stopSessionNowMock).not.toHaveBeenCalled();
       } finally {
         await closeHookServer(custom.server).catch(() => {});
       }

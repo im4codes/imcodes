@@ -412,39 +412,58 @@ describe('hook-server shared participant isolation', () => {
     ]);
   });
 
-  it('blocks unauthenticated external /send, /send-command, /send "/stop", and /stop while any active session runs a shared participant turn', async () => {
+  it('allows unauthenticated external /send, /send-command, /send "/stop", and /stop to exact active targets even while another session runs a shared participant turn, while enforcing external policy and credentials', async () => {
     for (const from of [IMCODES_EXTERNAL_CLI_SENDER, 'cli']) {
       const sendRes = await requestHook(port, 'POST', '/send', undefined, {
         from,
         to: 'deck_private_main',
         message: 'elevate',
       });
-      expect(sendRes, `${from} /send`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+      expect(sendRes.status, `${from} /send`).toBe(200);
+      expect(mockDispatchHookSend.mock.calls.at(-1)?.[0]).toMatchObject({
+        from,
+        senderRecord: null,
+        targetRecords: [expect.objectContaining({ name: 'deck_private_main' })],
+      });
 
       const cmdRes = await requestHook(port, 'POST', SEND_COMMAND_HOOK_PATH, undefined, {
         from,
         to: 'deck_private_main',
         message: '/status',
       });
-      expect(cmdRes, `${from} /send-command`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+      expect(cmdRes.status, `${from} /send-command`).toBe(200);
+      expect(mockDispatchHookSend.mock.calls.at(-1)?.[0]).toMatchObject({
+        from,
+        senderRecord: null,
+        command: true,
+        targetRecords: [expect.objectContaining({ name: 'deck_private_main' })],
+      });
 
       const sendStopRes = await requestHook(port, 'POST', '/send', undefined, {
         from,
         to: 'deck_private_main',
         message: '/stop',
       });
-      expect(sendStopRes, `${from} /send /stop`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+      expect(sendStopRes, `${from} /send /stop`).toEqual({
+        status: 200,
+        body: { ok: true, stopped: true, target: 'deck_private_main' },
+      });
 
       const stopRes = await requestHook(port, 'POST', '/stop', undefined, {
         from,
         to: 'deck_private_main',
       });
-      expect(stopRes, `${from} /stop`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+      expect(stopRes, `${from} /stop`).toEqual({
+        status: 200,
+        body: { ok: true, stopped: true, target: 'deck_private_main' },
+      });
     }
-    expect(mockDispatchHookSend).not.toHaveBeenCalled();
-    expect(mockStopSessionNow).not.toHaveBeenCalled();
+    expect(mockDispatchHookSend).toHaveBeenCalledTimes(4);
+    expect(mockStopSessionNow).toHaveBeenCalledTimes(4);
+    mockDispatchHookSend.mockClear();
+    mockStopSessionNow.mockClear();
 
-    // Authenticated managed owner session (sibling deck_shared_sub with matching credential) is NOT blocked by another session's participant turn
+    // Authenticated managed owner session (sibling deck_shared_sub with matching credential) continues normally
     const { HOOK_SESSION_CREDENTIAL_HEADER } = await import('../../shared/hook-session-credential.js');
     const ownerSend = await requestHook(port, 'POST', '/send', 'deck_shared_sub', {
       from: 'deck_shared_sub',
@@ -456,8 +475,8 @@ describe('hook-server shared participant isolation', () => {
     expect(ownerSend.status).toBe(200);
     expect(mockDispatchHookSend).toHaveBeenCalledTimes(1);
 
-    // Legacy/adopted active session WITHOUT stored hookCredential MUST use external policy only:
-    // blocked 403 while participant turn is active, and cannot broadcast/resolve labels even when idle.
+    // Legacy/adopted active session WITHOUT stored hookCredential uses external policy only (`senderRecord: null`,
+    // exact active target only, never broadcast or label resolution) regardless of participant turn.
     sessionsMap.set('deck_legacy_pane', {
       name: 'deck_legacy_pane',
       projectName: 'proj-shared',
@@ -465,22 +484,29 @@ describe('hook-server shared participant isolation', () => {
       state: 'idle',
     } as never);
     for (const legacyAttempt of [
-      { path: '/send', body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: 'elevate' } },
-      { path: '/send', body: { from: 'LegacyPane', to: 'deck_private_main', message: 'elevate' } },
+      { path: '/send', body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: 'alert' } },
+      { path: '/send', body: { from: 'LegacyPane', to: 'deck_private_main', message: 'alert' } },
       { path: SEND_COMMAND_HOOK_PATH, body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: '/status' } },
+    ] as const) {
+      const legacyOk = await requestHook(port, 'POST', legacyAttempt.path, undefined, legacyAttempt.body);
+      expect(legacyOk.status, `${legacyAttempt.path}`).toBe(200);
+      expect(mockDispatchHookSend.mock.calls.at(-1)?.[0]).toMatchObject({
+        senderRecord: null,
+        targetRecords: [expect.objectContaining({ name: 'deck_private_main' })],
+      });
+    }
+    for (const legacyStopAttempt of [
       { path: '/send', body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: '/stop' } },
       { path: '/stop', body: { from: 'deck_legacy_pane', to: 'deck_private_main' } },
     ] as const) {
-      const blockedLegacy = await requestHook(port, 'POST', legacyAttempt.path, undefined, legacyAttempt.body);
-      expect(blockedLegacy, `${legacyAttempt.path}`).toEqual({
-        status: 403,
-        body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+      const legacyStop = await requestHook(port, 'POST', legacyStopAttempt.path, undefined, legacyStopAttempt.body);
+      expect(legacyStop, `${legacyStopAttempt.path}`).toEqual({
+        status: 200,
+        body: { ok: true, stopped: true, target: 'deck_private_main' },
       });
     }
-    expect(mockDispatchHookSend).toHaveBeenCalledTimes(1);
-    expect(mockStopSessionNow).not.toHaveBeenCalled();
 
-    // Stopped participant session must not permanently block external CLI sends
+    // Stopped participant session and pure external-CLI restricted turns both permit external /send with senderRecord: null
     sessionsMap.set('deck_shared_main', {
       name: 'deck_shared_main',
       projectName: 'proj-shared',
@@ -494,8 +520,6 @@ describe('hook-server shared participant isolation', () => {
     });
     expect(afterStopSend.status).toBe(200);
 
-    // Once active participant turn finishes, external /send succeeds again;
-    // pure external-CLI restricted turns do not block external callbacks
     sessionsMap.set('deck_shared_main', {
       name: 'deck_shared_main',
       projectName: 'proj-shared',
@@ -516,7 +540,7 @@ describe('hook-server shared participant isolation', () => {
       senderRecord: null,
     });
 
-    // When idle, legacy credential-less active session can use exact active target ONLY (restricted external policy),
+    // Legacy credential-less active session can use exact active target ONLY (restricted external policy),
     // never broadcast or sibling label resolution (`senderRecord: null`, NOT trusted dispatch).
     if (sessionsMap.has('deck_legacy_pane')) {
       const legacyBroadcast = await requestHook(port, 'POST', '/send', undefined, {
@@ -525,6 +549,12 @@ describe('hook-server shared participant isolation', () => {
         message: 'broadcast forbidden',
       });
       expect(legacyBroadcast.status).toBe(404);
+      const legacyByLabel = await requestHook(port, 'POST', '/send', undefined, {
+        from: 'LegacyPane',
+        to: 'PrivateMain',
+        message: 'label lookup forbidden',
+      });
+      expect(legacyByLabel.status).toBe(404);
       const legacyExact = await requestHook(port, 'POST', '/send', undefined, {
         from: 'LegacyPane',
         to: 'deck_private_main',
@@ -587,7 +617,8 @@ describe('hook-server shared participant isolation', () => {
     expect(ambIdle.status).toBe(404);
     participantTurns.set('deck_shared_main', { actorUserId: 'part-user-1', authority: null });
     const ambDuringPart = await requestHook(port, 'POST', '/send', undefined, { from: 'DupLabel', to: 'deck_cred_w1', message: 'hi' });
-    expect(ambDuringPart).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+    expect(ambDuringPart.status).toBe(404);
+    expect(ambDuringPart.body.error).not.toBe('external_send_blocked_during_participant_turn');
     expect(mockDispatchHookSend).not.toHaveBeenCalled();
 
     // Authenticated label sender passes canonical session identity (name + senderRecord) to dispatchHookSend even while participant turn is active

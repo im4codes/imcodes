@@ -253,7 +253,7 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     }, 'deck_main');
     expect(poolRes).toEqual({ status: 200, body: { ok: true, result: { status: 'ok' } } });
 
-    // 4. Real human participant active anywhere on host -> external send is STILL blocked & participant turn stays isolated
+    // 4. Real human participant active anywhere on host -> MCP participant isolation stays intact while ordinary external /send is not blocked
     sessionsMap.set('deck_shared', {
       name: 'deck_shared',
       projectName: 'proj-s',
@@ -263,14 +263,15 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
     });
     participantTurns.set('deck_shared', { actorUserId: 'human-part-1', authority: 'sma.part.1' });
 
-    const blockedExternalSend = await postHook(port, '/send', {
+    const allowedExternalSend = await postHook(port, '/send', {
       from: IMCODES_EXTERNAL_CLI_SENDER,
       to: 'deck_main',
-      message: 'should fail during participant turn',
+      message: 'allowed during participant turn',
     });
-    expect(blockedExternalSend).toEqual({
-      status: 403,
-      body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+    expect(allowedExternalSend.status).toBe(200);
+    expect(allowedExternalSend.body).toMatchObject({ ok: true, delivered: true, target: 'deck_main' });
+    expect(mockDispatchMessage.mock.calls.at(-1)?.[2]).toMatchObject({
+      sharedActor: { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, effectiveActorRole: 'participant' },
     });
 
     const blockedPrefForParticipant = await postHook(port, MEMORY_MCP_DAEMON_RPC_PATH, {

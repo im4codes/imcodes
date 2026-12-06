@@ -575,7 +575,7 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
     });
     expect(nonHumanExternalSend.status).toBe(404);
 
-    // 4. Even when sharedHost=false, ANY real human collaborator active on tree fails closed immediately!
+    // 4. Even when sharedHost=false, ANY real human collaborator active on tree fails closed on MCP authority while external /send keeps normal target resolution
     bindProcessSharedMachineActivity(
       'deck_sub',
       { sessionInstanceId: 'inst-sub', runtimeEpoch: 'epoch-sub' },
@@ -588,14 +588,13 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       status: 403,
       body: { ok: false, error: 'shared_machine_authority_unavailable' },
     });
-    expect(await postJson(port, '/send', {
+    const probeMissingDuringHumanTurn = await postJson(port, '/send', {
       from: IMCODES_EXTERNAL_CLI_SENDER,
       to: 'deck_missing',
-      message: 'blocked probe',
-    })).toEqual({
-      status: 403,
-      body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+      message: 'normal target lookup during participant turn',
     });
+    expect(probeMissingDuringHumanTurn.status).toBe(404);
+    expect(probeMissingDuringHumanTurn.body.error).not.toBe('external_send_blocked_during_participant_turn');
     expect(await mainClient.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
       arguments: { text: 'blocked during human turn' },

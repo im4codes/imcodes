@@ -43,17 +43,10 @@ import type { SessionRecord } from '../store/session-store.js';
 import { refreshSessionWatcher } from './watcher-controls.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import {
-  hasActiveSharedParticipantTurnInSessions,
   isCliControlExternalTurnBypassable,
   verifyCliControlExternalTurnBypassable,
-  verifyDaemonUnsharedHostForExternalSend,
   type CliControlVerifyResult,
 } from './cli-control-state.js';
-import {
-  classifySessionControlCommand,
-  isSessionModelSwitchCommandText,
-  isSlashControlCommandText,
-} from '../../shared/session-control-commands.js';
 import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
 import { dispatchHookSend } from './send-tool.js';
 import { SEND_COMMAND_HOOK_PATH, validateSendCommandRequest } from '../../shared/send-command-mode.js';
@@ -409,17 +402,6 @@ function resolveVerifiedHookSender(
       : { kind: 'credential_rejected' };
   }
   return { kind: 'untrusted', ambiguous: false };
-}
-
-/**
- * Active shared-session participant turns must block unauthenticated external CLI sends
- * (`/send`, `/send-command`, `/stop`) so shell commands in a participant turn cannot strip
- * `IMCODES_SESSION` and inject an owner-privileged message or `/stop` another session.
- * Pure external-CLI restricted turns (`actorUserId === IMCODES_EXTERNAL_CLI_SENDER`) remain
- * non-blocking for external callbacks while still running under least-privilege restriction.
- */
-function hasActiveSharedParticipantTurn(sessions = listSessions()): boolean {
-  return hasActiveSharedParticipantTurnInSessions(sessions, readSenderParticipantTurn);
 }
 
 async function readEffectiveHookParticipantTurn(
@@ -825,38 +807,10 @@ function validSupervisionSendBinding(value: unknown): value is NonNullable<SendR
     && (record.auditRevision === undefined || validBoundedString(record.auditRevision));
 }
 
-function isExternalControlOrDestructiveSend(commandMode: boolean, body: SendRequest): boolean {
-  return commandMode
-    || classifySessionControlCommand(body.message) !== null
-    || isSessionModelSwitchCommandText(body.message)
-    || isSlashControlCommandText(body.message)
-    || body.emergency === true
-    || body.enmergency === true
-    || body.enmergacy === true
-    || body.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-    || body.reply === true
-    || body.supervision !== undefined
-    || body.messageId !== undefined;
-}
-
-function isSameActiveTargetInstance(
-  expected: SessionRecord,
-  current: SessionRecord | null | undefined,
-): current is SessionRecord {
-  if (!current || current.state === 'stopped') return false;
-  return (expected.sessionInstanceId ?? null) === (current.sessionInstanceId ?? null)
-    && (expected.runtimeEpoch ?? null) === (current.runtimeEpoch ?? null)
-    && (expected.hookCredential ?? null) === (current.hookCredential ?? null)
-    && expected.createdAt === current.createdAt
-    && expected.projectName === current.projectName
-    && expected.agentType === current.agentType;
-}
-
 async function handleSend(
   body: SendRequest,
   commandMode = false,
   headers: http.IncomingHttpHeaders = {},
-  verifyOptions?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { from, to, message, depth = 0 } = body;
 
@@ -910,10 +864,6 @@ async function handleSend(
     return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
-  const activeSharedParticipantTurn = !senderRecord && hasActiveSharedParticipantTurn(allSessions);
-  if (activeSharedParticipantTurn && isExternalControlOrDestructiveSend(commandMode, body)) {
-    return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
-  }
 
   const canonicalFrom = senderRecord ? senderRecord.name : from;
   const resolvedSenderArg: SessionRecord | null | 'ambiguous' = senderAuth.kind === 'verified'
@@ -925,30 +875,9 @@ async function handleSend(
   // Resolve target
   const result = resolveTarget(canonicalFrom, to, resolvedSenderArg);
   if (!result.ok) {
-    if (activeSharedParticipantTurn) {
-      return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
-    }
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
   }
-  let dispatchTargets = result.targets;
-  let forceNonDestructiveQueue = false;
-  if (activeSharedParticipantTurn) {
-    const expectedTarget = result.targets[0];
-    const unsharedAllowed = await verifyDaemonUnsharedHostForExternalSend(verifyOptions);
-    if (!unsharedAllowed) {
-      return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
-    }
-    const latestTarget = expectedTarget ? getSession(expectedTarget.name) : null;
-    if (!latestTarget || latestTarget.state === 'stopped') {
-      return { status: 404, body: { ok: false, error: 'target session is no longer active' } };
-    }
-    if (!isSameActiveTargetInstance(expectedTarget, latestTarget)) {
-      return { status: 409, body: { ok: false, error: 'target_session_identity_changed' } };
-    }
-    dispatchTargets = [latestTarget];
-    forceNonDestructiveQueue = true;
-  }
-  if (body.supervision && dispatchTargets.length !== 1) {
+  if (body.supervision && result.targets.length !== 1) {
     return { status: 400, body: { ok: false, error: 'supervision binding requires one exact target' } };
   }
 
@@ -997,31 +926,24 @@ async function handleSend(
   try {
     dispatch = await dispatchHookSend({
       from: canonicalFrom,
-      targetRecords: dispatchTargets,
+      targetRecords: result.targets,
       message,
       files: body.files,
       projectRoot,
       senderRecord,
-      ...(forceNonDestructiveQueue
-        ? {
-            reply: false,
-            deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
-          }
-        : {
-            reply: body.reply === true,
-            ...(body.emergency === true || body.enmergency === true || body.enmergacy === true ? { emergency: true } : {}),
-            ...(commandMode ? { command: true } : {}),
-            ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
-            ...(body.supervision ? { supervision: body.supervision } : {}),
-            ...(body.messageId ? { messageId: body.messageId } : {}),
-          }),
+      reply: body.reply === true,
+      ...(body.emergency === true || body.enmergency === true || body.enmergacy === true ? { emergency: true } : {}),
+      ...(commandMode ? { command: true } : {}),
+      ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
+      ...(body.supervision ? { supervision: body.supervision } : {}),
+      ...(body.messageId ? { messageId: body.messageId } : {}),
     });
   } catch (err) {
     return { status: 400, body: { ok: false, error: (err as Error).message } };
   }
 
-  if (dispatchTargets.length === 1) {
-    const target = dispatchTargets[0].name;
+  if (result.targets.length === 1) {
+    const target = result.targets[0].name;
     const messageId = dispatch.messages[0]?.messageId;
     if (dispatch.delivered.length === 1) {
       return {
@@ -1094,9 +1016,6 @@ async function handleStop(
     return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
-  if (!senderRecord && hasActiveSharedParticipantTurn(allSessions)) {
-    return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
-  }
   const canonicalFrom = senderRecord ? senderRecord.name : from;
   const resolvedSenderArg: SessionRecord | null | 'ambiguous' = senderAuth.kind === 'verified'
     ? senderAuth.session
@@ -2056,7 +1975,6 @@ export async function startHookServer(
           parsed,
           url === SEND_COMMAND_HOOK_PATH,
           req.headers,
-          options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : undefined,
         );
         const retryAfterMs = result.status === 429 && typeof result.body.retryAfterMs === 'number' ? result.body.retryAfterMs : undefined;
         res.writeHead(result.status, {

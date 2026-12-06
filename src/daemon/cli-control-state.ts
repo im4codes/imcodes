@@ -320,25 +320,6 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
   return isDaemonCliControlEnabled(checkNow) || isUnsharedHostCliBypassActive(checkNow);
 }
 
-/**
- * Authoritative check for ordinary external-CLI `/send` delivery to an exact
- * active target session on a confirmed personal non-shared host (`sharedHost === false`).
- * Shared, unknown, or failed-confirmation hosts always fail closed (`false`).
- */
-export async function verifyDaemonUnsharedHostForExternalSend(
-  options?: CliControlVerifyOptions,
-): Promise<boolean> {
-  const nowFn = options?.now ?? Date.now;
-  if (sharedHostPolicy !== false || sharedHostConfirmationFailed) {
-    return false;
-  }
-  if (!options?.verifyCliControl && isUnsharedHostCliBypassActive(nowFn())) {
-    return true;
-  }
-  await verifyDaemonCliControlEnabledForExternalTurn(options);
-  return isUnsharedHostCliBypassActive(nowFn());
-}
-
 export type TurnParticipantSummary = {
   actorUserId?: string | null;
   authority?: string | null;
