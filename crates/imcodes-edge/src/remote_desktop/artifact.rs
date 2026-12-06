@@ -1224,24 +1224,49 @@ pub struct WorkerInstallOutcome {
     pub install_error_code: Option<&'static str>,
 }
 
+fn session_revoked_outcome(
+    current_version: Option<&str>,
+    target_version: Option<String>,
+    artifact_sha256: Option<String>,
+) -> WorkerInstallOutcome {
+    WorkerInstallOutcome {
+        updated: false,
+        installed_version: current_version.map(str::to_string),
+        target_version,
+        artifact_sha256,
+        reason: "session_revoked".to_string(),
+        install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+    }
+}
+
 pub async fn install_or_refresh_platform_worker_cancellable(
     state_dir: &Path,
     cred: &ControlledNodeCredential,
     current_version: Option<&str>,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> WorkerInstallOutcome {
+    install_or_refresh_platform_worker_cancellable_for_target(
+        state_dir,
+        cred,
+        current_version,
+        runtime_os(),
+        runtime_arch(),
+        is_cancelled,
+    )
+    .await
+}
+
+pub async fn install_or_refresh_platform_worker_cancellable_for_target(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+    os: &str,
+    arch: &str,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> WorkerInstallOutcome {
     if is_cancelled() {
-        return WorkerInstallOutcome {
-            updated: false,
-            installed_version: current_version.map(str::to_string),
-            target_version: None,
-            artifact_sha256: None,
-            reason: "session_revoked".to_string(),
-            install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-        };
+        return session_revoked_outcome(current_version, None, None);
     }
-    let os = runtime_os();
-    let arch = runtime_arch();
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
@@ -1297,14 +1322,11 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(format!("darwin-{arch}"));
             if is_cancelled() {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: dl.version,
-                    artifact_sha256: Some(dl.sha256),
-                    reason: "session_revoked".to_string(),
-                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                };
+                return session_revoked_outcome(
+                    current_version,
+                    dl.version,
+                    Some(dl.sha256),
+                );
             }
             let releases_dir = store_root.join("releases");
             let staging_dir = releases_dir.join(format!(".staging-{}", Uuid::new_v4()));
@@ -1343,14 +1365,11 @@ pub async fn install_or_refresh_platform_worker_cancellable(
             let release_name = format!("sha256-{set_sha}");
             if is_cancelled() {
                 let _ = fs::remove_dir_all(&staging_dir);
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.worker_version),
-                    artifact_sha256: Some(set_sha),
-                    reason: "session_revoked".to_string(),
-                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                };
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.worker_version),
+                    Some(set_sha),
+                );
             }
             let release_dir = releases_dir.join(&release_name);
             if current_version == Some(manifest.worker_version.as_str()) && release_dir.is_dir() {
@@ -1431,6 +1450,9 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                     return map_download_err(err, current_version);
                 }
             };
+            if is_cancelled() {
+                return session_revoked_outcome(current_version, m_dl.version, Some(m_dl.sha256));
+            }
             let manifest = match parse_and_validate_linux_manifest(&m_dl.bytes) {
                 Ok(m) => m,
                 Err(err) => {
@@ -1469,6 +1491,13 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                 Ok(d) => d,
                 Err(err) => return map_download_err(err, current_version),
             };
+            if is_cancelled() {
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.build.version),
+                    Some(bin_dl.sha256),
+                );
+            }
             if bin_dl.bytes.len() != manifest.artifact.size
                 || bin_dl.sha256 != manifest.artifact.sha256
             {
@@ -1486,16 +1515,6 @@ pub async fn install_or_refresh_platform_worker_cancellable(
             let worker_dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
-            if is_cancelled() {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.build.version),
-                    artifact_sha256: Some(bin_dl.sha256),
-                    reason: "session_revoked".to_string(),
-                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                };
-            }
             if has_symlink_component_from(state_dir, &worker_dir) {
                 return WorkerInstallOutcome {
                     updated: false,
@@ -1562,6 +1581,9 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                 Ok(d) => d,
                 Err(err) => return map_download_err(err, current_version),
             };
+            if is_cancelled() {
+                return session_revoked_outcome(current_version, m_dl.version, Some(m_dl.sha256));
+            }
             let manifest = match parse_and_validate_windows_manifest(&m_dl.bytes) {
                 Ok(m) => m,
                 Err(err) => {
@@ -1600,6 +1622,13 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                 Ok(d) => d,
                 Err(err) => return map_download_err(err, current_version),
             };
+            if is_cancelled() {
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.worker_version),
+                    Some(exe_dl.sha256),
+                );
+            }
             if exe_dl.bytes.len() != manifest.size || exe_dl.sha256 != manifest.sha256 {
                 return WorkerInstallOutcome {
                     updated: false,
@@ -1625,6 +1654,13 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                 Ok(d) => d,
                 Err(err) => return map_download_err(err, current_version),
             };
+            if is_cancelled() {
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.worker_version),
+                    Some(exe_dl.sha256),
+                );
+            }
             if vd_dl.bytes.len() != manifest.virtual_display.size
                 || vd_dl.sha256 != manifest.virtual_display.sha256
             {
@@ -1713,14 +1749,11 @@ pub async fn install_or_refresh_platform_worker_cancellable(
                 .join("win32-x64");
             if is_cancelled() {
                 let _ = fs::remove_dir_all(&stage_dir);
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.worker_version),
-                    artifact_sha256: Some(exe_dl.sha256),
-                    reason: "session_revoked".to_string(),
-                    install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                };
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.worker_version),
+                    Some(exe_dl.sha256),
+                );
             }
             let backup_dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
@@ -2320,6 +2353,8 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_srv = Arc::clone(&cancelled);
 
+        let first_archive = good_archive.clone();
+        let first_sha = sha.clone();
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0u8; 2048];
@@ -2328,12 +2363,12 @@ mod tests {
                 cancelled_srv.store(true, Ordering::Release);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Version: 0.1.200\r\nConnection: close\r\n\r\n",
-                    good_archive.len(),
-                    sha,
-                    good_archive.len(),
+                    first_archive.len(),
+                    first_sha,
+                    first_archive.len(),
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.write_all(&good_archive).await;
+                let _ = sock.write_all(&first_archive).await;
             }
         });
 
@@ -2356,6 +2391,47 @@ mod tests {
         assert!(!outcome.updated);
         assert_eq!(outcome.reason, "session_revoked");
         assert!(!dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR).exists());
+
+        for (os, arch) in [("mac", "arm64"), ("linux", "x64"), ("win", "x64")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = good_archive.clone();
+            let payload_sha = sha.clone();
+            let target_cancelled = Arc::new(AtomicBool::new(false));
+            let target_cancelled_srv = Arc::clone(&target_cancelled);
+
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    target_cancelled_srv.store(true, Ordering::Release);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Version: 0.1.200\r\nConnection: close\r\n\r\n",
+                        payload.len(),
+                        payload_sha,
+                        payload.len(),
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&payload).await;
+                }
+            });
+
+            let mut target_cred = cred.clone();
+            target_cred.server_url = format!("http://{addr}");
+            let is_target_cancelled = || target_cancelled.load(Ordering::Acquire);
+            let target_outcome = install_or_refresh_platform_worker_cancellable_for_target(
+                &dir,
+                &target_cred,
+                None,
+                os,
+                arch,
+                &is_target_cancelled,
+            )
+            .await;
+            assert!(!target_outcome.updated, "{os}/{arch} should not update");
+            assert_eq!(target_outcome.reason, "session_revoked", "{os}/{arch} failed");
+            assert!(!dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR).exists());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
