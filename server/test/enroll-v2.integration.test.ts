@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_PROFILES } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_PROFILES, normalizeControlledNodeAbiProfile } from '../../shared/controlled-node-abi.js';
 /**
  * Controlled-node v2 enrollment + download ticket — real PostgreSQL
  * (testcontainers via integration-global). Covers the integrated repair:
@@ -3631,6 +3631,181 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
     );
     expect(macUpgrade.status).toBe(200);
     expect(Buffer.from(await macUpgrade.arrayBuffer())).toEqual(EDGE_MAC_UNIVERSAL);
+  });
+
+  it('binds selected ABI on stable remote_link conflict reuse across modern->edge-only, edge-only->modern, simultaneous, and grouped rollout orders', async () => {
+    const restoreModernLinux = async () => {
+      await writeFile(join(exeDir, 'imcodes-node-linux'), FAKE_BINARY);
+      await writeManifest('imcodes-node-linux', 'linux', 'x64', FAKE_BINARY);
+    };
+    const removeModernLinux = async () => {
+      await rm(join(exeDir, 'imcodes-node-linux'), { force: true });
+      await rm(join(exeDir, 'imcodes-node-linux.manifest.json'), { force: true });
+    };
+    const mintRemote = async (
+      app: ReturnType<typeof buildApp>,
+      userId: string,
+      auth: Awaited<ReturnType<typeof owner>>,
+      abiProfile?: string,
+      teamId?: string,
+    ) => {
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, auth),
+        body: JSON.stringify({
+          version: 2,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(abiProfile ? { abiProfile } : {}),
+          ...(teamId ? { teamId } : {}),
+        }),
+      });
+      expect(res.status).toBe(200);
+      return res.json() as Promise<{ ticketId: string; ticket: string; abiProfile?: string; filename: string; sha256: string }>;
+    };
+    const downloadAndRedeem = async (
+      app: ReturnType<typeof buildApp>,
+      ticket: string,
+      abiProfile?: string,
+    ) => {
+      const qs = abiProfile ? `?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${abiProfile}` : '';
+      const dl = await app.request(`/api/enroll/v2/download${qs}`, {
+        headers: { authorization: `Bearer ${ticket}` },
+      });
+      expect(dl.status).toBe(200);
+      const bytes = Buffer.from(await dl.arrayBuffer());
+      const blob = decodeEnrollmentTrailer(bytes)!;
+      const redeemProfile = abiProfile ?? CONTROLLED_NODE_ABI_MODERN;
+      expect(normalizeControlledNodeAbiProfile(blob.abiProfile)).toBe(redeemProfile);
+      expect('abiProfile' in blob).toBe(redeemProfile !== CONTROLLED_NODE_ABI_MODERN);
+      const token = hex(32);
+      const redeem = await app.request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: 2,
+          installId: `inst-${hex(8)}`,
+          nodeTokenHash: sha256(token),
+          hostname: `host-${redeemProfile}`,
+          os: 'linux',
+          arch: 'x64',
+          enrollToken: blob.enrollToken,
+          ...(abiProfile ? { abiProfile } : {}),
+        }),
+      });
+      expect(redeem.status).toBe(200);
+      const body = await redeem.json() as { serverId: string; abiProfile?: string };
+      expect(normalizeControlledNodeAbiProfile(body.abiProfile)).toBe(redeemProfile);
+      expect('abiProfile' in body).toBe(redeemProfile !== CONTROLLED_NODE_ABI_MODERN);
+      expect(await db.queryOne('SELECT abi_profile FROM servers WHERE id = $1', [body.serverId])).toEqual({
+        abi_profile: redeemProfile,
+      });
+      return { bytes, body };
+    };
+
+    // Case 1: existing modern stable remote_link -> modern temporarily unavailable, only edge built -> mint edge -> consumes edge & preserves modern.
+    const u1 = `u_${hex(4)}`;
+    await createUser(db, u1);
+    const a1 = await owner(u1);
+    let app = buildApp();
+    const u1Modern = await mintRemote(app, u1, a1);
+    expect(u1Modern.filename).toBe('imcodes-node-linux');
+
+    await writeEdgeReleases();
+    await removeModernLinux();
+    artifactCatalog = createArtifactCatalog();
+    app = buildApp();
+
+    const u1Edge = await mintRemote(app, u1, a1, CONTROLLED_NODE_ABI_EDGE);
+    expect(u1Edge.ticketId).toBe(u1Modern.ticketId);
+    expect(u1Edge.ticket).toBe(u1Modern.ticket);
+    expect(u1Edge.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(u1Edge.filename).toBe('imcodes-edge-linux');
+    expect(u1Edge.sha256).toBe(sha256(EDGE_LINUX_X64));
+
+    const u1Row = await db.queryOne<{ abi_profile: string; abi_variants: Record<string, string> }>(
+      'SELECT abi_profile, abi_variants FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [u1Modern.ticketId],
+    );
+    expect(u1Row?.abi_profile).toBe(CONTROLLED_NODE_ABI_MODERN);
+    expect(u1Row?.abi_variants[CONTROLLED_NODE_ABI_EDGE]).toBe(sha256(EDGE_LINUX_X64));
+
+    const u1EdgeConsume = await downloadAndRedeem(app, u1Edge.ticket, CONTROLLED_NODE_ABI_EDGE);
+    expect(u1EdgeConsume.bytes.subarray(0, EDGE_LINUX_X64.length)).toEqual(EDGE_LINUX_X64);
+    expect((await app.request(`/api/enroll/v2/download?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_GLIBC217}`, {
+      headers: { authorization: `Bearer ${u1Edge.ticket}` },
+    })).status).toBe(409);
+
+    await restoreModernLinux();
+    artifactCatalog = createArtifactCatalog();
+    app = buildApp();
+    const u1ModernConsume = await downloadAndRedeem(app, u1Modern.ticket);
+    expect(u1ModernConsume.bytes.subarray(0, FAKE_BINARY.length)).toEqual(FAKE_BINARY);
+
+    // Case 2: edge-only remote_link created first -> modern later published -> default/modern rejected until minted -> mint modern keeps edge primary & binds modern variant.
+    const u2 = `u_${hex(4)}`;
+    await createUser(db, u2);
+    const a2 = await owner(u2);
+    await removeModernLinux();
+    artifactCatalog = createArtifactCatalog();
+    app = buildApp();
+
+    const u2Edge = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_EDGE);
+    expect(u2Edge.abiProfile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(u2Edge.filename).toBe('imcodes-edge-linux');
+
+    await restoreModernLinux();
+    artifactCatalog = createArtifactCatalog();
+    app = buildApp();
+
+    // Before minting modern, edge-only stable link still rejects modern.
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${u2Edge.ticket}` },
+    })).status).toBe(409);
+
+    const u2Modern = await mintRemote(app, u2, a2);
+    expect(u2Modern.ticketId).toBe(u2Edge.ticketId);
+    expect(u2Modern.ticket).toBe(u2Edge.ticket);
+    expect('abiProfile' in u2Modern).toBe(false);
+    expect(u2Modern.filename).toBe('imcodes-node-linux');
+    expect(u2Modern.sha256).toBe(sha256(FAKE_BINARY));
+
+    const u2Row = await db.queryOne<{ abi_profile: string; abi_variants: Record<string, string> }>(
+      'SELECT abi_profile, abi_variants FROM controlled_node_enrollments_v2 WHERE id = $1',
+      [u2Edge.ticketId],
+    );
+    expect(u2Row?.abi_profile).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(u2Row?.abi_variants[CONTROLLED_NODE_ABI_MODERN]).toBe(sha256(FAKE_BINARY));
+
+    const u2ModernConsume = await downloadAndRedeem(app, u2Modern.ticket);
+    expect(u2ModernConsume.bytes.subarray(0, FAKE_BINARY.length)).toEqual(FAKE_BINARY);
+    const u2EdgeStillWorks = await downloadAndRedeem(app, u2Edge.ticket, CONTROLLED_NODE_ABI_EDGE);
+    expect(u2EdgeStillWorks.bytes.subarray(0, EDGE_LINUX_X64.length)).toEqual(EDGE_LINUX_X64);
+
+    // Case 3: simultaneous availability + grouped stable remote_link reuse.
+    const teamId = `team_edge_${hex(4)}`;
+    const now = Date.now();
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [teamId, 'Edge Group', u2, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+      [teamId, u2, now],
+    );
+    const gModern = await mintRemote(app, u2, a2, undefined, teamId);
+    const gEdge = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_EDGE, teamId);
+    const gModernAgain = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_MODERN, teamId);
+    expect(gEdge.ticketId).toBe(gModern.ticketId);
+    expect(gEdge.ticket).toBe(gModern.ticket);
+    expect(gModernAgain.ticketId).toBe(gModern.ticketId);
+    expect(gModernAgain.ticket).toBe(gModern.ticket);
+    await downloadAndRedeem(app, gEdge.ticket, CONTROLLED_NODE_ABI_EDGE);
+    await downloadAndRedeem(app, gModernAgain.ticket);
+    expect((await app.request(`/api/enroll/v2/download?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_GLIBC217}`, {
+      headers: { authorization: `Bearer ${gEdge.ticket}` },
+    })).status).toBe(409);
   });
 });
 

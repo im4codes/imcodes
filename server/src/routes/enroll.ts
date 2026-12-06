@@ -1,5 +1,5 @@
 import {
-  CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, normalizeControlledNodeAbiProfile,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, normalizeControlledNodeAbiProfile,
   isControlledNodeAbiTarget, enrollmentAbiDigest, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
 import { activeUserExistsSql } from '../security/user-status.js';
@@ -398,26 +398,30 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   // old servers' conflict target). Its explicitly requested ABI is a verified
   // variant, not a new permission, fake arch or replacement of its old URL.
   const isRemoteLink = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK;
-  let ticketProfile: ControlledNodeAbiProfile = isRemoteLink && abiProfile === CONTROLLED_NODE_ABI_GLIBC217
-    ? CONTROLLED_NODE_ABI_MODERN
-    : abiProfile;
+  let ticketProfile: ControlledNodeAbiProfile = abiProfile;
   let v = await artifactCatalog.ensureVerified(dir, os, arch, ticketProfile);
+  if (!v.ok) {
+    return c.json(
+      abiProfile === CONTROLLED_NODE_ABI_MODERN
+        ? { error: 'executable_not_built', os, arch }
+        : { error: 'executable_not_built', os, arch, abiProfile },
+      503,
+    );
+  }
+  const requestedDescriptor = v.descriptor;
   const abiVariants: Partial<Record<ControlledNodeAbiProfile, string>> = {};
-  let requestedDescriptor = v.ok ? v.descriptor : null;
-  if (isRemoteLink && abiProfile === CONTROLLED_NODE_ABI_EDGE) {
-    if (!v.ok) return c.json({ error: 'executable_not_built', os, arch, abiProfile }, 503);
-    requestedDescriptor = v.descriptor;
-    if (!(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
+  if (isRemoteLink) {
+    // Always record the selected ABI digest on stable remote links so conflict
+    // reuse works in any artifact release order without overwriting primary abi_profile.
+    abiVariants[abiProfile] = requestedDescriptor.sha256;
+    if (abiProfile !== CONTROLLED_NODE_ABI_MODERN && !(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
       const modernCandidate = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_MODERN);
       if (modernCandidate.ok) {
         ticketProfile = CONTROLLED_NODE_ABI_MODERN;
-        abiVariants[CONTROLLED_NODE_ABI_EDGE] = v.descriptor.sha256;
         v = modernCandidate;
       }
     }
   }
-  if (!v.ok) return c.json({ error: 'executable_not_built', os, arch }, 503);
-  if (!requestedDescriptor) requestedDescriptor = v.descriptor;
   // Persist the descriptor so /v2/availability and downstream tooling can
   // read it without re-hashing. Best-effort; not on the critical mint path.
   await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
@@ -431,9 +435,6 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     const legacy = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_GLIBC217);
     if (legacy.ok) {
       abiVariants[CONTROLLED_NODE_ABI_GLIBC217] = legacy.descriptor.sha256;
-      if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217) requestedDescriptor = legacy.descriptor;
-    } else if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217) {
-      return c.json({ error: 'executable_not_built', os, arch, abiProfile }, 503);
     }
   }
   const serverUrl = delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
