@@ -12,9 +12,7 @@ import { TASK_PAIR_RESUME_REASON, type TaskPairWakeBinding } from '../../../shar
  */
 import { CHAT_MESSAGE_ORIGINS } from '../../../shared/chat-message-origin.js';
 import { randomUUID } from 'node:crypto';
-import { getSession, listSessions } from '../../store/session-store.js';
-import { isCliControlExternalTurnBypassable } from '../cli-control-state.js';
-import { readSenderParticipantTurn } from '../sender-participant-turn.js';
+import { getSession } from '../../store/session-store.js';
 import { timelineEmitter } from '../timeline-emitter.js';
 import { getTransportRuntime } from '../../agent/session-manager.js';
 import { dispatchSessionMessage, type SessionDispatchActorOption } from '../session-dispatch.js';
@@ -165,32 +163,7 @@ function resolveTaskPairDeliveryAuthority(
   now: number,
 ): SessionDispatchActorOption | undefined {
   const liveTree = readActiveTreeAuthorityForSession(target);
-  const rawResolved = getTaskPairStore().getPrivateAuthorityForDelivery(target, taskId, bindings, authorityBindings);
-  const liveTreeHasHumanParticipant = Boolean(
-    liveTree
-    && (
-      (liveTree.kind === 'participant' && liveTree.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER && liveTree.hasHumanParticipant !== false)
-      || (liveTree.kind === 'mixed' && !liveTree.pureExternalCli && liveTree.hasHumanParticipant !== false)
-    ),
-  );
-  // Stored non-human external-CLI restrictions recorded during a transient lockout
-  // recover cleanly once CLI control / unshared-host bypass is active and zero real humans are active.
-  const canBypassStoredExternalCli = Boolean(
-    rawResolved?.kind === 'participant'
-    && rawResolved.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
-    && !liveTreeHasHumanParticipant
-    && isCliControlExternalTurnBypassable(
-      {
-        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-        authority: rawResolved.authority,
-        hasHumanParticipant: false,
-      },
-      listSessions(),
-      readSenderParticipantTurn,
-      { now },
-    ),
-  );
-  const resolved = canBypassStoredExternalCli ? undefined : rawResolved;
+  const resolved = getTaskPairStore().getPrivateAuthorityForDelivery(target, taskId, bindings, authorityBindings);
   const blockLiveTreeAsParticipant = Boolean(
     liveTree
     && (

@@ -1029,9 +1029,26 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         authority: null,
       });
 
-      // 5. Stored IMCODES_EXTERNAL_CLI_SENDER authority recovers during task-pair delivery once CLI control / unshared host bypass is active
-      //    and zero real human collaborators are present, while real-human stored locks remain monotonically immutable.
+      // 5. Stored IMCODES_EXTERNAL_CLI_SENDER authority preserves external-CLI provenance across delivery & queuing
+      //    (never stripped to owner), recovers dynamically via live CLI-control verification when active, and
+      //    immediately fails closed if CLI control is revoked/expired/unconfirmed or a real human joins while queued or running.
+      const {
+        CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
+        isCliControlExternalTurnBypassable,
+        verifyCliControlExternalTurnBypassable,
+      } = await import('../../../src/daemon/cli-control-state.js');
+      const { bindSdkTurnOriginsAuthority } = await import('../../../src/daemon/shared-machine-authority-context.js');
+      const { readSenderParticipantTurn } = await import('../../../src/daemon/sender-participant-turn.js');
+      const { listSessions } = await import('../../../src/store/session-store.js');
+
       clearProcessSharedMachineAuthoritiesForTests();
+      const procExec = 'deck_sub_proc_ext_rec';
+      mocks.sessions.set(procExec, sessionRecord(procExec, 'w1', {
+        parentSession: BRAIN,
+        runtimeType: 'process',
+        agentType: 'claude-code',
+        state: 'idle',
+      }));
       restartedStore.savePair(PROJECT, {
         taskId: 'tsk_ext_recover',
         title: 'External CLI delivery recovery',
@@ -1049,41 +1066,107 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         createdAt: 48,
         updatedAt: 48,
       });
+      restartedStore.savePair(PROJECT, {
+        taskId: 'tsk_ext_proc_recover',
+        title: 'External CLI process delivery recovery',
+        brain: BRAIN,
+        executor: procExec,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 49,
+        updatedAt: 49,
+      });
       restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_recover', {
         kind: 'participant',
         actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
         authority: null,
       });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_proc_recover', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
 
-      // Disabled on shared host -> remains restricted as external CLI participant
-      resetDaemonCliControlState();
+      // Even while CLI control is active at dispatch time, delivery keeps sharedActor=IMCODES_EXTERNAL_CLI_SENDER & queue semantics
+      setDaemonCliControlEnabled(true, { sharedHost: true });
       capturedSends.length = 0;
-      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Disabled fail-closed', 'ext-dis');
+      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Queued while CLI control active', 'ext-queued');
+      expect(capturedSends[0]?.mode).toBe('send');
+      expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
       expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
         actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
         effectiveActorRole: 'participant',
       });
 
-      // Active CLI control (or unshared host) with no real human collaborators -> recovers clean delivery (no participant stamp)
-      setDaemonCliControlEnabled(true, { sharedHost: true });
-      capturedSends.length = 0;
-      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Recovered under CLI control', 'ext-rec');
-      expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
+      // Simulated queued message drains onto EXEC AFTER CLI control was revoked -> preserved provenance forces fail-closed!
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      bindSdkTurnOriginsAuthority(EXEC, [capturedSends[0]!.metadata]);
+      const execTurn = readSenderParticipantTurn(EXEC);
+      expect(execTurn).toMatchObject({ actorUserId: IMCODES_EXTERNAL_CLI_SENDER, pureExternalCli: true });
+      expect(isCliControlExternalTurnBypassable(execTurn, listSessions(), readSenderParticipantTurn)).toBe(false);
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(EXEC),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: false, sharedHost: true }) },
+      )).toBe(false);
 
-      // Active real human collaborator elsewhere on host -> blocks bypass on tsk_ext_recover again
+      // Process session delivery binds IMCODES_EXTERNAL_CLI_SENDER provenance cleanly: allowed when CLI control active,
+      // then fails closed immediately on revocation, lease expiry (stale), unconfirmed, or real human join mid-turn,
+      // and recovers cleanly once CLI control is re-confirmed with zero humans.
+      clearProcessSharedMachineAuthoritiesForTests();
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      await sendTaskPairMessage(procExec, 'tsk_ext_proc_recover', 'nudge', 'Run under active CLI control', 'ext-proc');
+      expect(readSenderParticipantTurn(procExec)).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        pureExternalCli: true,
+      });
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(procExec),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
+      )).toBe(true);
+
+      // Mid-turn revocation / expiry / unconfirmed -> immediate fail-closed
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(procExec),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: false, sharedHost: true }) },
+      )).toBe(false);
+      setDaemonCliControlEnabled(true, { sharedHost: true, now: 1_000 });
+      expect(isCliControlExternalTurnBypassable(
+        readSenderParticipantTurn(procExec),
+        listSessions(),
+        readSenderParticipantTurn,
+        { now: 1_000 + CLI_CONTROL_POSITIVE_CACHE_TTL_MS + 1 },
+      )).toBe(false);
+      await refreshDaemonCliControlState({ loadCreds: async () => null });
+      expect(isCliControlExternalTurnBypassable(readSenderParticipantTurn(procExec), listSessions(), readSenderParticipantTurn)).toBe(false);
+
+      // Active real human collaborator elsewhere on host -> blocks bypass even with CLI control enabled
+      setDaemonCliControlEnabled(true, { sharedHost: false });
       bindTreeTurnAuthority('deck_other_target', {
         kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
         actorUserId: 'human-other-host',
         authority: 'sma.other.1',
       });
-      capturedSends.length = 0;
-      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Blocked by active human', 'ext-hum');
-      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
-        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
-        effectiveActorRole: 'participant',
-      });
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(procExec),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: true, sharedHost: false }) },
+      )).toBe(false);
 
-      // Real-human stored lock stays immutable even when cliControlEnabled=true & sharedHost=false with zero live human turns!
+      // Real-human stored lock stays monotonically immutable even when cliControlEnabled=true & sharedHost=false with zero live human turns!
       clearProcessSharedMachineAuthoritiesForTests();
       setDaemonCliControlEnabled(true, { sharedHost: false });
       capturedSends.length = 0;
@@ -1092,6 +1175,13 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         actorUserId: 'human-persisted-1',
         effectiveActorRole: 'participant',
       });
+      bindSdkTurnOriginsAuthority(EXEC, [capturedSends[0]!.metadata]);
+      expect(await verifyCliControlExternalTurnBypassable(
+        () => readSenderParticipantTurn(EXEC),
+        listSessions,
+        readSenderParticipantTurn,
+        { verifyCliControl: async () => ({ enabled: true, sharedHost: false }) },
+      )).toBe(false);
     } finally {
       resetDaemonCliControlState();
     }
