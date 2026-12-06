@@ -4581,6 +4581,9 @@
             "minimum": 0,
             "maximum": 9007199254740991
           },
+          "diagnostic": {
+            "type": "string"
+          },
           "error": {
             "type": "string"
           }
@@ -4974,6 +4977,9 @@
               "durationMs"
             ],
             "additionalProperties": false
+          },
+          "diagnostic": {
+            "type": "string"
           }
         },
         "required": [
