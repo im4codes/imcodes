@@ -4006,6 +4006,22 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(container.querySelector('[data-testid="controlled-node-edit-remark-srv-remark-1"]') as HTMLButtonElement);
     fireEvent.click(container.querySelector('.controlled-nodes-remark-clear') as HTMLButtonElement);
     await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('srv-remark-1', null));
+
+    // IME composition keys (isComposing / keyCode 229) must not submit or dismiss inline remark or rename editors.
+    updateMachineRemark.mockClear();
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-edit-remark-srv-remark-1"]') as HTMLButtonElement);
+    const imeRemarkInput = container.querySelector('.controlled-nodes-remark-input') as HTMLInputElement;
+    fireEvent.input(imeRemarkInput, { target: { value: '输入法测试' } });
+    fireEvent.keyDown(imeRemarkInput, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(imeRemarkInput, { key: 'Enter', keyCode: 229 });
+    fireEvent.keyDown(imeRemarkInput, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(imeRemarkInput, { key: 'Escape', keyCode: 229 });
+    expect(updateMachineRemark).not.toHaveBeenCalled();
+    expect(container.querySelector('.controlled-nodes-remark-input')).not.toBeNull();
+    fireEvent.keyDown(imeRemarkInput, { key: 'Enter' });
+    await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('srv-remark-1', '输入法测试'));
+
     unmount();
   });
 });

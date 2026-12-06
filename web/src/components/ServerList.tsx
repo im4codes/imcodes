@@ -7,6 +7,7 @@ import {
   normalizeServerRemarkInput,
   SERVER_REMARK_MAX_CHARS,
 } from '@shared/server-remark.js';
+import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 
 export interface ServerCliControlViewState {
   availableTeams?: CliControlTeamOption[];
@@ -160,6 +161,7 @@ export function ServerList({
                         setRemarkError(null);
                       }}
                       onKeyDown={(e) => {
+                        if (isImeComposingKeyEvent(e)) return;
                         if (e.key === 'Enter') { e.preventDefault(); void submitRemark(s); }
                         if (e.key === 'Escape') cancelEditRemark();
                       }}

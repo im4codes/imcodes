@@ -5,6 +5,7 @@ import {
   normalizeServerRemarkInput,
   SERVER_REMARK_MAX_CHARS,
 } from '@shared/server-remark.js';
+import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 
 interface Props {
   x: number;
@@ -205,7 +206,11 @@ export function RenameServerDialog({ serverName, onConfirm, onCancel }: RenameSe
         aria-labelledby="rename-server-title"
         onSubmit={(e) => { e.preventDefault(); void save(); }}
         onKeyDown={(e) => {
-          if (e.key !== 'Escape' || e.isComposing) return;
+          if (isImeComposingKeyEvent(e)) {
+            if (e.key === 'Enter') e.preventDefault();
+            return;
+          }
+          if (e.key !== 'Escape') return;
           e.stopPropagation();
           cancel();
         }}
@@ -294,7 +299,11 @@ export function EditServerRemarkDialog({
           if (normalized.ok && canSave) void submitValue(normalized.remark);
         }}
         onKeyDown={(e) => {
-          if (e.key !== 'Escape' || e.isComposing) return;
+          if (isImeComposingKeyEvent(e)) {
+            if (e.key === 'Enter') e.preventDefault();
+            return;
+          }
+          if (e.key !== 'Escape') return;
           e.stopPropagation();
           cancel();
         }}

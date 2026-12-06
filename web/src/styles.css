@@ -21663,6 +21663,28 @@ button.quick-agent-delegation-preset.active {
 .capability-binding-row .capability-muted {
   margin: 0;
 }
+.capability-machine-target-row {
+  justify-content: flex-start;
+  gap: 8px;
+}
+.capability-machine-target-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  gap: 1px;
+}
+.capability-machine-target-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.capability-machine-target-remark {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
 
 .shared-context-capability-panel .capability-inventory-toolbar {
   grid-template-columns: minmax(0, 1fr);

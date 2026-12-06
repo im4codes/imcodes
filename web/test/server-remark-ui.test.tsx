@@ -110,6 +110,8 @@ import { MobileRemoteDesktopMenuList } from '../src/components/MobileRemoteDeskt
 import { ControlledNodeMachineMenu } from '../src/components/ControlledNodeMachineMenu.js';
 import { AtPicker } from '../src/components/AtPicker.js';
 import { QuickInputPanel } from '../src/components/QuickInputPanel.js';
+import { MachineSelect, MachineTargets } from '../src/components/MachinePicker.js';
+import { useDaemonMachines } from '../src/hooks/useDaemonMachines.js';
 import { projectUnifiedServerList } from '../src/unified-server-projection.js';
 import { buildPinnedMachineEntries } from '../src/util/machine-targets.js';
 import { filterMachines } from '../src/hooks/useMachines.js';
@@ -172,6 +174,8 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
     expect(css).toContain('.target-machine-row-remark {');
     expect(css).toContain('.controlled-node-quick-remark {');
     expect(css).toContain('.qp-machine-remark {');
+    expect(css).toContain('.capability-machine-target-remark {');
+    expect(css).toContain('.capability-machine-target-name {');
     expect(wallCss).toContain('.remote-desktop-wall-picker-main {');
   });
 
@@ -210,6 +214,21 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
     fireEvent.click(container.querySelector('[data-testid="edit-server-remark-srv-1"]')!);
     fireEvent.click(container.querySelector('[data-testid="clear-server-remark-srv-1"]')!);
     await waitFor(() => expect(onUpdateRemark).toHaveBeenCalledWith(servers[0], null));
+
+    // IME composition keys (isComposing / keyCode 229) must not submit or dismiss inline remark editor.
+    onUpdateRemark.mockClear();
+    fireEvent.click(container.querySelector('[data-testid="edit-server-remark-srv-1"]')!);
+    const imeInput = container.querySelector('.dashboard-server-remark-input') as HTMLInputElement;
+    fireEvent.input(imeInput, { target: { value: '中文输入' } });
+    fireEvent.keyDown(imeInput, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(imeInput, { key: 'Enter', keyCode: 229 });
+    fireEvent.keyDown(imeInput, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(imeInput, { key: 'Escape', keyCode: 229 });
+    expect(onUpdateRemark).not.toHaveBeenCalled();
+    expect(container.querySelector('.dashboard-server-remark-input')).not.toBeNull();
+    // Deliberate non-composing Enter saves.
+    fireEvent.keyDown(imeInput, { key: 'Enter' });
+    await waitFor(() => expect(onUpdateRemark).toHaveBeenCalledWith(servers[0], '中文输入'));
   });
 
   it('supports owner Edit remark action in ServerContextMenu and EditServerRemarkDialog', async () => {
@@ -263,6 +282,22 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
 
     fireEvent.click(dialogView.container.querySelector('[data-testid="edit-server-remark-clear"]')!);
     await waitFor(() => expect(onConfirm).toHaveBeenCalledWith(null));
+
+    // Dialog ignores IME Escape without cancelling.
+    const onCancel = vi.fn();
+    const imeDialog = render(
+      <EditServerRemarkDialog
+        serverName="Alpha"
+        initialRemark="old"
+        onConfirm={vi.fn(async () => {})}
+        onCancel={onCancel}
+      />,
+    );
+    const imeForm = imeDialog.container.querySelector('form')!;
+    fireEvent.keyDown(imeForm, { key: 'Escape', keyCode: 229 });
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(imeForm, { key: 'Escape' });
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
   it('projects remarks through ServerIconBar, MobileServerMenuItem, MobileRemoteDesktopMenuList, and ControlledNodeMachineMenu', () => {
@@ -409,5 +444,44 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
       const srcSub = document.body.querySelector('.qp-verification-source-list .qp-machine-remark') as HTMLElement | null;
       expect(srcSub?.textContent).toBe('训练主力机不要重启');
     });
+  });
+
+  it('renders single-line remarks in MachineSelect / MachineTargets and carries remark in useDaemonMachines', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        servers: [
+          { id: 'daemon-1', name: 'Core Build', remark: '核心编译节点', status: 'online', lastHeartbeatAt: Date.now() },
+          { id: 'daemon-2', name: 'Backup Node', remark: '容灾备份机', status: 'offline', lastHeartbeatAt: 1 },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+
+    function Harness() {
+      const { machines } = useDaemonMachines();
+      return (
+        <div>
+          <MachineSelect machines={machines} value={machines[0]?.id} onChange={vi.fn()} label="Machine" />
+          <MachineTargets machines={machines} targets={new Set(['daemon-1'])} onToggle={vi.fn()} legend="Targets" />
+        </div>
+      );
+    }
+
+    try {
+      const view = render(<Harness />);
+      await waitFor(() => {
+        const options = Array.from(view.container.querySelectorAll('option'));
+        expect(options).toHaveLength(2);
+        expect(options[0]!.textContent).toBe('Core Build — 核心编译节点');
+        expect(options[1]!.textContent).toBe('sharedContext.management.agentSkills.machineOffline:Backup Node — 容灾备份机');
+        expect(options[1]!.getAttribute('title')).toBe('Backup Node — 容灾备份机');
+
+        const targetSubs = Array.from(view.container.querySelectorAll('.capability-machine-target-remark')) as HTMLElement[];
+        expect(targetSubs.map((el) => el.textContent)).toEqual(['核心编译节点', '容灾备份机']);
+        expect(targetSubs[0]!.classList.contains('server-remark-subtitle')).toBe(true);
+        expect(targetSubs[0]!.getAttribute('title')).toBe('核心编译节点');
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

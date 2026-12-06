@@ -61,6 +61,7 @@ import {
   normalizeServerRemarkInput,
   SERVER_REMARK_MAX_CHARS,
 } from '@shared/server-remark.js';
+import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import {
   type ConfiguringTrackingMap,
   beginConfiguringRequest,
@@ -1807,6 +1808,7 @@ export function ControlledNodesPanel({
                         aria-label={t('controlled_nodes.rename_label')}
                         onInput={(e) => setRenameValue((e.target as HTMLInputElement).value)}
                         onKeyDown={(e) => {
+                          if (isImeComposingKeyEvent(e)) return;
                           if (e.key === 'Enter') { e.preventDefault(); void onRename(m.serverId); }
                           if (e.key === 'Escape') cancelRename();
                         }}
@@ -1852,6 +1854,7 @@ export function ControlledNodesPanel({
                           setRemarkError(null);
                         }}
                         onKeyDown={(e) => {
+                          if (isImeComposingKeyEvent(e)) return;
                           if (e.key === 'Enter') { e.preventDefault(); void onSaveRemark(m.serverId); }
                           if (e.key === 'Escape') cancelEditRemark();
                         }}
