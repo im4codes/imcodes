@@ -111,7 +111,14 @@ type PreviewTarget =
 
 type MenuTarget =
   | { kind: 'folder'; id: string }
-  | { kind: 'doc'; id: string };
+  | { kind: 'doc'; id: string }
+  | { kind: 'shared-folder'; id: string }
+  | { kind: 'shared-doc'; id: string };
+
+type MovingTarget =
+  | { kind: 'doc'; id: string }
+  | { kind: 'shared-doc'; id: string }
+  | { kind: 'shared-folder'; id: string };
 
 type ContextMenuTarget =
   | { kind: 'doc'; doc: CloudDocItem }
@@ -702,11 +709,11 @@ export function CloudDocsPanel({
   const [newFolderMode, setNewFolderMode] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
   const [renamingTarget, setRenamingTarget] = useState<
-    | { kind: 'folder'; id: string; value: string }
-    | { kind: 'doc'; id: string; value: string; aiSummary: string; initialAiSummary: string }
+    | { kind: 'folder'; id: string; value: string; shared?: boolean }
+    | { kind: 'doc'; id: string; value: string; aiSummary: string; initialAiSummary: string; shared?: boolean }
     | null
   >(null);
-  const [movingDocId, setMovingDocId] = useState<string | null>(null);
+  const [movingTarget, setMovingTarget] = useState<MovingTarget | null>(null);
   const [movingFolderTargetId, setMovingFolderTargetId] = useState<string>('');
   const [confirmDelete, setConfirmDelete] = useState<
     | { kind: 'folder'; id: string; name: string }
@@ -1040,7 +1047,7 @@ export function CloudDocsPanel({
     setContextMenu(null);
     setOpenMenu(null);
     setRenamingTarget(null);
-    setMovingDocId(null);
+    setMovingTarget(null);
     setConfirmDelete(null);
     setRecentBlockedNotice(null);
     setSummaryNotice(null);
@@ -1344,17 +1351,66 @@ export function CloudDocsPanel({
     return sortDocsList(base.filter((d) => matchesTypeFilter(d.name)));
   }, [sharedDocs, sharedCurrentFolderId, sharedFolderMap, normalizedSearch, matchesTypeFilter, sortDocsList]);
 
+  const activeSharedFolder = useMemo(
+    () => (sharedCurrentFolderId ? sharedFolderMap.get(sharedCurrentFolderId) ?? null : null),
+    [sharedCurrentFolderId, sharedFolderMap],
+  );
+  const canEditActiveSharedFolder = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+
+  const editableSharedFolders = useMemo(
+    () => sharedFolders.filter((folder) => folder.role === 'editor'),
+    [sharedFolders],
+  );
+
+  const isSharedFolderDescendant = useCallback(
+    (candidateParentId: string, folderId: string): boolean => {
+      let curId: string | null = candidateParentId;
+      const visited = new Set<string>();
+      while (curId && !visited.has(curId)) {
+        if (curId === folderId) return true;
+        visited.add(curId);
+        curId = sharedFolderMap.get(curId)?.parentId ?? null;
+      }
+      return false;
+    },
+    [sharedFolderMap],
+  );
+
+  const getMovableSharedFolderTargets = useCallback(
+    (folder: SharedCloudFolderItem): SharedCloudFolderItem[] => editableSharedFolders.filter(
+      (candidate) => candidate.userId === folder.userId && !isSharedFolderDescendant(candidate.id, folder.id),
+    ),
+    [editableSharedFolders, isSharedFolderDescendant],
+  );
+
+  const buildSharedFolderDocItem = useCallback(
+    (doc: CloudDocItem, parentFolder: SharedCloudFolderItem): SharedCloudDocItem => ({
+      ...doc,
+      role: 'editor',
+      allowDownload: parentFolder.allowDownload,
+      ownerName: parentFolder.ownerName,
+      ownerUsername: parentFolder.ownerUsername,
+      sharedVia: 'folder',
+      sharedTeamName: parentFolder.sharedTeamName,
+      folderName: parentFolder.name,
+    }),
+    [],
+  );
+
   const handleCreateFolder = async (e: Event) => {
     e.preventDefault();
     const trimmed = newFolderName.trim();
     if (!trimmed || busy) return;
+    const inSharedEditor = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+    if (activeTab === 'shared' && !inSharedEditor) return;
+    const parentId = inSharedEditor ? sharedCurrentFolderId : currentFolderId;
     const targetAccountUserId = effectiveActiveAccountRef.current;
     const viewGen = accountViewGenRef.current;
     setBusy(true);
     setError(null);
     try {
       await createCloudDocFolderApi(
-        { name: trimmed, parentId: currentFolderId },
+        { name: trimmed, parentId },
         ...accountScopeArgs(targetAccountUserId),
       );
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
@@ -1371,6 +1427,8 @@ export function CloudDocsPanel({
 
   const handleCreateBlankInstant = async (type: CloudDocBlankType) => {
     if (busy) return;
+    const inSharedEditor = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+    if (activeTab === 'shared' && !inSharedEditor) return;
     const targetAccountUserId = effectiveActiveAccountRef.current;
     const viewGen = accountViewGenRef.current;
     const scope = { viewGen, accountUserId: targetAccountUserId };
@@ -1378,7 +1436,11 @@ export function CloudDocsPanel({
     setError(null);
     setOpenMenu(null);
     setNewFolderMode(false);
-    const targetFolderId = activeTab === 'my_docs' ? currentFolderId : null;
+    const targetFolderId = inSharedEditor
+      ? sharedCurrentFolderId
+      : activeTab === 'my_docs'
+        ? currentFolderId
+        : null;
     const baseTitle = type === 'md'
       ? t('cloud_docs.untitled_name.md', 'Untitled Markdown')
       : type === 'xlsx'
@@ -1405,7 +1467,8 @@ export function CloudDocsPanel({
         if (!isCurrentAccountView(viewGen, targetAccountUserId) || hydrated === null) return;
         currentDocs = hydrated;
       }
-      const uniqueName = buildUniqueAutoDocName(type, currentDocs, targetFolderId, baseTitle);
+      const existingList = inSharedEditor ? sharedDocs : currentDocs;
+      const uniqueName = buildUniqueAutoDocName(type, existingList, targetFolderId, baseTitle);
       const res = await createBlankCloudDocApi({
         type,
         name: uniqueName,
@@ -1416,8 +1479,15 @@ export function CloudDocsPanel({
         if (targetAccountUserId) {
           mergeCompanionCloudDocOwners([[res.doc.id, targetAccountUserId]]);
         }
-        applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc], scope);
-      } else {
+        if (inSharedEditor && activeSharedFolder) {
+          setSharedDocs((prev) => [
+            ...prev.filter((d) => d.id !== res.doc.id),
+            buildSharedFolderDocItem(res.doc, activeSharedFolder),
+          ]);
+        } else {
+          applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc], scope);
+        }
+      } else if (!inSharedEditor) {
         invalidateDocsAuthority(scope);
       }
       await refreshData();
@@ -1428,8 +1498,8 @@ export function CloudDocsPanel({
         name: res.doc.name,
         mimeType: res.doc.mimeType,
         readOnly: false,
-        allowDownload: true,
-        isOwner: true,
+        allowDownload: inSharedEditor ? activeSharedFolder.allowDownload : true,
+        isOwner: !inSharedEditor,
       });
     } catch (err: unknown) {
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
@@ -1441,6 +1511,8 @@ export function CloudDocsPanel({
 
   const uploadSelectedFile = async (file: File) => {
     if (busy) return;
+    const inSharedEditor = activeTab === 'shared' && activeSharedFolder?.role === 'editor';
+    if (activeTab === 'shared' && !inSharedEditor) return;
     if (file.size > CLOUD_DOCS_MAX_UPLOAD_BYTES) {
       setError(t('cloud_docs.errors.file_too_large', 'File exceeds the 50 MB limit'));
       return;
@@ -1453,7 +1525,11 @@ export function CloudDocsPanel({
     const targetAccountUserId = effectiveActiveAccountRef.current;
     const viewGen = accountViewGenRef.current;
     const scope = { viewGen, accountUserId: targetAccountUserId };
-    const targetFolderId = activeTab === 'my_docs' ? currentFolderId : null;
+    const targetFolderId = inSharedEditor
+      ? sharedCurrentFolderId
+      : activeTab === 'my_docs'
+        ? currentFolderId
+        : null;
     setBusy(true);
     setError(null);
     try {
@@ -1462,18 +1538,25 @@ export function CloudDocsPanel({
         ...accountScopeOpt(targetAccountUserId),
       });
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
-      if (activeTab !== 'my_docs') {
+      if (activeTab === 'recent') {
         setCurrentFolderId(res?.doc?.folderId ?? targetFolderId);
         setActiveTab('my_docs');
-        setContextMenu(null);
-        setOpenMenu(null);
       }
+      setContextMenu(null);
+      setOpenMenu(null);
       if (res?.doc) {
         if (targetAccountUserId) {
           mergeCompanionCloudDocOwners([[res.doc.id, targetAccountUserId]]);
         }
-        applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc], scope);
-      } else {
+        if (inSharedEditor && activeSharedFolder) {
+          setSharedDocs((prev) => [
+            ...prev.filter((d) => d.id !== res.doc.id),
+            buildSharedFolderDocItem(res.doc, activeSharedFolder),
+          ]);
+        } else {
+          applyDocsProjection((prev) => [...prev.filter((d) => d.id !== res.doc.id), res.doc], scope);
+        }
+      } else if (!inSharedEditor) {
         invalidateDocsAuthority(scope);
       }
       await refreshData();
@@ -1496,7 +1579,7 @@ export function CloudDocsPanel({
   const handleDropUpload = (e: DragEvent) => {
     e.preventDefault();
     setDragActive(false);
-    if (activeTab === 'shared') return;
+    if (activeTab === 'shared' && !canEditActiveSharedFolder) return;
     const file = e.dataTransfer?.files?.[0];
     if (file) {
       void uploadSelectedFile(file);
@@ -1515,26 +1598,42 @@ export function CloudDocsPanel({
     setError(null);
     try {
       if (renamingTarget.kind === 'folder') {
-        await updateCloudDocFolderApi(
+        const res = await updateCloudDocFolderApi(
           renamingTarget.id,
           { name: trimmed },
           ...accountScopeArgs(targetAccountUserId),
         );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        if (renamingTarget.shared) {
+          setSharedFolders((prev) => prev.map((f) => (
+            f.id === renamingTarget.id ? { ...f, name: res?.folder?.name ?? trimmed } : f
+          )));
+        } else {
+          setFolders((prev) => prev.map((f) => (
+            f.id === renamingTarget.id ? (res?.folder ?? { ...f, name: trimmed }) : f
+          )));
+        }
       } else {
-        const aiSummaryChanged = renamingTarget.aiSummary !== renamingTarget.initialAiSummary;
+        const aiSummaryChanged = !renamingTarget.shared && renamingTarget.aiSummary !== renamingTarget.initialAiSummary;
         const res = await updateCloudDocApi(renamingTarget.id, {
           name: trimmed,
           ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
         }, ...accountScopeArgs(targetAccountUserId));
         if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
-        applyDocsProjection((prev) =>
-          prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? {
-            ...d,
-            name: trimmed,
-            ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
-          }) : d)),
-          scope,
-        );
+        if (renamingTarget.shared) {
+          setSharedDocs((prev) => prev.map((d) => (
+            d.id === renamingTarget.id ? { ...d, ...(res?.doc ?? {}), name: res?.doc?.name ?? trimmed } : d
+          )));
+        } else {
+          applyDocsProjection((prev) =>
+            prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? {
+              ...d,
+              name: trimmed,
+              ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
+            }) : d)),
+            scope,
+          );
+        }
       }
       if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
       setRenamingTarget(null);
@@ -2063,25 +2162,64 @@ export function CloudDocsPanel({
 
   const handleMoveSubmit = async (e: Event) => {
     e.preventDefault();
-    if (!movingDocId || busy) return;
+    if (!movingTarget || busy) return;
     const targetAccountUserId = effectiveActiveAccountRef.current;
     const viewGen = accountViewGenRef.current;
     const scope = { viewGen, accountUserId: targetAccountUserId };
     setBusy(true);
     setError(null);
     try {
-      const nextFolderId = movingFolderTargetId || null;
-      const res = await updateCloudDocApi(
-        movingDocId,
-        { folderId: nextFolderId },
-        ...accountScopeArgs(targetAccountUserId),
-      );
-      if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
-      applyDocsProjection((prev) =>
-        prev.map((d) => (d.id === movingDocId ? (res?.doc ?? { ...d, folderId: nextFolderId }) : d)),
-        scope,
-      );
-      setMovingDocId(null);
+      if (movingTarget.kind === 'shared-folder') {
+        if (!movingFolderTargetId) return;
+        const res = await updateCloudDocFolderApi(
+          movingTarget.id,
+          { parentId: movingFolderTargetId },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        setSharedFolders((prev) => prev.map((f) => (
+          f.id === movingTarget.id ? { ...f, parentId: res?.folder?.parentId ?? movingFolderTargetId } : f
+        )));
+      } else if (movingTarget.kind === 'shared-doc') {
+        if (!movingFolderTargetId) return;
+        const res = await updateCloudDocApi(
+          movingTarget.id,
+          { folderId: movingFolderTargetId },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        setSharedDocs((prev) => prev.map((d) => (
+          d.id === movingTarget.id ? { ...d, ...(res?.doc ?? {}), folderId: res?.doc?.folderId ?? movingFolderTargetId } : d
+        )));
+      } else {
+        const nextFolderId = movingFolderTargetId || null;
+        const ownedDoc = docs.find((d) => d.id === movingTarget.id) ?? null;
+        const res = await updateCloudDocApi(
+          movingTarget.id,
+          { folderId: nextFolderId },
+          ...accountScopeArgs(targetAccountUserId),
+        );
+        if (!isCurrentAccountView(viewGen, targetAccountUserId)) return;
+        const targetSharedFolder = nextFolderId ? sharedFolderMap.get(nextFolderId) ?? null : null;
+        const movedCrossOwner = Boolean(
+          targetSharedFolder && ownedDoc && (res?.doc?.userId ?? targetSharedFolder.userId) !== ownedDoc.userId,
+        );
+        if (movedCrossOwner) {
+          applyDocsProjection((prev) => prev.filter((d) => d.id !== movingTarget.id), scope);
+          if (res?.doc && targetSharedFolder) {
+            setSharedDocs((prev) => [
+              ...prev.filter((d) => d.id !== res.doc.id),
+              buildSharedFolderDocItem(res.doc, targetSharedFolder),
+            ]);
+          }
+        } else {
+          applyDocsProjection((prev) =>
+            prev.map((d) => (d.id === movingTarget.id ? (res?.doc ?? { ...d, folderId: nextFolderId }) : d)),
+            scope,
+          );
+        }
+      }
+      setMovingTarget(null);
       setMovingFolderTargetId('');
       await refreshData();
     } catch (err: unknown) {
@@ -2592,7 +2730,7 @@ export function CloudDocsPanel({
           data-testid="cloud-docs-ctx-move"
           disabled={busy}
           onClick={() => runAction(() => {
-            setMovingDocId(doc.id);
+            setMovingTarget({ kind: 'doc', id: doc.id });
             setMovingFolderTargetId(doc.folderId ?? '');
           })}
         >
@@ -2684,7 +2822,11 @@ export function CloudDocsPanel({
       </>
     );
 
-    const renderSharedDocItems = (doc: SharedCloudDocItem) => (
+    const renderSharedDocItems = (doc: SharedCloudDocItem) => {
+      const sameOwnerFolders = doc.role === 'editor'
+        ? editableSharedFolders.filter((f) => f.userId === doc.userId)
+        : [];
+      return (
       <>
         <button
           type="button"
@@ -2728,21 +2870,101 @@ export function CloudDocsPanel({
             <span>{t('cloud_docs.actions.download', 'Download')}</span>
           </button>
         )}
+        {doc.role === 'editor' && (
+          <>
+            <div class="cloud-docs-context-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              class="cloud-docs-popover-item"
+              data-testid="cloud-docs-ctx-rename"
+              disabled={busy}
+              onClick={() => runAction(() => setRenamingTarget({
+                kind: 'doc',
+                id: doc.id,
+                value: doc.name,
+                aiSummary: doc.aiSummary ?? '',
+                initialAiSummary: doc.aiSummary ?? '',
+                shared: true,
+              }))}
+            >
+              <PencilIcon />
+              <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+            </button>
+            {sameOwnerFolders.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                class="cloud-docs-popover-item"
+                data-testid="cloud-docs-ctx-move"
+                disabled={busy}
+                onClick={() => runAction(() => {
+                  setMovingTarget({ kind: 'shared-doc', id: doc.id });
+                  setMovingFolderTargetId(doc.folderId ?? sameOwnerFolders[0]!.id);
+                })}
+              >
+                <MoveFolderIcon />
+                <span>{t('cloud_docs.actions.move', 'Move')}</span>
+              </button>
+            )}
+          </>
+        )}
       </>
-    );
+      );
+    };
 
-    const renderSharedFolderItems = (folder: SharedCloudFolderItem) => (
-      <button
-        type="button"
-        role="menuitem"
-        class="cloud-docs-popover-item"
-        data-testid="cloud-docs-ctx-open"
-        onClick={() => runAction(() => setSharedCurrentFolderId(folder.id))}
-      >
-        <OpenDocIcon />
-        <span>{t('cloud_docs.actions.open', 'Open')}</span>
-      </button>
-    );
+    const renderSharedFolderItems = (folder: SharedCloudFolderItem) => {
+      const movableTargets = folder.role === 'editor' ? getMovableSharedFolderTargets(folder) : [];
+      return (
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-open"
+          onClick={() => runAction(() => setSharedCurrentFolderId(folder.id))}
+        >
+          <OpenDocIcon />
+          <span>{t('cloud_docs.actions.open', 'Open')}</span>
+        </button>
+        {folder.role === 'editor' && (
+          <>
+            <div class="cloud-docs-context-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              class="cloud-docs-popover-item"
+              data-testid="cloud-docs-ctx-rename"
+              disabled={busy}
+              onClick={() => runAction(() => setRenamingTarget({ kind: 'folder', id: folder.id, value: folder.name, shared: true }))}
+            >
+              <PencilIcon />
+              <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+            </button>
+            {movableTargets.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                class="cloud-docs-popover-item"
+                data-testid="cloud-docs-ctx-move"
+                disabled={busy}
+                onClick={() => runAction(() => {
+                  setMovingTarget({ kind: 'shared-folder', id: folder.id });
+                  const initialParent = folder.parentId && movableTargets.some((candidate) => candidate.id === folder.parentId)
+                    ? folder.parentId
+                    : movableTargets[0]!.id;
+                  setMovingFolderTargetId(initialParent);
+                })}
+              >
+                <MoveFolderIcon />
+                <span>{t('cloud_docs.actions.move', 'Move')}</span>
+              </button>
+            )}
+          </>
+        )}
+      </>
+      );
+    };
 
     const renderRecentDocItems = (item: RecentDocumentItem) => {
       const isOwnedCloudDoc = Boolean(
@@ -2832,7 +3054,7 @@ export function CloudDocsPanel({
 
     const renderCanvasItems = () => (
       <>
-        {activeTab !== 'shared' && (
+        {(activeTab !== 'shared' || canEditActiveSharedFolder) && (
           <>
             <button
               type="button"
@@ -2878,7 +3100,7 @@ export function CloudDocsPanel({
               <DocKindIcon name="new.pptx" size={14} />
               <span>{t('cloud_docs.gallery.blank_pptx', 'Blank presentation')}</span>
             </button>
-            {activeTab === 'my_docs' && (
+            {(activeTab === 'my_docs' || canEditActiveSharedFolder) && (
               <button
                 type="button"
                 role="menuitem"
@@ -3165,7 +3387,18 @@ export function CloudDocsPanel({
   }
 
   const listContainerClass = viewMode === 'grid' ? 'cloud-docs-grid' : 'cloud-docs-list';
-  const showGallery = activeTab === 'recent' || activeTab === 'my_docs';
+  const showGallery = activeTab === 'recent' || activeTab === 'my_docs' || canEditActiveSharedFolder;
+  const movingSharedDoc = movingTarget?.kind === 'shared-doc'
+    ? sharedDocs.find((d) => d.id === movingTarget.id) ?? null
+    : null;
+  const movingSharedFolder = movingTarget?.kind === 'shared-folder'
+    ? sharedFolderMap.get(movingTarget.id) ?? null
+    : null;
+  const movingSharedTargetFolders = movingSharedDoc
+    ? editableSharedFolders.filter((f) => f.userId === movingSharedDoc.userId)
+    : movingSharedFolder
+      ? getMovableSharedFolderTargets(movingSharedFolder)
+      : [];
 
   return (
     <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
@@ -3459,7 +3692,7 @@ export function CloudDocsPanel({
           <div class="cloud-docs-gallery-head">
             <span class="cloud-docs-gallery-title">{t('cloud_docs.gallery.title', 'Start a new document')}</span>
             <div class="cloud-docs-gallery-actions">
-              {activeTab === 'my_docs' && (
+              {(activeTab === 'my_docs' || canEditActiveSharedFolder) && (
                 <button
                   type="button"
                   class="cloud-docs-btn"
@@ -3562,7 +3795,7 @@ export function CloudDocsPanel({
         </div>
       )}
 
-      {!isAccountScopeTransitionPending && activeTab === 'my_docs' && newFolderMode && (
+      {!isAccountScopeTransitionPending && (activeTab === 'my_docs' || canEditActiveSharedFolder) && newFolderMode && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleCreateFolder(e)}>
           <input
             type="text"
@@ -3593,7 +3826,7 @@ export function CloudDocsPanel({
               setRenamingTarget((prev) => (prev ? { ...prev, value: val } : null));
             }}
           />
-          {renamingTarget.kind === 'doc' && (
+          {renamingTarget.kind === 'doc' && !renamingTarget.shared && (
             <>
               <input
                 type="text"
@@ -3632,7 +3865,7 @@ export function CloudDocsPanel({
         </form>
       )}
 
-      {!isAccountScopeTransitionPending && movingDocId && (
+      {!isAccountScopeTransitionPending && movingTarget && (
         <form class="cloud-docs-inline-form" onSubmit={(e) => void handleMoveSubmit(e)}>
           <select
             class="cloud-docs-input"
@@ -3641,15 +3874,37 @@ export function CloudDocsPanel({
             onInput={(e) => setMovingFolderTargetId((e.currentTarget as HTMLSelectElement).value)}
             onChange={(e) => setMovingFolderTargetId((e.currentTarget as HTMLSelectElement).value)}
           >
-            <option value="">{t('cloud_docs.root_folder', 'Root')}</option>
-            {folders.map((folder) => (
-              <option key={folder.id} value={folder.id}>{folder.name}</option>
-            ))}
+            {movingTarget.kind === 'doc' ? (
+              <>
+                <option value="">{t('cloud_docs.root_folder', 'Root')}</option>
+                {folders.map((folder) => (
+                  <option key={folder.id} value={folder.id}>{folder.name}</option>
+                ))}
+                {editableSharedFolders.length > 0 && (
+                  <optgroup label={t('cloud_docs.tabs.shared', 'Shared')}>
+                    {editableSharedFolders.map((folder) => (
+                      <option key={folder.id} value={folder.id}>
+                        {`${folder.name} (${folder.ownerName})`}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </>
+            ) : (
+              movingSharedTargetFolders.map((folder) => (
+                <option key={folder.id} value={folder.id}>{folder.name}</option>
+              ))
+            )}
           </select>
-          <button type="submit" class="cloud-docs-btn is-primary" data-testid="cloud-docs-move-submit" disabled={busy}>
+          <button
+            type="submit"
+            class="cloud-docs-btn is-primary"
+            data-testid="cloud-docs-move-submit"
+            disabled={busy || (movingTarget.kind !== 'doc' && !movingFolderTargetId)}
+          >
             {t('cloud_docs.actions.move', 'Move')}
           </button>
-          <button type="button" class="cloud-docs-btn" onClick={() => { setMovingDocId(null); setMovingFolderTargetId(''); }}>
+          <button type="button" class="cloud-docs-btn" onClick={() => { setMovingTarget(null); setMovingFolderTargetId(''); }}>
             {t('common.cancel', 'Cancel')}
           </button>
         </form>
@@ -3679,7 +3934,7 @@ export function CloudDocsPanel({
         }}
         onScroll={() => { if (contextMenu) setContextMenu(null); }}
         onDragOver={(e) => {
-          if (activeTab === 'shared' || isAccountScopeTransitionPending) return;
+          if ((activeTab === 'shared' && !canEditActiveSharedFolder) || isAccountScopeTransitionPending) return;
           e.preventDefault();
           if (!dragActive) setDragActive(true);
         }}
@@ -3888,7 +4143,61 @@ export function CloudDocsPanel({
                     <div class="cloud-docs-row-col is-metric">
                       <span class="cloud-docs-time">{t('cloud_docs.folder_label', 'Folder')}</span>
                     </div>
-                    <div class="cloud-docs-row-actions" />
+                    <div class="cloud-docs-row-actions">
+                      {folder.role === 'editor' && (() => {
+                        const isFolderMenuOpen = openMenu?.kind === 'shared-folder' && openMenu.id === folder.id;
+                        const movableTargets = getMovableSharedFolderTargets(folder);
+                        return (
+                          <div class="cloud-docs-menu-wrap">
+                            <button
+                              type="button"
+                              class="cloud-docs-icon-btn"
+                              data-testid={`shared-cloud-folder-more-${folder.id}`}
+                              aria-expanded={isFolderMenuOpen}
+                              aria-label={t('cloud_docs.actions.more', 'More actions')}
+                              onClick={() => {
+                                setContextMenu(null);
+                                setOpenMenu(isFolderMenuOpen ? null : { kind: 'shared-folder', id: folder.id });
+                              }}
+                            >
+                              <MoreVertIcon />
+                            </button>
+                            {isFolderMenuOpen && (
+                              <div class="cloud-docs-popover-menu" data-testid="cloud-docs-row-menu" role="menu">
+                                <button
+                                  type="button"
+                                  class="cloud-docs-popover-item"
+                                  data-testid={`rename-shared-cloud-folder-${folder.id}`}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setRenamingTarget({ kind: 'folder', id: folder.id, value: folder.name, shared: true });
+                                  }}
+                                >
+                                  {t('cloud_docs.actions.rename', 'Rename')}
+                                </button>
+                                {movableTargets.length > 0 && (
+                                  <button
+                                    type="button"
+                                    class="cloud-docs-popover-item"
+                                    data-testid={`move-shared-cloud-folder-${folder.id}`}
+                                    onClick={() => {
+                                      setOpenMenu(null);
+                                      setMovingTarget({ kind: 'shared-folder', id: folder.id });
+                                      const initialParent = folder.parentId && movableTargets.some((c) => c.id === folder.parentId)
+                                        ? folder.parentId
+                                        : movableTargets[0]!.id;
+                                      setMovingFolderTargetId(initialParent);
+                                    }}
+                                  >
+                                    {t('cloud_docs.actions.move', 'Move')}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
                   </div>
                   );
                 })}
@@ -3907,6 +4216,10 @@ export function CloudDocsPanel({
                       ? { excluded: true, indexed: false, folderPath: '' }
                       : null;
                   const sharedDocIndexed = isCloudDocSkillDocIncluded(doc, sharedFolderEval);
+                  const isDocMenuOpen = openMenu?.kind === 'shared-doc' && openMenu.id === doc.id;
+                  const sameOwnerFolders = doc.role === 'editor'
+                    ? editableSharedFolders.filter((f) => f.userId === doc.userId)
+                    : [];
                   return (
                   <div
                     key={doc.id}
@@ -3972,6 +4285,59 @@ export function CloudDocsPanel({
                         >
                           <DownloadIcon />
                         </button>
+                      )}
+                      {doc.role === 'editor' && (
+                        <div class="cloud-docs-menu-wrap">
+                          <button
+                            type="button"
+                            class="cloud-docs-icon-btn"
+                            data-testid={`shared-cloud-doc-more-${doc.id}`}
+                            aria-expanded={isDocMenuOpen}
+                            aria-label={t('cloud_docs.actions.more', 'More actions')}
+                            onClick={() => {
+                              setContextMenu(null);
+                              setOpenMenu(isDocMenuOpen ? null : { kind: 'shared-doc', id: doc.id });
+                            }}
+                          >
+                            <MoreVertIcon />
+                          </button>
+                          {isDocMenuOpen && (
+                            <div class="cloud-docs-popover-menu" data-testid="cloud-docs-row-menu" role="menu">
+                              <button
+                                type="button"
+                                class="cloud-docs-popover-item"
+                                data-testid={`rename-shared-cloud-doc-${doc.id}`}
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  setRenamingTarget({
+                                    kind: 'doc',
+                                    id: doc.id,
+                                    value: doc.name,
+                                    aiSummary: doc.aiSummary ?? '',
+                                    initialAiSummary: doc.aiSummary ?? '',
+                                    shared: true,
+                                  });
+                                }}
+                              >
+                                {t('cloud_docs.actions.rename', 'Rename')}
+                              </button>
+                              {sameOwnerFolders.length > 0 && (
+                                <button
+                                  type="button"
+                                  class="cloud-docs-popover-item"
+                                  data-testid={`move-shared-cloud-doc-${doc.id}`}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setMovingTarget({ kind: 'shared-doc', id: doc.id });
+                                    setMovingFolderTargetId(doc.folderId ?? sameOwnerFolders[0]!.id);
+                                  }}
+                                >
+                                  {t('cloud_docs.actions.move', 'Move')}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -4236,7 +4602,7 @@ export function CloudDocsPanel({
                             data-testid={`move-cloud-doc-${doc.id}`}
                             onClick={() => {
                               setOpenMenu(null);
-                              setMovingDocId(doc.id);
+                              setMovingTarget({ kind: 'doc', id: doc.id });
                               setMovingFolderTargetId(doc.folderId ?? '');
                             }}
                           >

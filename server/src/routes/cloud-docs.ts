@@ -531,7 +531,8 @@ async function resolveExistingDocMoveFolder(
   actorUserId: string,
   docOwnerUserId: string,
   isOwner: boolean,
-): Promise<{ folderId: string | null } | Response> {
+  options?: { allowCrossOwner?: boolean },
+): Promise<{ folderId: string | null; targetOwnerUserId: string } | Response> {
   const nextFolderId = typeof rawFolderId === 'string' && rawFolderId.trim() ? rawFolderId.trim() : null;
   if (!nextFolderId && !isOwner) {
     return c.json({ error: 'forbidden' }, 403);
@@ -539,11 +540,15 @@ async function resolveExistingDocMoveFolder(
   if (nextFolderId) {
     const folderAccess = await resolveCloudDocFolderAccess(c.env.DB, nextFolderId, actorUserId);
     if (!folderAccess.allowed) return c.json({ error: 'folder_not_found' }, 404);
-    if (folderAccess.role !== 'editor' || folderAccess.folder.user_id !== docOwnerUserId) {
+    if (folderAccess.role !== 'editor') {
       return c.json({ error: 'forbidden' }, 403);
     }
+    if (folderAccess.folder.user_id !== docOwnerUserId && !(options?.allowCrossOwner && isOwner)) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    return { folderId: nextFolderId, targetOwnerUserId: folderAccess.folder.user_id };
   }
-  return { folderId: nextFolderId };
+  return { folderId: null, targetOwnerUserId: docOwnerUserId };
 }
 
 async function parseBoundedMultipartForm(c: RouteContext): Promise<FormData | Response> {
@@ -6110,41 +6115,124 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       }
 
       let nextFolderId: string | null = null;
+      let targetOwnerUserId = existing.user_id;
       if (hasFolderId) {
-        nextFolderId = typeof body.folderId === 'string' && body.folderId.trim()
-          ? body.folderId.trim()
-          : null;
-        if (!nextFolderId && !access.isOwner) {
-          return c.json({ error: 'forbidden' }, 403);
-        }
-        if (nextFolderId) {
-          const folderAccess = await resolveCloudDocFolderAccess(c.env.DB, nextFolderId, auth.userId);
-          if (!folderAccess.allowed) return c.json({ error: 'folder_not_found' }, 404);
-          if (folderAccess.role !== 'editor' || folderAccess.folder.user_id !== existing.user_id) {
-            return c.json({ error: 'forbidden' }, 403);
+        const moveResult = await resolveExistingDocMoveFolder(
+          c,
+          body.folderId,
+          auth.userId,
+          existing.user_id,
+          access.isOwner,
+          { allowCrossOwner: true },
+        );
+        if (moveResult instanceof Response) return moveResult;
+        nextFolderId = moveResult.folderId;
+        targetOwnerUserId = moveResult.targetOwnerUserId;
+      }
+
+      const isCrossOwnerMove = hasFolderId && nextFolderId !== null && targetOwnerUserId !== existing.user_id;
+      let updated: CloudDocRow | null = null;
+      if (!isCrossOwnerMove) {
+        updated = await updateCloudDocMetadata(c.env.DB, {
+          userId: existing.user_id,
+          docId,
+          expectedVersion: currentVersion,
+          name: nextName,
+          ext: nextExt,
+          mimeType: nextMime,
+          folderId: nextFolderId,
+          hasFolderId,
+          ...(nextAiIndexMode !== undefined ? { aiIndexMode: nextAiIndexMode } : {}),
+          ...(nextAiSummary !== undefined ? { aiSummary: nextAiSummary } : {}),
+        });
+        if (!updated) return c.json({ error: 'version_conflict', currentVersion }, 409);
+      } else {
+        const plugin = getLoadedEnterpriseServerPlugin();
+        try {
+          const txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+            await assertEnterpriseSchemaGuardInTx(tx, plugin);
+
+            const lockedDoc = await getCloudDocByIdForUpdate(tx, docId);
+            if (!lockedDoc) throw new CloudDocShareRouteAbortError(404, 'not_found');
+
+            const liveAccess = await resolveCloudDocAccess(tx, docId, auth.userId);
+            if (!liveAccess.allowed) throw new CloudDocShareRouteAbortError(404, 'not_found');
+            if (!liveAccess.isOwner) throw new CloudDocShareRouteAbortError(403, 'forbidden');
+
+            const liveVersion = parseCloudDocVersion(liveAccess.doc.doc_version);
+            if (liveVersion === null) {
+              return { status: 'invalid_version' as const };
+            }
+            if (liveVersion !== currentVersion) {
+              return { status: 'conflict' as const, currentVersion: liveVersion };
+            }
+
+            const liveFolderAccess = await resolveCloudDocFolderAccess(tx, nextFolderId!, auth.userId);
+            if (!liveFolderAccess.allowed) throw new CloudDocShareRouteAbortError(404, 'folder_not_found');
+            if (liveFolderAccess.role !== 'editor') throw new CloudDocShareRouteAbortError(403, 'forbidden');
+
+            const liveTargetOwnerId = liveFolderAccess.folder.user_id;
+            const nextOwnerUserId = liveTargetOwnerId !== liveAccess.doc.user_id ? liveTargetOwnerId : undefined;
+            if (nextOwnerUserId !== undefined) {
+              const targetOwner = await tx.queryOne<{ id: string; status: string }>(
+                'SELECT id, status FROM users WHERE id = $1',
+                [nextOwnerUserId],
+              );
+              if (!targetOwner) throw new CloudDocShareRouteAbortError(404, 'folder_not_found');
+              if (targetOwner.status && targetOwner.status !== 'active') {
+                throw new CloudDocShareRouteAbortError(403, 'forbidden');
+              }
+              if (plugin?.authorizeCloudDocShareInTx) {
+                const decision = await plugin.authorizeCloudDocShareInTx(tx, {
+                  actorUserId: auth.userId,
+                  shareMode: 'user',
+                  targetTeamId: null,
+                  targetUserId: nextOwnerUserId,
+                });
+                if (!decision.allowed) {
+                  throw new CloudDocShareRouteAbortError(decision.status, decision.error);
+                }
+              }
+            }
+
+            const row = await updateCloudDocMetadata(tx, {
+              userId: liveAccess.doc.user_id,
+              nextOwnerUserId,
+              docId,
+              expectedVersion: currentVersion,
+              name: nextName,
+              ext: nextExt,
+              mimeType: nextMime,
+              folderId: nextFolderId,
+              hasFolderId,
+              ...(nextAiIndexMode !== undefined ? { aiIndexMode: nextAiIndexMode } : {}),
+              ...(nextAiSummary !== undefined ? { aiSummary: nextAiSummary } : {}),
+            });
+            if (!row) {
+              return { status: 'conflict' as const, currentVersion: liveVersion };
+            }
+            return { status: 'ok' as const, row };
+          });
+          if (txResult.status === 'invalid_version') {
+            return c.json({ error: 'cloud_doc_invalid_version' }, 500);
           }
+          if (txResult.status === 'conflict') {
+            return c.json({ error: 'version_conflict', currentVersion: txResult.currentVersion }, 409);
+          }
+          updated = txResult.row;
+        } catch (err) {
+          const handled = toShareTxErrorResponse(c, err);
+          if (handled) return handled;
+          throw err;
         }
       }
 
-      const updated = await updateCloudDocMetadata(c.env.DB, {
-        userId: existing.user_id,
-        docId,
-        expectedVersion: currentVersion,
-        name: nextName,
-        ext: nextExt,
-        mimeType: nextMime,
-        folderId: nextFolderId,
-        hasFolderId,
-        ...(nextAiIndexMode !== undefined ? { aiIndexMode: nextAiIndexMode } : {}),
-        ...(nextAiSummary !== undefined ? { aiSummary: nextAiSummary } : {}),
-      });
-      if (!updated) return c.json({ error: 'version_conflict', currentVersion }, 409);
-
       await invalidateSkillDocsForMutation(c.env.DB, hub, {
-        ownerUserId: existing.user_id,
+        ownerUserId: updated.user_id,
         actorUserId: auth.userId,
         docIds: [docId],
         folderIds: [existing.folder_id, nextFolderId].filter((id): id is string => Boolean(id)),
+        extraUserIds: existing.user_id !== updated.user_id ? [existing.user_id] : undefined,
       });
       return c.json({ doc: rowToCloudDocItem(updated) });
     });

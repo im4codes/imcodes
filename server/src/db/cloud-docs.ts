@@ -827,6 +827,7 @@ export async function updateCloudDocMetadata(
   db: Database,
   params: {
     userId: string;
+    nextOwnerUserId?: string;
     docId: string;
     name?: string;
     ext?: string;
@@ -854,6 +855,7 @@ export async function updateCloudDocMetadata(
     assignments.push(`${col} = $${values.length}`);
   };
 
+  if (params.nextOwnerUserId !== undefined) pushSet('user_id', params.nextOwnerUserId);
   if (params.name !== undefined) pushSet('name', params.name);
   if (params.ext !== undefined) pushSet('ext', params.ext);
   if (params.mimeType !== undefined) pushSet('mime_type', params.mimeType);

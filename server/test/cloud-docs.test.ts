@@ -2646,6 +2646,128 @@ describe('cloud docs & recent documents', () => {
     expect((await app.request(`/api/cloud-docs/${viewerDoc.id}`, { method: 'DELETE', headers: bobAgentHeaders })).status).toBe(403);
   });
 
+  it('allows doc owner to move own doc into an active editable shared folder with enterprise guard and preserves non-owner isolation', async () => {
+    // owner-1 creates editable & viewer shared folders for user-bob
+    const editFolderRes = await app.request('/api/cloud-docs/folders', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'TeamWorkspace' }),
+    });
+    expect(editFolderRes.status).toBe(201);
+    const editFolder = (await editFolderRes.json()).folder as { id: string };
+
+    const viewFolderRes = await app.request('/api/cloud-docs/folders', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'ReadOnlyWorkspace' }),
+    });
+    expect(viewFolderRes.status).toBe(201);
+    const viewFolder = (await viewFolderRes.json()).folder as { id: string };
+
+    await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'folder', targetId: editFolder.id, targetUsername: 'bob', role: 'editor', allowDownload: true }),
+    });
+    await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'folder', targetId: viewFolder.id, targetUsername: 'bob', role: 'viewer', allowDownload: true }),
+    });
+
+    // Bob creates his own doc at Root
+    const bobDocRes = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'BobPersonalNote', type: 'md', content: 'Hello shared team' }),
+    });
+    expect(bobDocRes.status).toBe(201);
+    const bobDoc = (await bobDocRes.json()).doc as { id: string; userId: string };
+    expect(bobDoc.userId).toBe('user-bob');
+
+    // Bob CANNOT move his doc into a viewer-only shared folder
+    const viewerMoveRes = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: viewFolder.id }),
+    });
+    expect(viewerMoveRes.status).toBe(403);
+
+    // Enterprise cross-tenant denial fails closed (403) without mutating ownership/folder
+    const mockPlugin: EnterpriseServerPlugin = {
+      name: 'test-enterprise',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+      registerRoutes: () => {},
+      authorizeCloudDocShareInTx: async (_tx, ctx) => {
+        if (ctx.actorUserId === 'user-bob' && ctx.targetUserId === 'owner-1') {
+          return { allowed: false, status: 403, error: 'enterprise_cross_tenant_share_forbidden' };
+        }
+        return { allowed: true };
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+    memDb.setAppliedEeMigration(1);
+    try {
+      const deniedCrossMove = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+        method: 'PATCH',
+        headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderId: editFolder.id }),
+      });
+      expect(deniedCrossMove.status).toBe(403);
+      expect(await deniedCrossMove.json()).toEqual({ error: 'enterprise_cross_tenant_share_forbidden' });
+      expect(memDb.docs.get(bobDoc.id)?.user_id).toBe('user-bob');
+      expect(memDb.docs.get(bobDoc.id)?.folder_id).toBeNull();
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(0);
+    }
+
+    // Bob CAN move his own doc into owner-1's editable shared folder
+    const moveRes = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: editFolder.id }),
+    });
+    expect(moveRes.status).toBe(200);
+    const movedDoc = (await moveRes.json()).doc as { id: string; userId: string; folderId: string | null };
+    expect(movedDoc.userId).toBe('owner-1');
+    expect(movedDoc.folderId).toBe(editFolder.id);
+
+    // Non-owner editor CANNOT steal/move owner-1's doc into a 3rd user's editable shared folder
+    const carolFolderRes = await app.request('/api/cloud-docs/folders', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-carol'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'CarolBox' }),
+    });
+    const carolFolder = (await carolFolderRes.json()).folder as { id: string };
+    await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearerHeader('user-carol'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shareMode: 'user', targetKind: 'folder', targetId: carolFolder.id, targetUsername: 'bob', role: 'editor', allowDownload: true }),
+    });
+    const nonOwnerCrossMoveRes = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: carolFolder.id }),
+    });
+    expect(nonOwnerCrossMoveRes.status).toBe(403);
+
+    // Owner (owner-1) sees it under docs in editFolder, and Bob retains editor access in sharedDocs (cannot move to root)
+    const ownerList = await (await app.request('/api/cloud-docs?folderId=*', { headers: bearerHeader('owner-1') })).json();
+    expect(ownerList.docs.some((d: { id: string; folderId: string | null }) => d.id === bobDoc.id && d.folderId === editFolder.id)).toBe(true);
+
+    const bobList = await (await app.request('/api/cloud-docs', { headers: bearerHeader('user-bob') })).json();
+    expect(bobList.docs.some((d: { id: string }) => d.id === bobDoc.id)).toBe(false);
+    expect(bobList.sharedDocs.some((d: { id: string; role: string; folderId: string | null }) => d.id === bobDoc.id && d.role === 'editor' && d.folderId === editFolder.id)).toBe(true);
+
+    const bobToRoot = await app.request(`/api/cloud-docs/${bobDoc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearerHeader('user-bob'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: null }),
+    });
+    expect(bobToRoot.status).toBe(403);
+  });
+
   it('supports OOXML & text content read/write, optimistic CAS, unsupported format error, and storage/DB rollback', async () => {
     const ownerDaemon = daemonHeaders('srv-1', 'srv-1-secret');
 

@@ -3489,4 +3489,215 @@ describe('CloudDocsPanel', () => {
       vi.useRealTimers();
     }
   });
+
+  it('unlocks new doc/folder, upload, drop, rename, and move for editable shared folders while keeping viewer folders read-only', async () => {
+    const editorFolder: SharedCloudFolderItem = {
+      id: 'sfld-edit',
+      userId: 'alice-1',
+      name: 'Collab Space',
+      parentId: null,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      aiIndexMode: 'auto',
+      role: 'editor',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedTeamName: null,
+    };
+    const siblingEditorFolder: SharedCloudFolderItem = {
+      ...editorFolder,
+      id: 'sfld-edit-2',
+      name: 'Collab Archive',
+    };
+    const viewerFolder: SharedCloudFolderItem = {
+      ...editorFolder,
+      id: 'sfld-view',
+      userId: 'carol-1',
+      name: 'ReadOnly Space',
+      role: 'viewer',
+      ownerName: 'Carol',
+      ownerUsername: 'carol',
+    };
+    const sharedEditDoc: SharedCloudDocItem = {
+      id: 'sdoc-edit',
+      userId: 'alice-1',
+      folderId: 'sfld-edit',
+      name: 'TeamPlan.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 1024,
+      docVersion: 1,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      role: 'editor',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedVia: 'folder',
+      sharedTeamName: null,
+      folderName: 'Collab Space',
+    };
+    const ownedDoc = makeDoc({ id: 'owned-1', userId: 'bob-1', name: 'PersonalSpec.md', mimeType: 'text/markdown' });
+    const createdSharedDoc = makeDoc({
+      id: 'sdoc-new',
+      userId: 'alice-1',
+      folderId: 'sfld-edit',
+      name: 'Untitled document.docx',
+    });
+    const uploadedSharedDoc = makeDoc({
+      id: 'sdoc-upload',
+      userId: 'alice-1',
+      folderId: 'sfld-edit',
+      name: 'UploadedBrief.pdf',
+      mimeType: 'application/pdf',
+    });
+
+    const serverSharedDocs: SharedCloudDocItem[] = [sharedEditDoc];
+    listCloudDocsApiMock.mockImplementation(async () => ({
+      folders: [],
+      docs: [ownedDoc],
+      sharedFolders: [editorFolder, siblingEditorFolder, viewerFolder],
+      sharedDocs: [...serverSharedDocs],
+    }));
+    createBlankCloudDocApiMock.mockImplementationOnce(async () => ({ doc: createdSharedDoc }));
+    createCloudDocFolderApiMock.mockResolvedValueOnce({
+      folder: { id: 'sfld-sub', userId: 'alice-1', name: 'Notes', parentId: 'sfld-edit', createdAt: 1, updatedAt: 1 },
+    });
+    uploadCloudDocApiMock.mockImplementationOnce(async () => {
+      serverSharedDocs.push({ ...sharedEditDoc, ...uploadedSharedDoc });
+      return { doc: uploadedSharedDoc };
+    });
+    updateCloudDocApiMock.mockResolvedValue({ doc: { ...sharedEditDoc, name: 'TeamPlanV2.docx', folderId: 'sfld-edit-2' } });
+
+    render(<CloudDocsPanel initialTab="shared" />);
+    await screen.findByTestId('shared-cloud-folder-row-sfld-edit');
+
+    // Shared root: template gallery & New Folder must be hidden
+    expect(screen.queryByTestId('cloud-docs-template-gallery')).toBeNull();
+    expect(screen.queryByTestId('cloud-docs-new-folder-btn')).toBeNull();
+
+    // Viewer folder: entering stays read-only (no gallery, no rename/move on viewer folder)
+    expect(screen.queryByTestId('shared-cloud-folder-more-sfld-view')).toBeNull();
+    fireEvent.click(screen.getByTestId('shared-cloud-folder-row-sfld-view').querySelector('button.cloud-docs-row-main')!);
+    expect(screen.queryByTestId('cloud-docs-template-gallery')).toBeNull();
+
+    // Navigate back to Shared root, then enter editable folder sfld-edit
+    fireEvent.click(screen.getByRole('button', { name: 'Shared' }));
+    fireEvent.click(screen.getByTestId('shared-cloud-folder-row-sfld-edit').querySelector('button.cloud-docs-row-main')!);
+
+    // Gallery + New Folder + Upload are now enabled inside sfld-edit
+    await screen.findByTestId('cloud-docs-template-gallery');
+    expect(screen.getByTestId('cloud-docs-new-folder-btn')).toBeTruthy();
+
+    // Create subfolder inside sfld-edit
+    fireEvent.click(screen.getByTestId('cloud-docs-new-folder-btn'));
+    fireEvent.input(screen.getByTestId('cloud-docs-new-folder-input'), { target: { value: 'Notes' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-create-folder-submit'));
+    await waitFor(() => {
+      expect(createCloudDocFolderApiMock).toHaveBeenCalledWith({ name: 'Notes', parentId: 'sfld-edit' });
+      expect(screen.queryByTestId('cloud-docs-new-folder-input')).toBeNull();
+      expect((screen.getByTestId('cloud-docs-new-docx-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Editable shared folder row exposes Rename/Move at root or inside parent (verify shared-folder rename)
+    fireEvent.click(screen.getByRole('button', { name: 'Shared' }));
+    fireEvent.click(screen.getByTestId('shared-cloud-folder-more-sfld-edit'));
+    expect(screen.getByTestId('rename-shared-cloud-folder-sfld-edit')).toBeTruthy();
+    expect(screen.getByTestId('move-shared-cloud-folder-sfld-edit')).toBeTruthy();
+    expect(screen.queryByTestId('share-cloud-folder-sfld-edit')).toBeNull();
+    expect(screen.queryByTestId('delete-cloud-folder-sfld-edit')).toBeNull();
+    updateCloudDocFolderApiMock.mockResolvedValueOnce({ folder: { ...editorFolder, name: 'Collab Space Renamed' } });
+    fireEvent.click(screen.getByTestId('rename-shared-cloud-folder-sfld-edit'));
+    fireEvent.input(screen.getByTestId('cloud-docs-rename-input'), { target: { value: 'Collab Space Renamed' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-rename-submit'));
+    await waitFor(() => {
+      expect(updateCloudDocFolderApiMock).toHaveBeenCalledWith('sfld-edit', { name: 'Collab Space Renamed' });
+      expect(screen.queryByTestId('cloud-docs-rename-input')).toBeNull();
+    });
+    const reopenedSharedFolder = await screen.findByTestId('shared-cloud-folder-row-sfld-edit');
+    fireEvent.click(reopenedSharedFolder.querySelector('button.cloud-docs-row-main')!);
+    await screen.findByTestId('cloud-docs-template-gallery');
+
+    // Create blank doc inside sfld-edit -> passes folderId sfld-edit & opens preview as non-owner editor
+    officePreviewPropsSpy.mockClear();
+    fireEvent.click(screen.getByTestId('cloud-docs-new-docx-btn'));
+    await waitFor(() => {
+      expect(createBlankCloudDocApiMock).toHaveBeenCalledWith({
+        type: 'docx',
+        name: 'Untitled document.docx',
+        folderId: 'sfld-edit',
+      });
+    });
+    await screen.findByTestId('mock-office-preview');
+    expect(officePreviewPropsSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+      cloudDocId: 'sdoc-new',
+      readOnly: false,
+      initialMode: 'edit',
+    }));
+    expect(screen.queryByTestId('cloud-docs-preview-share')).toBeNull();
+    fireEvent.click(screen.getByTestId('cloud-docs-preview-back'));
+    await waitFor(() => {
+      expect((screen.getByTestId('cloud-docs-new-docx-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Drag-and-drop upload inside sfld-edit keeps user in Shared tab & uploads to sfld-edit
+    const pdf = new File(['%PDF'], 'UploadedBrief.pdf', { type: 'application/pdf' });
+    fireEvent.drop(screen.getByTestId('cloud-docs-canvas'), { dataTransfer: { files: [pdf] } });
+    await waitFor(() => {
+      expect(uploadCloudDocApiMock).toHaveBeenCalledWith(pdf, { folderId: 'sfld-edit' });
+      expect(screen.getByTestId('shared-cloud-doc-row-sdoc-upload')).toBeTruthy();
+      expect((screen.getByTestId('cloud-docs-new-docx-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.getByTestId('cloud-docs-tab-shared').classList.contains('is-active')).toBe(true);
+
+    // Editable shared doc row exposes Rename & Move (without Share or Delete)
+    fireEvent.click(screen.getByTestId('shared-cloud-doc-more-sdoc-edit'));
+    expect(screen.getByTestId('rename-shared-cloud-doc-sdoc-edit')).toBeTruthy();
+    expect(screen.getByTestId('move-shared-cloud-doc-sdoc-edit')).toBeTruthy();
+    expect(screen.queryByTestId('share-cloud-doc-sdoc-edit')).toBeNull();
+    expect(screen.queryByTestId('delete-cloud-doc-sdoc-edit')).toBeNull();
+
+    // Rename editable shared doc
+    fireEvent.click(screen.getByTestId('rename-shared-cloud-doc-sdoc-edit'));
+    fireEvent.input(screen.getByTestId('cloud-docs-rename-input'), { target: { value: 'TeamPlanV2.docx' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-rename-submit'));
+    await waitFor(() => {
+      expect(updateCloudDocApiMock).toHaveBeenCalledWith('sdoc-edit', { name: 'TeamPlanV2.docx' });
+      expect(screen.queryByTestId('cloud-docs-rename-input')).toBeNull();
+    });
+
+    // Moving a shared editable doc lists only same-owner editable shared folders without Root
+    await screen.findByTestId('shared-cloud-doc-row-sdoc-edit');
+    fireEvent.click(screen.getByTestId('shared-cloud-doc-more-sdoc-edit'));
+    fireEvent.click(screen.getByTestId('move-shared-cloud-doc-sdoc-edit'));
+    const sharedMoveSelect = screen.getByTestId('cloud-docs-move-select') as HTMLSelectElement;
+    const sharedOptions = [...sharedMoveSelect.querySelectorAll('option')].map((o) => o.value);
+    expect(sharedOptions).toEqual(['sfld-edit', 'sfld-edit-2']);
+    expect(sharedOptions).not.toContain('');
+    expect(sharedOptions).not.toContain('sfld-view');
+    fireEvent.change(sharedMoveSelect, { target: { value: 'sfld-edit-2' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-move-submit'));
+    await waitFor(() => {
+      expect(updateCloudDocApiMock).toHaveBeenCalledWith('sdoc-edit', { folderId: 'sfld-edit-2' });
+      expect(screen.queryByTestId('cloud-docs-move-select')).toBeNull();
+    });
+    await screen.findByTestId('cloud-docs-template-gallery');
+
+    // Switching to My Docs and moving an owned doc exposes Root + editable shared folders in picker
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-my-docs'));
+    await screen.findByTestId('cloud-doc-row-owned-1');
+    fireEvent.click(screen.getByTestId('cloud-doc-more-owned-1'));
+    fireEvent.click(screen.getByTestId('move-cloud-doc-owned-1'));
+    const ownedMoveSelect = screen.getByTestId('cloud-docs-move-select') as HTMLSelectElement;
+    const ownedOptionValues = [...ownedMoveSelect.querySelectorAll('option')].map((o) => o.value);
+    expect(ownedOptionValues).toContain('');
+    expect(ownedOptionValues).toContain('sfld-edit');
+    expect(ownedOptionValues).toContain('sfld-edit-2');
+    expect(ownedOptionValues).not.toContain('sfld-view');
+    fireEvent.change(ownedMoveSelect, { target: { value: 'sfld-edit' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-move-submit'));
+    await waitFor(() => {
+      expect(updateCloudDocApiMock).toHaveBeenCalledWith('owned-1', { folderId: 'sfld-edit' });
+    });
+  });
 });
