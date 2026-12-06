@@ -421,6 +421,7 @@ pub struct UpgradeCoordinator {
     bridge: Arc<dyn RemoteDesktopBridge>,
     in_flight: Arc<Mutex<bool>>,
     in_flight_tx: Arc<watch::Sender<bool>>,
+    in_flight_rx: watch::Receiver<bool>,
     deferred_target: Arc<Mutex<Option<String>>>,
 }
 
@@ -441,22 +442,28 @@ impl UpgradeCoordinator {
         cred: Arc<Mutex<ControlledNodeCredential>>,
         bridge: Arc<dyn RemoteDesktopBridge>,
     ) -> Self {
-        let (in_flight_tx, _rx) = watch::channel(false);
+        let (in_flight_tx, in_flight_rx) = watch::channel(false);
         Self {
             cfg,
             cred,
             bridge,
             in_flight: Arc::new(Mutex::new(false)),
             in_flight_tx: Arc::new(in_flight_tx),
+            in_flight_rx,
             deferred_target: Arc::new(Mutex::new(None)),
         }
     }
 
     pub async fn wait_idle(&self) {
-        let mut rx = self.in_flight_tx.subscribe();
-        while *rx.borrow_and_update() {
-            if rx.changed().await.is_err() {
-                break;
+        loop {
+            let mut rx = self.in_flight_rx.clone();
+            while *rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            if !*self.in_flight.lock().await {
+                return;
             }
         }
     }
@@ -544,7 +551,7 @@ impl UpgradeCoordinator {
                 return;
             }
             *lock = true;
-            let _ = self.in_flight_tx.send(true);
+            let _ = self.in_flight_tx.send_replace(true);
         }
 
         let this = self.clone();
@@ -567,7 +574,7 @@ impl UpgradeCoordinator {
                 }
             }
             *this.in_flight.lock().await = false;
-            let _ = this.in_flight_tx.send(false);
+            let _ = this.in_flight_tx.send_replace(false);
         });
     }
 
@@ -1024,6 +1031,63 @@ mod tests {
         assert_eq!(reply["reason"], "unsupported_platform");
         assert_eq!(fs::read(&fake_exe).unwrap(), b"old-binary");
         assert!(!cfg.upgrade_result_path().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_idle_blocks_when_observer_subscribes_after_in_flight_starts() {
+        let dir = std::env::temp_dir().join(format!("imcodes_upg_wait_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_wait".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let coord = UpgradeCoordinator::new(
+            cfg,
+            Arc::new(Mutex::new(cred)),
+            Arc::new(crate::extension::NoopRemoteDesktopBridge),
+        );
+
+        // Transition to busy with zero external wait_idle observers subscribed yet.
+        *coord.in_flight.lock().await = true;
+        let _ = coord.in_flight_tx.send_replace(true);
+
+        // Observer arrives AFTER busy transition: wait_idle must remain blocked.
+        let coord_wait = coord.clone();
+        let mut wait_task = tokio::spawn(async move {
+            coord_wait.wait_idle().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut wait_task)
+                .await
+                .is_err(),
+            "wait_idle must not return idle while upgrade is still in flight"
+        );
+
+        // Clear authoritative in_flight state: wait_idle must now resolve promptly.
+        *coord.in_flight.lock().await = false;
+        let _ = coord.in_flight_tx.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait_idle should finish after idle transition")
+            .expect("wait_idle task panicked");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

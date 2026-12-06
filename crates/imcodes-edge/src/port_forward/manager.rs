@@ -30,9 +30,30 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Duration;
 use x25519_dalek::StaticSecret as X25519StaticSecret;
+
+struct PendingTcpAdmission {
+    stream: TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct SendTrueOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for SendTrueOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ManagerOptions {
@@ -83,8 +104,9 @@ struct TunnelState {
     target_host: Option<String>,
     target_port: Option<u16>,
     pending_client_sockets: Vec<TcpStream>,
-    pre_connect_tcp_sockets: Vec<TcpStream>,
-    connect_tcp_tx: Option<mpsc::UnboundedSender<TcpStream>>,
+    pre_connect_tcp_sockets: Vec<PendingTcpAdmission>,
+    connect_tcp_tx: Option<mpsc::Sender<PendingTcpAdmission>>,
+    pending_tcp_sem: Arc<Semaphore>,
     udp_socket: Option<Arc<UdpSocket>>,
     carrier: Option<Arc<dyn PortForwardCarrier>>,
     mux: Option<Arc<PortForwardMuxSession>>,
@@ -124,6 +146,15 @@ impl PortForwardManager {
             options,
             tunnels: Mutex::new(HashMap::new()),
         }))
+    }
+
+    #[cfg(test)]
+    fn pending_tcp_semaphore(&self, tunnel_id: &str) -> Option<Arc<Semaphore>> {
+        self.tunnels
+            .lock()
+            .unwrap()
+            .get(tunnel_id)
+            .map(|t| Arc::clone(&t.lock().unwrap().pending_tcp_sem))
     }
 
     #[allow(dead_code)]
@@ -280,6 +311,7 @@ impl PortForwardManager {
             pending_client_sockets: Vec::new(),
             pre_connect_tcp_sockets: Vec::new(),
             connect_tcp_tx: None,
+            pending_tcp_sem: Arc::new(Semaphore::new(MAX_PRECONNECT_TCP_SOCKETS)),
             udp_socket: None,
             carrier: None,
             mux: None,
@@ -420,29 +452,49 @@ impl PortForwardManager {
             if !self.options.disable_direct_tcp && !tunnel_arc.lock().unwrap().closed {
                 if let Ok(p2p_tcp_listener) = TcpListener::bind("0.0.0.0:0").await {
                     if let Ok(sa) = p2p_tcp_listener.local_addr() {
-                        if !tunnel_arc.lock().unwrap().closed {
+                        let pending_sem = {
+                            let g = tunnel_arc.lock().unwrap();
+                            if g.closed {
+                                None
+                            } else {
+                                Some(Arc::clone(&g.pending_tcp_sem))
+                            }
+                        };
+                        if let Some(pending_sem) = pending_sem {
                             tcp_port = Some(sa.port());
                             let t_p2p = Arc::clone(&tunnel_arc);
                             tokio::spawn(async move {
                                 loop {
                                     let accepted = tokio::select! {
                                         r = p2p_tcp_listener.accept() => r,
-                                        _ = abort_rx.changed() => break,
+                                        _ = wait_cancelled(&mut abort_rx) => break,
                                     };
                                     let Ok((sock, _)) = accepted else {
                                         break;
                                     };
+                                    // Fail closed whenever pending unauthenticated TCP admissions
+                                    // hit the continuous per-tunnel ceiling.
+                                    let Ok(permit) = Arc::clone(&pending_sem).try_acquire_owned() else {
+                                        drop(sock);
+                                        continue;
+                                    };
+                                    let pending = PendingTcpAdmission {
+                                        stream: sock,
+                                        _permit: permit,
+                                    };
                                     let mut guard = t_p2p.lock().unwrap();
                                     if guard.closed || guard.carrier.is_some() {
-                                        drop(sock);
+                                        drop(pending);
                                         break;
                                     }
                                     if let Some(tx) = guard.connect_tcp_tx.as_ref() {
-                                        let _ = tx.send(sock);
-                                    } else if guard.pre_connect_tcp_sockets.len() < MAX_PRECONNECT_TCP_SOCKETS {
-                                        guard.pre_connect_tcp_sockets.push(sock);
+                                        let _ = tx.try_send(pending);
+                                    } else if guard.pre_connect_tcp_sockets.len()
+                                        < MAX_PRECONNECT_TCP_SOCKETS
+                                    {
+                                        guard.pre_connect_tcp_sockets.push(pending);
                                     } else {
-                                        drop(sock);
+                                        drop(pending);
                                     }
                                 }
                             });
@@ -993,7 +1045,7 @@ impl PortForwardManager {
         close_udp: bool,
     ) {
         let pending_socks: Vec<TcpStream>;
-        let pre_socks: Vec<TcpStream>;
+        let pre_socks: Vec<PendingTcpAdmission>;
         let role: PortForwardRole;
         let tid: String;
         let mode = carrier.mode();
@@ -1106,6 +1158,8 @@ impl PortForwardManager {
         };
 
         let (race_tx, race_rx) = tokio::sync::watch::channel(false);
+        let _race_drop_guard = SendTrueOnDrop(race_tx.clone());
+        let mut arbiter_abort_rx = tunnel_arc.lock().unwrap().abort_tx.subscribe();
         let (tcp_tx, mut tcp_rx) =
             mpsc::unbounded_channel::<Option<(Arc<DirectTcpTransport>, E2eTransportKeys, E2eIdentityContext)>>();
         let (udp_tx, mut udp_rx) = mpsc::unbounded_channel::<
@@ -1137,13 +1191,17 @@ impl PortForwardManager {
                 let t_id_pub = g.peer_identity_public_key.clone().unwrap_or_default();
                 drop(g);
 
-                let (accept_in_tx, mut accept_in_rx) = mpsc::unbounded_channel::<TcpStream>();
+                let (accept_in_tx, mut accept_in_rx) =
+                    mpsc::channel::<PendingTcpAdmission>(MAX_PRECONNECT_TCP_SOCKETS);
                 {
                     let mut g = tunnel_arc.lock().unwrap();
-                    let pre: Vec<TcpStream> = g.pre_connect_tcp_sockets.drain(..).collect();
+                    if g.closed || g.carrier.is_some() {
+                        return;
+                    }
+                    let pre: Vec<PendingTcpAdmission> = g.pre_connect_tcp_sockets.drain(..).collect();
                     g.connect_tcp_tx = Some(accept_in_tx.clone());
                     for s in pre {
-                        let _ = accept_in_tx.send(s);
+                        let _ = accept_in_tx.try_send(s);
                     }
                 }
 
@@ -1177,7 +1235,7 @@ impl PortForwardManager {
                                     Duration::from_millis(conn_ms),
                                     TcpStream::connect((c.host.as_str(), c.port)),
                                 ) => r,
-                                _ = r_rx.changed() => return,
+                                _ = wait_cancelled(&mut r_rx) => return,
                             };
                             let Ok(Ok(stream)) = conn else {
                                 return;
@@ -1185,27 +1243,29 @@ impl PortForwardManager {
                             if s_out.load(Ordering::Acquire) || *r_rx.borrow() {
                                 return;
                             }
-                            let Ok(auth) = authenticate_tcp_socket(
-                                stream,
-                                TcpAuthParams {
-                                    tunnel_id: &tid_o,
-                                    role: PortForwardRole::Listen,
-                                    self_server_id: &self_o,
-                                    peer_server_id: &peer_o,
-                                    capability: &cap_o,
-                                    admission_key: &adm,
-                                    ecdh_secret: &shared,
-                                    listen_public_key: &l_pub_o,
-                                    target_public_key: &t_pub_o,
-                                    listen_identity_public_key: &l_id_o,
-                                    target_identity_public_key: &t_id_o,
-                                    is_initiator: true,
-                                    handshake_ms: hs_ms,
+                            let auth = tokio::select! {
+                                r = authenticate_tcp_socket(
+                                    stream,
+                                    TcpAuthParams {
+                                        tunnel_id: &tid_o,
+                                        role: PortForwardRole::Listen,
+                                        self_server_id: &self_o,
+                                        peer_server_id: &peer_o,
+                                        capability: &cap_o,
+                                        admission_key: &adm,
+                                        ecdh_secret: &shared,
+                                        listen_public_key: &l_pub_o,
+                                        target_public_key: &t_pub_o,
+                                        listen_identity_public_key: &l_id_o,
+                                        target_identity_public_key: &t_id_o,
+                                        is_initiator: true,
+                                        handshake_ms: hs_ms,
+                                    },
+                                ) => match r {
+                                    Ok(a) => a,
+                                    Err(_) => return,
                                 },
-                            )
-                            .await
-                            else {
-                                return;
+                                _ = wait_cancelled(&mut r_rx) => return,
                             };
                             if s_out.swap(true, Ordering::AcqRel) {
                                 return;
@@ -1239,15 +1299,17 @@ impl PortForwardManager {
                     let l_id_i = l_id_pub.clone();
                     let t_id_i = t_id_pub.clone();
                     tokio::spawn(async move {
-                        while let Some(sock) = tokio::select! {
+                        while let Some(pending) = tokio::select! {
                             s = accept_in_rx.recv() => s,
-                            _ = r_in_rx.changed() => None,
+                            _ = wait_cancelled(&mut r_in_rx) => None,
                         } {
-                            if s_in_root.load(Ordering::Acquire) {
+                            if s_in_root.load(Ordering::Acquire) || *r_in_rx.borrow() {
+                                drop(pending);
                                 break;
                             }
                             let win_in = win_in_root.clone();
                             let s_in = Arc::clone(&s_in_root);
+                            let mut r_sock_rx = r_in_rx.clone();
                             let tid_s = tid_i.clone();
                             let self_s = self_i.clone();
                             let peer_s = peer_i.clone();
@@ -1257,28 +1319,32 @@ impl PortForwardManager {
                             let l_id_s = l_id_i.clone();
                             let t_id_s = t_id_i.clone();
                             tokio::spawn(async move {
-                                let Ok(auth) = authenticate_tcp_socket(
-                                    sock,
-                                    TcpAuthParams {
-                                        tunnel_id: &tid_s,
-                                        role: PortForwardRole::Listen,
-                                        self_server_id: &self_s,
-                                        peer_server_id: &peer_s,
-                                        capability: &cap_s,
-                                        admission_key: &adm,
-                                        ecdh_secret: &shared,
-                                        listen_public_key: &l_pub_s,
-                                        target_public_key: &t_pub_s,
-                                        listen_identity_public_key: &l_id_s,
-                                        target_identity_public_key: &t_id_s,
-                                        is_initiator: false,
-                                        handshake_ms: hs_ms,
+                                let PendingTcpAdmission { stream: sock, _permit } = pending;
+                                let auth = tokio::select! {
+                                    r = authenticate_tcp_socket(
+                                        sock,
+                                        TcpAuthParams {
+                                            tunnel_id: &tid_s,
+                                            role: PortForwardRole::Listen,
+                                            self_server_id: &self_s,
+                                            peer_server_id: &peer_s,
+                                            capability: &cap_s,
+                                            admission_key: &adm,
+                                            ecdh_secret: &shared,
+                                            listen_public_key: &l_pub_s,
+                                            target_public_key: &t_pub_s,
+                                            listen_identity_public_key: &l_id_s,
+                                            target_identity_public_key: &t_id_s,
+                                            is_initiator: false,
+                                            handshake_ms: hs_ms,
+                                        },
+                                    ) => match r {
+                                        Ok(a) => a,
+                                        Err(_) => return,
                                     },
-                                )
-                                .await
-                                else {
-                                    return;
+                                    _ = wait_cancelled(&mut r_sock_rx) => return,
                                 };
+                                drop(_permit);
                                 if s_in.swap(true, Ordering::AcqRel) {
                                     return;
                                 }
@@ -1303,7 +1369,7 @@ impl PortForwardManager {
                     let winner = tokio::select! {
                         w = win_rx.recv() => w,
                         _ = tokio::time::sleep(Duration::from_millis(conn_ms + hs_ms)) => None,
-                        _ = race_tcp_rx.changed() => None,
+                        _ = wait_cancelled(&mut race_tcp_rx) => None,
                     };
                     let _ = tcp_tx.send(winner);
                 });
@@ -1359,6 +1425,9 @@ impl PortForwardManager {
 
         let pick = loop {
             tokio::select! {
+                _ = wait_cancelled(&mut arbiter_abort_rx) => {
+                    break ArbiterPick::None;
+                }
                 r = tcp_rx.recv(), if !tcp_done => {
                     tcp_done = true;
                     if let Some((c, k, id)) = r.flatten() {
@@ -1375,11 +1444,18 @@ impl PortForwardManager {
                     udp_done = true;
                     udp_win = r.flatten();
                     if udp_win.is_some() && !tcp_done && self.options.direct_tcp_preference_wait_ms > 0 {
-                        if let Ok(Some(Some((c, k, id)))) = tokio::time::timeout(
-                            Duration::from_millis(self.options.direct_tcp_preference_wait_ms),
-                            tcp_rx.recv(),
-                        ).await {
+                        let wait_pick = tokio::select! {
+                            _ = wait_cancelled(&mut arbiter_abort_rx) => None,
+                            w = tokio::time::timeout(
+                                Duration::from_millis(self.options.direct_tcp_preference_wait_ms),
+                                tcp_rx.recv(),
+                            ) => w.ok().flatten().flatten(),
+                        };
+                        if let Some((c, k, id)) = wait_pick {
                             break ArbiterPick::Tcp(c, k, id);
+                        }
+                        if *arbiter_abort_rx.borrow() {
+                            break ArbiterPick::None;
                         }
                         let (s, a, p, k, id) = udp_win.take().unwrap();
                         break ArbiterPick::Udp(s, a, p, k, id);
@@ -1395,8 +1471,12 @@ impl PortForwardManager {
         };
 
         let _ = race_tx.send(true);
-        if tunnel_arc.lock().unwrap().closed {
-            return;
+        {
+            let mut g = tunnel_arc.lock().unwrap();
+            g.connect_tcp_tx = None;
+            if g.closed {
+                return;
+            }
         }
 
         let listen_port = tunnel_arc.lock().unwrap().listen_port.unwrap_or(0);
@@ -1606,6 +1686,9 @@ impl PortForwardManager {
         // TCP accept + delayed outbound dialer
         if !self.options.disable_direct_tcp {
             let mut g = tunnel_arc.lock().unwrap();
+            if g.closed || g.carrier.is_some() {
+                return;
+            }
             let tid = g.tunnel_id.clone();
             let self_id = g.self_server_id.clone();
             let peer_id = g.peer_server_id.clone();
@@ -1618,13 +1701,14 @@ impl PortForwardManager {
             let t_id_pub = g.local_identity_public_key.clone();
             let target_host = g.target_host.clone();
             let target_port = g.target_port;
-            let pre: Vec<TcpStream> = g.pre_connect_tcp_sockets.drain(..).collect();
-            let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<TcpStream>();
-            let mut abort_rx = g.abort_tx.subscribe();
+            let pre: Vec<PendingTcpAdmission> = g.pre_connect_tcp_sockets.drain(..).collect();
+            let (acc_tx, mut acc_rx) =
+                mpsc::channel::<PendingTcpAdmission>(MAX_PRECONNECT_TCP_SOCKETS);
+            let abort_rx = g.abort_tx.subscribe();
+            g.connect_tcp_tx = Some(acc_tx.clone());
             drop(g);
-            tunnel_arc.lock().unwrap().connect_tcp_tx = Some(acc_tx.clone());
             for s in pre {
-                let _ = acc_tx.send(s);
+                let _ = acc_tx.try_send(s);
             }
 
             let tcp_cands: Vec<PortForwardCandidate> = msg_c
@@ -1732,13 +1816,21 @@ impl PortForwardManager {
             let t_id_a = t_id_pub.clone();
             let th_a = target_host.clone();
             tokio::spawn(async move {
-                while let Some(sock) = tokio::select! {
+                while let Some(pending) = tokio::select! {
                     s = acc_rx.recv() => s,
-                    _ = abort_acc.changed() => None,
+                    _ = wait_cancelled(&mut abort_acc) => None,
                 } {
+                    if *abort_acc.borrow()
+                        || t_acc.lock().unwrap().closed
+                        || t_acc.lock().unwrap().carrier.is_some()
+                    {
+                        drop(pending);
+                        break;
+                    }
                     let me_s = Arc::clone(&me_acc);
                     let t_s = Arc::clone(&t_acc);
                     let adopt_s = adopt_acc.clone();
+                    let mut abort_sock = abort_acc.clone();
                     let tid_s = tid_a.clone();
                     let self_s = self_a.clone();
                     let peer_s = peer_a.clone();
@@ -1749,28 +1841,32 @@ impl PortForwardManager {
                     let t_id_s = t_id_a.clone();
                     let th_s = th_a.clone();
                     tokio::spawn(async move {
-                        let Ok(auth) = authenticate_tcp_socket(
-                            sock,
-                            TcpAuthParams {
-                                tunnel_id: &tid_s,
-                                role: PortForwardRole::Target,
-                                self_server_id: &self_s,
-                                peer_server_id: &peer_s,
-                                capability: &cap_s,
-                                admission_key: &adm,
-                                ecdh_secret: &shared,
-                                listen_public_key: &l_pub_s,
-                                target_public_key: &t_pub_s,
-                                listen_identity_public_key: &l_id_s,
-                                target_identity_public_key: &t_id_s,
-                                is_initiator: false,
-                                handshake_ms: hs_ms,
+                        let PendingTcpAdmission { stream: sock, _permit } = pending;
+                        let auth = tokio::select! {
+                            r = authenticate_tcp_socket(
+                                sock,
+                                TcpAuthParams {
+                                    tunnel_id: &tid_s,
+                                    role: PortForwardRole::Target,
+                                    self_server_id: &self_s,
+                                    peer_server_id: &peer_s,
+                                    capability: &cap_s,
+                                    admission_key: &adm,
+                                    ecdh_secret: &shared,
+                                    listen_public_key: &l_pub_s,
+                                    target_public_key: &t_pub_s,
+                                    listen_identity_public_key: &l_id_s,
+                                    target_identity_public_key: &t_id_s,
+                                    is_initiator: false,
+                                    handshake_ms: hs_ms,
+                                },
+                            ) => match r {
+                                Ok(a) => a,
+                                Err(_) => return,
                             },
-                        )
-                        .await
-                        else {
-                            return;
+                            _ = wait_cancelled(&mut abort_sock) => return,
                         };
+                        drop(_permit);
                         adopt_s(
                             auth, me_s, t_s, tid_s, self_s, peer_s, l_pub_s, t_pub_s, l_id_s,
                             t_id_s, th_s, target_port,
@@ -1780,10 +1876,11 @@ impl PortForwardManager {
             });
 
             if !tcp_cands.is_empty() {
+                let mut abort_dial_wait = abort_rx.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(dial_delay)) => {}
-                        _ = abort_rx.changed() => return,
+                        _ = wait_cancelled(&mut abort_dial_wait) => return,
                     }
                     if t_tcp.lock().unwrap().closed || t_tcp.lock().unwrap().carrier.is_some() {
                         return;
@@ -1808,7 +1905,7 @@ impl PortForwardManager {
                                     Duration::from_millis(conn_ms),
                                     TcpStream::connect((c.host.as_str(), c.port)),
                                 ) => r,
-                                _ = a_d.changed() => return,
+                                _ = wait_cancelled(&mut a_d) => return,
                             };
                             let Ok(Ok(stream)) = conn else {
                                 return;
@@ -1816,27 +1913,29 @@ impl PortForwardManager {
                             if t_d.lock().unwrap().closed || t_d.lock().unwrap().carrier.is_some() {
                                 return;
                             }
-                            let Ok(auth) = authenticate_tcp_socket(
-                                stream,
-                                TcpAuthParams {
-                                    tunnel_id: &tid_d,
-                                    role: PortForwardRole::Target,
-                                    self_server_id: &self_d,
-                                    peer_server_id: &peer_d,
-                                    capability: &cap_d,
-                                    admission_key: &adm,
-                                    ecdh_secret: &shared,
-                                    listen_public_key: &l_pub_d,
-                                    target_public_key: &t_pub_d,
-                                    listen_identity_public_key: &l_id_d,
-                                    target_identity_public_key: &t_id_d,
-                                    is_initiator: true,
-                                    handshake_ms: hs_ms,
+                            let auth = tokio::select! {
+                                r = authenticate_tcp_socket(
+                                    stream,
+                                    TcpAuthParams {
+                                        tunnel_id: &tid_d,
+                                        role: PortForwardRole::Target,
+                                        self_server_id: &self_d,
+                                        peer_server_id: &peer_d,
+                                        capability: &cap_d,
+                                        admission_key: &adm,
+                                        ecdh_secret: &shared,
+                                        listen_public_key: &l_pub_d,
+                                        target_public_key: &t_pub_d,
+                                        listen_identity_public_key: &l_id_d,
+                                        target_identity_public_key: &t_id_d,
+                                        is_initiator: true,
+                                        handshake_ms: hs_ms,
+                                    },
+                                ) => match r {
+                                    Ok(a) => a,
+                                    Err(_) => return,
                                 },
-                            )
-                            .await
-                            else {
-                                return;
+                                _ = wait_cancelled(&mut a_d) => return,
                             };
                             adopt_d(
                                 auth, me_d, t_d, tid_d, self_d, peer_d, l_pub_d, t_pub_d, l_id_d,
@@ -2787,5 +2886,189 @@ mod tests {
         mgr_l.close_all("test_done").await;
         let _ = std::fs::remove_dir_all(&dir_l);
         let _ = std::fs::remove_dir_all(&dir_t);
+    }
+
+    #[tokio::test]
+    async fn enforces_continuous_direct_tcp_admission_cap_and_cancellation() {
+        for role in ["target", "listen"] {
+            let dir = temp_state_dir(&format!("tcp-cap-{role}"));
+            let dir_peer = temp_state_dir(&format!("tcp-cap-peer-{role}"));
+            let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<Value>();
+            let (peer_ws_tx, mut peer_ws_rx) = mpsc::unbounded_channel::<Value>();
+            let mgr = PortForwardManager::new(
+                dir.clone(),
+                ws_tx,
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions {
+                    disable_direct_tcp: false,
+                    disable_direct_udp: true,
+                    handshake_ms: 8_000,
+                    direct_tcp_connect_ms: 8_000,
+                    interface_addrs_override: Some(vec!["127.0.0.1".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let peer_mgr = PortForwardManager::new(
+                dir_peer.clone(),
+                peer_ws_tx,
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions {
+                    disable_direct_tcp: true,
+                    disable_direct_udp: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let cap = B64URL.encode([0x66u8; 32]);
+            let tid = format!("tun-tcp-cap-{role}-1");
+            let peer_role = if role == "target" { "listen" } else { "target" };
+            let mut prep = json!({
+                "type": msg::PREPARE,
+                "tunnelId": tid,
+                "role": role,
+                "capability": cap,
+                "selfServerId": "srv-self",
+                "peerServerId": "srv-peer",
+                "transport": "auto",
+                "iceServers": [],
+                "ttlMs": 60_000
+            });
+            if role == "listen" {
+                prep["listenHost"] = json!("127.0.0.1");
+                prep["listenPort"] = json!(0);
+            } else {
+                prep["targetHost"] = json!("127.0.0.1");
+                prep["targetPort"] = json!(9999);
+            }
+            mgr.handle_inbound_message(&prep).await;
+
+            let mut peer_prep = json!({
+                "type": msg::PREPARE,
+                "tunnelId": tid,
+                "role": peer_role,
+                "capability": cap,
+                "selfServerId": "srv-peer",
+                "peerServerId": "srv-self",
+                "transport": "auto",
+                "iceServers": [],
+                "ttlMs": 60_000
+            });
+            if peer_role == "listen" {
+                peer_prep["listenHost"] = json!("127.0.0.1");
+                peer_prep["listenPort"] = json!(0);
+            } else {
+                peer_prep["targetHost"] = json!("127.0.0.1");
+                peer_prep["targetPort"] = json!(9999);
+            }
+            peer_mgr.handle_inbound_message(&peer_prep).await;
+
+            let ready = ws_rx.recv().await.unwrap();
+            let peer_ready = peer_ws_rx.recv().await.unwrap();
+            let p2p_tcp_port = ready["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["transport"] == "tcp")
+                .expect("expected direct tcp host candidate")["port"]
+                .as_u64()
+                .unwrap() as u16;
+            let sem = mgr.pending_tcp_semaphore(&tid).unwrap();
+            assert_eq!(sem.available_permits(), MAX_PRECONNECT_TCP_SOCKETS);
+
+            // 1) Pre-connect phase: fill half the continuous budget BEFORE CONNECT.
+            let pre_count = MAX_PRECONNECT_TCP_SOCKETS / 2;
+            let mut held_clients = Vec::new();
+            for _ in 0..pre_count {
+                let s = TcpStream::connect(("127.0.0.1", p2p_tcp_port)).await.unwrap();
+                held_clients.push(s);
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while sem.available_permits() != MAX_PRECONNECT_TCP_SOCKETS - pre_count {
+                assert!(tokio::time::Instant::now() < deadline, "pre-connect permits did not reserve");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // 2) Connect phase: drain pre-connect into authenticate_tcp_socket tasks AND
+            // fill the remaining half of the shared budget post-CONNECT.
+            // Pass a closed local TCP candidate for listen arbiter so `have_tcp` is armed
+            // without dialing Listen's own p2p listener.
+            let dead_port = {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let fake_cand = json!([{
+                "type": "host",
+                "transport": "tcp",
+                "host": "127.0.0.1",
+                "port": dead_port,
+                "priority": 100
+            }]);
+            mgr.handle_inbound_message(&json!({
+                "type": msg::CONNECT,
+                "tunnelId": tid,
+                "role": role,
+                "peerCandidates": if role == "listen" { &fake_cand } else { &peer_ready["candidates"] },
+                "peerPublicKey": peer_ready["publicKey"],
+                "peerKeyProof": peer_ready["keyProof"],
+                "peerIdentityPublicKey": peer_ready["identityPublicKey"],
+                "peerIdentitySignature": peer_ready["identitySignature"],
+                "transport": "auto"
+            }))
+            .await;
+
+            let post_count = MAX_PRECONNECT_TCP_SOCKETS - pre_count;
+            for _ in 0..post_count {
+                let s = TcpStream::connect(("127.0.0.1", p2p_tcp_port)).await.unwrap();
+                held_clients.push(s);
+            }
+            let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+            while sem.available_permits() != 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline2,
+                    "role {role}: continuous budget should reach 0 across pre-connect + active auth ({} left)",
+                    sem.available_permits()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // 3) Excess requests beyond MAX_PRECONNECT_TCP_SOCKETS must fail closed immediately.
+            for _ in 0..8 {
+                let mut extra = TcpStream::connect(("127.0.0.1", p2p_tcp_port)).await.unwrap();
+                let mut buf = [0u8; 16];
+                let n = tokio::time::timeout(Duration::from_millis(500), extra.read(&mut buf))
+                    .await
+                    .expect("excess socket should be closed immediately, not held")
+                    .unwrap_or(0);
+                assert_eq!(n, 0, "excess socket must observe immediate EOF");
+            }
+            assert_eq!(sem.available_permits(), 0);
+
+            // 4) Closing tunnel immediately cancels all pending unauthenticated tasks and sockets
+            // well before the 8_000ms handshake timeout.
+            mgr.close_all("test_cancel").await;
+            let deadline3 = tokio::time::Instant::now() + Duration::from_secs(1);
+            while sem.available_permits() != MAX_PRECONNECT_TCP_SOCKETS {
+                assert!(
+                    tokio::time::Instant::now() < deadline3,
+                    "role {role}: close must immediately cancel all pending TCP auth tasks (permits={})",
+                    sem.available_permits()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for mut client in held_clients {
+                let mut buf = [0u8; 16];
+                let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+                    .await
+                    .expect("pending socket should close immediately on tunnel close")
+                    .unwrap_or(0);
+                assert_eq!(n, 0);
+            }
+
+            peer_mgr.close_all("test_done").await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir_peer);
+        }
     }
 }
