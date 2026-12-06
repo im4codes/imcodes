@@ -58,6 +58,7 @@ interface Props {
   onPathClick?: (path: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   /** Called to download a file path. Only shown for paths with extensions. */
   onDownload?: ChatPathDownloadHandler;
@@ -70,6 +71,7 @@ interface RenderContext {
   onPathClick?: (path: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -77,6 +79,7 @@ interface RenderContext {
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   downloadLabel: string;
   htmlPreviewLabel: string;
+  remoteDesktopLabels: { copy: string; copied: string; quote: string };
   trailingCloudDocId?: string | null;
 }
 
@@ -88,6 +91,7 @@ function CodeBlock({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -95,12 +99,14 @@ function CodeBlock({
   onOpenLocalWebPreview,
   downloadLabel,
   htmlPreviewLabel,
+  remoteDesktopLabels,
 }: {
   lang?: string;
   text: string;
   onPathClick?: (path: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -108,6 +114,7 @@ function CodeBlock({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   downloadLabel: string;
   htmlPreviewLabel: string;
+  remoteDesktopLabels: { copy: string; copied: string; quote: string };
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
@@ -124,6 +131,7 @@ function CodeBlock({
     onPathClick,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
     onUrlClick,
     onDownload,
     onHtmlPreview,
@@ -131,6 +139,7 @@ function CodeBlock({
     onOpenLocalWebPreview,
     downloadLabel,
     htmlPreviewLabel,
+    remoteDesktopLabels,
   };
 
   return (
@@ -141,6 +150,7 @@ function CodeBlock({
           <button
             type="button"
             class={`chat-code-copy-btn${copied ? ' is-copied' : ''}`}
+            data-copy-ignore="true"
             onClick={handleCopy}
             title={copied ? t('common.copied') : t('common.copy')}
             aria-label={copied ? t('common.copied') : t('common.copy')}
@@ -273,6 +283,8 @@ function renderToken(
             targetId: rdTag.targetId,
             content: rdTag.name,
             onRemoteDesktopClick: ctx.onRemoteDesktopClick,
+            onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
           });
         }
         const cloudDocIdToken = extractCloudDocIdToken(t.text);
@@ -334,6 +346,7 @@ function renderToken(
           onPathClick={ctx.onPathClick}
           onCloudDocClick={ctx.onCloudDocClick}
           onRemoteDesktopClick={ctx.onRemoteDesktopClick}
+          onRemoteDesktopQuote={ctx.onRemoteDesktopQuote}
           onUrlClick={ctx.onUrlClick}
           onDownload={ctx.onDownload}
           onHtmlPreview={ctx.onHtmlPreview}
@@ -341,6 +354,7 @@ function renderToken(
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           downloadLabel={ctx.downloadLabel}
           htmlPreviewLabel={ctx.htmlPreviewLabel}
+          remoteDesktopLabels={ctx.remoteDesktopLabels}
         />
       );
     }
@@ -583,6 +597,8 @@ function splitPathsAndUrlsInternal(
   return splitTextWithCloudDocsAndUrls(text, {
     onCloudDocClick: ctx.onCloudDocClick,
     onRemoteDesktopClick: ctx.onRemoteDesktopClick,
+    onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+    remoteDesktopLabels: ctx.remoteDesktopLabels,
     onUrlClick: ctx.onUrlClick,
     onOpenLocalWebPreview: ctx.onOpenLocalWebPreview,
     renderPlainText: (chunkText, baseOffset) => {
@@ -805,7 +821,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
   return tokens;
 }
 
-export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, onCloudDocClick, onRemoteDesktopClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview }: Props) {
+export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview }: Props) {
   const { t } = useTranslation();
   // A streaming block re-parses at most every STREAMING_MARKDOWN_REFRESH_MS
   // (a THROTTLE with a trailing update: a steady stream can never starve it, and
@@ -856,6 +872,7 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
     onPathClick,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
     onUrlClick,
     onDownload,
     onHtmlPreview,
@@ -863,7 +880,12 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
     onOpenLocalWebPreview,
     downloadLabel: t('upload.download_file'),
     htmlPreviewLabel: t('chat.html_preview', 'Render HTML'),
-  }), [onPathClick, onCloudDocClick, onRemoteDesktopClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview, t]);
+    remoteDesktopLabels: {
+      copy: t('common.copy'),
+      copied: t('common.copied'),
+      quote: t('common.quote'),
+    },
+  }), [onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview, t]);
 
   if (skipRichTextEnhancement) {
     return (

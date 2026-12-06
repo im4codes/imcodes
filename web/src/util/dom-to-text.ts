@@ -32,8 +32,15 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-bubble-time',
   'chat-code-copy-btn',
   'chat-dl-btn',
+  'chat-html-preview-btn',
   'chat-attachment-dl-btn',
-  'chat-attachment-dl-btn',
+  'chat-tts-btn',
+  'chat-tool-fold-btn',
+  'chat-tool-fold-collapse',
+  'chat-tool-block-toggle',
+  'chat-tool-detail-summary',
+  'chat-supervision-prompt-toggle',
+  'chat-supervision-status-run-toggle',
   'chat-code-lang',
   'chat-code-titlebar',
   'chat-code-header',
@@ -44,14 +51,19 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-user-retry-btn',
   'chat-user-message-fold-toggle',
   'chat-loopback-actions',
+  'chat-remote-desktop-actions',
+  'chat-remote-desktop-action-btn',
   'chat-sel-menu',
 ]);
 
 const COPY_TEXT_ATTR = 'data-copy-text';
+const COPY_IGNORE_ATTR = 'data-copy-ignore';
 const COPY_REFERENCE = `[${COPY_TEXT_ATTR}]`;
+const COPY_IGNORE_SELECTOR = `[${COPY_IGNORE_ATTR}="true"]`;
 const LOCAL_IMAGE_PREVIEW = '.chat-local-image-preview';
 const SELECTION_BOUNDARY = [
   COPY_REFERENCE,
+  COPY_IGNORE_SELECTOR,
   LOCAL_IMAGE_PREVIEW,
   ...Array.from(IGNORED_CLASSES, (cls) => `.${cls}`),
 ].join(', ');
@@ -75,6 +87,7 @@ interface WalkContext {
 }
 
 function hasIgnoredClass(el: Element): boolean {
+  if (el.getAttribute(COPY_IGNORE_ATTR) === 'true') return true;
   for (const cls of IGNORED_CLASSES) {
     if (el.classList.contains(cls)) return true;
   }

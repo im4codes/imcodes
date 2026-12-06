@@ -613,7 +613,7 @@ vi.mock('../../src/components/ChatMarkdown.js', async () => {
   return {
     ChatMarkdown: (props: Parameters<typeof actual.ChatMarkdown>[0]) => {
       chatMarkdownRenderSpy(props.text);
-      if (props.onCloudDocClick || props.onRemoteDesktopClick) {
+      if (props.onCloudDocClick || props.onRemoteDesktopClick || props.onRemoteDesktopQuote || props.text.includes('[RemoteDesktop:')) {
         return <actual.ChatMarkdown {...props} />;
       }
       const { text, onUrlClick } = props;
@@ -3605,6 +3605,85 @@ describe('ChatView', () => {
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '6000000001');
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, 'srv_beta_01');
     expect(onPreviewFile).not.toHaveBeenCalled();
+  });
+
+  it('wires RemoteDesktop Copy/Quick-Quote buttons in ChatView and strips action buttons on right-click/clipboard copy', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onQuote = vi.fn();
+    const { container, rerender } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-rd-q',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:34:00Z').getTime(),
+            payload: { text: '[RemoteDesktop: Alpha Node | id=6000000001] 帮我检查 ./demo.html' },
+          },
+          {
+            eventId: 'evt-assistant-rd-q',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:35:00Z').getTime(),
+            payload: { text: '已连接 [RemoteDesktop: Beta Host | id=srv_beta_01] 并生成 ./demo.html' },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onPreviewFile={vi.fn()}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+
+    const userQuoteBtn = container.querySelector('.chat-user [data-testid="chat-remote-desktop-quote-btn"]') as HTMLElement | null;
+    const assistantQuoteBtn = container.querySelector('.chat-assistant [data-testid="chat-remote-desktop-quote-btn"]') as HTMLElement | null;
+    expect(userQuoteBtn).toBeTruthy();
+    expect(assistantQuoteBtn).toBeTruthy();
+
+    fireEvent.click(userQuoteBtn!);
+    expect(onQuote).toHaveBeenCalledWith('[RemoteDesktop: Alpha Node | id=6000000001]');
+    expect(onRemoteDesktopClick).not.toHaveBeenCalled();
+
+    // Verify ClipboardEvent copy over the assistant message preserves citation + path while excluding download/preview/copy/quote glyphs
+    const assistantEvent = container.querySelector('.chat-assistant') as HTMLElement;
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(assistantEvent);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const setData = vi.fn();
+    const copy = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, 'clipboardData', { value: { setData } });
+    try {
+      expect(fireEvent(document.body, copy)).toBe(false);
+      expect(setData).toHaveBeenCalledWith('text/plain', '已连接 [RemoteDesktop: Beta Host | id=srv_beta_01] 并生成 ./demo.html');
+    } finally {
+      selection.removeAllRanges();
+    }
+
+    // Preview mode must hide quick quote buttons even if onQuote is provided
+    rerender(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-assistant-rd-q',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:35:00Z').getTime(),
+            payload: { text: '已连接 [RemoteDesktop: Beta Host | id=srv_beta_01]' },
+          },
+        ] as any}
+        loading={false}
+        preview
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onQuote={onQuote}
+      />,
+    );
+    expect(container.querySelector('[data-testid="chat-remote-desktop-quote-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="chat-remote-desktop-copy-btn"]')).toBeTruthy();
   });
 
   it('hides split file panel toggle and right file browser when hideFilePanel is true', () => {

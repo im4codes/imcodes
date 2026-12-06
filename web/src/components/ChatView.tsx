@@ -157,6 +157,7 @@ import {
   renderChatPathActions,
   splitTextWithCloudDocsAndUrls,
   type ChatPathDownloadHandler,
+  type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
 import { scaledCssFontPx, CHAT_FONT_SIZE_VAR } from '../global-font.js';
@@ -389,6 +390,7 @@ interface AssistantBlockProps {
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -3801,6 +3803,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const pathClickHandler = ws && !preview ? handlePathClick : undefined;
   const cloudDocClickHandler = onCloudDocClick;
   const remoteDesktopClickHandler = !preview ? onRemoteDesktopClick : undefined;
+  const remoteDesktopQuoteHandler = !preview ? onQuote : undefined;
   const htmlPreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleHtmlPreview : undefined;
   const imagePreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleImagePreview : undefined;
   const fileChangeOpenHandler = ws && !preview && onPreviewFile ? handleFileChangeOpen : undefined;
@@ -3834,6 +3837,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         closePreview();
         remoteDesktopClickHandler(targetId);
       } : undefined}
+      onRemoteDesktopQuote={remoteDesktopQuoteHandler ? (citation) => {
+        closePreview();
+        remoteDesktopQuoteHandler(citation);
+      } : undefined}
       onUrlClick={urlClickHandler ? (url) => {
         closePreview();
         urlClickHandler(url);
@@ -3846,7 +3853,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         onOpenLocalWebPreview(target);
       } : undefined}
     />
-  ), [cloudDocClickHandler, downloadHandler, htmlPreviewHandler, imagePreviewHandler, onOpenLocalWebPreview, pathClickHandler, remoteDesktopClickHandler, urlClickHandler]);
+  ), [cloudDocClickHandler, downloadHandler, htmlPreviewHandler, imagePreviewHandler, onOpenLocalWebPreview, pathClickHandler, remoteDesktopClickHandler, remoteDesktopQuoteHandler, urlClickHandler]);
 
   // Tool-call/detail visibility preference (shared cache via usePref). Tri-state:
   //   value === true  → developer view, show tool/file/thinking rows
@@ -6798,6 +6805,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   onPathClick={pathClickHandler}
                   onCloudDocClick={cloudDocClickHandler}
                   onRemoteDesktopClick={remoteDesktopClickHandler}
+                  onRemoteDesktopQuote={remoteDesktopQuoteHandler}
                   onUrlClick={urlClickHandler}
                   onDownload={downloadHandler}
                   onHtmlPreview={htmlPreviewHandler}
@@ -6809,18 +6817,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               );
             }
             if (item.type === 'tool-group') {
-              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
+              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -6831,6 +6839,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onPathClick={pathClickHandler}
                     onCloudDocClick={cloudDocClickHandler}
                     onRemoteDesktopClick={remoteDesktopClickHandler}
+                    onRemoteDesktopQuote={remoteDesktopQuoteHandler}
                     onUrlClick={urlClickHandler}
                     onFileChangeOpen={fileChangeOpenHandler}
                     onDownload={downloadHandler}
@@ -7217,6 +7226,7 @@ function ToolBlockFold({
             <button
               type="button"
               class="chat-tool-fold-collapse"
+              data-copy-ignore="true"
               aria-expanded={expanded}
               aria-label={action}
               title={action}
@@ -7578,6 +7588,7 @@ function ToolActivitySummary({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7593,6 +7604,7 @@ function ToolActivitySummary({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -7790,6 +7802,7 @@ function ToolActivitySummary({
                 onPathClick={onPathClick}
                 onCloudDocClick={onCloudDocClick}
                 onRemoteDesktopClick={onRemoteDesktopClick}
+                onRemoteDesktopQuote={onRemoteDesktopQuote}
                 onUrlClick={onUrlClick}
                 onDownload={onDownload}
                 onHtmlPreview={onHtmlPreview}
@@ -7803,6 +7816,7 @@ function ToolActivitySummary({
           <button
             type="button"
             class="chat-tool-activity chat-tool-activity-collapse-footer"
+            data-copy-ignore="true"
             aria-expanded={expanded}
             aria-label={action}
             title={action}
@@ -7826,6 +7840,7 @@ function ToolCallGroup({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7838,6 +7853,7 @@ function ToolCallGroup({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -7857,20 +7873,20 @@ function ToolCallGroup({
 
   return (
     <div class="chat-tool-group">
-      <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />
+      <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />
       <div class="chat-tool-group-indent">
         {middle.length > 0 && (
           expanded ? (
-            middle.map((ev) => <ChatEvent key={ev.eventId} event={ev} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />)
+            middle.map((ev) => <ChatEvent key={ev.eventId} event={ev} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />)
           ) : (
-            <button class="chat-tool-fold-btn" onClick={() => setExpanded(true)}>
+            <button type="button" class="chat-tool-fold-btn" data-copy-ignore="true" onClick={() => setExpanded(true)}>
               {t('chat.tool_group_more', { count: middle.length })}
             </button>
           )
         )}
-        {last && <ChatEvent event={last} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} showTime />}
+        {last && <ChatEvent event={last} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} showTime />}
         {expanded && middle.length > 0 && (
-          <button class="chat-tool-fold-btn" onClick={() => setExpanded(false)}>
+          <button type="button" class="chat-tool-fold-btn" data-copy-ignore="true" onClick={() => setExpanded(false)}>
             {t('chat.tool_group_collapse')}
           </button>
         )}
@@ -7896,6 +7912,7 @@ const AssistantBlock = memo(function AssistantBlock({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -7921,7 +7938,7 @@ const AssistantBlock = memo(function AssistantBlock({
       class={`chat-event chat-assistant${automation ? ' chat-assistant-automation' : ''}${statusOnly ? ' chat-assistant-status-only' : ''}`}
       data-event-id={eventId}
     >
-      {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
+      {text && <ChatMarkdown text={displayText} cacheKey={eventId} streaming={streaming} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} />}
       {status && (
         <span
           class={`chat-execution-status-chip ${status.className}`}
@@ -7942,6 +7959,7 @@ const AssistantBlock = memo(function AssistantBlock({
               <button
                 type="button"
                 class={`chat-tts-btn${ttsSpeaking ? ' is-speaking' : ''}`}
+                data-copy-ignore="true"
                 aria-label={t(ttsSpeaking ? 'chat.tts_stop' : 'chat.tts_speak')}
                 title={t(ttsSpeaking ? 'chat.tts_stop' : 'chat.tts_speak')}
                 onClick={(e) => {
@@ -8028,7 +8046,9 @@ function AttachmentDownloadButton({
         {error ? `\u{26A0} ${error}` : `\u{1F4CE} ${label}${sizeLabel}`}
       </button>
       <button
+        type="button"
         class="chat-attachment-dl-btn"
+        data-copy-ignore="true"
         onClick={() => {
           setError(null);
           if (!downloadId) {
@@ -8061,6 +8081,7 @@ function AttachmentDownloadButton({
         <button
           type="button"
           class="chat-attachment-dl-btn chat-html-preview-btn"
+          data-copy-ignore="true"
           onClick={() => {
             setError(null);
             onHtmlPreview(att.daemonPath!);
@@ -8113,6 +8134,7 @@ function SupervisionAutomationPrompt({
       <button
         type="button"
         class="chat-supervision-prompt-toggle"
+        data-copy-ignore="true"
         aria-expanded={expanded}
         aria-label={`${label}: ${actionLabel}`}
         title={actionLabel}
@@ -8213,6 +8235,7 @@ function ToolCallRow({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -8227,6 +8250,7 @@ function ToolCallRow({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -8234,6 +8258,11 @@ function ToolCallRow({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
 }) {
   const { t } = useTranslation();
+  const remoteDesktopLabels: ChatRemoteDesktopActionLabels = {
+    copy: t('common.copy'),
+    copied: t('common.copied'),
+    quote: t('common.quote'),
+  };
   const callPayloadInput = Object.prototype.hasOwnProperty.call(event.payload, '_callPayloadInput')
     ? event.payload._callPayloadInput
     : event.payload.input;
@@ -8283,6 +8312,7 @@ function ToolCallRow({
               <button
                 type="button"
                 class="chat-tool-block-toggle"
+                data-copy-ignore="true"
                 aria-expanded={expanded}
                 aria-label={action}
                 title={action}
@@ -8291,7 +8321,7 @@ function ToolCallRow({
                 <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
               </button>
               <span class="chat-tool-name">{toolName}</span>
-              {toolInputFirstLine && <span class="chat-tool-input">{' '}{splitPathsAndUrls(toolInputFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>}
+              {toolInputFirstLine && <span class="chat-tool-input">{' '}{splitPathsAndUrls(toolInputFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>}
               <span class="chat-tool-meta">
                 {running ? (
                   <span
@@ -8318,13 +8348,13 @@ function ToolCallRow({
             </div>
             {toolInputRemainingLines !== null && (
               <div class="chat-event chat-tool chat-tool-fold-continuation">
-                <span class="chat-tool-input">{splitPathsAndUrls(toolInputRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>
+                <span class="chat-tool-input">{splitPathsAndUrls(toolInputRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>
               </div>
             )}
             {previewText && (
               <div class="chat-event chat-tool chat-tool-result-preview">
                 <span class={toolError ? 'chat-tool-error' : 'chat-tool-output'}>
-                  {splitPathsAndUrls(toolFoldDisplayText(previewText, expanded), onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}
+                  {splitPathsAndUrls(toolFoldDisplayText(previewText, expanded), onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}
                 </span>
               </div>
             )}
@@ -8352,6 +8382,7 @@ const ChatEvent = memo(function ChatEvent({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onFileChangeOpen,
   onDownload,
@@ -8372,6 +8403,7 @@ const ChatEvent = memo(function ChatEvent({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onFileChangeOpen?: (path: string, preferDiff?: boolean) => void;
   onDownload?: ChatPathDownloadHandler;
@@ -8387,6 +8419,11 @@ const ChatEvent = memo(function ChatEvent({
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
+  const remoteDesktopLabels: ChatRemoteDesktopActionLabels = {
+    copy: t('common.copy'),
+    copied: t('common.copied'),
+    quote: t('common.quote'),
+  };
   switch (event.type) {
     case 'user.message': {
       const rawUserText = String(event.payload.text ?? '');
@@ -8471,6 +8508,7 @@ const ChatEvent = memo(function ChatEvent({
                 <button
                   type="button"
                   class="chat-user-retry-btn"
+                  data-copy-ignore="true"
                   onClick={() => onResendFailed(commandId, rawUserText)}
                 >
                   {t('chat.retrySend', 'Retry')}
@@ -8505,6 +8543,7 @@ const ChatEvent = memo(function ChatEvent({
               onPathClick={onPathClick}
               onCloudDocClick={onCloudDocClick}
               onRemoteDesktopClick={onRemoteDesktopClick}
+              onRemoteDesktopQuote={onRemoteDesktopQuote}
               onUrlClick={onUrlClick}
               onDownload={onDownload}
               onHtmlPreview={onHtmlPreview}
@@ -8575,7 +8614,7 @@ const ChatEvent = memo(function ChatEvent({
           {findingsPreview && (
             <details>
               <summary>{t('peerAuditResult.findingsPreview')}</summary>
-              <ChatMarkdown text={findingsPreview} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onUrlClick={onUrlClick} onOpenLocalWebPreview={onOpenLocalWebPreview} />
+              <ChatMarkdown text={findingsPreview} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onOpenLocalWebPreview={onOpenLocalWebPreview} />
             </details>
           )}
           <ChatTime ts={event.ts} />
@@ -8658,6 +8697,7 @@ const ChatEvent = memo(function ChatEvent({
                     onPathClick={onPathClick}
                     onCloudDocClick={onCloudDocClick}
                     onRemoteDesktopClick={onRemoteDesktopClick}
+                    onRemoteDesktopQuote={onRemoteDesktopQuote}
                     onUrlClick={onUrlClick}
                     onDownload={onDownload}
                     onHtmlPreview={onHtmlPreview}
@@ -8673,6 +8713,7 @@ const ChatEvent = memo(function ChatEvent({
                   onPathClick={onPathClick}
                   onCloudDocClick={onCloudDocClick}
                   onRemoteDesktopClick={onRemoteDesktopClick}
+                  onRemoteDesktopQuote={onRemoteDesktopQuote}
                   onUrlClick={onUrlClick}
                   onDownload={onDownload}
                   onHtmlPreview={onHtmlPreview}
@@ -8716,6 +8757,7 @@ const ChatEvent = memo(function ChatEvent({
           onPathClick={onPathClick}
           onCloudDocClick={onCloudDocClick}
           onRemoteDesktopClick={onRemoteDesktopClick}
+          onRemoteDesktopQuote={onRemoteDesktopQuote}
           onUrlClick={onUrlClick}
           onDownload={onDownload}
           onHtmlPreview={onHtmlPreview}
@@ -8751,6 +8793,7 @@ const ChatEvent = memo(function ChatEvent({
                   <button
                     type="button"
                     class="chat-tool-block-toggle"
+                    data-copy-ignore="true"
                     aria-expanded={expanded}
                     aria-label={action}
                     title={action}
@@ -8758,7 +8801,7 @@ const ChatEvent = memo(function ChatEvent({
                   >
                     <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
                   </button>
-                  <span class={resultClass}>{splitPathsAndUrls(resultFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>
+                  <span class={resultClass}>{splitPathsAndUrls(resultFirstLine, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>
                   <span class="chat-tool-meta">
                     <span
                       class={`chat-tool-state${error ? ' is-failed' : ' is-complete'}`}
@@ -8772,7 +8815,7 @@ const ChatEvent = memo(function ChatEvent({
                 </div>
                 {resultRemainingLines !== null && (
                   <div class="chat-event chat-tool chat-tool-fold-continuation">
-                    <span class={resultClass}>{splitPathsAndUrls(resultRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick)}</span>
+                    <span class={resultClass}>{splitPathsAndUrls(resultRemainingLines, onPathClick, onUrlClick, onDownload, onHtmlPreview, onImagePreview, t('upload.download_file'), t('chat.html_preview', 'Render HTML'), onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, remoteDesktopLabels)}</span>
                   </div>
                 )}
                 {expanded && <ToolResultDetailPanel detail={detail} payloadOutput={event.payload.output} />}
@@ -9100,6 +9143,7 @@ function SupervisionStatusRun({ item }: { item: ViewItem }) {
       <button
         type="button"
         class="chat-supervision-status-run-toggle"
+        data-copy-ignore="true"
         aria-expanded={expanded}
         aria-controls={detailsId}
         aria-label={t('chat.supervision_status_run.aria', { status: statusLabel, timeRange, action: actionLabel })}
@@ -9543,6 +9587,7 @@ function UserMessageText({
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onRemoteDesktopQuote,
   onUrlClick,
   onDownload,
   onHtmlPreview,
@@ -9557,6 +9602,7 @@ function UserMessageText({
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -9580,6 +9626,12 @@ function UserMessageText({
     onOpenLocalWebPreview,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels: {
+      copy: t('common.copy'),
+      copied: t('common.copied'),
+      quote: t('common.quote'),
+    },
     compactPathBadge,
     hoistImagePreviews: compactPathBadge,
     taggedAttachmentPathsOnly: compactPathBadge,
@@ -9645,6 +9697,7 @@ function UserMessageText({
         <button
           type="button"
           class="chat-user-message-fold-toggle"
+          data-copy-ignore="true"
           aria-expanded={expanded}
           onClick={() => setExpanded((value) => !value)}
         >
@@ -9713,6 +9766,8 @@ interface SplitPathsAndUrlsOptions {
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
+  onRemoteDesktopQuote?: (text: string) => void;
+  remoteDesktopLabels?: ChatRemoteDesktopActionLabels;
   compactPathBadge?: boolean;
   hoistImagePreviews?: boolean;
   /** When true, only `#N:(path)` attachment tags are formatted; bare `/` prose is left as plain text. */
@@ -9745,6 +9800,8 @@ function splitPathsAndUrlsCore(
     onOpenLocalWebPreview,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels,
     compactPathBadge = false,
     hoistImagePreviews = false,
     taggedAttachmentPathsOnly = false,
@@ -9760,6 +9817,7 @@ function splitPathsAndUrlsCore(
     && !onOpenLocalWebPreview
     && !onCloudDocClick
     && !onRemoteDesktopClick
+    && !onRemoteDesktopQuote
     && !hasCloudDocText
     && !hasRemoteDesktopText
     && !compactPathBadge
@@ -9790,6 +9848,8 @@ function splitPathsAndUrlsCore(
   const nodes = splitTextWithCloudDocsAndUrls(text, {
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels,
     onUrlClick,
     onOpenLocalWebPreview,
     omitEmptyFallback: hoistImagePreviews && compactPathBadge,
@@ -9911,6 +9971,8 @@ function splitPathsAndUrls(
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler,
   onCloudDocClick?: (docId: string) => void,
   onRemoteDesktopClick?: (targetId: string) => void,
+  onRemoteDesktopQuote?: (text: string) => void,
+  remoteDesktopLabels?: ChatRemoteDesktopActionLabels,
 ): h.JSX.Element[] {
   return splitPathsAndUrlsCore(text, {
     onPathClick,
@@ -9923,6 +9985,8 @@ function splitPathsAndUrls(
     onOpenLocalWebPreview,
     onCloudDocClick,
     onRemoteDesktopClick,
+    onRemoteDesktopQuote,
+    remoteDesktopLabels,
   }).nodes;
 }
 

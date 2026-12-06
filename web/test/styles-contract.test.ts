@@ -2613,4 +2613,35 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.controlled-nodes-panel \.controlled-nodes-group-filter\s*\{[^}]*flex-wrap:\s*nowrap[^}]*overflow-x:\s*auto/);
     expect(mobileBlocks).toMatch(/\.controlled-nodes-panel \.controlled-nodes-group-filter \.controlled-nodes-team-chip\s*\{[^}]*flex:\s*0 0 auto[^}]*white-space:\s*nowrap/);
   });
+
+  it('styles RemoteDesktop copy/quote action buttons and disables user-select on contentless chat UI buttons', () => {
+    expect(cssWithoutComments).toMatch(/\.chat-remote-desktop-actions-wrap\s*\{[^}]*display:\s*inline-flex/);
+    expect(cssWithoutComments).toMatch(/\.chat-remote-desktop-actions\s*\{[^}]*display:\s*inline-flex/);
+    expect(cssWithoutComments).toMatch(/\.chat-remote-desktop-action-btn\s*\{[^}]*display:\s*inline-flex/);
+    const noSelectSelectors = [
+      '.chat-dl-btn',
+      '.chat-html-preview-btn',
+      '.chat-attachment-dl-btn',
+      '.chat-code-copy-btn',
+      '.chat-tts-btn',
+      '.chat-tool-fold-btn',
+      '.chat-tool-fold-collapse',
+      '.chat-tool-block-toggle',
+      '.chat-tool-detail-summary',
+      '.chat-user-message-fold-toggle',
+      '.chat-user-retry-btn',
+      '.chat-supervision-prompt-toggle',
+      '.chat-supervision-status-run-toggle',
+      '.chat-loopback-actions',
+      '.chat-loopback-action',
+      '.chat-remote-desktop-actions',
+      '.chat-remote-desktop-action-btn',
+      '.chat-bubble-time',
+      '.chat-sel-menu',
+    ];
+    const noSelectMatch = cssWithoutComments.match(/\.chat-dl-btn,\s*\n\.chat-html-preview-btn[\s\S]*?\{[^}]*user-select:\s*none[^}]*-webkit-user-select:\s*none[^}]*\}/)?.[0] ?? '';
+    for (const sel of noSelectSelectors) {
+      expect(noSelectMatch).toContain(sel);
+    }
+  });
 });

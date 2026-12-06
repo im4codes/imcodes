@@ -90,10 +90,11 @@ export function ChatLoopbackLink({ href, copyLabel, onOpenLocalWebPreview, onUrl
       >
         {children}
       </a>
-      <span class="chat-loopback-actions">
+      <span class="chat-loopback-actions" data-copy-ignore="true">
         <button
           type="button"
           class="chat-loopback-action is-proxy"
+          data-copy-ignore="true"
           onClick={() => onOpenLocalWebPreview(target)}
         >
           {t('chat.local_link_proxy_open')}
@@ -101,6 +102,7 @@ export function ChatLoopbackLink({ href, copyLabel, onOpenLocalWebPreview, onUrl
         <button
           type="button"
           class="chat-loopback-action"
+          data-copy-ignore="true"
           onClick={() => openNewTab(safeHref)}
         >
           {t('chat.local_link_direct_open')}

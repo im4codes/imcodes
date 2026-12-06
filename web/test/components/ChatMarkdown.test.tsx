@@ -16,6 +16,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ChatMarkdown } from '../../src/components/ChatMarkdown';
+import { domNodeToPlainText } from '../../src/util/dom-to-text';
 import { RICH_TEXT_ENHANCEMENT_CHAR_LIMIT } from '../../src/chat-render-limits';
 import { STREAMING_MARKDOWN_REFRESH_MS } from '../../src/streaming-markdown';
 
@@ -1486,5 +1487,60 @@ describe('streaming render mode', () => {
       expect(imgs.map((img) => img.getAttribute('src'))).toEqual(['https://cdn.example.com/logo.png']);
       expect(container.querySelectorAll('span.chat-unsafe-link')).toHaveLength(3);
     });
+  });
+
+  it('renders Copy and Quick Quote buttons after RemoteDesktop chips, handles clicks, and omits chrome buttons when copying rendered DOM', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const onRemoteDesktopClick = vi.fn();
+    const onRemoteDesktopQuote = vi.fn();
+    const { container, rerender } = render(
+      <ChatMarkdown
+        text={[
+          '查看 [RemoteDesktop: Mac Studio | id=6000000001] 与 `[RemoteDesktop: Prod Win | id=srv_win_01]` 以及 ./report.html',
+          '```ts\nconst ok = true;\n```',
+        ].join('\n\n')}
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onHtmlPreview={vi.fn()}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+
+    const copyBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-testid="chat-remote-desktop-copy-btn"]'));
+    const quoteBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-testid="chat-remote-desktop-quote-btn"]'));
+    expect(copyBtns).toHaveLength(2);
+    expect(quoteBtns).toHaveLength(2);
+    expect(copyBtns[0]?.getAttribute('data-copy-ignore')).toBe('true');
+    expect(quoteBtns[0]?.getAttribute('data-copy-ignore')).toBe('true');
+
+    await act(async () => {
+      fireEvent.click(copyBtns[0]!);
+    });
+    expect(writeText).toHaveBeenCalledWith('[RemoteDesktop: Mac Studio | id=6000000001]');
+    await waitFor(() => expect(copyBtns[0]?.classList.contains('is-copied')).toBe(true));
+
+    fireEvent.click(quoteBtns[1]!);
+    expect(onRemoteDesktopQuote).toHaveBeenCalledWith('[RemoteDesktop: Prod Win | id=srv_win_01]');
+    expect(onRemoteDesktopClick).not.toHaveBeenCalled();
+
+    // Plain DOM copy preserves citations and file path while stripping Copy/Quote/Download/Preview/CodeCopy glyphs
+    expect(domNodeToPlainText(container)).toBe(
+      '查看 [RemoteDesktop: Mac Studio | id=6000000001] 与 [RemoteDesktop: Prod Win | id=srv_win_01] 以及 ./report.html\n\nconst ok = true;',
+    );
+
+    // Without onRemoteDesktopQuote (e.g. preview mode), quote button is omitted while copy button stays available even when chip click is disabled
+    rerender(
+      <ChatMarkdown
+        text="查看 [RemoteDesktop: Mac Studio | id=6000000001]"
+      />,
+    );
+    expect(container.querySelector('[data-testid="chat-remote-desktop-link"]')?.hasAttribute('disabled')).toBe(true);
+    expect(container.querySelector('[data-testid="chat-remote-desktop-copy-btn"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-remote-desktop-quote-btn"]')).toBeNull();
   });
 });

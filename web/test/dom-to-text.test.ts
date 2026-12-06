@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { domNodeToPlainText, selectionToPlainText } from '../src/util/dom-to-text.js';
+import { domNodeToPlainText, readChatClipboardText, selectionToPlainText } from '../src/util/dom-to-text.js';
 
 /**
  * dom-to-text walks a DOM tree and returns plain text that preserves
@@ -208,5 +208,69 @@ describe('domNodeToPlainText', () => {
       '- bullet two\n\n' +
       'block\ncontent',
     );
+  });
+
+  it('preserves RemoteDesktop citation text while excluding copy, quote, download, preview, TTS, fold, retry, and data-copy-ignore buttons across domNodeToPlainText, selectionToPlainText, and readChatClipboardText', () => {
+    const html =
+      '<div class="chat-event chat-assistant">' +
+        '<div class="chat-rich-text">' +
+          '<p>Node: <span class="chat-remote-desktop-actions-wrap" data-copy-text="[RemoteDesktop: Mac Studio | id=6000000001]">' +
+            '<button class="chat-remote-desktop-chip">Mac Studio</button>' +
+            '<span class="chat-remote-desktop-actions" data-copy-ignore="true">' +
+              '<button class="chat-remote-desktop-action-btn is-copy" data-copy-ignore="true">Copy</button>' +
+              '<button class="chat-remote-desktop-action-btn is-quote" data-copy-ignore="true">Quote</button>' +
+            '</span>' +
+          '</span> and <span class="chat-path-actions" data-copy-text="./report.html">' +
+            '<span class="chat-path-link">./report.html</span>' +
+            '<button class="chat-dl-btn" data-copy-ignore="true">⬇</button>' +
+            '<button class="chat-dl-btn chat-html-preview-btn" data-copy-ignore="true">👁</button>' +
+          '</span></p>' +
+        '</div>' +
+        '<button class="chat-tts-btn" data-copy-ignore="true">Speak</button>' +
+        '<button class="chat-tool-fold-btn" data-copy-ignore="true">+2 more</button>' +
+        '<button class="chat-tool-fold-collapse" data-copy-ignore="true">▴ Collapse</button>' +
+        '<button class="chat-tool-block-toggle" data-copy-ignore="true">▾</button>' +
+        '<button class="chat-user-message-fold-toggle" data-copy-ignore="true">Show more</button>' +
+        '<button class="chat-user-retry-btn" data-copy-ignore="true">Retry</button>' +
+        '<button class="chat-supervision-prompt-toggle" data-copy-ignore="true">Details</button>' +
+        '<button class="chat-supervision-status-run-toggle" data-copy-ignore="true">Expand</button>' +
+        '<span data-copy-ignore="true">Custom Chrome Glyph</span>' +
+      '</div>';
+
+    const el = makeEl(html);
+    expect(domNodeToPlainText(el)).toBe('Node: [RemoteDesktop: Mac Studio | id=6000000001] and ./report.html');
+    expect(readChatClipboardText(html, 'fallback')).toBe('Node: [RemoteDesktop: Mac Studio | id=6000000001] and ./report.html');
+
+    document.body.appendChild(el);
+    const selection = window.getSelection()!;
+    try {
+      // Partial selection ending inside the RemoteDesktop chip label resolves to full citation without copy/quote chrome
+      const range = document.createRange();
+      const firstText = el.querySelector('p')!.firstChild!;
+      const chipLabel = el.querySelector('.chat-remote-desktop-chip')!.firstChild!;
+      range.setStart(firstText, 0);
+      range.setEnd(chipLabel, 3);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      expect(selectionToPlainText(selection)).toBe('Node: [RemoteDesktop: Mac Studio | id=6000000001]');
+
+      // Selection strictly inside copy button or download button yields empty text
+      const copyBtn = el.querySelector('.chat-remote-desktop-action-btn.is-copy')!;
+      const btnRange = document.createRange();
+      btnRange.selectNodeContents(copyBtn);
+      selection.removeAllRanges();
+      selection.addRange(btnRange);
+      expect(selectionToPlainText(selection)).toBe('');
+
+      const dlBtn = el.querySelector('.chat-html-preview-btn')!;
+      const dlRange = document.createRange();
+      dlRange.selectNodeContents(dlBtn);
+      selection.removeAllRanges();
+      selection.addRange(dlRange);
+      expect(selectionToPlainText(selection)).toBe('');
+    } finally {
+      selection.removeAllRanges();
+      el.remove();
+    }
   });
 });
