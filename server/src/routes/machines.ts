@@ -75,7 +75,11 @@ import {
   setControlledNodeHost,
 } from '../services/controlled-node-host-link.js';
 import { isControlledNodeId } from '../../../shared/controlled-node-identity.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../../shared/shared-machine-authority.js';
+import {
+  PERMISSION_DENIED_REASON,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { listActorOperableMachineAccess, resolveMachineOperationalUserWithReason } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import {
@@ -330,7 +334,7 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
       return c.json(
         operationalResolution.invalidReason === 'turn_authority_invalidated'
           ? { error: 'forbidden', reason: TURN_AUTHORITY_INVALIDATED_REASON }
-          : { error: 'forbidden' },
+          : { error: 'forbidden', reason: PERMISSION_DENIED_REASON },
         403,
       );
     }

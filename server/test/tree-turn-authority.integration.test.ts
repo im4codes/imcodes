@@ -22,9 +22,12 @@ import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { PORT_FORWARD_API_PATH, PORT_FORWARD_ERRORS, PORT_FORWARD_TRANSPORT_PREF } from '../../shared/port-forward.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
   OWNER_MACHINE_AUTHORITY_FIELD,
+  PERMISSION_DENIED_REASON,
   SHARED_MACHINE_AUTHORITY_FIELD,
   SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
   TURN_AUTHORITY_TOKEN_PREFIX,
 } from '../../shared/shared-machine-authority.js';
@@ -1165,7 +1168,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
 
     const machinesRes = await pfApp.request('/api/machines', { headers: restartedHdrs });
     expect(machinesRes.status).toBe(403);
-    expect(await machinesRes.json()).toEqual({ error: 'forbidden', reason: 'turn_authority_invalidated' });
+    expect(await machinesRes.json()).toEqual({ error: 'forbidden', reason: TURN_AUTHORITY_INVALIDATED_REASON });
 
     const execRes = await pfApp.request(`/api/machine/exec?serverId=${CTL_O.id}`, {
       method: 'POST',
@@ -1173,6 +1176,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       body: JSON.stringify({ command: 'pwd' }),
     });
     expect(execRes.status).toBe(403);
+    expect(execRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
     expect(await execRes.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
 
     const cuRes = await pfApp.request(`/api/machine/computer-use?serverId=${CTL_O.id}`, {
@@ -1181,6 +1185,7 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       body: JSON.stringify({ tool: 'list_apps' }),
     });
     expect(cuRes.status).toBe(403);
+    expect(cuRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
     expect(await cuRes.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
 
     const fileRes = await app.request(`/api/server/${CTL_O.id}/machine-file-handle`, {
@@ -1189,14 +1194,104 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       body: JSON.stringify({ path: '/tmp/a.txt' }),
     });
     expect(fileRes.status).toBe(403);
-    expect(await fileRes.json()).toEqual({ error: 'turn_authority_invalidated', reason: 'turn_authority_invalidated' });
+    expect(await fileRes.json()).toEqual({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON });
+
+    const fileListRes = await app.request(`/api/server/${CTL_O.id}/machine-file-list`, {
+      method: 'POST',
+      headers: { ...restartedHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: ':drives:' }),
+    });
+    expect(fileListRes.status).toBe(403);
+    expect(await fileListRes.json()).toEqual({ error: 'forbidden', reason: 'daemon_token_route_not_allowed' });
+
+    const fdRestart = new FormData();
+    fdRestart.append('file', new File(['hi'], 'a.txt', { type: 'text/plain' }));
+    const fileUploadRes = await app.request(`/api/server/${CTL_O.id}/upload`, {
+      method: 'POST',
+      headers: restartedHdrs,
+      body: fdRestart,
+    });
+    expect(fileUploadRes.status).toBe(403);
+    expect(await fileUploadRes.json()).toEqual({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON });
 
     const pfRes = await pfApp.request(PORT_FORWARD_API_PATH, { headers: restartedHdrs });
     expect(pfRes.status).toBe(403);
+    expect(pfRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
     expect(await pfRes.json()).toMatchObject({
       ok: false,
       reason: PORT_FORWARD_ERRORS.SCOPED_AUTH,
-      error: expect.stringContaining('turn_authority_invalidated'),
+      error: expect.stringContaining(TURN_AUTHORITY_INVALIDATED_REASON),
     });
+
+    // Non-invalidation scoped_auth (valid owner turn targeting its own non-controlled FULL node M_PRIV_HOST)
+    // must NOT carry AUTHORITY_DENIAL_HEADER, distinguishing permanent scope denials from restart invalidations.
+    const ownerTok = await issueOwnerMachineAuthorityForSession(db, {
+      actorUserId: OWNER_O,
+      sourceServerId: M_PRIV_HOST,
+      sessionName: `deck_priv_${tag}_brain`,
+      projectName: `priv_${tag}`,
+      actionId: `act-priv-${tag}`,
+    });
+    expect(ownerTok).toBeTruthy();
+    const genericScopedRes = await pfApp.request(`/api/machine/exec?serverId=${M_PRIV_HOST}`, {
+      method: 'POST',
+      headers: { ...daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST, ownerTok!), 'content-type': 'application/json' },
+      body: JSON.stringify({ command: 'pwd' }),
+    });
+    expect(genericScopedRes.status).toBe(403);
+    expect(genericScopedRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBeNull();
+    expect(await genericScopedRes.json()).toMatchObject({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+  });
+
+  it('emits explicit permission_denied (not turn_authority_invalidated) when /api/machines caller lacks operational permission', async () => {
+    const revokingUserId = `revoked-perm-${randomHex(4)}`;
+    await createUser(db, revokingUserId);
+    const permSrvId = `srv-perm-${randomHex(4)}`;
+    const permTok = `tok-perm-${randomHex(4)}`;
+    const permMain = `deck_perm_${randomHex(4)}_brain`;
+    await createServer(db, permSrvId, OWNER_O, 'Perm FULL', sha256(permTok));
+    await db.execute(`UPDATE servers SET status = 'online' WHERE id = $1`, [permSrvId]);
+    await upsertDbSession(db, `sperm-${randomHex(4)}`, permSrvId, permMain, `perm_${tag}`, 'brain', 'claude-code-sdk', '/perm', 'idle', 'Perm');
+    const shareId = `sh-perm-${randomHex(4)}`;
+    const shareTarget = { kind: 'main' as const, serverId: permSrvId, sessionName: permMain };
+    const now = Date.now();
+    await createOrUpdateShare(db, {
+      id: shareId,
+      target: shareTarget,
+      targetUserId: revokingUserId,
+      role: 'participant',
+      createdBy: OWNER_O,
+      now,
+    });
+
+    const participantGrant = await issueSharedMachineAuthorityForSession(db, {
+      actorUserId: revokingUserId,
+      sourceServerId: permSrvId,
+      sessionName: permMain,
+      shareTarget,
+      actionId: `act-perm-${tag}`,
+    });
+    expect(participantGrant).toBeTruthy();
+
+    const machinesOk = await pfApp.request('/api/machines', {
+      headers: daemonHeaders(permSrvId, permTok, participantGrant!),
+    });
+    expect(machinesOk.status).toBe(200);
+
+    // Downgrade share to viewer -> same trg_ token fails permission check (permission_denied, NOT turn_authority_invalidated).
+    await createOrUpdateShare(db, {
+      id: shareId,
+      target: shareTarget,
+      targetUserId: revokingUserId,
+      role: 'viewer',
+      createdBy: OWNER_O,
+      now: now + 1,
+    });
+    const machinesDenied = await pfApp.request('/api/machines', {
+      headers: daemonHeaders(permSrvId, permTok, participantGrant!),
+    });
+    expect(machinesDenied.status).toBe(403);
+    expect(machinesDenied.headers.get(AUTHORITY_DENIAL_HEADER)).toBeNull();
+    expect(await machinesDenied.json()).toEqual({ error: 'forbidden', reason: PERMISSION_DENIED_REASON });
   });
 });

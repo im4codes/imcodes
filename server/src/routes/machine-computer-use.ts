@@ -21,7 +21,11 @@ import {
 } from '../../../shared/computer-use.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
 import { recordMachineActionAuthorized } from '../security/machine-exec-audit.js';
@@ -127,6 +131,9 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     });
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(MACHINE_ACTION_RATE_LIMIT.WINDOW_MS / 1000));
+      if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
       return c.json(
         pre(gate.wireReason === 'exec_disabled' ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
           : gate.wireReason === 'target_unavailable' ? COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE
@@ -158,6 +165,9 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       // Kill switch: access is read again immediately before the dispatch.
       const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
       if (!recheck.ok) {
+        if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+          c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+        }
         return c.json(pre(recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
           ? COMPUTER_USE_HTTP_REASON.EXEC_DISABLED
           : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED

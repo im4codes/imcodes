@@ -20,8 +20,8 @@ import type { ComputerUseHttpReason } from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
 import {
+  classifyAuthorityDenial,
   formatTurnAuthorityInvalidationMessage,
-  isTurnAuthorityInvalidationError,
   execRemote as clientExecRemote,
   listMachines as clientListMachines,
   MachineControlPlaneError,
@@ -213,25 +213,59 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     role: NODE_ROLE.CONTROLLED,
   });
 
-  const formatControlPlaneFailure = (err: MachineControlPlaneError): string => (
-    isTurnAuthorityInvalidationError(err)
-      ? formatTurnAuthorityInvalidationMessage(`machine control plane: ${err.details?.serverReason ?? err.kind}`)
-      : `machine control plane: ${err.kind}`
-  );
+  const formatControlPlaneFailure = (
+    err: MachineControlPlaneError,
+    options?: { postDispatch?: boolean },
+  ): string => {
+    const classification = classifyAuthorityDenial(err);
+    const code = err.details?.serverReason ?? err.details?.serverError ?? err.kind;
+    if (classification === 'none') {
+      return `machine control plane: ${code}`;
+    }
+    return formatTurnAuthorityInvalidationMessage(`machine control plane: ${code}`, {
+      classification,
+      postDispatch: options?.postDispatch,
+    });
+  };
 
-  const formatDispatchRefusalError = (httpReason: string | undefined): string => (
-    httpReason === 'scoped_auth' || httpReason === TURN_AUTHORITY_INVALIDATED_REASON
-      ? formatTurnAuthorityInvalidationMessage(`machine dispatch refused: ${httpReason}`)
-      : `machine dispatch refused: ${httpReason ?? 'unknown'}`
-  );
+  const formatDispatchRefusalError = (
+    httpReason: string | undefined,
+    authorityInvalidated?: boolean,
+  ): string => {
+    if (authorityInvalidated || httpReason === TURN_AUTHORITY_INVALIDATED_REASON) {
+      return formatTurnAuthorityInvalidationMessage(
+        `machine dispatch refused: ${httpReason ?? TURN_AUTHORITY_INVALIDATED_REASON}`,
+        { classification: 'confirmed_turn_invalidation', postDispatch: false },
+      );
+    }
+    if (httpReason === 'scoped_auth') {
+      return formatTurnAuthorityInvalidationMessage(
+        'machine dispatch refused: scoped_auth',
+        { classification: 'possible_turn_invalidation', postDispatch: false },
+      );
+    }
+    return `machine dispatch refused: ${httpReason ?? 'unknown'}`;
+  };
 
-  const formatPortForwardFailure = (res: { reason: PortForwardErrorCode | string; error: string }) => ({
-    ok: false as const,
-    reason: portForwardFailureReason(res.reason as PortForwardErrorCode),
-    error: res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
-      ? formatTurnAuthorityInvalidationMessage(`[${res.reason}] ${res.error}`)
-      : `[${res.reason}] ${res.error}`,
-  });
+  const formatPortForwardFailure = (res: {
+    reason: PortForwardErrorCode | string;
+    error: string;
+    authorityInvalidated?: boolean;
+  }) => {
+    const classification = res.authorityInvalidated || res.reason === TURN_AUTHORITY_INVALIDATED_REASON
+      ? 'confirmed_turn_invalidation'
+      : res.reason === PORT_FORWARD_ERRORS.SCOPED_AUTH
+        ? 'possible_turn_invalidation'
+        : 'none';
+    const baseError = `[${res.reason}] ${res.error}`;
+    return {
+      ok: false as const,
+      reason: portForwardFailureReason(res.reason as PortForwardErrorCode),
+      error: classification === 'none'
+        ? baseError
+        : formatTurnAuthorityInvalidationMessage(baseError, { classification, postDispatch: false }),
+    };
+  };
 
   const resolveFileTarget = async (machine: string): Promise<
     | { ok: true; creds: DaemonCredential; targetServerId: string; sharedMachineAuthority: string | null }
@@ -247,8 +281,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       const reason = err instanceof MachineControlPlaneError && err.kind === 'unbound'
         ? MCP_ERROR_REASONS.FEATURE_DISABLED
         : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-      const error = err instanceof MachineControlPlaneError && isTurnAuthorityInvalidationError(err)
-        ? formatControlPlaneFailure(err)
+      const error = err instanceof MachineControlPlaneError && classifyAuthorityDenial(err) !== 'none'
+        ? formatControlPlaneFailure(err, { postDispatch: false })
         : 'machine control plane unavailable';
       return { ok: false, result: { ok: false, reason, error } };
     }
@@ -268,15 +302,17 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       if (err.message === 'exec_disabled') {
         return { ok: false, reason: MCP_ERROR_REASONS.EXEC_DISABLED, error: 'machine control is disabled' };
       }
-      if (isTurnAuthorityInvalidationError(err)) {
-        const hasTurnAuthReason = err.details?.serverReason === TURN_AUTHORITY_INVALIDATED_REASON
-          || err.details?.serverError === TURN_AUTHORITY_INVALIDATED_REASON
-          || err.details?.serverReason === 'scoped_auth'
-          || err.details?.serverError === 'scoped_auth';
+      const classification = classifyAuthorityDenial(err);
+      if (classification !== 'none') {
         return {
           ok: false,
-          reason: hasTurnAuthReason ? MCP_ERROR_REASONS.IDENTITY_REJECTED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
-          error: formatTurnAuthorityInvalidationMessage(err.message),
+          reason: classification === 'confirmed_turn_invalidation'
+            ? MCP_ERROR_REASONS.IDENTITY_REJECTED
+            : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+          error: formatTurnAuthorityInvalidationMessage(err.message, {
+            classification,
+            postDispatch: true,
+          }),
         };
       }
       const validationErrors = new Set([
@@ -347,12 +383,12 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(signal ? { signal } : {}),
         ...(onOutput ? { onOutput } : {}),
       });
-      const { reason: httpReason, ...result } = remote;
+      const { reason: httpReason, authorityInvalidated, ...result } = remote;
       return result.outcome === 'not_dispatched'
         ? {
             ...result,
             reason: machineDispatchFailureReason(httpReason),
-            error: formatDispatchRefusalError(httpReason),
+            error: formatDispatchRefusalError(httpReason, authorityInvalidated),
           }
         : result;
     },
@@ -467,12 +503,12 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(signal ? { signal } : {}),
         ...(resourceOwner ? { resourceOwner } : {}),
       });
-      const { reason: httpReason, ...result } = remote;
+      const { reason: httpReason, authorityInvalidated, ...result } = remote;
       return result.outcome === 'not_dispatched'
         ? {
             ...result,
             reason: machineDispatchFailureReason(httpReason),
-            error: formatDispatchRefusalError(httpReason),
+            error: formatDispatchRefusalError(httpReason, authorityInvalidated),
           }
         : result;
     },

@@ -31,7 +31,11 @@ import {
   type RemoteExecOutcome,
   type RemoteExecResult,
 } from '../../../shared/remote-exec.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { gateMachineAction } from '../security/machine-action-gate.js';
 import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_DENIAL_REASON } from '../../../shared/machine-access-policy.js';
@@ -237,6 +241,9 @@ export function createMachineExecRoutes(
     const gate = await gateMachineAction(c.env.DB, { ...admissionInput, payload: { commandSha256, commandLength: commandLengthBytes } });
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+      if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
       return c.json(preDispatchEnvelope(gate.wireReason), gate.status);
     }
     const operational = gate.admission;
@@ -266,6 +273,9 @@ export function createMachineExecRoutes(
       if (intentStore) {
         await intentStore.settle(c.env.DB, correlationId, 'not_dispatched', { exitCode: null, timedOut: false, durationMs: 0 })
           .catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle a refused exec intent'));
+      }
+      if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
       }
       const recheckReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
         ? 'exec_disabled'

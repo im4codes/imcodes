@@ -673,9 +673,14 @@ async function attemptStreamedDownload(
       response: new Response(Readable.toWeb(stream) as ReadableStream, { status, headers: c.res.headers }),
     };
   } catch (error) {
-    if (error instanceof Error && ['target_forbidden', 'authorization_revoked'].includes(error.message)) {
+    if (error instanceof Error && ['target_forbidden', 'authorization_revoked', TURN_AUTHORITY_INVALIDATED_REASON].includes(error.message)) {
       deleteStagedDownload(downloadId, error);
-      return { kind: 'done', response: c.json({ error: 'forbidden' }, 403) };
+      return {
+        kind: 'done',
+        response: error.message === TURN_AUTHORITY_INVALIDATED_REASON
+          ? controlledFileAccessFailureResponse(c, TURN_AUTHORITY_INVALIDATED_REASON)
+          : c.json({ error: 'forbidden' }, 403),
+      };
     }
     // Did not start delivering in time — retry / fall back.
     deleteStagedDownload(downloadId, new Error('download_stream_not_ready'));
@@ -874,6 +879,28 @@ function controlledFileAccessFailureResponse(
   return reason === TURN_AUTHORITY_INVALIDATED_REASON
     ? c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403)
     : c.json({ error: 'target_forbidden' }, 403);
+}
+
+function controlledFileThrownErrorResponse(
+  c: Context,
+  error: unknown,
+  opts: {
+    timeoutError?: string;
+    offlineMatches?: readonly string[];
+    extra403Code?: boolean;
+  } = {},
+): Response | null {
+  const msg = error instanceof Error ? error.message : String(error);
+  const code = (error as { code?: unknown } | null)?.code;
+  if (opts.extra403Code && (msg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || code === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN)) {
+    return c.json({ error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }, 403);
+  }
+  if (msg === TURN_AUTHORITY_INVALIDATED_REASON) return controlledFileAccessFailureResponse(c, TURN_AUTHORITY_INVALIDATED_REASON);
+  if (msg === 'target_forbidden') return controlledFileAccessFailureResponse(c, 'target_forbidden');
+  const offlineSet = opts.offlineMatches ?? ['daemon_offline', 'daemon_disconnected', 'daemon_generation_changed'];
+  if (offlineSet.includes(msg)) return c.json({ error: 'daemon_offline' }, 503);
+  if (msg === 'timeout') return c.json({ error: opts.timeoutError ?? 'timeout' }, 504);
+  return null;
 }
 
 /** Recheck live resource/provenance after body staging, immediately before dispatch, and before consuming a device result. */
@@ -1406,15 +1433,8 @@ fileTransferRoutes.post('/:id/machine-file-handle', async (c) => {
     rememberControlledHandle(c, gate, attachment);
     return c.json({ ok: true, attachment, sourceIdentity });
   } catch (err) {
-    const reason = err instanceof Error ? err.message : 'path_handle_failed';
-    if (reason === TURN_AUTHORITY_INVALIDATED_REASON) {
-      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
-    }
-    if (reason === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
-    if (reason === 'daemon_offline' || reason === 'daemon_disconnected' || reason === 'daemon_generation_changed') {
-      return c.json({ error: 'daemon_offline' }, 503);
-    }
-    if (reason === 'timeout') return c.json({ error: 'timeout' }, 504);
+    const known = controlledFileThrownErrorResponse(c, err);
+    if (known) return known;
     logger.error({ serverId, err }, 'Controlled node path handle failed');
     return c.json({ error: 'path_handle_failed' }, 500);
   }
@@ -1482,12 +1502,8 @@ fileTransferRoutes.post('/:id/machine-file-list', async (c) => {
       ...(result.partial === true ? { partial: true } : {}),
     });
   } catch (error) {
-    const reason = error instanceof Error ? error.message : 'directory_list_failed';
-    if (reason === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
-    if (reason === 'daemon_offline' || reason === 'daemon_disconnected' || reason === 'daemon_generation_changed') {
-      return c.json({ error: 'daemon_offline' }, 503);
-    }
-    if (reason === 'timeout') return c.json({ error: 'timeout' }, 504);
+    const known = controlledFileThrownErrorResponse(c, error);
+    if (known) return known;
     return c.json({ error: 'directory_list_failed' }, 500);
   }
 });
@@ -1536,12 +1552,8 @@ fileTransferRoutes.post('/:id/macos-open-full-disk-access', async (c) => {
     }
     return c.json({ ok: true });
   } catch (error) {
-    const reason = error instanceof Error ? error.message : 'open_failed';
-    if (reason === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
-    if (reason === 'daemon_offline' || reason === 'daemon_disconnected' || reason === 'daemon_generation_changed') {
-      return c.json({ error: 'daemon_offline' }, 503);
-    }
-    if (reason === 'timeout') return c.json({ error: 'timeout' }, 504);
+    const known = controlledFileThrownErrorResponse(c, error);
+    if (known) return known;
     return c.json({ error: 'open_failed' }, 500);
   }
 });
@@ -1893,18 +1905,14 @@ fileTransferRoutes.post('/:id/upload', async (c) => {
       rememberControlledHandle(c, controlledGate, attachment);
       return c.json({ ok: true, attachment });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const code = (err as { code?: unknown } | null)?.code;
-      if (msg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || code === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
-        return c.json({ error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }, 403);
-      }
-      if (msg === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
-      if (msg === 'daemon_offline' || msg === 'daemon_disconnected' || msg === 'daemon_error') {
-        return c.json({ error: 'daemon_offline' }, 503);
-      }
-      if (msg === 'timeout') {
-        logger.warn({ serverId, uploadId }, 'Upload timeout');
-        return c.json({ error: 'upload_timeout' }, 504);
+      const known = controlledFileThrownErrorResponse(c, err, {
+        timeoutError: 'upload_timeout',
+        offlineMatches: ['daemon_offline', 'daemon_disconnected', 'daemon_generation_changed', 'daemon_error'],
+        extra403Code: true,
+      });
+      if (known) {
+        if (known.status === 504) logger.warn({ serverId, uploadId }, 'Upload timeout');
+        return known;
       }
       logger.error({ serverId, uploadId, err }, 'Upload relay failed');
       return c.json({ error: 'upload_failed' }, 500);
@@ -1977,10 +1985,14 @@ fileTransferRoutes.post('/:id/upload', async (c) => {
         write({ type: 'file.upload_done', uploadId, ok: true, attachment });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg === 'timeout') {
+        if (msg === TURN_AUTHORITY_INVALIDATED_REASON) {
+          write({ type: 'file.upload_error', uploadId, error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON });
+        } else if (msg === 'target_forbidden') {
+          write({ type: 'file.upload_error', uploadId, error: 'target_forbidden' });
+        } else if (msg === 'timeout') {
           logger.warn({ serverId, uploadId }, 'Upload timeout');
           write({ type: 'file.upload_error', uploadId, error: 'upload_timeout' });
-        } else if (msg === 'daemon_offline' || msg === 'daemon_disconnected' || msg === 'daemon_error') {
+        } else if (msg === 'daemon_offline' || msg === 'daemon_disconnected' || msg === 'daemon_generation_changed' || msg === 'daemon_error') {
           write({ type: 'file.upload_error', uploadId, error: 'daemon_offline' });
         } else {
           logger.error({ serverId, uploadId, err }, 'Upload relay failed');
@@ -2226,14 +2238,13 @@ fileTransferRoutes.get('/:id/uploads/:attachmentId/download', async (c) => {
     return respondBase64Download(c, result, attachmentId, offset);
   } catch (err) {
     deleteStagedDownload(downloadId, err instanceof Error ? err : new Error(String(err)));
+    const known = controlledFileThrownErrorResponse(c, err, {
+      timeoutError: 'download_timeout',
+      offlineMatches: ['daemon_offline', 'daemon_disconnected', 'daemon_generation_changed', 'daemon_error'],
+      extra403Code: true,
+    });
+    if (known) return known;
     const msg = err instanceof Error ? err.message : String(err);
-    const code = (err as { code?: unknown } | null)?.code;
-    if (msg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || code === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
-      return c.json({ error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }, 403);
-    }
-    if (msg === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
-    if (msg === 'daemon_offline' || msg === 'daemon_disconnected' || msg === 'daemon_error') return c.json({ error: 'daemon_offline' }, 503);
-    if (msg === 'timeout') return c.json({ error: 'download_timeout' }, 504);
     if (msg === 'download_stream_not_ready') return c.json({ error: 'download_stream_not_ready' }, 504);
     logger.error({ serverId, downloadId, err }, 'Download relay failed');
     return c.json({ error: 'download_failed' }, 500);

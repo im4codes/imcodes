@@ -38,6 +38,9 @@ import {
 import { isValidMachineName } from '../../shared/machine-reference.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
+  PERMISSION_DENIED_REASON,
+  SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
   TURN_AUTHORITY_TOKEN_PREFIX,
@@ -60,6 +63,7 @@ export interface ExecRemoteOptions {
 export interface ExecRemoteResult {
   outcome: RemoteExecOutcome;
   reason?: MachineExecHttpReason;
+  authorityInvalidated?: boolean;
   ok?: boolean;
   exitCode?: number | null;
   stdout?: string;
@@ -74,7 +78,13 @@ export interface ControlPlaneHttpErrorDetails {
   status?: number;
   serverError?: string;
   serverReason?: string;
+  authorityInvalidatedHeader?: boolean;
 }
+
+export type AuthorityDenialClassification =
+  | 'confirmed_turn_invalidation'
+  | 'possible_turn_invalidation'
+  | 'none';
 
 /** Machine control-plane call failed or returned an unusable response (distinct from "no machines"). */
 export class MachineControlPlaneError extends Error {
@@ -89,64 +99,150 @@ export class MachineControlPlaneError extends Error {
 }
 
 const MAX_ERROR_BODY_BYTES = 16_384;
-const MAX_ERROR_LABEL_CHARS = 120;
-const TURN_AUTHORITY_TRANSIENT_HINT =
-  'transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; retry once reconnected or in a new turn';
+const SAFE_DIAGNOSTIC_TEXT_MAX_CHARS = 160;
 
-function sanitizeErrorLabel(value: unknown): string | undefined {
+const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
+  TURN_AUTHORITY_INVALIDATED_REASON,
+  PERMISSION_DENIED_REASON,
+  SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+  'scoped_auth',
+  'target_forbidden',
+  'exec_disabled',
+  'target_unavailable',
+  'daemon_offline',
+  'capability_unavailable',
+  'rate_limited',
+  'invalid_request',
+  'forbidden',
+  'unauthorized',
+  'not_found',
+  'direct_timeout',
+  'direct_failed',
+  'upload_failed',
+  'upload_timeout',
+  'download_failed',
+  'download_timeout',
+  'handle_expired',
+  'sensitive_path_forbidden',
+  'request_id_conflict',
+  'node_not_found',
+  'node_ambiguous',
+  'node_offline',
+  'listen_port_in_use',
+  'tunnel_limit_exceeded',
+  'target_unsupported',
+  'p2p_failed',
+  'timeout',
+  'tunnel_not_found',
+  'internal_error',
+  'relay_denied',
+  'file_too_large',
+  'invalid_body',
+  'request_too_large',
+]);
+
+const TURN_AUTHORITY_CONFIRMED_PRE_DISPATCH_HINT =
+  'transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; retry once reconnected or in a new turn';
+const TURN_AUTHORITY_CONFIRMED_POST_DISPATCH_HINT =
+  'transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; if this action had already been dispatched or staged, verify remote state before repeating it';
+const TURN_AUTHORITY_POSSIBLE_PRE_DISPATCH_HINT =
+  'possible transient interruption — HTTP 403 / scoped authorization denial without a specific turn-invalidation code (may reflect an invalidated turn grant from a Server restart or a scoped credential/permission rule; do NOT assume controlled-node downtime — retry on a new turn or verify permissions)';
+const TURN_AUTHORITY_POSSIBLE_POST_DISPATCH_HINT =
+  'possible transient interruption — HTTP 403 / scoped authorization denial without a specific turn-invalidation code (may reflect an invalidated turn grant from a Server restart or a scoped credential/permission rule; do NOT assume controlled-node downtime — verify remote state before repeating and check permissions)';
+
+/** Only emit strict allowlisted machine-readable discriminators; never echo arbitrary upstream prose or secrets. */
+export function allowlistedControlPlaneCode(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  // Never echo raw turn-authority tokens, bearer headers, or control characters in diagnostics.
-  const redacted = trimmed
+  if (SAFE_CONTROL_PLANE_CODE_SET.has(trimmed)) return trimmed;
+  if (/^http_\d{3}$/.test(trimmed)) return trimmed;
+  return undefined;
+}
+
+/** Bound and strip tokens/secrets from local transport/exception messages before formatting errors. */
+export function sanitizeDiagnosticText(value: unknown): string {
+  if (typeof value !== 'string') return 'request_failed';
+  const cleaned = value
     .replace(new RegExp(`${TURN_AUTHORITY_TOKEN_PREFIX}[A-Za-z0-9_-]+`, 'g'), '[redacted_token]')
     .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
     .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
-    .slice(0, MAX_ERROR_LABEL_CHARS)
+    .trim()
+    .slice(0, SAFE_DIAGNOSTIC_TEXT_MAX_CHARS)
     .trim();
-  return redacted || undefined;
+  return cleaned || 'request_failed';
 }
 
 export function extractHttpErrorDetailsFromObject(
   value: unknown,
   status?: number,
+  authorityInvalidatedHeader?: boolean,
 ): ControlPlaneHttpErrorDetails {
   const details: ControlPlaneHttpErrorDetails = {
     ...(status !== undefined ? { status } : {}),
+    ...(authorityInvalidatedHeader ? { authorityInvalidatedHeader: true } : {}),
   };
   if (!value || typeof value !== 'object' || Array.isArray(value)) return details;
   const record = value as Record<string, unknown>;
-  const serverError = sanitizeErrorLabel(record.error);
-  const serverReason = sanitizeErrorLabel(record.reason);
+  const serverError = allowlistedControlPlaneCode(record.error);
+  const serverReason = allowlistedControlPlaneCode(record.reason);
   if (serverError) details.serverError = serverError;
   if (serverReason) details.serverReason = serverReason;
   return details;
 }
 
 export async function parseControlPlaneHttpError(res: Response): Promise<ControlPlaneHttpErrorDetails> {
+  const authorityInvalidatedHeader =
+    res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
   const text = await readBoundedText(res, MAX_ERROR_BODY_BYTES);
-  if (!text) return { status: res.status };
+  if (!text) return { status: res.status, ...(authorityInvalidatedHeader ? { authorityInvalidatedHeader: true } : {}) };
   try {
-    return extractHttpErrorDetailsFromObject(JSON.parse(text), res.status);
+    return extractHttpErrorDetailsFromObject(JSON.parse(text), res.status, authorityInvalidatedHeader);
   } catch {
-    return { status: res.status };
+    return { status: res.status, ...(authorityInvalidatedHeader ? { authorityInvalidatedHeader: true } : {}) };
   }
 }
 
-export function isTurnAuthorityInvalidationError(err: MachineControlPlaneError): boolean {
+export function classifyAuthorityDenial(err: MachineControlPlaneError): AuthorityDenialClassification {
   const serverReason = err.details?.serverReason;
   const serverError = err.details?.serverError;
-  if (serverReason === TURN_AUTHORITY_INVALIDATED_REASON || serverReason === 'scoped_auth') return true;
-  if (serverError === TURN_AUTHORITY_INVALIDATED_REASON || serverError === 'scoped_auth') return true;
+  if (
+    err.details?.authorityInvalidatedHeader === true
+    || serverReason === TURN_AUTHORITY_INVALIDATED_REASON
+    || serverError === TURN_AUTHORITY_INVALIDATED_REASON
+  ) {
+    return 'confirmed_turn_invalidation';
+  }
   const explicitOtherReason = serverReason ?? (serverError && serverError !== 'forbidden' ? serverError : undefined);
-  if (explicitOtherReason) return false;
-  if (err.details?.status === 403) return true;
-  return /\bhttp_403\b/.test(err.message);
+  if (explicitOtherReason === 'scoped_auth') {
+    return 'possible_turn_invalidation';
+  }
+  if (explicitOtherReason) {
+    return 'none';
+  }
+  if (err.details?.status === 403 || /\bhttp_403\b/.test(err.message)) {
+    return 'possible_turn_invalidation';
+  }
+  return 'none';
 }
 
-export function formatTurnAuthorityInvalidationMessage(prefix: string): string {
-  if (prefix.includes('turn-authority grant is missing')) return prefix;
-  return `${prefix} (${TURN_AUTHORITY_TRANSIENT_HINT})`;
+export function isTurnAuthorityInvalidationError(err: MachineControlPlaneError): boolean {
+  return classifyAuthorityDenial(err) !== 'none';
+}
+
+export function formatTurnAuthorityInvalidationMessage(
+  prefix: string,
+  options: { classification?: AuthorityDenialClassification; postDispatch?: boolean } = {},
+): string {
+  const classification = options.classification ?? 'confirmed_turn_invalidation';
+  if (classification === 'none') return prefix;
+  if (prefix.includes('turn-authority grant is missing') || prefix.includes('possible transient interruption')) {
+    return prefix;
+  }
+  const hint = classification === 'confirmed_turn_invalidation'
+    ? (options.postDispatch ? TURN_AUTHORITY_CONFIRMED_POST_DISPATCH_HINT : TURN_AUTHORITY_CONFIRMED_PRE_DISPATCH_HINT)
+    : (options.postDispatch ? TURN_AUTHORITY_POSSIBLE_POST_DISPATCH_HINT : TURN_AUTHORITY_POSSIBLE_PRE_DISPATCH_HINT);
+  return `${prefix} (${hint})`;
 }
 
 /** List responses are small JSON; bound independently of the exec output envelope. */
@@ -317,7 +413,14 @@ export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteRes
   try { parsed = JSON.parse(text); } catch { return { outcome: 'dispatched_no_result' }; }
   const decoded = decodeMachineExecHttpEnvelope(parsed);
   if (!decoded.ok) return { outcome: 'dispatched_no_result' };
-  return resultFromEnvelope(decoded.value);
+  const result = resultFromEnvelope(decoded.value);
+  if (
+    result.outcome === 'not_dispatched'
+    && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON
+  ) {
+    result.authorityInvalidated = true;
+  }
+  return result;
 }
 
 export type MachineListItem = MachineSummary & { nodeId: string; refName: string; displayName: string; execEnabled: boolean };
@@ -379,10 +482,11 @@ export async function listMachines(opts: {
       ?? (details.serverError && details.serverError !== 'forbidden' ? details.serverError : undefined);
     const baseMessage = `machines API returned http_${res.status}${reasonLabel ? ` (${reasonLabel})` : ''}`;
     const err = new MachineControlPlaneError('http_status', baseMessage, details);
-    if (isTurnAuthorityInvalidationError(err)) {
+    const classification = classifyAuthorityDenial(err);
+    if (classification !== 'none') {
       throw new MachineControlPlaneError(
         'http_status',
-        formatTurnAuthorityInvalidationMessage(baseMessage),
+        formatTurnAuthorityInvalidationMessage(baseMessage, { classification }),
         details,
       );
     }

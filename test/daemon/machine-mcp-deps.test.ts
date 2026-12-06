@@ -159,7 +159,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     await expect(deps.computerUseCall?.({ machine: 'self', tool: 'get_app_state' }))
       .resolves.toMatchInlineSnapshot(`
         {
-          "error": "machine control plane: http_status (transient interruption — turn-authority grant is missing, expired, or invalidated (commonly caused by a Server restart or a newer turn superseding it), NOT a controlled-node outage or permanent permission block; retry once reconnected or in a new turn)",
+          "error": "machine control plane: http_status (possible transient interruption — HTTP 403 / scoped authorization denial without a specific turn-invalidation code (may reflect an invalidated turn grant from a Server restart or a scoped credential/permission rule; do NOT assume controlled-node downtime — retry on a new turn or verify permissions))",
           "outcome": "not_dispatched",
           "reason": "control_plane_unavailable",
         }
@@ -469,7 +469,7 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(listMachines).toHaveBeenCalledTimes(1);
   });
 
-  it('surfaces transient Server-restart hints on turn_authority_invalidated / scoped_auth without masking target_forbidden or exec_disabled', async () => {
+  it('distinguishes confirmed turn_authority_invalidated vs generic scoped_auth vs permission_denied/target_forbidden and post-dispatch file verification', async () => {
     const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
     const deps = createDaemonMachineToolDeps({
       loadCredential: async () => creds,
@@ -478,12 +478,16 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       execRemote: async ({ command }) => (
         command === 'perm-denied'
           ? { outcome: 'not_dispatched', reason: 'target_forbidden' }
-          : { outcome: 'not_dispatched', reason: 'scoped_auth' }
+          : command === 'confirmed-restart'
+            ? { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true }
+            : { outcome: 'not_dispatched', reason: 'scoped_auth' }
       ),
       computerUseCall: async ({ tool }) => (
         tool === 'click'
           ? { outcome: 'not_dispatched', reason: 'exec_disabled' }
-          : { outcome: 'not_dispatched', reason: 'scoped_auth' }
+          : tool === 'browser_snapshot'
+            ? { outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true }
+            : { outcome: 'not_dispatched', reason: 'scoped_auth' }
       ),
       sendFileToMachine: async () => {
         throw new MachineControlPlaneError(
@@ -492,22 +496,41 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
           { status: 403, serverError: 'turn_authority_invalidated', serverReason: 'turn_authority_invalidated' },
         );
       },
-      fetchFileFromMachine: async () => {
+      fetchFileFromMachine: async ({ sourcePath }) => {
+        if (sourcePath === '/tmp/bare403') {
+          throw new MachineControlPlaneError(
+            'http_status',
+            'machines file transfer failed (http_403)',
+            { status: 403, serverError: 'forbidden' },
+          );
+        }
         throw new MachineControlPlaneError(
           'http_status',
           'direct fetch rejected; relay file handle rejected: target_forbidden',
           { status: 403, serverError: 'target_forbidden' },
         );
       },
-      openPortForward: async () => ({ ok: false, reason: 'scoped_auth', error: 'turn_authority_invalidated: invalid or expired turn authority' }),
-      listPortForwards: async () => ({ ok: false, reason: 'target_forbidden', error: 'not owner' }),
+      openPortForward: async ({ targetPort }) => (
+        targetPort === 8081
+          ? { ok: false, reason: 'scoped_auth', error: 'failed to open port forward: turn_authority_invalidated (HTTP 403)', authorityInvalidated: true }
+          : { ok: false, reason: 'scoped_auth', error: 'failed to open port forward: scoped_auth (HTTP 403)' }
+      ),
+      listPortForwards: async () => ({ ok: false, reason: 'target_forbidden', error: 'failed to list port forwards: target_forbidden (HTTP 403)' }),
     });
 
-    const execRestart = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'whoami' });
-    expect(execRestart).toMatchObject({
+    const execGeneric = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'whoami' });
+    expect(execGeneric).toMatchObject({
       outcome: 'not_dispatched',
       reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
-      error: expect.stringContaining('Server restart'),
+      error: expect.stringMatching(/possible transient interruption.*Server restart/),
+    });
+    expect(execGeneric.error).not.toContain('NOT a permanent permission block');
+
+    const execConfirmed = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'confirmed-restart' });
+    expect(execConfirmed).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('NOT a controlled-node outage or permanent permission block'),
     });
 
     const execForbidden = await deps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'perm-denied' });
@@ -517,11 +540,19 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       error: 'machine dispatch refused: target_forbidden',
     });
 
-    const cuRestart = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
-    expect(cuRestart).toMatchObject({
+    const cuGeneric = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
+    expect(cuGeneric).toMatchObject({
       outcome: 'not_dispatched',
       reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
-      error: expect.stringContaining('Server restart'),
+      error: expect.stringMatching(/possible transient interruption.*Server restart/),
+    });
+    expect(cuGeneric?.error).not.toContain('NOT a permanent permission block');
+
+    const cuConfirmed = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'browser_snapshot' });
+    expect(cuConfirmed).toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('NOT a controlled-node outage or permanent permission block'),
     });
 
     const cuDisabled = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'click', arguments: { x: 1, y: 1 } });
@@ -535,8 +566,16 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(sendRestart).toMatchObject({
       ok: false,
       reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
-      error: expect.stringContaining('Server restart'),
+      error: expect.stringMatching(/NOT a controlled-node outage or permanent permission block.*verify remote state before repeating/),
     });
+
+    const fetchBare403 = await deps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/bare403', destinationPath: '/tmp/b' });
+    expect(fetchBare403).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      error: expect.stringMatching(/possible transient interruption.*verify remote state before repeating/),
+    });
+    expect(fetchBare403?.error).not.toContain('NOT a permanent permission block');
 
     const fetchForbidden = await deps.fetchFileFromMachine?.({ machine: CONTROLLED_NODE_ID_MIN, sourcePath: '/tmp/a', destinationPath: '/tmp/b' });
     expect(fetchForbidden).toMatchObject({
@@ -545,18 +584,26 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       error: 'direct fetch rejected; relay file handle rejected: target_forbidden',
     });
 
-    const pfRestart = await deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 });
-    expect(pfRestart).toMatchObject({
+    const pfGeneric = await deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 80 });
+    expect(pfGeneric).toMatchObject({
       ok: false,
       reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
-      error: expect.stringContaining('Server restart'),
+      error: expect.stringMatching(/possible transient interruption.*Server restart/),
+    });
+    expect(pfGeneric?.error).not.toContain('NOT a permanent permission block');
+
+    const pfConfirmed = await deps.portForwardOpen?.({ targetNode: CONTROLLED_NODE_ID_MIN, targetPort: 8081 });
+    expect(pfConfirmed).toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: expect.stringContaining('NOT a controlled-node outage or permanent permission block'),
     });
 
     const pfForbidden = await deps.portForwardList?.({});
     expect(pfForbidden).toEqual({
       ok: false,
       reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-      error: '[target_forbidden] not owner',
+      error: '[target_forbidden] failed to list port forwards: target_forbidden (HTTP 403)',
     });
   });
 });

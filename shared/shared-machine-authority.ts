@@ -24,6 +24,12 @@ export const CRON_RESTRICTED_ACTOR_EXTERNAL_CLI = 'external_cli' as const;
 export const SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR = 'shared_machine_authority_stale_runtime' as const;
 /** Server HTTP 403 `reason` when an opaque turn-authority grant (`trg_...`) is missing/expired/superseded (e.g. Server restart). */
 export const TURN_AUTHORITY_INVALIDATED_REASON = 'turn_authority_invalidated' as const;
+/** Explicit HTTP 403 `reason` when turn authority is present/verified or denied by live DB share/owner permissions (not restart invalidation). */
+export const PERMISSION_DENIED_REASON = 'permission_denied' as const;
+/** Explicit HTTP 403 `reason` when a shared/group-contributed daemon calls without required per-turn authority. */
+export const SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON = 'shared_host_daemon_authority_required' as const;
+/** Additive HTTP response header carrying explicit authority denial discriminator without altering strict JSON envelope schemas. */
+export const AUTHORITY_DENIAL_HEADER = 'x-imcodes-authority-denial' as const;
 
 export const SHARED_MACHINE_AUTHORITY_ACTOR_KIND = {
   OWNER: 'owner',

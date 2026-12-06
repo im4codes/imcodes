@@ -292,15 +292,39 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       name: 'MachineControlPlaneError',
       kind: 'http_status',
       details: { status: 403, serverError: 'forbidden' },
-      message: expect.stringMatching(/http_403.*Server restart/),
+      message: expect.stringMatching(/http_403.*possible transient interruption.*Server restart/),
     });
+
+    const bare403 = await listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(bare403.message).not.toContain('NOT a permanent permission block');
+
+    const permDenied = await listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'permission_denied' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(permDenied.details?.serverReason).toBe('permission_denied');
+    expect(permDenied.message).toBe('machines API returned http_403 (permission_denied)');
+    expect(permDenied.message).not.toContain('Server restart');
+    expect(permDenied.message).not.toContain('transient interruption');
 
     const tokenErr = await listMachines({
       ...opts,
       fetchImpl: raw(403, JSON.stringify({ error: 'forbidden trg_secret123456', reason: 'turn_authority_invalidated' })),
     }).catch((e) => e as MachineControlPlaneError);
     expect(tokenErr.message).not.toContain('trg_secret123456');
-    expect(tokenErr.details?.serverError).not.toContain('trg_secret123456');
+    expect(tokenErr.details?.serverError).toBeUndefined();
+
+    const proseLeak = await listMachines({
+      ...opts,
+      fetchImpl: raw(403, JSON.stringify({ error: 'upstream_secret_prose_leak', reason: 'arbitrary_unknown_reason' })),
+    }).catch((e) => e as MachineControlPlaneError);
+    expect(proseLeak.message).not.toContain('upstream_secret_prose_leak');
+    expect(proseLeak.message).not.toContain('arbitrary_unknown_reason');
+    expect(proseLeak.details?.serverError).toBeUndefined();
+    expect(proseLeak.details?.serverReason).toBeUndefined();
 
     const sharedHostErr = await listMachines({
       ...opts,
@@ -308,5 +332,44 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
     }).catch((e) => e as MachineControlPlaneError);
     expect(sharedHostErr.message).toBe('machines API returned http_403 (shared_host_daemon_authority_required)');
     expect(sharedHostErr.message).not.toContain('Server restart');
+  });
+
+  it('propagates AUTHORITY_DENIAL_HEADER on execRemote without disturbing generic scoped_auth or unknown-envelope fail-closed dispatch uncertainty', async () => {
+    const confirmed = await execRemote({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'src',
+      sourceToken: 'tok',
+      targetServerId: 'tgt',
+      command: 'pwd',
+      fetchImpl: (async () => new Response(JSON.stringify(
+        encodeMachineExecHttpEnvelope('not_dispatched', undefined, 'scoped_auth'),
+      ), {
+        status: 403,
+        headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
+      })) as unknown as typeof fetch,
+    });
+    expect(confirmed).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth', authorityInvalidated: true });
+
+    const generic = await execRemote({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'src',
+      sourceToken: 'tok',
+      targetServerId: 'tgt',
+      command: 'pwd',
+      fetchImpl: (async () => new Response(JSON.stringify(
+        encodeMachineExecHttpEnvelope('not_dispatched', undefined, 'scoped_auth'),
+      ), { status: 403 })) as unknown as typeof fetch,
+    });
+    expect(generic).toEqual({ outcome: 'not_dispatched', reason: 'scoped_auth' });
+
+    const indeterminate = await execRemote({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'src',
+      sourceToken: 'tok',
+      targetServerId: 'tgt',
+      command: 'pwd',
+      fetchImpl: raw(403, JSON.stringify({ error: 'upstream secret error' })),
+    });
+    expect(indeterminate.outcome).toBe('dispatched_no_result');
   });
 });

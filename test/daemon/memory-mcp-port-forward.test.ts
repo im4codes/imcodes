@@ -188,7 +188,11 @@ describe('port forwarding MCP tools & discovery', () => {
     const fetchDenied = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'exec_disabled', error: 'node disabled' }), { status: 403 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'node_offline', error: 'node offline' }), { status: 503 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'scoped_auth', error: 'turn_authority_invalidated: invalid or expired turn authority (possible Server restart)' }), { status: 403 }));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'scoped_auth', error: 'leaked_secret_prose trg_abc123' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'scoped_auth', error: 'turn_authority_invalidated' }), {
+        status: 403,
+        headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
+      }));
 
     const deps = createDaemonMachineToolDeps({
       loadCredential: async () => ({ serverUrl: 'https://example.invalid', serverId: 'srv_full_1', token: 'tok_secret' }),
@@ -217,10 +221,25 @@ describe('port forwarding MCP tools & discovery', () => {
         arguments: { targetNode: '1234567890', targetPort: 8080 },
       });
       expect(restarted.isError).toBe(true);
-      expect(mcpToolPayload(restarted)).toMatchObject({
+      const genericPayload = mcpToolPayload(restarted);
+      expect(genericPayload).toMatchObject({
         status: 'error',
         reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
-        message: expect.stringMatching(/scoped_auth.*Server restart/),
+        message: expect.stringMatching(/scoped_auth.*possible transient interruption.*Server restart/),
+      });
+      expect(String(genericPayload.message)).not.toContain('NOT a permanent permission block');
+      expect(String(genericPayload.message)).not.toContain('leaked_secret_prose');
+      expect(String(genericPayload.message)).not.toContain('trg_abc123');
+
+      const confirmedRestart = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
+        arguments: { targetNode: '1234567890', targetPort: 8080 },
+      });
+      expect(confirmedRestart.isError).toBe(true);
+      expect(mcpToolPayload(confirmedRestart)).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+        message: expect.stringMatching(/turn_authority_invalidated.*NOT a controlled-node outage or permanent permission block/),
       });
 
       const missingCloseArgs = await client.callTool({

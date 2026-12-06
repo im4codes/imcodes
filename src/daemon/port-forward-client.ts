@@ -6,8 +6,14 @@ import {
   type PortForwardTransportPref,
   type PortForwardTunnelSummary,
 } from '../../shared/port-forward.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
-import { readBoundedText } from './machine-exec-client.js';
+
+const PORT_FORWARD_ERROR_SET: ReadonlySet<string> = new Set(Object.values(PORT_FORWARD_ERRORS));
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../shared/shared-machine-authority.js';
+import { allowlistedControlPlaneCode, readBoundedText, sanitizeDiagnosticText } from './machine-exec-client.js';
 
 export interface PortForwardClientAuth {
   serverUrl: string;
@@ -31,7 +37,7 @@ export interface OpenPortForwardOptions extends PortForwardClientAuth {
 
 export type OpenPortForwardResponse =
   | { ok: true; tunnel: PortForwardTunnelSummary }
-  | { ok: false; reason: PortForwardErrorCode; error: string };
+  | { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean };
 
 export interface ListPortForwardsOptions extends PortForwardClientAuth {
   node?: string;
@@ -39,7 +45,7 @@ export interface ListPortForwardsOptions extends PortForwardClientAuth {
 
 export type ListPortForwardsResponse =
   | { ok: true; tunnels: PortForwardTunnelSummary[] }
-  | { ok: false; reason: PortForwardErrorCode; error: string };
+  | { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean };
 
 export interface ClosePortForwardOptions extends PortForwardClientAuth {
   tunnelId?: string;
@@ -49,7 +55,7 @@ export interface ClosePortForwardOptions extends PortForwardClientAuth {
 
 export type ClosePortForwardResponse =
   | { ok: true; closedCount: number; closedTunnelIds: string[] }
-  | { ok: false; reason: PortForwardErrorCode; error: string };
+  | { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean };
 
 function headersFor(opts: PortForwardClientAuth, withJson = false): Record<string, string> {
   return {
@@ -85,20 +91,41 @@ async function parseControlResponse(res: Response): Promise<Record<string, unkno
 
 function errorFromPayload(
   payload: Record<string, unknown> | null,
-  status: number,
+  res: Response,
   fallbackMessage: string,
-): { ok: false; reason: PortForwardErrorCode; error: string } {
-  const reason = typeof payload?.reason === 'string'
-    ? payload.reason as PortForwardErrorCode
-    : status === 401 || status === 403
-      ? PORT_FORWARD_ERRORS.TARGET_FORBIDDEN
-      : status === 429
-        ? PORT_FORWARD_ERRORS.RATE_LIMITED
-        : PORT_FORWARD_ERRORS.INTERNAL_ERROR;
-  const error = typeof payload?.error === 'string' && payload.error.length > 0
-    ? payload.error
+): { ok: false; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean } {
+  const status = res.status;
+  const headerInvalidated = res.headers.get(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+  const rawReason = typeof payload?.reason === 'string' ? payload.reason.trim() : undefined;
+  const rawError = typeof payload?.error === 'string' ? payload.error.trim() : undefined;
+  const explicitInvalidation = headerInvalidated
+    || rawReason === TURN_AUTHORITY_INVALIDATED_REASON
+    || rawError === TURN_AUTHORITY_INVALIDATED_REASON;
+
+  const reason: PortForwardErrorCode = rawReason && PORT_FORWARD_ERROR_SET.has(rawReason)
+    ? rawReason as PortForwardErrorCode
+    : explicitInvalidation || rawReason === 'scoped_auth'
+      ? PORT_FORWARD_ERRORS.SCOPED_AUTH
+      : status === 401 || status === 403
+        ? PORT_FORWARD_ERRORS.TARGET_FORBIDDEN
+        : status === 429
+          ? PORT_FORWARD_ERRORS.RATE_LIMITED
+          : PORT_FORWARD_ERRORS.INTERNAL_ERROR;
+
+  const safeErrorCode = allowlistedControlPlaneCode(rawError);
+  const safeReasonCode = allowlistedControlPlaneCode(rawReason);
+  const diagnosticCode = explicitInvalidation
+    ? TURN_AUTHORITY_INVALIDATED_REASON
+    : (safeErrorCode ?? safeReasonCode);
+  const error = diagnosticCode
+    ? `${fallbackMessage}: ${diagnosticCode} (HTTP ${status})`
     : `${fallbackMessage} (HTTP ${status})`;
-  return { ok: false, reason, error };
+  return {
+    ok: false,
+    reason,
+    error,
+    ...(explicitInvalidation ? { authorityInvalidated: true } : {}),
+  };
 }
 
 export async function openPortForward(opts: OpenPortForwardOptions): Promise<OpenPortForwardResponse> {
@@ -127,13 +154,13 @@ export async function openPortForward(opts: OpenPortForwardOptions): Promise<Ope
     return {
       ok: false,
       reason: PORT_FORWARD_ERRORS.INTERNAL_ERROR,
-      error: err instanceof Error ? err.message : 'port_forward_open request failed',
+      error: err instanceof Error ? sanitizeDiagnosticText(err.message) : 'port_forward_open request failed',
     };
   }
 
   const payload = await parseControlResponse(res);
   if (!res.ok || payload?.ok !== true || !payload.tunnel || typeof payload.tunnel !== 'object') {
-    return errorFromPayload(payload, res.status, 'failed to open port forward');
+    return errorFromPayload(payload, res, 'failed to open port forward');
   }
   return { ok: true, tunnel: payload.tunnel as PortForwardTunnelSummary };
 }
@@ -156,13 +183,13 @@ export async function listPortForwards(opts: ListPortForwardsOptions): Promise<L
     return {
       ok: false,
       reason: PORT_FORWARD_ERRORS.INTERNAL_ERROR,
-      error: err instanceof Error ? err.message : 'port_forward_list request failed',
+      error: err instanceof Error ? sanitizeDiagnosticText(err.message) : 'port_forward_list request failed',
     };
   }
 
   const payload = await parseControlResponse(res);
   if (!res.ok || payload?.ok !== true || !Array.isArray(payload.tunnels)) {
-    return errorFromPayload(payload, res.status, 'failed to list port forwards');
+    return errorFromPayload(payload, res, 'failed to list port forwards');
   }
   return { ok: true, tunnels: payload.tunnels as PortForwardTunnelSummary[] };
 }
@@ -186,13 +213,13 @@ export async function closePortForward(opts: ClosePortForwardOptions): Promise<C
     return {
       ok: false,
       reason: PORT_FORWARD_ERRORS.INTERNAL_ERROR,
-      error: err instanceof Error ? err.message : 'port_forward_close request failed',
+      error: err instanceof Error ? sanitizeDiagnosticText(err.message) : 'port_forward_close request failed',
     };
   }
 
   const payload = await parseControlResponse(res);
   if (!res.ok || payload?.ok !== true || !Array.isArray(payload.closedTunnelIds)) {
-    return errorFromPayload(payload, res.status, 'failed to close port forward');
+    return errorFromPayload(payload, res, 'failed to close port forward');
   }
   return {
     ok: true,

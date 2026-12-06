@@ -862,12 +862,68 @@ describe('machine file client', () => {
         reason: 'turn_authority_invalidated',
       }), { status: 403 }));
     await expect(fetchFileFromMachine({
-      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token',
-      targetServerId: 'controlled-1', sourcePath: '/tmp/dl.txt', destinationPath, fetchImpl: downloadFetch as typeof fetch,
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token', targetServerId: 'controlled-1',
+      sourcePath: '/tmp/dl.txt', destinationPath, fetchImpl: downloadFetch as typeof fetch,
     })).rejects.toMatchObject({
       kind: 'http_status',
       details: { status: 403, serverError: 'turn_authority_invalidated', serverReason: 'turn_authority_invalidated' },
       message: expect.stringContaining('turn_authority_invalidated'),
     });
+
+    // Large file hitting 403 on direct /machine-direct-upload fails fast with 403 turn_authority_invalidated
+    // instead of falling through to the size limit error ("source file is too large").
+    const oversizedPath = join(dir, 'oversized.bin');
+    await writeFile(oversizedPath, '');
+    await truncate(oversizedPath, FILE_TRANSFER_LIMITS.MAX_FILE_SIZE + 1);
+    startMachineDirectSenderMock.mockResolvedValueOnce({
+      candidates: [{ host: '192.168.2.145', port: 45123 }],
+      completion: Promise.resolve(),
+      close: vi.fn(),
+    });
+    const oversizedDirect403 = vi.fn(async () => new Response(JSON.stringify({
+      error: 'turn_authority_invalidated',
+      reason: 'turn_authority_invalidated',
+    }), { status: 403 }));
+    await expect(sendFileToMachine({
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token',
+      targetServerId: 'controlled-1', sourcePath: oversizedPath, fetchImpl: oversizedDirect403 as typeof fetch,
+    })).rejects.toMatchObject({
+      kind: 'http_status',
+      details: { status: 403, serverError: 'turn_authority_invalidated', serverReason: 'turn_authority_invalidated' },
+    });
+
+    // Direct /machine-direct-fetch returning 403 fails fast without falling back to /machine-file-handle.
+    startMachineDirectFetchReceiverMock.mockResolvedValueOnce({
+      candidates: [{ host: '192.168.2.145', port: 45124 }],
+      completion: Promise.resolve({ size: 5 }),
+      close: vi.fn(),
+    });
+    const directFetch403 = vi.fn(async () => new Response(JSON.stringify({
+      error: 'turn_authority_invalidated',
+      reason: 'turn_authority_invalidated',
+    }), { status: 403 }));
+    await expect(fetchFileFromMachine({
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token',
+      targetServerId: 'controlled-1', sourcePath: '/tmp/direct.txt', destinationPath,
+      fetchImpl: directFetch403 as typeof fetch,
+    })).rejects.toMatchObject({
+      kind: 'http_status',
+      details: { status: 403, serverError: 'turn_authority_invalidated', serverReason: 'turn_authority_invalidated' },
+    });
+    expect(directFetch403).toHaveBeenCalledTimes(1);
+
+    // Arbitrary upstream prose and secret tokens are never echoed in MachineControlPlaneError.
+    const leakFetch = vi.fn(async () => new Response(JSON.stringify({
+      error: 'leaked_secret_xyz trg_tok999',
+      reason: 'unknown_upstream_code',
+    }), { status: 403 }));
+    const leakErr = await fetchFileFromMachine({
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token',
+      targetServerId: 'controlled-1', sourcePath: '/tmp/leak.txt', destinationPath,
+      fetchImpl: leakFetch as typeof fetch,
+    }).catch((e) => e);
+    expect(leakErr.message).not.toContain('leaked_secret_xyz');
+    expect(leakErr.message).not.toContain('trg_tok999');
+    expect(leakErr.message).not.toContain('unknown_upstream_code');
   });
 });

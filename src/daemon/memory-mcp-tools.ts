@@ -274,8 +274,8 @@ import {
   type AliasMcpClientOptions,
 } from './alias-mcp-client.js';
 import {
+  classifyAuthorityDenial,
   formatTurnAuthorityInvalidationMessage,
-  isTurnAuthorityInvalidationError,
   MachineControlPlaneError,
 } from './machine-exec-client.js';
 import {
@@ -5928,8 +5928,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       } catch (err) {
         const kind = (err as { kind?: string }).kind;
         const reason = kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-        const message = err instanceof MachineControlPlaneError && isTurnAuthorityInvalidationError(err)
-          ? formatTurnAuthorityInvalidationMessage(err.message)
+        const classification = err instanceof MachineControlPlaneError ? classifyAuthorityDenial(err) : 'none';
+        const message = err instanceof MachineControlPlaneError && classification !== 'none'
+          ? formatTurnAuthorityInvalidationMessage(err.message, { classification })
           : err instanceof Error ? err.message : 'machine control plane unavailable';
         return error(reason, message);
       }

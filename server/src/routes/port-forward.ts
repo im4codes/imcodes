@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import { resolveAuth } from '../security/authorization.js';
@@ -34,7 +34,11 @@ import {
   type PortForwardErrorCode,
 } from '../../../shared/port-forward.js';
 import { MACHINE_LIST_MAX_ITEMS, NODE_ROLE } from '../../../shared/remote-exec.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import { createTurnIceServerAuthority } from '../ws/turn-credentials.js';
 import { defaultPortForwardRouter, type PortForwardRouter } from '../ws/port-forward-router.js';
@@ -215,20 +219,24 @@ async function resolveEndpointServer(
       payload: describeActionPayload(auditDescription),
     });
     if (!gate.ok) {
+      const authorityInvalidated = gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED;
       const reason = gate.status === 429
         ? PORT_FORWARD_ERRORS.RATE_LIMITED
         : gate.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
           ? PORT_FORWARD_ERRORS.EXEC_DISABLED
-          : gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          : authorityInvalidated
             ? PORT_FORWARD_ERRORS.SCOPED_AUTH
             : PORT_FORWARD_ERRORS.TARGET_FORBIDDEN;
       return {
         ok: false,
         status: gate.status,
         reason,
+        ...(authorityInvalidated ? { authorityInvalidated: true } : {}),
         error: gate.reason === MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST
           ? MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST
-          : `access denied for controlled node "${rawRef}": ${gate.reason}`,
+          : authorityInvalidated
+            ? TURN_AUTHORITY_INVALIDATED_REASON
+            : `access denied for controlled node "${rawRef}": ${gate.reason}`,
       };
     }
     return {
@@ -324,13 +332,15 @@ export function createPortForwardRoutes(
       now,
     });
     if (!operationalResolution.ok) {
+      const authorityInvalidated = operationalResolution.invalidReason === 'turn_authority_invalidated';
       return {
         ok: false as const,
         status: 403 as const,
-        reason: operationalResolution.invalidReason === 'turn_authority_invalidated'
+        reason: authorityInvalidated
           ? PORT_FORWARD_ERRORS.SCOPED_AUTH
           : PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
-        error: operationalResolution.invalidReason === 'turn_authority_invalidated'
+        ...(authorityInvalidated ? { authorityInvalidated: true } : {}),
+        error: authorityInvalidated
           ? 'turn_authority_invalidated: invalid or expired turn authority (possible Server restart)'
           : 'invalid shared machine authority',
       };
@@ -377,12 +387,22 @@ export function createPortForwardRoutes(
     return { ok: true };
   };
 
+  const respondPortForwardFailure = (
+    c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+    failure: { ok: false; status: number; reason: PortForwardErrorCode; error: string; authorityInvalidated?: boolean },
+  ) => {
+    if (failure.authorityInvalidated) {
+      c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+    }
+    return c.json({ ok: false, reason: failure.reason, error: failure.error }, failure.status as 400 | 401 | 403 | 404 | 429 | 500 | 504);
+  };
+
   routes.post('/', async (c) => {
     const caller = await authenticateCaller(c);
-    if (!caller.ok) return c.json({ ok: false, reason: caller.reason, error: caller.error }, caller.status);
+    if (!caller.ok) return respondPortForwardFailure(c, caller);
     const sourceAuth = await requireSourceTurnAuthority(c.env.DB, caller, 'open tunnels');
     if (!sourceAuth.ok) {
-      return c.json({ ok: false, reason: sourceAuth.reason, error: sourceAuth.error }, sourceAuth.status);
+      return respondPortForwardFailure(c, sourceAuth);
     }
     const effectiveActorUserId = caller.operational.delegatedActorUserId ?? caller.userId;
 
@@ -408,10 +428,10 @@ export function createPortForwardRoutes(
       resolveEndpointServer(c.env.DB, req.targetNode, caller, auditDesc),
     ]);
     if (!listenResolved.ok) {
-      return c.json({ ok: false, reason: listenResolved.reason, error: listenResolved.error }, listenResolved.status);
+      return respondPortForwardFailure(c, listenResolved);
     }
     if (!targetResolved.ok) {
-      return c.json({ ok: false, reason: targetResolved.reason, error: targetResolved.error }, targetResolved.status);
+      return respondPortForwardFailure(c, targetResolved);
     }
     if (listenResolved.serverId === targetResolved.serverId) {
       return c.json({
@@ -481,16 +501,16 @@ export function createPortForwardRoutes(
 
   routes.get('/', async (c) => {
     const caller = await authenticateCaller(c);
-    if (!caller.ok) return c.json({ ok: false, reason: caller.reason, error: caller.error }, caller.status);
+    if (!caller.ok) return respondPortForwardFailure(c, caller);
     const sourceAuth = await requireSourceTurnAuthority(c.env.DB, caller, 'list tunnels');
     if (!sourceAuth.ok) {
-      return c.json({ ok: false, reason: sourceAuth.reason, error: sourceAuth.error }, sourceAuth.status);
+      return respondPortForwardFailure(c, sourceAuth);
     }
     const effectiveActorUserId = caller.operational.delegatedActorUserId ?? caller.userId;
     const actingUserId = effectiveActorUserId;
     const nodeFilter = await resolveNodeFilterServerId(c.env.DB, caller, c.req.query('node'));
     if (!nodeFilter.ok) {
-      return c.json({ ok: false, reason: nodeFilter.reason, error: nodeFilter.error }, nodeFilter.status);
+      return respondPortForwardFailure(c, nodeFilter);
     }
     const filterServerId = nodeFilter.filterServerId;
     let tunnels = await router.listTunnels(effectiveActorUserId, filterServerId);
@@ -512,7 +532,7 @@ export function createPortForwardRoutes(
 
   routes.delete('/:tunnelId', async (c) => {
     const caller = await authenticateCaller(c);
-    if (!caller.ok) return c.json({ ok: false, reason: caller.reason, error: caller.error }, caller.status);
+    if (!caller.ok) return respondPortForwardFailure(c, caller);
     const sourceAuth = await requireSourceTurnAuthority(c.env.DB, caller, 'close tunnels');
     if (!sourceAuth.ok) {
       return c.json({ ok: false, reason: sourceAuth.reason, error: sourceAuth.error }, sourceAuth.status);
@@ -569,16 +589,16 @@ export function createPortForwardRoutes(
 
   routes.delete('/', async (c) => {
     const caller = await authenticateCaller(c);
-    if (!caller.ok) return c.json({ ok: false, reason: caller.reason, error: caller.error }, caller.status);
+    if (!caller.ok) return respondPortForwardFailure(c, caller);
     const sourceAuth = await requireSourceTurnAuthority(c.env.DB, caller, 'close tunnels');
     if (!sourceAuth.ok) {
-      return c.json({ ok: false, reason: sourceAuth.reason, error: sourceAuth.error }, sourceAuth.status);
+      return respondPortForwardFailure(c, sourceAuth);
     }
     const effectiveActorUserId = caller.operational.delegatedActorUserId ?? caller.userId;
     const actingUserId = effectiveActorUserId;
     const nodeFilter = await resolveNodeFilterServerId(c.env.DB, caller, c.req.query('node'));
     if (!nodeFilter.ok) {
-      return c.json({ ok: false, reason: nodeFilter.reason, error: nodeFilter.error }, nodeFilter.status);
+      return respondPortForwardFailure(c, nodeFilter);
     }
     const filterServerId = nodeFilter.filterServerId;
     const closeResult = await router.closeAllForUser(effectiveActorUserId, filterServerId, 'closed_by_user', async (openTunnels) => {

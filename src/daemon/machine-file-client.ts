@@ -21,6 +21,7 @@ import {
   extractHttpErrorDetailsFromObject,
   MachineControlPlaneError,
   parseControlPlaneHttpError,
+  sanitizeDiagnosticText,
 } from './machine-exec-client.js';
 import {
   MACHINE_FILE_TRANSFER_TRANSPORT,
@@ -233,16 +234,17 @@ function httpRejectionError(prefix: string, body: unknown, status?: number): Mac
   const details = extractHttpErrorDetailsFromObject(body, status);
   const label = details.serverReason
     ?? details.serverError
-    ?? (status !== undefined ? `http_${status}` : 'file transfer rejected');
+    ?? (status !== undefined ? `http_${status}` : 'file_transfer_rejected');
   return new MachineControlPlaneError('http_status', `${prefix}${label}`, details);
 }
 
 function parseAttachmentResponse(value: Record<string, unknown>, status?: number): AttachmentRef {
   if (value.ok !== true || !Object.prototype.hasOwnProperty.call(value, 'attachment')) {
     const details = extractHttpErrorDetailsFromObject(value, status);
+    const label = details.serverError ?? details.serverReason ?? (status !== undefined ? `http_${status}` : 'file transfer rejected');
     throw new MachineControlPlaneError(
       'http_status',
-      details.serverError ?? details.serverReason ?? 'file transfer rejected',
+      label,
       details,
     );
   }
@@ -263,8 +265,8 @@ function parseMachineFileSourceIdentity(
 }
 
 function transferErrorDetail(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return String(error);
+  if (error instanceof Error && error.message) return sanitizeDiagnosticText(error.message);
+  return sanitizeDiagnosticText(String(error));
 }
 
 export async function sendFileToMachine(options: SendFileToMachineOptions): Promise<MachineFileTransferResult> {
@@ -323,6 +325,10 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
             signal: controlSignal,
           },
         );
+        if (response.status === 403) {
+          const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
+          throw httpRejectionError('direct upload rejected at control response: ', forbiddenBody, 403);
+        }
         const body = await readBoundedJson(response, controlSignal);
         const parsed = validateMachineDirectUploadResponse(body, validateAttachmentRef);
         if (response.ok
@@ -342,8 +348,12 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
             remotePath: attachment.daemonPath,
           };
         }
-        directFailure = `direct upload rejected at control response: ${typeof body.error === 'string' ? body.error : `http_${response.status}`}`;
+        const directDetails = extractHttpErrorDetailsFromObject(body, response.status);
+        directFailure = `direct upload rejected at control response: ${directDetails.serverReason ?? directDetails.serverError ?? `http_${response.status}`}`;
       } catch (error) {
+        if (error instanceof MachineControlPlaneError && error.kind === 'http_status' && error.details?.status === 403) {
+          throw error;
+        }
         directFailure = `direct upload failed during control/transfer: ${transferErrorDetail(error)}`;
       } finally {
         removeProgress();
@@ -522,6 +532,10 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
           body: JSON.stringify({ ...requestBase, sourcePath: options.sourcePath, candidates: receiver.candidates }),
           signal: controlSignal,
         });
+        if (response.status === 403) {
+          const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
+          throw httpRejectionError('direct fetch rejected at control response: ', forbiddenBody, 403);
+        }
         const body = await readBoundedJson(response, controlSignal);
         const terminal = validateMachineDirectFetchResponse(body);
         if (response.ok
@@ -543,8 +557,12 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
             destinationPath: prepared.destination,
           };
         }
-        directFailure = `direct fetch rejected at control response: ${typeof body.error === 'string' ? body.error : `http_${response.status}`}`;
+        const directDetails = extractHttpErrorDetailsFromObject(body, response.status);
+        directFailure = `direct fetch rejected at control response: ${directDetails.serverReason ?? directDetails.serverError ?? `http_${response.status}`}`;
       } catch (error) {
+        if (error instanceof MachineControlPlaneError && error.kind === 'http_status' && error.details?.status === 403) {
+          throw error;
+        }
         directFailure = `direct fetch failed during control/transfer: ${transferErrorDetail(error)}`;
       } finally {
         directDeadline.close();

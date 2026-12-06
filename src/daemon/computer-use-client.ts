@@ -7,7 +7,11 @@ import {
   type ComputerUseToolName,
 } from '../../shared/computer-use.js';
 import type { SessionResourceOwnerIdentity } from '../../shared/session-resource-lifecycle.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../shared/shared-machine-authority.js';
 
 export interface ComputerUseRemoteOptions {
   serverUrl: string;
@@ -27,6 +31,7 @@ export interface ComputerUseRemoteResult {
   outcome: ComputerUseOutcome;
   result?: ComputerUseResult;
   reason?: ComputerUseHttpReason;
+  authorityInvalidated?: boolean;
   error?: string;
 }
 
@@ -90,5 +95,9 @@ export async function computerUseCall(opts: ComputerUseRemoteOptions): Promise<C
     outcome: decoded.value.outcome,
     ...(decoded.value.result ? { result: decoded.value.result } : {}),
     ...(decoded.value.reason ? { reason: decoded.value.reason } : {}),
+    ...(decoded.value.outcome === 'not_dispatched'
+      && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON
+      ? { authorityInvalidated: true }
+      : {}),
   };
 }
