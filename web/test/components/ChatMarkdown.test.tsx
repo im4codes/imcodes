@@ -879,6 +879,139 @@ describe('streaming render mode', () => {
     expect(onPathClick).not.toHaveBeenCalled();
   });
 
+  it('keeps [RemoteDesktop: ...] and [CloudDoc: ...] intact inside GFM tables without splitting or dropping trailing columns or paragraphs', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onCloudDocClick = vi.fn();
+    const text = [
+      '| 节点 | API 昨日峰值 | 实际流量 | 95 计费 | 差异 | 实际 vs API 差值与原因 |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| [RemoteDesktop: .201 | id=4366907558] | **3,365.7~3,391.2M / 633~733M** | 3,391.2M | 733M | ~10%~20% | 接口限流导致差值 |',
+      '| `[RemoteDesktop: .244 | id=3235304103]` | [CloudDoc: 报告.xlsx | id=cdoc_123456] | 1,200M | 400M | 0% | 跨省调拨波动 |',
+      '### 紧邻表后小节：汇总说明完整保留，不应被截断',
+      '',
+      '后续段落：汇总说明完整保留，不应被截断。',
+    ].join('\n');
+
+    const { container } = render(
+      <ChatMarkdown
+        text={text}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onCloudDocClick={onCloudDocClick}
+      />,
+    );
+
+    expect(container.querySelector('table')).not.toBeNull();
+    const headerCells = Array.from(container.querySelectorAll('thead th'));
+    expect(headerCells).toHaveLength(6);
+
+    const rows = Array.from(container.querySelectorAll('tbody tr'));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.querySelectorAll('td')).toHaveLength(6);
+    }
+    expect(rows[0]!.querySelectorAll('td')[5]!.textContent).toBe('接口限流导致差值');
+    expect(rows[1]!.querySelectorAll('td')[5]!.textContent).toBe('跨省调拨波动');
+
+    expect(container.querySelector('h3.chat-heading')?.textContent).toBe('紧邻表后小节：汇总说明完整保留，不应被截断');
+    const paragraphs = Array.from(container.querySelectorAll('p'));
+    expect(paragraphs.some((p) => p.textContent === '后续段落：汇总说明完整保留，不应被截断。')).toBe(true);
+
+    expect(container.querySelectorAll('del')).toHaveLength(0);
+    expect(rows[0]!.querySelectorAll('td')[1]!.textContent).toBe('3,365.7~3,391.2M / 633~733M');
+    expect(rows[0]!.querySelectorAll('td')[4]!.textContent).toBe('~10%~20%');
+
+    const rdChips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip'));
+    expect(rdChips).toHaveLength(2);
+    expect(rdChips.map((el) => el.textContent)).toEqual(expect.arrayContaining(['.201', '.244']));
+    const cloudChips = Array.from(container.querySelectorAll('.chat-cloud-doc-chip'));
+    expect(cloudChips).toHaveLength(1);
+    expect(cloudChips[0]!.textContent).toContain('报告.xlsx');
+
+    fireEvent.click(rdChips[0]!);
+    fireEvent.click(rdChips[1]!);
+    fireEvent.click(cloudChips[0]!);
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '4366907558');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, '3235304103');
+    expect(onCloudDocClick).toHaveBeenCalledWith('cdoc_123456');
+  });
+
+  it('handles GFM table citation edge cases (headers, pre-escaped pipes, unclosed backticks, invalid double-pipes, bodyless tables)', () => {
+    const onRemoteDesktopClick = vi.fn();
+    const onCloudDocClick = vi.fn();
+    const edgeTable = [
+      '| [RemoteDesktop: 主控 | id=node_hdr] | [CloudDoc: 汇总.docx | id=cdoc_hdr1] | 说明 |',
+      '| --- | --- | --- |',
+      '| [CloudDoc: 报表.xlsx | id=cdoc_row1] | [RemoteDesktop: .202 \\| id=4366907559] | 同行双引用及已转义 |',
+      '| `未闭合反引号 | [RemoteDesktop: .205 | id=4366907562] | 末列完整 |',
+      '> 表一结束引用首字不丢失',
+      '',
+      '| [RemoteDesktop: 无表体 | id=node_nobody] | [CloudDoc: 仅表头.md | id=cdoc_nobody] |',
+      '| --- | --- |',
+      '### 无表体表格后标题完整',
+    ].join('\n');
+
+    const { container } = render(
+      <ChatMarkdown
+        text={edgeTable}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onCloudDocClick={onCloudDocClick}
+      />,
+    );
+
+    const tables = Array.from(container.querySelectorAll('table'));
+    expect(tables).toHaveLength(2);
+
+    expect(tables[0]!.querySelectorAll('thead th')).toHaveLength(3);
+    const t0Rows = Array.from(tables[0]!.querySelectorAll('tbody tr'));
+    expect(t0Rows).toHaveLength(2);
+    expect(t0Rows[0]!.querySelectorAll('td')).toHaveLength(3);
+    expect(t0Rows[1]!.querySelectorAll('td')).toHaveLength(3);
+    expect(t0Rows[1]!.querySelectorAll('td')[2]!.textContent).toBe('末列完整');
+
+    expect(tables[1]!.querySelectorAll('thead th')).toHaveLength(2);
+    expect(tables[1]!.querySelectorAll('tbody tr')).toHaveLength(0);
+
+    expect(container.querySelector('blockquote.chat-blockquote')?.textContent).toContain('表一结束引用首字不丢失');
+    expect(container.querySelector('h3.chat-heading')?.textContent).toBe('无表体表格后标题完整');
+
+    const rdChips = Array.from(container.querySelectorAll('.chat-remote-desktop-chip'));
+    const cloudChips = Array.from(container.querySelectorAll('.chat-cloud-doc-chip'));
+    expect(rdChips).toHaveLength(4);
+    expect(cloudChips).toHaveLength(3);
+
+    fireEvent.click(rdChips[0]!);
+    fireEvent.click(rdChips[1]!);
+    fireEvent.click(rdChips[2]!);
+    fireEvent.click(rdChips[3]!);
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, 'node_hdr');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, '4366907559');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(3, '4366907562');
+    expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(4, 'node_nobody');
+
+    // Invalid double-pipe tag must NOT be escaped across pipes
+    const invalidDoublePipe = [
+      '| 目标 | 状态 |',
+      '| --- | --- |',
+      '| [RemoteDesktop: a | b | id=1] | ok |',
+    ].join('\n');
+    const invalidRendered = render(<ChatMarkdown text={invalidDoublePipe} onRemoteDesktopClick={onRemoteDesktopClick} />);
+    expect(invalidRendered.container.querySelectorAll('.chat-remote-desktop-chip')).toHaveLength(0);
+    expect(invalidRendered.container.querySelectorAll('tbody td')[1]!.textContent).toBe('b');
+  });
+
+  it('does not parse single-tilde ranges as strikethrough while preserving double-tilde <del> in finalized and streaming text', () => {
+    const text = '范围 **3,365.7~3,391.2M / 633~733M**，波动 ~10%~20%，保留 ~~已删除~~ 语义。';
+    const { container } = render(<ChatMarkdown text={text} />);
+    const dels = Array.from(container.querySelectorAll('del'));
+    expect(dels.map((d) => d.textContent)).toEqual(['已删除']);
+    expect(container.querySelector('strong')?.textContent).toBe('3,365.7~3,391.2M / 633~733M');
+    expect(container.textContent).toContain('~10%~20%');
+
+    const streamingRendered = render(<ChatMarkdown text="流式 ~1~2 ~~删除中" streaming={true} />);
+    expect(Array.from(streamingRendered.container.querySelectorAll('del')).map((d) => d.textContent)).toEqual(['删除中']);
+    expect(streamingRendered.container.textContent).toContain('~1~2');
+  });
+
   it('renders reported domains as direct https links in plain text and codespans without download buttons', () => {
     const domains = [
       'speed.cloudflare.com',

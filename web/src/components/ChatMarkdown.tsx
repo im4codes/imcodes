@@ -36,10 +36,12 @@ import {
   extractCloudDocIdToken,
   findPairedCloudDocIdInTrailingText,
   parseCloudDocQuoteTag,
+  splitTextByCloudDocQuoteTags,
 } from '../cloud-docs-reference.js';
 import {
   REMOTE_DESKTOP_CITATION_PREFIX,
   parseRemoteDesktopCitationTag,
+  splitTextByRemoteDesktopCitations,
 } from '@shared/remote-desktop-reference.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
 import {
@@ -668,10 +670,80 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 120_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
+function escapeUnescapedPipes(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] === '|') {
+      let backslashes = 0;
+      for (let j = i - 1; j >= 0 && value[j] === '\\'; j -= 1) {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 0) {
+        out += '\\|';
+        continue;
+      }
+    }
+    out += value[i];
+  }
+  return out;
+}
+
+function protectCitationPipesInTableText(text: string): string {
+  if (!text.includes('[CloudDoc:') && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)) {
+    return text;
+  }
+  let out = '';
+  for (const quoteSeg of splitTextByCloudDocQuoteTags(text)) {
+    if (quoteSeg.type === 'cloud_doc') {
+      out += escapeUnescapedPipes(quoteSeg.value);
+      continue;
+    }
+    for (const rdSeg of splitTextByRemoteDesktopCitations(quoteSeg.value)) {
+      out += rdSeg.type === 'remote_desktop' ? escapeUnescapedPipes(rdSeg.value) : rdSeg.value;
+    }
+  }
+  return out;
+}
+
 const chatMarkdownLexer = new Marked({
   breaks: true,
   gfm: true,
   tokenizer: {
+    table(src) {
+      const cap = this.rules.block.table.exec(src);
+      if (!cap || !this.rules.other.tableDelimiter.test(cap[2])) return undefined;
+      const header = cap[1]!;
+      const delimiter = cap[2]!;
+      const body = cap[3] ?? '';
+      const protectedHeader = protectCitationPipesInTableText(header);
+      const protectedBody = body ? protectCitationPipesInTableText(body) : '';
+      if (protectedHeader === header && protectedBody === body) {
+        return Tokenizer.prototype.table.call(this, src);
+      }
+      const headerStart = cap[0].indexOf(header);
+      const headerEnd = headerStart + header.length;
+      const delimStart = cap[0].indexOf(delimiter, headerEnd + 1);
+      const delimEnd = delimStart + delimiter.length;
+      let protectedTableSrc: string;
+      if (cap[3]) {
+        const bodyStart = delimEnd + 1;
+        const bodyEnd = bodyStart + cap[3].length;
+        protectedTableSrc =
+          cap[0].slice(0, headerStart)
+          + protectedHeader
+          + cap[0].slice(headerEnd, bodyStart)
+          + protectedBody
+          + cap[0].slice(bodyEnd);
+      } else {
+        protectedTableSrc =
+          cap[0].slice(0, headerStart)
+          + protectedHeader
+          + cap[0].slice(headerEnd);
+      }
+      const token = Tokenizer.prototype.table.call(this, protectedTableSrc);
+      if (token) token.raw = cap[0];
+      return token;
+    },
     emStrong(src, maskedSrc, prevChar) {
       if (activeFailedInlineScanBudget.remaining <= 0) return undefined;
       const token = Tokenizer.prototype.emStrong.call(this, src, maskedSrc, prevChar);
@@ -679,6 +751,7 @@ const chatMarkdownLexer = new Marked({
       return token;
     },
     del(src, maskedSrc, prevChar) {
+      if (!src.startsWith('~~')) return undefined;
       if (activeFailedInlineScanBudget.remaining <= 0) return undefined;
       const token = Tokenizer.prototype.del.call(this, src, maskedSrc, prevChar);
       if (!token) activeFailedInlineScanBudget.remaining -= maskedSrc.length;
