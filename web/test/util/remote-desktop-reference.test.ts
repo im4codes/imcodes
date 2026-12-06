@@ -258,8 +258,66 @@ describe('remote desktop quote & open helpers', () => {
     })).toBe('machine');
     expect(openRemoteDesktop).toHaveBeenLastCalledWith(primaryNode);
 
+    // Canonical 10-digit ID not found by nodeId MUST NOT match another machine's legacy refName; falls back to guest dialog.
+    openRemoteDesktop.mockClear();
+    expect(await openRemoteDesktopReference('7888888888', {
+      workspace: createRemoteDesktopWorkspaceState(),
+      machines: [makeMachine({ serverId: 'cn_other', nodeId: '6000000055', refName: '7888888888', displayName: 'Spoof Guest Alias' })],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('guest');
+    expect(openRemoteDesktop).not.toHaveBeenCalled();
+    expect(openRemoteDesktopById).toHaveBeenLastCalledWith('7888888888');
+
+    // Non-guest canonical 10-digit ID (< 5000000000) not found by nodeId MUST NOT match refName; reaches openControlledNodes.
+    openControlledNodes.mockClear();
+    expect(await openRemoteDesktopReference('1234567890', {
+      workspace: createRemoteDesktopWorkspaceState(),
+      machines: [makeMachine({ serverId: 'cn_low', nodeId: '6000000056', refName: '1234567890', displayName: 'Spoof Low Alias' })],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('nodes');
+    expect(openRemoteDesktop).not.toHaveBeenCalled();
+    expect(openControlledNodes).toHaveBeenCalledTimes(1);
+
+    // Explicit FULL-daemon server match MUST win over a machine's legacy refName alias.
+    openRemoteDesktop.mockClear();
+    expect(await openRemoteDesktopReference('srv-full-priority', {
+      workspace: createRemoteDesktopWorkspaceState(),
+      machines: [makeMachine({ serverId: 'cn_alias', nodeId: '6000000077', refName: 'srv-full-priority', displayName: 'Alias Box' })],
+      servers: [{ id: 'srv-full-priority', name: 'Full Daemon Priority', status: 'online' }],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('daemon');
+    expect(openRemoteDesktop).toHaveBeenLastCalledWith(expect.objectContaining({
+      serverId: 'srv-full-priority',
+      displayName: 'Full Daemon Priority',
+    }));
+
+    // Workspace alias MUST NOT short-circuit when authoritative inventory has a higher-priority explicit match pointing elsewhere.
+    const workspaceWithAlias = openRemoteDesktopWorkspaceHost(createRemoteDesktopWorkspaceState(), primaryNode);
+    const explicitTarget = makeMachine({
+      serverId: 'unique-legacy-alias',
+      nodeId: '6000000088',
+      refName: 'other-alias',
+      displayName: 'Explicit ServerId Match',
+    });
+    openRemoteDesktop.mockClear();
+    expect(await openRemoteDesktopReference('unique-legacy-alias', {
+      workspace: workspaceWithAlias,
+      machines: [primaryNode, explicitTarget],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('machine');
+    expect(openRemoteDesktop).toHaveBeenLastCalledWith(explicitTarget);
+
     // Ambiguous legacy alias refuses to guess even when one conflicting machine is open in workspace.
     openRemoteDesktop.mockClear();
+    openRemoteDesktopById.mockClear();
     const workspaceWithDupA = openRemoteDesktopWorkspaceHost(createRemoteDesktopWorkspaceState(), dupA);
     expect(await openRemoteDesktopReference('shared-legacy-alias', {
       workspace: workspaceWithDupA,
@@ -278,6 +336,7 @@ describe('remote desktop quote & open helpers', () => {
     });
 
     // Ambiguous alias without notifyUnavailable falls back to Controlled Nodes panel without opening guest dialog.
+    openControlledNodes.mockClear();
     expect(await openRemoteDesktopReference('shared-legacy-alias', {
       workspace: createRemoteDesktopWorkspaceState(),
       machines: [dupA, dupB],
@@ -287,6 +346,17 @@ describe('remote desktop quote & open helpers', () => {
     })).toBe('nodes');
     expect(openRemoteDesktop).not.toHaveBeenCalled();
     expect(openControlledNodes).toHaveBeenCalledTimes(1);
+
+    // Unique legacy alias that IS already open in workspace focuses it as 'workspace' once inventory confirms uniqueness and no explicit match exists.
+    openRemoteDesktop.mockClear();
+    expect(await openRemoteDesktopReference('unique-legacy-alias', {
+      workspace: workspaceWithAlias,
+      machines: [primaryNode],
+      openRemoteDesktop,
+      openRemoteDesktopById,
+      openControlledNodes,
+    })).toBe('workspace');
+    expect(openRemoteDesktop).toHaveBeenLastCalledWith(primaryNode);
 
     // Quote badge keeps unmatched paren & Markdown punctuation round-trippable.
     expect(formatCloudDocQuoteBadge({

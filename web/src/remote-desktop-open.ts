@@ -1,5 +1,6 @@
 import { sanitizeRemoteDesktopCitationId } from '../../shared/remote-desktop-reference.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
+import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { nfc } from '../../shared/machine-reference.js';
 import { daemonRemoteDesktopMachine, type MachineListItem } from './api/machines.js';
 import { canOpenRemoteDesktopMachine } from './remote-desktop-profile.js';
@@ -33,37 +34,44 @@ export interface OpenRemoteDesktopReferenceDeps {
 
 const PUBLIC_GUEST_NODE_ID_RE = /^[5-9]\d{9}$/;
 
-type MachineRefMatchResult =
-  | { kind: 'match'; machine: MachineListItem; openable: boolean; explicitId: boolean }
-  | { kind: 'ambiguous' }
-  | null;
+type ExplicitMachineMatch = { machine: MachineListItem; openable: boolean };
+type LegacyAliasMatch =
+  | { kind: 'match'; machine: MachineListItem; openable: boolean }
+  | { kind: 'ambiguous' };
 
-function matchMachineByRefId(
+function matchExplicitMachineByRefId(
   machines: readonly MachineListItem[],
   id: string,
-): MachineRefMatchResult {
+): ExplicitMachineMatch | null {
   const byNodeId = machines.find((m) => m.nodeId === id);
-  if (byNodeId) return { kind: 'match', machine: byNodeId, openable: canOpenRemoteDesktopMachine(byNodeId), explicitId: true };
+  if (byNodeId) return { machine: byNodeId, openable: canOpenRemoteDesktopMachine(byNodeId) };
 
   const byHostLink = machines.find((m) => m.hostServerId === id && canOpenRemoteDesktopMachine(m));
-  if (byHostLink) return { kind: 'match', machine: byHostLink, openable: true, explicitId: true };
+  if (byHostLink) return { machine: byHostLink, openable: true };
 
   const byServerId = machines.find((m) => m.serverId === id);
-  if (byServerId) return { kind: 'match', machine: byServerId, openable: canOpenRemoteDesktopMachine(byServerId), explicitId: true };
+  if (byServerId) return { machine: byServerId, openable: canOpenRemoteDesktopMachine(byServerId) };
 
   const byRemoteDesktopHostId = machines.find((m) => m.remoteDesktopHostId === id);
   if (byRemoteDesktopHostId) {
     return {
-      kind: 'match',
       machine: byRemoteDesktopHostId,
       openable: canOpenRemoteDesktopMachine(byRemoteDesktopHostId),
-      explicitId: true,
     };
   }
 
   const byHostLinkAny = machines.find((m) => m.hostServerId === id);
-  if (byHostLinkAny) return { kind: 'match', machine: byHostLinkAny, openable: false, explicitId: true };
+  if (byHostLinkAny) return { machine: byHostLinkAny, openable: false };
 
+  return null;
+}
+
+function matchLegacyAliasByRefName(
+  machines: readonly MachineListItem[],
+  id: string,
+): LegacyAliasMatch | null {
+  // Canonical 10-digit ID grammar is never reinterpreted as a legacy refName alias.
+  if (isControlledNodeId(id)) return null;
   const idNfc = nfc(id);
   const byRefName = machines.filter((m) => typeof m.refName === 'string' && m.refName.length > 0 && nfc(m.refName) === idNfc);
   if (byRefName.length === 1) {
@@ -71,14 +79,46 @@ function matchMachineByRefId(
       kind: 'match',
       machine: byRefName[0]!,
       openable: canOpenRemoteDesktopMachine(byRefName[0]!),
-      explicitId: false,
     };
   }
   if (byRefName.length > 1) {
     return { kind: 'ambiguous' };
   }
-
   return null;
+}
+
+function resolveMatchedMachine(
+  match: ExplicitMachineMatch,
+  id: string,
+  deps: OpenRemoteDesktopReferenceDeps,
+  openResult: 'workspace' | 'machine' = 'machine',
+): 'workspace' | 'machine' | 'nodes' | 'offline' | 'unavailable' {
+  if (match.openable) {
+    deps.openRemoteDesktop(match.machine);
+    return openResult;
+  }
+  const displayName = match.machine.displayName || match.machine.refName || id;
+  if (!match.machine.online) {
+    deps.notifyUnavailable?.({
+      reason: 'offline',
+      displayName,
+      machine: match.machine,
+    });
+    return 'offline';
+  }
+  if (deps.notifyUnavailable) {
+    deps.notifyUnavailable({
+      reason: 'unavailable',
+      displayName,
+      machine: match.machine,
+    });
+    return 'unavailable';
+  }
+  if (deps.openControlledNodes) {
+    deps.openControlledNodes();
+    return 'nodes';
+  }
+  return 'unavailable';
 }
 
 /**
@@ -92,79 +132,34 @@ export async function openRemoteDesktopReference(
   const id = sanitizeRemoteDesktopCitationId(rawId);
   if (!id) return 'ignored';
 
-  // 1. Check already-open workspace hosts first so clicking immediately focuses/unminimizes that tab.
-  //    For legacy alias (`refName`) matches, only short-circuit if the alias cannot be ambiguous in inventory.
+  // 1. Check already-open workspace hosts by explicit identity first (zero-fetch focus).
   const openMachines = Object.values(deps.workspace.hosts).map((entry) => entry.machine);
-  const openMatch = matchMachineByRefId(openMachines, id);
-  if (openMatch?.kind === 'match' && deps.workspace.hosts[remoteDesktopHostKey(openMatch.machine)]) {
-    const canShortCircuitAlias = openMatch.explicitId
-      || (!deps.refetchMachines && matchMachineByRefId(deps.machines, id)?.kind !== 'ambiguous');
-    if (canShortCircuitAlias) {
-      deps.openRemoteDesktop(openMatch.machine);
-      return 'workspace';
-    }
+  const openExplicit = matchExplicitMachineByRefId(openMachines, id);
+  if (openExplicit && deps.workspace.hosts[remoteDesktopHostKey(openExplicit.machine)]) {
+    deps.openRemoteDesktop(openExplicit.machine);
+    return 'workspace';
   }
 
-  // 2. Check cached controlled-node machine inventory, refetching once if not yet matched.
+  // 2. Check cached controlled-node machine inventory by explicit identity, refetching once if needed.
   let machineList = deps.machines;
-  let match = matchMachineByRefId(machineList, id);
-  if (!match && deps.refetchMachines) {
+  let explicitMatch = matchExplicitMachineByRefId(machineList, id);
+  if (!explicitMatch && deps.refetchMachines) {
     try {
       const refreshed = await deps.refetchMachines();
       if (Array.isArray(refreshed)) {
         machineList = refreshed;
-        match = matchMachineByRefId(machineList, id);
+        explicitMatch = matchExplicitMachineByRefId(machineList, id);
       }
     } catch {
-      // Fall through cleanly to daemon/guest fallbacks below.
+      // Fall through cleanly to daemon/alias/guest fallbacks below.
     }
   }
 
-  if (match?.kind === 'ambiguous') {
-    if (deps.notifyUnavailable) {
-      deps.notifyUnavailable({
-        reason: 'unavailable',
-        displayName: id,
-      });
-      return 'unavailable';
-    }
-    if (deps.openControlledNodes) {
-      deps.openControlledNodes();
-      return 'nodes';
-    }
-    return 'ignored';
+  if (explicitMatch) {
+    return resolveMatchedMachine(explicitMatch, id, deps, 'machine');
   }
 
-  if (match?.kind === 'match') {
-    if (match.openable) {
-      deps.openRemoteDesktop(match.machine);
-      return 'machine';
-    }
-    const displayName = match.machine.displayName || match.machine.refName || id;
-    if (!match.machine.online) {
-      deps.notifyUnavailable?.({
-        reason: 'offline',
-        displayName,
-        machine: match.machine,
-      });
-      return 'offline';
-    }
-    if (deps.notifyUnavailable) {
-      deps.notifyUnavailable({
-        reason: 'unavailable',
-        displayName,
-        machine: match.machine,
-      });
-      return 'unavailable';
-    }
-    if (deps.openControlledNodes) {
-      deps.openControlledNodes();
-      return 'nodes';
-    }
-    return 'unavailable';
-  }
-
-  // 3. Check FULL daemon servers matching `id` by serverId.
+  // 3. Check FULL daemon servers matching `id` by serverId (precedes legacy alias fallback).
   const matchedServer = (deps.servers ?? []).find((srv) => srv.id === id) ?? null;
   const selectedCapable = deps.selectedServerId === id
     && (deps.selectedServerCapabilities?.includes(REMOTE_DESKTOP_CAPABILITY) ?? false);
@@ -182,7 +177,28 @@ export async function openRemoteDesktopReference(
     return 'daemon';
   }
 
-  // 4. Fallback to 10-digit public guest node ID dialog.
+  // 4. Resolve unique legacy refName aliases only on authoritative inventory and never for canonical 10-digit IDs.
+  const aliasMatch = matchLegacyAliasByRefName(machineList, id);
+  if (aliasMatch?.kind === 'ambiguous') {
+    if (deps.notifyUnavailable) {
+      deps.notifyUnavailable({
+        reason: 'unavailable',
+        displayName: id,
+      });
+      return 'unavailable';
+    }
+    if (deps.openControlledNodes) {
+      deps.openControlledNodes();
+      return 'nodes';
+    }
+    return 'ignored';
+  }
+  if (aliasMatch?.kind === 'match') {
+    const isAlreadyOpen = Boolean(deps.workspace.hosts[remoteDesktopHostKey(aliasMatch.machine)]);
+    return resolveMatchedMachine(aliasMatch, id, deps, isAlreadyOpen ? 'workspace' : 'machine');
+  }
+
+  // 5. Fallback to 10-digit public guest node ID dialog.
   if (PUBLIC_GUEST_NODE_ID_RE.test(id)) {
     deps.openRemoteDesktopById(id);
     return 'guest';
