@@ -1514,6 +1514,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
     const stopPushPromise = isNative() ? stopAndroidBackgroundPushOnLogout().catch(() => {}) : Promise.resolve();
     authMutationGenerationRef.current += 1;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     ownedServerEpochRef.current += 1;
     wsAuthoritativeServerEpochRef.current = null;
     const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
@@ -1526,6 +1528,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedDiscoveryGenerationRef.current += 1;
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     setOpeningSharedEntryId(null);
     clearApiKey();
     configureExpectedUserId(null);
@@ -4673,7 +4677,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const secondaryTargets: { serverId: string; sessionId: string }[] = [];
     for (const server of orderedServers) {
       if (server.id === selectedServerId) continue;
-      if (!ownedServerIdsRef.current.has(server.id)) continue;
+      if (!ownedServerIdsRef.current.has(server.id) && !companionServerIdsRef.current.has(server.id)) continue;
       const remembered = readServerSession(server.id);
       if (remembered) rememberedTargets.push({ serverId: server.id, sessionId: remembered });
       for (const cached of readCachedServerSessions(server.id)) {
@@ -5815,6 +5819,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedOpenIntentRef.current = null;
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     setOpeningSharedEntryId(null);
 
     let nextSharedEntryId = selectedSharedEntryIdRef.current;
@@ -7455,6 +7461,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedOpenIntentRef.current = null;
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     setOpeningSharedEntryId(null);
     if (revokedServerId) {
       visitedSharedSessionsByServerRef.current.delete(revokedServerId);
@@ -10937,6 +10945,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetVolatileSessionState = useCallback(() => {
     authMutationGenerationRef.current += 1;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     ownedServerEpochRef.current += 1;
     wsAuthoritativeServerEpochRef.current = null;
     sharedOpenAbortRef.current?.abort();
@@ -10948,6 +10958,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedDiscoveryGenerationRef.current += 1;
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     setOpeningSharedEntryId(null);
     stopProactiveRefresh();
     if (sessionListRetryRef.current) {
@@ -11360,6 +11372,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedDiscoveryGenerationRef.current += 1;
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     setOpeningSharedEntryId(null);
     // Both authenticated and LoginPage-initiated switching must keep the gate
     // held through clearServerUrl. Otherwise handleLogout can render the old
@@ -11472,6 +11486,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const ownedSwitchIntentGenRef = useRef(0);
   const ownedSwitchInFlightRef = useRef<{ key: string; gen: number } | null>(null);
 
+  const getAuthorizedSwitchServerAccess = useCallback((serverId: string): {
+    authorized: boolean;
+    ownerUserId: string | null;
+  } => {
+    if (ownedServerIdsRef.current.has(serverId)) {
+      return { authorized: true, ownerUserId: authRef.current?.userId ?? null };
+    }
+    if (companionServerIdsRef.current.has(serverId)) {
+      const companion = companionServersRef.current.find((s) => s.id === serverId)
+        ?? serversRef.current.find((s) => s.id === serverId);
+      const ownerUserId = companion?.accountUserId ?? null;
+      return { authorized: Boolean(ownerUserId), ownerUserId };
+    }
+    return { authorized: false, ownerUserId: null };
+  }, []);
+
   const resolveSwitchTargetSession = useCallback((
     serverId: string,
     explicitTarget?: string | null,
@@ -11491,7 +11521,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (pendingDashboardTabCandidateRef.current?.serverId === serverId) {
       return null;
     }
-    if (navigableNames.length === 0) return null;
+    if (navigableNames.length === 0) {
+      const remembered = readServerSession(serverId);
+      if (remembered && !isIncognitoMainSessionName(serverId, remembered)) {
+        return remembered;
+      }
+      return null;
+    }
     const incogPreferred = incognitoActiveSessionByServerRef.current.get(serverId);
     if (incogPreferred && navigableNames.includes(incogPreferred)) {
       return null;
@@ -11503,7 +11539,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       navigableNames.map((sessionName) => ({ serverId, sessionName })),
       remembered,
     ) ?? navigableNames[0]!;
-  }, []);
+  }, [isIncognitoMainSessionName]);
 
   const commitOwnedServerSwitch = useCallback((
     serverId: string,
@@ -11610,6 +11646,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     const intentGen = ++ownedSwitchIntentGenRef.current;
+    const startAuthGen = authMutationGenerationRef.current;
+    const startUserId = authRef.current?.userId ?? null;
+    const startAccess = getAuthorizedSwitchServerAccess(serverId);
     ownedSwitchInFlightRef.current = { key: intentKey, gen: intentGen };
     void (async () => {
       try {
@@ -11620,11 +11659,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (intentGen !== ownedSwitchIntentGenRef.current) return;
-      if (!authRef.current?.userId) return;
-      if (!ownedServerIdsRef.current.has(serverId)) return;
+      if (authMutationGenerationRef.current !== startAuthGen) return;
+      if (!startUserId || authRef.current?.userId !== startUserId) return;
+      const currentAccess = getAuthorizedSwitchServerAccess(serverId);
+      if (!currentAccess.authorized || currentAccess.ownerUserId !== startAccess.ownerUserId) return;
       commitOwnedServerSwitch(serverId, serverName, options);
     })();
-  }, [commitOwnedServerSwitch, resolveSwitchTargetSession]);
+  }, [commitOwnedServerSwitch, getAuthorizedSwitchServerAccess, resolveSwitchTargetSession]);
   switchToOwnedServerInAppRef.current = switchToOwnedServerInApp;
 
   const handleSelectServer = useCallback(async (
@@ -11932,6 +11973,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           return;
         }
         const intentGen = ++ownedSwitchIntentGenRef.current;
+        const startAuthGen = authMutationGenerationRef.current;
+        const startUserId = authRef.current?.userId ?? null;
         ownedSwitchInFlightRef.current = null;
         void ensureTimelineSeededBeforeSwitch(ownedServer.id, targetSession)
           .finally(() => {
@@ -11939,7 +11982,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           })
           .then(() => {
             if (generation !== externalRouteGenerationRef.current || intentGen !== ownedSwitchIntentGenRef.current) return;
-            if (!authRef.current?.userId || !ownedServerIdsRef.current.has(ownedServer.id)) return;
+            if (authMutationGenerationRef.current !== startAuthGen) return;
+            if (!startUserId || authRef.current?.userId !== startUserId || !ownedServerIdsRef.current.has(ownedServer.id)) return;
             commitExternalOwnedRoute();
           });
         return;
@@ -13227,6 +13271,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sharedOpenIntentRef.current = null;
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
     setOpeningSharedEntryId(null);
     autoEntryRunRef.current++;
     const prevServer = selectedServerIdRef.current;
