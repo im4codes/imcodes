@@ -925,5 +925,17 @@ describe('machine file client', () => {
     expect(leakErr.message).not.toContain('leaked_secret_xyz');
     expect(leakErr.message).not.toContain('trg_tok999');
     expect(leakErr.message).not.toContain('unknown_upstream_code');
+
+    // Generic wrapper reason must not hide specific allowlisted host-policy code in error field.
+    const policyFetch = vi.fn(async () => new Response(JSON.stringify({
+      error: 'private_device_blocked_for_host',
+      reason: 'target_forbidden',
+    }), { status: 403 }));
+    const policyErr = await fetchFileFromMachine({
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token',
+      targetServerId: 'controlled-1', sourcePath: '/tmp/policy.txt', destinationPath,
+      fetchImpl: policyFetch as typeof fetch,
+    }).catch((e) => e);
+    expect(policyErr.message).toContain('private_device_blocked_for_host');
   });
 });

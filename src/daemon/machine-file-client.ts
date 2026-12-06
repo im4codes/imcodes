@@ -19,6 +19,7 @@ import { withPreConnectRetry, type PreConnectRetryOptions } from '../util/pre-co
 import { isFilePreviewPathAllowed } from './file-preview-path-policy.js';
 import {
   extractHttpErrorDetailsFromObject,
+  formatAllowlistedDiagnosticCode,
   MachineControlPlaneError,
   parseControlPlaneHttpError,
   sanitizeDiagnosticText,
@@ -232,8 +233,7 @@ async function resolveReadableRegularFile(sourcePath: string): Promise<{
 
 function httpRejectionError(prefix: string, body: unknown, status?: number): MachineControlPlaneError {
   const details = extractHttpErrorDetailsFromObject(body, status);
-  const label = details.serverReason
-    ?? details.serverError
+  const label = formatAllowlistedDiagnosticCode(details)
     ?? (status !== undefined ? `http_${status}` : 'file_transfer_rejected');
   return new MachineControlPlaneError('http_status', `${prefix}${label}`, details);
 }
@@ -241,7 +241,8 @@ function httpRejectionError(prefix: string, body: unknown, status?: number): Mac
 function parseAttachmentResponse(value: Record<string, unknown>, status?: number): AttachmentRef {
   if (value.ok !== true || !Object.prototype.hasOwnProperty.call(value, 'attachment')) {
     const details = extractHttpErrorDetailsFromObject(value, status);
-    const label = details.serverError ?? details.serverReason ?? (status !== undefined ? `http_${status}` : 'file transfer rejected');
+    const label = formatAllowlistedDiagnosticCode(details)
+      ?? (status !== undefined ? `http_${status}` : 'file transfer rejected');
     throw new MachineControlPlaneError(
       'http_status',
       label,

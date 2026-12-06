@@ -335,9 +335,10 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
 
     const privateBlockedErr = await listMachines({
       ...opts,
-      fetchImpl: raw(403, JSON.stringify({ error: 'forbidden', reason: 'private_device_blocked_for_host' })),
+      fetchImpl: raw(403, JSON.stringify({ error: 'private_device_blocked_for_host', reason: 'target_forbidden' })),
     }).catch((e) => e as MachineControlPlaneError);
-    expect(privateBlockedErr.details?.serverReason).toBe('private_device_blocked_for_host');
+    expect(privateBlockedErr.details?.serverReason).toBe('target_forbidden');
+    expect(privateBlockedErr.details?.serverError).toBe('private_device_blocked_for_host');
     expect(privateBlockedErr.message).toBe('machines API returned http_403 (private_device_blocked_for_host)');
     expect(privateBlockedErr.message).not.toContain('Server restart');
   });
@@ -400,7 +401,7 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
       sourceToken: 'tok',
       targetServerId: 'tgt',
       command: 'pwd',
-      fetchImpl: raw(403, JSON.stringify({ error: 'private_device_blocked_for_host', reason: 'private_device_blocked_for_host' })),
+      fetchImpl: raw(403, JSON.stringify({ error: 'private_device_blocked_for_host', reason: 'target_forbidden' })),
     });
     expect(explicitPolicy403.outcome).toBe('dispatched_no_result');
     expect(explicitPolicy403.diagnostic).toContain('private_device_blocked_for_host');

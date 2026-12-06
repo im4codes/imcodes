@@ -16,6 +16,7 @@ import {
 import {
   classifyAuthorityDetails,
   extractHttpErrorDetailsFromObject,
+  formatAllowlistedDiagnosticCode,
   readBoundedText,
   sanitizeDiagnosticText,
   type AuthorityDenialClassification,
@@ -149,7 +150,7 @@ function errorFromPayload(
 
   const diagnosticCode = explicitInvalidation
     ? TURN_AUTHORITY_INVALIDATED_REASON
-    : (details.serverReason ?? details.serverError);
+    : formatAllowlistedDiagnosticCode(details);
   const error = diagnosticCode
     ? `${fallbackMessage}: ${diagnosticCode} (HTTP ${status})`
     : `${fallbackMessage} (HTTP ${status})`;

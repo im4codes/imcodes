@@ -194,7 +194,7 @@ describe('port forwarding MCP tools & discovery', () => {
         headers: { 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
       }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { status: 403 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'private_device_blocked_for_host', error: 'private_device_blocked_for_host' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'target_forbidden', error: 'private_device_blocked_for_host' }), { status: 403 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, reason: 'target_forbidden', error: 'not owner' }), { status: 403 }));
 
     const deps = createDaemonMachineToolDeps({
@@ -270,6 +270,7 @@ describe('port forwarding MCP tools & discovery', () => {
         message: expect.stringContaining('private_device_blocked_for_host'),
       });
       expect(String(privateBlockedPayload.message)).not.toContain('Server restart');
+      expect(String(privateBlockedPayload.message)).not.toContain('transient interruption');
 
       const explicitTargetForbidden = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,

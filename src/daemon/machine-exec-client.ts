@@ -213,17 +213,49 @@ export function classifyAuthorityDetails(
   ) {
     return 'confirmed_turn_invalidation';
   }
-  const explicitOtherReason = serverReason ?? (serverError && serverError !== 'forbidden' ? serverError : undefined);
-  if (explicitOtherReason === 'scoped_auth') {
-    return 'possible_turn_invalidation';
-  }
-  if (explicitOtherReason) {
+  const isSpecificPolicyCode = (code?: string): boolean => Boolean(
+    code
+    && code !== 'forbidden'
+    && code !== 'scoped_auth'
+    && code !== TURN_AUTHORITY_INVALIDATED_REASON,
+  );
+  if (isSpecificPolicyCode(serverReason) || isSpecificPolicyCode(serverError)) {
     return 'none';
+  }
+  if (serverReason === 'scoped_auth' || serverError === 'scoped_auth') {
+    return 'possible_turn_invalidation';
   }
   if (details?.status === 403 || (message ? /\bhttp_403\b/.test(message) : false)) {
     return 'possible_turn_invalidation';
   }
   return 'none';
+}
+
+const GENERIC_CONTROL_PLANE_WRAPPER_CODES: ReadonlySet<string> = new Set([
+  'forbidden',
+  'unauthorized',
+  'target_forbidden',
+  'scoped_auth',
+  'internal_error',
+]);
+
+/**
+ * Select the most specific allowlisted diagnostic code(s) from structured `{ reason, error }`
+ * fields so generic wrappers like `target_forbidden` or `forbidden` never hide a specific policy
+ * discriminator such as `private_device_blocked_for_host` or `permission_denied`.
+ */
+export function formatAllowlistedDiagnosticCode(details?: ControlPlaneHttpErrorDetails): string | undefined {
+  const reason = details?.serverReason;
+  const error = details?.serverError;
+  if (!reason && !error) return undefined;
+  if (!reason) return error;
+  if (!error || reason === error) return reason;
+  const reasonIsGeneric = GENERIC_CONTROL_PLANE_WRAPPER_CODES.has(reason);
+  const errorIsGeneric = GENERIC_CONTROL_PLANE_WRAPPER_CODES.has(error);
+  if (!errorIsGeneric && reasonIsGeneric) return error;
+  if (!reasonIsGeneric && errorIsGeneric) return reason;
+  if (!errorIsGeneric && !reasonIsGeneric) return `${reason}: ${error}`;
+  return reason;
 }
 
 export function classifyAuthorityDenial(err: MachineControlPlaneError): AuthorityDenialClassification {
@@ -243,7 +275,7 @@ export function buildNonEnvelopeHttp403Diagnostic(
   const headerInvalidated = res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
   const details = extractHttpErrorDetailsFromObject(parsedJson, 403, headerInvalidated);
   const classification = classifyAuthorityDetails(details);
-  const code = details.serverReason ?? details.serverError;
+  const code = formatAllowlistedDiagnosticCode(details);
   const prefix = code ? `HTTP 403 (${code})` : 'HTTP 403';
   if (classification !== 'none') {
     return formatTurnAuthorityInvalidationMessage(prefix, { classification, postDispatch: true });
@@ -509,8 +541,8 @@ export async function listMachines(opts: {
   }
   if (!res.ok) {
     const details = await parseControlPlaneHttpError(res);
-    const reasonLabel = details.serverReason
-      ?? (details.serverError && details.serverError !== 'forbidden' ? details.serverError : undefined);
+    const rawLabel = formatAllowlistedDiagnosticCode(details);
+    const reasonLabel = rawLabel && rawLabel !== 'forbidden' ? rawLabel : undefined;
     const baseMessage = `machines API returned http_${res.status}${reasonLabel ? ` (${reasonLabel})` : ''}`;
     const err = new MachineControlPlaneError('http_status', baseMessage, details);
     const classification = classifyAuthorityDenial(err);

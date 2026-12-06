@@ -21,6 +21,7 @@ import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
 import {
   classifyAuthorityDenial,
+  formatAllowlistedDiagnosticCode,
   formatTurnAuthorityInvalidationMessage,
   execRemote as clientExecRemote,
   listMachines as clientListMachines,
@@ -219,7 +220,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     options?: { postDispatch?: boolean },
   ): string => {
     const classification = classifyAuthorityDenial(err);
-    const code = err.details?.serverReason ?? err.details?.serverError ?? err.kind;
+    const code = formatAllowlistedDiagnosticCode(err.details) ?? err.kind;
     if (classification === 'none') {
       return `machine control plane: ${code}`;
     }
