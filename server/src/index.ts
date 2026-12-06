@@ -1010,14 +1010,56 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     });
   });
 
-  // Apple App Site Association — required for iOS Associated Domains (webcredentials) to work.
-  // Allows the Capacitor app (M675E26Q67.app.imcodes) to use passkeys in WKWebView.
+  // Apple App Site Association — required for iOS Associated Domains (applinks & webcredentials).
   app.get('/.well-known/apple-app-site-association', (c) => {
-    return c.json({
-      webcredentials: {
-        apps: ['M675E26Q67.app.imcodes'],
+    const appIds = ['M675E26Q67.com.im.codes', 'M675E26Q67.app.imcodes'];
+    return c.json(
+      {
+        applinks: {
+          apps: [],
+          details: [
+            {
+              appIDs: appIds,
+              components: [
+                { '/': '/open' },
+                { '/': '/open/*' },
+                { '/': '/remote-desktop/app' },
+                { '/': '/remote-desktop/app/*' },
+              ],
+            },
+          ],
+        },
+        webcredentials: {
+          apps: appIds,
+        },
       },
-    });
+      200,
+      { 'Cache-Control': 'public, max-age=300' },
+    );
+  });
+
+  // Android Digital Asset Links — enables verified https://app.im.codes App Links when configured.
+  app.get('/.well-known/assetlinks.json', (c) => {
+    const rawFingerprints = effectiveEnv.ANDROID_APP_SHA256_CERT_FINGERPRINTS
+      ?? process.env.ANDROID_APP_SHA256_CERT_FINGERPRINTS
+      ?? '';
+    const fingerprints = rawFingerprints
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const statements = fingerprints.length > 0
+      ? [
+          {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+              namespace: 'android_app',
+              package_name: 'com.im.codes',
+              sha256_cert_fingerprints: fingerprints,
+            },
+          },
+        ]
+      : [];
+    return c.json(statements, 200, { 'Cache-Control': 'public, max-age=300' });
   });
 
   // Security headers for HTML responses — added here since Caddy is a transparent proxy, not an edge.

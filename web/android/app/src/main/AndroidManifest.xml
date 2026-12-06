@@ -68,6 +68,15 @@
                 <data android:scheme="imcodes" />
             </intent-filter>
 
+            <!-- Android App Links: https://app.im.codes/open & /remote-desktop/app -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="app.im.codes" android:pathPrefix="/open" />
+                <data android:scheme="https" android:host="app.im.codes" android:pathPrefix="/remote-desktop/app" />
+            </intent-filter>
+
             <!-- Receive shared single file / text from external apps -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

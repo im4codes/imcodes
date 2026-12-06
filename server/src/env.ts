@@ -226,6 +226,9 @@ export interface EnvConfig {
   /** Optional JSON map of trusted server-side SSH alias endpoints ({"alias":{"hostname":"...","port":2222}}). */
   SSH_ALIAS_ENDPOINTS_JSON?: string;
 
+  /** Comma-separated SHA-256 certificate fingerprints for Android App Links verification (`/.well-known/assetlinks.json`). */
+  ANDROID_APP_SHA256_CERT_FINGERPRINTS?: string;
+
   // Runtime
   NODE_ENV?: string;
   ENVIRONMENT?: string;
@@ -413,6 +416,7 @@ export function loadEnv(): EnvConfig {
     CLOUD_DOC_AI_WRITES_ENABLED: process.env.CLOUD_DOC_AI_WRITES_ENABLED?.trim() || 'true',
     CONTROLLED_NODE_TARGET_GROUP_ENABLED: process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim() || 'true',
     SSH_ALIAS_ENDPOINTS_JSON: process.env.SSH_ALIAS_ENDPOINTS_JSON,
+    ANDROID_APP_SHA256_CERT_FINGERPRINTS: process.env.ANDROID_APP_SHA256_CERT_FINGERPRINTS,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,
   };

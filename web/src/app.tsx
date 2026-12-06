@@ -310,6 +310,10 @@ import { peekMachinesSnapshot, reloadMachines } from './hooks/useMachines.js';
 import { openRemoteDesktopReference } from './remote-desktop-open.js';
 import { buildMachineComposerReference } from '@shared/machine-reference.js';
 import { copyToClipboard } from './util/clipboard.js';
+import {
+  installExternalDeepLinkListener,
+  type ExternalDeepLinkIntent,
+} from './native-deep-link.js';
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
 import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
@@ -2194,6 +2198,34 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     });
   }, []);
+
+  const [pendingExternalDeepLink, setPendingExternalDeepLink] = useState<ExternalDeepLinkIntent | null>(null);
+  const initialExternalHrefCheckedRef = useRef(false);
+  useEffect(() => {
+    const allowedHosts: string[] = [];
+    if (typeof window !== 'undefined' && window.location.host) {
+      allowedHosts.push(window.location.host);
+    }
+    const configuredServerUrl = getApiBaseUrl() || nativeServerUrlRef.current || authRef.current?.baseUrl;
+    if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
+    const shouldCheckHref = !initialExternalHrefCheckedRef.current;
+    initialExternalHrefCheckedRef.current = true;
+    return installExternalDeepLinkListener({
+      isNative: isNative(),
+      allowedHosts,
+      currentOrigin: typeof window !== 'undefined' ? window.location.origin : null,
+      currentHref: shouldCheckHref && typeof window !== 'undefined' ? window.location.href : null,
+      onIntent: (intent) => {
+        setPendingExternalDeepLink(intent);
+      },
+      onHandledWebHref: () => {
+        if (typeof window !== 'undefined' && window.history?.replaceState) {
+          const nextUrl = `/${window.location.hash || ''}`;
+          window.history.replaceState(null, '', nextUrl);
+        }
+      },
+    });
+  }, [auth?.baseUrl, nativeServerUrl]);
 
   const [nativePlatformSnapshot, setNativePlatformSnapshot] = useState(() => ({
     mobile: isMobileDevice(),
@@ -5821,6 +5853,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverId?: string;
     session: string;
     quote?: string;
+    rawPrefill?: string;
     taskQuote?: PendingTaskQuotePayload;
     collapseTarget?: PendingTaskPanelCollapseTarget;
     collapseOverlay?: boolean;
@@ -11294,6 +11327,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     quote?: string,
     options?: {
       scrollToBottom?: boolean;
+      rawPrefill?: string;
       taskQuote?: PendingTaskQuotePayload;
       collapseTarget?: PendingTaskPanelCollapseTarget;
       collapseOverlay?: boolean;
@@ -11316,6 +11350,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           serverId: selectedServerIdRef.current ?? undefined,
           session,
           quote,
+          ...(options?.rawPrefill ? { rawPrefill: options.rawPrefill } : {}),
           ...(options?.taskQuote ? { taskQuote: options.taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
@@ -11356,9 +11391,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // the notification's main-session target hidden underneath it.
       if (isMobileRef.current) closeAllSubSessionWindows();
     }
+    const prefillTarget = target.sub ? target.sub.sessionName : session;
     if (quote) {
       const quoteText = `${quote.trim().split('\n').map((l: string) => `> ${l}`).join('\n')}\n`;
-      setPendingPrefills((prev) => ({ ...prev, [session]: (prev[session] || '') + quoteText }));
+      setPendingPrefills((prev) => ({ ...prev, [prefillTarget]: (prev[prefillTarget] || '') + quoteText }));
+    }
+    if (options?.rawPrefill) {
+      const rawText = options.rawPrefill;
+      setPendingPrefills((prev) => ({ ...prev, [prefillTarget]: (prev[prefillTarget] || '') + rawText }));
     }
     if (options?.taskQuote) {
       setPendingTaskQuote({
@@ -11414,6 +11454,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!sessionsLoaded) return;
     const target = resolveNavigationSubSession(pendingNav.session, subSessions);
     const navOptions = {
+      ...(pendingNav.rawPrefill ? { rawPrefill: pendingNav.rawPrefill } : {}),
       ...(pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : {}),
       ...(pendingNav.collapseTarget ? { collapseTarget: pendingNav.collapseTarget } : {}),
       ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
@@ -11479,6 +11520,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     quote?: string,
     taskQuote?: PendingTaskQuotePayload,
     collapseTargetOrOverlay?: PendingTaskPanelCollapseTarget | boolean,
+    rawPrefill?: string,
   ) => {
     const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId : null;
     const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession : null;
@@ -11510,6 +11552,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           serverId: scopedServerId,
           session,
           quote,
+          ...(rawPrefill ? { rawPrefill } : {}),
           ...(taskQuote ? { taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
@@ -11534,6 +11577,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     updatePendingNav(null);
     if (session) {
       navigateToSession(session, quote, {
+        ...(rawPrefill ? { rawPrefill } : {}),
         ...(taskQuote ? { taskQuote } : {}),
         ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
       });
@@ -11624,6 +11668,143 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     navigateToTargetServerAndSession,
     runVersionSensitiveAction,
     trans,
+  ]);
+
+  // Dispatch buffered Universal Links and external imcodes:// intents once authenticated and workspace-ready.
+  useEffect(() => {
+    if (!pendingExternalDeepLink) return;
+    if (!auth || initialAuthVerificationPending) return;
+
+    const intent = pendingExternalDeepLink;
+
+    if (intent.kind === 'task_mode') {
+      setPendingExternalDeepLink(null);
+      dismissNotificationBlockingViews();
+      setShowTaskMode(true);
+      return;
+    }
+
+    if (intent.kind === 'cloud_doc') {
+      setPendingExternalDeepLink(null);
+      dismissNotificationBlockingViews();
+      openCloudDocPreview(intent.docId);
+      return;
+    }
+
+    if (intent.kind === 'remote_desktop') {
+      if (!serversLoaded) return;
+      setPendingExternalDeepLink(null);
+      dismissNotificationBlockingViews();
+      handleOpenRemoteDesktopRef(intent.targetId);
+      return;
+    }
+
+    if (intent.kind === 'remote_desktop_wall') {
+      if (!serversLoaded) return;
+      setPendingExternalDeepLink(null);
+      dismissNotificationBlockingViews();
+      openRemoteDesktopWall();
+      return;
+    }
+
+    if (intent.kind === 'voice') {
+      if (!serversLoaded) return;
+      if (intent.serverId && intent.serverId !== selectedServerId) {
+        if (!servers.some((s) => s.id === intent.serverId)) {
+          setPendingExternalDeepLink(null);
+          return;
+        }
+        dismissNotificationBlockingViews();
+        void handleSelectServer(intent.serverId);
+        return;
+      }
+      if (!intent.serverId && !selectedServerId) {
+        if (servers.length === 0) {
+          setPendingExternalDeepLink(null);
+          return;
+        }
+        if (manualDashboard) {
+          setManualDashboard(false);
+          void handleSelectServer(servers[0]!.id);
+        }
+        return;
+      }
+      if (selectedServerId && !sessionsLoaded) return;
+      setPendingExternalDeepLink(null);
+      dismissNotificationBlockingViews();
+      const nextNonce = ++proVoiceNonceRef.current;
+      updatePendingProVoice({
+        serverId: intent.serverId ?? selectedServerIdRef.current ?? null,
+        sessionName: intent.sessionName,
+        nonce: nextNonce,
+      });
+      if (intent.sessionName || intent.serverId) {
+        navigateToTargetServerAndSession(intent.serverId, intent.sessionName);
+      }
+      return;
+    }
+
+    if (intent.kind === 'session') {
+      if (!serversLoaded) return;
+      if (intent.serverId && intent.serverId !== selectedServerId) {
+        if (!servers.some((s) => s.id === intent.serverId)) {
+          setPendingExternalDeepLink(null);
+          return;
+        }
+        dismissNotificationBlockingViews();
+        void handleSelectServer(intent.serverId);
+        return;
+      }
+      if (!intent.serverId && !selectedServerId) {
+        if (servers.length === 0) {
+          setPendingExternalDeepLink(null);
+          return;
+        }
+        if (manualDashboard) {
+          setManualDashboard(false);
+          void handleSelectServer(servers[0]!.id);
+        }
+        return;
+      }
+      if (selectedServerId && !sessionsLoaded) return;
+
+      const targetSession = intent.sessionName
+        ?? activeSessionRef.current
+        ?? navigableMainSessionsRef.current[0]?.name
+        ?? null;
+      setPendingExternalDeepLink(null);
+      if (targetSession) {
+        navigateToTargetServerAndSession(
+          intent.serverId ?? selectedServerIdRef.current ?? null,
+          targetSession,
+          undefined,
+          undefined,
+          undefined,
+          intent.prefill ?? undefined,
+        );
+      } else {
+        dismissNotificationBlockingViews();
+      }
+      if (intent.mountRemoteDesktopTargetId) {
+        handleOpenRemoteDesktopRef(intent.mountRemoteDesktopTargetId);
+      }
+    }
+  }, [
+    auth,
+    dismissNotificationBlockingViews,
+    handleOpenRemoteDesktopRef,
+    handleSelectServer,
+    initialAuthVerificationPending,
+    manualDashboard,
+    navigateToTargetServerAndSession,
+    openCloudDocPreview,
+    openRemoteDesktopWall,
+    pendingExternalDeepLink,
+    selectedServerId,
+    servers,
+    serversLoaded,
+    sessionsLoaded,
+    updatePendingProVoice,
   ]);
 
   const handleJumpToGlobalTaskSession = useCallback((

@@ -23,6 +23,7 @@ import {
 } from '../src/team-discussion-layout-preference.js';
 import { serverSessionStorageKey } from '../src/server-tab-state.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
+import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
 
 const {
   apiFetchMock,
@@ -54,7 +55,12 @@ const {
   apiConfigState,
   enterpriseMockState,
   auditI18nKeys,
+  capacitorAppState,
 } = vi.hoisted(() => ({
+  capacitorAppState: {
+    launchUrl: null as string | null,
+    appUrlListeners: new Set<(event: { url?: string | null }) => void>(),
+  },
   enterpriseMockState: {
     enabled: false,
     panelLabel: undefined as string | undefined,
@@ -261,6 +267,24 @@ vi.mock('@capacitor/status-bar', () => ({
 
 vi.mock('@capacitor/splash-screen', () => ({
   SplashScreen: { hide: vi.fn(async () => undefined) },
+}));
+
+vi.mock('@capacitor/app', () => ({
+  App: {
+    getLaunchUrl: vi.fn(async () => (
+      capacitorAppState.launchUrl ? { url: capacitorAppState.launchUrl } : null
+    )),
+    addListener: vi.fn(async (eventName: string, listener: (event: any) => void) => {
+      if (eventName === 'appUrlOpen') {
+        capacitorAppState.appUrlListeners.add(listener);
+      }
+      return {
+        remove: vi.fn(async () => {
+          capacitorAppState.appUrlListeners.delete(listener);
+        }),
+      };
+    }),
+  },
 }));
 
 vi.mock('../src/biometric-auth.js', () => ({
@@ -833,6 +857,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onInputRef,
     onMobileFileBrowserClose,
     onOpenNodeGroups,
+    pendingPrefillText,
     onPendingPrefillApplied,
     pendingTaskQuote,
     onPendingTaskQuoteConsumed,
@@ -916,6 +941,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
       data-active-model={session.activeModel ?? ''}
       data-model-display={session.modelDisplay ?? ''}
       data-pending-collapse={String(Boolean(pendingCollapseOverlay))}
+      data-pending-prefill={pendingPrefillText ?? ''}
     >
       session-pane:{session.name}
       <div
@@ -1736,6 +1762,9 @@ beforeEach(() => {
   loginState.baseUrl = 'http://localhost';
   apiConfigState.baseUrl = 'http://localhost';
   nativeState.value = false;
+  __resetExternalDeepLinkStateForTests();
+  capacitorAppState.launchUrl = null;
+  capacitorAppState.appUrlListeners.clear();
   autoRegisterChatScrollState.enabled = false;
   autoRegisterChatScrollState.mainCalls = [];
   autoRegisterChatScrollState.subCalls = [];
@@ -20776,5 +20805,102 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     globalTaskModeStore.clearSessionState();
     delete (window as { ontouchstart?: unknown }).ontouchstart;
     localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
+  }, 20000);
+
+  it('buffers cold-launch App.getLaunchUrl until authenticated & ready, applies raw prefill with citations + mounts Remote Desktop without auto-send, and handles warm appUrlOpen', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    getAuthKeyMock.mockResolvedValue('secret-api-key');
+
+    capacitorAppState.launchUrl =
+      'imcodes://open?action=session&serverId=srv-1&session=deck_srv1_b&quoteNode=1234567890&quoteAlias=prod&quoteDoc=cdoc_123&prefill=check%20logs&mountRemoteDesktop=srv-1';
+
+    let resolveServers!: (val: unknown) => void;
+    const deferredServers = new Promise((resolve) => {
+      resolveServers = resolve;
+    });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return deferredServers;
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+            { name: 'deck_srv1_b', project: 'Beta', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/cloud-docs')) return Promise.resolve({ docs: [], folders: [] });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    // Wait for getLaunchUrl listener to subscribe while /api/server is still pending
+    await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+    expect(screen.queryByTestId('session-pane-deck_srv1_b')).toBeNull();
+
+    // Now resolve servers and emit WS session_list
+    await act(async () => {
+      resolveServers({
+        servers: [
+          { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const ws1 = wsInstances[wsInstances.length - 1]!;
+    await act(async () => {
+      ws1.emitDaemonCapabilities(['remote_desktop']);
+      ws1.emit({ type: 'session.event', event: 'connected' });
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+          { name: 'deck_srv1_b', project: 'Beta', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+        ],
+      });
+    });
+
+    const paneB = await screen.findByTestId('session-pane-deck_srv1_b');
+    await waitFor(() => {
+      expect(paneB.getAttribute('data-is-active')).toBe('true');
+      expect(paneB.getAttribute('data-pending-prefill')).toBe(
+        '^^(1234567890) ;;(prod) [CloudDoc: cdoc_123 | id=cdoc_123] check logs',
+      );
+    });
+    // NEVER auto-submit external prefill
+    expect(ws1.sendSessionMessage).not.toHaveBeenCalled();
+    expect(ws1.sendInput).not.toHaveBeenCalled();
+    // Remote Desktop was also mounted by mountRemoteDesktop=srv-1
+    await waitFor(() => expect(screen.getByTestId('remote-desktop-workspace')).toBeTruthy());
+
+    // Warm resume via appUrlOpen -> opens Task Mode
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://app.im.codes/open?action=task-mode' });
+      }
+    });
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+
+    // Warm resume -> opens Cloud Docs for explicit docId
+    await act(async () => {
+      for (const listener of capacitorAppState.appUrlListeners) {
+        listener({ url: 'https://app.im.codes/open?action=cloud-doc&docId=cdoc_warm' });
+      }
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+      expect(view.container.querySelector('.floating-panel')).toBeTruthy();
+    });
+
+    view.unmount();
+    nativeState.value = false;
   }, 20000);
 });
