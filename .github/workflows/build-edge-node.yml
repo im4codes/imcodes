@@ -39,20 +39,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-2022]
+        include:
+          - os: ubuntu-latest
+            rust_targets: x86_64-unknown-linux-musl
+            build_flags: --target linux-x64
+          - os: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            build_flags: --target macos
+          - os: windows-2022
+            rust_targets: x86_64-pc-windows-msvc
+            build_flags: --target win-x64 --smoke
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: 'npm'
+      - name: Install Linux musl tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust unit tests
         run: cargo test --workspace
       - name: Build edge node artifact
-        run: node scripts/build-edge-node.mjs --out-dir dist-node-exe
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: node scripts/build-edge-node.mjs ${{ matrix.build_flags }} --out-dir dist-edge
       - name: Verify version and integration suite
         shell: bash
         run: |
@@ -62,6 +81,7 @@ jobs:
 
   build-edge:
     name: build-edge (${{ matrix.target }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -95,6 +115,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
+      - name: Import Windows release-signing certificate
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          IMCODES_WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.IMCODES_WINDOWS_SIGNING_PFX_BASE64 }}
+          IMCODES_WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.IMCODES_WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_PFX_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_PFX_PASSWORD)) {
+            throw 'Windows release-signing secrets are required.'
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'imcodes-windows-edge-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:IMCODES_WINDOWS_SIGNING_PFX_BASE64))
+          $password = ConvertTo-SecureString $env:IMCODES_WINDOWS_SIGNING_PFX_PASSWORD -AsPlainText -Force
+          $certificate = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          if (-not $certificate -or -not $certificate.HasPrivateKey) { throw 'Imported signing certificate has no private key.' }
+          Remove-Item -LiteralPath $pfxPath -Force
+          "IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT=$($certificate.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $sha256 = [System.Security.Cryptography.SHA256]::Create()
+          try { $signerSha256 = [BitConverter]::ToString($sha256.ComputeHash($certificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }
+          "IMCODES_WINDOWS_SIGNING_CERT_SHA256=$signerSha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -117,11 +158,10 @@ jobs:
         shell: bash
         env:
           IMCODES_BUILD_VERSION: ${{ steps.ver.outputs.version }}
-          IMCODES_REQUIRE_UNIVERSAL: '1'
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
-      - name: Verify built artifact
+      - name: Verify built artifact & catalog compatibility
         shell: bash
         run: |
           set -euo pipefail
@@ -144,3 +184,10 @@ jobs:
             dist-node-exe/${{ matrix.artifact }}.manifest.json
           if-no-files-found: error
           retention-days: 30
+      - name: Remove Windows release-signing material
+        if: always() && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if ($env:IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT) {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT" -Force -ErrorAction SilentlyContinue
+          }

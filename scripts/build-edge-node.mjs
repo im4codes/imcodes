@@ -11,6 +11,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, '..');
 
+const BUILD_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
 export const EDGE_TARGETS = {
   'linux-x64': {
     fileName: 'imcodes-edge-linux',
@@ -38,7 +41,6 @@ export const EDGE_TARGETS = {
     os: 'win',
     arch: 'x64',
     rustTriples: ['x86_64-pc-windows-msvc'],
-    gnuFallbackTriple: 'x86_64-pc-windows-gnu',
     binName: 'imcodes-edge.exe',
   },
 };
@@ -64,13 +66,11 @@ function installedRustTargets() {
   }
 }
 
-function runCargoBuild(triple, rustflagsEnv) {
-  const args = ['build', '--release', '-p', 'imcodes-edge'];
-  if (triple) {
-    args.push('--target', triple);
-  }
+function runCargoBuild(triple, rustflagsEnv, buildVersion) {
+  const args = ['build', '--release', '-p', 'imcodes-edge', '--target', triple];
   const env = {
     ...process.env,
+    IMCODES_BUILD_VERSION: buildVersion,
     CARGO_ENCODED_RUSTFLAGS: rustflagsEnv,
   };
   const res = spawnSync('cargo', args, {
@@ -79,23 +79,66 @@ function runCargoBuild(triple, rustflagsEnv) {
     stdio: 'inherit',
   });
   if (res.status !== 0) {
-    throw new Error(`cargo build failed for ${triple || 'host'} with exit ${res.status}`);
+    throw new Error(`cargo build failed for ${triple} with exit ${res.status}`);
   }
+}
+
+function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha256) {
+  if (process.platform !== 'win32') {
+    throw new Error('Windows Authenticode signing requires a Windows host');
+  }
+  const escapedExe = exePath.replace(/'/g, "''");
+  const escapedThumb = thumbprint.replace(/'/g, "''");
+  const psScript = [
+    `$ErrorActionPreference = 'Stop'`,
+    `$cert = Get-Item "Cert:\\CurrentUser\\My\\${escapedThumb}"`,
+    `$sig = Set-AuthenticodeSignature -LiteralPath '${escapedExe}' -Certificate $cert -TimestampServer 'http://timestamp.digicert.com' -HashAlgorithm SHA256`,
+    `if ($sig.Status -ne 'Valid') { throw "Authenticode signing failed: $($sig.Status) $($sig.StatusMessage)" }`,
+    `$verified = Get-AuthenticodeSignature -LiteralPath '${escapedExe}'`,
+    `if ($verified.Status -ne 'Valid' -or -not $verified.SignerCertificate) { throw "Authenticode verification failed: $($verified.Status)" }`,
+    `$sha = [System.Security.Cryptography.SHA256]::Create()`,
+    `try { $actual = [BitConverter]::ToString($sha.ComputeHash($verified.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }`,
+    `if ($actual -ne '${expectedSignerSha256.toLowerCase()}') { throw "Signer sha256 mismatch: $actual" }`,
+  ].join('\n');
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+    stdio: 'inherit',
+  });
 }
 
 export async function buildEdgeArtifact({
   targetKey = detectHostTargetKey(),
   outDir = join(REPO_ROOT, 'dist-node-exe'),
   version,
-  requireUniversal = process.env.IMCODES_REQUIRE_UNIVERSAL === '1',
-  tripleOverride,
+  smoke = false,
+  authenticodeSignerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256,
+  windowsCertThumbprint = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT,
 } = {}) {
   const spec = EDGE_TARGETS[targetKey];
   if (!spec) {
     throw new Error(`Unsupported edge build target: ${targetKey}`);
   }
   const pkg = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8'));
-  const buildVersion = version || process.env.IMCODES_BUILD_VERSION || pkg.version;
+  const buildVersion = String(version || process.env.IMCODES_BUILD_VERSION || pkg.version).trim();
+  if (!BUILD_VERSION_RE.test(buildVersion)) {
+    throw new Error(`Invalid build version: ${buildVersion}`);
+  }
+
+  if (spec.os === 'win' && !smoke) {
+    if (!windowsCertThumbprint?.trim() || !authenticodeSignerSha256 || !SHA256_RE.test(authenticodeSignerSha256.trim().toLowerCase())) {
+      throw new Error(
+        'Release win-x64 build requires IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and valid 64-hex IMCODES_WINDOWS_SIGNING_CERT_SHA256 (pass --smoke only for non-release local smoke artifacts)',
+      );
+    }
+  }
+
+  const installed = installedRustTargets();
+  for (const requiredTriple of spec.rustTriples) {
+    if (!installed.has(requiredTriple)) {
+      throw new Error(
+        `Missing required Rust target ${requiredTriple} for ${targetKey} (run: rustup target add ${requiredTriple})`,
+      );
+    }
+  }
 
   const cargoHome = process.env.CARGO_HOME || join(process.env.HOME || '', '.cargo');
   const remapFlags = [
@@ -108,47 +151,70 @@ export async function buildEdgeArtifact({
   await mkdir(outDir, { recursive: true });
   const destPath = join(outDir, spec.fileName);
 
-  if (targetKey === 'macos' && !tripleOverride) {
-    const installed = installedRustTargets();
-    const bothInstalled = spec.rustTriples.every((t) => installed.has(t));
-    if (bothInstalled) {
-      const slices = [];
-      for (const triple of spec.rustTriples) {
-        runCargoBuild(triple, encodedRustflags);
-        slices.push(join(REPO_ROOT, 'target', triple, 'release', spec.binName));
-      }
-      execFileSync('lipo', ['-create', ...slices, '-output', destPath], { stdio: 'inherit' });
-    } else if (requireUniversal) {
-      throw new Error(
-        `Missing universal macOS rustup targets (${spec.rustTriples.join(', ')}); installed: ${[...installed].join(', ')}`,
-      );
-    } else {
-      runCargoBuild(null, encodedRustflags);
-      const builtPath = join(REPO_ROOT, 'target', 'release', spec.binName);
-      await copyFile(builtPath, destPath);
+  if (targetKey === 'macos') {
+    if (process.platform !== 'darwin') {
+      throw new Error('Building Universal 2 imcodes-edge-macos requires macOS host tools (lipo)');
+    }
+    const slices = [];
+    for (const triple of spec.rustTriples) {
+      runCargoBuild(triple, encodedRustflags, buildVersion);
+      slices.push(join(REPO_ROOT, 'target', triple, 'release', spec.binName));
+    }
+    execFileSync('lipo', ['-create', ...slices, '-output', destPath], { stdio: 'inherit' });
+    const archsOut = execFileSync('lipo', ['-archs', destPath], { encoding: 'utf8' }).trim();
+    const archSet = new Set(archsOut.split(/\s+/).filter(Boolean));
+    if (!archSet.has('arm64') || !archSet.has('x86_64')) {
+      throw new Error(`macOS binary must be Universal 2 (arm64 + x86_64), got: ${archsOut}`);
     }
   } else {
-    let chosenTriple = tripleOverride || spec.rustTriples[0];
-    const installed = installedRustTargets();
-    if (!tripleOverride && !installed.has(chosenTriple)) {
-      if (spec.gnuFallbackTriple && installed.has(spec.gnuFallbackTriple)) {
-        chosenTriple = spec.gnuFallbackTriple;
-      } else if (detectHostTargetKey() === targetKey) {
-        chosenTriple = null;
-      } else {
-        throw new Error(`Rust target ${chosenTriple} is not installed (run rustup target add ${chosenTriple})`);
-      }
-    }
-    runCargoBuild(chosenTriple, encodedRustflags);
-    const builtPath = chosenTriple
-      ? join(REPO_ROOT, 'target', chosenTriple, 'release', spec.binName)
-      : join(REPO_ROOT, 'target', 'release', spec.binName);
+    const triple = spec.rustTriples[0];
+    runCargoBuild(triple, encodedRustflags, buildVersion);
+    const builtPath = join(REPO_ROOT, 'target', triple, 'release', spec.binName);
     await copyFile(builtPath, destPath);
+    if (spec.os === 'win' && !smoke) {
+      signAndVerifyWindowsExecutable(
+        destPath,
+        windowsCertThumbprint.trim(),
+        authenticodeSignerSha256.trim().toLowerCase(),
+      );
+    }
+  }
+
+  // Verify embedded `--version` matches buildVersion whenever executable can run on this host OS
+  const hostCanExec =
+    (spec.os === 'mac' && process.platform === 'darwin')
+    || (spec.os === 'win' && process.platform === 'win32')
+    || (spec.os === 'linux' && process.platform === 'linux' && (
+      (spec.arch === 'x64' && process.arch === 'x64')
+      || (spec.arch === 'arm64' && process.arch === 'arm64')
+    ));
+  if (hostCanExec) {
+    const reportedVersion = execFileSync(destPath, ['--version'], { encoding: 'utf8' }).trim();
+    if (reportedVersion !== buildVersion) {
+      throw new Error(`Built binary --version (${reportedVersion}) !== expected buildVersion (${buildVersion})`);
+    }
   }
 
   const bytes = await readFile(destPath);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const st = await stat(destPath);
+
+  if (smoke) {
+    const smokeMetaPath = `${destPath}.smoke.json`;
+    const smokeMeta = {
+      smokeOnly: true,
+      fileName: spec.fileName,
+      version: buildVersion,
+      os: spec.os,
+      arch: spec.arch,
+      abiProfile: 'edge',
+      size: st.size,
+      sha256,
+    };
+    await writeFile(smokeMetaPath, `${JSON.stringify(smokeMeta, null, 2)}\n`, 'utf8');
+    return { artifactPath: destPath, manifestPath: smokeMetaPath, manifest: smokeMeta };
+  }
+
   const manifest = {
     schemaVersion: 1,
     build: {
@@ -161,6 +227,7 @@ export async function buildEdgeArtifact({
       abiProfile: 'edge',
       size: st.size,
       sha256,
+      ...(spec.os === 'win' ? { authenticodeSignerSha256: authenticodeSignerSha256.trim().toLowerCase() } : {}),
     },
   };
   const manifestPath = `${destPath}.manifest.json`;
@@ -178,12 +245,12 @@ function parseCliArgs(argv) {
       opts.outDir = resolve(argv[++i]);
     } else if (arg === '--version' && i + 1 < argv.length) {
       opts.version = argv[++i];
-    } else if (arg === '--rust-triple' && i + 1 < argv.length) {
-      opts.tripleOverride = argv[++i];
-    } else if (arg === '--require-universal') {
-      opts.requireUniversal = true;
+    } else if (arg === '--authenticode-signer-sha256' && i + 1 < argv.length) {
+      opts.authenticodeSignerSha256 = argv[++i];
+    } else if (arg === '--smoke') {
+      opts.smoke = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|macos|win-x64] [--out-dir DIR] [--version VER] [--rust-triple TRIPLE] [--require-universal]');
+      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke]');
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${arg}`);
@@ -195,7 +262,7 @@ function parseCliArgs(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === __filename) {
   buildEdgeArtifact(parseCliArgs(process.argv.slice(2)))
     .then(({ artifactPath, manifestPath, manifest }) => {
-      console.log(JSON.stringify({ ok: true, artifactPath, manifestPath, size: manifest.artifact.size, sha256: manifest.artifact.sha256 }, null, 2));
+      console.log(JSON.stringify({ ok: true, artifactPath, manifestPath, size: manifest.artifact?.size ?? manifest.size, sha256: manifest.artifact?.sha256 ?? manifest.sha256 }, null, 2));
     })
     .catch((err) => {
       console.error(err);

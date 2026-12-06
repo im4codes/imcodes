@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::time::Duration;
 use uuid::Uuid;
 
+pub const DEFAULT_HEALTH_VERIFY_TIMEOUT_MS: u64 = 20_000;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactManifest {
@@ -29,6 +31,8 @@ pub struct ArtifactManifest {
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactBuildInfo {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -55,6 +59,18 @@ pub struct UpgradeResultRecord {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct NodeArtifactHeaders {
+    #[allow(dead_code)]
+    pub abi_profile: String,
+    pub sha256: String,
+    #[allow(dead_code)]
+    pub filename: Option<String>,
+    pub version: String,
+    pub size_bytes: Option<u64>,
+    pub authenticode_signer_sha256: Option<String>,
+}
+
 pub fn expected_edge_artifact(os: &str, arch: &str) -> Result<(&'static str, &'static str), &'static str> {
     match os {
         "win" => Ok(("imcodes-edge.exe", "x64")),
@@ -67,49 +83,113 @@ pub fn expected_edge_artifact(os: &str, arch: &str) -> Result<(&'static str, &'s
     }
 }
 
-pub fn verify_manifest_and_bytes(
-    manifest: &ArtifactManifest,
-    bytes: &[u8],
+pub fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+}
+
+pub fn parse_and_validate_artifact_headers(
+    headers: &reqwest::header::HeaderMap,
     expected_os: &str,
-    expected_arch: &str,
     expected_file_name: &str,
     expected_version: Option<&str>,
-) -> Result<(), String> {
-    if manifest.schema_version != 1 {
-        return Err(format!("invalid_manifest_schema:{}", manifest.schema_version));
+) -> Result<NodeArtifactHeaders, String> {
+    let read_hdr = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let abi_profile = read_hdr("x-imcodes-node-artifact-abi-profile")
+        .ok_or("missing_artifact_abi_profile")?;
+    if abi_profile != ABI_PROFILE_EDGE {
+        return Err(format!("artifact_abi_profile_mismatch:{abi_profile}"));
     }
-    if manifest.artifact.abi_profile != ABI_PROFILE_EDGE {
-        return Err(format!("manifest_abi_mismatch:{}", manifest.artifact.abi_profile));
-    }
-    if manifest.artifact.os != expected_os || manifest.artifact.arch != expected_arch {
-        return Err("manifest_target_mismatch".to_string());
-    }
-    if manifest.artifact.file_name != expected_file_name {
-        return Err("manifest_filename_mismatch".to_string());
-    }
-    if let Some(v) = expected_version {
-        if v != "latest" && manifest.build.version != v {
-            return Err(format!(
-                "manifest_version_mismatch:expected={v},actual={}",
-                manifest.build.version
-            ));
+
+    let sha256 = read_hdr("x-imcodes-node-artifact-sha256")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s))
+        .ok_or("missing_or_invalid_artifact_sha256")?;
+
+    let filename = read_hdr("x-imcodes-node-artifact-filename");
+    if let Some(ref fname) = filename {
+        let base = Path::new(fname)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if base != expected_file_name {
+            return Err(format!("artifact_filename_mismatch:{base}"));
         }
     }
-    if manifest.artifact.size != bytes.len() as u64 {
-        return Err("artifact_size_mismatch".to_string());
+
+    let size_bytes = match read_hdr("x-imcodes-node-artifact-size-bytes") {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<u64>()
+                .map_err(|_| "invalid_artifact_size_header".to_string())?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let version = read_hdr("x-imcodes-node-artifact-version")
+        .ok_or("missing_artifact_version")?;
+    if let Some(v) = expected_version {
+        if v != "latest" && version != v {
+            return Err(format!("artifact_version_mismatch:expected={v},actual={version}"));
+        }
+    }
+
+    let signer_sha = read_hdr("x-imcodes-node-artifact-authenticode-signer-sha256")
+        .map(|s| s.to_ascii_lowercase());
+    if expected_os == "win" {
+        match signer_sha {
+            Some(ref s) if is_valid_sha256_hex(s) => {}
+            _ => return Err("missing_artifact_authenticode_signer_sha256".to_string()),
+        }
+    }
+
+    Ok(NodeArtifactHeaders {
+        abi_profile,
+        sha256,
+        filename,
+        version,
+        size_bytes,
+        authenticode_signer_sha256: signer_sha,
+    })
+}
+
+pub fn verify_downloaded_artifact_bytes(
+    hdrs: &NodeArtifactHeaders,
+    bytes: &[u8],
+    expected_os: &str,
+    staged_path_for_win_verify: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(expected_len) = hdrs.size_bytes {
+        if expected_len != bytes.len() as u64 {
+            return Err("artifact_size_mismatch".to_string());
+        }
     }
     let actual_sha = sha256_hex(bytes);
-    if !actual_sha.eq_ignore_ascii_case(&manifest.artifact.sha256) {
+    if !actual_sha.eq_ignore_ascii_case(&hdrs.sha256) {
         return Err("artifact_sha256_mismatch".to_string());
     }
-    if expected_os == "win" && manifest.artifact.authenticode_signer_sha256.is_some() {
+    if expected_os == "win" {
+        let expected_signer = hdrs
+            .authenticode_signer_sha256
+            .as_deref()
+            .filter(|s| is_valid_sha256_hex(s))
+            .ok_or("missing_artifact_authenticode_signer_sha256")?;
         verify_windows_pe_has_pkcs_signature(bytes)?;
+        if let Some(exe_path) = staged_path_for_win_verify {
+            verify_windows_authenticode_trust(exe_path, expected_signer)?;
+        }
     }
     Ok(())
 }
 
-/// Verifies a Windows PE binary contains a non-empty DataDirectory[4] PKCS#7 WIN_CERTIFICATE entry
-/// when its signed manifest declares `authenticodeSignerSha256`.
+/// Verifies a Windows PE binary contains a non-empty DataDirectory[4] PKCS#7 WIN_CERTIFICATE entry.
 pub fn verify_windows_pe_has_pkcs_signature(pe_bytes: &[u8]) -> Result<(), String> {
     if pe_bytes.len() < 0x40 || &pe_bytes[0..2] != b"MZ" {
         return Err("invalid_pe_header".to_string());
@@ -142,13 +222,68 @@ pub fn verify_windows_pe_has_pkcs_signature(pe_bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
-/// Atomically swaps `staged_bin` onto `target_exe`, keeps `<target_exe>.upgrade-old`, runs a
-/// smoke check (`--version`), and rolls back cleanly if replacement or smoke check fails.
-pub fn atomic_replace_with_rollback(
+/// Cryptographic Windows Authenticode + signer certificate SHA-256 verification via WinVerifyTrust / PowerShell.
+pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (exe_path, expected_signer_sha256);
+        Err("windows_authenticode_verification_requires_windows_host".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = exe_path.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+             if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }}; \
+             $sha = [System.Security.Cryptography.SHA256]::Create(); \
+             try {{ $h = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }}; \
+             Write-Output $h"
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("authenticode_exec:{e}"))?;
+        if !out.status.success() {
+            return Err("authenticode_signature_invalid".to_string());
+        }
+        let actual_signer = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+        if actual_signer != expected_signer_sha256.to_ascii_lowercase() {
+            return Err(format!("authenticode_signer_mismatch:{actual_signer}"));
+        }
+        Ok(())
+    }
+}
+
+fn read_health_lease_if_fresh(lease_path: &Path, expected_pid: u32, min_updated_at: u64) -> bool {
+    let raw = match fs::read_to_string(lease_path) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let val: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let pid = val.get("pid").and_then(|v| v.as_u64());
+    let updated_at = val.get("updatedAt").and_then(|v| v.as_u64());
+    val.get("version").and_then(|v| v.as_u64()) == Some(1)
+        && pid == Some(expected_pid as u64)
+        && updated_at.map_or(false, |ts| ts >= min_updated_at)
+}
+
+/// Atomically replaces `target_exe` with `staged_bin`, keeps `<target_exe>.upgrade-old`,
+/// spawns replacement (`spawn_args`), verifies BOTH `--version` AND live `health-lease.json`
+/// publication from the new PID within `health_timeout_ms`, and rolls back cleanly on any failure.
+pub fn replace_relaunch_and_verify_health(
     target_exe: &Path,
     staged_bin: &Path,
     expected_version: &str,
+    health_lease_path: &Path,
     upgrade_result_path: &Path,
+    spawn_args: &[&str],
+    health_timeout_ms: u64,
+    relaunch_backup_on_rollback: bool,
 ) -> Result<(), String> {
     let backup_path = PathBuf::from(format!(
         "{}{}",
@@ -162,25 +297,37 @@ pub fn atomic_replace_with_rollback(
         fs::rename(target_exe, &backup_path).map_err(|e| format!("backup_current:{e}"))?;
     }
 
+    let rollback = |reason: &str| {
+        let _ = fs::remove_file(target_exe);
+        if backup_path.exists() {
+            let _ = fs::rename(&backup_path, target_exe);
+        }
+        if relaunch_backup_on_rollback && target_exe.exists() {
+            let _ = std::process::Command::new(target_exe)
+                .args(spawn_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        let _ = atomic_write_json(
+            upgrade_result_path,
+            &UpgradeResultRecord {
+                version: expected_version.to_string(),
+                ok: false,
+                rolled_back: true,
+                reason: Some(reason.to_string()),
+                updated_at: now_epoch_ms(),
+            },
+        );
+    };
+
     if let Err(e) = fs::rename(staged_bin, target_exe) {
-        // Fallback across filesystems via copy + atomic temp rename
         let copy_res = fs::read(staged_bin)
             .map_err(|err| format!("read_staged:{err}"))
             .and_then(|bytes| atomic_write_bytes(target_exe, &bytes, true));
         if copy_res.is_err() {
-            if backup_path.exists() {
-                let _ = fs::rename(&backup_path, target_exe);
-            }
-            let _ = atomic_write_json(
-                upgrade_result_path,
-                &UpgradeResultRecord {
-                    version: expected_version.to_string(),
-                    ok: false,
-                    rolled_back: true,
-                    reason: Some(format!("replace_failed:{e}")),
-                    updated_at: now_epoch_ms(),
-                },
-            );
+            rollback(&format!("replace_failed:{e}"));
             return Err(format!("replace_failed:{e}"));
         }
     }
@@ -191,7 +338,6 @@ pub fn atomic_replace_with_rollback(
         let _ = fs::set_permissions(target_exe, fs::Permissions::from_mode(0o755));
     }
 
-    // Smoke test replaced binary with `--version`
     let probe = std::process::Command::new(target_exe)
         .arg("--version")
         .stdout(Stdio::piped())
@@ -204,23 +350,55 @@ pub fn atomic_replace_with_rollback(
         }
         _ => false,
     };
-
     if !probe_ok {
-        let _ = fs::remove_file(target_exe);
-        if backup_path.exists() {
-            let _ = fs::rename(&backup_path, target_exe);
-        }
-        let _ = atomic_write_json(
-            upgrade_result_path,
-            &UpgradeResultRecord {
-                version: expected_version.to_string(),
-                ok: false,
-                rolled_back: true,
-                reason: Some("version_probe_failed".to_string()),
-                updated_at: now_epoch_ms(),
-            },
-        );
+        rollback("version_probe_failed");
         return Err("version_probe_failed".to_string());
+    }
+
+    let pre_handoff_ms = now_epoch_ms();
+    let mut child = match std::process::Command::new(target_exe)
+        .args(spawn_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            rollback(&format!("spawn_replacement:{e}"));
+            return Err(format!("spawn_replacement:{e}"));
+        }
+    };
+    let new_pid = child.id();
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(health_timeout_ms);
+    let mut healthy = false;
+    let mut fail_reason = "health_lease_timeout";
+
+    while std::time::Instant::now() < deadline {
+        if read_health_lease_if_fresh(health_lease_path, new_pid, pre_handoff_ms) {
+            healthy = true;
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                fail_reason = "replacement_exited_before_healthy";
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                fail_reason = "replacement_wait_error";
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if !healthy {
+        let _ = child.kill();
+        let _ = child.wait();
+        rollback(fail_reason);
+        return Err(fail_reason.to_string());
     }
 
     let _ = atomic_write_json(
@@ -360,54 +538,73 @@ impl UpgradeCoordinator {
             .build()
             .map_err(|e| format!("http_client:{e}"))?;
 
-        let manifest_url = format!(
-            "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node-manifest",
-            cred.server_id
-        );
-        let manifest_resp = client
-            .get(&manifest_url)
-            .bearer_auth(&cred.token)
-            .header("X-Server-Id", &cred.server_id)
-            .header("x-imcodes-node-runtime-arch", arch)
-            .send()
-            .await
-            .map_err(|e| format!("manifest_fetch:{e}"))?;
-        if !manifest_resp.status().is_success() {
-            return Err(format!("manifest_http_{}", manifest_resp.status().as_u16()));
-        }
-        let manifest: ArtifactManifest = manifest_resp
-            .json()
-            .await
-            .map_err(|e| format!("manifest_parse:{e}"))?;
-
-        let binary_url = format!(
+        let artifact_url = format!(
             "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
             cred.server_id
         );
-        let bin_resp = client
-            .get(&binary_url)
+        let resp = client
+            .get(&artifact_url)
             .bearer_auth(&cred.token)
             .header("X-Server-Id", &cred.server_id)
             .header("x-imcodes-node-runtime-arch", arch)
             .send()
             .await
             .map_err(|e| format!("artifact_fetch:{e}"))?;
-        if !bin_resp.status().is_success() {
-            return Err(format!("artifact_http_{}", bin_resp.status().as_u16()));
-        }
-        let bytes = bin_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("artifact_read:{e}"))?;
 
-        verify_manifest_and_bytes(
-            &manifest,
-            &bytes,
+        let hdrs = parse_and_validate_artifact_headers(
+            resp.headers(),
             os,
-            artifact_arch,
             expected_file,
             Some(target_version),
         )?;
+
+        let bytes = if resp.status().is_redirection() {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("missing_redirect_location")?;
+            let redir_parsed = url::Url::parse(location).map_err(|_| "invalid_redirect_url")?;
+            if redir_parsed.scheme() != "https" {
+                return Err("insecure_external_redirect_scheme".to_string());
+            }
+            let dl_resp = client
+                .get(location)
+                .send()
+                .await
+                .map_err(|e| format!("external_artifact_fetch:{e}"))?;
+            if !dl_resp.status().is_success() {
+                return Err(format!("external_artifact_http_{}", dl_resp.status().as_u16()));
+            }
+            dl_resp
+                .bytes()
+                .await
+                .map_err(|e| format!("external_artifact_read:{e}"))?
+        } else if resp.status().is_success() {
+            resp.bytes()
+                .await
+                .map_err(|e| format!("artifact_read:{e}"))?
+        } else {
+            return Err(format!("artifact_http_{}", resp.status().as_u16()));
+        };
+
+        let staging_dir = std::env::temp_dir().join(format!("imcodes-edge-upgrade-{}", Uuid::new_v4()));
+        fs::create_dir_all(&staging_dir).map_err(|e| format!("mkdir_stage:{e}"))?;
+        let staged_bin = staging_dir.join(expected_file);
+        if let Err(e) = atomic_write_bytes(&staged_bin, &bytes, true) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
+
+        if let Err(e) = verify_downloaded_artifact_bytes(
+            &hdrs,
+            &bytes,
+            os,
+            if os == "win" { Some(&staged_bin) } else { None },
+        ) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
 
         let current_exe = self
             .cfg
@@ -417,6 +614,7 @@ impl UpgradeCoordinator {
             .ok_or("missing_current_exe")?;
 
         if self.bridge.is_upgrade_blocked() {
+            let _ = fs::remove_dir_all(&staging_dir);
             *self.deferred_target.lock().await = Some(target_version.to_string());
             let _ = outbound_tx.send(json!({
                 "type": "daemon.upgrade_blocked",
@@ -426,40 +624,91 @@ impl UpgradeCoordinator {
             return Ok(());
         }
 
-        let staging_dir = std::env::temp_dir().join(format!("imcodes-edge-upgrade-{}", Uuid::new_v4()));
-        fs::create_dir_all(&staging_dir).map_err(|e| format!("mkdir_stage:{e}"))?;
-        let staged_bin = staging_dir.join(expected_file);
-        atomic_write_bytes(&staged_bin, &bytes, true)?;
+        let manifest = ArtifactManifest {
+            schema_version: 1,
+            build: ArtifactBuildInfo {
+                version: hdrs.version.clone(),
+                source: Some("controlled-node-self-upgrade".to_string()),
+            },
+            artifact: ArtifactMetadata {
+                file_name: expected_file.to_string(),
+                os: os.to_string(),
+                arch: artifact_arch.to_string(),
+                abi_profile: ABI_PROFILE_EDGE.to_string(),
+                size: bytes.len() as u64,
+                sha256: hdrs.sha256.clone(),
+                authenticode_signer_sha256: hdrs.authenticode_signer_sha256.clone(),
+            },
+        };
         let _ = atomic_write_json(&current_exe.with_extension("manifest.json"), &manifest);
 
         let _ = outbound_tx.send(json!({
             "type": "daemon.upgrading",
-            "targetVersion": manifest.build.version,
-            "sha256": manifest.artifact.sha256,
+            "targetVersion": hdrs.version,
+            "sha256": hdrs.sha256,
         }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Close old WS loop before spawning the replacement so only the replacement holds the session.
+        let _ = shutdown_tx.send(true);
 
         #[cfg(windows)]
         {
-            // Windows cannot replace a running executable directly; stage a helper PowerShell swap script
-            // that waits for current PID exit, swaps with `.upgrade-old`, verifies `--version`, and rolls back if needed.
             let ps_path = staging_dir.join("upgrade.ps1");
             let backup_path = PathBuf::from(format!(
                 "{}{}",
                 current_exe.display(),
                 CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
             ));
+            let expected_signer = hdrs.authenticode_signer_sha256.clone().unwrap_or_default();
             let script = format!(
-                "$pidToWait = {}\r\n\
-                 while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}\r\n\
-                 Move-Item -Force '{}' '{}' -ErrorAction SilentlyContinue\r\n\
-                 Move-Item -Force '{}' '{}'\r\n\
-                 Start-Process -FilePath '{}' -ArgumentList '--headless','--credential','{}','--state-dir','{}' -WindowStyle Hidden\r\n",
+                "$ErrorActionPreference = 'Stop'\r\n\
+                 $pidToWait = {}\r\n\
+                 $oldExe = '{}'\r\n\
+                 $bakExe = '{}'\r\n\
+                 $newExe = '{}'\r\n\
+                 $leasePath = '{}'\r\n\
+                 $resPath = '{}'\r\n\
+                 $expectedSigner = '{}'\r\n\
+                 $expectedVer = '{}'\r\n\
+                 while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 150 }}\r\n\
+                 $sig = Get-AuthenticodeSignature -LiteralPath $newExe\r\n\
+                 if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ throw 'invalid_signature' }}\r\n\
+                 if (Test-Path $bakExe) {{ Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }}\r\n\
+                 Move-Item -Force $oldExe $bakExe\r\n\
+                 Move-Item -Force $newExe $oldExe\r\n\
+                 $preMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()\r\n\
+                 $p = Start-Process -FilePath $oldExe -ArgumentList '--headless','--credential','{}','--state-dir','{}' -WindowStyle Hidden -PassThru\r\n\
+                 $healthy = $false\r\n\
+                 $deadline = [DateTime]::UtcNow.AddSeconds(20)\r\n\
+                 while ([DateTime]::UtcNow -lt $deadline) {{\r\n\
+                   if (Test-Path $leasePath) {{\r\n\
+                     try {{\r\n\
+                       $j = Get-Content -Raw $leasePath | ConvertFrom-Json\r\n\
+                       if ($j.version -eq 1 -and [int]$j.pid -eq $p.Id -and [int64]$j.updatedAt -ge $preMs) {{ $healthy = $true; break }}\r\n\
+                     }} catch {{}}\r\n\
+                   }}\r\n\
+                   if ($p.HasExited) {{ break }}\r\n\
+                   Start-Sleep -Milliseconds 150\r\n\
+                 }}\r\n\
+                 if (-not $healthy) {{\r\n\
+                   if (-not $p.HasExited) {{ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }}\r\n\
+                   if (Test-Path $bakExe) {{ Move-Item -Force $bakExe $oldExe }}\r\n\
+                   Start-Process -FilePath $oldExe -ArgumentList '--headless','--credential','{}','--state-dir','{}' -WindowStyle Hidden\r\n\
+                   @{{ version=$expectedVer; ok=$false; rolledBack=$true; reason='health_lease_timeout'; updatedAt=$preMs }} | ConvertTo-Json | Set-Content -Encoding UTF8 $resPath\r\n\
+                 }} else {{\r\n\
+                   @{{ version=$expectedVer; ok=$true; rolledBack=$false; updatedAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }} | ConvertTo-Json | Set-Content -Encoding UTF8 $resPath\r\n\
+                 }}\r\n",
                 std::process::id(),
                 current_exe.display(),
                 backup_path.display(),
                 staged_bin.display(),
-                current_exe.display(),
-                current_exe.display(),
+                self.cfg.health_lease_path().display(),
+                self.cfg.upgrade_result_path().display(),
+                expected_signer,
+                hdrs.version,
+                self.cfg.credential_path.display(),
+                self.cfg.state_dir.display(),
                 self.cfg.credential_path.display(),
                 self.cfg.state_dir.display(),
             );
@@ -470,35 +719,42 @@ impl UpgradeCoordinator {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-            let _ = shutdown_tx.send(true);
             return Ok(());
         }
 
         #[cfg(not(windows))]
         {
-            atomic_replace_with_rollback(
-                &current_exe,
-                &staged_bin,
-                &manifest.build.version,
-                &self.cfg.upgrade_result_path(),
-            )?;
-            let _ = fs::remove_dir_all(&staging_dir);
-            // Spawn replacement process detached and exit cleanly
-            let _ = std::process::Command::new(&current_exe)
-                .args([
-                    "--headless",
-                    "--credential",
-                    &self.cfg.credential_path.to_string_lossy(),
-                    "--state-dir",
-                    &self.cfg.state_dir.to_string_lossy(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("spawn_replacement:{e}"))?;
-            let _ = shutdown_tx.send(true);
-            Ok(())
+            let cred_arg = self.cfg.credential_path.to_string_lossy().to_string();
+            let state_arg = self.cfg.state_dir.to_string_lossy().to_string();
+            let health_path = self.cfg.health_lease_path();
+            let res_path = self.cfg.upgrade_result_path();
+            let target_ver = hdrs.version.clone();
+            let spawn_args_owned = [
+                "--headless".to_string(),
+                "--credential".to_string(),
+                cred_arg,
+                "--state-dir".to_string(),
+                state_arg,
+            ];
+
+            let handle_res = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = spawn_args_owned.iter().map(|s| s.as_str()).collect();
+                let res = replace_relaunch_and_verify_health(
+                    &current_exe,
+                    &staged_bin,
+                    &target_ver,
+                    &health_path,
+                    &res_path,
+                    &refs,
+                    DEFAULT_HEALTH_VERIFY_TIMEOUT_MS,
+                    true,
+                );
+                let _ = fs::remove_dir_all(&staging_dir);
+                res
+            })
+            .await
+            .map_err(|e| format!("upgrade_join:{e}"))?;
+            return handle_res;
         }
     }
 }
@@ -508,64 +764,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manifest_verification_checks_sha_size_abi_and_version() {
+    fn validates_real_server_headers_and_rejects_missing_or_tampered_fields() {
         let payload = b"edge-binary-bytes";
-        let manifest = ArtifactManifest {
-            schema_version: 1,
-            build: ArtifactBuildInfo {
-                version: "0.1.2".into(),
-            },
-            artifact: ArtifactMetadata {
-                file_name: "imcodes-edge-linux".into(),
-                os: "linux".into(),
-                arch: "x64".into(),
-                abi_profile: "edge".into(),
-                size: payload.len() as u64,
-                sha256: sha256_hex(payload),
-                authenticode_signer_sha256: None,
-            },
-        };
-        assert!(verify_manifest_and_bytes(
-            &manifest,
-            payload,
-            "linux",
-            "x64",
-            "imcodes-edge-linux",
-            Some("0.1.2")
-        )
-        .is_ok());
+        let sha = sha256_hex(payload);
 
-        let mut bad = manifest.clone();
-        bad.artifact.sha256 = "0".repeat(64);
-        assert!(verify_manifest_and_bytes(
-            &bad,
-            payload,
-            "linux",
-            "x64",
-            "imcodes-edge-linux",
-            Some("0.1.2")
-        )
-        .is_err());
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert("x-imcodes-node-artifact-abi-profile", "edge".parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-sha256", sha.parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-filename", "imcodes-edge-linux".parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-version", "0.1.2".parse().unwrap());
+        hdrs.insert("x-imcodes-node-artifact-size-bytes", payload.len().to_string().parse().unwrap());
+
+        let parsed = parse_and_validate_artifact_headers(&hdrs, "linux", "imcodes-edge-linux", Some("0.1.2")).unwrap();
+        assert!(verify_downloaded_artifact_bytes(&parsed, payload, "linux", None).is_ok());
+
+        // Missing Windows signer sha256 must fail closed
+        assert!(parse_and_validate_artifact_headers(&hdrs, "win", "imcodes-edge-linux", Some("0.1.2")).is_err());
+
+        // Mismatched sha256 rejected
+        assert!(verify_downloaded_artifact_bytes(&parsed, b"tampered", "linux", None).is_err());
+
+        // Missing abiProfile header rejected
+        let mut missing_abi = hdrs.clone();
+        missing_abi.remove("x-imcodes-node-artifact-abi-profile");
+        assert!(parse_and_validate_artifact_headers(&missing_abi, "linux", "imcodes-edge-linux", Some("0.1.2")).is_err());
     }
 
     #[test]
-    fn atomic_replace_rolls_back_when_version_probe_fails() {
-        let dir = std::env::temp_dir().join(format!("imcodes_upg_test_{}", Uuid::new_v4()));
+    fn rolls_back_when_replacement_runs_version_but_never_publishes_health_lease() {
+        let dir = std::env::temp_dir().join(format!("imcodes_upg_health_test_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("imcodes-edge");
         let staged = dir.join("imcodes-edge.new");
+        let health_path = dir.join("health-lease.json");
         let result_path = dir.join("last-upgrade-result.json");
+
         fs::write(&target, b"#!/bin/sh\necho 0.1.1\n").unwrap();
-        // Broken staged binary (returns exit 1 / wrong version)
-        fs::write(&staged, b"#!/bin/sh\nexit 1\n").unwrap();
+        // Passes `--version`, but exits/idles WITHOUT writing health-lease.json
+        fs::write(
+            &staged,
+            b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.1.2; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
         }
 
-        let err = atomic_replace_with_rollback(&target, &staged, "0.1.2", &result_path).unwrap_err();
-        assert_eq!(err, "version_probe_failed");
+        let err = replace_relaunch_and_verify_health(
+            &target,
+            &staged,
+            "0.1.2",
+            &health_path,
+            &result_path,
+            &["--headless"],
+            400,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err, "replacement_exited_before_healthy");
         assert_eq!(fs::read(&target).unwrap(), b"#!/bin/sh\necho 0.1.1\n");
         let rec: Value = serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
         assert_eq!(rec["ok"], false);

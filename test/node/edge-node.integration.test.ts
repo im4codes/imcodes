@@ -6,8 +6,10 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { createEnrollRoutes } from '../../server/src/routes/enroll.js';
 import { createArtifactCatalog } from '../../server/src/services/controlled-node-artifact-catalog.js';
 import { CONTROLLED_NODE_ABI_EDGE } from '../../shared/controlled-node-abi.js';
 import {
@@ -53,7 +55,8 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     manifestPath = `${binaryPath}.manifest.json`;
 
     if (!existsSync(binaryPath) || !existsSync(manifestPath)) {
-      const built = await buildEdgeArtifact({ targetKey: hostKey, outDir: distDir });
+      const smoke = hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT;
+      const built = await buildEdgeArtifact({ targetKey: hostKey, outDir: distDir, smoke });
       binaryPath = built.artifactPath;
       manifestPath = built.manifestPath;
     }
@@ -65,7 +68,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     }
   });
 
-  it('produces a stripped release binary with matching --version and valid edge catalog manifest', async () => {
+  it('produces a stripped binary matching --version, true Universal 2 macOS slices, and enforces release signing gates', async () => {
     const out = execFileSync(binaryPath, ['--version'], { encoding: 'utf8' }).trim();
     expect(out).toBe(pkgVersion);
 
@@ -73,24 +76,60 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     expect(st.size).toBeGreaterThan(200_000);
     expect(st.size).toBeLessThan(15_000_000);
 
+    if (process.platform === 'darwin') {
+      const archs = execFileSync('lipo', ['-archs', binaryPath], { encoding: 'utf8' }).trim().split(/\s+/);
+      expect(archs).toContain('arm64');
+      expect(archs).toContain('x86_64');
+    }
+
     if (process.platform !== 'win32') {
       const nmOut = execFileSync('nm', ['-n', binaryPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       expect(nmOut).not.toContain('imcodes_edge::ws_client');
     }
 
-    const catalog = createArtifactCatalog();
-    const verified = await catalog.ensureVerified(
-      distDir,
-      targetSpec.os as 'linux' | 'mac' | 'win',
-      targetSpec.arch as 'x64' | 'arm64' | 'universal',
-      CONTROLLED_NODE_ABI_EDGE,
-    );
-    expect(verified.ok).toBe(true);
-    if (verified.ok) {
-      expect(verified.descriptor.abiProfile).toBe('edge');
-      expect(verified.descriptor.filename).toBe(targetSpec.fileName);
-      expect(verified.descriptor.sha256).toBe(sha256Hex(await readFile(binaryPath)));
+    if (manifestPath.endsWith('.manifest.json')) {
+      const catalog = createArtifactCatalog();
+      const verified = await catalog.ensureVerified(
+        distDir,
+        targetSpec.os as 'linux' | 'mac' | 'win',
+        targetSpec.arch as 'x64' | 'arm64' | 'universal',
+        CONTROLLED_NODE_ABI_EDGE,
+      );
+      expect(verified.ok).toBe(true);
+      if (verified.ok) {
+        expect(verified.descriptor.abiProfile).toBe('edge');
+        expect(verified.descriptor.filename).toBe(targetSpec.fileName);
+        expect(verified.descriptor.sha256).toBe(sha256Hex(await readFile(binaryPath)));
+      }
     }
+
+    // Fail-closed release gate checks
+    await expect(
+      buildEdgeArtifact({
+        targetKey: 'win-x64',
+        outDir: join(workDir, 'unsigned-win'),
+        smoke: false,
+        authenticodeSignerSha256: undefined,
+        windowsCertThumbprint: undefined,
+      }),
+    ).rejects.toThrow(/IMCODES_WINDOWS_SIGNING_CERT/);
+    await expect(
+      buildEdgeArtifact({
+        targetKey: detectHostTargetKey(),
+        outDir: join(workDir, 'bad-ver'),
+        version: 'not valid!',
+      }),
+    ).rejects.toThrow(/Invalid build version/);
+
+    // Smoke build separates .smoke.json from release .manifest.json
+    const smokeOutDir = join(workDir, 'smoke-only');
+    const smokeRes = await buildEdgeArtifact({
+      targetKey: detectHostTargetKey(),
+      outDir: smokeOutDir,
+      smoke: true,
+    });
+    expect(smokeRes.manifestPath.endsWith('.smoke.json')).toBe(true);
+    expect(existsSync(join(smokeOutDir, `${targetSpec.fileName}.manifest.json`))).toBe(false);
   });
 
   it('redeems via --enroll-stdin and installs clean binary + service definition', async () => {
@@ -184,7 +223,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     }
   });
 
-  it('runs live WSS auth, heartbeat_ack, MACHINE_EXEC, file transfer, and permanent close 4003', async () => {
+  it('enforces pre-auth privilege denial, runs WSS auth/heartbeat/MACHINE_EXEC/file transfer, and handles 4003', async () => {
     const serverId = 'srv_ws_edge_1';
     const token = 'edge_ws_tok_abcdef123456';
     const stateDir = join(workDir, 'ws-state');
@@ -238,7 +277,6 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     });
 
     try {
-      // 1. Auth frame
       const auth = await waitFor(
         () => inboundMessages.find((m) => m.type === 'auth'),
         10_000,
@@ -254,7 +292,23 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         expect(CONTROLLED_NODE_CAPABILITIES).toContain(cap);
       }
 
-      // 2. Send heartbeat_ack -> adopts nodeId, updates leases & endpoints
+      // Pre-auth privileged messages sent BEFORE valid heartbeat_ack must produce ZERO responses
+      connectedWs!.send(JSON.stringify({
+        type: 'machine.exec',
+        correlationId: 'preauth-denied-exec',
+        shell: process.platform === 'win32' ? 'cmd' : 'sh',
+        command: 'echo should_never_run',
+      }));
+      connectedWs!.send(JSON.stringify({
+        type: 'file.directory_list',
+        requestId: 'preauth-denied-dir',
+        path: sampleDir,
+      }));
+      await new Promise((r) => setTimeout(r, 150));
+      expect(inboundMessages.some((m) => m.correlationId === 'preauth-denied-exec')).toBe(false);
+      expect(inboundMessages.some((m) => m.requestId === 'preauth-denied-dir')).toBe(false);
+
+      // Send complete authenticated heartbeat_ack -> adopts nodeId, unlocks session
       connectedWs!.send(JSON.stringify({
         type: 'heartbeat_ack',
         serverId,
@@ -276,7 +330,6 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       const pubId = JSON.parse(await readFile(join(stateDir, 'public-identity.json'), 'utf8'));
       expect(pubId.nodeId).toBe('9876543210');
 
-      // 3. MACHINE_EXEC success streaming + timeout kill
       const execShell = process.platform === 'win32' ? 'cmd' : 'sh';
       const execCmd = process.platform === 'win32' ? 'echo edge-exec-ok' : 'printf "edge-exec-ok\\n"';
       connectedWs!.send(JSON.stringify({
@@ -322,7 +375,6 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       expect(timeoutRes.timedOut).toBe(true);
       expect(timeoutRes.error).toBe('timeout');
 
-      // 4. File transfer directory_list, path_handle, download, upload_fetch, delete_attachment
       connectedWs!.send(JSON.stringify({
         type: 'file.directory_list',
         requestId: 'dl-dir-1',
@@ -387,7 +439,6 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       );
       expect(existsSync(upAtt.daemonPath)).toBe(false);
 
-      // 5. Permanent close 4003 stops reconnect loop cleanly with exit code 3
       const exitPromise = new Promise<number | null>((resolveExit) => {
         child.once('exit', (code) => resolveExit(code));
       });
@@ -401,7 +452,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     }
   });
 
-  it('performs DAEMON_UPGRADE download, manifest verification, atomic swap, and relaunch', async () => {
+  it('performs DAEMON_UPGRADE against real Hono /api/enroll/v2/node-artifact route, verifies health-lease, and relaunches', async () => {
     const serverId = 'srv_ws_upgrade';
     const token = 'edge_upg_tok_123456';
     const stateDir = join(workDir, 'upg-state');
@@ -413,34 +464,63 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     await copyFile(binaryPath, stagedExeCopy);
     const credPath = join(stateDir, 'credential.json');
 
-    const binaryBytes = await readFile(binaryPath);
-    const manifestJson = await readFile(manifestPath, 'utf8');
+    // Mount the REAL Hono createEnrollRoutes handler backed by ArtifactCatalog on distDir!
+    const prevExeDir = process.env.IMCODES_NODE_EXE_DIR;
+    process.env.IMCODES_NODE_EXE_DIR = distDir;
+    const app = new Hono();
+    app.use('*', async (c, next) => {
+      const mockDb = {
+        queryOne: async (_sql: string, params: unknown[]) => {
+          if (params[0] === serverId) {
+            return {
+              id: serverId,
+              token_hash: sha256Hex(token),
+              node_role: 'controlled',
+              revoked_at: null,
+              os: targetSpec.os,
+              arch: targetSpec.arch,
+              abi_profile: 'edge',
+              owner_status: 'active',
+            };
+          }
+          return null;
+        },
+        execute: async () => ({ changes: 1 }),
+      };
+      (c as unknown as { env: Record<string, unknown> }).env = { DB: mockDb };
+      await next();
+    });
+    app.route('/api/enroll', createEnrollRoutes(createArtifactCatalog()));
 
     let wsCount = 0;
-    let upgradeHeadersOk = false;
+    let artifactRouteHitCount = 0;
     const msgs: Record<string, unknown>[] = [];
     let firstWs: WebSocket | null = null;
     let secondWsSeen = false;
 
-    const httpServer = http.createServer((req, res) => {
-      if (req.url?.startsWith('/api/enroll/v2/node-artifact')) {
-        const authHdr = req.headers.authorization;
-        const srvHdr = req.headers['x-server-id'];
-        if (authHdr === `Bearer ${token}` && srvHdr === serverId) {
-          upgradeHeadersOk = true;
+    const httpServer = http.createServer(async (req, res) => {
+      try {
+        const url = `http://${req.headers.host || '127.0.0.1'}${req.url || '/'}`;
+        const hdrs = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === 'string') hdrs.set(k, v);
         }
-        const u = new URL(req.url, 'http://127.0.0.1');
-        if (u.searchParams.get('asset') === 'node-manifest') {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(manifestJson);
-          return;
+        const honoRes = await app.fetch(new Request(url, { method: req.method, headers: hdrs }));
+        if (req.url?.startsWith('/api/enroll/v2/node-artifact') && honoRes.status === 200) {
+          artifactRouteHitCount += 1;
+          expect(honoRes.headers.get('x-imcodes-node-artifact-abi-profile')).toBe('edge');
+          expect(honoRes.headers.get('x-imcodes-node-artifact-version')).toBe(pkgVersion);
+          expect(honoRes.headers.get('x-imcodes-node-artifact-sha256')).toMatch(/^[a-f0-9]{64}$/);
         }
-        res.writeHead(200, { 'content-type': 'application/octet-stream' });
-        res.end(binaryBytes);
-        return;
+        const outHeaders: Record<string, string> = {};
+        honoRes.headers.forEach((v, k) => { outHeaders[k] = v; });
+        res.writeHead(honoRes.status, outHeaders);
+        const buf = Buffer.from(await honoRes.arrayBuffer());
+        res.end(buf);
+      } catch (err) {
+        res.writeHead(500);
+        res.end(String(err));
       }
-      res.writeHead(404);
-      res.end();
     });
     const wss = new WebSocketServer({ server: httpServer });
     wss.on('connection', (ws) => {
@@ -497,9 +577,9 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         15_000,
         'daemon.upgrading',
       );
-      expect(upgradeHeadersOk).toBe(true);
+      expect(artifactRouteHitCount).toBe(1);
 
-      await waitFor(() => secondWsSeen, 15_000, 'relaunched upgraded node WSS reconnect');
+      await waitFor(() => secondWsSeen, 20_000, 'relaunched upgraded node WSS reconnect');
       await firstExit;
 
       const resultRec = JSON.parse(await readFile(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
@@ -507,7 +587,8 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       expect(resultRec.rolledBack).toBe(false);
       expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(true);
     } finally {
-      // Terminate relaunched child if still connected
+      if (prevExeDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
+      else process.env.IMCODES_NODE_EXE_DIR = prevExeDir;
       for (const client of wss.clients) {
         client.close(4003, 'test_cleanup');
       }

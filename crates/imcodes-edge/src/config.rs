@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DAEMON_VERSION: &str = env!("IMCODES_EDGE_VERSION");
 pub const ABI_PROFILE_EDGE: &str = "edge";
 
 pub const CONTROLLED_NODE_PUBLIC_IDENTITY_FILE: &str = "public-identity.json";

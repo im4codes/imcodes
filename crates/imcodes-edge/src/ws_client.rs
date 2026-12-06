@@ -28,6 +28,128 @@ pub enum ConnectionExitReason {
     PermanentClose { code: u16, reason: &'static str },
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionAuthState {
+    pub authenticated: bool,
+    pub confirmed_server_id: Option<String>,
+    pub confirmed_node_id: Option<String>,
+    pub confirmed_abi_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundDecision {
+    Continue,
+    Reconnect,
+}
+
+pub fn is_privileged_command(msg_type: &str) -> bool {
+    msg_type == "machine.exec"
+        || msg_type == "daemon.upgrade"
+        || msg_type.starts_with("file.")
+        || msg_type.starts_with("remote_desktop.")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_inbound_text_frame(
+    txt: &str,
+    session: &mut SessionAuthState,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+) -> InboundDecision {
+    let parsed: Value = match serde_json::from_str(txt) {
+        Ok(v) => v,
+        Err(_) => return InboundDecision::Continue,
+    };
+    let msg_type = match parsed.get("type").and_then(|v| v.as_str()) {
+        Some(t) => t,
+        None => return InboundDecision::Continue,
+    };
+
+    if msg_type == "heartbeat_ack" {
+        let cred_snapshot = cred_shared.lock().await.clone();
+        let abi = parsed.get("abiProfile").and_then(|v| v.as_str());
+        let ack_srv = parsed.get("serverId").and_then(|v| v.as_str());
+        let ack_node = parsed.get("nodeId").and_then(|v| v.as_str());
+
+        if abi != Some(ABI_PROFILE_EDGE) {
+            eprintln!("imcodes-edge: heartbeat_ack missing or mismatched abiProfile");
+            *session = SessionAuthState::default();
+            exec_worker.cancel_all().await;
+            return InboundDecision::Reconnect;
+        }
+        if ack_srv != Some(cred_snapshot.server_id.as_str()) {
+            eprintln!("imcodes-edge: heartbeat_ack missing or mismatched serverId");
+            *session = SessionAuthState::default();
+            exec_worker.cancel_all().await;
+            return InboundDecision::Reconnect;
+        }
+        let valid_node = match ack_node {
+            Some(nid) if is_valid_node_id(nid) => nid,
+            _ => {
+                eprintln!("imcodes-edge: heartbeat_ack missing or invalid nodeId");
+                *session = SessionAuthState::default();
+                exec_worker.cancel_all().await;
+                return InboundDecision::Reconnect;
+            }
+        };
+        if let Some(ref existing_node) = cred_snapshot.node_id {
+            if existing_node != valid_node {
+                eprintln!("imcodes-edge: heartbeat_ack nodeId conflict");
+                *session = SessionAuthState::default();
+                exec_worker.cancel_all().await;
+                return InboundDecision::Reconnect;
+            }
+        } else {
+            let mut guard = cred_shared.lock().await;
+            guard.node_id = Some(valid_node.to_string());
+            let _ = persist_credential_and_identity(cfg, &guard);
+        }
+        if let Some(urls_arr) = parsed.get("serverUrls").and_then(|v| v.as_array()) {
+            let urls: Vec<String> = urls_arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            let _ = persist_server_endpoints(cfg, &urls);
+        }
+
+        session.authenticated = true;
+        session.confirmed_server_id = Some(cred_snapshot.server_id);
+        session.confirmed_node_id = Some(valid_node.to_string());
+        session.confirmed_abi_profile = Some(ABI_PROFILE_EDGE.to_string());
+
+        let _ = write_health_lease(cfg);
+        let _ = write_liveness_lease(cfg);
+        upgrader
+            .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone())
+            .await;
+        return InboundDecision::Continue;
+    }
+
+    if is_privileged_command(msg_type) && !session.authenticated {
+        eprintln!("imcodes-edge: rejected unauthenticated privileged message type={msg_type}");
+        return InboundDecision::Continue;
+    }
+
+    if msg_type == "machine.exec" {
+        exec_worker.dispatch(parsed, out_tx.clone()).await;
+    } else if msg_type.starts_with("file.") {
+        handle_file_message(file_state.clone(), parsed, out_tx.clone()).await;
+    } else if msg_type == "daemon.upgrade" {
+        upgrader
+            .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone())
+            .await;
+    } else if let Some(reply) = bridge.handle_command(msg_type, &parsed) {
+        let _ = out_tx.send(reply);
+    }
+    InboundDecision::Continue
+}
+
 pub fn build_ws_url(server_url: &str, server_id: &str) -> Result<String, String> {
     let origin = normalize_server_origin(server_url)?;
     let parsed = Url::parse(&origin).map_err(|e| format!("invalid_ws_origin:{e}"))?;
@@ -97,7 +219,6 @@ pub async fn run_ws_loop(
     let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
 
     let mut backoff_ms = INITIAL_BACKOFF_MS;
-    let mut _clock_offset_ms: i64 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -136,7 +257,7 @@ pub async fn run_ws_loop(
                 let mut hb_interval = tokio::time::interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
                 hb_interval.tick().await;
                 let mut last_inbound = Instant::now();
-                let mut server_answered = false;
+                let mut session_auth = SessionAuthState::default();
                 let mut permanent_close: Option<ConnectionExitReason> = None;
 
                 loop {
@@ -157,6 +278,7 @@ pub async fn run_ws_loop(
                             let _ = write_liveness_lease(&cfg);
                             if last_inbound.elapsed() > Duration::from_millis(SILENCE_TIMEOUT_MS) {
                                 eprintln!("imcodes-edge: ws silence timeout, reconnecting");
+                                session_auth = SessionAuthState::default();
                                 break;
                             }
                             let hb = json!({
@@ -165,6 +287,7 @@ pub async fn run_ws_loop(
                                 "sentAt": now_epoch_ms(),
                             });
                             if ws_sink.send(Message::Text(hb.to_string().into())).await.is_err() {
+                                session_auth = SessionAuthState::default();
                                 break;
                             }
                         }
@@ -172,69 +295,26 @@ pub async fn run_ws_loop(
                             match inbound {
                                 Some(Ok(Message::Text(txt))) => {
                                     last_inbound = Instant::now();
-                                    let parsed: Value = match serde_json::from_str(&txt) {
-                                        Ok(v) => v,
-                                        Err(_) => continue,
-                                    };
-                                    let msg_type = match parsed.get("type").and_then(|v| v.as_str()) {
-                                        Some(t) => t,
-                                        None => continue,
-                                    };
-
-                                    if msg_type == "heartbeat_ack" {
-                                        if let Some(abi) = parsed.get("abiProfile").and_then(|v| v.as_str()) {
-                                            if abi != ABI_PROFILE_EDGE {
-                                                eprintln!("imcodes-edge: abi mismatch in heartbeat_ack: {abi}");
-                                                break;
-                                            }
-                                        }
-                                        if let Some(ack_srv) = parsed.get("serverId").and_then(|v| v.as_str()) {
-                                            if ack_srv != cred_snapshot.server_id {
-                                                eprintln!("imcodes-edge: serverId mismatch in heartbeat_ack");
-                                                break;
-                                            }
-                                        }
-                                        if !server_answered {
-                                            server_answered = true;
-                                            backoff_ms = INITIAL_BACKOFF_MS;
-                                        }
-                                        if let (Some(sent_at), Some(server_time)) = (
-                                            parsed.get("sentAt").and_then(|v| v.as_u64()),
-                                            parsed.get("serverTime").and_then(|v| v.as_u64()),
-                                        ) {
-                                            let rtt_mid = (sent_at as i64 + now_epoch_ms() as i64) / 2;
-                                            _clock_offset_ms = (server_time as i64) - rtt_mid;
-                                        }
-                                        if let Some(node_id) = parsed.get("nodeId").and_then(|v| v.as_str()) {
-                                            if is_valid_node_id(node_id) {
-                                                let mut guard = cred_shared.lock().await;
-                                                if guard.node_id.as_deref() != Some(node_id) {
-                                                    guard.node_id = Some(node_id.to_string());
-                                                    let _ = persist_credential_and_identity(&cfg, &guard);
-                                                }
-                                            }
-                                        }
-                                        if let Some(urls_arr) = parsed.get("serverUrls").and_then(|v| v.as_array()) {
-                                            let urls: Vec<String> = urls_arr
-                                                .iter()
-                                                .filter_map(|v| v.as_str().map(String::from))
-                                                .collect();
-                                            let _ = persist_server_endpoints(&cfg, &urls);
-                                        }
-                                        let _ = write_health_lease(&cfg);
-                                        let _ = write_liveness_lease(&cfg);
-                                        upgrader.retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone()).await;
-                                        continue;
+                                    let was_auth = session_auth.authenticated;
+                                    let decision = handle_inbound_text_frame(
+                                        &txt,
+                                        &mut session_auth,
+                                        &cred_shared,
+                                        &cfg,
+                                        &exec_worker,
+                                        &file_state,
+                                        &upgrader,
+                                        &bridge,
+                                        &out_tx,
+                                        &shutdown_tx,
+                                    )
+                                    .await;
+                                    if !was_auth && session_auth.authenticated {
+                                        backoff_ms = INITIAL_BACKOFF_MS;
                                     }
-
-                                    if msg_type == "machine.exec" {
-                                        exec_worker.dispatch(parsed, out_tx.clone()).await;
-                                    } else if msg_type.starts_with("file.") {
-                                        handle_file_message(file_state.clone(), parsed, out_tx.clone()).await;
-                                    } else if msg_type == "daemon.upgrade" {
-                                        upgrader.handle_command(&parsed, out_tx.clone(), shutdown_tx.clone()).await;
-                                    } else if let Some(reply) = bridge.handle_command(msg_type, &parsed) {
-                                        let _ = out_tx.send(reply);
+                                    if decision == InboundDecision::Reconnect {
+                                        let _ = ws_sink.close().await;
+                                        break;
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
@@ -242,6 +322,7 @@ pub async fn run_ws_loop(
                                     let _ = ws_sink.send(Message::Pong(p)).await;
                                 }
                                 Some(Ok(Message::Close(frame))) => {
+                                    session_auth = SessionAuthState::default();
                                     if let Some(cf) = frame {
                                         let code = u16::from(cf.code);
                                         if code == 4002 {
@@ -258,7 +339,10 @@ pub async fn run_ws_loop(
                                     }
                                     break;
                                 }
-                                Some(Err(_)) | None => break,
+                                Some(Err(_)) | None => {
+                                    session_auth = SessionAuthState::default();
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
@@ -327,5 +411,156 @@ mod tests {
         assert_eq!(auth["type"], "auth");
         assert_eq!(auth["abiProfile"], "edge");
         assert!(auth["capabilities"].as_array().unwrap().len() <= MAX_AUTH_CAPABILITIES);
+    }
+
+    #[tokio::test]
+    async fn rejects_all_privileged_messages_until_strict_heartbeat_ack() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_auth_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new("srv_1".into(), "https://im.example.com".into(), cfg.clone()));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+
+        // Pre-auth privileged messages must produce zero side effects
+        for payload in [
+            json!({ "type": "machine.exec", "correlationId": "unauth-1", "shell": "sh", "command": "echo hi" }),
+            json!({ "type": "file.directory_list", "requestId": "req-unauth", "path": dir.to_string_lossy() }),
+            json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
+            json!({ "type": "remote_desktop.prepare", "sessionId": "rd-1" }),
+        ] {
+            let dec = handle_inbound_text_frame(
+                &payload.to_string(),
+                &mut session,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await;
+            assert_eq!(dec, InboundDecision::Continue);
+            assert!(!session.authenticated);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(out_rx.try_recv().is_err());
+
+        // Incomplete / mismatched heartbeat_ack must reject and reconnect
+        for bad_ack in [
+            json!({ "type": "heartbeat_ack", "serverId": "srv_1", "nodeId": "1234567890" }), // missing abiProfile
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "nodeId": "1234567890" }), // missing serverId
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_1" }), // missing nodeId
+            json!({ "type": "heartbeat_ack", "abiProfile": "modern", "serverId": "srv_1", "nodeId": "1234567890" }),
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_other", "nodeId": "1234567890" }),
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_1", "nodeId": "9999999999" }),
+        ] {
+            let dec = handle_inbound_text_frame(
+                &bad_ack.to_string(),
+                &mut session,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await;
+            assert_eq!(dec, InboundDecision::Reconnect);
+            assert!(!session.authenticated);
+        }
+
+        // Valid heartbeat_ack authenticates session and unlocks commands
+        let valid_ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": "edge",
+            "serverId": "srv_1",
+            "nodeId": "1234567890"
+        });
+        let dec = handle_inbound_text_frame(
+            &valid_ack.to_string(),
+            &mut session,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+        )
+        .await;
+        assert_eq!(dec, InboundDecision::Continue);
+        assert!(session.authenticated);
+
+        let dir_req = json!({ "type": "file.directory_list", "requestId": "req-auth", "path": dir.to_string_lossy() });
+        handle_inbound_text_frame(
+            &dir_req.to_string(),
+            &mut session,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+        )
+        .await;
+        let reply = out_rx.recv().await.unwrap();
+        assert_eq!(reply["type"], "file.directory_list_done");
+
+        // Later bad heartbeat_ack revokes authenticated state
+        let revoked_ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": "edge",
+            "serverId": "srv_hijacked",
+            "nodeId": "1234567890"
+        });
+        let dec2 = handle_inbound_text_frame(
+            &revoked_ack.to_string(),
+            &mut session,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+        )
+        .await;
+        assert_eq!(dec2, InboundDecision::Reconnect);
+        assert!(!session.authenticated);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -186,26 +186,316 @@ pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
     true
 }
 
-pub fn validate_canonical_path(raw_path: &str) -> Result<PathBuf, &'static str> {
+pub fn expand_tilde_path(raw_path: &str) -> Result<PathBuf, &'static str> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return Err("invalid_path");
     }
-    let expanded = if raw_path == "~" {
-        home_dir().ok_or("not_found")?
-    } else if let Some(rest) = raw_path.strip_prefix("~/").or_else(|| raw_path.strip_prefix("~\\")) {
-        home_dir().ok_or("not_found")?.join(rest)
+    if raw_path == "~" {
+        home_dir().ok_or("not_found")
+    } else if let Some(rest) = raw_path
+        .strip_prefix("~/")
+        .or_else(|| raw_path.strip_prefix("~\\"))
+    {
+        Ok(home_dir().ok_or("not_found")?.join(rest))
     } else {
-        PathBuf::from(raw_path)
-    };
-    let real = fs::canonicalize(&expanded).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "not_found",
-        std::io::ErrorKind::PermissionDenied => "forbidden_path",
-        _ => "forbidden_path",
+        Ok(PathBuf::from(raw_path))
+    }
+}
+
+fn resolve_open_fd_real_path(file: &fs::File, _fallback_path: &Path) -> Result<PathBuf, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err("forbidden_path");
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+        let path_str = cstr.to_str().map_err(|_| "forbidden_path")?;
+        return fs::canonicalize(PathBuf::from(path_str)).map_err(|_| "forbidden_path");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        return fs::canonicalize(link).map_err(|_| "forbidden_path");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+        fs::canonicalize(_fallback_path).map_err(|_| "forbidden_path")
+    }
+}
+
+/// Opens a regular file using O_NOFOLLOW (Unix) and validates its open OS handle identity and canonical
+/// realpath before returning the same `tokio::fs::File` (preventing path-reopen TOCTOU).
+pub fn open_authorized_regular_file(
+    raw_path: &Path,
+    expected_identity: Option<&SourceIdentity>,
+    require_under: Option<&Path>,
+) -> Result<(tokio::fs::File, PathBuf, SourceIdentity), &'static str> {
+    let path_str = raw_path.to_str().ok_or("invalid_path")?;
+    let expanded = expand_tilde_path(path_str)?;
+
+    #[cfg(not(unix))]
+    {
+        let sym = fs::symlink_metadata(&expanded).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "not_found"
+            } else {
+                "forbidden_path"
+            }
+        })?;
+        if sym.file_type().is_symlink() {
+            return Err("forbidden_path");
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let std_file = opts.open(&expanded).map_err(|e| {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => "not_found",
+            std::io::ErrorKind::PermissionDenied => "forbidden_path",
+            _ => {
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return "forbidden_path";
+                }
+                "download_failed"
+            }
+        }
     })?;
-    if !is_canonical_path_allowed(&real) {
+
+    let meta = std_file.metadata().map_err(|_| "download_failed")?;
+    if !meta.is_file() {
+        return Err("not_regular_file");
+    }
+    if meta.len() > MAX_FILE_SIZE {
+        return Err("file_too_large");
+    }
+    let real_path = resolve_open_fd_real_path(&std_file, &expanded)?;
+    if !is_canonical_path_allowed(&real_path) {
         return Err("forbidden_path");
     }
-    Ok(real)
+    if let Some(root) = require_under {
+        let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+        if !is_same_or_inside(&canon_root, &real_path) {
+            return Err("forbidden");
+        }
+    }
+    let identity = extract_source_identity(&meta);
+    if let Some(exp) = expected_identity {
+        if identity.size != exp.size
+            || identity.mtime_ms != exp.mtime_ms
+            || identity.device != exp.device
+            || identity.inode != exp.inode
+        {
+            return Err("file_changed");
+        }
+    }
+    Ok((tokio::fs::File::from_std(std_file), real_path, identity))
+}
+
+/// Opens a directory with O_NOFOLLOW | O_DIRECTORY and verifies its open OS handle realpath.
+pub fn open_authorized_directory(
+    raw_path: &Path,
+    must_be_under: Option<&Path>,
+) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
+    let path_str = raw_path.to_str().ok_or("invalid_path")?;
+    let expanded = expand_tilde_path(path_str)?;
+
+    #[cfg(not(unix))]
+    {
+        let sym = fs::symlink_metadata(&expanded).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "not_found"
+            } else {
+                "forbidden_path"
+            }
+        })?;
+        if sym.file_type().is_symlink() || !sym.is_dir() {
+            return Err("forbidden_path");
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+
+    let dir_file = opts.open(&expanded).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "not_found",
+        std::io::ErrorKind::PermissionDenied => "forbidden_path",
+        _ => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ENOTDIR) {
+                return "not_directory";
+            }
+            "forbidden_path"
+        }
+    })?;
+
+    let meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
+    if !meta.is_dir() {
+        return Err("not_directory");
+    }
+    let real_path = resolve_open_fd_real_path(&dir_file, &expanded)?;
+    if !is_canonical_path_allowed(&real_path) {
+        return Err("forbidden_path");
+    }
+    if let Some(root) = must_be_under {
+        let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+        if !is_same_or_inside(&canon_root, &real_path) {
+            return Err("forbidden");
+        }
+    }
+    Ok((dir_file, real_path, extract_source_identity(&meta)))
+}
+
+struct AuthorizedStagingDir {
+    dir_handle: fs::File,
+    dir_identity: SourceIdentity,
+    real_dir: PathBuf,
+    part_name: String,
+    part_path: PathBuf,
+}
+
+fn create_staged_file_in_authorized_dir(
+    dest_dir: &Path,
+    safe_name: &str,
+    must_be_under: Option<&Path>,
+) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str> {
+    let (dir_handle, real_dir, dir_identity) = open_authorized_directory(dest_dir, must_be_under)?;
+    let part_name = format!(
+        ".{}.part-{}",
+        safe_name,
+        generate_random_hex_token(6).unwrap_or_else(|_| "0".into())
+    );
+    let part_path = real_dir.join(&part_name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let std_part = opts.open(&part_path).map_err(|_| "create_file")?;
+    let ctx = AuthorizedStagingDir {
+        dir_handle,
+        dir_identity,
+        real_dir,
+        part_name,
+        part_path,
+    };
+    Ok((ctx, tokio::fs::File::from_std(std_part)))
+}
+
+fn commit_staged_file_in_authorized_dir(
+    ctx: &AuthorizedStagingDir,
+    final_name: &str,
+    must_be_under: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
+    // Re-verify open directory handle identity & path policy right before committing
+    let cur_meta = ctx.dir_handle.metadata().map_err(|_| "rename_failed")?;
+    let cur_id = extract_source_identity(&cur_meta);
+    if cur_id.device != ctx.dir_identity.device || cur_id.inode != ctx.dir_identity.inode {
+        return Err("forbidden_path");
+    }
+    let real_dir = resolve_open_fd_real_path(&ctx.dir_handle, &ctx.real_dir)?;
+    if !is_canonical_path_allowed(&real_dir) {
+        return Err("forbidden_path");
+    }
+    if let Some(root) = must_be_under {
+        let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+        if !is_same_or_inside(&canon_root, &real_dir) {
+            return Err("forbidden");
+        }
+    }
+    let final_path = real_dir.join(final_name);
+    if let Ok(existing_sym) = fs::symlink_metadata(&final_path) {
+        if existing_sym.file_type().is_symlink() {
+            return Err("forbidden_path");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let c_src = std::ffi::CString::new(ctx.part_name.as_str()).map_err(|_| "invalid_filename")?;
+        let c_dst = std::ffi::CString::new(final_name).map_err(|_| "invalid_filename")?;
+        let rc = unsafe {
+            libc::renameat(
+                ctx.dir_handle.as_raw_fd(),
+                c_src.as_ptr(),
+                ctx.dir_handle.as_raw_fd(),
+                c_dst.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err("rename_failed");
+        }
+        return Ok(final_path);
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(&ctx.part_path, &final_path).map_err(|_| "rename_failed")?;
+        Ok(final_path)
+    }
+}
+
+fn delete_authorized_file_in_upload_root(
+    entry: &AttachmentEntry,
+    upload_root: &Path,
+) -> Result<(), &'static str> {
+    if entry.source != "upload" {
+        return Err("forbidden");
+    }
+    let canon_root = fs::canonicalize(upload_root).map_err(|_| "forbidden")?;
+    let parent = entry.daemon_path.parent().ok_or("forbidden")?;
+    let file_name = entry
+        .daemon_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("forbidden")?;
+
+    let (dir_handle, real_dir, _) = open_authorized_directory(parent, Some(&canon_root))?;
+    // Verify the target is a regular non-symlink inside canon_root and still matches entry.identity
+    let (file_handle, _real_file, _) = open_authorized_regular_file(
+        &real_dir.join(file_name),
+        entry.identity.as_ref(),
+        Some(&canon_root),
+    )?;
+    drop(file_handle);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let c_name = std::ffi::CString::new(file_name).map_err(|_| "delete_failed")?;
+        let rc = unsafe { libc::unlinkat(dir_handle.as_raw_fd(), c_name.as_ptr(), 0) };
+        if rc != 0 {
+            return Err("delete_failed");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir_handle;
+        fs::remove_file(&real_dir.join(file_name)).map_err(|_| "delete_failed")?;
+    }
+
+    if real_dir.file_name().and_then(|s| s.to_str()) == Some(entry.id.as_str()) {
+        let _ = fs::remove_dir(&real_dir);
+    }
+    Ok(())
 }
 
 pub fn sanitize_upload_filename(raw: &str) -> Result<String, &'static str> {
@@ -336,60 +626,19 @@ async fn handle_path_handle(
         }
     };
 
-    let req_path = PathBuf::from(raw_path);
-    let sym_meta = match fs::symlink_metadata(&req_path) {
-        Ok(m) => m,
-        Err(e) => {
-            let err = if e.kind() == std::io::ErrorKind::NotFound {
-                "not_found"
-            } else {
-                "forbidden_path"
-            };
-            let _ = tx.send(json!({
-                "type": "file.path_handle_error",
-                "requestId": request_id,
-                "error": err
-            }));
-            return;
-        }
-    };
-    if sym_meta.file_type().is_symlink() {
-        let _ = tx.send(json!({
-            "type": "file.path_handle_error",
-            "requestId": request_id,
-            "error": "forbidden_path"
-        }));
-        return;
-    }
-    if !sym_meta.is_file() {
-        let _ = tx.send(json!({
-            "type": "file.path_handle_error",
-            "requestId": request_id,
-            "error": "not_regular_file"
-        }));
-        return;
-    }
-    if sym_meta.len() > MAX_FILE_SIZE {
-        let _ = tx.send(json!({
-            "type": "file.path_handle_error",
-            "requestId": request_id,
-            "error": "file_too_large"
-        }));
-        return;
-    }
-    let real_path = match validate_canonical_path(raw_path) {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = tx.send(json!({
-                "type": "file.path_handle_error",
-                "requestId": request_id,
-                "error": err
-            }));
-            return;
-        }
-    };
+    let (_opened_file, real_path, identity) =
+        match open_authorized_regular_file(Path::new(raw_path), None, None) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = tx.send(json!({
+                    "type": "file.path_handle_error",
+                    "requestId": request_id,
+                    "error": err
+                }));
+                return;
+            }
+        };
 
-    let identity = extract_source_identity(&sym_meta);
     let orig_name = real_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -480,30 +729,33 @@ async fn handle_upload_fetch(
     };
 
     let attachment_id = format!("upl_{}", generate_random_hex_token(12).unwrap_or_else(|_| "0".into()));
-    let dest_path = if let Some(dest_dir) = msg.get("destinationDirectory").and_then(|v| v.as_str()) {
-        match validate_canonical_path(dest_dir) {
-            Ok(dir) => {
-                if !dir.is_dir() {
-                    send_upload_error(tx, upload_id, "not_directory", Some("not_directory"));
-                    return;
-                }
-                dir.join(&safe_name)
-            }
+    let upload_root = state.cfg.upload_root_dir();
+    let custom_dest_dir = msg.get("destinationDirectory").and_then(|v| v.as_str());
+    let (target_dir, must_be_under): (PathBuf, Option<&Path>) = if let Some(dest_dir) = custom_dest_dir {
+        match expand_tilde_path(dest_dir) {
+            Ok(p) => (p, None),
             Err(e) => {
                 send_upload_error(tx, upload_id, e, Some(e));
                 return;
             }
         }
     } else {
-        state.cfg.upload_root_dir().join(&attachment_id).join(&safe_name)
-    };
-
-    if let Some(parent) = dest_path.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+        let staged_dir = upload_root.join(&attachment_id);
+        if let Err(e) = tokio::fs::create_dir_all(&staged_dir).await {
             send_upload_error(tx, upload_id, &format!("mkdir_failed:{e}"), None);
             return;
         }
-    }
+        (staged_dir, Some(upload_root.as_path()))
+    };
+
+    let (staging_ctx, mut file) =
+        match create_staged_file_in_authorized_dir(&target_dir, &safe_name, must_be_under) {
+            Ok(v) => v,
+            Err(e) => {
+                send_upload_error(tx, upload_id, e, Some(e));
+                return;
+            }
+        };
 
     let client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -512,6 +764,7 @@ async fn handle_upload_fetch(
     {
         Ok(c) => c,
         Err(e) => {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             send_upload_error(tx, upload_id, &format!("http_client:{e}"), None);
             return;
         }
@@ -520,23 +773,13 @@ async fn handle_upload_fetch(
     let resp = match client.get(download_url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             send_upload_error(tx, upload_id, &format!("relay_download_{}", r.status().as_u16()), None);
             return;
         }
         Err(e) => {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             send_upload_error(tx, upload_id, &format!("download_failed:{e}"), None);
-            return;
-        }
-    };
-
-    let tmp_path = dest_path.with_file_name(format!(
-        "{}.part",
-        dest_path.file_name().and_then(|s| s.to_str()).unwrap_or("upload")
-    ));
-    let mut file = match tokio::fs::File::create(&tmp_path).await {
-        Ok(f) => f,
-        Err(e) => {
-            send_upload_error(tx, upload_id, &format!("create_file:{e}"), None);
             return;
         }
     };
@@ -547,19 +790,19 @@ async fn handle_upload_fetch(
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
                 send_upload_error(tx, upload_id, &format!("stream_read:{e}"), None);
                 return;
             }
         };
         loaded += chunk.len() as u64;
         if loaded > MAX_FILE_SIZE {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             send_upload_error(tx, upload_id, "file_too_large", Some("file_too_large"));
             return;
         }
         if let Err(e) = file.write_all(&chunk).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             send_upload_error(tx, upload_id, &format!("write_failed:{e}"), None);
             return;
         }
@@ -573,11 +816,15 @@ async fn handle_upload_fetch(
     let _ = file.flush().await;
     drop(file);
 
-    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        send_upload_error(tx, upload_id, &format!("rename_failed:{e}"), None);
-        return;
-    }
+    let dest_path = match commit_staged_file_in_authorized_dir(&staging_ctx, &safe_name, must_be_under) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
+            send_upload_error(tx, upload_id, e, Some(e));
+            return;
+        }
+    };
+    let final_identity = fs::symlink_metadata(&dest_path).ok().map(|m| extract_source_identity(&m));
 
     let now_ms = now_epoch_ms();
     let expires_ms = now_ms + 3_600_000;
@@ -603,7 +850,7 @@ async fn handle_upload_fetch(
         created_at: format_iso8601_utc(now_ms),
         expires_at: Some(format_iso8601_utc(expires_ms)),
         expires_at_ms: Some(expires_ms),
-        identity: None,
+        identity: final_identity,
     };
     let attachment_ref = entry.to_attachment_ref();
     state.attachments.lock().await.insert(attachment_id, entry.clone());
@@ -634,10 +881,10 @@ fn send_upload_error(tx: &mpsc::UnboundedSender<Value>, upload_id: &str, message
     let _ = tx.send(err);
 }
 
-async fn resolve_download_entry(
+async fn resolve_and_open_download(
     state: &FileTransferState,
     attachment_id: &str,
-) -> Result<AttachmentEntry, &'static str> {
+) -> Result<(AttachmentEntry, tokio::fs::File, SourceIdentity), &'static str> {
     let entry = state
         .attachments
         .lock()
@@ -651,25 +898,9 @@ async fn resolve_download_entry(
             return Err("expired");
         }
     }
-    let sym = fs::symlink_metadata(&entry.daemon_path).map_err(|_| "not_found")?;
-    if sym.file_type().is_symlink() || !sym.is_file() {
-        return Err("download_failed");
-    }
-    if let Some(ref expected) = entry.identity {
-        let current = extract_source_identity(&sym);
-        if current.size != expected.size
-            || current.mtime_ms != expected.mtime_ms
-            || current.device != expected.device
-            || current.inode != expected.inode
-        {
-            return Err("file_changed");
-        }
-    }
-    let canonical = fs::canonicalize(&entry.daemon_path).map_err(|_| "not_found")?;
-    if !is_canonical_path_allowed(&canonical) {
-        return Err("forbidden_path");
-    }
-    Ok(entry)
+    let (file, _real, identity) =
+        open_authorized_regular_file(&entry.daemon_path, entry.identity.as_ref(), None)?;
+    Ok((entry, file, identity))
 }
 
 async fn handle_download_inline(
@@ -682,8 +913,8 @@ async fn handle_download_inline(
         _ => return,
     };
     let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
-    let entry = match resolve_download_entry(state, attachment_id).await {
-        Ok(e) => e,
+    let (entry, mut file, identity) = match resolve_and_open_download(state, attachment_id).await {
+        Ok(v) => v,
         Err(msg_err) => {
             let _ = tx.send(json!({
                 "type": "file.download_error",
@@ -693,18 +924,7 @@ async fn handle_download_inline(
             return;
         }
     };
-    let meta = match tokio::fs::metadata(&entry.daemon_path).await {
-        Ok(m) => m,
-        Err(_) => {
-            let _ = tx.send(json!({
-                "type": "file.download_error",
-                "downloadId": download_id,
-                "message": "not_found"
-            }));
-            return;
-        }
-    };
-    if meta.len() > DOWNLOAD_INLINE_MAX_BYTES {
+    if identity.size > DOWNLOAD_INLINE_MAX_BYTES {
         let _ = tx.send(json!({
             "type": "file.download_error",
             "downloadId": download_id,
@@ -712,17 +932,15 @@ async fn handle_download_inline(
         }));
         return;
     }
-    let bytes = match tokio::fs::read(&entry.daemon_path).await {
-        Ok(b) => b,
-        Err(_) => {
-            let _ = tx.send(json!({
-                "type": "file.download_error",
-                "downloadId": download_id,
-                "message": "download_failed"
-            }));
-            return;
-        }
-    };
+    let mut bytes = Vec::with_capacity(identity.size as usize);
+    if tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await.is_err() {
+        let _ = tx.send(json!({
+            "type": "file.download_error",
+            "downloadId": download_id,
+            "message": "download_failed"
+        }));
+        return;
+    }
     let _ = tx.send(json!({
         "type": "file.download_done",
         "downloadId": download_id,
@@ -763,8 +981,8 @@ async fn handle_download_stream(
         return;
     }
     let offset = msg.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-    let entry = match resolve_download_entry(state, attachment_id).await {
-        Ok(e) => e,
+    let (entry, mut file, identity) = match resolve_and_open_download(state, attachment_id).await {
+        Ok(v) => v,
         Err(msg_err) => {
             let _ = tx.send(json!({
                 "type": "file.download_error",
@@ -774,18 +992,7 @@ async fn handle_download_stream(
             return;
         }
     };
-    let meta = match tokio::fs::metadata(&entry.daemon_path).await {
-        Ok(m) => m,
-        Err(_) => {
-            let _ = tx.send(json!({
-                "type": "file.download_error",
-                "downloadId": download_id,
-                "message": "not_found"
-            }));
-            return;
-        }
-    };
-    let size = meta.len();
+    let size = identity.size;
     if let Some(max_bytes) = msg.get("maxBytes").and_then(|v| v.as_u64()) {
         if size > max_bytes {
             let _ = tx.send(json!({
@@ -806,7 +1013,23 @@ async fn handle_download_stream(
     }
 
     if size <= DOWNLOAD_INLINE_MAX_BYTES && offset == 0 {
-        handle_download_inline(state, msg, tx).await;
+        let mut bytes = Vec::with_capacity(size as usize);
+        if tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await.is_err() {
+            let _ = tx.send(json!({
+                "type": "file.download_error",
+                "downloadId": download_id,
+                "message": "download_failed"
+            }));
+            return;
+        }
+        let _ = tx.send(json!({
+            "type": "file.download_done",
+            "downloadId": download_id,
+            "content": B64.encode(&bytes),
+            "mime": entry.mime,
+            "filename": entry.original_name,
+            "size": bytes.len(),
+        }));
         return;
     }
 
@@ -823,17 +1046,6 @@ async fn handle_download_stream(
     let _ = tx.send(ready);
 
     use tokio::io::AsyncSeekExt;
-    let mut file = match tokio::fs::File::open(&entry.daemon_path).await {
-        Ok(f) => f,
-        Err(_) => {
-            let _ = tx.send(json!({
-                "type": "file.download_error",
-                "downloadId": download_id,
-                "message": "download_failed"
-            }));
-            return;
-        }
-    };
     if offset > 0 && file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
         let _ = tx.send(json!({
             "type": "file.download_error",
@@ -964,31 +1176,13 @@ async fn handle_delete_attachment(
             return;
         }
     };
-    if entry.source != "upload" {
+    if let Err(err) = delete_authorized_file_in_upload_root(&entry, &state.cfg.upload_root_dir()) {
         let _ = tx.send(json!({
             "type": "file.delete_attachment_error",
             "requestId": request_id,
-            "error": "forbidden"
+            "error": err
         }));
         return;
-    }
-    let upload_root = fs::canonicalize(state.cfg.upload_root_dir())
-        .unwrap_or_else(|_| state.cfg.upload_root_dir());
-    let resolved = fs::canonicalize(&entry.daemon_path).unwrap_or_else(|_| entry.daemon_path.clone());
-    if !is_same_or_inside(&upload_root, &resolved) {
-        let _ = tx.send(json!({
-            "type": "file.delete_attachment_error",
-            "requestId": request_id,
-            "error": "forbidden"
-        }));
-        return;
-    }
-
-    let _ = tokio::fs::remove_file(&entry.daemon_path).await;
-    if let Some(parent) = entry.daemon_path.parent() {
-        if parent.file_name().and_then(|s| s.to_str()) == Some(attachment_id) {
-            let _ = tokio::fs::remove_dir_all(parent).await;
-        }
     }
     state.attachments.lock().await.remove(attachment_id);
     let _ = tx.send(json!({
@@ -1085,8 +1279,8 @@ async fn handle_directory_list(
         }
     };
 
-    let real_path = match validate_canonical_path(&candidate_path.to_string_lossy()) {
-        Ok(p) => p,
+    let (dir_fd, real_path, dir_identity) = match open_authorized_directory(&candidate_path, None) {
+        Ok(v) => v,
         Err(e) => {
             let code = if cfg!(target_os = "macos") && is_sentinel && e == "forbidden_path" {
                 "macos_full_disk_access_required"
@@ -1101,15 +1295,6 @@ async fn handle_directory_list(
             return;
         }
     };
-    if !real_path.is_dir() {
-        let _ = tx.send(json!({
-            "type": "file.directory_list_error",
-            "requestId": request_id,
-            "error": "not_directory"
-        }));
-        return;
-    }
-
     let read_dir = match fs::read_dir(&real_path) {
         Ok(r) => r,
         Err(e) => {
@@ -1131,6 +1316,19 @@ async fn handle_directory_list(
             return;
         }
     };
+    // Verify directory handle was not swapped across read_dir open
+    if let Ok(after_meta) = fs::symlink_metadata(&real_path) {
+        let after_id = extract_source_identity(&after_meta);
+        if after_id.device != dir_identity.device || after_id.inode != dir_identity.inode {
+            let _ = tx.send(json!({
+                "type": "file.directory_list_error",
+                "requestId": request_id,
+                "error": "forbidden_path"
+            }));
+            return;
+        }
+    }
+    drop(dir_fd);
 
     let query = msg.get("query").and_then(|v| v.as_object());
     let filter_text = query
@@ -1574,52 +1772,66 @@ async fn execute_machine_direct_receive(
         "dir_{}",
         generate_random_hex_token(12).map_err(|_| "transfer_failed")?
     );
-    let dest_path = state.cfg.upload_root_dir().join(&attachment_id).join(&safe_name);
-    if let Some(parent) = dest_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|_| "transfer_failed")?;
-    }
-    let mut out_file = tokio::fs::File::create(&dest_path)
+    let upload_root = state.cfg.upload_root_dir();
+    let staged_dir = upload_root.join(&attachment_id);
+    tokio::fs::create_dir_all(&staged_dir)
         .await
         .map_err(|_| "transfer_failed")?;
+    let (staging_ctx, mut out_file) =
+        create_staged_file_in_authorized_dir(&staged_dir, &safe_name, Some(&upload_root))?;
 
     let mut counter: u64 = 0;
     let mut total: u64 = 0;
     loop {
         let mut len_buf = [0u8; 4];
         if stream.read_exact(&mut len_buf).await.is_err() {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             return Err("transfer_failed");
         }
         let frame_len = u32::from_be_bytes(len_buf) as usize;
         if frame_len < 17 || frame_len > 256 * 1024 {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             return Err("transfer_failed");
         }
         let mut cipher = vec![0u8; frame_len];
         if stream.read_exact(&mut cipher).await.is_err() {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             return Err("transfer_failed");
         }
         let plain = decrypt_machine_direct_frame(&key, request_id, counter, &cipher)?;
         counter += 1;
         if plain.is_empty() {
+            let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
             return Err("transfer_failed");
         }
         match plain[0] {
             MACHINE_DIRECT_FRAME_DATA => {
                 total += (plain.len() - 1) as u64;
                 if total > MAX_FILE_SIZE {
+                    let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
                     return Err("file_too_large");
                 }
-                out_file
-                    .write_all(&plain[1..])
-                    .await
-                    .map_err(|_| "transfer_failed")?;
+                if out_file.write_all(&plain[1..]).await.is_err() {
+                    let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
+                    return Err("transfer_failed");
+                }
             }
             MACHINE_DIRECT_FRAME_FINISH => break,
-            _ => return Err("transfer_failed"),
+            _ => {
+                let _ = tokio::fs::remove_file(&staging_ctx.part_path).await;
+                return Err("transfer_failed");
+            }
         }
     }
     let _ = out_file.flush().await;
+    drop(out_file);
+    let dest_path = commit_staged_file_in_authorized_dir(&staging_ctx, &safe_name, Some(&upload_root))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&staging_ctx.part_path);
+        })?;
+    let final_identity = fs::symlink_metadata(&dest_path)
+        .ok()
+        .map(|m| extract_source_identity(&m));
     let now_ms = now_epoch_ms();
     let entry = AttachmentEntry {
         id: attachment_id.clone(),
@@ -1632,7 +1844,7 @@ async fn execute_machine_direct_receive(
         created_at: format_iso8601_utc(now_ms),
         expires_at: Some(format_iso8601_utc(now_ms + 3_600_000)),
         expires_at_ms: Some(now_ms + 3_600_000),
-        identity: None,
+        identity: final_identity,
     };
     let ref_val = entry.to_attachment_ref();
     state.attachments.lock().await.insert(attachment_id, entry);
@@ -1666,7 +1878,7 @@ async fn handle_machine_direct_fetch(
     let candidates = msg.get("candidates").and_then(|v| v.as_array());
 
     let res: Result<u64, &'static str> = async {
-        let entry = resolve_download_entry(state, attachment_id).await?;
+        let (_entry, mut file, identity) = resolve_and_open_download(state, attachment_id).await?;
         let candidates = candidates.ok_or("transfer_failed")?;
         let mut stream_opt = None;
         for cand in candidates {
@@ -1748,13 +1960,10 @@ async fn handle_machine_direct_fetch(
             .map_err(|_| "transfer_failed")?;
 
         let key = derive_machine_direct_key(capability, target_nonce, source_nonce, &request_id)?;
-        let meta = tokio::fs::metadata(&entry.daemon_path)
-            .await
-            .map_err(|_| "not_found")?;
         let start_msg = serde_json::to_vec(&json!({
             "type": "fetch_start",
             "requestId": request_id,
-            "size": meta.len(),
+            "size": identity.size,
             "offset": resume_offset,
         }))
         .map_err(|_| "transfer_failed")?;
@@ -1770,9 +1979,6 @@ async fn handle_machine_direct_fetch(
             .map_err(|_| "transfer_failed")?;
 
         use tokio::io::AsyncSeekExt;
-        let mut file = tokio::fs::File::open(&entry.daemon_path)
-            .await
-            .map_err(|_| "not_found")?;
         if resume_offset > 0 {
             file.seek(std::io::SeekFrom::Start(resume_offset))
                 .await
@@ -1801,7 +2007,7 @@ async fn handle_machine_direct_fetch(
             .await
             .map_err(|_| "transfer_failed")?;
         let _ = stream.flush().await;
-        Ok(meta.len())
+        Ok(identity.size)
     }
     .await;
 
@@ -1966,6 +2172,95 @@ mod tests {
             .await;
             let sym_err = rx.recv().await.unwrap();
             assert_eq!(sym_err["type"], "file.path_handle_error");
+
+            // TOCTOU counterexample 1: replace registered file with symlink before download -> must fail closed
+            let victim = dir.join("secret-victim.txt");
+            fs::write(&victim, b"TOP_SECRET_DATA").unwrap();
+            let swap_file = dir.join("swapped.txt");
+            fs::write(&swap_file, b"benign").unwrap();
+            handle_path_handle(
+                &state,
+                &json!({
+                    "type": "file.path_handle",
+                    "requestId": "req-swap",
+                    "path": swap_file.to_string_lossy(),
+                }),
+                &tx,
+            )
+            .await;
+            let ph_swap = rx.recv().await.unwrap();
+            let swap_att = ph_swap["attachment"]["id"].as_str().unwrap().to_string();
+            fs::remove_file(&swap_file).unwrap();
+            std::os::unix::fs::symlink(&victim, &swap_file).unwrap();
+            handle_download_inline(
+                &state,
+                &json!({
+                    "type": "file.download",
+                    "downloadId": "dl-swap",
+                    "attachmentId": swap_att,
+                }),
+                &tx,
+            )
+            .await;
+            let dl_swap_err = rx.recv().await.unwrap();
+            assert_eq!(dl_swap_err["type"], "file.download_error");
+
+            // TOCTOU counterexample 2: symlinked directory refused at open(O_DIRECTORY | O_NOFOLLOW)
+            let sym_dir = dir.join("sym-dir");
+            let real_sub = dir.join("real-sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            std::os::unix::fs::symlink(&real_sub, &sym_dir).unwrap();
+            handle_directory_list(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-symdir",
+                    "path": sym_dir.to_string_lossy(),
+                }),
+                &tx,
+            )
+            .await;
+            let symdir_err = rx.recv().await.unwrap();
+            assert_eq!(symdir_err["type"], "file.directory_list_error");
+
+            // TOCTOU counterexample 3: uploaded attachment replaced by symlink pointing to external file -> delete fails closed, victim preserved
+            let upl_id = "upl_swap_del";
+            let upl_dir = state.cfg.upload_root_dir().join(upl_id);
+            fs::create_dir_all(&upl_dir).unwrap();
+            let sym_upload = upl_dir.join("payload.txt");
+            std::os::unix::fs::symlink(&victim, &sym_upload).unwrap();
+            state.attachments.lock().await.insert(
+                upl_id.to_string(),
+                AttachmentEntry {
+                    id: upl_id.to_string(),
+                    source: "upload".to_string(),
+                    server_id: state.server_id.clone(),
+                    daemon_path: sym_upload,
+                    original_name: "payload.txt".to_string(),
+                    mime: "text/plain".to_string(),
+                    size: 15,
+                    created_at: format_iso8601_utc(now_epoch_ms()),
+                    expires_at: None,
+                    expires_at_ms: None,
+                    identity: None,
+                },
+            );
+            handle_delete_attachment(
+                &state,
+                &json!({
+                    "type": "file.delete_attachment",
+                    "requestId": "del-sym",
+                    "attachmentId": upl_id,
+                }),
+                &tx,
+            )
+            .await;
+            let del_err = rx.recv().await.unwrap();
+            assert_eq!(del_err["type"], "file.delete_attachment_error");
+            assert_eq!(fs::read(&victim).unwrap(), b"TOP_SECRET_DATA");
+
+            // TOCTOU counterexample 4: staging into symlinked destination directory refused
+            assert!(create_staged_file_in_authorized_dir(&sym_dir, "out.txt", None).is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);
