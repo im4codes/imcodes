@@ -28478,7 +28478,8 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .pc-app-update-banner,
 :is(html.native-ios-mac, html.native-mac-desktop) .qp::before,
 :is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay,
-:is(html.native-ios-mac, html.native-mac-desktop) .controlled-nodes-mobile-menu-panel.is-desktop {
+:is(html.native-ios-mac, html.native-mac-desktop) .controlled-nodes-mobile-menu-panel.is-desktop,
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -29447,6 +29448,118 @@ html.native-ios-mac .global-task-mode-entry-btn {
 }
 
 /* Global Task Mode full-screen pure view */
+.pinch-task-mode-hint {
+  position: fixed;
+  top: calc(var(--sat, 0px) + 56px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4000;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.45);
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pinch-task-mode-hint-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.pinch-task-mode-hint-finger {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+}
+
+.pinch-task-mode-hint-finger--left {
+  left: 2px;
+  animation: pinch-hint-finger-left 1.6s ease-in-out infinite;
+}
+
+.pinch-task-mode-hint-finger--right {
+  right: 2px;
+  animation: pinch-hint-finger-right 1.6s ease-in-out infinite;
+}
+
+.pinch-task-mode-hint-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pinch-task-mode-hint-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+@keyframes pinch-hint-finger-left {
+  0%, 15% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.75;
+  }
+  55%, 75% {
+    transform: translate(6px, 0) scale(0.92);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.75;
+  }
+}
+
+@keyframes pinch-hint-finger-right {
+  0%, 15% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.75;
+  }
+  55%, 75% {
+    transform: translate(-6px, 0) scale(0.92);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.75;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinch-task-mode-hint-finger--left,
+  .pinch-task-mode-hint-finger--right {
+    animation: none;
+  }
+}
+
 .global-task-mode-overlay {
   position: fixed;
   inset: 0;

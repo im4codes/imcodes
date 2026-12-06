@@ -6246,6 +6246,7 @@
   "taskMode": {
     "title": "任务模式",
     "workspace_tab": "工作区",
+    "pinch_hint": "双指捏合打开任务模式",
     "status_filter_label": "任务状态筛选",
     "filter_all": "全部",
     "filter_attention": "需处理",

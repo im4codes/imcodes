@@ -6246,6 +6246,7 @@
   "taskMode": {
     "title": "Modo Tareas",
     "workspace_tab": "Espacio de trabajo",
+    "pinch_hint": "Pellizca hacia adentro para Modo de Tareas",
     "status_filter_label": "Filtro de estado",
     "filter_all": "Todas",
     "filter_attention": "Atención",

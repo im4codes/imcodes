@@ -471,6 +471,12 @@ import { isNative, getServerUrl, clearServerUrl } from './native.js';
 import { recordPerfRender } from './perf-render-debug.js';
 import { isExpandedMobileViewport, isMobileDevice, subscribeDeviceLayoutChange } from './mobile-device.js';
 import {
+  isPinchTouchSupported,
+  markPinchTaskModeHintUsed,
+  readPinchTaskModeHintUsed,
+  useTaskModePinchGesture,
+} from './task-mode-pinch-gesture.js';
+import {
   getAuthKey,
   clearAuthKey,
   getAuthKeyId,
@@ -1651,6 +1657,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     syncTaskModeOpenPersistence(showTaskMode);
   }, [showTaskMode]);
+  const [pinchTouchSupported, setPinchTouchSupported] = useState(() => isPinchTouchSupported());
+  useEffect(() => subscribeDeviceLayoutChange(() => {
+    setPinchTouchSupported(isPinchTouchSupported());
+  }), []);
+  const [pinchHintUsed, setPinchHintUsed] = useState(() => readPinchTaskModeHintUsed());
+  const markPinchHintUsed = useCallback(() => {
+    markPinchTaskModeHintUsed();
+    setPinchHintUsed(true);
+  }, []);
   const [globalTaskSnapshot, setGlobalTaskSnapshot] = useState<{
     activeTasks: GlobalTaskSummaryRow[];
     brains: GlobalTaskBrainSummary[];
@@ -13603,6 +13618,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => clearTimeout(timer);
   }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, selectedServerId, subSessions, visibleMainSessions]);
 
+  const hasRunningTask = useMemo(() => (
+    activeGlobalTasks.length > 0
+    || visibleMainSessions.some((session) => isWorkingSessionState(session.state))
+    || subSessions.some((session) => isWorkingSessionState(session.state))
+  ), [activeGlobalTasks, subSessions, visibleMainSessions]);
+  const hasBlockingTaskModePinchOverlay = showTaskMode
+    ? (
+      pendingQuestions.length > 0
+      || previewFileRequest !== null
+      || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
+      || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
+    )
+    : hasBlockingComposerOverlay;
+  useTaskModePinchGesture({
+    enabled: Boolean(auth) && !hasBlockingTaskModePinchOverlay,
+    showTaskMode,
+    onToggleTaskMode: () => setShowTaskMode((prev) => !prev),
+    onPinchUsed: markPinchHintUsed,
+  });
+
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
     .filter((session) => session.executionCloneKind !== EXECUTION_CLONE_KIND && typeof session.parentRunId !== 'string')
     .map((session) => ({
@@ -16113,6 +16148,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onOpenControlledNodes={openControlledNodesWithOptions}
           />
         </div>
+      )}
+
+      {Boolean(auth)
+        && hasRunningTask
+        && !showTaskMode
+        && pinchTouchSupported
+        && !pinchHintUsed
+        && !hasBlockingComposerOverlay && (
+        <button
+          type="button"
+          class="pinch-task-mode-hint"
+          data-testid="pinch-task-mode-hint"
+          onClick={markPinchHintUsed}
+          aria-label={trans('taskMode.pinch_hint')}
+        >
+          <span class="pinch-task-mode-hint-icon" aria-hidden="true">
+            <span class="pinch-task-mode-hint-finger pinch-task-mode-hint-finger--left" />
+            <span class="pinch-task-mode-hint-finger pinch-task-mode-hint-finger--right" />
+          </span>
+          <span class="pinch-task-mode-hint-text">{trans('taskMode.pinch_hint')}</span>
+          <span class="pinch-task-mode-hint-dismiss" aria-hidden="true">×</span>
+        </button>
       )}
 
       {showTaskMode && (

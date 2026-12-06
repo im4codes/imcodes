@@ -20646,4 +20646,85 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
     vi.unstubAllGlobals();
   }, 20000);
+
+  it('shows pinch onboarding hint while tasks are running on touch devices, toggles Task Mode on two-finger pinch, and hides hint permanently after use', async () => {
+    (window as { ontouchstart?: unknown }).ontouchstart = null;
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { PINCH_TASK_MODE_HINT_USED_KEY } = await import('../src/task-mode-pinch-gesture.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    // Before any task is running, onboarding hint is not shown
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+    expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
+
+    // Once a task/session is running, hint appears automatically on touch viewports
+    const ws = await getActiveWsClient();
+    await act(async () => {
+      ws.emit({
+        type: 'session_list',
+        sessions: [{
+          name: 'deck_alpha_brain',
+          project: 'Alpha',
+          role: 'brain',
+          agentType: 'codex-sdk',
+          runtimeType: 'process',
+          state: 'running',
+        }],
+      });
+    });
+
+    const hintEl = await screen.findByTestId('pinch-task-mode-hint');
+    expect(hintEl).toBeTruthy();
+
+    // Two-finger pinch-in opens Task Mode and permanently marks hint used
+    const dispatchTwoFingerPinch = async (target: Element) => {
+      await act(async () => {
+        const startEv = new Event('touchstart', { bubbles: true, cancelable: true });
+        Object.defineProperty(startEv, 'touches', {
+          configurable: true,
+          value: [
+            { clientX: 60, clientY: 220, target },
+            { clientX: 260, clientY: 220, target },
+          ],
+        });
+        target.dispatchEvent(startEv);
+
+        const moveEv = new Event('touchmove', { bubbles: true, cancelable: true });
+        Object.defineProperty(moveEv, 'touches', {
+          configurable: true,
+          value: [
+            { clientX: 130, clientY: 220, target },
+            { clientX: 190, clientY: 220, target },
+          ],
+        });
+        target.dispatchEvent(moveEv);
+
+        const endEv = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(endEv, 'touches', { configurable: true, value: [] });
+        target.dispatchEvent(endEv);
+      });
+    };
+
+    await dispatchTwoFingerPinch(view.container.firstElementChild ?? view.container);
+    const taskModeOverlay = await screen.findByTestId('global-task-mode-overlay');
+    expect(taskModeOverlay).toBeTruthy();
+    expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
+    await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
+
+    // Another two-finger pinch-in inside Task Mode returns to Workspace, and hint stays gone permanently
+    await dispatchTwoFingerPinch(taskModeOverlay);
+    await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
+
+    view.unmount();
+    globalTaskModeStore.clearSessionState();
+    delete (window as { ontouchstart?: unknown }).ontouchstart;
+    localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
+  }, 20000);
 });

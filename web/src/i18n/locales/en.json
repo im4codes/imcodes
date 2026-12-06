@@ -6246,6 +6246,7 @@
   "taskMode": {
     "title": "Task Mode",
     "workspace_tab": "Workspace",
+    "pinch_hint": "Pinch in for Task Mode",
     "status_filter_label": "Task status filter",
     "filter_all": "All",
     "filter_attention": "Attention",

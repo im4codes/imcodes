@@ -6246,6 +6246,7 @@
   "taskMode": {
     "title": "タスクモード",
     "workspace_tab": "ワークスペース",
+    "pinch_hint": "2本指ピンチでタスクモードを開く",
     "status_filter_label": "タスク状態フィルター",
     "filter_all": "すべて",
     "filter_attention": "要対応",

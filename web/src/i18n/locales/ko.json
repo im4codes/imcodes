@@ -6246,6 +6246,7 @@
   "taskMode": {
     "title": "작업 모드",
     "workspace_tab": "작업 공간",
+    "pinch_hint": "두 손가락으로 오므려 작업 모드 열기",
     "status_filter_label": "작업 상태 필터",
     "filter_all": "전체",
     "filter_attention": "확인 필요",

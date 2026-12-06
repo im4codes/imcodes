@@ -6246,6 +6246,7 @@
   "taskMode": {
     "title": "Режим задач",
     "workspace_tab": "Рабочая область",
+    "pinch_hint": "Сведите два пальца для режима задач",
     "status_filter_label": "Фильтр статуса задач",
     "filter_all": "Все",
     "filter_attention": "Внимание",
