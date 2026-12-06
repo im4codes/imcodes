@@ -688,21 +688,40 @@ function escapeUnescapedPipes(value: string): string {
   return out;
 }
 
+function isSingleLineSinglePipeToken(value: string): boolean {
+  if (!value || value.includes('\n') || value.includes('\r')) return false;
+  const firstPipe = value.indexOf('|');
+  return firstPipe !== -1 && value.indexOf('|', firstPipe + 1) === -1;
+}
+
+function protectCitationPipesInTableLine(line: string): string {
+  if (!line.includes('[CloudDoc:') && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX)) {
+    return line;
+  }
+  let out = '';
+  for (const quoteSeg of splitTextByCloudDocQuoteTags(line)) {
+    if (quoteSeg.type === 'cloud_doc') {
+      out += isSingleLineSinglePipeToken(quoteSeg.value)
+        ? escapeUnescapedPipes(quoteSeg.value)
+        : quoteSeg.value;
+      continue;
+    }
+    for (const rdSeg of splitTextByRemoteDesktopCitations(quoteSeg.value)) {
+      out += rdSeg.type === 'remote_desktop' && isSingleLineSinglePipeToken(rdSeg.value)
+        ? escapeUnescapedPipes(rdSeg.value)
+        : rdSeg.value;
+    }
+  }
+  return out;
+}
+
 function protectCitationPipesInTableText(text: string): string {
   if (!text.includes('[CloudDoc:') && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)) {
     return text;
   }
-  let out = '';
-  for (const quoteSeg of splitTextByCloudDocQuoteTags(text)) {
-    if (quoteSeg.type === 'cloud_doc') {
-      out += escapeUnescapedPipes(quoteSeg.value);
-      continue;
-    }
-    for (const rdSeg of splitTextByRemoteDesktopCitations(quoteSeg.value)) {
-      out += rdSeg.type === 'remote_desktop' ? escapeUnescapedPipes(rdSeg.value) : rdSeg.value;
-    }
-  }
-  return out;
+  return text.includes('\n')
+    ? text.split('\n').map(protectCitationPipesInTableLine).join('\n')
+    : protectCitationPipesInTableLine(text);
 }
 
 const chatMarkdownLexer = new Marked({

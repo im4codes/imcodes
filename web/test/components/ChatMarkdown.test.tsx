@@ -988,15 +988,42 @@ describe('streaming render mode', () => {
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(3, '4366907562');
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(4, 'node_nobody');
 
-    // Invalid double-pipe tag must NOT be escaped across pipes
+    // Invalid double-pipe tags (both RemoteDesktop and CloudDoc) must NOT be escaped across pipes
     const invalidDoublePipe = [
+      '| 目标 | 状态 | 备注 |',
+      '| --- | --- | --- |',
+      '| [RemoteDesktop: a | b | id=1] | ok | tail |',
+      '| [CloudDoc: doc | id=cdoc_1|extra] | ok | tail2 |',
+      '| [CloudDoc: a | b | id=cdoc_2] | ok | tail3 |',
+    ].join('\n');
+    const invalidRendered = render(
+      <ChatMarkdown
+        text={invalidDoublePipe}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onCloudDocClick={onCloudDocClick}
+      />,
+    );
+    expect(invalidRendered.container.querySelectorAll('.chat-remote-desktop-chip')).toHaveLength(0);
+    expect(invalidRendered.container.querySelectorAll('.chat-cloud-doc-chip')).toHaveLength(0);
+    const invalidRows = Array.from(invalidRendered.container.querySelectorAll('tbody tr'));
+    expect(invalidRows).toHaveLength(3);
+    expect(Array.from(invalidRows[0]!.querySelectorAll('td')).map((td) => td.textContent)).toEqual(['[RemoteDesktop: a', 'b', 'id=1]']);
+    expect(Array.from(invalidRows[1]!.querySelectorAll('td')).map((td) => td.textContent)).toEqual(['[CloudDoc: doc', 'id=cdoc_1', 'extra]']);
+    expect(Array.from(invalidRows[2]!.querySelectorAll('td')).map((td) => td.textContent)).toEqual(['[CloudDoc: a', 'b', 'id=cdoc_2]']);
+
+    // Multiline split across table rows must never be protected across line boundaries
+    const crossLineInvalid = [
       '| 目标 | 状态 |',
       '| --- | --- |',
-      '| [RemoteDesktop: a | b | id=1] | ok |',
+      '| [CloudDoc: | row1 |',
+      '| doc.md | id=cdoc_ml] |',
     ].join('\n');
-    const invalidRendered = render(<ChatMarkdown text={invalidDoublePipe} onRemoteDesktopClick={onRemoteDesktopClick} />);
-    expect(invalidRendered.container.querySelectorAll('.chat-remote-desktop-chip')).toHaveLength(0);
-    expect(invalidRendered.container.querySelectorAll('tbody td')[1]!.textContent).toBe('b');
+    const crossLineRendered = render(<ChatMarkdown text={crossLineInvalid} onCloudDocClick={onCloudDocClick} />);
+    expect(crossLineRendered.container.querySelectorAll('.chat-cloud-doc-chip')).toHaveLength(0);
+    const crossLineRows = Array.from(crossLineRendered.container.querySelectorAll('tbody tr'));
+    expect(crossLineRows).toHaveLength(2);
+    expect(crossLineRows[0]!.querySelectorAll('td')[0]!.textContent).toBe('[CloudDoc:');
+    expect(crossLineRows[1]!.querySelectorAll('td')[0]!.textContent).toBe('doc.md');
   });
 
   it('does not parse single-tilde ranges as strikethrough while preserving double-tilde <del> in finalized and streaming text', () => {
