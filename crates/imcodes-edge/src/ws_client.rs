@@ -53,6 +53,23 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type.starts_with("port_forward.")
 }
 
+async fn revoke_authority_for_bad_ack(
+    reason: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    exec_worker: &MachineExecWorker,
+    pf_manager: &PortForwardManager,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+) -> InboundDecision {
+    eprintln!("imcodes-edge: {reason}");
+    let _ = auth_tx.send(false);
+    *session = SessionAuthState::default();
+    exec_worker.cancel_all().await;
+    pf_manager.close_all("auth_revoked").await;
+    bridge.on_auth_revoked();
+    InboundDecision::Reconnect
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_inbound_text_frame(
     txt: &str,
@@ -85,46 +102,66 @@ pub async fn handle_inbound_text_frame(
         let ack_node = parsed.get("nodeId").and_then(|v| v.as_str());
 
         if abi != Some(ABI_PROFILE_EDGE) {
-            eprintln!("imcodes-edge: heartbeat_ack missing or mismatched abiProfile");
-            let _ = auth_tx.send(false);
-            *session = SessionAuthState::default();
-            exec_worker.cancel_all().await;
-            pf_manager.close_all("auth_revoked").await;
-            bridge.on_auth_revoked();
-            return InboundDecision::Reconnect;
+            return revoke_authority_for_bad_ack(
+                "heartbeat_ack missing or mismatched abiProfile",
+                session,
+                auth_tx,
+                exec_worker,
+                pf_manager,
+                bridge,
+            )
+            .await;
         }
-        if ack_srv != Some(cred_snapshot.server_id.as_str()) {
-            eprintln!("imcodes-edge: heartbeat_ack missing or mismatched serverId");
-            let _ = auth_tx.send(false);
-            *session = SessionAuthState::default();
-            exec_worker.cancel_all().await;
-            pf_manager.close_all("auth_revoked").await;
-            bridge.on_auth_revoked();
-            return InboundDecision::Reconnect;
+        if ack_srv != Some(cred_snapshot.server_id.as_str())
+            || session
+                .confirmed_server_id
+                .as_deref()
+                .is_some_and(|prev| prev != cred_snapshot.server_id)
+        {
+            return revoke_authority_for_bad_ack(
+                "heartbeat_ack missing or mismatched serverId",
+                session,
+                auth_tx,
+                exec_worker,
+                pf_manager,
+                bridge,
+            )
+            .await;
         }
         let valid_node = match ack_node {
             Some(nid) if is_valid_node_id(nid) => nid,
             _ => {
-                eprintln!("imcodes-edge: heartbeat_ack missing or invalid nodeId");
-                let _ = auth_tx.send(false);
-                *session = SessionAuthState::default();
-                exec_worker.cancel_all().await;
-                pf_manager.close_all("auth_revoked").await;
-                bridge.on_disconnected();
-                return InboundDecision::Reconnect;
+                return revoke_authority_for_bad_ack(
+                    "heartbeat_ack missing or invalid nodeId",
+                    session,
+                    auth_tx,
+                    exec_worker,
+                    pf_manager,
+                    bridge,
+                )
+                .await;
             }
         };
-        if let Some(ref existing_node) = cred_snapshot.node_id {
-            if existing_node != valid_node {
-                eprintln!("imcodes-edge: heartbeat_ack nodeId conflict");
-                let _ = auth_tx.send(false);
-                *session = SessionAuthState::default();
-                exec_worker.cancel_all().await;
-                pf_manager.close_all("auth_revoked").await;
-                bridge.on_disconnected();
-                return InboundDecision::Reconnect;
-            }
-        } else {
+        if cred_snapshot
+            .node_id
+            .as_deref()
+            .is_some_and(|existing| existing != valid_node)
+            || session
+                .confirmed_node_id
+                .as_deref()
+                .is_some_and(|prev| prev != valid_node)
+        {
+            return revoke_authority_for_bad_ack(
+                "heartbeat_ack nodeId conflict",
+                session,
+                auth_tx,
+                exec_worker,
+                pf_manager,
+                bridge,
+            )
+            .await;
+        }
+        if cred_snapshot.node_id.is_none() {
             let mut guard = cred_shared.lock().await;
             guard.node_id = Some(valid_node.to_string());
             let _ = persist_credential_and_identity(cfg, &guard);
@@ -137,15 +174,20 @@ pub async fn handle_inbound_text_frame(
             let _ = persist_server_endpoints(cfg, &urls);
         }
 
+        let already_authenticated = session.authenticated && *auth_rx.borrow();
         session.authenticated = true;
         session.confirmed_server_id = Some(cred_snapshot.server_id);
         session.confirmed_node_id = Some(valid_node.to_string());
         session.confirmed_abi_profile = Some(ABI_PROFILE_EDGE.to_string());
-        let _ = auth_tx.send(true);
+        if !*auth_rx.borrow() {
+            let _ = auth_tx.send(true);
+        }
 
         let _ = write_health_lease(cfg);
         let _ = write_liveness_lease(cfg);
-        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        if !already_authenticated {
+            bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        }
         upgrader
             .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
@@ -312,6 +354,7 @@ pub async fn run_ws_loop(
                 let mut last_inbound = Instant::now();
                 let mut session_auth = SessionAuthState::default();
                 let mut permanent_close: Option<ConnectionExitReason> = None;
+                let mut authority_revoked = false;
                 let mut cap_watch = bridge.capability_watch();
                 let mut fence_watch = bridge.upgrade_fence_watch();
 
@@ -432,6 +475,7 @@ pub async fn run_ws_loop(
                                         backoff_ms = INITIAL_BACKOFF_MS;
                                     }
                                     if decision == InboundDecision::Reconnect {
+                                        authority_revoked = true;
                                         let _ = auth_tx.send(false);
                                         let _ = ws_sink.close().await;
                                         break;
@@ -474,7 +518,7 @@ pub async fn run_ws_loop(
                 let _ = auth_tx.send(false);
                 if permanent_close.is_some() {
                     bridge.on_auth_revoked();
-                } else {
+                } else if !authority_revoked {
                     bridge.on_disconnected();
                 }
                 exec_worker.cancel_all().await;
@@ -757,5 +801,240 @@ mod tests {
             build_advertised_capabilities_for(&ManyCapsBridge, false).len(),
             MAX_AUTH_CAPABILITIES
         );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ack_distinguishes_routine_refresh_from_identity_revocation() {
+        #[derive(Default)]
+        struct SpyBridge {
+            auth_calls: AtomicUsize,
+            disconnect_calls: AtomicUsize,
+            revoke_calls: AtomicUsize,
+            dispatch_calls: AtomicUsize,
+        }
+        impl RemoteDesktopBridge for SpyBridge {
+            fn on_authenticated(
+                &self,
+                _out_tx: mpsc::UnboundedSender<Value>,
+                _auth_rx: watch::Receiver<bool>,
+            ) {
+                self.auth_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            fn on_disconnected(&self) {
+                self.disconnect_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            fn on_auth_revoked(&self) {
+                self.revoke_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            fn dispatch_command(
+                &self,
+                msg_type: &str,
+                _payload: &Value,
+                _out_tx: &mpsc::UnboundedSender<Value>,
+                _auth_rx: &watch::Receiver<bool>,
+            ) -> bool {
+                self.dispatch_calls.fetch_add(1, Ordering::AcqRel);
+                msg_type.starts_with("remote_desktop.")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_hb_gen_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_1".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let (shutdown_tx, _rx) = watch::channel(false);
+
+        let spy = Arc::new(SpyBridge::default());
+        let bridge: Arc<dyn RemoteDesktopBridge> = spy.clone();
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+        let valid_ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": "edge",
+            "serverId": "srv_1",
+            "nodeId": "1234567890"
+        })
+        .to_string();
+
+        // First valid ack establishes authentication generation.
+        assert_eq!(
+            handle_inbound_text_frame(
+                &valid_ack,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        assert_eq!(spy.auth_calls.load(Ordering::Acquire), 1);
+
+        // Repeated routine heartbeat_ack refreshes confirm same state without re-rotating generation.
+        for _ in 0..3 {
+            assert_eq!(
+                handle_inbound_text_frame(
+                    &valid_ack,
+                    &mut session,
+                    &auth_tx,
+                    &auth_rx,
+                    &cred_shared,
+                    &cfg,
+                    &exec_worker,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &bridge,
+                    &out_tx,
+                    &shutdown_tx,
+                )
+                .await,
+                InboundDecision::Continue
+            );
+            assert!(session.authenticated);
+            assert!(*auth_rx.borrow());
+        }
+        assert_eq!(
+            spy.auth_calls.load(Ordering::Acquire),
+            1,
+            "routine heartbeat_ack refresh must not trigger new auth generation"
+        );
+        assert_eq!(spy.revoke_calls.load(Ordering::Acquire), 0);
+        assert_eq!(spy.disconnect_calls.load(Ordering::Acquire), 0);
+
+        // Every invalid identity acknowledgement (including invalid/conflicting nodeId)
+        // must route to on_auth_revoked, never on_disconnected, and block subsequent commands.
+        for (idx, bad_ack) in [
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_1" }),
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_1", "nodeId": "bad-id!" }),
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_1", "nodeId": "9999999999" }),
+            json!({ "type": "heartbeat_ack", "abiProfile": "edge", "serverId": "srv_other", "nodeId": "1234567890" }),
+            json!({ "type": "heartbeat_ack", "abiProfile": "modern", "serverId": "srv_1", "nodeId": "1234567890" }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Re-establish authenticated session before testing each invalid ack variant.
+            let (tx_i, rx_i) = watch::channel(false);
+            let mut sess_i = SessionAuthState::default();
+            assert_eq!(
+                handle_inbound_text_frame(
+                    &valid_ack,
+                    &mut sess_i,
+                    &tx_i,
+                    &rx_i,
+                    &cred_shared,
+                    &cfg,
+                    &exec_worker,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &bridge,
+                    &out_tx,
+                    &shutdown_tx,
+                )
+                .await,
+                InboundDecision::Continue
+            );
+            let revokes_before = spy.revoke_calls.load(Ordering::Acquire);
+            let dec = handle_inbound_text_frame(
+                &bad_ack.to_string(),
+                &mut sess_i,
+                &tx_i,
+                &rx_i,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await;
+            assert_eq!(dec, InboundDecision::Reconnect, "case {idx} must reconnect");
+            assert!(!sess_i.authenticated);
+            assert!(!*rx_i.borrow());
+            assert_eq!(
+                spy.revoke_calls.load(Ordering::Acquire),
+                revokes_before + 1,
+                "case {idx} must call on_auth_revoked"
+            );
+            assert_eq!(
+                spy.disconnect_calls.load(Ordering::Acquire),
+                0,
+                "case {idx} must not downgrade invalid identity to disconnect grace"
+            );
+
+            // Subsequent privileged RD traffic after revocation must be dropped with zero dispatch.
+            let dispatches_before = spy.dispatch_calls.load(Ordering::Acquire);
+            let rd_req = json!({ "type": "remote_desktop.prepare", "sessionId": "s_rev" }).to_string();
+            assert_eq!(
+                handle_inbound_text_frame(
+                    &rd_req,
+                    &mut sess_i,
+                    &tx_i,
+                    &rx_i,
+                    &cred_shared,
+                    &cfg,
+                    &exec_worker,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &bridge,
+                    &out_tx,
+                    &shutdown_tx,
+                )
+                .await,
+                InboundDecision::Continue
+            );
+            assert_eq!(spy.dispatch_calls.load(Ordering::Acquire), dispatches_before);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

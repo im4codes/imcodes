@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant};
 
 pub const REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES: usize = 512 * 1024;
@@ -137,6 +137,7 @@ pub struct TrackedSession {
     pub stage_deadline: Option<Instant>,
     pub worker_pid: Option<u32>,
     pub connection_generation: u64,
+    pub stopping: bool,
 }
 
 #[allow(dead_code)]
@@ -227,6 +228,7 @@ impl RemoteDesktopWorkerCore {
                     stage_deadline: Some(now + self.prepare_ready_timeout),
                     worker_pid,
                     connection_generation,
+                    stopping: false,
                 };
                 self.sessions.insert(session_id, tracked);
                 let mut rewritten = cmd.clone();
@@ -239,6 +241,9 @@ impl RemoteDesktopWorkerCore {
                 if let Some(tracked) = self.sessions.get_mut(&session_id) {
                     if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
                         return Err("capability_mismatch");
+                    }
+                    if tracked.stopping {
+                        return Err("session_stopping");
                     }
                     tracked.request_id = request_id;
                     let mut rewritten = cmd.clone();
@@ -258,20 +263,43 @@ impl RemoteDesktopWorkerCore {
                     if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
                         return Err("capability_mismatch");
                     }
+                    if tracked.stopping {
+                        return Err("session_stopping");
+                    }
                     tracked.stage = WatchdogStage::OfferPending;
                     tracked.stage_deadline = Some(now + self.offer_answer_timeout);
+                    Ok(cmd.clone())
+                } else {
+                    Err("unknown_session")
                 }
-                Ok(cmd.clone())
             }
             REMOTE_DESKTOP_MSG_STOP | REMOTE_DESKTOP_MSG_CANCEL => {
-                if let Some(tracked) = self.sessions.get(&session_id) {
-                    if constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
-                        self.sessions.remove(&session_id);
+                if let Some(tracked) = self.sessions.get_mut(&session_id) {
+                    if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
+                        return Err("capability_mismatch");
                     }
+                    // Retain session tracking until the worker confirms cleanup via TERMINAL
+                    // or disconnects/exits so TERMINAL replies remain authenticated and the
+                    // commit fence cannot clear on enqueue alone.
+                    tracked.stopping = true;
+                    Ok(cmd.clone())
+                } else {
+                    Err("unknown_session")
                 }
-                Ok(cmd.clone())
             }
-            _ => Ok(cmd.clone()),
+            _ => {
+                if let Some(tracked) = self.sessions.get(&session_id) {
+                    if !constant_time_eq(tracked.capability.as_bytes(), capability.as_bytes()) {
+                        return Err("capability_mismatch");
+                    }
+                    if tracked.stopping {
+                        return Err("session_stopping");
+                    }
+                    Ok(cmd.clone())
+                } else {
+                    Err("unknown_session")
+                }
+            }
         }
     }
 
@@ -565,10 +593,12 @@ pub enum IpcMode {
 
 #[derive(Debug)]
 pub struct WorkerSessionHandle {
-    outbound_tx: mpsc::UnboundedSender<Value>,
+    outbound_tx: StdMutex<Option<mpsc::UnboundedSender<Value>>>,
     pub worker_pid: Option<u32>,
     pub connection_generation: u64,
     closed: Arc<StdMutex<bool>>,
+    closed_rx: watch::Receiver<bool>,
+    exit_rx: Option<watch::Receiver<bool>>,
 }
 
 impl WorkerSessionHandle {
@@ -576,27 +606,66 @@ impl WorkerSessionHandle {
         if *self.closed.lock().unwrap() {
             return Err("worker_connection_closed".to_string());
         }
-        self.outbound_tx
-            .send(cmd)
-            .map_err(|_| "worker_channel_closed".to_string())
+        let guard = self.outbound_tx.lock().unwrap();
+        let Some(tx) = guard.as_ref() else {
+            return Err("worker_channel_closed".to_string());
+        };
+        tx.send(cmd).map_err(|_| "worker_channel_closed".to_string())
+    }
+
+    pub fn close_outbound(&self) {
+        let _ = self.outbound_tx.lock().unwrap().take();
     }
 
     pub fn is_closed(&self) -> bool {
         *self.closed.lock().unwrap()
     }
 
+    pub fn is_fully_closed(&self) -> bool {
+        (*self.closed.lock().unwrap() || *self.closed_rx.borrow())
+            && self.exit_rx.as_ref().is_none_or(|rx| *rx.borrow())
+    }
+
+    pub async fn wait_fully_closed_unbounded(&mut self) {
+        while !*self.closed_rx.borrow() {
+            if self.closed_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        if let Some(ref mut exit_rx) = self.exit_rx {
+            while !*exit_rx.borrow() {
+                if exit_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub async fn wait_fully_closed(&mut self, timeout: Duration) -> bool {
+        if self.is_fully_closed() {
+            return true;
+        }
+        tokio::time::timeout(timeout, self.wait_fully_closed_unbounded())
+            .await
+            .is_ok()
+    }
+
     #[cfg(test)]
-    pub fn from_raw_for_test(
+    pub fn from_raw_with_close_for_test(
         outbound_tx: mpsc::UnboundedSender<Value>,
         connection_generation: u64,
         worker_pid: Option<u32>,
         closed: Arc<StdMutex<bool>>,
+        closed_rx: watch::Receiver<bool>,
+        exit_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
         Self {
-            outbound_tx,
+            outbound_tx: StdMutex::new(Some(outbound_tx)),
             worker_pid,
             connection_generation,
             closed,
+            closed_rx,
+            exit_rx,
         }
     }
 }
@@ -615,6 +684,7 @@ async fn pump_framed_stream<R, W>(
     mut outbound_rx: mpsc::UnboundedReceiver<Value>,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
     closed_flag: Arc<StdMutex<bool>>,
+    closed_tx: watch::Sender<bool>,
     on_ready: tokio::sync::oneshot::Sender<Result<Option<u32>, String>>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
@@ -717,6 +787,7 @@ async fn pump_framed_stream<R, W>(
         }
         Err(err) => {
             *closed_flag.lock().unwrap() = true;
+            let _ = closed_tx.send(true);
             let _ = on_ready.send(Err(err.clone()));
             let _ = event_tx.send(WorkerEvent::Disconnected(err));
             return;
@@ -741,12 +812,14 @@ async fn pump_framed_stream<R, W>(
                             Ok(bytes) => {
                                 if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
                                     *closed_flag.lock().unwrap() = true;
+                                    let _ = closed_tx.send(true);
                                     let _ = event_tx.send(WorkerEvent::Disconnected("ipc_write_failed".to_string()));
                                     break;
                                 }
                             }
                             Err(e) => {
                                 *closed_flag.lock().unwrap() = true;
+                                let _ = closed_tx.send(true);
                                 let _ = event_tx.send(WorkerEvent::Disconnected(e));
                                 break;
                             }
@@ -754,6 +827,7 @@ async fn pump_framed_stream<R, W>(
                     }
                     None => {
                         *closed_flag.lock().unwrap() = true;
+                        let _ = closed_tx.send(true);
                         break;
                     }
                 }
@@ -831,11 +905,13 @@ async fn pump_framed_stream<R, W>(
                     }
                     Ok(None) => {
                         *closed_flag.lock().unwrap() = true;
+                        let _ = closed_tx.send(true);
                         let _ = event_tx.send(WorkerEvent::Disconnected("ipc_eof".to_string()));
                         break;
                     }
                     Err(e) => {
                         *closed_flag.lock().unwrap() = true;
+                        let _ = closed_tx.send(true);
                         let _ = event_tx.send(WorkerEvent::Disconnected(e));
                         break;
                     }
@@ -863,6 +939,7 @@ pub async fn accept_uds_worker(
     let (reader, writer) = stream.into_split();
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(StdMutex::new(false));
+    let (closed_tx, closed_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let max_bytes = match mode {
         IpcMode::RawWorkerJsonl { .. } => REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
@@ -877,16 +954,19 @@ pub async fn accept_uds_worker(
         outbound_rx,
         event_tx,
         Arc::clone(&closed),
+        closed_tx,
         ready_tx,
     ));
     let pid = ready_rx
         .await
         .map_err(|_| "uds_handshake_dropped".to_string())??;
     Ok(WorkerSessionHandle {
-        outbound_tx,
+        outbound_tx: StdMutex::new(Some(outbound_tx)),
         worker_pid: pid,
         connection_generation,
         closed,
+        closed_rx,
+        exit_rx: None,
     })
 }
 
@@ -908,6 +988,8 @@ pub async fn spawn_linux_stdio_worker(
     let stdout = child.stdout.take().ok_or("linux_worker_missing_stdout")?;
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
     let closed = Arc::new(StdMutex::new(false));
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (exit_tx, exit_rx) = watch::channel(false);
     let closed_clone = Arc::clone(&closed);
 
     tokio::spawn(async move {
@@ -959,13 +1041,18 @@ pub async fn spawn_linux_stdio_worker(
             }
         }
         let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = exit_tx.send(true);
+        let _ = closed_tx.send(true);
     });
 
     Ok(WorkerSessionHandle {
-        outbound_tx,
+        outbound_tx: StdMutex::new(Some(outbound_tx)),
         worker_pid: pid,
         connection_generation,
         closed,
+        closed_rx,
+        exit_rx: Some(exit_rx),
     })
 }
 
@@ -994,7 +1081,13 @@ pub async fn spawn_windows_named_pipe_worker(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000);
-    let _child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
+    let child_pid = child.id();
+    let (exit_tx, exit_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        let _ = exit_tx.send(true);
+    });
 
     tokio::time::timeout(connect_timeout, server.connect())
         .await
@@ -1004,6 +1097,7 @@ pub async fn spawn_windows_named_pipe_worker(
     let (reader, writer) = tokio::io::split(server);
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(StdMutex::new(false));
+    let (closed_tx, closed_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let expected_nonce = nonce.clone();
     tokio::spawn(pump_framed_stream(
@@ -1017,6 +1111,7 @@ pub async fn spawn_windows_named_pipe_worker(
         outbound_rx,
         event_tx,
         Arc::clone(&closed),
+        closed_tx,
         ready_tx,
     ));
 
@@ -1025,10 +1120,12 @@ pub async fn spawn_windows_named_pipe_worker(
         .map_err(|_| "named_pipe_handshake_dropped".to_string())??;
     Ok((
         WorkerSessionHandle {
-            outbound_tx,
-            worker_pid: pid,
+            outbound_tx: StdMutex::new(Some(outbound_tx)),
+            worker_pid: pid.or(child_pid),
             connection_generation,
             closed,
+            closed_rx,
+            exit_rx: Some(exit_rx),
         },
         nonce,
     ))
@@ -1162,8 +1259,11 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                 match handle {
                     Ok(mut h) => {
                         h.worker_pid = h.worker_pid.or(pid);
+                        let (exit_tx, exit_rx) = watch::channel(false);
+                        h.exit_rx = Some(exit_rx);
                         tokio::spawn(async move {
                             let _ = child.wait().await;
+                            let _ = exit_tx.send(true);
                         });
                         Ok((h, None))
                     }
@@ -1581,5 +1681,71 @@ mod tests {
             "unverified worker must never reach spawn"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_command_retains_session_on_teardown_until_terminal_and_rejects_mismatched_commands() {
+        let mut core = RemoteDesktopWorkerCore::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let now = Instant::now();
+        core.track_command(&sample_prepare("sess_t", "control", 1), 1, None, now)
+            .unwrap();
+        assert!(core.has_active_sessions());
+
+        // Rejected commands must fail without removing the live session.
+        let bad_cap = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let bad_stop = json!({
+            "type": REMOTE_DESKTOP_MSG_STOP,
+            "requestId": "req_bad",
+            "sessionId": "sess_t",
+            "capability": bad_cap
+        });
+        assert_eq!(
+            core.track_command(&bad_stop, 1, None, now).unwrap_err(),
+            "capability_mismatch"
+        );
+        assert!(core.has_active_sessions());
+
+        // Valid STOP marks stopping and retains session until worker confirms TERMINAL.
+        let stop = json!({
+            "type": REMOTE_DESKTOP_MSG_STOP,
+            "requestId": "req_stop",
+            "sessionId": "sess_t",
+            "capability": sample_capability()
+        });
+        assert!(core.track_command(&stop, 1, None, now).is_ok());
+        assert!(core.has_active_sessions());
+
+        // Offer after STOP is rejected without erasing stopping session.
+        let offer = json!({
+            "type": REMOTE_DESKTOP_MSG_OFFER,
+            "requestId": "req_offer",
+            "sessionId": "sess_t",
+            "capability": sample_capability(),
+            "sdp": "v=0"
+        });
+        assert_eq!(
+            core.track_command(&offer, 1, None, now).unwrap_err(),
+            "session_stopping"
+        );
+        assert!(core.has_active_sessions());
+
+        // Worker TERMINAL removes and forwards cleanly.
+        let term = json!({
+            "type": REMOTE_DESKTOP_MSG_TERMINAL,
+            "requestId": "req_stop",
+            "sessionId": "sess_t",
+            "capability": sample_capability(),
+            "reason": "stopped_by_controller"
+        })
+        .to_string();
+        assert!(matches!(
+            core.push_inbound_line(&term, None),
+            WorkerInboundOutcome::Forward(v) if v["type"] == REMOTE_DESKTOP_MSG_TERMINAL
+        ));
+        assert!(!core.has_active_sessions());
     }
 }
