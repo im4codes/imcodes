@@ -5,7 +5,17 @@ import { isNative, isValidServerUrl } from './native.js';
 export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
 export const MAX_NATIVE_PRO_ACTIVE_ITEMS = 4;
 const MAX_NATIVE_PRO_ITEM_LABEL_LENGTH = 48;
+const MAX_NATIVE_PRO_ITEM_DETAIL_LENGTH = 120;
 const POLISH_TIMEOUT_MS = 1500;
+
+export type NativeProLiveActivityStage = 'working' | 'auditing' | 'rework' | 'blocked' | 'waiting';
+const VALID_NATIVE_PRO_STAGES = new Set<NativeProLiveActivityStage>([
+  'working',
+  'auditing',
+  'rework',
+  'blocked',
+  'waiting',
+]);
 
 export type NativeProEventName = 'proEntitlementChanged' | 'proOpenVoice' | 'proOpenSession';
 
@@ -19,6 +29,11 @@ export interface NativeProLiveActivityItem {
   badge?: string;
   colorHex?: string;
   state: 'running' | 'waiting';
+  stage?: NativeProLiveActivityStage;
+  round?: number;
+  startedAt?: number;
+  detail?: string;
+  isAbnormal?: boolean;
 }
 
 export interface NativeProLiveActivitySnapshot {
@@ -50,9 +65,58 @@ export interface NativeProPendingQuestionLike {
   questions?: ReadonlyArray<{ header?: string | null }>;
 }
 
+export interface NativeProActiveTaskLike {
+  taskId?: string;
+  title?: string | null;
+  status: string;
+  flags?: ReadonlyArray<string>;
+  round?: number;
+  liveSummary?: string | null;
+  lastAudit?: { summary?: string | null } | null;
+  startedAt?: number;
+  createdAt?: number;
+  updatedAt?: number;
+  isTerminal?: boolean;
+  needsAttention?: boolean;
+  brainSession?: string | null;
+  executorLabel?: string | null;
+  auditorLabel?: string | null;
+  executorModel?: string | null;
+  auditorModel?: string | null;
+  auditor?: string | null;
+  projectName?: string | null;
+}
+
+const ATTENTION_TASK_FLAGS = new Set(['blocked', 'needs_input', 'executor_silent', 'auditor_silent']);
+const TERMINAL_TASK_STATUSES = new Set(['done', 'cancelled']);
+
 function cleanActiveItemLabel(raw: string): string {
   const trimmed = raw.trim();
   return trimmed.slice(0, MAX_NATIVE_PRO_ITEM_LABEL_LENGTH);
+}
+
+function cleanActiveItemDetail(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (!compact) return undefined;
+  return compact.slice(0, MAX_NATIVE_PRO_ITEM_DETAIL_LENGTH);
+}
+
+function normalizePositiveEpochMs(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.floor(raw);
+}
+
+function normalizeTaskRound(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.floor(raw);
+}
+
+function normalizeLiveActivityStage(raw: unknown): NativeProLiveActivityStage | undefined {
+  if (typeof raw !== 'string') return undefined;
+  return VALID_NATIVE_PRO_STAGES.has(raw as NativeProLiveActivityStage)
+    ? (raw as NativeProLiveActivityStage)
+    : undefined;
 }
 
 function toNativeProActiveItem(
@@ -68,9 +132,142 @@ function toNativeProActiveItem(
   };
 }
 
+function inferAgentTypeFromModel(rawModel: string | null | undefined): string | undefined {
+  const model = typeof rawModel === 'string' ? rawModel.trim().toLowerCase() : '';
+  if (!model) return undefined;
+  if (getAgentBadgeConfig(model)) return model;
+  if (model.includes('claude') || model.includes('sonnet') || model.includes('opus') || model.includes('haiku')) {
+    return 'claude-code-sdk';
+  }
+  if (model.includes('codex') || model.includes('gpt-') || model.includes('sol') || model.includes('luna')) {
+    return 'codex-sdk';
+  }
+  if (model.includes('gemini') || model.includes('agy')) return 'agy-sdk';
+  if (model.includes('deepseek')) return 'deepseek-harness';
+  if (model.includes('qwen')) return 'qwen';
+  if (model.includes('kimi')) return 'kimi-sdk';
+  if (model.includes('grok')) return 'grok-sdk';
+  if (model.includes('muse')) return 'muse-code-sdk';
+  return undefined;
+}
+
+function resolveTaskAgentType(
+  task: NativeProActiveTaskLike,
+  stage: NativeProLiveActivityStage,
+  mainByName: ReadonlyMap<string, NativeProActiveMainSessionLike>,
+  subByName: ReadonlyMap<string, NativeProActiveSubSessionLike>,
+): string | undefined {
+  if (stage === 'auditing') {
+    const auditorSub = (task.auditor && subByName.get(task.auditor))
+      || (task.auditorLabel && subByName.get(task.auditorLabel))
+      || undefined;
+    if (auditorSub?.type) return auditorSub.type;
+    const inferredAuditor = inferAgentTypeFromModel(task.auditorModel);
+    if (inferredAuditor) return inferredAuditor;
+  }
+  const execSub = (task.executorLabel && subByName.get(task.executorLabel)) || undefined;
+  if (execSub?.type) return execSub.type;
+  const inferredExec = inferAgentTypeFromModel(task.executorModel);
+  if (inferredExec) return inferredExec;
+  const brain = task.brainSession ? mainByName.get(task.brainSession) : undefined;
+  return brain?.agentType ?? undefined;
+}
+
+interface NormalizedTaskEntry {
+  key: string;
+  priority: 1 | 2 | 3 | 4;
+  item: NativeProLiveActivityItem;
+}
+
+function normalizeActiveTaskEntry(
+  task: NativeProActiveTaskLike,
+  mainByName: ReadonlyMap<string, NativeProActiveMainSessionLike>,
+  subByName: ReadonlyMap<string, NativeProActiveSubSessionLike>,
+): NormalizedTaskEntry | null {
+  const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
+  if (task.isTerminal === true || TERMINAL_TASK_STATUSES.has(status)) {
+    return null;
+  }
+  const rawLabel = task.title?.trim()
+    || task.projectName?.trim()
+    || task.brainSession?.trim()
+    || task.taskId?.trim()
+    || '';
+  if (!rawLabel) return null;
+
+  const flags = Array.isArray(task.flags) ? task.flags : [];
+  const hasAttentionFlag = Boolean(task.needsAttention)
+    || flags.some((flag) => ATTENTION_TASK_FLAGS.has(flag));
+
+  let stage: NativeProLiveActivityStage;
+  let state: 'running' | 'waiting';
+  let isAbnormal = false;
+  let priority: 1 | 2 | 3 | 4;
+
+  if (status === 'blocked' || status === 'needs_input' || status === 'awaiting_brain_decision') {
+    stage = 'blocked';
+    state = 'waiting';
+    isAbnormal = true;
+    priority = 1;
+  } else if (status === 'rework') {
+    stage = 'rework';
+    state = 'running';
+    isAbnormal = true;
+    priority = 2;
+  } else if (hasAttentionFlag) {
+    stage = 'blocked';
+    state = 'waiting';
+    isAbnormal = true;
+    priority = 1;
+  } else if (status === 'in_audit' || status === 'awaiting_audit') {
+    stage = 'auditing';
+    state = 'running';
+    priority = 3;
+  } else if (status === 'paused') {
+    stage = 'waiting';
+    state = 'waiting';
+    priority = 4;
+  } else {
+    stage = 'working';
+    state = 'running';
+    priority = 4;
+  }
+
+  const agentType = resolveTaskAgentType(task, stage, mainByName, subByName);
+  const badgeCfg = getAgentBadgeConfig(agentType);
+  const round = normalizeTaskRound(task.round);
+  const startedAt = task.startedAt !== undefined
+    ? normalizePositiveEpochMs(task.startedAt)
+    : normalizePositiveEpochMs(task.createdAt);
+  const detail = cleanActiveItemDetail(task.liveSummary)
+    ?? cleanActiveItemDetail(task.lastAudit?.summary);
+
+  const key = task.taskId?.trim()
+    ? `task:${task.taskId.trim()}`
+    : `task:${rawLabel.toLowerCase()}`;
+
+  return {
+    key,
+    priority,
+    item: {
+      label: cleanActiveItemLabel(rawLabel),
+      ...(badgeCfg ? { badge: badgeCfg.label, colorHex: badgeCfg.color } : {}),
+      state,
+      stage,
+      ...(round !== undefined ? { round } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(detail ? { detail } : {}),
+      ...(isAbnormal ? { isAbnormal: true } : {}),
+    },
+  };
+}
+
 /**
- * Derive up to 4 live active items prioritizing pending-question waiting sessions,
- * then running main sessions, then running sub-sessions.
+ * Derive up to 4 live active items prioritizing:
+ * 1) blocked/needs_input tasks & pending-question waiting sessions,
+ * 2) rework tasks,
+ * 3) auditing tasks,
+ * 4) working tasks, running main sessions, and running sub-sessions.
  */
 export function buildNativeProActiveItems(params: {
   visibleMainSessions: ReadonlyArray<NativeProActiveMainSessionLike>;
@@ -78,6 +275,7 @@ export function buildNativeProActiveItems(params: {
   runningMain: ReadonlyArray<NativeProActiveMainSessionLike>;
   runningSubs: ReadonlyArray<NativeProActiveSubSessionLike>;
   pendingQuestions: ReadonlyArray<NativeProPendingQuestionLike>;
+  activeTasks?: ReadonlyArray<NativeProActiveTaskLike>;
 }): NativeProLiveActivityItem[] {
   const mainByName = new Map<string, NativeProActiveMainSessionLike>();
   for (const session of params.visibleMainSessions) {
@@ -88,8 +286,31 @@ export function buildNativeProActiveItems(params: {
     subByName.set(sub.sessionName, sub);
   }
 
+  const blockedTasks: NormalizedTaskEntry[] = [];
+  const reworkTasks: NormalizedTaskEntry[] = [];
+  const auditingTasks: NormalizedTaskEntry[] = [];
+  const workingTasks: NormalizedTaskEntry[] = [];
+  for (const task of params.activeTasks ?? []) {
+    const entry = normalizeActiveTaskEntry(task, mainByName, subByName);
+    if (!entry) continue;
+    if (entry.priority === 1) blockedTasks.push(entry);
+    else if (entry.priority === 2) reworkTasks.push(entry);
+    else if (entry.priority === 3) auditingTasks.push(entry);
+    else workingTasks.push(entry);
+  }
+
   const items: NativeProLiveActivityItem[] = [];
   const seen = new Set<string>();
+  const pushTaskBucket = (bucket: ReadonlyArray<NormalizedTaskEntry>) => {
+    for (const entry of bucket) {
+      if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
+      if (seen.has(entry.key)) continue;
+      seen.add(entry.key);
+      items.push(entry.item);
+    }
+  };
+
+  pushTaskBucket(blockedTasks);
 
   for (const q of params.pendingQuestions) {
     if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
@@ -110,6 +331,10 @@ export function buildNativeProActiveItems(params: {
     const fallbackLabel = q.questions?.[0]?.header?.trim() || q.sessionName;
     items.push(toNativeProActiveItem(fallbackLabel, undefined, 'waiting'));
   }
+
+  pushTaskBucket(reworkTasks);
+  pushTaskBucket(auditingTasks);
+  pushTaskBucket(workingTasks);
 
   for (const session of params.runningMain) {
     if (items.length >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
@@ -302,12 +527,23 @@ export async function updateNativeProLiveActivity(
           ...snapshot,
           activeItems: snapshot.activeItems
             .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS)
-            .map((item) => ({
-              label: cleanActiveItemLabel(item.label ?? ''),
-              ...(typeof item.badge === 'string' && item.badge.trim() ? { badge: item.badge.trim() } : {}),
-              ...(typeof item.colorHex === 'string' && item.colorHex.trim() ? { colorHex: item.colorHex.trim() } : {}),
-              state: item.state === 'waiting' ? 'waiting' : 'running',
-            })),
+            .map((item) => {
+              const stage = normalizeLiveActivityStage(item.stage);
+              const round = normalizeTaskRound(item.round);
+              const startedAt = normalizePositiveEpochMs(item.startedAt);
+              const detail = cleanActiveItemDetail(item.detail);
+              return {
+                label: cleanActiveItemLabel(item.label ?? ''),
+                ...(typeof item.badge === 'string' && item.badge.trim() ? { badge: item.badge.trim() } : {}),
+                ...(typeof item.colorHex === 'string' && item.colorHex.trim() ? { colorHex: item.colorHex.trim() } : {}),
+                state: item.state === 'waiting' ? 'waiting' : 'running',
+                ...(stage ? { stage } : {}),
+                ...(round !== undefined ? { round } : {}),
+                ...(startedAt !== undefined ? { startedAt } : {}),
+                ...(detail ? { detail } : {}),
+                ...(item.isAbnormal === true ? { isAbnormal: true } : {}),
+              };
+            }),
         }
       : snapshot;
     await plugin.updateLiveActivity(normalizedSnapshot);

@@ -20361,4 +20361,176 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
     vi.unstubAllGlobals();
   }, 20000);
+
+  it('reactively updates native Pro Live Activity when globalTaskModeStore task stage, round, or detail changes', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+        },
+      },
+    });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'running' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const ws1 = wsInstances[wsInstances.length - 1]!;
+    ws1.connected = true;
+    await act(async () => {
+      ws1.emit({ type: 'session.event', event: 'connected' });
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+        ],
+      });
+    });
+
+    await act(async () => {
+      (globalTaskModeStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'Server One',
+            serverOnline: true,
+            projectName: 'Alpha',
+            brainSession: 'deck_srv1_a',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_live_1',
+            title: 'Implement rotating card',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 3, implemented: 1, audited: 0 },
+            executorModel: 'claude-sonnet-4',
+            liveSummary: 'Updating bridge types',
+            startedAt: 1_700_000_500_000,
+            createdAt: 1_700_000_400_000,
+            updatedAt: 1_700_000_600_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(lastCall?.activeItems).toEqual([
+        {
+          label: 'Implement rotating card',
+          badge: 'cc',
+          colorHex: '#7c3aed',
+          state: 'running',
+          stage: 'working',
+          round: 1,
+          startedAt: 1_700_000_500_000,
+          detail: 'Updating bridge types',
+        },
+        {
+          label: 'Alpha',
+          badge: 'cc',
+          colorHex: '#7c3aed',
+          state: 'running',
+        },
+      ]);
+    });
+
+    // Transition same task working -> rework -> blocked cleanly triggers updated Live Activity snapshot
+    await act(async () => {
+      (globalTaskModeStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'Server One',
+            serverOnline: true,
+            projectName: 'Alpha',
+            brainSession: 'deck_srv1_a',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_live_1',
+            title: 'Implement rotating card',
+            status: 'rework',
+            flags: [],
+            round: 2,
+            checklist: { total: 3, implemented: 2, audited: 1 },
+            executorModel: 'gpt-5-codex',
+            lastAudit: {
+              verb: 'REWORK',
+              round: 2,
+              counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 1,
+              findingsCount: 1,
+              summary: 'Fix boundary clamping',
+            },
+            startedAt: 1_700_000_500_000,
+            createdAt: 1_700_000_400_000,
+            updatedAt: 1_700_000_700_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(lastCall?.activeItems).toEqual([
+        {
+          label: 'Implement rotating card',
+          badge: 'cx',
+          colorHex: '#d97706',
+          state: 'running',
+          stage: 'rework',
+          round: 2,
+          startedAt: 1_700_000_500_000,
+          detail: 'Fix boundary clamping',
+          isAbnormal: true,
+        },
+        {
+          label: 'Alpha',
+          badge: 'cc',
+          colorHex: '#7c3aed',
+          state: 'running',
+        },
+      ]);
+    });
+
+    await act(async () => {
+      (globalTaskModeStore as unknown as { setState: (patch: Record<string, unknown>) => void }).setState({ tasks: [] });
+    });
+    view.unmount();
+    nativeState.value = false;
+    vi.unstubAllGlobals();
+  }, 20000);
 });

@@ -269,4 +269,166 @@ describe('pro-extension thin Capacitor bridge', () => {
     ]);
     expect(items).toHaveLength(4);
   });
+
+  it('merges non-terminal task-pair stages with abnormal priority, bounded detail, and startedAt sanitization', async () => {
+    const longAuditDetail = '  Auditor rejected edge case  '.repeat(20);
+    expect(longAuditDetail.length).toBeGreaterThan(500);
+
+    const items = buildNativeProActiveItems({
+      visibleMainSessions: [
+        { name: 'deck_m1', label: 'Main Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { name: 'deck_m1', label: 'Main Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        {
+          taskId: 'tsk_done',
+          title: 'Completed task',
+          status: 'done',
+          isTerminal: true,
+          startedAt: 1_700_000_000_000,
+        },
+        {
+          taskId: 'tsk_work',
+          title: 'Working implementation',
+          status: 'working',
+          round: 1,
+          liveSummary: 'Editing bridge',
+          startedAt: 1_700_000_100_000,
+          executorModel: 'claude-sonnet-4',
+        },
+        {
+          taskId: 'tsk_audit',
+          title: 'Audit verification',
+          status: 'in_audit',
+          round: 2,
+          liveSummary: 'Checking boundaries',
+          startedAt: 1_700_000_200_000,
+          auditorModel: 'gpt-5-codex',
+        },
+        {
+          taskId: 'tsk_rework',
+          title: 'Rework edge case',
+          status: 'rework',
+          round: 3,
+          lastAudit: { summary: longAuditDetail },
+          createdAt: 1_700_000_300_000,
+          executorModel: 'gemini-2.5-pro',
+        },
+        {
+          taskId: 'tsk_blocked',
+          title: 'Blocked decision',
+          status: 'needs_input',
+          round: 1,
+          liveSummary: 'Needs API scope',
+          startedAt: Number.NaN,
+          brainSession: 'deck_m1',
+        },
+      ],
+    });
+
+    expect(items).toHaveLength(4);
+    expect(items).toEqual([
+      {
+        label: 'Blocked decision',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'waiting',
+        stage: 'blocked',
+        round: 1,
+        detail: 'Needs API scope',
+        isAbnormal: true,
+      },
+      {
+        label: 'Rework edge case',
+        badge: 'ag',
+        colorHex: '#2563eb',
+        state: 'running',
+        stage: 'rework',
+        round: 3,
+        startedAt: 1_700_000_300_000,
+        detail: longAuditDetail.replace(/\s+/g, ' ').trim().slice(0, 120),
+        isAbnormal: true,
+      },
+      {
+        label: 'Audit verification',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'running',
+        stage: 'auditing',
+        round: 2,
+        startedAt: 1_700_000_200_000,
+        detail: 'Checking boundaries',
+      },
+      {
+        label: 'Working implementation',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        stage: 'working',
+        round: 1,
+        startedAt: 1_700_000_100_000,
+        detail: 'Editing bridge',
+      },
+    ]);
+    expect(items[1]!.detail!.length).toBeLessThanOrEqual(120);
+
+    const updateLiveActivity = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { updateLiveActivity } },
+    });
+
+    await updateNativeProLiveActivity({
+      runningCount: 3,
+      totalCount: 4,
+      waitingCount: 1,
+      activeItems: [
+        {
+          label: '  Long task title  ',
+          state: 'running',
+          stage: 'rework',
+          round: 2,
+          startedAt: -5,
+          detail: '  repeated whitespace   '.repeat(30),
+          isAbnormal: true,
+        },
+        {
+          label: 'Invalid stage item',
+          state: 'running',
+          stage: 'bogus' as never,
+          round: 0,
+          startedAt: Number.NaN,
+          detail: '   ',
+          isAbnormal: false,
+        },
+      ],
+      updatedAt: 999,
+    });
+
+    const sent = updateLiveActivity.mock.calls[0]![0] as {
+      activeItems: Array<Record<string, unknown>>;
+    };
+    expect(sent.activeItems).toEqual([
+      {
+        label: 'Long task title',
+        state: 'running',
+        stage: 'rework',
+        round: 2,
+        detail: 'repeated whitespace'.repeat(30).slice(0, 120).trimEnd()
+          ? expect.any(String)
+          : undefined,
+        isAbnormal: true,
+      },
+      {
+        label: 'Invalid stage item',
+        state: 'running',
+      },
+    ]);
+    expect((sent.activeItems[0]!.detail as string).length).toBeLessThanOrEqual(120);
+  });
 });

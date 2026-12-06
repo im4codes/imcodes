@@ -112,6 +112,7 @@ import {
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
 } from './global-task-mode-store.js';
+import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import type { PendingTaskQuotePayload } from './hooks/usePendingTaskQuote.js';
 import type { CloudDocsMainChatContext } from './components/CloudDocsMainChatFloat.js';
 import {
@@ -1648,22 +1649,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     syncTaskModeOpenPersistence(showTaskMode);
   }, [showTaskMode]);
-  const [taskModeEntrySummary, setTaskModeEntrySummary] = useState(() => {
-    const active = globalTaskModeStore.getState().tasks.filter((t) => !t.isTerminal);
-    return {
-      attentionCount: active.filter((t) => t.needsAttention).length,
-      activeCount: active.length,
-    };
-  });
+  const [activeGlobalTasks, setActiveGlobalTasks] = useState<GlobalTaskSummaryRow[]>(() =>
+    globalTaskModeStore.getState().tasks.filter((t) => !t.isTerminal),
+  );
   useEffect(() => {
+    let prevTasks = globalTaskModeStore.getState().tasks;
     return globalTaskModeStore.subscribe((next) => {
-      const active = next.tasks.filter((t) => !t.isTerminal);
-      setTaskModeEntrySummary({
-        attentionCount: active.filter((t) => t.needsAttention).length,
-        activeCount: active.length,
-      });
+      if (next.tasks === prevTasks) return;
+      prevTasks = next.tasks;
+      setActiveGlobalTasks(next.tasks.filter((t) => !t.isTerminal));
     });
   }, []);
+  const taskModeEntrySummary = useMemo(() => ({
+    attentionCount: activeGlobalTasks.filter((t) => t.needsAttention).length,
+    activeCount: activeGlobalTasks.length,
+  }), [activeGlobalTasks]);
   const hasTaskModeAttention = taskModeEntrySummary.attentionCount > 0;
   const taskModeBadgeCount = taskModeEntrySummary.attentionCount > 0
     ? taskModeEntrySummary.attentionCount
@@ -13541,6 +13541,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       runningMain,
       runningSubs,
       pendingQuestions,
+      activeTasks: activeGlobalTasks,
     });
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
@@ -13558,7 +13559,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, subSessions, visibleMainSessions]);
+  }, [activeGlobalTasks, activeSession, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, subSessions, visibleMainSessions]);
 
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
     .filter((session) => session.executionCloneKind !== EXECUTION_CLONE_KIND && typeof session.parentRunId !== 'string')
