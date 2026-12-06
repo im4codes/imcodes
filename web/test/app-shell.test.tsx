@@ -20682,45 +20682,95 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const hintEl = await screen.findByTestId('pinch-task-mode-hint');
     expect(hintEl).toBeTruthy();
 
-    // Two-finger pinch-in opens Task Mode and permanently marks hint used
-    const dispatchTwoFingerPinch = async (target: Element) => {
+    // Helper dispatching realistic staged touch sequence (separating pinch move from final touchend so unmounts occur mid-touch)
+    const dispatchPinchMove = async (target: Element) => {
       await act(async () => {
-        const startEv = new Event('touchstart', { bubbles: true, cancelable: true });
-        Object.defineProperty(startEv, 'touches', {
+        const start1 = new Event('touchstart', { bubbles: true, cancelable: true });
+        Object.defineProperty(start1, 'touches', {
+          configurable: true,
+          value: [{ identifier: 1, clientX: 60, clientY: 220, target }],
+        });
+        Object.defineProperty(start1, 'changedTouches', {
+          configurable: true,
+          value: [{ identifier: 1, clientX: 60, clientY: 220, target }],
+        });
+        target.dispatchEvent(start1);
+
+        const start2 = new Event('touchstart', { bubbles: true, cancelable: true });
+        Object.defineProperty(start2, 'touches', {
           configurable: true,
           value: [
-            { clientX: 60, clientY: 220, target },
-            { clientX: 260, clientY: 220, target },
+            { identifier: 1, clientX: 60, clientY: 220, target },
+            { identifier: 2, clientX: 260, clientY: 220, target },
           ],
         });
-        target.dispatchEvent(startEv);
+        Object.defineProperty(start2, 'changedTouches', {
+          configurable: true,
+          value: [{ identifier: 2, clientX: 260, clientY: 220, target }],
+        });
+        target.dispatchEvent(start2);
 
         const moveEv = new Event('touchmove', { bubbles: true, cancelable: true });
         Object.defineProperty(moveEv, 'touches', {
           configurable: true,
           value: [
-            { clientX: 130, clientY: 220, target },
-            { clientX: 190, clientY: 220, target },
+            { identifier: 1, clientX: 130, clientY: 220, target },
+            { identifier: 2, clientX: 190, clientY: 220, target },
           ],
         });
         target.dispatchEvent(moveEv);
+      });
+    };
+    const dispatchRelease = async (target: Element) => {
+      await act(async () => {
+        const end1 = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(end1, 'touches', {
+          configurable: true,
+          value: [{ identifier: 2, clientX: 190, clientY: 220, target }],
+        });
+        target.dispatchEvent(end1);
 
-        const endEv = new Event('touchend', { bubbles: true, cancelable: true });
-        Object.defineProperty(endEv, 'touches', { configurable: true, value: [] });
-        target.dispatchEvent(endEv);
+        const end2 = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(end2, 'touches', { configurable: true, value: [] });
+        target.dispatchEvent(end2);
       });
     };
 
-    await dispatchTwoFingerPinch(view.container.firstElementChild ?? view.container);
+    const workspaceTarget = view.container.firstElementChild ?? view.container;
+    await dispatchPinchMove(workspaceTarget);
     const taskModeOverlay = await screen.findByTestId('global-task-mode-overlay');
     expect(taskModeOverlay).toBeTruthy();
+    await dispatchRelease(workspaceTarget);
     expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
     await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
 
-    // Another two-finger pinch-in inside Task Mode returns to Workspace, and hint stays gone permanently
-    await dispatchTwoFingerPinch(taskModeOverlay);
+    // Open real Add/Dispatch modal inside Task Mode: pinching its backdrop or header must NOT exit Task Mode
+    fireEvent.click(await screen.findByTestId('task-mode-add-brain-btn'));
+    const addBackdrop = await screen.findByTestId('task-mode-add-backdrop');
+    const addModal = await screen.findByTestId('task-mode-add-modal');
+    const addHeader = addModal.querySelector('.global-task-composer-header') ?? addModal;
+    await dispatchPinchMove(addBackdrop);
+    await dispatchRelease(addBackdrop);
+    await dispatchPinchMove(addHeader);
+    await dispatchRelease(addHeader);
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeTruthy();
+
+    // Close modal, then pinch-in inside Task Mode: overlay unmounts BEFORE touchend fires on detached overlay
+    const closeBtn = addModal.querySelector('.global-task-modal-close') as HTMLButtonElement;
+    fireEvent.click(closeBtn);
+    await waitFor(() => expect(screen.queryByTestId('task-mode-add-modal')).toBeNull());
+
+    await dispatchPinchMove(taskModeOverlay);
     await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    expect(taskModeOverlay.isConnected).toBe(false);
+    // Browser delivers touchend solely to the detached overlay target
+    await dispatchRelease(taskModeOverlay);
     expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
+
+    // Immediately starting a fresh two-finger pinch on Workspace must re-open Task Mode (no stale latch!)
+    await dispatchPinchMove(workspaceTarget);
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+    await dispatchRelease(workspaceTarget);
 
     view.unmount();
     globalTaskModeStore.clearSessionState();

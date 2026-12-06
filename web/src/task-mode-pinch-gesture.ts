@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks';
+import { hasDomBlockingOverlay } from './keyboard-shortcuts.js';
 import { isMobileDevice } from './mobile-device.js';
 
 export const PINCH_TASK_MODE_HINT_USED_KEY = 'imcodes_pinch_task_mode_hint_used_v1';
@@ -9,45 +10,97 @@ export const PINCH_MAX_CENTER_DRIFT_BASE_PX = 120;
 
 const EXCLUDED_PINCH_SELECTORS = [
   '[data-pinch-zoom-surface]',
+  '[data-shortcut-recording="true"]',
+  '[aria-modal="true"]',
+  '[role="dialog"]:not([aria-modal="false"]):not(.feature-announcement)',
+  '[role="alertdialog"]',
+  '.modal-overlay',
+  '.dialog-backdrop',
+  '.dialog-overlay',
   '.fb-lightbox',
   '.image-lightbox-overlay',
   '.remote-desktop-panel',
   '.remote-desktop-surface',
+  '.remote-desktop-canvas',
+  '[data-remote-desktop-surface="true"]',
   '.xterm',
+  '.xterm-helper-textarea',
   'input',
   'textarea',
   'select',
   '[contenteditable="true"]',
   '[contenteditable=""]',
+  '[contenteditable="plaintext-only"]',
+  '.cm-editor',
+  '.fb-editor-cm',
   '.ask-dialog-overlay',
+  '.global-task-modal-backdrop',
+  '.global-task-composer-dialog',
   '.global-task-brief-hud-backdrop',
   '.global-task-brief-modal',
+].join(', ');
+
+const PINCH_BLOCKING_DOM_SELECTOR = [
+  '.global-task-modal-backdrop',
+  '.global-task-composer-dialog',
+  '.global-task-brief-hud-backdrop',
+  '.global-task-brief-modal',
+  '.ask-dialog-overlay',
+  '.fb-lightbox',
+  '.image-lightbox-overlay',
 ].join(', ');
 
 export interface PinchTargetEligibilityOptions {
   inTaskMode: boolean;
 }
 
-function isElementLike(value: EventTarget | null | undefined): value is Element {
-  return Boolean(value && typeof (value as Element).closest === 'function');
+function resolveTouchElement(value: EventTarget | null | undefined): Element | null {
+  if (!value) return null;
+  if (typeof (value as Element).closest === 'function') return value as Element;
+  if (typeof (value as Node).parentElement === 'object') {
+    return (value as Node).parentElement;
+  }
+  return null;
+}
+
+function getTargetDocument(target: EventTarget | null | undefined): Document | undefined {
+  if (target && typeof (target as Node).ownerDocument === 'object' && (target as Node).ownerDocument) {
+    return (target as Node).ownerDocument ?? undefined;
+  }
+  return typeof document !== 'undefined' ? document : undefined;
+}
+
+/**
+ * Returns true when any blocking modal/dialog/lightbox/backdrop is mounted in the document,
+ * including Task Mode's internal add-task and quick-reply composer modals.
+ */
+export function hasPinchBlockingOverlay(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
+): boolean {
+  if (!doc) return false;
+  if (hasDomBlockingOverlay(doc)) return true;
+  return Boolean(doc.querySelector(PINCH_BLOCKING_DOM_SELECTOR));
 }
 
 /**
  * Determine whether a touch target is eligible to trigger the Task Mode pinch gesture.
  * Excludes image lightboxes, remote desktop canvases, terminals, editable controls,
- * and nested modals so their own gestures and scrolling remain intact.
+ * and blocking dialogs/backdrops (both ancestor elements and open document-level modals).
  */
 export function isPinchTaskModeEligibleTarget(
   target: EventTarget | null,
   _options: PinchTargetEligibilityOptions = { inTaskMode: false },
 ): boolean {
-  if (!isElementLike(target)) return false;
-  if (target.closest(EXCLUDED_PINCH_SELECTORS)) return false;
+  const el = resolveTouchElement(target);
+  if (!el) return false;
+  if (el.closest(EXCLUDED_PINCH_SELECTORS)) return false;
+  const doc = getTargetDocument(el);
+  if (hasPinchBlockingOverlay(doc)) return false;
   return true;
 }
 
 /**
- * Evaluate whether two-finger finger separation shrunk cleanly enough to trigger pinch-in toggle.
+ * Evaluate whether two-finger separation shrunk cleanly enough to trigger pinch-in toggle.
  */
 export function evaluatePinchInTrigger(
   startDistance: number,
@@ -92,6 +145,7 @@ export function isPinchTouchSupported(): boolean {
 }
 
 interface TouchPointLike {
+  identifier?: number;
   clientX: number;
   clientY: number;
   target: EventTarget | null;
@@ -109,6 +163,24 @@ function measureTwoTouchGeometry(a: TouchPointLike, b: TouchPointLike): {
   };
 }
 
+function isTargetEventTarget(value: unknown): value is EventTarget {
+  return Boolean(
+    value
+    && typeof (value as EventTarget).addEventListener === 'function'
+    && typeof (value as EventTarget).removeEventListener === 'function',
+  );
+}
+
+function collectTouchTargets(e: TouchEvent): EventTarget[] {
+  const targets = new Set<EventTarget>();
+  if (isTargetEventTarget(e.target)) targets.add(e.target);
+  for (let i = 0; i < e.touches.length; i += 1) {
+    const touchTarget = e.touches[i]?.target;
+    if (isTargetEventTarget(touchTarget)) targets.add(touchTarget);
+  }
+  return Array.from(targets);
+}
+
 export interface UseTaskModePinchGestureOptions {
   enabled: boolean;
   showTaskMode: boolean;
@@ -118,6 +190,9 @@ export interface UseTaskModePinchGestureOptions {
 
 /**
  * Listen for a two-finger pinch-in gesture on `document` and toggle Task Mode once per gesture.
+ * Direct `touchend`/`touchcancel` listeners are bound to active touch targets so unmounting the
+ * gesture surface mid-pinch (e.g. closing `.global-task-mode-overlay`) still releases the latch,
+ * and fresh touchstarts with zero prior fingers reset any stale latch safely.
  * Never calls `preventDefault()` on single-finger touches so native vertical/horizontal scrolling is unaffected.
  */
 export function useTaskModePinchGesture({
@@ -153,18 +228,60 @@ export function useTaskModePinchGesture({
   useEffect(() => {
     if (typeof document === 'undefined') return;
 
-    const handleTouchStart = (e: TouchEvent) => {
-      if (!enabledRef.current) {
+    const trackedTargets = new Set<EventTarget>();
+
+    const clearTrackedTargets = () => {
+      for (const target of trackedTargets) {
+        target.removeEventListener('touchend', handleTouchEnd as EventListener);
+        target.removeEventListener('touchcancel', handleTouchEnd as EventListener);
+      }
+      trackedTargets.clear();
+    };
+
+    const trackTargetReleases = (e: TouchEvent) => {
+      for (const target of collectTouchTargets(e)) {
+        if (trackedTargets.has(target)) continue;
+        trackedTargets.add(target);
+        target.addEventListener('touchend', handleTouchEnd as EventListener, { passive: true });
+        target.addEventListener('touchcancel', handleTouchEnd as EventListener, { passive: true });
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
         gestureRef.current = null;
+        clearTrackedTargets();
+        return;
+      }
+      if (e.touches.length < 2 && gestureRef.current) {
+        gestureRef.current.active = false;
+      }
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      // A touchstart starting from zero prior contacts always begins a brand-new touch sequence,
+      // even if an earlier unmounted element swallowed its final touchend.
+      const hadZeroPriorTouches = e.touches.length === 1
+        || (e.changedTouches && e.changedTouches.length >= e.touches.length);
+      if (hadZeroPriorTouches) {
+        gestureRef.current = null;
+        clearTrackedTargets();
+      }
+
+      if (!enabledRef.current || hasPinchBlockingOverlay(document)) {
+        gestureRef.current = null;
+        clearTrackedTargets();
         return;
       }
       if (e.touches.length !== 2) {
         if (e.touches.length > 2) {
           gestureRef.current = null;
+          clearTrackedTargets();
         }
         return;
       }
       if (gestureRef.current?.triggered) {
+        trackTargetReleases(e);
         return;
       }
       const first = e.touches[0];
@@ -176,13 +293,16 @@ export function useTaskModePinchGesture({
         || !isPinchTaskModeEligibleTarget(second?.target ?? null, { inTaskMode })
       ) {
         gestureRef.current = null;
+        clearTrackedTargets();
         return;
       }
       const { distance, centerX, centerY } = measureTwoTouchGeometry(first, second);
       if (distance < PINCH_MIN_START_DISTANCE_PX) {
         gestureRef.current = null;
+        clearTrackedTargets();
         return;
       }
+      trackTargetReleases(e);
       gestureRef.current = {
         active: true,
         startDistance: distance,
@@ -195,6 +315,11 @@ export function useTaskModePinchGesture({
     const handleTouchMove = (e: TouchEvent) => {
       const gesture = gestureRef.current;
       if (!enabledRef.current || !gesture || !gesture.active || gesture.triggered) return;
+      if (hasPinchBlockingOverlay(document)) {
+        gestureRef.current = null;
+        clearTrackedTargets();
+        return;
+      }
       if (e.touches.length !== 2) return;
 
       const first = e.touches[0];
@@ -208,21 +333,12 @@ export function useTaskModePinchGesture({
       if (evaluatePinchInTrigger(gesture.startDistance, distance, centerDriftPx)) {
         gesture.triggered = true;
         gesture.active = false;
+        trackTargetReleases(e);
         if (e.cancelable) {
           e.preventDefault();
         }
         onToggleRef.current();
         onPinchUsedRef.current?.();
-      }
-    };
-
-    const handleTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length === 0) {
-        gestureRef.current = null;
-        return;
-      }
-      if (e.touches.length < 2 && gestureRef.current) {
-        gestureRef.current.active = false;
       }
     };
 
@@ -232,6 +348,7 @@ export function useTaskModePinchGesture({
     document.addEventListener('touchcancel', handleTouchEnd, { passive: true });
 
     return () => {
+      clearTrackedTargets();
       document.removeEventListener('touchstart', handleTouchStart);
       document.removeEventListener('touchmove', handleTouchMove);
       document.removeEventListener('touchend', handleTouchEnd);

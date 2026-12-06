@@ -2,10 +2,12 @@
  * @vitest-environment jsdom
  */
 import { h } from 'preact';
+import { useState } from 'preact/hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/preact';
+import { act, cleanup, render } from '@testing-library/preact';
 import {
   evaluatePinchInTrigger,
+  hasPinchBlockingOverlay,
   isPinchTaskModeEligibleTarget,
   isPinchTouchSupported,
   markPinchTaskModeHintUsed,
@@ -15,6 +17,7 @@ import {
 } from '../src/task-mode-pinch-gesture.js';
 
 interface MockTouchPoint {
+  identifier?: number;
   clientX: number;
   clientY: number;
   target: EventTarget;
@@ -24,6 +27,7 @@ function dispatchTouch(
   target: EventTarget,
   type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel',
   touches: MockTouchPoint[],
+  changedTouches?: MockTouchPoint[],
   cancelable = true,
 ): Event {
   const ev = new Event(type, { bubbles: true, cancelable });
@@ -31,6 +35,12 @@ function dispatchTouch(
     configurable: true,
     value: touches,
   });
+  if (changedTouches) {
+    Object.defineProperty(ev, 'changedTouches', {
+      configurable: true,
+      value: changedTouches,
+    });
+  }
   target.dispatchEvent(ev);
   return ev;
 }
@@ -38,11 +48,13 @@ function dispatchTouch(
 function PinchHarness({
   enabled = true,
   showTaskMode = false,
+  withOpenModal = false,
   onToggle,
   onPinchUsed,
 }: {
   enabled?: boolean;
   showTaskMode?: boolean;
+  withOpenModal?: boolean;
   onToggle: () => void;
   onPinchUsed?: () => void;
 }) {
@@ -57,11 +69,46 @@ function PinchHarness({
     'div',
     { 'data-testid': 'pinch-root' },
     h('div', { class: 'workspace-area', 'data-testid': 'workspace-surface' }, 'Workspace'),
-    h('div', { class: 'fb-lightbox', 'data-testid': 'lightbox-surface' }, 'Lightbox'),
     h('div', { class: 'remote-desktop-surface', 'data-testid': 'rd-surface' }, 'Remote'),
     h('div', { class: 'xterm', 'data-testid': 'xterm-surface' }, 'Terminal'),
-    h('div', { class: 'global-task-brief-hud-backdrop', 'data-testid': 'brief-surface' }, 'Brief'),
+    withOpenModal
+      ? h('div', { class: 'fb-lightbox', 'data-testid': 'lightbox-surface' }, 'Lightbox')
+      : null,
+    withOpenModal
+      ? h('div', { class: 'global-task-brief-hud-backdrop', 'data-testid': 'brief-surface' }, 'Brief')
+      : null,
+    withOpenModal
+      ? h('div', { class: 'global-task-modal-backdrop', 'data-testid': 'tm-modal-backdrop' },
+          h('div', { class: 'global-task-composer-dialog', role: 'dialog', 'data-testid': 'tm-composer-dialog' },
+            h('div', { class: 'global-task-composer-header', 'data-testid': 'tm-composer-title' }, 'Quick Reply'),
+          ),
+        )
+      : null,
     h('input', { 'data-testid': 'text-input', type: 'text' }),
+  );
+}
+
+function UnmountingOverlayHarness({ onToggleSpy }: { onToggleSpy: (next: boolean) => void }) {
+  const [open, setOpen] = useState(true);
+  useTaskModePinchGesture({
+    enabled: true,
+    showTaskMode: open,
+    onToggleTaskMode: () => {
+      setOpen((prev) => {
+        const next = !prev;
+        onToggleSpy(next);
+        return next;
+      });
+    },
+  });
+
+  return h(
+    'div',
+    { 'data-testid': 'harness-root' },
+    h('div', { class: 'workspace-area', 'data-testid': 'workspace-surface' }, 'Workspace'),
+    open
+      ? h('div', { class: 'global-task-mode-overlay', 'data-testid': 'overlay-surface' }, 'Overlay')
+      : null,
   );
 }
 
@@ -80,48 +127,72 @@ describe('task-mode pinch gesture helpers', () => {
   it('evaluates pinch-in threshold, ratio, and pan drift accurately', () => {
     expect(evaluatePinchInTrigger(200, 120, 10)).toBe(true);
     expect(evaluatePinchInTrigger(160, 110, 20)).toBe(true);
-    // Too small inward delta / jitter
     expect(evaluatePinchInTrigger(140, 125, 0)).toBe(false);
-    // Pinch-out should never trigger
     expect(evaluatePinchInTrigger(120, 210, 0)).toBe(false);
-    // Tiny initial touch separation should be ignored
     expect(evaluatePinchInTrigger(24, 4, 0)).toBe(false);
-    // Large two-finger pan drift rejects accidental trigger
     expect(evaluatePinchInTrigger(200, 120, 220)).toBe(false);
-    // Non-finite or negative inputs rejected
     expect(evaluatePinchInTrigger(Number.NaN, 50, 0)).toBe(false);
     expect(evaluatePinchInTrigger(200, -1, 0)).toBe(false);
   });
 
-  it('filters eligible touch targets and excludes zoom/scroll/input/modal surfaces', () => {
+  it('filters eligible touch targets and excludes zoom/scroll/input/Task Mode modals and document-level blocking overlays', () => {
     const view = render(
       h(
         'div',
         null,
         h('div', { class: 'chat-log', 'data-testid': 'ok-chat' }),
         h('div', { class: 'global-task-mode-view', 'data-testid': 'ok-tm' }),
-        h('div', { class: 'fb-lightbox' }, h('img', { 'data-testid': 'no-lightbox' })),
         h('div', { 'data-pinch-zoom-surface': 'true' }, h('div', { 'data-testid': 'no-zoom' })),
         h('div', { class: 'remote-desktop-panel' }, h('canvas', { 'data-testid': 'no-rd' })),
         h('div', { class: 'xterm' }, h('span', { 'data-testid': 'no-xterm' })),
-        h('div', { class: 'ask-dialog-overlay' }, h('div', { 'data-testid': 'no-ask' })),
-        h('div', { class: 'global-task-brief-hud-backdrop' }, h('div', { 'data-testid': 'no-brief' })),
         h('textarea', { 'data-testid': 'no-textarea' }),
         h('div', { contentEditable: 'true', 'data-testid': 'no-ce' }),
       ),
     );
 
+    // Without any blocking modal open, workspace/task-mode surfaces are eligible while inline exclusions fail
+    expect(hasPinchBlockingOverlay(document)).toBe(false);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('ok-chat'))).toBe(true);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('ok-tm'), { inTaskMode: true })).toBe(true);
-    expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-lightbox'))).toBe(false);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-zoom'))).toBe(false);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-rd'))).toBe(false);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-xterm'))).toBe(false);
-    expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-ask'))).toBe(false);
-    expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-brief'))).toBe(false);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-textarea'))).toBe(false);
     expect(isPinchTaskModeEligibleTarget(view.getByTestId('no-ce'))).toBe(false);
     expect(isPinchTaskModeEligibleTarget(null)).toBe(false);
+
+    // Mount a Task Mode quick-reply/add modal in the document -> blocks both the modal AND background surfaces
+    const modalBackdrop = document.createElement('div');
+    modalBackdrop.className = 'global-task-modal-backdrop';
+    const composerDialog = document.createElement('div');
+    composerDialog.className = 'global-task-composer-dialog';
+    composerDialog.setAttribute('role', 'dialog');
+    const modalTitle = document.createElement('strong');
+    modalTitle.textContent = 'Add / Dispatch';
+    composerDialog.appendChild(modalTitle);
+    modalBackdrop.appendChild(composerDialog);
+    document.body.appendChild(modalBackdrop);
+
+    expect(hasPinchBlockingOverlay(document)).toBe(true);
+    expect(isPinchTaskModeEligibleTarget(modalBackdrop, { inTaskMode: true })).toBe(false);
+    expect(isPinchTaskModeEligibleTarget(modalTitle, { inTaskMode: true })).toBe(false);
+    expect(isPinchTaskModeEligibleTarget(modalTitle.firstChild, { inTaskMode: true })).toBe(false);
+    expect(isPinchTaskModeEligibleTarget(view.getByTestId('ok-tm'), { inTaskMode: true })).toBe(false);
+    modalBackdrop.remove();
+    expect(hasPinchBlockingOverlay(document)).toBe(false);
+    expect(isPinchTaskModeEligibleTarget(view.getByTestId('ok-tm'), { inTaskMode: true })).toBe(true);
+
+    // Mount lightbox / ask dialog / brief modal transiently and verify each blocks document-wide
+    for (const cls of ['fb-lightbox', 'ask-dialog-overlay', 'global-task-brief-hud-backdrop']) {
+      const overlay = document.createElement('div');
+      overlay.className = cls;
+      document.body.appendChild(overlay);
+      expect(hasPinchBlockingOverlay(document)).toBe(true);
+      expect(isPinchTaskModeEligibleTarget(overlay)).toBe(false);
+      expect(isPinchTaskModeEligibleTarget(view.getByTestId('ok-chat'))).toBe(false);
+      overlay.remove();
+      expect(hasPinchBlockingOverlay(document)).toBe(false);
+    }
   });
 
   it('persists one-time hint dismissal in localStorage', () => {
@@ -184,14 +255,19 @@ describe('task-mode pinch gesture helpers', () => {
     expect(onPinchUsed).toHaveBeenCalledTimes(1);
 
     // Lifting 1 finger then re-touching without lifting all fingers does not re-trigger
-    dispatchTouch(surface, 'touchend', [{ clientX: 140, clientY: 200, target: surface }]);
-    dispatchTouch(surface, 'touchstart', [
-      { clientX: 60, clientY: 200, target: surface },
-      { clientX: 260, clientY: 200, target: surface },
-    ]);
+    dispatchTouch(surface, 'touchend', [{ identifier: 1, clientX: 140, clientY: 200, target: surface }]);
+    dispatchTouch(
+      surface,
+      'touchstart',
+      [
+        { identifier: 1, clientX: 60, clientY: 200, target: surface },
+        { identifier: 2, clientX: 260, clientY: 200, target: surface },
+      ],
+      [{ identifier: 2, clientX: 260, clientY: 200, target: surface }],
+    );
     dispatchTouch(surface, 'touchmove', [
-      { clientX: 130, clientY: 200, target: surface },
-      { clientX: 190, clientY: 200, target: surface },
+      { identifier: 1, clientX: 130, clientY: 200, target: surface },
+      { identifier: 2, clientX: 190, clientY: 200, target: surface },
     ]);
     expect(onToggle).toHaveBeenCalledTimes(1);
 
@@ -208,11 +284,105 @@ describe('task-mode pinch gesture helpers', () => {
     expect(onToggle).toHaveBeenCalledTimes(2);
   });
 
-  it('ignores pinch-in on excluded surfaces or when disabled', () => {
-    const onToggle = vi.fn();
-    const view = render(h(PinchHarness, { enabled: true, onToggle }));
+  it('resets latch cleanly when the touched overlay unmounts mid-pinch and touchend only fires on the detached node (or is dropped before next touch)', async () => {
+    const onToggleSpy = vi.fn();
+    const view = render(h(UnmountingOverlayHarness, { onToggleSpy }));
+    const overlay = view.getByTestId('overlay-surface');
 
-    for (const testId of ['lightbox-surface', 'rd-surface', 'xterm-surface', 'brief-surface', 'text-input']) {
+    // Pinch inside overlay unmounts it immediately on touchmove before fingers lift
+    await act(async () => {
+      dispatchTouch(overlay, 'touchstart', [{ identifier: 1, clientX: 60, clientY: 200, target: overlay }], [{ identifier: 1, clientX: 60, clientY: 200, target: overlay }]);
+      dispatchTouch(
+        overlay,
+        'touchstart',
+        [
+          { identifier: 1, clientX: 60, clientY: 200, target: overlay },
+          { identifier: 2, clientX: 260, clientY: 200, target: overlay },
+        ],
+        [{ identifier: 2, clientX: 260, clientY: 200, target: overlay }],
+      );
+      dispatchTouch(overlay, 'touchmove', [
+        { identifier: 1, clientX: 120, clientY: 200, target: overlay },
+        { identifier: 2, clientX: 200, clientY: 200, target: overlay },
+      ]);
+    });
+
+    expect(onToggleSpy).toHaveBeenCalledTimes(1);
+    expect(onToggleSpy).toHaveBeenLastCalledWith(false);
+    expect(overlay.isConnected).toBe(false);
+    expect(view.queryByTestId('overlay-surface')).toBeNull();
+
+    // Browser delivers touchend(1) then touchend(0) ONLY to the now-detached overlay node (never reaching document)
+    await act(async () => {
+      dispatchTouch(overlay, 'touchend', [{ identifier: 2, clientX: 200, clientY: 200, target: overlay }]);
+      dispatchTouch(overlay, 'touchend', []);
+    });
+
+    // Next normal pinch on workspace must immediately re-open overlay
+    const workspace = view.getByTestId('workspace-surface');
+    await act(async () => {
+      dispatchTouch(workspace, 'touchstart', [{ identifier: 3, clientX: 60, clientY: 200, target: workspace }], [{ identifier: 3, clientX: 60, clientY: 200, target: workspace }]);
+      dispatchTouch(
+        workspace,
+        'touchstart',
+        [
+          { identifier: 3, clientX: 60, clientY: 200, target: workspace },
+          { identifier: 4, clientX: 260, clientY: 200, target: workspace },
+        ],
+        [{ identifier: 4, clientX: 260, clientY: 200, target: workspace }],
+      );
+      dispatchTouch(workspace, 'touchmove', [
+        { identifier: 3, clientX: 120, clientY: 200, target: workspace },
+        { identifier: 4, clientX: 200, clientY: 200, target: workspace },
+      ]);
+    });
+    expect(onToggleSpy).toHaveBeenCalledTimes(2);
+    expect(onToggleSpy).toHaveBeenLastCalledWith(true);
+
+    // Even if touchend is never delivered at all after unmount, a fresh touchstart(1) -> touchstart(2) recovers
+    const secondOverlay = view.getByTestId('overlay-surface');
+    await act(async () => {
+      dispatchTouch(secondOverlay, 'touchstart', [{ identifier: 5, clientX: 60, clientY: 200, target: secondOverlay }], [{ identifier: 5, clientX: 60, clientY: 200, target: secondOverlay }]);
+      dispatchTouch(
+        secondOverlay,
+        'touchstart',
+        [
+          { identifier: 5, clientX: 60, clientY: 200, target: secondOverlay },
+          { identifier: 6, clientX: 260, clientY: 200, target: secondOverlay },
+        ],
+        [{ identifier: 6, clientX: 260, clientY: 200, target: secondOverlay }],
+      );
+      dispatchTouch(secondOverlay, 'touchmove', [
+        { identifier: 5, clientX: 120, clientY: 200, target: secondOverlay },
+        { identifier: 6, clientX: 200, clientY: 200, target: secondOverlay },
+      ]);
+    });
+    expect(secondOverlay.isConnected).toBe(false);
+    await act(async () => {
+      dispatchTouch(workspace, 'touchstart', [{ identifier: 7, clientX: 60, clientY: 200, target: workspace }], [{ identifier: 7, clientX: 60, clientY: 200, target: workspace }]);
+      dispatchTouch(
+        workspace,
+        'touchstart',
+        [
+          { identifier: 7, clientX: 60, clientY: 200, target: workspace },
+          { identifier: 8, clientX: 260, clientY: 200, target: workspace },
+        ],
+        [{ identifier: 8, clientX: 260, clientY: 200, target: workspace }],
+      );
+      dispatchTouch(workspace, 'touchmove', [
+        { identifier: 7, clientX: 120, clientY: 200, target: workspace },
+        { identifier: 8, clientX: 200, clientY: 200, target: workspace },
+      ]);
+    });
+    expect(onToggleSpy).toHaveBeenCalledTimes(4);
+    expect(onToggleSpy).toHaveBeenLastCalledWith(true);
+  });
+
+  it('ignores pinch-in on excluded surfaces, open Task Mode modals, or when disabled', () => {
+    const onToggle = vi.fn();
+    const view = render(h(PinchHarness, { enabled: true, withOpenModal: false, onToggle }));
+
+    for (const testId of ['rd-surface', 'xterm-surface', 'text-input']) {
       const target = view.getByTestId(testId);
       dispatchTouch(target, 'touchstart', [
         { clientX: 50, clientY: 180, target },
@@ -226,7 +396,30 @@ describe('task-mode pinch gesture helpers', () => {
     }
     expect(onToggle).not.toHaveBeenCalled();
 
-    view.rerender(h(PinchHarness, { enabled: false, onToggle }));
+    // Open blocking Task Mode modal/lightbox surfaces block even workspace background touches
+    view.rerender(h(PinchHarness, { enabled: true, withOpenModal: true, onToggle }));
+    for (const testId of [
+      'workspace-surface',
+      'lightbox-surface',
+      'brief-surface',
+      'tm-modal-backdrop',
+      'tm-composer-dialog',
+      'tm-composer-title',
+    ]) {
+      const target = view.getByTestId(testId);
+      dispatchTouch(target, 'touchstart', [
+        { clientX: 50, clientY: 180, target },
+        { clientX: 250, clientY: 180, target },
+      ]);
+      dispatchTouch(target, 'touchmove', [
+        { clientX: 120, clientY: 180, target },
+        { clientX: 180, clientY: 180, target },
+      ]);
+      dispatchTouch(target, 'touchend', []);
+    }
+    expect(onToggle).not.toHaveBeenCalled();
+
+    view.rerender(h(PinchHarness, { enabled: false, withOpenModal: false, onToggle }));
     const workspace = view.getByTestId('workspace-surface');
     dispatchTouch(workspace, 'touchstart', [
       { clientX: 50, clientY: 180, target: workspace },
