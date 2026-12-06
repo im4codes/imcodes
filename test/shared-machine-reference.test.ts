@@ -203,6 +203,11 @@ describe('unified composer & citation machine references', () => {
   });
 
   it('scans adversarial ^^( payloads in O(n) linear time without backtracking', () => {
+    const small = `${'^^('.repeat(5_000)}${'^^(1)-('.repeat(2_000)}^^(9535523706)-(211)`;
+    const smallStart = performance.now();
+    splitTextByRemoteDesktopAndMachineReferences(small);
+    const smallMs = performance.now() - smallStart;
+
     const adversarial = `${'^^('.repeat(50_000)}${'^^(1)-('.repeat(20_000)}^^(9535523706)-(211)`;
     const startedAt = performance.now();
     const segments = splitTextByRemoteDesktopAndMachineReferences(adversarial);
@@ -212,7 +217,10 @@ describe('unified composer & citation machine references', () => {
       ...Array<string>(20_000).fill('1'),
       '9535523706',
     ]);
-    expect(elapsedMs).toBeLessThan(200);
+    // 10x input must scale near-linearly (O(n^2) backtracking would ~100x and take many seconds),
+    // while allowing V8 coverage instrumentation overhead in Coverage shards.
+    expect(elapsedMs).toBeLessThan(2_500);
+    expect(elapsedMs).toBeLessThan(Math.max(smallMs * 25, 250));
   });
 
   it('guarantees strict O(n) single-pass prefix discovery across pathological mixed distributions', () => {

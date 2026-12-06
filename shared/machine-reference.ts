@@ -199,6 +199,13 @@ export type MachineReferenceScanResult =
   | { matched: true; end: number; targetId: string; name?: string }
   | { matched: false; nextScanFrom: number };
 
+function isWhitespaceChar(ch: string): boolean {
+  if (ch <= ' ') {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
+  }
+  return ch.charCodeAt(0) >= 0x80 && /\s/.test(ch);
+}
+
 export function scanMachineReferenceAt(
   text: string,
   start: number,
@@ -207,6 +214,7 @@ export function scanMachineReferenceAt(
   const idStart = start + MACHINE_MARKER_PREFIX.length;
   const idScanEnd = Math.min(text.length, idStart + MACHINE_ID_MAX_SCAN_UNITS);
   let closeIdx = -1;
+  const extraFirst = extraStopPrefix?.[0];
   for (let i = idStart; i < idScanEnd; i += 1) {
     const ch = text[i]!;
     if (ch === ')') {
@@ -215,11 +223,9 @@ export function scanMachineReferenceAt(
     }
     if (
       ch === '('
-      || ch === '\n'
-      || ch === '\r'
-      || /\s/.test(ch)
-      || text.startsWith(MACHINE_MARKER_PREFIX, i)
-      || (extraStopPrefix && text.startsWith(extraStopPrefix, i))
+      || isWhitespaceChar(ch)
+      || (ch === '^' && text.startsWith(MACHINE_MARKER_PREFIX, i))
+      || (extraStopPrefix && ch === extraFirst && text.startsWith(extraStopPrefix, i))
     ) {
       return { matched: false, nextScanFrom: i === idStart ? idStart : i };
     }

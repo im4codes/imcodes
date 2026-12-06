@@ -769,6 +769,7 @@ jobs:
           cache: 'npm'
       - name: Install Linux musl tools
         run: |
+          ./scripts/ci-apt-hardening.sh
           sudo apt-get update
           sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
@@ -1915,6 +1916,7 @@ jobs:
       - name: Install Linux musl toolchain
         if: runner.os == 'Linux'
         run: |
+          ./scripts/ci-apt-hardening.sh
           sudo apt-get update
           sudo apt-get install -y musl-tools
       - name: Import Windows release-signing certificate
