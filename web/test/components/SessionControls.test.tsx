@@ -14040,12 +14040,13 @@ afterEach(() => {
       }
     });
 
-    it('opens VoiceOverlay once per pendingVoiceOpenNonce when enabled and skips opening when inputDisabled', async () => {
+    it('launches inline composer voice for pendingVoiceOpenNonce when enabled, ignores inputDisabled, focuses if already active, and falls back once when unavailable', async () => {
       const onConsumed = vi.fn();
       const ws = makeWs();
       const view = render(
         <SessionControls
           ws={ws as any}
+          connected
           activeSession={null}
           quickData={makeQuickData() as any}
           pendingVoiceOpenNonce={1}
@@ -14053,14 +14054,16 @@ afterEach(() => {
         />,
       );
 
-      // When inputDisabled (!hasSession), nonce is consumed without opening VoiceOverlay.
+      // When inputDisabled (!hasSession), nonce is consumed without starting inline voice or opening VoiceOverlay.
       await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(1));
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
       expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
 
-      // When an active enabled session receives a new nonce, VoiceOverlay opens once and consumes it.
+      // When an active enabled session receives a new nonce and VoiceInput is available, inline voice starts and composer is focused.
       view.rerender(
         <SessionControls
           ws={ws as any}
+          connected
           activeSession={makeSession({ name: 'voice-enabled' })}
           quickData={makeQuickData() as any}
           pendingVoiceOpenNonce={2}
@@ -14068,15 +14071,18 @@ afterEach(() => {
         />,
       );
       await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(2));
-      expect(screen.getByRole('button', { name: 'voice-overlay-close' })).toBeTruthy();
-
-      // Closing VoiceOverlay with the same nonce does not re-open; a new nonce opens again.
-      fireEvent.click(screen.getByRole('button', { name: 'voice-overlay-close' }));
+      await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1));
       expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      expect(document.activeElement).toBe(input);
 
+      // Triggering another nonce while inline voice is already active focuses composer without restarting VoiceInput or opening VoiceOverlay.
+      act(() => input.blur());
+      expect(document.activeElement).not.toBe(input);
       view.rerender(
         <SessionControls
           ws={ws as any}
+          connected
           activeSession={makeSession({ name: 'voice-enabled' })}
           quickData={makeQuickData() as any}
           pendingVoiceOpenNonce={3}
@@ -14084,8 +14090,197 @@ afterEach(() => {
         />,
       );
       await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(3));
-      expect(screen.getByRole('button', { name: 'voice-overlay-close' })).toBeTruthy();
-      view.unmount();
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
+      expect(document.activeElement).toBe(input);
+
+      // Stop inline voice, then simulate unavailable VoiceInput -> falls back once per nonce to VoiceOverlay.
+      const activeMic = document.querySelector('.btn-voice-inline-active') as HTMLButtonElement;
+      expect(activeMic).toBeTruthy();
+      fireEvent.click(activeMic);
+      await waitFor(() => expect(document.querySelector('.btn-voice-inline-active')).toBeNull());
+
+      voiceOverlayMock.inputAvailable = false;
+      try {
+        view.rerender(
+          <SessionControls
+            ws={ws as any}
+            connected
+            activeSession={makeSession({ name: 'voice-enabled' })}
+            quickData={makeQuickData() as any}
+            pendingVoiceOpenNonce={4}
+            onPendingVoiceOpenConsumed={onConsumed}
+          />,
+        );
+        await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(4));
+        expect(screen.getByRole('button', { name: 'voice-overlay-close' })).toBeTruthy();
+        expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+
+        // Closing VoiceOverlay and re-rendering with the same nonce does not re-open it.
+        fireEvent.click(screen.getByRole('button', { name: 'voice-overlay-close' }));
+        expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
+        view.rerender(
+          <SessionControls
+            ws={ws as any}
+            connected
+            activeSession={makeSession({ name: 'voice-enabled' })}
+            quickData={makeQuickData() as any}
+            pendingVoiceOpenNonce={4}
+            onPendingVoiceOpenConsumed={onConsumed}
+          />,
+        );
+        expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
+      } finally {
+        voiceOverlayMock.inputAvailable = true;
+        view.unmount();
+      }
+    });
+
+    it('applies non-blocking polishTranscriptViaNativePro after inline voice stop without overwriting manual edits or sent messages', async () => {
+      const polishTranscript = vi.fn();
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        Plugins: {
+          ImcodesPro: {
+            polishTranscript,
+          },
+        },
+      });
+      mockI18n.resolvedLanguage = 'en';
+
+      try {
+        const ws = makeWs();
+        const view = render(
+          <SessionControls
+            ws={ws as any}
+            connected
+            activeSession={makeSession({ name: 'voice-polish', project: 'codedeck' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const input = screen.getByRole('textbox') as HTMLDivElement;
+
+        // 1. Whitespace-only dictation skips native polish completely.
+        act(() => input.focus());
+        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1));
+        act(() => {
+          voiceOverlayMock.onResult?.('   ', true);
+        });
+        fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+        await waitFor(() => expect(voiceOverlayMock.stopListening).toHaveBeenCalledTimes(1));
+        expect(polishTranscript).not.toHaveBeenCalled();
+
+        // 2. Non-empty inline dictation polishes only the dictated segment, preserving prefix & suffix.
+        let resolveSegmentPolish!: (value: { text: string }) => void;
+        polishTranscript.mockImplementationOnce(
+          () => new Promise<{ text: string }>((resolve) => {
+            resolveSegmentPolish = resolve;
+          }),
+        );
+        input.textContent = 'prefix  suffix';
+        fireEvent.input(input);
+        const sel = window.getSelection()!;
+        const caretRange = document.createRange();
+        caretRange.setStart(input.firstChild as Text, 7);
+        caretRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(caretRange);
+
+        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2));
+        act(() => {
+          voiceOverlayMock.onResult?.('raw words', false);
+        });
+        expect(input.textContent).toBe('prefix raw words suffix');
+        fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+        await waitFor(() => expect(polishTranscript).toHaveBeenCalledTimes(1));
+        expect(polishTranscript).toHaveBeenLastCalledWith({
+          text: 'raw words',
+          project: 'codedeck',
+          language: 'en',
+        });
+
+        await act(async () => {
+          resolveSegmentPolish({ text: 'Polished words.' });
+          await Promise.resolve();
+        });
+        await waitFor(() => expect(input.textContent).toBe('prefix Polished words. suffix'));
+
+        // 3. Manual composer edit while polish is in-flight prevents overwriting the user's edit.
+        let resolveEditedPolish!: (value: { text: string }) => void;
+        polishTranscript.mockImplementationOnce(
+          () => new Promise<{ text: string }>((resolve) => {
+            resolveEditedPolish = resolve;
+          }),
+        );
+        input.textContent = '';
+        fireEvent.input(input);
+        act(() => input.focus());
+        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(3));
+        act(() => {
+          voiceOverlayMock.onResult?.('rough draft', true);
+        });
+        fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+        await waitFor(() => expect(polishTranscript).toHaveBeenCalledTimes(2));
+
+        input.textContent = 'manual replacement';
+        fireEvent.input(input);
+        await act(async () => {
+          resolveEditedPolish({ text: 'Stale polish' });
+          await Promise.resolve();
+        });
+        expect(input.textContent).toBe('manual replacement');
+
+        // 4. Synchronous send while polish is in-flight sends immediately and does not resurrect text in composer.
+        let resolveSentPolish!: (value: { text: string }) => void;
+        polishTranscript.mockImplementationOnce(
+          () => new Promise<{ text: string }>((resolve) => {
+            resolveSentPolish = resolve;
+          }),
+        );
+        input.textContent = '';
+        fireEvent.input(input);
+        act(() => input.focus());
+        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(4));
+        act(() => {
+          voiceOverlayMock.onResult?.('send immediately', true);
+        });
+        fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+        await waitFor(() => expect(polishTranscript).toHaveBeenCalledTimes(3));
+
+        fireEvent.click(screen.getByRole('button', { name: /send/i }));
+        expectLastSendPayload(ws, { sessionName: 'voice-polish', text: 'send immediately' });
+        expect(input.textContent).toBe('');
+
+        await act(async () => {
+          resolveSentPolish({ text: 'Send immediately, polished.' });
+          await Promise.resolve();
+        });
+        expect(input.textContent).toBe('');
+
+        // 5. Rejected polish call fails open quietly and preserves raw dictated text.
+        polishTranscript.mockRejectedValueOnce(new Error('apple-intelligence-unavailable'));
+        act(() => input.focus());
+        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(5));
+        act(() => {
+          voiceOverlayMock.onResult?.('keep raw text', true);
+        });
+        fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+        await waitFor(() => expect(polishTranscript).toHaveBeenCalledTimes(4));
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(input.textContent).toBe('keep raw text');
+        view.unmount();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 });

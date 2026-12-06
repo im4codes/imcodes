@@ -46,6 +46,7 @@ import {
   type ActiveVoiceServiceInfo,
 } from '../voice-recognition-backend.js';
 import { VoiceOverlay } from './VoiceOverlay.js';
+import { hasNativeProPlugin, polishTranscriptViaNativePro } from '../pro-extension.js';
 import {
   encodeVoiceHotwordProjectKey,
   hasVoiceHotwordsSettingsHandler,
@@ -3513,7 +3514,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [inlineVoicePermissionTarget, setInlineVoicePermissionTarget] = useState<'mic' | 'speech' | null>(null);
   const inlineVoiceActiveRef = useRef(false);
   const inlineVoiceTokenRef = useRef(0);
+  const inlineVoicePolishTokenRef = useRef(0);
   const inlineVoiceDrainingTokenRef = useRef<number | null>(null);
+  const resolvedInlinePolishProjectRef = useRef<string | undefined>(undefined);
+  resolvedInlinePolishProjectRef.current = activeSession?.project?.trim() || undefined;
+  const resolvedInlinePolishLanguageRef = useRef<string | undefined>(undefined);
+  resolvedInlinePolishLanguageRef.current = (
+    i18n?.resolvedLanguage
+    || i18n?.language
+    || (typeof document !== 'undefined' ? document.documentElement?.lang : '')
+    || ''
+  ).trim() || undefined;
+  const quickDataDataRef = useRef(quickData.data);
+  quickDataDataRef.current = quickData.data;
+  const activeSessionIncognitoRef = useRef(false);
+  const publishComposerTextRef = useRef<(text: string) => void>(() => {});
+  const applyInlineVoiceSegmentUpdateRef = useRef<(
+    target: HTMLElement,
+    nextPartial: string,
+    options: {
+      preserveRobot: boolean;
+      restoreCaretInDom: boolean;
+      remapSelection: boolean;
+      historySnapshotText: string;
+    },
+  ) => string>(() => '');
   const inlineVoiceRecognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inlineVoiceRobotHostRef = useRef<HTMLSpanElement | null>(null);
   const programmaticVoiceWriteRef = useRef(false);
@@ -4566,6 +4591,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const publishComposerText = useCallback((text: string) => {
     onComposerTextChange?.(text);
   }, [onComposerTextChange]);
+  publishComposerTextRef.current = publishComposerText;
   // History navigation state
   const histIdxRef = useRef(-1);   // -1 = not navigating; 0 = most recent
   const draftRef = useRef('');      // saved unsent text while navigating
@@ -4575,6 +4601,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const attachmentDraftRef = useRef<ComposerAttachmentRecord[]>([]);
   const activeSessionIncognito = isIncognitoSession(activeSession)
     || (activeSession?.name ? isIncognitoTimelineSession(serverId ?? null, activeSession.name) : false);
+  activeSessionIncognitoRef.current = activeSessionIncognito;
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId);
   composerDraftScopeRef.current = composerDraftScope;
   useEffect(() => {
@@ -8702,6 +8729,96 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     [],
   );
 
+  const applyInlineVoiceSegmentUpdate = useCallback((
+    target: HTMLElement,
+    nextPartial: string,
+    options: {
+      preserveRobot: boolean;
+      restoreCaretInDom: boolean;
+      remapSelection: boolean;
+      historySnapshotText: string;
+    },
+  ): string => {
+    const seg = inlineVoiceSegmentRef.current;
+    const prevBeforeLen = seg.caretAfterSegment;
+    const prefixLen = seg.prefix.replace(/\r\n?/g, '\n').length;
+    const isFocused = typeof document !== 'undefined' && document.activeElement === target;
+    const liveSel = options.remapSelection ? getComposerSelectionOffsets(target) : null;
+    const savedSel = options.remapSelection
+      && !liveSel
+      && lastComposerSelectionRef.current?.textSnapshot === options.historySnapshotText
+      ? { start: lastComposerSelectionRef.current.start, end: lastComposerSelectionRef.current.end }
+      : null;
+    const priorSel = options.remapSelection ? (liveSel ?? savedSel) : null;
+
+    seg.hasCommittedPartial = true;
+    seg.partial = nextPartial;
+    const needSep = seg.prefix.length > 0
+      && !/[\s\n]$/.test(seg.prefix)
+      && nextPartial.length > 0
+      && !/^[,.!?;:，。！？；：\s]/.test(nextPartial);
+    const sep = needSep ? ' ' : '';
+    const before = `${seg.prefix}${sep}${nextPartial}`;
+    const newBeforeLen = before.replace(/\r\n?/g, '\n').length;
+    seg.caretAfterSegment = newBeforeLen;
+
+    programmaticVoiceWriteRef.current = true;
+    try {
+      writeInlineVoiceSegmentDom(
+        target,
+        before,
+        seg.suffix,
+        options.preserveRobot ? inlineVoiceRobotHostRef.current : null,
+        options.restoreCaretInDom && isFocused,
+      );
+      const currentEditingAfterWrite = readComposerElementText(target, { preserveEditingLines: true });
+      seg.lastWrittenEditingText = currentEditingAfterWrite;
+      if (options.remapSelection) {
+        const mappedSel = remapSelectionAcrossInlineVoiceDrain(
+          priorSel,
+          prefixLen,
+          prevBeforeLen,
+          newBeforeLen,
+          currentEditingAfterWrite.length,
+        );
+        if (isFocused || liveSel !== null) {
+          setComposerSelectionOffsets(target, mappedSel.start, mappedSel.end);
+        }
+        lastComposerSelectionRef.current = {
+          start: mappedSel.start,
+          end: mappedSel.end,
+          textSnapshot: currentEditingAfterWrite,
+        };
+      }
+    } finally {
+      programmaticVoiceWriteRef.current = false;
+    }
+
+    const currentPlain = readComposerElementText(target);
+    const currentEditing = seg.lastWrittenEditingText;
+    const nextHasText = !!currentPlain.trim();
+    hasTextRef.current = nextHasText;
+    setHasText(nextHasText);
+    publishComposerTextRef.current(currentPlain);
+    syncHistoryEditOrDraft(
+      currentEditing,
+      getNavigableHistory(
+        quickDataDataRef.current,
+        activeSessionIncognitoRef.current ? undefined : resolveLiveSession()?.name ?? undefined,
+      ),
+    );
+    syncMobileComposerMetrics();
+    scrollComposerToInlineVoiceTail(
+      target,
+      options.preserveRobot ? inlineVoiceRobotHostRef.current : null,
+      0,
+      newBeforeLen >= currentEditing.length,
+      newBeforeLen,
+    );
+    return currentEditing;
+  }, [resolveLiveSession, syncHistoryEditOrDraft, syncMobileComposerMetrics]);
+  applyInlineVoiceSegmentUpdateRef.current = applyInlineVoiceSegmentUpdate;
+
   const stopInlineVoice = useCallback((options?: {
     abort?: boolean;
     restoreCaret?: boolean;
@@ -8710,6 +8827,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const abort = options?.abort ?? true;
     const wasActive = inlineVoiceActiveRef.current;
     const activeToken = inlineVoiceTokenRef.current;
+    inlineVoicePolishTokenRef.current += 1;
     if (abort) {
       inlineVoiceTokenRef.current += 1;
       inlineVoiceDrainingTokenRef.current = null;
@@ -8765,15 +8883,56 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       void Promise.resolve(VoiceInput.stopListening({ abort }))
         .catch(() => {})
         .finally(() => {
-          if (!abort && inlineVoiceDrainingTokenRef.current === activeToken && inlineVoiceTokenRef.current === activeToken) {
-            inlineVoiceDrainingTokenRef.current = null;
-            inlineVoiceTokenRef.current += 1;
+          if (abort || inlineVoiceDrainingTokenRef.current !== activeToken || inlineVoiceTokenRef.current !== activeToken) {
+            return;
           }
+          inlineVoiceDrainingTokenRef.current = null;
+          const completedToken = ++inlineVoiceTokenRef.current;
+          if (!mountedRef.current || !hasNativeProPlugin()) return;
+          const target = divRef.current;
+          if (!target || !target.isConnected) return;
+          const seg = inlineVoiceSegmentRef.current;
+          const rawDictated = seg.partial;
+          if (!seg.hasCommittedPartial || !rawDictated.trim()) return;
+          const expectedSnapshot = readComposerElementText(target, { preserveEditingLines: true });
+          if (expectedSnapshot !== seg.lastWrittenEditingText) return;
+
+          const polishToken = ++inlineVoicePolishTokenRef.current;
+          const polishLanguage = resolvedInlinePolishLanguageRef.current;
+          const polishProject = resolvedInlinePolishProjectRef.current;
+          const polishContext = (polishLanguage || polishProject)
+            ? {
+                ...(polishLanguage ? { language: polishLanguage } : {}),
+                ...(polishProject ? { project: polishProject } : {}),
+              }
+            : undefined;
+
+          void polishTranscriptViaNativePro(rawDictated, polishContext)
+            .then((polished) => {
+              if (!mountedRef.current) return;
+              if (inlineVoicePolishTokenRef.current !== polishToken) return;
+              if (inlineVoiceTokenRef.current !== completedToken) return;
+              if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) return;
+              const liveEl = divRef.current;
+              if (!liveEl || !liveEl.isConnected) return;
+              const currentSnapshot = readComposerElementText(liveEl, { preserveEditingLines: true });
+              if (currentSnapshot !== expectedSnapshot) return;
+              if (!polished.trim() || polished === rawDictated) return;
+
+              applyInlineVoiceSegmentUpdateRef.current(liveEl, polished, {
+                preserveRobot: false,
+                restoreCaretInDom: false,
+                remapSelection: true,
+                historySnapshotText: expectedSnapshot,
+              });
+            })
+            .catch(() => {});
         });
     }
   }, []);
 
   const handleSend = useCallback(() => {
+    inlineVoicePolishTokenRef.current += 1;
     if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
       stopInlineVoice({ abort: true, restoreCaret: false });
     }
@@ -8961,6 +9120,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
 
   const interruptInlineVoiceForManualEdit = useCallback(() => {
+    inlineVoicePolishTokenRef.current += 1;
     if (!inlineVoiceActiveRef.current && inlineVoiceDrainingTokenRef.current === null) return;
     const wasActive = inlineVoiceActiveRef.current;
     inlineVoiceTokenRef.current += 1;
@@ -8984,6 +9144,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
   interruptInlineVoiceRef.current = interruptInlineVoiceForManualEdit;
   const invalidateInlineVoiceIfPendingEdit = useCallback(() => {
+    if (!programmaticVoiceWriteRef.current) {
+      inlineVoicePolishTokenRef.current += 1;
+    }
     if (
       !programmaticVoiceWriteRef.current
       && (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null)
@@ -9036,6 +9199,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
 
     const token = ++inlineVoiceTokenRef.current;
+    inlineVoicePolishTokenRef.current += 1;
     inlineVoiceDrainingTokenRef.current = null;
     inlineVoiceActiveRef.current = true;
     setInlineVoiceActive(true);
@@ -9080,78 +9244,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
         }
         if (!partial && !seg.hasCommittedPartial) return;
-        const isFocused = typeof document !== 'undefined' && document.activeElement === target;
-        const liveSel = isDraining ? getComposerSelectionOffsets(target) : null;
-        const savedSel = isDraining && !liveSel && lastComposerSelectionRef.current?.textSnapshot === seg.lastWrittenEditingText
-          ? { start: lastComposerSelectionRef.current.start, end: lastComposerSelectionRef.current.end }
-          : null;
-        const priorDrainSel = isDraining ? (liveSel ?? savedSel) : null;
-        const prevBeforeLen = seg.caretAfterSegment;
-        const prefixLen = seg.prefix.replace(/\r\n?/g, '\n').length;
-        seg.hasCommittedPartial = true;
-        seg.partial = partial;
-        const needSep = seg.prefix.length > 0
-          && !/[\s\n]$/.test(seg.prefix)
-          && partial.length > 0
-          && !/^[,.!?;:，。！？；：\s]/.test(partial);
-        const sep = needSep ? ' ' : '';
-        const before = `${seg.prefix}${sep}${partial}`;
-        const newBeforeLen = before.replace(/\r\n?/g, '\n').length;
-        seg.caretAfterSegment = newBeforeLen;
-
-        programmaticVoiceWriteRef.current = true;
-        try {
-          writeInlineVoiceSegmentDom(
-            target,
-            before,
-            seg.suffix,
-            inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
-            !isDraining && isFocused,
-          );
-          const currentEditingAfterWrite = readComposerElementText(target, { preserveEditingLines: true });
-          seg.lastWrittenEditingText = currentEditingAfterWrite;
-          if (isDraining) {
-            const mappedDrainSel = remapSelectionAcrossInlineVoiceDrain(
-              priorDrainSel,
-              prefixLen,
-              prevBeforeLen,
-              newBeforeLen,
-              currentEditingAfterWrite.length,
-            );
-            if (isFocused || liveSel !== null) {
-              setComposerSelectionOffsets(target, mappedDrainSel.start, mappedDrainSel.end);
-            }
-            lastComposerSelectionRef.current = {
-              start: mappedDrainSel.start,
-              end: mappedDrainSel.end,
-              textSnapshot: currentEditingAfterWrite,
-            };
-          }
-        } finally {
-          programmaticVoiceWriteRef.current = false;
-        }
-
-        const currentPlain = readComposerElementText(target);
-        const currentEditing = seg.lastWrittenEditingText;
-        const nextHasText = !!currentPlain.trim();
-        hasTextRef.current = nextHasText;
-        setHasText(nextHasText);
-        publishComposerText(currentPlain);
-        syncHistoryEditOrDraft(
-          currentEditing,
-          getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
-        );
-        syncMobileComposerMetrics();
+        applyInlineVoiceSegmentUpdate(target, partial, {
+          preserveRobot: inlineVoiceActiveRef.current,
+          restoreCaretInDom: !isDraining,
+          remapSelection: isDraining,
+          historySnapshotText: seg.lastWrittenEditingText,
+        });
         if (inlineVoiceActiveRef.current) {
           pulseInlineRecognizing();
         }
-        scrollComposerToInlineVoiceTail(
-          target,
-          inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
-          0,
-          newBeforeLen >= currentEditing.length,
-          newBeforeLen,
-        );
       },
       (listening) => {
         if (inlineVoiceTokenRef.current !== token) return;
@@ -9207,17 +9308,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     return true;
   }, [
-    activeSession?.name,
-    activeSessionIncognito,
+    applyInlineVoiceSegmentUpdate,
     focusComposerForTyping,
-    publishComposerText,
     pulseInlineRecognizing,
-    quickData.data,
     resolvedVoiceHotwordProjectKey,
     showSendWarning,
     stopInlineVoice,
-    syncHistoryEditOrDraft,
-    syncMobileComposerMetrics,
     t,
   ]);
 
@@ -9304,9 +9400,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     consumedVoiceOpenNonceRef.current = pendingVoiceOpenNonce;
     onPendingVoiceOpenConsumed?.(pendingVoiceOpenNonce);
     if (inputDisabled) return;
-    setVoiceOverlayAutoStart(true);
-    setVoiceOpen(true);
-  }, [inputDisabled, onPendingVoiceOpenConsumed, pendingVoiceOpenNonce]);
+    if (inlineVoiceActiveRef.current) {
+      focusComposerForTyping({ moveCursorToEnd: true });
+      return;
+    }
+    if (!startInlineVoice()) {
+      openStandardVoiceOverlay();
+    }
+  }, [focusComposerForTyping, inputDisabled, onPendingVoiceOpenConsumed, openStandardVoiceOverlay, pendingVoiceOpenNonce, startInlineVoice]);
 
   useEffect(() => {
     if (inputDisabled) {
