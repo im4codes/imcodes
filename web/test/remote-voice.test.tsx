@@ -6816,4 +6816,158 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('counterexample (Round 1 P0 #1): VoiceInput aborts HTTP busy-recheck immediately on release and prevents late aborted eager from clearing next utterance prime PCM', async () => {
+    vi.useFakeTimers();
+    const prevTranscribePcm = (streamingBridge as Record<string, unknown>).transcribePcm;
+    const prevAddListener = streamingBridge.addListener.getMockImplementation();
+    try {
+      const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+      const transcribePcm = vi.fn(async () => ({ text: '释放立即本地兜底' }));
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+            ],
+          },
+        ],
+      });
+      streamingBridge.available.mockResolvedValue({ available: true });
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.start.mockResolvedValue({});
+      streamingBridge.stop.mockResolvedValue(undefined);
+      (streamingBridge as Record<string, unknown>).transcribePcm = transcribePcm;
+
+      // Case A: Release during hung HTTP busy-recheck exits immediately without waiting for HTTP and finalizes PCM locally!
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: true, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now() - 60_000,
+      });
+      let fetchCalls = 0;
+      let resolveHungRecheck!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return {
+            primaryDeviceId: 'pc-1',
+            canManageServerSharing: false,
+            providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: true, shareScope: 'account', isOwnDevice: true }],
+          };
+        }
+        return new Promise<RemoteVoiceProvidersSnapshot>((res) => {
+          resolveHungRecheck = res;
+        });
+      });
+
+      const releaseResults: Array<{ text: string; isFinal: boolean }> = [];
+      const startReleaseP = VoiceInput.startListening((t, f) => releaseResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(260); // enter hung fetchCalls === 2 inside busy re-check
+      expect(fetchCalls).toBe(2);
+      audio.emitSamples(new Float32Array([0.5, -0.5, 0.25, -0.25]));
+
+      // Release BEFORE resolveHungRecheck ever resolves: stopListening MUST complete promptly and transcribe PCM!
+      const stopReleaseP = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(stopReleaseP).resolves.toBeUndefined();
+      await expect(startReleaseP).resolves.toBe(false);
+      expect(transcribePcm).toHaveBeenCalledTimes(1);
+      expect(releaseResults).toEqual([{ text: '释放立即本地兜底', isFinal: true }]);
+      // Resolve orphaned hung HTTP fetch late -> must not disrupt subsequent clean state
+      resolveHungRecheck?.({
+        primaryDeviceId: 'pc-1',
+        canManageServerSharing: false,
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+      });
+
+      // Case B: Abort #1 while its HTTP route check is hung, immediately start #2 with PCM, then resolve #1 late ->
+      // #1's delayed teardown MUST NOT cancel #2's prime PCM or emit extra route checks!
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: true, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now() - 60_000,
+      });
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-case-b' });
+      let resolveOldHungFetch!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      let caseBCall = 0;
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(async () => {
+        caseBCall += 1;
+        if (caseBCall === 1) {
+          return new Promise<RemoteVoiceProvidersSnapshot>((res) => {
+            resolveOldHungFetch = res;
+          });
+        }
+        return {
+          primaryDeviceId: 'pc-1',
+          canManageServerSharing: false,
+          providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        };
+      });
+
+      const startOldP = VoiceInput.startListening(() => {});
+      await vi.advanceTimersByTimeAsync(10);
+      expect(caseBCall).toBe(1);
+      await VoiceInput.stopListening({ abort: true });
+      await expect(startOldP).resolves.toBe(false);
+
+      // Immediately start #2 (needs async WS ticket) and capture pre-roll PCM BEFORE #1's late promise resolves
+      let resolveTicket2!: (res: { ticket: string }) => void;
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementationOnce(
+        () => new Promise<{ ticket: string }>((res) => { resolveTicket2 = res; }),
+      );
+      const rNext: string[] = [];
+      const startNextP = VoiceInput.startListening((t, f) => { if (f) rNext.push(t); });
+      await vi.advanceTimersByTimeAsync(10);
+      audio.emitSamples(new Float32Array([0.6, -0.6, 0.4, -0.4]));
+
+      // Now #1's delayed HTTP resolves: MUST NOT clear #2's active service or #2's primed PCM!
+      resolveOldHungFetch({
+        primaryDeviceId: 'pc-1',
+        canManageServerSharing: false,
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: true, shareScope: 'account', isOwnDevice: true }],
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(caseBCall).toBe(2); // #1 did NOT fire extra recheck fetches after abort
+      expect(VoiceInput.getActiveVoiceService()?.kind).toBe('remote_desktop');
+
+      // Complete #2 WS handshake and verify #2's pre-roll PCM stayed alive and flushed!
+      resolveTicket2({ ticket: 't-case-b-2' });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const wsNext = FakeWebSocket.instances[0]!;
+      wsNext.emitOpen();
+      const sNext = JSON.parse(wsNext.sent[0]!) as { sessionId: string };
+      wsNext.emitMessage({ type: 'voice.session.ready', sessionId: sNext.sessionId });
+      await expect(startNextP).resolves.toBe(true);
+      expect(wsNext.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true);
+      wsNext.emitMessage({ type: 'voice.session.result', sessionId: sNext.sessionId, text: '第二句音频完整', isFinal: true });
+      wsNext.emitMessage({ type: 'voice.session.end', sessionId: sNext.sessionId });
+      await VoiceInput.stopListening({ abort: false });
+      expect(rNext).toEqual(['第二句音频完整']);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      await VoiceInput.stopListening({ abort: true });
+      if (prevAddListener) {
+        streamingBridge.addListener.mockImplementation(prevAddListener);
+      }
+      if (prevTranscribePcm !== undefined) {
+        (streamingBridge as Record<string, unknown>).transcribePcm = prevTranscribePcm;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).transcribePcm;
+      }
+      vi.useRealTimers();
+    }
+  });
 });

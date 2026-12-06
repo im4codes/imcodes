@@ -764,6 +764,9 @@ interface EagerRemoteStartState {
   maxAudioLevel?: number;
   onListeningChange?: (listening: boolean) => void;
   adoptedOwner: CaptureOwner | null;
+  primeOwnerToken: symbol;
+  abortCtrl: AbortController;
+  retryAbortCtrl: AbortController;
   wakeBusyDrainWait?: (() => void) | null;
   handoffPromise: Promise<void>;
   resolveHandoff: () => void;
@@ -800,6 +803,34 @@ function cancelPendingDeferredRemotePrime(): void {
   _pendingDeferredRemotePrime = false;
 }
 
+function cancelPendingEagerRemoteStart(eager: EagerRemoteStartState, abortEager: boolean): void {
+  if (abortEager) {
+    eager.aborted = true;
+    eager.abortCtrl.abort();
+  } else {
+    eager.releasedToSend = true;
+  }
+  eager.wakeBusyDrainWait?.();
+  eager.retryAbortCtrl.abort();
+  if (!abortEager) {
+    return;
+  }
+  if (_pendingRemoteStart === eager) {
+    _pendingRemoteStart = null;
+  }
+  cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
+  if (eager.listeningNotified) {
+    eager.listeningNotified = false;
+    _listening = false;
+    eager.onListeningChange?.(false);
+  }
+  if (eager.adoptedOwner) {
+    retireOwner(eager.adoptedOwner);
+  }
+  eager.resolveHandoff();
+  eager.resolveDone();
+}
+
 function invalidateVoiceSessionsOnAuthScopeChange(): void {
   _pendingLocalHandoff?.cancel();
   _primedOutcome = null;
@@ -819,20 +850,7 @@ function invalidateVoiceSessionsOnAuthScopeChange(): void {
     }
   }
   if (_pendingRemoteStart && !_pendingRemoteStart.aborted) {
-    const eager = _pendingRemoteStart;
-    _pendingRemoteStart = null;
-    eager.aborted = true;
-    eager.wakeBusyDrainWait?.();
-    cancelRemoteVoiceCapturePrime();
-    if (eager.listeningNotified) {
-      eager.listeningNotified = false;
-      eager.onListeningChange?.(false);
-    }
-    if (eager.adoptedOwner) {
-      retireOwner(eager.adoptedOwner);
-    }
-    eager.resolveHandoff();
-    eager.resolveDone();
+    cancelPendingEagerRemoteStart(_pendingRemoteStart, true);
   }
   if (_pendingRemoteAbort) {
     const ctrl = _pendingRemoteAbort;
@@ -3722,19 +3740,14 @@ export async function startListening(
       if (!prevPending.aborted && prevPending.releasedToSend) {
         await prevPending.handoffPromise;
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
-          if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
+          if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
             setActiveVoiceService(null);
           }
           return false;
         }
         continue;
       }
-      prevPending.aborted = true;
-      prevPending.resolveHandoff();
-      prevPending.resolveDone();
-      if (_pendingRemoteStart === prevPending) {
-        _pendingRemoteStart = null;
-      }
+      cancelPendingEagerRemoteStart(prevPending, true);
     }
     let resolveHandoff!: () => void;
     const handoffPromise = new Promise<void>((res) => {
@@ -3755,6 +3768,9 @@ export async function startListening(
       failedPermission: false,
       onListeningChange,
       adoptedOwner: null,
+      primeOwnerToken: Symbol('eager-remote-prime'),
+      abortCtrl: new AbortController(),
+      retryAbortCtrl: new AbortController(),
       handoffPromise,
       resolveHandoff,
       donePromise,
@@ -3769,7 +3785,7 @@ export async function startListening(
       await (_pendingRemoteStopMicReleased ?? _pendingRemoteStop);
       if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
         if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
-        if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
+        if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
           setActiveVoiceService(null);
         }
         eager.resolveHandoff();
@@ -3792,7 +3808,7 @@ export async function startListening(
       await stopMismatchedActiveRemoteSession();
       if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
         if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
-        if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
+        if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
           setActiveVoiceService(null);
         }
         eager.resolveHandoff();
@@ -3805,6 +3821,7 @@ export async function startListening(
     if (!eager.releasedToSend) {
       primeRemoteVoiceCapture({
         allowPrompt: true,
+        ownerToken: eager.primeOwnerToken,
         onCaptureStarted: () => {
           if (eager.aborted || eager.releasedToSend || startIntent < _lastStopIntent) return;
           eager.captureStarted = true;
@@ -3842,16 +3859,16 @@ export async function startListening(
     }
 
     const shouldAbortEagerBeforeRoute = (): boolean =>
-      eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope);
+      eager.aborted || (!eager.releasedToSend && startIntent < _lastStopIntent) || !isVoiceHotwordsScopeValid(sessionCtx.scope);
     const finalizeAbortedEagerBeforeRoute = (): false => {
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
-      cancelRemoteVoiceCapturePrime();
+      cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
       if (eager.listeningNotified) {
         eager.listeningNotified = false;
         _listening = false;
         eager.onListeningChange?.(false);
       }
-      if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
+      if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
         setActiveVoiceService(null);
       }
       eager.resolveHandoff();
@@ -3861,14 +3878,33 @@ export async function startListening(
 
     // Wait for any prior remote utterance WS drain to finish BEFORE resolving the next route,
     // while local PCM capture (started above) keeps buffering uninterrupted in memory.
+    // Abort/supersede wakes immediately instead of hanging behind an old utterance drain.
     if (_pendingRemoteStop) {
-      await _pendingRemoteStop;
+      await Promise.race([
+        _pendingRemoteStop,
+        new Promise<void>((resolveAbort) => {
+          if (eager.aborted) {
+            resolveAbort();
+            return;
+          }
+          const onAbort = () => {
+            if (eager.aborted) {
+              resolveAbort();
+            }
+          };
+          eager.abortCtrl.signal.addEventListener('abort', onAbort);
+          void _pendingRemoteStop?.finally(() => {
+            eager.abortCtrl.signal.removeEventListener('abort', onAbort);
+            resolveAbort();
+          });
+        }),
+      ]);
       if (shouldAbortEagerBeforeRoute()) {
         return finalizeAbortedEagerBeforeRoute();
       }
     }
 
-    let route = await resolveRemoteVoiceRoute();
+    let route = await resolveRemoteVoiceRoute({ signal: eager.abortCtrl.signal });
     if (
       route.route === 'local_fallback'
       && route.reason === REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY
@@ -3896,11 +3932,11 @@ export async function startListening(
         if (eager.releasedToSend || shouldAbortEagerBeforeRoute()) {
           break;
         }
-        await refreshRemoteVoiceProviders({ timeoutMs: 800 });
+        await refreshRemoteVoiceProviders({ timeoutMs: 800, signal: eager.retryAbortCtrl.signal });
         if (eager.releasedToSend || shouldAbortEagerBeforeRoute()) {
           break;
         }
-        route = await resolveRemoteVoiceRoute();
+        route = await resolveRemoteVoiceRoute({ signal: eager.retryAbortCtrl.signal });
         if (route.route !== 'local_fallback' || route.reason !== REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY) {
           break;
         }
@@ -4011,9 +4047,9 @@ export async function startListening(
       };
       const initialStartPayload = buildRemoteStartPayload();
       const res = failedPermissionReason
-        ? (cancelRemoteVoiceCapturePrime(), { ok: false as const, cancelled: false, reason: failedPermissionReason })
+        ? (cancelRemoteVoiceCapturePrime(eager.primeOwnerToken), { ok: false as const, cancelled: false, reason: failedPermissionReason })
         : !initialStartPayload.valid
-          ? (cancelRemoteVoiceCapturePrime(), { ok: false as const, cancelled: true, reason: 'auth_scope_changed' })
+          ? (cancelRemoteVoiceCapturePrime(eager.primeOwnerToken), { ok: false as const, cancelled: true, reason: 'auth_scope_changed' })
           : await startRemoteVoiceSession({
           targetDeviceId: route.targetDeviceId,
           locale: getVoiceLanguageMode() === 'auto' ? undefined : pickLocale(),
@@ -4286,7 +4322,7 @@ export async function startListening(
 
     const isRouteFallback = route.route === 'local_fallback';
     const routeFallbackReason = isRouteFallback ? route.reason : null;
-    const initialPcm = await drainRemoteVoiceCapturePrimePcm();
+    const initialPcm = await drainRemoteVoiceCapturePrimePcm(eager.primeOwnerToken);
     if (eager.aborted || (!eager.releasedToSend && startIntent < _lastStopIntent) || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
       if (eager.listeningNotified) {
@@ -4295,7 +4331,7 @@ export async function startListening(
         eager.onListeningChange?.(false);
       }
       syncTtsVoiceSuppression();
-      if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
+      if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
         setActiveVoiceService(null);
       }
       eager.resolveHandoff();
@@ -4719,8 +4755,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
   cancelPendingDeferredRemotePrime();
 
   if (!abort && activePendingRemote) {
-    activePendingRemote.releasedToSend = true;
-    activePendingRemote.wakeBusyDrainWait?.();
+    cancelPendingEagerRemoteStart(activePendingRemote, false);
     const donePromise = activePendingRemote.donePromise;
     _listening = false;
     syncTtsVoiceSuppression();
@@ -4731,7 +4766,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     if (activePendingRemote.adoptedOwner) {
       activePendingRemote.adoptedOwner.notifiedListening = false;
     }
-    await finishRemoteVoiceCapturePrime();
+    await finishRemoteVoiceCapturePrime(activePendingRemote.primeOwnerToken);
     if (!_activeRemoteSession) {
       await donePromise;
       return;
@@ -4743,22 +4778,12 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     _pendingFinalizeAbort?.();
     _pendingFinalizeAbort = null;
     if (activePendingRemote) {
-      activePendingRemote.aborted = true;
-      activePendingRemote.wakeBusyDrainWait?.();
-      if (_pendingRemoteStart === activePendingRemote) {
-        _pendingRemoteStart = null;
-      }
-      _listening = false;
-      if (activePendingRemote.listeningNotified) {
-        activePendingRemote.listeningNotified = false;
-        activePendingRemote.onListeningChange?.(false);
-      }
-      activePendingRemote.resolveHandoff();
-      activePendingRemote.resolveDone();
+      cancelPendingEagerRemoteStart(activePendingRemote, true);
+    } else {
+      cancelRemoteVoiceCapturePrime();
     }
-    cancelRemoteVoiceCapturePrime();
   }
-  if (!_activeRemoteSession && !_nativeSession && !_webSession && !_pendingStart && !_pendingRemoteAbort) {
+  if (!_activeRemoteSession && !_nativeSession && !_webSession && !_pendingStart && !_pendingRemoteAbort && !_pendingRemoteStart) {
     setActiveVoiceService(null);
   }
 

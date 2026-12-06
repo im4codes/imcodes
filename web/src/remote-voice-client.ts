@@ -324,13 +324,16 @@ export function resetRemoteVoiceClientForTesting(next?: Partial<RemoteVoiceClien
 }
 
 export async function refreshRemoteVoiceProviders(
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<RemoteVoiceClientState> {
   const fetchProvidersFn = readOptionalApiMethod('fetchRemoteVoiceProviders');
   if (!fetchProvidersFn) {
     return getRemoteVoiceState();
   }
-  if (_inFlightRefresh && !options.timeoutMs) {
+  if (options.signal?.aborted) {
+    return getRemoteVoiceState();
+  }
+  if (_inFlightRefresh && !options.timeoutMs && !options.signal) {
     return _inFlightRefresh;
   }
 
@@ -338,10 +341,16 @@ export async function refreshRemoteVoiceProviders(
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeoutMs = options.timeoutMs;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectAbortWait: ((err: Error) => void) | null = null;
+  const triggerAbort = () => {
+    controller?.abort();
+    rejectAbortWait?.(new Error('aborted'));
+  };
+  if (options.signal) {
+    options.signal.addEventListener('abort', triggerAbort, { once: true });
+  }
   if (controller && typeof timeoutMs === 'number' && timeoutMs > 0) {
-    timer = setTimeout(() => {
-      controller.abort();
-    }, timeoutMs);
+    timer = setTimeout(triggerAbort, timeoutMs);
   }
 
   _state = { ..._state, loading: true };
@@ -349,10 +358,23 @@ export async function refreshRemoteVoiceProviders(
 
   const run = (async (): Promise<RemoteVoiceClientState> => {
     try {
-      const snap: RemoteVoiceProvidersSnapshot = await fetchProvidersFn(
-        controller ? { signal: controller.signal } : undefined,
+      const fetchPromise = Promise.resolve(
+        fetchProvidersFn(controller ? { signal: controller.signal } : undefined),
       );
-      if (epoch !== _refreshEpoch) return getRemoteVoiceState();
+      void fetchPromise.catch(() => {});
+      const shouldRaceAbort = Boolean(options.signal || (typeof timeoutMs === 'number' && timeoutMs > 0));
+      const snap: RemoteVoiceProvidersSnapshot = shouldRaceAbort
+        ? await Promise.race([
+            fetchPromise,
+            new Promise<never>((_res, rej) => {
+              rejectAbortWait = rej;
+              if (options.signal?.aborted) {
+                rej(new Error('aborted'));
+              }
+            }),
+          ])
+        : await fetchPromise;
+      if (epoch !== _refreshEpoch || options.signal?.aborted) return getRemoteVoiceState();
       _state = {
         ..._state,
         primaryDeviceId: snap.primaryDeviceId ?? null,
@@ -364,16 +386,17 @@ export async function refreshRemoteVoiceProviders(
       };
       emitState();
     } catch {
-      if (epoch !== _refreshEpoch) return getRemoteVoiceState();
+      if (epoch !== _refreshEpoch || options.signal?.aborted) return getRemoteVoiceState();
       _state = { ..._state, loading: false };
       emitState();
     } finally {
       if (timer !== null) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', triggerAbort);
     }
     return getRemoteVoiceState();
   })();
 
-  if (!options.timeoutMs) {
+  if (!options.timeoutMs && !options.signal) {
     let wrapped!: Promise<RemoteVoiceClientState>;
     wrapped = run.finally(() => {
       if (_inFlightRefresh === wrapped) {
@@ -435,7 +458,7 @@ export type RemoteVoiceRouteDecision =
  * timeout so a primary PC coming back online automatically switches back on the next utterance.
  */
 export async function resolveRemoteVoiceRoute(
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<RemoteVoiceRouteDecision> {
   const initial = _state;
   if (!initial.primaryDeviceId) {
@@ -458,7 +481,10 @@ export async function resolveRemoteVoiceRoute(
 
   const needsRefresh = !cachedPrimary || !cachedPrimary.ready || age > REMOTE_VOICE_CACHE_FRESH_MS;
   const latest = needsRefresh
-    ? await refreshRemoteVoiceProviders({ timeoutMs: options.timeoutMs ?? REMOTE_VOICE_FRESHNESS_TIMEOUT_MS })
+    ? await refreshRemoteVoiceProviders({
+        timeoutMs: options.timeoutMs ?? REMOTE_VOICE_FRESHNESS_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
     : initial;
 
   const primaryId = latest.primaryDeviceId;
@@ -708,6 +734,8 @@ export interface PrimeRemoteVoiceCaptureOptions {
   captureMode?: 'auto' | 'web_only';
   /** Re-evaluated before async native capture bridge calls when prime has not yet been adopted by a hold. */
   shouldPreservePlaybackOnPrime?: () => boolean;
+  /** Optional ownership tag used to scope finish/drain/cancel operations to a single utterance. */
+  ownerToken?: symbol;
   /** Fired once local mic / native raw PCM capture begins recording into the pre-roll queue. */
   onCaptureStarted?: () => void;
   /** Fired with live audio levels while pre-rolling before WS session adoption. */
@@ -785,6 +813,7 @@ interface NativeCaptureState {
 }
 
 interface PrimedRemoteVoiceCapture {
+  ownerToken?: symbol;
   cancelled: boolean;
   adopted: boolean;
   stopOnReady: boolean;
@@ -1249,6 +1278,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
 
   if (_primedCapture && !_primedCapture.cancelled && !_primedCapture.adopted) {
     if (_primedCapture.failedReason === null && !_primedCapture.stopOnReady && !_primedCapture.captureEnded) {
+      if (options?.ownerToken !== undefined) _primedCapture.ownerToken = options.ownerToken;
       if (options?.onCaptureStarted) _primedCapture.onCaptureStarted = options.onCaptureStarted;
       if (options?.onLevel) _primedCapture.onLevel = options.onLevel;
       if (options?.onError) _primedCapture.onError = options.onError;
@@ -1286,6 +1316,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
   };
 
   const prime: PrimedRemoteVoiceCapture = {
+    ...(options?.ownerToken !== undefined ? { ownerToken: options.ownerToken } : {}),
     cancelled: false,
     adopted: false,
     stopOnReady: false,
@@ -1517,9 +1548,10 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
  * its buffered PCM samples alive in `_primedCapture` so an in-flight `startRemoteVoiceSession`
  * can still adopt and flush the utterance once the WebSocket handshake completes.
  */
-export async function finishRemoteVoiceCapturePrime(): Promise<void> {
+export async function finishRemoteVoiceCapturePrime(expectedOwnerToken?: symbol): Promise<void> {
   const prime = _primedCapture;
   if (!prime || prime.adopted || prime.cancelled || prime.captureEnded) return;
+  if (expectedOwnerToken !== undefined && prime.ownerToken !== expectedOwnerToken) return;
   if (prime.finishPromise) {
     await prime.finishPromise;
     return;
@@ -1556,9 +1588,10 @@ export async function finishRemoteVoiceCapturePrime(): Promise<void> {
 }
 
 /** Silently abort and tear down an un-adopted remote voice pre-roll capture. */
-export function cancelRemoteVoiceCapturePrime(): void {
+export function cancelRemoteVoiceCapturePrime(expectedOwnerToken?: symbol): void {
   const prime = _primedCapture;
   if (!prime || prime.adopted) return;
+  if (expectedOwnerToken !== undefined && prime.ownerToken !== expectedOwnerToken) return;
   _primedCapture = null;
   prime.cancelled = true;
   prime.onCaptureStarted = null;
@@ -1580,11 +1613,12 @@ export function cancelRemoteVoiceCapturePrime(): void {
  * Stop an un-adopted pre-roll capture and return its preserved 16kHz Int16 PCM samples
  * so a local fallback recognizer can transcribe speech spoken before fallback completed.
  */
-export async function drainRemoteVoiceCapturePrimePcm(): Promise<Int16Array> {
+export async function drainRemoteVoiceCapturePrimePcm(expectedOwnerToken?: symbol): Promise<Int16Array> {
   const prime = _primedCapture;
   if (!prime || prime.adopted || prime.cancelled) return new Int16Array(0);
+  if (expectedOwnerToken !== undefined && prime.ownerToken !== expectedOwnerToken) return new Int16Array(0);
   if (!prime.captureEnded) {
-    await finishRemoteVoiceCapturePrime();
+    await finishRemoteVoiceCapturePrime(expectedOwnerToken);
   }
   if (_primedCapture === prime) {
     _primedCapture = null;

@@ -482,6 +482,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     wakeOnCancel?: () => void;
   }
   let pendingStartRequest: PendingStartRequest | null = null;
+  interface PendingRemoteStart {
+    sessionId: string;
+    aborted: boolean;
+    wakeOnCancel?: () => void;
+  }
+  const pendingRemoteStarts = new Map<string, PendingRemoteStart>();
   let activeRemoteSession: { sessionId: string; utt: ActiveWorkerUtterance } | null = null;
   let remoteStopTimer: ReturnType<typeof setTimeout> | null = null;
   let remoteIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1963,7 +1969,29 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     remoteIdleTimer = timer;
   };
 
+  const cancelPendingRemoteStarts = (targetSessionId?: string): boolean => {
+    if (targetSessionId && targetSessionId !== '*') {
+      const pending = pendingRemoteStarts.get(targetSessionId);
+      if (!pending) return false;
+      pending.aborted = true;
+      const wake = pending.wakeOnCancel;
+      pending.wakeOnCancel = undefined;
+      wake?.();
+      return true;
+    }
+    let cancelledAny = false;
+    for (const pending of pendingRemoteStarts.values()) {
+      cancelledAny = true;
+      pending.aborted = true;
+      const wake = pending.wakeOnCancel;
+      pending.wakeOnCancel = undefined;
+      wake?.();
+    }
+    return cancelledAny;
+  };
+
   const abortRemoteSessionForLocalPriority = (): void => {
+    cancelPendingRemoteStarts('*');
     const active = activeRemoteSession;
     if (!active) return;
     cleanupRemoteSession(active.utt, {
@@ -2646,8 +2674,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     const waitForStopRequestedRemoteDrain = (
       utt: ActiveWorkerUtterance,
       timeoutMs: number,
+      isCancelled: () => boolean,
+      registerCancelWakeup?: (wake: () => void) => void,
     ): Promise<void> => {
-      if (controllerDisposed || activeRemoteSession?.utt !== utt || !utt.stopRequested) {
+      if (isCancelled() || controllerDisposed || activeRemoteSession?.utt !== utt || !utt.stopRequested) {
         return Promise.resolve();
       }
       return new Promise<void>((resolve) => {
@@ -2662,6 +2692,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           }
           resolve();
         };
+        registerCancelWakeup?.(done);
         utt.waitersForEnd.push(done);
         timer = setTimeout(done, timeoutMs);
         if (typeof timer.unref === 'function') {
@@ -2685,155 +2716,207 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=controller_disposed sessionId=${sessionId}`);
         return { ok: false, error: 'not_ready' };
       }
-      const hasLocalActiveInitial = Boolean(
-        activeChild
-        || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
-      );
-      if (!hasLocalActiveInitial && activeRemoteSession?.utt.stopRequested) {
-        appendVoiceLog(
-          `startRemoteSession draining stopping remote session sessionId=${sessionId} prev=${activeRemoteSession.sessionId}`,
+      if (pendingRemoteStarts.has(sessionId)) {
+        appendVoiceLog(`startRemoteSession rejected reason=invalid_session detail=duplicate_pending sessionId=${sessionId}`);
+        return { ok: false, error: 'invalid_session' };
+      }
+      const pendingEntry: PendingRemoteStart = { sessionId, aborted: false };
+      pendingRemoteStarts.set(sessionId, pendingEntry);
+      const clearPendingEntry = () => {
+        pendingEntry.wakeOnCancel = undefined;
+        if (pendingRemoteStarts.get(sessionId) === pendingEntry) {
+          pendingRemoteStarts.delete(sessionId);
+        }
+      };
+      const isPendingCancelled = () => controllerDisposed || pendingEntry.aborted;
+
+      try {
+        const hasLocalActiveInitial = Boolean(
+          activeChild
+          || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
         );
-        await waitForStopRequestedRemoteDrain(activeRemoteSession.utt, REMOTE_SESSION_STOP_DRAIN_WAIT_MS);
-        if (controllerDisposed) {
-          appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=controller_disposed sessionId=${sessionId}`);
+        if (!hasLocalActiveInitial && activeRemoteSession?.utt.stopRequested) {
+          appendVoiceLog(
+            `startRemoteSession draining stopping remote session sessionId=${sessionId} prev=${activeRemoteSession.sessionId}`,
+          );
+          await waitForStopRequestedRemoteDrain(
+            activeRemoteSession.utt,
+            REMOTE_SESSION_STOP_DRAIN_WAIT_MS,
+            isPendingCancelled,
+            (wake) => {
+              pendingEntry.wakeOnCancel = wake;
+            },
+          );
+          pendingEntry.wakeOnCancel = undefined;
+          if (isPendingCancelled()) {
+            const detail = controllerDisposed ? 'controller_disposed' : 'cancelled';
+            const reason = controllerDisposed ? 'not_ready' : 'cancelled';
+            appendVoiceLog(`startRemoteSession rejected reason=${reason} detail=${detail} sessionId=${sessionId}`);
+            return { ok: false, error: reason };
+          }
+        }
+        const hasLocalActive = Boolean(
+          activeChild
+          || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
+        );
+        if (hasLocalActive || activeRemoteSession !== null) {
+          appendVoiceLog(
+            `startRemoteSession rejected reason=busy detail=already_active localActive=${hasLocalActive} remoteActive=${activeRemoteSession !== null} sessionId=${sessionId}`,
+          );
+          return { ok: false, error: 'busy' };
+        }
+        if (!isDarwin && !isOnnxPlatform) {
+          appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=unsupported_platform sessionId=${sessionId}`);
           return { ok: false, error: 'not_ready' };
         }
-      }
-      const hasLocalActive = Boolean(
-        activeChild
-        || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
-      );
-      if (hasLocalActive || activeRemoteSession !== null) {
-        appendVoiceLog(
-          `startRemoteSession rejected reason=busy detail=already_active localActive=${hasLocalActive} remoteActive=${activeRemoteSession !== null} sessionId=${sessionId}`,
-        );
-        return { ok: false, error: 'busy' };
-      }
-      if (!isDarwin && !isOnnxPlatform) {
-        appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=unsupported_platform sessionId=${sessionId}`);
-        return { ok: false, error: 'not_ready' };
-      }
-      const variant = choiceToSpeechVariant(selectedModel);
-      if (!variant) {
-        appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=invalid_model sessionId=${sessionId}`);
-        return { ok: false, error: 'not_ready' };
-      }
-      const notReadyDetail = !(await checkMlxSupported())
-        ? 'mlx_unsupported'
-        : !downloader.isModelReadySync(variant)
-          ? 'model_not_ready'
-          : !shouldUseResidentMlxWorker()
-            ? 'resident_worker_disabled'
-            : null;
-      if (notReadyDetail) {
-        appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=${notReadyDetail} sessionId=${sessionId}`);
-        return { ok: false, error: 'not_ready' };
-      }
-      const alreadyReady = Boolean(mlxWorker && mlxWorker.variant === variant && mlxWorker.state === 'ready');
-      const initialWorker = await ensureResidentMlxWorker(variant, { skipVerify: alreadyReady });
-      const worker = await waitForCleanResidentWorker(
-        initialWorker,
-        variant,
-        () =>
-          controllerDisposed
-          || activeRemoteSession !== null
-          || Boolean(activeChild || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote')),
-      );
-      const postWorkerLocalActive = Boolean(
-        activeChild
-        || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
-      );
-      if (postWorkerLocalActive || activeRemoteSession !== null) {
-        appendVoiceLog(
-          `startRemoteSession rejected reason=busy detail=post_worker_race localActive=${postWorkerLocalActive} remoteActive=${activeRemoteSession !== null} sessionId=${sessionId}`,
-        );
-        return { ok: false, error: 'busy' };
-      }
-      if (controllerDisposed || !worker || worker.state === 'stopping' || serveUnsupported) {
-        const detail = controllerDisposed
-          ? 'controller_disposed'
-          : !worker
-            ? 'worker_unavailable'
-            : worker.state === 'stopping'
-              ? 'worker_stopping'
-              : 'serve_unsupported';
-        appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=${detail} sessionId=${sessionId}`);
-        return { ok: false, error: 'not_ready' };
-      }
-
-      const utt: ActiveWorkerUtterance = {
-        source: 'remote',
-        sessionId,
-        loggedFirstLevel: false,
-        loggedFirstResult: false,
-        waitersForEnd: [],
-        onEvent: (payload) => {
-          if (payload.type === 'start') {
-            refreshRemoteIdleTimer(utt);
-            emitRemoteEvent({ type: 'voice.session.ready', sessionId });
-          } else if (payload.type === 'result') {
-            refreshRemoteIdleTimer(utt);
-            emitRemoteEvent({
-              type: 'voice.session.result',
-              sessionId,
-              text: payload.text,
-              isFinal: payload.isFinal,
-            });
-          } else if (payload.type === 'error') {
-            emitRemoteEvent({
-              type: 'voice.session.error',
-              sessionId,
-              code: sanitizeRemoteVoiceErrorCode(payload.code),
-            });
-          } else if (payload.type === 'end') {
-            clearRemoteIdleTimer();
-            clearRemoteStopTimer();
-            if (activeRemoteSession?.utt === utt) {
-              activeRemoteSession = null;
-            }
-            emitRemoteProviderInfoChanged();
-            if (!utt.remoteEnded) {
-              utt.remoteEnded = true;
-              emitRemoteEvent({ type: 'voice.session.end', sessionId });
-            }
-          }
-        },
-      };
-
-      worker.utterance = utt;
-      activeWorkerUtterance = utt;
-      activeRemoteSession = { sessionId, utt };
-
-      const startCmd: { cmd: 'start_pcm'; locale?: string; hotwords?: string[] } = { cmd: 'start_pcm' };
-      if (typeof options.locale === 'string' && options.locale.trim()) {
-        startCmd.locale = options.locale.trim();
-      }
-      const hotwordsTerms = normalizePcAppVoiceHotwordsTerms(options.hotwords);
-      if (hotwordsTerms) {
-        startCmd.hotwords = hotwordsTerms;
-      }
-      try {
-        appendVoiceLog(`mlx serve start_pcm variant=${variant} sessionId=${sessionId}`);
-        worker.proc.stdin?.write(`${JSON.stringify(startCmd)}\n`);
-        refreshRemoteIdleTimer(utt);
-        emitRemoteProviderInfoChanged();
-        return { ok: true };
-      } catch (err) {
-        const rawErrCode = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
-        const safeErrCode = typeof rawErrCode === 'string' && REMOTE_WORKER_WRITE_ERRNO_ALLOWLIST.has(rawErrCode)
-          ? rawErrCode
-          : 'unknown';
-        appendVoiceLog(`startRemoteSession rejected reason=worker_write_failed sessionId=${sessionId} code=${safeErrCode}`);
-        clearRemoteIdleTimer();
-        clearRemoteStopTimer();
-        activeRemoteSession = null;
-        if (activeWorkerUtterance === utt) {
-          activeWorkerUtterance = null;
+        const variant = choiceToSpeechVariant(selectedModel);
+        if (!variant) {
+          appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=invalid_model sessionId=${sessionId}`);
+          return { ok: false, error: 'not_ready' };
         }
-        worker.utterance = null;
-        shutdownMlxWorker(worker);
-        emitRemoteProviderInfoChanged();
-        return { ok: false, error: 'worker_write_failed' };
+        const mlxSupported = await checkMlxSupported();
+        if (isPendingCancelled()) {
+          const detail = controllerDisposed ? 'controller_disposed' : 'cancelled';
+          const reason = controllerDisposed ? 'not_ready' : 'cancelled';
+          appendVoiceLog(`startRemoteSession rejected reason=${reason} detail=${detail} sessionId=${sessionId}`);
+          return { ok: false, error: reason };
+        }
+        const notReadyDetail = !mlxSupported
+          ? 'mlx_unsupported'
+          : !downloader.isModelReadySync(variant)
+            ? 'model_not_ready'
+            : !shouldUseResidentMlxWorker()
+              ? 'resident_worker_disabled'
+              : null;
+        if (notReadyDetail) {
+          appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=${notReadyDetail} sessionId=${sessionId}`);
+          return { ok: false, error: 'not_ready' };
+        }
+        const alreadyReady = Boolean(mlxWorker && mlxWorker.variant === variant && mlxWorker.state === 'ready');
+        const initialWorker = await ensureResidentMlxWorker(variant, { skipVerify: alreadyReady });
+        if (isPendingCancelled()) {
+          const detail = controllerDisposed ? 'controller_disposed' : 'cancelled';
+          const reason = controllerDisposed ? 'not_ready' : 'cancelled';
+          appendVoiceLog(`startRemoteSession rejected reason=${reason} detail=${detail} sessionId=${sessionId}`);
+          return { ok: false, error: reason };
+        }
+        const worker = await waitForCleanResidentWorker(
+          initialWorker,
+          variant,
+          () =>
+            isPendingCancelled()
+            || activeRemoteSession !== null
+            || Boolean(activeChild || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote')),
+          (wake) => {
+            pendingEntry.wakeOnCancel = wake;
+          },
+        );
+        pendingEntry.wakeOnCancel = undefined;
+        if (isPendingCancelled()) {
+          const detail = controllerDisposed ? 'controller_disposed' : 'cancelled';
+          const reason = controllerDisposed ? 'not_ready' : 'cancelled';
+          appendVoiceLog(`startRemoteSession rejected reason=${reason} detail=${detail} sessionId=${sessionId}`);
+          return { ok: false, error: reason };
+        }
+        const postWorkerLocalActive = Boolean(
+          activeChild
+          || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
+        );
+        if (postWorkerLocalActive || activeRemoteSession !== null) {
+          appendVoiceLog(
+            `startRemoteSession rejected reason=busy detail=post_worker_race localActive=${postWorkerLocalActive} remoteActive=${activeRemoteSession !== null} sessionId=${sessionId}`,
+          );
+          return { ok: false, error: 'busy' };
+        }
+        if (controllerDisposed || !worker || worker.state === 'stopping' || serveUnsupported) {
+          const detail = controllerDisposed
+            ? 'controller_disposed'
+            : !worker
+              ? 'worker_unavailable'
+              : worker.state === 'stopping'
+                ? 'worker_stopping'
+                : 'serve_unsupported';
+          appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=${detail} sessionId=${sessionId}`);
+          return { ok: false, error: 'not_ready' };
+        }
+
+        const utt: ActiveWorkerUtterance = {
+          source: 'remote',
+          sessionId,
+          loggedFirstLevel: false,
+          loggedFirstResult: false,
+          waitersForEnd: [],
+          onEvent: (payload) => {
+            if (payload.type === 'start') {
+              refreshRemoteIdleTimer(utt);
+              emitRemoteEvent({ type: 'voice.session.ready', sessionId });
+            } else if (payload.type === 'result') {
+              refreshRemoteIdleTimer(utt);
+              emitRemoteEvent({
+                type: 'voice.session.result',
+                sessionId,
+                text: payload.text,
+                isFinal: payload.isFinal,
+              });
+            } else if (payload.type === 'error') {
+              emitRemoteEvent({
+                type: 'voice.session.error',
+                sessionId,
+                code: sanitizeRemoteVoiceErrorCode(payload.code),
+              });
+            } else if (payload.type === 'end') {
+              clearRemoteIdleTimer();
+              clearRemoteStopTimer();
+              if (activeRemoteSession?.utt === utt) {
+                activeRemoteSession = null;
+              }
+              emitRemoteProviderInfoChanged();
+              if (!utt.remoteEnded) {
+                utt.remoteEnded = true;
+                emitRemoteEvent({ type: 'voice.session.end', sessionId });
+              }
+            }
+          },
+        };
+
+        clearPendingEntry();
+        worker.utterance = utt;
+        activeWorkerUtterance = utt;
+        activeRemoteSession = { sessionId, utt };
+
+        const startCmd: { cmd: 'start_pcm'; locale?: string; hotwords?: string[] } = { cmd: 'start_pcm' };
+        if (typeof options.locale === 'string' && options.locale.trim()) {
+          startCmd.locale = options.locale.trim();
+        }
+        const hotwordsTerms = normalizePcAppVoiceHotwordsTerms(options.hotwords);
+        if (hotwordsTerms) {
+          startCmd.hotwords = hotwordsTerms;
+        }
+        try {
+          appendVoiceLog(`mlx serve start_pcm variant=${variant} sessionId=${sessionId}`);
+          worker.proc.stdin?.write(`${JSON.stringify(startCmd)}\n`);
+          refreshRemoteIdleTimer(utt);
+          emitRemoteProviderInfoChanged();
+          return { ok: true };
+        } catch (err) {
+          const rawErrCode = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+          const safeErrCode = typeof rawErrCode === 'string' && REMOTE_WORKER_WRITE_ERRNO_ALLOWLIST.has(rawErrCode)
+            ? rawErrCode
+            : 'unknown';
+          appendVoiceLog(`startRemoteSession rejected reason=worker_write_failed sessionId=${sessionId} code=${safeErrCode}`);
+          clearRemoteIdleTimer();
+          clearRemoteStopTimer();
+          activeRemoteSession = null;
+          if (activeWorkerUtterance === utt) {
+            activeWorkerUtterance = null;
+          }
+          worker.utterance = null;
+          shutdownMlxWorker(worker);
+          emitRemoteProviderInfoChanged();
+          return { ok: false, error: 'worker_write_failed' };
+        }
+      } finally {
+        clearPendingEntry();
       }
     };
 
@@ -2873,6 +2956,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }): Promise<{ ok: boolean; error?: string }> => {
       const current = activeRemoteSession;
       if (options?.sessionId === '*' && options.abort) {
+        cancelPendingRemoteStarts('*');
         if (!current) return { ok: true };
         cleanupRemoteSession(current.utt, {
           sendWorkerAbort: true,
@@ -2881,7 +2965,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         });
         return { ok: true };
       }
+      const cancelledPending = options?.abort
+        ? cancelPendingRemoteStarts(options?.sessionId)
+        : false;
       if (!current || current.sessionId !== options?.sessionId) {
+        if (cancelledPending) {
+          return { ok: true };
+        }
         return { ok: false, error: 'session_not_found' };
       }
       const { utt } = current;
@@ -3086,6 +3176,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     unregisterIpc,
     dispose: async () => {
       controllerDisposed = true;
+      cancelPendingRemoteStarts('*');
       clearRemoteIdleTimer();
       clearRemoteStopTimer();
       downloader.cancelActive();

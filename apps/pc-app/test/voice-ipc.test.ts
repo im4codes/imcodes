@@ -3690,6 +3690,44 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
 
       procs[0]!.stdout.emit('data', '{"type":"end"}\n');
       await stopStuckP;
+
+      // 5. Round 1 P0 #2 counterexample: aborting a session while it is awaiting prior stopRequested drain
+      // MUST cancel it immediately so it cannot resurrect and steal the worker from the next legitimate session!
+      expect(await voice.startRemoteSession({ sessionId: 'rem-drain-base' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopBaseP = voice.stopRemoteSession({ sessionId: 'rem-drain-base' });
+
+      // rem-aborted arrives and awaits rem-drain-base finalization
+      const startAbortedP = voice.startRemoteSession({ sessionId: 'rem-aborted' });
+      // Client aborts rem-aborted while rem-drain-base is still draining!
+      expect(await voice.stopRemoteSession({ sessionId: 'rem-aborted', abort: true })).toEqual({ ok: true });
+      // rem-aborted resolves cancelled immediately without waiting for rem-drain-base to end
+      await expect(startAbortedP).resolves.toEqual({ ok: false, error: 'cancelled' });
+
+      // Legitimate rem-next arrives while rem-drain-base is still finishing
+      const writeCallsBeforeFinish = procs[0]!.stdin.write.mock.calls.length;
+      const startNextP = voice.startRemoteSession({ sessionId: 'rem-next' });
+      await vi.advanceTimersByTimeAsync(50);
+
+      // rem-drain-base finishes: ONLY rem-next starts on the worker, rem-aborted stays dead!
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"基句完成","isFinal":true}\n{"type":"end"}\n');
+      expect(await stopBaseP).toEqual({ ok: true });
+      expect(await startNextP).toEqual({ ok: true });
+      const postFinishWrites = procs[0]!.stdin.write.mock.calls.slice(writeCallsBeforeFinish).map((c) => String(c[0]));
+      expect(postFinishWrites.filter((line) => line.includes('"cmd":"start_pcm"'))).toHaveLength(1);
+      // Confirm rem-next actually owns activeRemoteSession cleanly
+      expect(voice.pushRemotePcm({ sessionId: 'rem-next', pcmBase64: Buffer.alloc(320, 1).toString('base64') })).toEqual({ ok: true });
+      expect(voice.pushRemotePcm({ sessionId: 'rem-aborted', pcmBase64: Buffer.alloc(320, 1).toString('base64') })).toEqual({ ok: false, error: 'session_not_found' });
+
+      // Also test local dictation preemption while rem-preempt-wait is awaiting stopRequested drain
+      const stopNextP = voice.stopRemoteSession({ sessionId: 'rem-next' });
+      const startPreemptedWaitP = voice.startRemoteSession({ sessionId: 'rem-preempt-wait' });
+      const localPreemptP = voice.startListening({ source: 'global', onEvent: () => {} });
+      await expect(startPreemptedWaitP).resolves.toEqual({ ok: false, error: 'cancelled' });
+      expect(await stopNextP).toEqual({ ok: true });
+      expect(await localPreemptP).toEqual({ ok: true });
+      await voice.stopListening({ abort: true, source: 'global' });
+
       await voice.dispose();
     } finally {
       vi.useRealTimers();
