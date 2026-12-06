@@ -6327,9 +6327,9 @@ function toolResult(result: ToolResult, name?: MemoryMcpToolName): CallToolResul
 }
 
 const sendMessageInputSchema = z.object({
-  target: z.string().optional().describe('Exact target; omit only for autoProvision.'),
+  target: z.string().optional().describe('Exact target; omit for autoProvision.'),
   message: z.string().describe('Request and expected output.'),
-  emergency: z.boolean().optional().describe('When true, auto-stops busy targets that do not support in-flight turn append before delivery.'),
+  emergency: z.boolean().optional().describe('Auto-stop busy targets without in-flight turn append before delivery.'),
   enmergency: z.boolean().optional(),
   enmergacy: z.boolean().optional(),
   deliveryMode: z.enum(Object.values(MEMORY_MCP_SEND_DELIVERY_MODES) as [MemoryMcpSendDeliveryMode, ...MemoryMcpSendDeliveryMode[]])
@@ -6343,7 +6343,7 @@ const sendMessageInputSchema = z.object({
     integrationOwner: z.string().optional(), baseRevision: z.string().optional(), currentRevision: z.string().optional(), auditAttemptId: z.string().optional(), auditRevision: z.string().optional(),
     auditPolicy: z.enum(SUPERVISION_TASK_AUDIT_POLICIES).optional(),
     executionPool: z.enum(['primary', 'economy']).optional(),
-    autoProvision: z.literal(true).optional().describe('Create a NEW sub-session (never reuses one); the same top-level idempotencyKey (required) returns the same session while it is open (after session_close a repeat creates a new one). Stays open until session_close.'),
+    autoProvision: z.literal(true).optional().describe('Create NEW sub-session (same idempotencyKey reuses while open; stays open until session_close).'),
     requestedExecutionType: z.object({
       capabilityId: z.string(),
       agentType: z.string(),
@@ -6354,18 +6354,18 @@ const sendMessageInputSchema = z.object({
     }).strict().optional(),
   }).strict().optional(),
   identity: z.object({
-    content: z.string().optional().describe('Inline session-scoped Agent identity contract.'),
+    content: z.string().optional().describe('Inline session identity.'),
     filePath: z.string().max(SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS).optional()
-      .describe('Local identity file path. Relative paths resolve from the caller project; absolute paths are allowed for session-scoped startup identity.'),
+      .describe('Identity file path (relative to caller project, or absolute for session startup).'),
   }).strict().refine((value) => Boolean(value.content?.trim()) !== Boolean(value.filePath?.trim()), {
     message: 'provide exactly one of content or filePath',
-  }).describe('Startup identity for an auto-provisioned Agent. Provide exactly one of content or filePath.').optional(),
+  }).describe('Startup identity for autoProvision (set content or filePath).').optional(),
   audit: z.object({
     kind: z.literal(AGENT_DELEGATION_PURPOSES.SUPERVISION_AUDIT),
     attemptId: z.string().min(1),
     auditedSessionName: z.string().min(1).describe('Audited session.'),
-    strictCrossVendor: z.literal(true).optional().describe('Forbid same-family degradation.'),
-  }).strict().optional().describe('Audit metadata; requires reply and exact target.'),
+    strictCrossVendor: z.literal(true).optional().describe('Forbid same-family fallback.'),
+  }).strict().optional().describe('Audit metadata (requires reply and target).'),
   broadcast: z.boolean().optional().describe('All sessions only.'),
   idempotencyKey: z.string().optional().describe('Replay key.'),
   clone: z.object({
@@ -6378,29 +6378,29 @@ const sendMessageInputSchema = z.object({
 
 const schemas = {
   [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET]: z.object({ taskId: z.string().optional().describe('Pair task id.') }),
-  [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE]: z.object({ taskId: z.string().optional().describe('Pair task id.'), markdown: z.string().optional().describe('Complete Markdown brief.'), title: z.string().min(1).optional().describe('Short specific title in the owner UI language; Brain only.'), titleViewerUserIds: z.array(z.string().min(1).max(TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS)).min(1).max(TASK_PAIR_TITLE_ACCESS_MAX_USERS).optional().describe('Brain only: update legacy title viewer metadata. Not required for Pair access or display.') }).refine((value) => value.markdown !== undefined || value.title !== undefined || value.titleViewerUserIds !== undefined, { message: 'markdown, title or titleViewerUserIds is required' }),
-  [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_CHECK]: z.object({ taskId: z.string().optional().describe('Pair task id.'), items: z.array(z.number().int().positive()).describe('1-based checklist item numbers.'), box: z.enum(['implemented', 'audited']).describe('Box to update.'), checked: z.boolean().describe('New state.') }),
+  [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE]: z.object({ taskId: z.string().optional().describe('Pair task id.'), markdown: z.string().optional().describe('Complete Markdown brief.'), title: z.string().min(1).optional().describe('Short specific title in owner UI language; Brain only.'), titleViewerUserIds: z.array(z.string().min(1).max(TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS)).min(1).max(TASK_PAIR_TITLE_ACCESS_MAX_USERS).optional().describe('Brain only: legacy title viewer metadata.') }).refine((value) => value.markdown !== undefined || value.title !== undefined || value.titleViewerUserIds !== undefined, { message: 'markdown, title or titleViewerUserIds is required' }),
+  [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_CHECK]: z.object({ taskId: z.string().optional().describe('Pair task id.'), items: z.array(z.number().int().positive()).describe('1-based item numbers.'), box: z.enum(['implemented', 'audited']).describe('Box to update.'), checked: z.boolean().describe('New state.') }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]: z.object({ taskId: z.string().optional(), resource: z.string().min(1).max(500), mode: z.enum(['exclusive', 'shared']), ttlMs: z.number().int().min(60000).max(86400000).optional(), renew: z.boolean().optional() }),
   [MEMORY_MCP_TOOL_NAMES.CALLBACK_UPDATE]: z.object({
     callbackId: z.string().min(1).describe('Callback id (cb_...).'),
-    status: z.enum(CALLBACK_UPDATE_STATUSES).describe('New callback status.'),
-    summary: z.string().min(1).max(CALLBACK_MAX_SUMMARY_CHARS).describe('Concise handling summary.'),
-    source: z.string().min(1).max(CALLBACK_MAX_SOURCE_CHARS).optional().describe('Optional callback source guard (e.g. repo, webhook).'),
-    relatedTaskId: z.string().min(1).max(CALLBACK_MAX_RELATED_TASK_ID_CHARS).optional().describe('Optional related taskId (e.g. tsk_...).'),
-    metadata: z.record(z.string(), z.unknown()).optional().describe(`Optional bounded JSON metadata (max ${CALLBACK_MAX_METADATA_BYTES} bytes).`),
+    status: z.enum(CALLBACK_UPDATE_STATUSES).describe('New status.'),
+    summary: z.string().min(1).max(CALLBACK_MAX_SUMMARY_CHARS).describe('Handling summary.'),
+    source: z.string().min(1).max(CALLBACK_MAX_SOURCE_CHARS).optional().describe('Source guard (e.g. repo, webhook).'),
+    relatedTaskId: z.string().min(1).max(CALLBACK_MAX_RELATED_TASK_ID_CHARS).optional().describe('Related taskId (e.g. tsk_...).'),
+    metadata: z.record(z.string(), z.unknown()).optional().describe(`JSON metadata (max ${CALLBACK_MAX_METADATA_BYTES}B).`),
   }),
   [MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]: z.object({
-    query: z.string().describe('Text query; hits include sourceLookup for expansion.'),
-    limit: z.number().int().min(1).max(100).optional().describe('Maximum hits.'),
+    query: z.string().describe('Query; hits include sourceLookup.'),
+    limit: z.number().int().min(1).max(100).optional().describe('Max hits.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.LIST_MEMORY_SUMMARIES]: z.object({
-    projectionClass: z.enum(['recent_summary', 'durable_memory_candidate']).optional().describe('Summary class; defaults to recent_summary.'),
-    limit: z.number().int().min(1).max(100).optional().describe('Maximum summaries.'),
+    projectionClass: z.enum(['recent_summary', 'durable_memory_candidate']).optional().describe('Summary class (default recent_summary).'),
+    limit: z.number().int().min(1).max(100).optional().describe('Max summaries.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.GET_MEMORY_SOURCES]: z.object({
-    projectionId: z.string().optional().describe('Projection hit id from memory search.'),
-    observationId: z.string().optional().describe('Observation hit id from memory search.'),
-    ref: z.string().optional().describe('Compact search/startup ref (obs:… or proj:…).'),
+    projectionId: z.string().optional().describe('Projection id from search.'),
+    observationId: z.string().optional().describe('Observation id from search.'),
+    ref: z.string().optional().describe('Compact ref (obs:… or proj:…).'),
     kind: z.enum(['projection', 'observation']).optional().describe('Kind from sourceLookup.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.ARCHIVE_MEMORY]: z.object({
@@ -6433,30 +6433,30 @@ const schemas = {
     tags: z.array(z.string()).optional(),
     turnId: z.string().optional().describe('Source turn/event id.'),
     idempotencyKey: z.string().optional().describe('Retry key.'),
-    replacesRef: z.string().optional().describe('Optional observation or projection reference to delete atomically when replacing.'),
-    targetScope: z.enum(['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared']).optional().describe('Optional target scope; defaults to private user_private.'),
+    replacesRef: z.string().optional().describe('Ref to delete atomically when replacing.'),
+    targetScope: z.enum(['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared']).optional().describe('Target scope (default user_private).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]: z.object({
-    text: z.string().describe('Stable preference text.'),
+    text: z.string().describe('Preference text.'),
     idempotencyKey: z.string().optional().describe('Retry key.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_GET]: z.object({}).strict(),
   [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_SET]: z.object({
-    enabled: z.boolean().describe('true to enable (the default), false to disable.'),
+    enabled: z.boolean().describe('Enable (default true) or disable.'),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_GET]: z.object({
-    target: z.string().optional().describe('Exact session name or taskId; defaults to the current session.'),
-    taskId: z.string().optional().describe('Optional taskId for pair scope.'),
+    target: z.string().optional().describe('Exact session name or taskId (default current).'),
+    taskId: z.string().optional().describe('TaskId for pair scope.'),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: z.object({
     identityScope: z.enum(SESSION_IDENTITY_SCOPE_LIST),
-    target: z.string().optional().describe('Exact session name or taskId used to resolve project/pair/session scope.'),
-    taskId: z.string().optional().describe('Optional taskId for pair scope; defaults to current session task.'),
+    target: z.string().optional().describe('Exact session name or taskId for scope.'),
+    taskId: z.string().optional().describe('TaskId for pair scope (default current task).'),
     content: z.string().optional().describe('Inline identity contract.'),
-    filePath: z.string().optional().describe('UTF-8 identity file. User/project scope is project-relative; session/pair scope also accepts an absolute daemon-host path.'),
+    filePath: z.string().optional().describe('UTF-8 identity file (user/project: relative; session/pair: relative or absolute).'),
     expectedRevision: z.number().int().nonnegative().optional(),
     all: z.boolean().optional(),
-    append: z.boolean().optional().describe('When true, appends content to the existing identity profile (separated by newlines) rather than overwriting.'),
+    append: z.boolean().optional().describe('Append to existing profile instead of overwriting.'),
   }).strict().superRefine((value, context) => {
     if (Boolean(value.content) === Boolean(value.filePath)) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: 'provide exactly one of content or filePath' });
@@ -6464,8 +6464,8 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]: z.object({
     identityScope: z.enum(SESSION_IDENTITY_SCOPE_LIST),
-    target: z.string().optional().describe('Exact session name or taskId used to resolve project/pair/session scope.'),
-    taskId: z.string().optional().describe('Optional taskId for pair scope; defaults to current session task.'),
+    target: z.string().optional().describe('Exact session name or taskId for scope.'),
+    taskId: z.string().optional().describe('TaskId for pair scope (default current task).'),
     expectedRevision: z.number().int().nonnegative().optional(),
     all: z.boolean().optional(),
   }).strict(),
@@ -6497,13 +6497,13 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE]: z.object({
     target: z.string().trim().min(1).describe('Exact sub-session name.'),
-    force: z.boolean().optional().describe('Brain only: close despite open pair, running turn or queued messages.'),
-    confirmUserCreated: z.boolean().optional().describe('Brain only: required for a user-created session.'),
+    force: z.boolean().optional().describe('Brain only: force close despite active work/queue.'),
+    confirmUserCreated: z.boolean().optional().describe('Brain only: confirm closing user-created session.'),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_MODEL]: z.object({
     target: z.string().trim().min(1).optional().describe('Exact session name; default caller.'),
-    model: z.string().trim().max(200).optional().describe('Model id to switch to; empty/omitted keeps the current model.'),
-    thinking: z.string().trim().max(40).optional().describe('Thinking/effort level to switch to; empty/omitted keeps the current level.'),
+    model: z.string().trim().max(200).optional().describe('Model id (empty keeps current).'),
+    thinking: z.string().trim().max(40).optional().describe('Thinking level (empty keeps current).'),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_LIST]: z.object({
     includeDisabled: z.boolean().optional(),
@@ -6547,7 +6547,7 @@ const schemas = {
     query: z.string().optional().describe('Name/label filter.'),
     limit: z.number().int().min(1).max(100).optional().describe('Max targets.'),
     executionPool: z.enum(SUPERVISION_EXECUTION_POOL_KINDS).optional()
-      .describe('Optional primary/economy filter; omit for all siblings.'),
+      .describe('primary/economy filter; omit for all.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_LIST]: z.object({
     includeFinished: z.boolean().optional(),
@@ -6595,12 +6595,12 @@ const schemas = {
     title: z.string().trim().min(1),
     brief: z.string().min(1),
     executor: z.string().trim().min(1).optional(),
-    auditor: z.string().trim().min(1).describe('Exact auditor or "none" (default "none" for non-code/office tasks unless strict verification is needed).').optional(),
+    auditor: z.string().trim().min(1).describe('Auditor or "none" (default "none" for non-code/office tasks).').optional(),
     executorModel: z.string().trim().min(1).optional(),
     auditorModel: z.string().trim().min(1).optional(),
     createExecutor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
     createAuditor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
-    executionPool: z.enum(['primary', 'economy']).describe('Optional executor execution pool: pass "economy" for bounded low-risk/routine tasks (audited via primary pool); default "primary" for complex work.').optional(),
+    executionPool: z.enum(['primary', 'economy']).describe('Executor pool: "economy" (low-risk/routine) or "primary" (default, complex).').optional(),
     workspace: z.enum(TASK_PAIR_WORKSPACE_REQUESTS).optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   }).strict(),
@@ -6682,21 +6682,21 @@ const schemas = {
     idempotencyKey: z.string().optional().describe('Replay key.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: z.object({
-    cronExpr: z.string().describe(`${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}-minute minimum interval (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires non-empty shortIntervalReason; >=20m default, >=30m recommended for long supervision).`),
-    shortIntervalReason: z.string().optional().describe(`Required when interval <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: explain why reactive wakeups or >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m cannot work.`),
+    cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires shortIntervalReason; default >=20m).`),
+    shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: why reactive/20m+ fails.`),
     message: z.string(),
-    name: z.string().optional().describe('Optional job name.'),
+    name: z.string().optional().describe('Job name.'),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO expiry.'),
     completionPolicy: z.enum([
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
-    ]).optional().describe('recurring or bounded until_complete.'),
+    ]).optional().describe('recurring or until_complete.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: z.object({
-    id: z.string().describe('Current-session job id.'),
-    cronExpr: z.string().optional().describe(`Schedule; ≥${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} min (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires non-empty shortIntervalReason).`),
-    shortIntervalReason: z.string().optional().describe(`Required when updating cronExpr to <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
+    id: z.string().describe('Self job id.'),
+    cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires shortIntervalReason).`),
+    shortIntervalReason: z.string().optional().describe(`Required if updating to <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().optional().describe('Wakeup message.'),
     name: z.string().optional(),
     timezone: z.string().optional(),
@@ -6708,8 +6708,8 @@ const schemas = {
     force: z.boolean().optional().describe('Required for recurring→until_complete.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF]: z.object({
-    id: z.string().optional().describe('Exact job id.'),
-    name: z.string().optional().describe('Exact unique job name.'),
+    id: z.string().optional().describe('Job id.'),
+    name: z.string().optional().describe('Unique job name.'),
     all: z.boolean().optional().describe('Cancel all self jobs.'),
     force: z.boolean().optional().describe('Required for recurring jobs.'),
   }),
@@ -6717,18 +6717,18 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_RESUME_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: z.object({
     name: z.string(),
-    cronExpr: z.string().describe(`${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}-minute minimum (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires non-empty shortIntervalReason).`),
-    shortIntervalReason: z.string().optional().describe(`Required when interval <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
-    projectName: z.string().optional().describe('Project; defaults to caller project.'),
-    targetRole: z.string().optional().describe('Source role; defaults to project brain.'),
-    targetSessionName: z.string().nullable().optional().describe('Source session; target resolves among its siblings and cannot be itself.'),
-    action: z.record(z.string(), z.unknown()).describe('Send action {type:"send", ...} with optional onlyWhenIdle; omitted defaults true at every frequency.'),
+    cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires shortIntervalReason).`),
+    shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
+    projectName: z.string().optional().describe('Project (default caller).'),
+    targetRole: z.string().optional().describe('Source role (default brain).'),
+    targetSessionName: z.string().nullable().optional().describe('Source session (siblings; not self).'),
+    action: z.record(z.string(), z.unknown()).describe('{type:"send", ...}; onlyWhenIdle defaults true.'),
     timezone: z.string().optional(),
-    expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/offset-ISO, ≤90 days; affects future sends only.'),
+    expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/offset-ISO, ≤90d; future sends only.'),
     completionPolicy: z.enum([
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
-    ]).optional().describe('Lifecycle policy; defaults to recurring.'),
+    ]).optional().describe('recurring (default) or until_complete.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_LIST]: z.object({
     projectName: z.string().optional().describe('Project filter.'),
@@ -6737,41 +6737,41 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE]: z.object({
     id: z.string(),
     name: z.string().optional(),
-    cronExpr: z.string().optional().describe(`Replacement schedule; ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}-minute minimum (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires non-empty shortIntervalReason).`),
-    shortIntervalReason: z.string().optional().describe(`Required when updating cronExpr to <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
+    cronExpr: z.string().optional().describe(`Schedule; min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m requires shortIntervalReason).`),
+    shortIntervalReason: z.string().optional().describe(`Required if updating to <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional().describe('Replacement project.'),
-    targetRole: z.string().optional().describe('Replacement source role.'),
-    targetSessionName: z.string().nullable().optional().describe('Replacement source session; target resolves among its siblings.'),
-    action: z.record(z.string(), z.unknown()).optional().describe('Replacement send action; onlyWhenIdle skips busy recipients; omitted defaults true at every frequency.'),
-    timezone: z.string().optional().describe('Replacement schedule timezone only.'),
-    expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Replacement epoch-ms/offset-ISO; affects future sends only.'),
+    targetRole: z.string().optional().describe('Replacement role.'),
+    targetSessionName: z.string().nullable().optional().describe('Source session (siblings).'),
+    action: z.record(z.string(), z.unknown()).optional().describe('Send action; onlyWhenIdle defaults true.'),
+    timezone: z.string().optional().describe('Schedule timezone only.'),
+    expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/offset-ISO; future sends only.'),
     completionPolicy: z.enum([
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
-    ]).optional().describe('Replacement lifecycle policy.'),
-    force: z.boolean().optional().describe('Required to change recurring to until_complete.'),
+    ]).optional().describe('Lifecycle policy.'),
+    force: z.boolean().optional().describe('Required for recurring→until_complete.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_DELETE]: z.object({
     id: z.string(),
-    force: z.boolean().optional().describe('Required for agent deletion of recurring jobs.'),
+    force: z.boolean().optional().describe('Required for recurring jobs.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_PAUSE]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_RESUME]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: z.strictObject({
-    includeOffline: z.boolean().optional().describe('Include offline/exec-disabled machines; default false, advisory only.'),
+    includeOffline: z.boolean().optional().describe('Include offline/exec-disabled (advisory).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: z.strictObject({
-    machine: machineTargetRuntimeSchema.describe('10-digit nodeId or ^^(nodeId); legacy alias is compatibility-only. No list_machines preflight.'),
+    machine: machineTargetRuntimeSchema.describe('10-digit nodeId or ^^(nodeId); no list_machines preflight.'),
     command: z.string(),
     shell: z.enum(REMOTE_EXEC_SHELLS).optional(),
     timeoutMs: z.number().int().min(REMOTE_EXEC_MIN_TIMEOUT_MS).max(REMOTE_EXEC_MAX_TIMEOUT_MS).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: z.strictObject({
-    machine: machineTargetRuntimeSchema.describe('10-digit nodeId or ^^(nodeId); legacy alias is compatibility-only.'),
+    machine: machineTargetRuntimeSchema.describe('10-digit nodeId or ^^(nodeId).'),
     sourcePath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
   }),
   [MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE]: z.strictObject({
-    machine: machineTargetRuntimeSchema.describe('10-digit nodeId or ^^(nodeId); legacy alias is compatibility-only.'),
+    machine: machineTargetRuntimeSchema.describe('10-digit nodeId or ^^(nodeId).'),
     sourcePath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
     destinationPath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
     overwrite: z.boolean().optional(),
@@ -6780,9 +6780,9 @@ const schemas = {
     topic: z.enum(COMPUTER_USE_DOC_TOPICS),
   }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: z.strictObject({
-    machine: machineTargetRuntimeSchema.describe('10-digit nodeId, ^^(nodeId), legacy alias, or local/self; no list_machines preflight.'),
+    machine: machineTargetRuntimeSchema.describe('10-digit nodeId, ^^(nodeId), or local/self; no list_machines preflight.'),
     tool: z.enum(COMPUTER_USE_TOOLS).describe('Method name.'),
-    arguments: z.record(z.string(), z.unknown()).optional().describe(`Method arguments. Windows coordinate drag additionally accepts duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}.`),
+    arguments: z.record(z.string(), z.unknown()).optional().describe(`Method args (Windows drag accepts duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}).`),
     timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe('Timeout ms; GUI/browser max 120000, shell_session1 max 900000.'),
   }).superRefine((value, ctx) => {
     if (value.timeoutMs !== undefined && value.timeoutMs > computerUseMaxTimeoutMs(value.tool)) {
@@ -7015,13 +7015,13 @@ const ALIAS_MCP_TOOL_NAME_LIST: readonly AliasMcpToolName[] = [
 
 const ALIAS_MCP_TOOL_DESCRIPTIONS: Readonly<Record<AliasMcpToolName, string>> = {
   [ALIAS_MCP_TOOLS.RESOLVE]:
-    'Resolve an exact user-scoped alias value by case-sensitive NFC name; distinct from memory. Unknown names return found:false with alias_not_found. Use list_aliases, save_alias, or delete_alias for other operations.',
+    'Resolve user-scoped alias by exact case-sensitive NFC name (not memory); missing returns found:false / alias_not_found.',
   [ALIAS_MCP_TOOLS.LIST]:
-    'Search or list user-scoped alias METADATA ONLY (name, description, tags, timestamps); values are excluded. Use resolve_alias for one value.',
+    'Search/list user-scoped alias metadata only (excludes values; use resolve_alias).',
   [ALIAS_MCP_TOOLS.SAVE]:
-    'Upsert a user-scoped alias name to an exact value with optional metadata. Existing names overwrite; server validation is authoritative. The value is inserted verbatim later and omitted from the response.',
+    'Upsert user-scoped alias name to exact value (overwrites existing; server-validated; value omitted).',
   [ALIAS_MCP_TOOLS.DELETE]:
-    'Delete a user-scoped alias by name. Missing names return deleted:false with alias_not_found, not an error.',
+    'Delete user-scoped alias by name (missing returns deleted:false / alias_not_found).',
 } as const;
 
 const aliasSchemas: Record<AliasMcpToolName, z.ZodTypeAny> = {
@@ -7029,12 +7029,12 @@ const aliasSchemas: Record<AliasMcpToolName, z.ZodTypeAny> = {
     name: z.string().describe('Case-sensitive NFC alias name.'),
   }),
   [ALIAS_MCP_TOOLS.LIST]: z.object({
-    query: z.string().optional().describe('Literal NFC name/description substring.'),
+    query: z.string().optional().describe('NFC name/description substring.'),
   }),
   [ALIAS_MCP_TOOLS.SAVE]: z.object({
     name: z.string().describe('NFC letters/digits/._-, ≤20 code points; overwrites existing.'),
-    value: z.string().describe('Exact inserted value; nonempty, ≤500 code points, no NUL.'),
-    description: z.string().optional().describe(`Description, ≤${ALIAS_DESCRIPTION_MAX} code points.`),
+    value: z.string().describe('Exact value; nonempty, ≤500 code points, no NUL.'),
+    description: z.string().optional().describe(`≤${ALIAS_DESCRIPTION_MAX} code points.`),
     tags: z.array(z.string()).optional().describe('≤10 tags, each ≤30 chars, no controls.'),
   }),
   [ALIAS_MCP_TOOLS.DELETE]: z.object({

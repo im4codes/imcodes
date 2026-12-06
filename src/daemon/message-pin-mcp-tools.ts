@@ -40,19 +40,19 @@ export const MESSAGE_PIN_MCP_TOOL_NAME_LIST: readonly MessagePinMcpToolName[] = 
 
 const descriptions: Readonly<Record<MessagePinMcpToolName, string>> = {
   [MESSAGE_PIN_MCP_TOOLS.LIST]:
-    'List or search pinned messages accessible to the current user on this server. Defaults to the current session; scope=all searches all still-authorized sessions. Returns bounded previews; use get_message_pin for full text.',
+    'List/search pinned messages (default current session; scope=all across authorized sessions; previews only, use get_message_pin for full text).',
   [MESSAGE_PIN_MCP_TOOLS.GET]:
-    'Get one pinned message, including its full saved text, by pin id. The server re-authorizes the pin original session.',
+    'Get full pinned message text by pin id.',
   [MESSAGE_PIN_MCP_TOOLS.SAVE]:
-    'Pin a user or assistant message in the current MCP session. Session/user/server identity is runtime-bound and cannot be supplied by the caller.',
+    'Pin a user/assistant message in the current session.',
   [MESSAGE_PIN_MCP_TOOLS.DELETE]:
-    'Delete a pinned message by pin id. The server re-authorizes the original session before deletion; missing pins return deleted:false.',
+    'Delete a pinned message by id (missing returns deleted:false).',
 };
 
 const schemas: Record<MessagePinMcpToolName, z.ZodTypeAny> = {
   [MESSAGE_PIN_MCP_TOOLS.LIST]: z.strictObject({
-    scope: z.enum(['current', 'all']).optional().describe('Defaults to current; all spans authorized sessions on this server.'),
-    query: z.string().max(MESSAGE_PIN_LIMITS.QUERY_CHARS).optional().describe('Literal case-insensitive text or session-name substring.'),
+    scope: z.enum(['current', 'all']).optional().describe('current (default) or all.'),
+    query: z.string().max(MESSAGE_PIN_LIMITS.QUERY_CHARS).optional().describe('Text or session-name filter.'),
     eventType: z.enum([MESSAGE_PIN_EVENT_TYPES.USER, MESSAGE_PIN_EVENT_TYPES.ASSISTANT]).optional(),
     limit: z.number().int().min(1).max(MESSAGE_PIN_LIMITS.MCP_LIST_RESULTS).optional(),
   }),

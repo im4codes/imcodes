@@ -63,17 +63,17 @@ const targetInputSchema = z.strictObject({
 const schemas: Record<P2pMcpToolName, z.ZodTypeAny> = {
   [P2P_MCP_TOOLS.START]: z.strictObject({
     userText: z.string().trim().min(1).max(P2P_MCP_LIMITS.MAX_USER_TEXT_CHARS)
-      .describe('Topic, audit scope, or design request for the Team discussion.'),
+      .describe('Discussion topic or audit/design scope.'),
     mode: z.string().trim().min(1).max(64).optional()
-      .describe('Mode (audit, review, plan, discuss, brainstorm, or combo like audit>plan). Default: audit.'),
+      .describe('audit (default), review, plan, discuss, brainstorm, or combo (e.g. audit>plan).'),
     rounds: z.number().int().min(1).max(P2P_MCP_LIMITS.MAX_ROUNDS).optional()
-      .describe('Discussion/audit cycle count (1..5, default 1).'),
+      .describe('Cycles (1..5, default 1).'),
     targets: z.array(targetInputSchema).min(1).max(P2P_MCP_LIMITS.MAX_TARGETS).optional()
-      .describe('Explicit same-project participant sub-sessions. Omit to auto-select idle sub-sessions.'),
+      .describe('Explicit sub-sessions; omit to auto-pick idle ones.'),
     contextSummary: z.string().max(P2P_MCP_LIMITS.MAX_CONTEXT_SUMMARY_CHARS).optional()
-      .describe('Optional summary (e.g. merged commits or prior findings) seeded into discussion context.'),
+      .describe('Context summary seeded into discussion.'),
     priorDiscussionFile: z.string().trim().min(1).max(P2P_MCP_LIMITS.MAX_PRIOR_FILE_CHARS).optional()
-      .describe('Optional path inside caller project to a prior discussion markdown file.'),
+      .describe('Project-relative path to prior discussion file.'),
     locale: z.string().trim().min(1).max(16).optional(),
   }),
   [P2P_MCP_TOOLS.STATUS]: z.strictObject({
@@ -500,10 +500,10 @@ export function registerP2pMcpTools(
 ): ReadonlyMap<string, RegisteredTool> {
   const handlers = createP2pMcpToolHandlers(caller, deps);
   const descriptions: Record<P2pMcpToolName, string> = {
-    [P2P_MCP_TOOLS.START]: 'Start a Team P2P discussion in the caller project (Brain-only). Supports mode, rounds, explicit or auto-selected idle targets, and contextSummary.',
-    [P2P_MCP_TOOLS.STATUS]: 'Inspect a Team P2P discussion run by runId within the caller project.',
-    [P2P_MCP_TOOLS.LIST]: 'List active and recent Team P2P discussion runs in the caller project.',
-    [P2P_MCP_TOOLS.CANCEL]: 'Cancel an active Team P2P discussion run in the caller project (Brain-only).',
+    [P2P_MCP_TOOLS.START]: 'Start Team P2P discussion in caller project (Brain-only).',
+    [P2P_MCP_TOOLS.STATUS]: 'Get Team P2P run status by runId.',
+    [P2P_MCP_TOOLS.LIST]: 'List recent Team P2P runs in caller project.',
+    [P2P_MCP_TOOLS.CANCEL]: 'Cancel active Team P2P run (Brain-only).',
   };
   const registered = new Map<string, RegisteredTool>();
   for (const name of P2P_MCP_TOOL_NAME_LIST) {
