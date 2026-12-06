@@ -28,6 +28,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   hasLocalAgyCredentials,
+  resolveEffectiveAgyHome,
 } from '../../src/agent/agy-incognito-isolation.js';
 import { AGY_ACP_SESSION_RPC_TIMEOUT_MS, AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
 import { AgySdkProvider, resolveAgyBinary } from '../../src/agent/providers/agy-sdk.js';
@@ -7745,5 +7746,217 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       recoverable: false,
       message: 'Hermes authentication is required. Complete the official CLI login and retry.',
     });
+  });
+
+  it('resolves mixed HOME/USERPROFILE, cross-layer config/state isolation, and session-cwd relative ADC paths consistently', async () => {
+    const baseTmp = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-env-mix-'));
+    const emptyHome = path.join(baseTmp, 'empty-home');
+    const emptyProfile = path.join(baseTmp, 'empty-profile');
+    const authHome = path.join(baseTmp, 'auth-home');
+    const authProfile = path.join(baseTmp, 'auth-profile');
+    const sessionCwd = path.join(baseTmp, 'session-cwd');
+    const daemonMockCwd = path.join(baseTmp, 'daemon-mock-cwd');
+    const absAdcFile = path.join(baseTmp, 'abs-adc.json');
+    const binary = path.join(baseTmp, 'agy');
+    const fixture = path.resolve('test/fixtures/agy-acp.mjs');
+    const log = path.join(baseTmp, 'rpc.jsonl');
+
+    try {
+      await mkdir(emptyHome, { recursive: true });
+      await mkdir(emptyProfile, { recursive: true });
+      await mkdir(path.join(authHome, '.gemini', 'antigravity-cli'), { recursive: true });
+      await writeFile(path.join(authHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok-home');
+      await mkdir(path.join(authProfile, '.gemini'), { recursive: true });
+      await writeFile(path.join(authProfile, '.gemini', 'oauth_creds.json'), '{"refresh_token":"tok-prof"}');
+      await mkdir(sessionCwd, { recursive: true });
+      await mkdir(path.join(daemonMockCwd, 'creds'), { recursive: true });
+      await writeFile(path.join(daemonMockCwd, 'creds', 'adc.json'), '{"type":"service_account"}');
+      await writeFile(absAdcFile, '{"type":"service_account"}');
+      await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, { mode: 0o700 });
+
+      // 1) Pure helper matrix for HOME priority / USERPROFILE fallback / explicit isolation / relative vs absolute ADC
+      expect(resolveEffectiveAgyHome({ HOME: '', USERPROFILE: authProfile })).toBe(authProfile);
+      expect(hasLocalAgyCredentials({ HOME: '', USERPROFILE: authProfile })).toBe(true);
+
+      expect(resolveEffectiveAgyHome({ HOME: emptyHome, USERPROFILE: authProfile })).toBe(emptyHome);
+      expect(hasLocalAgyCredentials({ HOME: emptyHome, USERPROFILE: authProfile })).toBe(false);
+
+      expect(resolveEffectiveAgyHome({ HOME: '', USERPROFILE: '' })).toBe('');
+      expect(hasLocalAgyCredentials({ HOME: '', USERPROFILE: '' })).toBe(false);
+
+      expect(
+        hasLocalAgyCredentials(
+          { HOME: emptyHome, USERPROFILE: '', GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+          { cwd: daemonMockCwd },
+        ),
+      ).toBe(true);
+      expect(
+        hasLocalAgyCredentials(
+          { HOME: emptyHome, USERPROFILE: '', GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+          { cwd: sessionCwd },
+        ),
+      ).toBe(false);
+      expect(
+        hasLocalAgyCredentials(
+          { HOME: emptyHome, USERPROFILE: '', GOOGLE_APPLICATION_CREDENTIALS: absAdcFile },
+          { cwd: sessionCwd },
+        ),
+      ).toBe(true);
+
+      const makeAuthRpc = () => Object.assign(new Error('auth_required'), { code: -32000 });
+      const connectWithEnv = async (env: Record<string, string>) => {
+        const provider = new AgyAcpProvider();
+        resources.push({ provider, root: baseTmp });
+        await provider.connect({
+          binaryPath: binary,
+          env: {
+            AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME,
+            AGY_ACP_FIXTURE_LOG: log,
+            ...env,
+          },
+        });
+        return provider;
+      };
+      const classifyPromptError = async (
+        provider: AgyAcpProvider,
+        sessionName: string,
+        opts: { env?: Record<string, string>; cwd?: string } = {},
+      ) => {
+        const errors = vi.fn();
+        provider.onError(errors);
+        await provider.createSession({
+          sessionKey: sessionName,
+          sessionName,
+          cwd: opts.cwd ?? sessionCwd,
+          agentId: 'model-a',
+          ...(opts.env ? { env: opts.env } : {}),
+        });
+        const state = (provider as any).sessions.get(sessionName);
+        await (provider as any).startPerSessionAcpServer(sessionName, state);
+        vi.spyOn(state.isolatedTransport.connection, 'prompt').mockRejectedValueOnce(makeAuthRpc());
+        await provider.send(sessionName, 'trigger auth error').catch(() => {});
+        await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1), { timeout: 5000 });
+        return { error: errors.mock.calls[0]![1], state };
+      };
+
+      // 2) config.env HOME='' with valid USERPROFILE=authProfile -> must NOT wipe USERPROFILE to ''
+      const pEmptyHomeValidProfile = await connectWithEnv({ HOME: '', USERPROFILE: authProfile });
+      const resEmptyHomeValidProfile = await classifyPromptError(pEmptyHomeValidProfile, 'deck_mix_empty_home_valid_prof');
+      expect((pEmptyHomeValidProfile as any).resolveEffectiveHomeDir(resEmptyHomeValidProfile.state)).toBe(authProfile);
+      expect(resEmptyHomeValidProfile.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        recoverable: true,
+      });
+
+      // 3) config.env HOME=emptyHome + USERPROFILE=authProfile -> HOME takes priority, never checks authProfile
+      const pEmptyHomeWins = await connectWithEnv({ HOME: emptyHome, USERPROFILE: authProfile });
+      const resEmptyHomeWins = await classifyPromptError(pEmptyHomeWins, 'deck_mix_empty_home_wins');
+      expect((pEmptyHomeWins as any).resolveEffectiveHomeDir(resEmptyHomeWins.state)).toBe(emptyHome);
+      expect(resEmptyHomeWins.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // 4) Cross-layer: config.env HOME=authHome + state.env USERPROFILE=emptyProfile -> config.env HOME wins across layers
+      const pCrossHomeWins = await connectWithEnv({ HOME: authHome });
+      const resCrossHomeWins = await classifyPromptError(pCrossHomeWins, 'deck_mix_cross_home_wins', {
+        env: { USERPROFILE: emptyProfile },
+      });
+      expect((pCrossHomeWins as any).resolveEffectiveHomeDir(resCrossHomeWins.state)).toBe(authHome);
+      expect(resCrossHomeWins.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        recoverable: true,
+      });
+
+      // 5) Cross-layer: config.env { HOME: emptyHome, USERPROFILE: authProfile } + state.env { HOME: '' } -> falls back to authProfile
+      const pCrossStateClearsHome = await connectWithEnv({ HOME: emptyHome, USERPROFILE: authProfile });
+      const resCrossStateClearsHome = await classifyPromptError(pCrossStateClearsHome, 'deck_mix_state_clears_home', {
+        env: { HOME: '' },
+      });
+      expect((pCrossStateClearsHome as any).resolveEffectiveHomeDir(resCrossStateClearsHome.state)).toBe(authProfile);
+      expect(resCrossStateClearsHome.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        recoverable: true,
+      });
+
+      // 6) Cross-layer: config.env { USERPROFILE: authProfile } + state.env { HOME: emptyHome } -> state HOME isolates from authProfile
+      const pCrossStateHomeIsolates = await connectWithEnv({ USERPROFILE: authProfile });
+      const resCrossStateHomeIsolates = await classifyPromptError(pCrossStateHomeIsolates, 'deck_mix_state_home_isolates', {
+        env: { HOME: emptyHome },
+      });
+      expect((pCrossStateHomeIsolates as any).resolveEffectiveHomeDir(resCrossStateHomeIsolates.state)).toBe(emptyHome);
+      expect(resCrossStateHomeIsolates.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // 6b) Host process.env.USERPROFILE=authProfile with explicit config.env { HOME: emptyHome } -> HOME wins, never falls back to process.env.USERPROFILE
+      vi.stubEnv('USERPROFILE', authProfile);
+      const pHostProfileBlockedByHome = await connectWithEnv({ HOME: emptyHome });
+      const resHostProfileBlockedByHome = await classifyPromptError(pHostProfileBlockedByHome, 'deck_mix_host_prof_blocked');
+      expect((pHostProfileBlockedByHome as any).resolveEffectiveHomeDir(resHostProfileBlockedByHome.state)).toBe(emptyHome);
+      expect(resHostProfileBlockedByHome.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+      vi.unstubAllEnvs();
+
+      // 7) Cross-layer: config.env { HOME: authHome, USERPROFILE: authProfile } + state.env { HOME: '', USERPROFILE: '' } -> isolated empty
+      const pExplicitEmptyBoth = await connectWithEnv({ HOME: authHome, USERPROFILE: authProfile });
+      const resExplicitEmptyBoth = await classifyPromptError(pExplicitEmptyBoth, 'deck_mix_explicit_empty_both', {
+        env: { HOME: '', USERPROFILE: '' },
+      });
+      expect((pExplicitEmptyBoth as any).resolveEffectiveHomeDir(resExplicitEmptyBoth.state)).toBe('');
+      expect(resExplicitEmptyBoth.error).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // 8) Relative GOOGLE_APPLICATION_CREDENTIALS resolves against spawned ACP session cwd, NOT daemon process.cwd()
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(daemonMockCwd);
+      try {
+        const pAdcSessionMiss = await connectWithEnv({ HOME: emptyHome, USERPROFILE: '' });
+        const resAdcMiss = await classifyPromptError(pAdcSessionMiss, 'deck_mix_rel_adc_miss', {
+          cwd: sessionCwd,
+          env: { GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+        });
+        expect(resAdcMiss.error).toMatchObject({
+          code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+          recoverable: false,
+        });
+
+        await mkdir(path.join(sessionCwd, 'creds'), { recursive: true });
+        await writeFile(path.join(sessionCwd, 'creds', 'adc.json'), '{"type":"service_account"}');
+        const pAdcSessionHit = await connectWithEnv({ HOME: emptyHome, USERPROFILE: '' });
+        const resAdcHit = await classifyPromptError(pAdcSessionHit, 'deck_mix_rel_adc_hit', {
+          cwd: sessionCwd,
+          env: { GOOGLE_APPLICATION_CREDENTIALS: 'creds/adc.json' },
+        });
+        expect(resAdcHit.error).toMatchObject({
+          code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          recoverable: true,
+        });
+
+        const pAdcAbs = await connectWithEnv({ HOME: emptyHome, USERPROFILE: '' });
+        const resAdcAbs = await classifyPromptError(pAdcAbs, 'deck_mix_abs_adc', {
+          cwd: emptyHome,
+          env: { GOOGLE_APPLICATION_CREDENTIALS: absAdcFile },
+        });
+        expect(resAdcAbs.error).toMatchObject({
+          code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          recoverable: true,
+        });
+      } finally {
+        cwdSpy.mockRestore();
+      }
+    } finally {
+      for (let i = resources.length - 1; i >= 0; i--) {
+        if (resources[i]?.root === baseTmp) {
+          const [entry] = resources.splice(i, 1);
+          await entry?.provider.disconnect();
+        }
+      }
+      await rm(baseTmp, { recursive: true, force: true });
+    }
   });
 });

@@ -55,25 +55,45 @@ function isNonEmptyFileSync(filePath: string): boolean {
 }
 
 /**
+ * Resolve the effective home directory from a merged session environment using
+ * `HOME` priority with `USERPROFILE` fallback. Returns `''` when `HOME` or
+ * `USERPROFILE` is explicitly present and empty so isolated sessions never
+ * leak into OS `homedir()`.
+ */
+export function resolveEffectiveAgyHome(env?: Record<string, string | undefined>): string {
+  const hasExplicitHomeKey = env !== undefined && ('HOME' in env || 'USERPROFILE' in env);
+  const configured = env?.HOME?.trim() || env?.USERPROFILE?.trim() || '';
+  if (configured) {
+    return configured;
+  }
+  return hasExplicitHomeKey ? '' : homedir();
+}
+
+/**
  * Detect whether non-empty local Antigravity / Gemini authentication
- * credentials exist for the session's effective env/home directory.
+ * credentials exist for the session's effective env/home/cwd.
  * Requires an actual credential file (`antigravity-oauth-token` or
  * `oauth_creds.json`) or non-empty API/ADC env credentials, never treats
  * `google_accounts.json` metadata alone as a credential, and never falls back
  * to OS `homedir()` when `HOME` or `USERPROFILE` is explicitly present.
  */
-export function hasLocalAgyCredentials(env?: Record<string, string | undefined>): boolean {
+export function hasLocalAgyCredentials(
+  env?: Record<string, string | undefined>,
+  options?: { cwd?: string },
+): boolean {
   if (env?.GEMINI_API_KEY?.trim() || env?.GOOGLE_API_KEY?.trim()) {
     return true;
   }
-  const adcPath = env?.GOOGLE_APPLICATION_CREDENTIALS?.trim();
-  if (adcPath && isNonEmptyFileSync(adcPath)) {
-    return true;
+  const rawAdcPath = env?.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  if (rawAdcPath) {
+    const resolvedAdcPath = path.isAbsolute(rawAdcPath)
+      ? rawAdcPath
+      : (options?.cwd?.trim() ? path.resolve(options.cwd.trim(), rawAdcPath) : path.resolve(rawAdcPath));
+    if (isNonEmptyFileSync(resolvedAdcPath)) {
+      return true;
+    }
   }
-  const hasExplicitHomeKey = env !== undefined && ('HOME' in env || 'USERPROFILE' in env);
-  const effectiveHome = hasExplicitHomeKey
-    ? (env.HOME?.trim() || env.USERPROFILE?.trim() || '')
-    : (env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir());
+  const effectiveHome = resolveEffectiveAgyHome(env);
   if (!effectiveHome) {
     return false;
   }

@@ -11,6 +11,7 @@ import {
   hasLocalAgyCredentials,
   reclaimOrphanedAgyIncognitoHomes,
   resolveAgySourceHome,
+  resolveEffectiveAgyHome,
   type AgyIncognitoEnv,
 } from '../agy-incognito-isolation.js';
 import { inIncognitoContext, setSessionIncognito } from '../../../shared/session-incognito-context.js';
@@ -641,6 +642,7 @@ export class KimiSdkProvider implements TransportProvider {
   private sharedRecycleInFlight: Promise<void> | null = null;
   private pendingSharedRecycle = false;
   private sharedExecutableFingerprint: AcpExecutableFingerprint | null = null;
+  private sharedSpawnedCwd?: string;
   private sharedHasStartedOnce = false;
   private readonly sharedSessionReadyInFlight = new Set<string>();
   private idleHibernateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -967,6 +969,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedRecycleInFlight = null;
       this.pendingSharedRecycle = false;
       this.sharedExecutableFingerprint = null;
+      this.sharedSpawnedCwd = undefined;
       this.sharedHasStartedOnce = false;
       this.sharedSessionReadyInFlight.clear();
       this.cachedModels = null;
@@ -1558,8 +1561,7 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   private resolveEffectiveHomeDir(state: KimiSdkSessionState): string {
-    const env = { ...process.env, ...(this.config?.env as Record<string, string> | undefined), ...state.env };
-    return env.HOME || env.USERPROFILE || homedir();
+    return resolveEffectiveAgyHome(this.resolveEffectiveEnv(state));
   }
 
   private async startAgyBridge(sessionId: string, state: KimiSdkSessionState, childId?: string): Promise<void> {
@@ -1569,7 +1571,7 @@ export class KimiSdkProvider implements TransportProvider {
     const bridges = state.agyBridges ??= new Map();
     const existing = bridges.get(id);
     if (existing) { if (childId && existing.isClosed) await existing.resume(); return; }
-    const env = { ...process.env, ...(this.config?.env as Record<string,string> | undefined), ...state.env };
+    const env = this.resolveEffectiveEnv(state);
     const file = agyTranscriptFile(env.HOME || env.USERPROFILE || '', id);
     if (!file) return;
     const bridge = new AgyTranscriptBridge(file, (row, cursor) => {
@@ -1902,7 +1904,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (this.id !== AGY_SDK_PROVIDER_ID) return false;
     const state = this.sessions.get(sessionId);
     if (!state || !state.acpSessionId) return false;
-    const env = { ...process.env, ...(this.config?.env as Record<string, string> | undefined), ...state.env };
+    const env = this.resolveEffectiveEnv(state);
     const watermark = state.agyCompactionWatermark ??= new AgyCompactionWatermark();
     const changed = await watermark.check(env.HOME || env.USERPROFILE, state.acpSessionId);
     if (this.sessions.get(sessionId) !== state || state.cancelled) return false;
@@ -2830,6 +2832,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (!isolatedFor) {
       this.sharedHasStartedOnce = true;
       this.sharedExecutableFingerprint = fingerprint;
+      this.sharedSpawnedCwd = spawnCwd;
       this.pendingSharedRecycle = false;
     } else {
       isolatedFor.transport.executableFingerprint = fingerprint;
@@ -2839,14 +2842,11 @@ export class KimiSdkProvider implements TransportProvider {
       ...resolved.prependArgs,
       ...this.buildAcpArgs(config, isolatedFor?.incognitoEnv?.acpFlags),
     ];
-    const env: NodeJS.ProcessEnv = isolatedFor
-      ? {
-        ...process.env,
-        ...((config.env as Record<string, string> | undefined) ?? {}),
-        ...(isolatedFor.state.env ?? {}),
-        ...(isolatedFor.incognitoEnv?.env ?? {}),
-      }
-      : { ...process.env, ...((config.env as Record<string, string> | undefined) ?? {}) };
+    const env: NodeJS.ProcessEnv = this.resolveEffectiveEnv(isolatedFor?.state, {
+      config,
+      isolated: Boolean(isolatedFor),
+      incognitoEnv: isolatedFor?.incognitoEnv?.env,
+    });
     if (spawnCwd) {
       env.PWD = spawnCwd;
     }
@@ -4896,6 +4896,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.initPromise = null;
     this.sessionListSupported = false;
     this.systemPromptMetaAppendSupported = false;
+    this.sharedSpawnedCwd = undefined;
     if (child && !child.killed) {
       try { child.stdin.end(); } catch { /* noop */ }
       await killProcessTree(child, { ownsProcessGroup: true });
@@ -5196,23 +5197,25 @@ export class KimiSdkProvider implements TransportProvider {
     return { [rawField]: error };
   }
 
-  private resolveEffectiveEnv(state?: KimiSdkSessionState): Record<string, string | undefined> {
-    const configEnv = this.config?.env as Record<string, string | undefined> | undefined;
-    const merged: Record<string, string | undefined> = {
+  private resolveEffectiveEnv(
+    state?: KimiSdkSessionState,
+    options?: { config?: ProviderConfig; incognitoEnv?: Record<string, string | undefined>; isolated?: boolean },
+  ): Record<string, string | undefined> {
+    const configEnv = (options?.config ?? this.config)?.env as Record<string, string | undefined> | undefined;
+    const includeStateEnv = options?.isolated ?? (state ? this.usesIsolatedTransport(state) : false);
+    return {
       ...process.env,
       ...configEnv,
-      ...state?.env,
+      ...(includeStateEnv ? state?.env : undefined),
+      ...(includeStateEnv ? (options?.incognitoEnv ?? state?.isolatedTransport?.incognitoEnv?.env) : undefined),
     };
-    const explicitHome =
-      state?.env?.HOME
-      ?? state?.env?.USERPROFILE
-      ?? configEnv?.HOME
-      ?? configEnv?.USERPROFILE;
-    if (explicitHome !== undefined) {
-      merged.HOME = explicitHome;
-      merged.USERPROFILE = explicitHome;
+  }
+
+  private resolveEffectiveCwd(state?: KimiSdkSessionState): string | undefined {
+    if (state && this.usesIsolatedTransport(state)) {
+      return state.isolatedTransport?.spawnedCwd ?? resolveAcpSpawnCwd(state.cwd);
     }
-    return merged;
+    return this.sharedSpawnedCwd ?? resolveAcpSpawnCwd(undefined);
   }
 
   private normalizeError(err: unknown, state?: KimiSdkSessionState): ProviderError {
@@ -5266,7 +5269,10 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (this.profile.privacySafeErrors) {
       if (/auth|login|credential|unauthorized|forbidden/i.test(message)) {
-        if (this.id === AGY_SDK_PROVIDER_ID && hasLocalAgyCredentials(this.resolveEffectiveEnv(state))) {
+        if (
+          this.id === AGY_SDK_PROVIDER_ID
+          && hasLocalAgyCredentials(this.resolveEffectiveEnv(state), { cwd: this.resolveEffectiveCwd(state) })
+        ) {
           return this.makeError(
             PROVIDER_ERROR_CODES.PROVIDER_ERROR,
             'Antigravity sign-in refresh timed out or failed while using saved local credentials. Check network reachability and retry, or re-run the official CLI login if the saved token expired.',
