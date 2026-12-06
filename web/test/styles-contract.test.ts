@@ -2663,6 +2663,8 @@ describe('styles.css regression contracts', () => {
     expect(appSource).not.toContain('shared-return-guide');
     expect(appSource).toContain('mobile-server-btn-return-hint');
     expect(appSource).toContain('mobile-shared-return-btn');
+    expect(appSource).toContain('has-shared-return');
+    expect(css).toContain('.mobile-server-bar.has-shared-return');
 
     expect(css).toMatch(/\.mobile-server-btn\.mobile-server-btn-return-hint\s*\{[^}]*animation:\s*mobile-server-return-pulse/);
     const quickBtnRule = css.match(/\.mobile-shared-return-btn\s*\{[^}]*\}/)?.[0] ?? '';

@@ -2141,4 +2141,204 @@ Gtk.main()
       await browser.close();
     }
   }, 45_000);
+
+  it('keeps mobile top bar, quick-return button, latency, chevron, and full tool actions single-row and clickable across 320/360/375/390/420 web and android in shared return state', { timeout: 60_000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      return;
+    }
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>${css}</style>
+</head>
+<body style="margin:0;background:#080d16;">
+  <div class="layout layout-mobile" style="width:100vw;height:100vh;">
+    <main class="main" style="width:100%;min-width:0;display:flex;flex-direction:column;">
+      <div class="mobile-server-bar has-shared-return" data-testid="mobile-server-bar">
+        <button class="mobile-sidebar-toggle" type="button">☰</button>
+        <div class="mobile-server-switcher-wrap">
+          <button class="mobile-server-btn mobile-server-btn-return-hint" type="button" title="Very Long Production Node Identifier Alpha">
+            <span class="mobile-server-btn-icon" aria-hidden="true">☁</span>
+            <span class="mobile-server-btn-name">Very Long Production Node Identifier Alpha</span>
+            <span class="share-state-indicator share-state-indicator-icon-only share-state-indicator-shared-in" aria-label="Shared"><span class="share-state-icon">⇄</span></span>
+            <span class="mobile-server-latency" title="32ms">●<span class="mobile-server-latency-val"> 32ms</span></span>
+            <span class="mobile-server-btn-chevron" aria-hidden="true">▾</span>
+          </button>
+        </div>
+        <button class="mobile-shared-return-btn" data-testid="shared-return-quick-btn" type="button" aria-label="Return to Origin Server">←</button>
+        <div class="mobile-server-actions">
+          <div class="mobile-remote-desktop-group">
+            <button class="view-toggle daemon-remote-desktop-btn" type="button"><svg width="17" height="17" viewBox="0 0 24 24"><rect x="2" y="2.5" width="20" height="14" rx="1.8"/></svg></button>
+            <button class="controlled-nodes-quick-trigger" type="button">▾</button>
+          </div>
+          <button class="view-toggle" type="button">📁</button>
+          <button class="view-toggle" type="button">🌐</button>
+          <button class="view-toggle global-task-mode-entry-btn mobile-task-mode-btn" type="button"><svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 2L2 7"/></svg></button>
+          <button class="view-toggle mobile-cloud-docs-marquee-btn" type="button"><svg width="17" height="17" viewBox="0 0 24 24"><path d="M5.5 3.5h7.25"/></svg></button>
+          <button class="view-toggle" type="button">💬</button>
+        </div>
+      </div>
+      <div class="tab-bar" data-testid="below-tab-bar" style="min-height:36px;">
+        <button class="tab active" type="button">main</button>
+      </div>
+    </main>
+  </div>
+</body>
+</html>`;
+
+    const browser = await chromium.launch({ headless: true, executablePath });
+    try {
+      const testCases = [
+        { width: 320, height: 568, platform: 'web' },
+        { width: 320, height: 568, platform: 'android' },
+        { width: 360, height: 780, platform: 'web' },
+        { width: 360, height: 780, platform: 'android' },
+        { width: 375, height: 667, platform: 'web' },
+        { width: 375, height: 667, platform: 'android' },
+        { width: 390, height: 844, platform: 'web' },
+        { width: 390, height: 844, platform: 'android' },
+        { width: 420, height: 844, platform: 'web' },
+        { width: 420, height: 844, platform: 'android' },
+      ];
+
+      for (const tc of testCases) {
+        const page = await browser.newPage({ viewport: { width: tc.width, height: tc.height } });
+        await page.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+        await page.goto('https://imcodes.test/');
+        if (tc.platform === 'android') {
+          await page.evaluate(() => {
+            document.documentElement.setAttribute('data-native-platform', 'android');
+          });
+        }
+
+        const metrics = await page.evaluate((vpWidth) => {
+          const bar = document.querySelector('.mobile-server-bar') as HTMLElement;
+          const toggle = document.querySelector('.mobile-sidebar-toggle') as HTMLElement;
+          const btn = document.querySelector('.mobile-server-btn') as HTMLElement;
+          const icon = document.querySelector('.mobile-server-btn-icon') as HTMLElement;
+          const name = document.querySelector('.mobile-server-btn-name') as HTMLElement;
+          const share = document.querySelector('.share-state-indicator') as HTMLElement;
+          const latency = document.querySelector('.mobile-server-latency') as HTMLElement;
+          const chevron = document.querySelector('.mobile-server-btn-chevron') as HTMLElement;
+          const quickBtn = document.querySelector('[data-testid="shared-return-quick-btn"]') as HTMLElement;
+          const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
+          const actionButtons = Array.from(actions.querySelectorAll('button'));
+          const lastActionBtn = actionButtons[actionButtons.length - 1];
+          const tabBar = document.querySelector('[data-testid="below-tab-bar"]') as HTMLElement;
+
+          const bBar = bar.getBoundingClientRect();
+          const bToggle = toggle.getBoundingClientRect();
+          const bBtn = btn.getBoundingClientRect();
+          const bIcon = icon.getBoundingClientRect();
+          const bName = name.getBoundingClientRect();
+          const bShare = share.getBoundingClientRect();
+          const bLatency = latency.getBoundingClientRect();
+          const bChevron = chevron.getBoundingClientRect();
+          const bQuick = quickBtn.getBoundingClientRect();
+          const bActions = actions.getBoundingClientRect();
+          const bLastBtn = lastActionBtn.getBoundingClientRect();
+          const bTabBar = tabBar.getBoundingClientRect();
+
+          const yCenter = bBtn.top + bBtn.height / 2;
+          const hitPoints = [
+            { label: 'icon', x: bIcon.left + bIcon.width / 2, y: yCenter },
+            { label: 'name', x: bName.left + bName.width / 2, y: yCenter },
+            { label: 'share', x: bShare.left + bShare.width / 2, y: yCenter },
+            { label: 'latency', x: bLatency.left + bLatency.width / 2, y: yCenter },
+            { label: 'chevron', x: bChevron.left + bChevron.width / 2, y: yCenter },
+            { label: 'rightEdge', x: bBtn.right - 2, y: yCenter },
+          ];
+          const hitResults = hitPoints.map((pt) => {
+            const hit = document.elementFromPoint(pt.x, pt.y);
+            return { ...pt, isBtn: hit === btn, hitTag: hit ? `${hit.tagName}.${hit.className}` : 'null' };
+          });
+          const quickHit = document.elementFromPoint(bQuick.left + bQuick.width / 2, bQuick.top + bQuick.height / 2) === quickBtn;
+          const tabHit = document.elementFromPoint(bTabBar.left + 12, bTabBar.top + bTabBar.height / 2) === tabBar.querySelector('.tab');
+
+          (window as unknown as { __mobileBtnClicks?: number; __quickReturnClicks?: number }).__mobileBtnClicks = 0;
+          (window as unknown as { __mobileBtnClicks?: number; __quickReturnClicks?: number }).__quickReturnClicks = 0;
+          btn.addEventListener('click', () => {
+            const w = window as unknown as { __mobileBtnClicks?: number };
+            w.__mobileBtnClicks = (w.__mobileBtnClicks ?? 0) + 1;
+          });
+          quickBtn.addEventListener('click', () => {
+            const w = window as unknown as { __quickReturnClicks?: number };
+            w.__quickReturnClicks = (w.__quickReturnClicks ?? 0) + 1;
+          });
+
+          return {
+            barWidth: bBar.width,
+            barHeight: bBar.height,
+            barBottom: bBar.bottom,
+            tabTop: bTabBar.top,
+            toggleRight: bToggle.right,
+            btnLeft: bBtn.left,
+            btnRight: bBtn.right,
+            nameWidth: bName.width,
+            nameRight: bName.right,
+            nameTruncated: name.scrollWidth > name.clientWidth,
+            latencyLeft: bLatency.left,
+            latencyRight: bLatency.right,
+            chevronLeft: bChevron.left,
+            chevronRight: bChevron.right,
+            quickLeft: bQuick.left,
+            quickRight: bQuick.right,
+            quickBottom: bQuick.bottom,
+            quickWidth: bQuick.width,
+            actionsLeft: bActions.left,
+            lastBtnRight: bLastBtn.right,
+            vpWidth,
+            hitResults,
+            quickHit,
+            tabHit,
+            quickCenter: { x: bQuick.left + bQuick.width / 2, y: bQuick.top + bQuick.height / 2 },
+          };
+        }, tc.width);
+
+        expect(metrics.barWidth, `${tc.platform} ${tc.width} bar width`).toBeLessThanOrEqual(tc.width + 0.5);
+        expect(metrics.barHeight, `${tc.platform} ${tc.width} single-row bar height`).toBeLessThanOrEqual(46);
+        expect(metrics.btnLeft, `${tc.platform} ${tc.width} btn left`).toBeGreaterThanOrEqual(metrics.toggleRight - 0.5);
+        expect(metrics.quickLeft, `${tc.platform} ${tc.width} quick left`).toBeGreaterThanOrEqual(metrics.btnRight - 0.5);
+        expect(metrics.quickRight, `${tc.platform} ${tc.width} quick right`).toBeLessThanOrEqual(metrics.actionsLeft + 0.5);
+        expect(metrics.quickWidth, `${tc.platform} ${tc.width} quick width`).toBeGreaterThanOrEqual(22);
+        expect(metrics.nameWidth, `${tc.platform} ${tc.width} name width`).toBeGreaterThanOrEqual(20);
+        expect(metrics.nameTruncated, `${tc.platform} ${tc.width} name truncated`).toBe(true);
+        expect(metrics.latencyLeft, `${tc.platform} ${tc.width} latency left`).toBeGreaterThanOrEqual(metrics.nameRight - 0.5);
+        expect(metrics.chevronLeft, `${tc.platform} ${tc.width} chevron left`).toBeGreaterThanOrEqual(metrics.latencyRight - 0.5);
+        expect(metrics.chevronRight, `${tc.platform} ${tc.width} chevron inside btn`).toBeLessThanOrEqual(metrics.btnRight + 0.5);
+        expect(metrics.lastBtnRight, `${tc.platform} ${tc.width} last action in viewport`).toBeLessThanOrEqual(tc.width + 0.5);
+        expect(metrics.quickBottom, `${tc.platform} ${tc.width} quick bottom`).toBeLessThanOrEqual(metrics.barBottom + 0.5);
+        expect(metrics.tabTop, `${tc.platform} ${tc.width} tab bar below`).toBeGreaterThanOrEqual(metrics.barBottom - 0.5);
+        expect(metrics.quickHit, `${tc.platform} ${tc.width} quick button hit`).toBe(true);
+        expect(metrics.tabHit, `${tc.platform} ${tc.width} tab below unblocked`).toBe(true);
+
+        for (const hr of metrics.hitResults) {
+          expect(hr.isBtn, `${tc.platform} ${tc.width} elementFromPoint(${hr.label}) hit ${hr.hitTag}`).toBe(true);
+        }
+        for (const label of ['latency', 'chevron', 'rightEdge']) {
+          const pt = metrics.hitResults.find((hr) => hr.label === label)!;
+          await page.mouse.click(pt.x, pt.y);
+        }
+        await page.mouse.click(metrics.quickCenter.x, metrics.quickCenter.y);
+        const clicks = await page.evaluate(() => ({
+          btn: (window as unknown as { __mobileBtnClicks?: number }).__mobileBtnClicks ?? 0,
+          quick: (window as unknown as { __quickReturnClicks?: number }).__quickReturnClicks ?? 0,
+        }));
+        expect(clicks.btn, `${tc.platform} ${tc.width} btn clicks`).toBe(3);
+        expect(clicks.quick, `${tc.platform} ${tc.width} quick clicks`).toBe(1);
+
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
 });

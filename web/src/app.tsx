@@ -14521,7 +14521,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ) : (
           <>
             {/* Mobile-only server switcher */}
-            <div class="mobile-server-bar">
+            <div class={`mobile-server-bar${showSharedReturnGuide && sharedReturnServer && selectedShareTarget ? ' has-shared-return' : ''}`}>
               <button class="mobile-sidebar-toggle" aria-expanded={mobileSidebarOpen} onClick={toggleMobileSidebar}>≡</button>
               <div class="mobile-server-switcher-wrap">
                 <button

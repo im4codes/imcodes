@@ -28759,6 +28759,202 @@ html.native-mac-desktop .remote-desktop-window-blocked {
   }
 }
 
+/* Reclaim inline header capacity when the shared-workspace quick-return button is shown alongside full mobile actions. */
+@media (max-width: 640px) {
+  .mobile-server-bar.has-shared-return,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
+    gap: 4px;
+    padding: 5px 6px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle {
+    width: 30px;
+    height: 30px;
+    font-size: 15px;
+    border-radius: 8px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    gap: 2.5px;
+  }
+}
+
+@media (max-width: 420px) {
+  .mobile-server-bar.has-shared-return,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
+    gap: 2.5px;
+    padding: 4px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    font-size: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    font-size: 12px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    min-height: 28px;
+    gap: 2.5px;
+    padding: 2px 4px;
+    border-radius: 9px;
+    font-size: 11.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  .mobile-server-bar.has-shared-return .mobile-server-btn-chevron,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-chevron {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+    border-radius: 5px;
+    font-size: 10px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-name,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-name {
+    min-width: 20px;
+    font-size: 11px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 15px;
+    height: 15px;
+    min-width: 15px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-latency,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-latency {
+    font-size: 9px;
+    gap: 1.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    gap: 1.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 3px;
+    font-size: 10px;
+    height: 24px;
+    min-height: 24px;
+    min-width: 18px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 11px;
+    min-width: 11px;
+    height: 24px;
+    font-size: 8.5px;
+  }
+}
+
+@media (max-width: 360px) {
+  .mobile-server-bar.has-shared-return,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
+    gap: 2px;
+    padding: 3px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    font-size: 11px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    gap: 2px;
+    padding: 2px 3px;
+    min-height: 26px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  .mobile-server-bar.has-shared-return .mobile-server-btn-chevron,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-chevron {
+    width: 14px;
+    height: 14px;
+    min-width: 14px;
+    border-radius: 4px;
+    font-size: 9px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 14px;
+    height: 14px;
+    min-width: 14px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    gap: 1px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 2px;
+    font-size: 9.5px;
+    height: 22px;
+    min-height: 22px;
+    min-width: 16px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle svg,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn svg,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle svg,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 10px;
+    min-width: 10px;
+    height: 22px;
+    font-size: 8px;
+  }
+}
+
 /* Chat typography follows the Aa chat preference, including event cards and
    portalled tool previews. Preview cards intentionally keep their compact
    inherited sizing. */

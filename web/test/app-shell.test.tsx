@@ -8967,6 +8967,7 @@ describe('App shell', () => {
       // Floating popover must never render; header button pulses and inline quick-return button renders in .mobile-server-bar
       expect(screen.queryByTestId('shared-return-guide')).toBeNull();
       const mobileBar = view.container.querySelector('.mobile-server-bar')!;
+      expect(mobileBar.classList.contains('has-shared-return')).toBe(true);
       expect(mobileBar.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeTruthy();
       const quickBtn = within(mobileBar as HTMLElement).getByTestId('shared-return-quick-btn');
       expect(quickBtn.classList.contains('mobile-shared-return-btn')).toBe(true);
@@ -8982,6 +8983,7 @@ describe('App shell', () => {
       fireEvent.click(quickBtn);
       await screen.findByTestId('session-pane-deck_alpha_brain');
       expect(window.location.hash).toBe('#/srv-1/deck_alpha_brain');
+      expect(view.container.querySelector('.mobile-server-bar')!.classList.contains('has-shared-return')).toBe(false);
       expect(view.container.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeNull();
       expect(screen.queryByTestId('shared-return-quick-btn')).toBeNull();
       expect(screen.queryByTestId('shared-return-guide')).toBeNull();
