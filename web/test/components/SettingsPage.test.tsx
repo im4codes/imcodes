@@ -55,6 +55,7 @@ vi.mock('../../src/api.js', () => ({
 
 vi.mock('../../src/native.js', () => ({
   isNative: () => nativeState.value,
+  isValidServerUrl: (url: string) => url.startsWith('https://'),
 }));
 vi.mock('../../src/plugins/auth-session.js', () => ({
   default: { start: (...args: unknown[]) => authSessionStartMock(...args) },
@@ -407,6 +408,22 @@ describe('SettingsPage', () => {
       Plugins: { ImcodesPro: { openSettings } },
     });
 
+    // When isNative() is false, Pro extension settings stay hidden even if Plugins.ImcodesPro exists.
+    const viewNonNative = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="profile"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('pro-extension-settings-card')).toBeNull();
+    viewNonNative.unmount();
+
+    nativeState.value = true;
     try {
       render(
         <SettingsPage
@@ -424,6 +441,7 @@ describe('SettingsPage', () => {
       fireEvent.click(manageBtn);
       await waitFor(() => expect(openSettings).toHaveBeenCalledOnce());
     } finally {
+      nativeState.value = false;
       vi.unstubAllGlobals();
     }
   });

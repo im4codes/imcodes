@@ -4,6 +4,7 @@ import { isNative, isValidServerUrl, setServerUrl, getServerList, addServerToLis
 import { readFromClipboard } from '../util/clipboard.js';
 import {
   checkCanAddCustomServer,
+  hasNativeProPlugin,
   openNativeProPaywall,
   readSyncedCustomServersFromNativePro,
   syncCustomServersToNativePro,
@@ -31,24 +32,42 @@ export function ServerSetupPage({ onConnect }: Props) {
   const [httpWarning, setHttpWarning] = useState(false);
   const [pasteHint, setPasteHint] = useState<string | null>(null);
   const [checkingProQuota, setCheckingProQuota] = useState(false);
-  const addPendingRef = useRef(false);
+  const serversRef = useRef<string[]>([]);
+  serversRef.current = servers;
+  const baseListLoadedRef = useRef(false);
+  const addRequestGenRef = useRef(0);
   const addPanelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([getServerList(activeLocale), readSyncedCustomServersFromNativePro()]).then(
-      async ([list, synced]) => {
-        const extraSynced = synced.filter((url) => isValidServerUrl(url) && !list.includes(url));
+    baseListLoadedRef.current = false;
+    getServerList(activeLocale).then((list) => {
+      if (cancelled) return;
+      baseListLoadedRef.current = true;
+      setServers(list);
+      if (!hasNativeProPlugin()) return;
+      void readSyncedCustomServersFromNativePro().then(async (synced) => {
+        if (cancelled || synced.length === 0) return;
+        const extraSynced = synced.filter((url) => isValidServerUrl(url) && !serversRef.current.includes(url));
+        if (extraSynced.length === 0) return;
         for (const url of extraSynced) {
+          if (cancelled) return;
           await addServerToList(url);
         }
-        const merged = extraSynced.length > 0 ? [...list, ...extraSynced] : list;
-        if (!cancelled) setServers(merged);
-      },
-    );
+        if (cancelled) return;
+        setServers((prev) => {
+          const next = [...prev];
+          for (const url of extraSynced) {
+            if (!next.includes(url)) next.push(url);
+          }
+          return next;
+        });
+      });
+    });
     return () => {
       cancelled = true;
+      addRequestGenRef.current += 1;
     };
   }, [activeLocale]);
 
@@ -82,8 +101,11 @@ export function ServerSetupPage({ onConnect }: Props) {
         if (!res.ok) throw new Error('not_ok');
       }
       await addServerToList(url);
-      const updatedList = await getServerList(activeLocale);
-      void syncCustomServersToNativePro(updatedList.filter((u) => !isDefaultServerUrl(u, activeLocale)));
+      if (hasNativeProPlugin()) {
+        void getServerList(activeLocale).then((updatedList) => (
+          syncCustomServersToNativePro(updatedList.filter((u) => !isDefaultServerUrl(u, activeLocale)))
+        )).catch(() => {});
+      }
       await setServerUrl(url);
       await onConnect(url);
     } catch {
@@ -93,6 +115,12 @@ export function ServerSetupPage({ onConnect }: Props) {
     }
   };
 
+  const handleSelectExisting = async (url: string) => {
+    addRequestGenRef.current += 1;
+    setCheckingProQuota(false);
+    await handleConnect(url);
+  };
+
   const handleAdd = async () => {
     const trimmed = inputUrl.trim().replace(/\/$/, '');
     if (!trimmed) return;
@@ -100,22 +128,30 @@ export function ServerSetupPage({ onConnect }: Props) {
       setError(t('serverSetup.errorNotHttps'));
       return;
     }
-    if (addPendingRef.current) return;
-    const isNewCustomServer = !isDefaultServerUrl(trimmed, activeLocale) && !servers.includes(trimmed);
-    if (isNewCustomServer) {
-      addPendingRef.current = true;
+    if (hasNativeProPlugin()) {
+      const requestGen = ++addRequestGenRef.current;
       setCheckingProQuota(true);
       try {
-        const customCount = servers.filter((u) => !isDefaultServerUrl(u, activeLocale)).length;
-        const quota = await checkCanAddCustomServer(customCount);
-        if (!quota.allowed) {
-          const paywall = await openNativeProPaywall('server_limit');
-          if (!paywall.unlocked) return;
+        const knownServers = baseListLoadedRef.current
+          ? serversRef.current
+          : await getServerList(activeLocale);
+        if (addRequestGenRef.current !== requestGen) return;
+        const isNewCustomServer = !isDefaultServerUrl(trimmed, activeLocale) && !knownServers.includes(trimmed);
+        if (isNewCustomServer) {
+          const customCount = knownServers.filter((u) => !isDefaultServerUrl(u, activeLocale)).length;
+          const quota = await checkCanAddCustomServer(customCount);
+          if (addRequestGenRef.current !== requestGen) return;
+          if (!quota.allowed) {
+            const paywall = await openNativeProPaywall('server_limit');
+            if (addRequestGenRef.current !== requestGen || !paywall.unlocked) return;
+          }
         }
       } finally {
-        addPendingRef.current = false;
-        setCheckingProQuota(false);
+        if (addRequestGenRef.current === requestGen) {
+          setCheckingProQuota(false);
+        }
       }
+      if (addRequestGenRef.current !== requestGen) return;
     }
     // Warn if using HTTP on a non-localhost host
     try {
@@ -126,8 +162,8 @@ export function ServerSetupPage({ onConnect }: Props) {
     }
     setError(null);
     setPasteHint(null);
-    if (!servers.includes(trimmed)) {
-      setServers((prev) => [...prev, trimmed]);
+    if (!serversRef.current.includes(trimmed)) {
+      setServers((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
     }
     setInputUrl('');
     setAdding(false);
@@ -137,9 +173,12 @@ export function ServerSetupPage({ onConnect }: Props) {
   const handleRemove = async (url: string, e: MouseEvent) => {
     e.stopPropagation();
     await removeServerFromList(url);
-    const next = servers.filter((u) => u !== url);
-    setServers(next);
-    void syncCustomServersToNativePro(next.filter((u) => !isDefaultServerUrl(u, activeLocale)));
+    setServers((prev) => prev.filter((u) => u !== url));
+    if (hasNativeProPlugin()) {
+      void getServerList(activeLocale).then((updatedList) => (
+        syncCustomServersToNativePro(updatedList.filter((u) => !isDefaultServerUrl(u, activeLocale)))
+      )).catch(() => {});
+    }
   };
 
   const handlePaste = async () => {
@@ -156,6 +195,8 @@ export function ServerSetupPage({ onConnect }: Props) {
   };
 
   const cancelAdd = () => {
+    addRequestGenRef.current += 1;
+    setCheckingProQuota(false);
     setAdding(false);
     setInputUrl('');
     setError(null);
@@ -194,7 +235,7 @@ export function ServerSetupPage({ onConnect }: Props) {
               <div
                 key={url}
                 class={`server-setup-item${isVerifying ? ' is-verifying' : ''}${isDimmed ? ' is-dimmed' : ''}`}
-                onClick={() => !connecting && handleConnect(url)}
+                onClick={() => !connecting && handleSelectExisting(url)}
               >
                 <span class="server-setup-node-dot" aria-hidden="true" />
                 <div class="server-setup-item-body">

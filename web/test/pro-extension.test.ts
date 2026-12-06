@@ -54,6 +54,20 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(await checkCanAddCustomServer(1)).toEqual({ allowed: true });
   });
 
+  it('stays disabled on web/desktop when isNativePlatform is absent even if Plugins contains ImcodesPro', async () => {
+    const canAddCustomServer = vi.fn(async () => ({ allowed: false }));
+    vi.stubGlobal('Capacitor', {
+      Plugins: {
+        ImcodesPro: {
+          canAddCustomServer,
+        },
+      },
+    });
+    expect(hasNativeProPlugin()).toBe(false);
+    expect(await checkCanAddCustomServer(1)).toEqual({ allowed: true });
+    expect(canAddCustomServer).not.toHaveBeenCalled();
+  });
+
   it('forwards plugin calls, validates URLs, bounds polish timeout to 1500ms, and fails open on errors', async () => {
     const handlers = new Map<string, (payload: Record<string, unknown>) => void>();
     const removeSpy = vi.fn(async () => undefined);

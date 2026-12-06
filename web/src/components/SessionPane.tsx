@@ -163,6 +163,10 @@ export interface SessionPaneProps {
   pendingSharedUpload?: PendingSharedSessionUpload | null;
   /** Called after pendingSharedUpload has been consumed by the target session composer. */
   onPendingSharedUploadConsumed?: (id: string) => void;
+  /** Nonce for a native Pro voice intent targeting this session pane. */
+  pendingVoiceOpenNonce?: number | null;
+  /** Called once pendingVoiceOpenNonce is consumed. */
+  onPendingVoiceOpenConsumed?: (nonce: number) => void;
   /** Gate version-sensitive panels when the loaded frontend is stale. */
   onVersionSensitiveAction?: (featureLabel: string, action: () => void) => void;
   /** Pass down task navigation overlay collapse intent to target session panel. */
@@ -224,6 +228,8 @@ export function SessionPane({
   onPendingTaskQuoteConsumed,
   pendingSharedUpload,
   onPendingSharedUploadConsumed,
+  pendingVoiceOpenNonce,
+  onPendingVoiceOpenConsumed,
   onVersionSensitiveAction,
   pendingCollapseOverlay,
   onPendingCollapseConsumed,
@@ -704,6 +710,8 @@ export function SessionPane({
           onPendingPrefillApplied={onPendingPrefillApplied}
           pendingSharedUpload={pendingSharedUpload}
           onPendingSharedUploadConsumed={onPendingSharedUploadConsumed}
+          pendingVoiceOpenNonce={pendingVoiceOpenNonce}
+          onPendingVoiceOpenConsumed={onPendingVoiceOpenConsumed}
           onVersionSensitiveAction={onVersionSensitiveAction}
           onComposerTextChange={setComposerText}
           canManageFileShares={effectiveCanManageFileShares}

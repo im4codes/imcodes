@@ -13978,5 +13978,53 @@ afterEach(() => {
         Range.prototype.getClientRects = origGetClientRects;
       }
     });
+
+    it('opens VoiceOverlay once per pendingVoiceOpenNonce when enabled and skips opening when inputDisabled', async () => {
+      const onConsumed = vi.fn();
+      const ws = makeWs();
+      const view = render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={null}
+          quickData={makeQuickData() as any}
+          pendingVoiceOpenNonce={1}
+          onPendingVoiceOpenConsumed={onConsumed}
+        />,
+      );
+
+      // When inputDisabled (!hasSession), nonce is consumed without opening VoiceOverlay.
+      await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(1));
+      expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
+
+      // When an active enabled session receives a new nonce, VoiceOverlay opens once and consumes it.
+      view.rerender(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'voice-enabled' })}
+          quickData={makeQuickData() as any}
+          pendingVoiceOpenNonce={2}
+          onPendingVoiceOpenConsumed={onConsumed}
+        />,
+      );
+      await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(2));
+      expect(screen.getByRole('button', { name: 'voice-overlay-close' })).toBeTruthy();
+
+      // Closing VoiceOverlay with the same nonce does not re-open; a new nonce opens again.
+      fireEvent.click(screen.getByRole('button', { name: 'voice-overlay-close' }));
+      expect(screen.queryByRole('button', { name: 'voice-overlay-close' })).toBeNull();
+
+      view.rerender(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'voice-enabled' })}
+          quickData={makeQuickData() as any}
+          pendingVoiceOpenNonce={3}
+          onPendingVoiceOpenConsumed={onConsumed}
+        />,
+      );
+      await waitFor(() => expect(onConsumed).toHaveBeenCalledWith(3));
+      expect(screen.getByRole('button', { name: 'voice-overlay-close' })).toBeTruthy();
+      view.unmount();
+    });
   });
 });

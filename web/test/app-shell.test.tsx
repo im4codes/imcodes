@@ -847,6 +847,8 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onPendingQuestion,
     onAskAnswer,
     pendingCollapseOverlay,
+    pendingVoiceOpenNonce,
+    onPendingVoiceOpenConsumed,
   }: any) => {
     const composerRef = useRef<HTMLDivElement>(null);
     const onInputRefLatest = useRef(onInputRef);
@@ -888,11 +890,21 @@ vi.mock('../src/components/SessionPane.js', () => ({
       receivedTaskQuotesRef.current = [...receivedTaskQuotesRef.current, pendingTaskQuote.quote];
       onPendingTaskQuoteConsumed?.(pendingTaskQuote.nonce);
     }, [isActive, pendingTaskQuote, onPendingTaskQuoteConsumed]);
+    const [voiceOpenCount, setVoiceOpenCount] = useState(0);
+    const consumedVoiceNonceRef = useRef<number | null>(null);
+    useEffect(() => {
+      if (!isActive || typeof pendingVoiceOpenNonce !== 'number') return;
+      if (consumedVoiceNonceRef.current === pendingVoiceOpenNonce) return;
+      consumedVoiceNonceRef.current = pendingVoiceOpenNonce;
+      setVoiceOpenCount((n) => n + 1);
+      onPendingVoiceOpenConsumed?.(pendingVoiceOpenNonce);
+    }, [isActive, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed]);
     return (
     <div
       data-testid={`session-pane-${session.name}`}
       data-is-active={String(Boolean(isActive))}
       data-task-quotes={JSON.stringify(receivedTaskQuotesRef.current)}
+      data-voice-open-count={String(voiceOpenCount)}
       data-mobile-fb-open={String(Boolean(mobileFileBrowserOpen))}
       data-active-dispatch-id={session.sharedState?.activeDispatchId ?? ''}
       data-session-state={session.state ?? ''}
@@ -1144,7 +1156,7 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
   ),
 }));
 vi.mock('../src/components/SubSessionWindow.js', () => ({
-  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer }: any) => {
+  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -1179,11 +1191,21 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
       }, autoRegisterChatScrollState.staleDelayMs);
       return () => window.clearTimeout(timer);
     }, [visible, sub?.id]);
+    const [subVoiceOpenCount, setSubVoiceOpenCount] = useState(0);
+    const consumedSubVoiceNonceRef = useRef<number | null>(null);
+    useEffect(() => {
+      if (!visible || !active || typeof pendingVoiceOpenNonce !== 'number') return;
+      if (consumedSubVoiceNonceRef.current === pendingVoiceOpenNonce) return;
+      consumedSubVoiceNonceRef.current = pendingVoiceOpenNonce;
+      setSubVoiceOpenCount((n) => n + 1);
+      onPendingVoiceOpenConsumed?.(pendingVoiceOpenNonce);
+    }, [visible, active, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed]);
     return (
     <div
       class="subsession-window"
       data-testid={`sub-session-window-${sub?.id}`}
       data-subsession-id={sub?.id}
+      data-voice-open-count={String(subVoiceOpenCount)}
       data-view-mode={sub?.type === 'shell' ? 'terminal' : (sub?.viewMode ?? 'chat')}
       data-active={String(active)}
       data-visible={String(visible)}
@@ -19937,5 +19959,120 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
     nonDevMockState.set('developer');
     view.unmount();
+  }, 20000);
+
+  it('routes proOpenSession and proOpenVoice strictly to the target server/session once without firing on stale sessions', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    let resolveSrv2Rest!: (data: { sessions: unknown[] }) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'a', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_srv1_b', project_name: 'b', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv2Rest = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const ws1 = wsInstances[wsInstances.length - 1]!;
+    ws1.connected = true;
+    await act(async () => {
+      ws1.emit({ type: 'session.event', event: 'connected' });
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_srv1_a', project: 'a', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+          { name: 'deck_srv1_b', project: 'b', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(proListeners.has('proOpenSession')).toBe(true));
+    expect(proListeners.has('proOpenVoice')).toBe(true);
+    expect(screen.getByTestId('session-pane-deck_srv1_a').getAttribute('data-is-active')).toBe('true');
+
+    // 1) proOpenSession switches cleanly within the same server without firing voice.
+    await act(async () => {
+      proListeners.get('proOpenSession')?.({ serverId: 'srv-1', sessionName: 'deck_srv1_b' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-is-active')).toBe('true');
+    });
+    expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-voice-open-count')).toBe('0');
+
+    // 2) proOpenVoice for current session fires once only on that active pane.
+    await act(async () => {
+      proListeners.get('proOpenVoice')?.({ serverId: 'srv-1', sessionName: 'deck_srv1_b' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-voice-open-count')).toBe('1');
+    });
+    expect(screen.getByTestId('session-pane-deck_srv1_a').getAttribute('data-voice-open-count')).toBe('0');
+
+    // 3) Cross-server proOpenVoice to unhydrated srv-2 switches away from srv-1 and waits until srv-2 sessions hydrate, never firing on srv-1 or deck_srv2_a.
+    await act(async () => {
+      proListeners.get('proOpenVoice')?.({ serverId: 'srv-2', sessionName: 'deck_srv2_b' });
+    });
+    expect(screen.queryByTestId('session-pane-deck_srv2_b')).toBeNull();
+
+    await act(async () => {
+      resolveSrv2Rest?.({
+        sessions: [
+          { name: 'deck_srv2_a', project_name: 's2a', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          { name: 'deck_srv2_b', project_name: 's2b', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_srv2_b').getAttribute('data-is-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_srv2_b').getAttribute('data-voice-open-count')).toBe('1');
+    });
+    expect(screen.getByTestId('session-pane-deck_srv2_a').getAttribute('data-voice-open-count')).toBe('0');
+
+    view.unmount();
+    nativeState.value = false;
+    vi.unstubAllGlobals();
   }, 20000);
 });

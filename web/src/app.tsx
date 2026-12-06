@@ -2076,6 +2076,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
+  interface PendingProVoiceIntent {
+    serverId: string | null;
+    sessionName: string | null;
+    nonce: number;
+  }
+  const [pendingProVoice, setPendingProVoice] = useState<PendingProVoiceIntent | null>(null);
+  const pendingProVoiceRef = useRef<PendingProVoiceIntent | null>(pendingProVoice);
+  pendingProVoiceRef.current = pendingProVoice;
+  const proVoiceNonceRef = useRef(0);
+  const consumePendingProVoice = useCallback((nonce: number) => {
+    setPendingProVoice((prev) => (prev?.nonce === nonce ? null : prev));
+  }, []);
+  const navigateToTargetServerAndSessionRef = useRef<
+    (targetServerId?: string | null, targetSession?: string | null) => void
+  >(() => {});
+
+  useEffect(() => {
+    if (!pendingProVoice) return;
+    const timer = setTimeout(() => {
+      setPendingProVoice((prev) => (prev?.nonce === pendingProVoice.nonce ? null : prev));
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [pendingProVoice]);
+
   useEffect(() => {
     return subscribeNativeProEvents((event) => {
       if (event.event === 'proOpenSession') {
@@ -2085,28 +2109,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
           ? event.payload.sessionName.trim()
           : null;
-        if (targetServerId) {
-          const nextAccountUserId = ownedServerIdsRef.current.has(targetServerId)
-            ? null
-            : (serversRef.current.find((s) => s.id === targetServerId)?.accountUserId ?? null);
-          const nextScope = { serverId: targetServerId, accountUserId: nextAccountUserId };
-          setSelectedServerAccountScopeState(nextScope);
-          setSelectedServerAccountScope(nextScope);
-          setSelectedServerId(targetServerId);
-        }
-        if (targetSession) {
-          navigateToSessionRef.current(targetSession);
+        if (targetServerId || targetSession) {
+          navigateToTargetServerAndSessionRef.current(targetServerId, targetSession);
         }
         return;
       }
       if (event.event === 'proOpenVoice') {
+        const targetServerId = typeof event.payload?.serverId === 'string' && event.payload.serverId.trim()
+          ? event.payload.serverId.trim()
+          : null;
         const targetSession = typeof event.payload?.sessionName === 'string' && event.payload.sessionName.trim()
           ? event.payload.sessionName.trim()
           : null;
-        if (targetSession) {
-          navigateToSessionRef.current(targetSession);
-        }
-        window.dispatchEvent(new CustomEvent('imcodes:open-voice', { detail: event.payload ?? {} }));
+        const nextNonce = ++proVoiceNonceRef.current;
+        setPendingProVoice({
+          serverId: targetServerId ?? selectedServerIdRef.current ?? null,
+          sessionName: targetSession,
+          nonce: nextNonce,
+        });
+        navigateToTargetServerAndSessionRef.current(targetServerId, targetSession);
         return;
       }
       if (event.event === 'proEntitlementChanged') {
@@ -10789,6 +10810,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!options?.preserveDashboardTabCandidate) {
       pendingDashboardTabCandidateRef.current = null;
     }
+    if (pendingProVoiceRef.current?.serverId && pendingProVoiceRef.current.serverId !== serverId) {
+      setPendingProVoice(null);
+    }
     const hadPendingSharedNavigation = Boolean(
       sharedOpenAbortRef.current
       || sharedOpenIntentRef.current
@@ -11439,6 +11463,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectedSharedEntryId,
     updatePendingNav,
   ]);
+  navigateToTargetServerAndSessionRef.current = navigateToTargetServerAndSession;
+
+  const matchesPendingProVoiceTarget = (
+    currentServerId: string | null,
+    sessionName: string,
+    defaultFocus: boolean,
+  ): number | null => {
+    if (!pendingProVoice) return null;
+    if (pendingProVoice.serverId && currentServerId !== pendingProVoice.serverId) return null;
+    if (pendingNavRef.current?.session) return null;
+    if (pendingProVoice.sessionName) {
+      return pendingProVoice.sessionName === sessionName ? pendingProVoice.nonce : null;
+    }
+    return defaultFocus ? pendingProVoice.nonce : null;
+  };
 
   // Push notification tap → navigate to the right server + session.
   useEffect(() => {
@@ -14915,6 +14954,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                   : null}
                 onPendingTaskQuoteConsumed={consumePendingTaskQuote}
+                pendingVoiceOpenNonce={(!showTaskMode && s.name === activeSession)
+                  ? matchesPendingProVoiceTarget(selectedServerId, s.name, openSubIds.size === 0)
+                  : null}
+                onPendingVoiceOpenConsumed={consumePendingProVoice}
                 pendingCollapseOverlay={matchesPendingTaskPanelCollapse(
                   pendingTaskPanelCollapse,
                   selectedServerId,
@@ -16262,6 +16305,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                 : null}
               onPendingTaskQuoteConsumed={consumePendingTaskQuote}
+              pendingVoiceOpenNonce={windowVisible
+                ? matchesPendingProVoiceTarget(selectedServerId, sub.sessionName, windowVisible && (isMobile || focusedSubId === sub.id))
+                : null}
+              onPendingVoiceOpenConsumed={consumePendingProVoice}
               pendingCollapseOverlay={matchesPendingTaskPanelCollapse(
                 pendingTaskPanelCollapse,
                 selectedServerId,

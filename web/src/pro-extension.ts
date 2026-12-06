@@ -1,5 +1,5 @@
 import type { PluginListenerHandle } from '@capacitor/core';
-import { isValidServerUrl } from './native.js';
+import { isNative, isValidServerUrl } from './native.js';
 
 export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
 const POLISH_TIMEOUT_MS = 1500;
@@ -8,7 +8,7 @@ export type NativeProEventName = 'proEntitlementChanged' | 'proOpenVoice' | 'pro
 
 export type NativeProEventPayload =
   | { event: 'proEntitlementChanged'; payload?: { active?: boolean } }
-  | { event: 'proOpenVoice'; payload?: { sessionName?: string } }
+  | { event: 'proOpenVoice'; payload?: { serverId?: string; sessionName?: string } }
   | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string } };
 
 export interface NativeProLiveActivitySnapshot {
@@ -54,12 +54,9 @@ interface CapacitorGlobalLike {
 
 function getNativeProPlugin(): NativeProPluginContract | null {
   try {
+    if (!isNative()) return null;
     const cap = (globalThis as { Capacitor?: CapacitorGlobalLike }).Capacitor;
-    if (!cap || typeof cap !== 'object') return null;
-    if (typeof cap.isNativePlatform === 'function' && !cap.isNativePlatform()) {
-      return null;
-    }
-    const plugin = cap.Plugins?.[IMCODES_PRO_PLUGIN_NAME];
+    const plugin = cap?.Plugins?.[IMCODES_PRO_PLUGIN_NAME];
     if (!plugin || typeof plugin !== 'object') return null;
     return plugin as NativeProPluginContract;
   } catch {

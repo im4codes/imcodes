@@ -46,12 +46,27 @@ vi.mock('../../src/util/clipboard.js', () => ({
 import { ServerSetupPage } from '../../src/pages/ServerSetupPage.js';
 import { DEFAULT_SERVER_URL, addServerToList } from '../../src/native.js';
 
+function stubNativeCapacitor(plugins?: Record<string, unknown>): void {
+  const cap: Record<string, unknown> = {
+    getPlatform: () => 'ios',
+    ...(plugins ? { Plugins: plugins } : {}),
+  };
+  Object.defineProperty(cap, 'isNativePlatform', {
+    configurable: true,
+    enumerable: true,
+    get: () => () => true,
+    // Ignore lazy @capacitor/core global.js CJS fallback overwriting isNativePlatform to web in jsdom.
+    set: () => {},
+  });
+  vi.stubGlobal('Capacitor', cap);
+}
+
 describe('ServerSetupPage locale-default servers', () => {
   beforeEach(() => {
     preferenceState.store.clear();
     localStorage.clear();
     i18nState.language = 'zh-CN';
-    vi.stubGlobal('Capacitor', { isNativePlatform: () => true });
+    stubNativeCapacitor();
     vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', [
       { url: 'https://cn.example.com', locales: ['zh'], label: 'China Relay' },
     ]);
@@ -96,15 +111,12 @@ describe('ServerSetupPage locale-default servers', () => {
     const getSyncedCustomServers = vi.fn(async () => ({
       urls: ['https://synced.example.com/', 'http://invalid.example.com'],
     }));
-    vi.stubGlobal('Capacitor', {
-      isNativePlatform: () => true,
-      Plugins: {
-        ImcodesPro: {
-          canAddCustomServer,
-          openPaywall,
-          syncCustomServers,
-          getSyncedCustomServers,
-        },
+    stubNativeCapacitor({
+      ImcodesPro: {
+        canAddCustomServer,
+        openPaywall,
+        syncCustomServers,
+        getSyncedCustomServers,
       },
     });
     const fetchMock = vi.fn(async () => ({ ok: true }));
@@ -165,5 +177,140 @@ describe('ServerSetupPage locale-default servers', () => {
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
 
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://oss-custom.example.com'));
+  });
+
+  it('does not resurrect deleted servers when two removes overlap and skips ImcodesPro when not native', async () => {
+    const { Preferences } = await import('@capacitor/preferences');
+    const canAddCustomServer = vi.fn(async () => ({ allowed: false, reason: 'server_limit' }));
+    await addServerToList('https://first.example.com');
+    await addServerToList('https://second.example.com');
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
+
+    let resolveFirstSet!: () => void;
+    let resolveSecondSet!: () => void;
+    let setCount = 0;
+    const setSpy = vi.mocked(Preferences.set).mockImplementation(async ({ key, value }) => {
+      setCount += 1;
+      if (setCount === 1) {
+        await new Promise<void>((r) => {
+          resolveFirstSet = r;
+        });
+      } else if (setCount === 2) {
+        await new Promise<void>((r) => {
+          resolveSecondSet = r;
+        });
+      }
+      preferenceState.store.set(key, value);
+    });
+
+    try {
+      const onConnect = vi.fn();
+      const view = render(<ServerSetupPage onConnect={onConnect} />);
+
+      await waitFor(() => expect(screen.getByText('https://first.example.com')).toBeTruthy());
+      const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
+      fireEvent.click(removeButtons[0]!);
+      fireEvent.click(removeButtons[1]!);
+
+      await waitFor(() => expect(setCount).toBe(2));
+      resolveSecondSet();
+      resolveFirstSet();
+
+      await waitFor(() => {
+        expect(screen.queryByText('https://first.example.com')).toBeNull();
+        expect(screen.queryByText('https://second.example.com')).toBeNull();
+      });
+      view.unmount();
+    } finally {
+      setSpy.mockRestore();
+    }
+
+    // Adding a custom server ignores ImcodesPro when isNativePlatform() is absent.
+    vi.stubGlobal('Capacitor', {
+      Plugins: { ImcodesPro: { canAddCustomServer } },
+    });
+    const onConnectOss = vi.fn();
+    render(<ServerSetupPage onConnect={onConnectOss} />);
+    await waitFor(() => expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://third.example.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnectOss).toHaveBeenCalledWith('https://third.example.com'));
+    expect(canAddCustomServer).not.toHaveBeenCalled();
+  });
+
+  it('does not block base server list behind slow synced custom server fetch and cancels stale add on Cancel or existing server click', async () => {
+    let resolveSynced!: (v: { urls: string[] }) => void;
+    let resolvePaywall!: (v: { unlocked: boolean }) => void;
+
+    stubNativeCapacitor({
+      ImcodesPro: {
+        getSyncedCustomServers: vi.fn(
+          () =>
+            new Promise<{ urls: string[] }>((r) => {
+              resolveSynced = r;
+            }),
+        ),
+        canAddCustomServer: vi.fn(async ({ count }: { count: number }) => ({
+          allowed: count < 1,
+          reason: count >= 1 ? 'server_limit' : undefined,
+        })),
+        openPaywall: vi.fn(
+          () =>
+            new Promise<{ unlocked: boolean }>((r) => {
+              resolvePaywall = r;
+            }),
+        ),
+        syncCustomServers: vi.fn(async () => undefined),
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
+
+    await addServerToList('https://saved-a.example.com');
+    const onConnect = vi.fn();
+    render(<ServerSetupPage onConnect={onConnect} />);
+
+    // Saved and default servers render immediately even while getSyncedCustomServers is still pending.
+    await waitFor(() => expect(screen.getByText('https://saved-a.example.com')).toBeTruthy());
+    expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy();
+
+    // Start adding a second custom server while paywall is pending, then press Cancel before paywall resolves.
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://blocked-new.example.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(resolvePaywall).toBeTypeOf('function'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    resolvePaywall({ unlocked: true });
+    await Promise.resolve();
+    expect(onConnect).not.toHaveBeenCalledWith('https://blocked-new.example.com');
+
+    // Selecting an existing saved server also supersedes a pending paywall add request.
+    let resolveSecondPaywall!: (v: { unlocked: boolean }) => void;
+    vi.mocked((globalThis as any).Capacitor.Plugins.ImcodesPro.openPaywall).mockImplementationOnce(
+      () =>
+        new Promise<{ unlocked: boolean }>((r) => {
+          resolveSecondPaywall = r;
+        }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://blocked-second.example.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(resolveSecondPaywall).toBeTypeOf('function'));
+
+    fireEvent.click(screen.getByText('https://saved-a.example.com'));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://saved-a.example.com'));
+
+    resolveSecondPaywall({ unlocked: true });
+    resolveSynced?.({ urls: ['https://late-sync.example.com'] });
+    await Promise.resolve();
+    expect(onConnect).not.toHaveBeenCalledWith('https://blocked-second.example.com');
   });
 });

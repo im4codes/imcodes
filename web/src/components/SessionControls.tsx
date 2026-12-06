@@ -1084,6 +1084,10 @@ interface Props {
   pendingSharedUpload?: PendingSharedSessionUpload | null;
   /** Called after pendingSharedUpload has been consumed by the target session composer. */
   onPendingSharedUploadConsumed?: (id: string) => void;
+  /** Nonce for a native Pro voice intent targeting this session control surface. */
+  pendingVoiceOpenNonce?: number | null;
+  /** Called once pendingVoiceOpenNonce is consumed (or dropped on disabled target). */
+  onPendingVoiceOpenConsumed?: (nonce: number) => void;
   /** Compact mode for sub-session cards — only input, @, ⚡, 📎, send. */
   compact?: boolean;
   /** Whether this full control surface is the active keyboard target for window-level shortcuts. */
@@ -3441,7 +3445,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
   latestActiveSessionRef.current = activeSession;
   const resolveLiveSession = useCallback(
@@ -9290,24 +9294,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     stopWithoutSubmit: handleMacVoiceShortcutStopOnly,
   }), [handleMacVoiceShortcutStopOnly, handleMacVoiceShortcutTrigger]);
 
+  const consumedVoiceOpenNonceRef = useRef<number | null>(null);
   useEffect(() => {
-    const onOpenVoice = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionName?: string }>).detail;
-      const requestedSession = typeof detail?.sessionName === 'string' && detail.sessionName.trim()
-        ? detail.sessionName.trim()
-        : null;
-      if (requestedSession) {
-        if (activeSession?.name !== requestedSession) return;
-      } else if (keyboardActiveRef.current === false) {
-        return;
-      }
-      if (inputDisabledRef.current) return;
-      setVoiceOverlayAutoStart(true);
-      setVoiceOpen(true);
-    };
-    window.addEventListener('imcodes:open-voice', onOpenVoice);
-    return () => window.removeEventListener('imcodes:open-voice', onOpenVoice);
-  }, [activeSession?.name]);
+    if (typeof pendingVoiceOpenNonce !== 'number') return;
+    if (consumedVoiceOpenNonceRef.current === pendingVoiceOpenNonce) return;
+    consumedVoiceOpenNonceRef.current = pendingVoiceOpenNonce;
+    onPendingVoiceOpenConsumed?.(pendingVoiceOpenNonce);
+    if (inputDisabled) return;
+    setVoiceOverlayAutoStart(true);
+    setVoiceOpen(true);
+  }, [inputDisabled, onPendingVoiceOpenConsumed, pendingVoiceOpenNonce]);
 
   useEffect(() => {
     if (inputDisabled) {
