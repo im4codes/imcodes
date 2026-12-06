@@ -1028,6 +1028,70 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         actorUserId: 'participant',
         authority: null,
       });
+
+      // 5. Stored IMCODES_EXTERNAL_CLI_SENDER authority recovers during task-pair delivery once CLI control / unshared host bypass is active
+      //    and zero real human collaborators are present, while real-human stored locks remain monotonically immutable.
+      clearProcessSharedMachineAuthoritiesForTests();
+      restartedStore.savePair(PROJECT, {
+        taskId: 'tsk_ext_recover',
+        title: 'External CLI delivery recovery',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 48,
+        updatedAt: 48,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_recover', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // Disabled on shared host -> remains restricted as external CLI participant
+      resetDaemonCliControlState();
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Disabled fail-closed', 'ext-dis');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        effectiveActorRole: 'participant',
+      });
+
+      // Active CLI control (or unshared host) with no real human collaborators -> recovers clean delivery (no participant stamp)
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Recovered under CLI control', 'ext-rec');
+      expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
+
+      // Active real human collaborator elsewhere on host -> blocks bypass on tsk_ext_recover again
+      bindTreeTurnAuthority('deck_other_target', {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'human-other-host',
+        authority: 'sma.other.1',
+      });
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_ext_recover', 'nudge', 'Blocked by active human', 'ext-hum');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        effectiveActorRole: 'participant',
+      });
+
+      // Real-human stored lock stays immutable even when cliControlEnabled=true & sharedHost=false with zero live human turns!
+      clearProcessSharedMachineAuthoritiesForTests();
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_human_persisted', 'nudge', 'Human lock never bypassed', 'hum-imm');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: 'human-persisted-1',
+        effectiveActorRole: 'participant',
+      });
     } finally {
       resetDaemonCliControlState();
     }

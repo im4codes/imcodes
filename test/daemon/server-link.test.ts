@@ -1194,4 +1194,64 @@ describe('ServerLink', () => {
       rmSync(isolatedHome, { recursive: true, force: true });
     }
   });
+
+  it('triggers CLI-control recovery refresh on heartbeat_ack when unconfirmed and skips once healthy', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const cliControlState = await import('../../src/daemon/cli-control-state.js');
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-server-link-clictrl-'));
+    writeFileSync(
+      join(isolatedHome, 'server.json'),
+      JSON.stringify({ serverId: 'srv-123', token: 'tok', workerUrl: 'https://test.workers.dev', serverName: 'h', boundAt: 1 }),
+    );
+    process.env.IMCODES_HOME = isolatedHome;
+    const origFetch = globalThis.fetch;
+    const cliControlFetch = vi.fn(async () => {
+      if (cliControlFetch.mock.calls.length === 1) return new Response('bad gateway', { status: 502 });
+      return new Response(JSON.stringify({ ok: true, serverId: 'srv-123', enabled: true, sharedHost: false }), { status: 200 });
+    });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (String(input).includes('/cli-control/daemon')) return cliControlFetch(input, init);
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      cliControlState.resetDaemonCliControlState();
+      link.connect();
+      const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+        | (() => void)
+        | undefined;
+      const messageHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'message')?.[1] as
+        | ((event: { data: string }) => void)
+        | undefined;
+      expect(openHandler).toBeDefined();
+      expect(messageHandler).toBeDefined();
+
+      // Reconnect open triggers initial refresh; 502 keeps policy disabled/needs-recovery
+      openHandler?.();
+      await vi.waitFor(() => expect(cliControlFetch).toHaveBeenCalledTimes(1));
+      expect(cliControlState.isDaemonCliControlEnabled()).toBe(false);
+      expect(cliControlState.isDaemonCliControlNeedsRecovery()).toBe(true);
+
+      // Next heartbeat_ack retries refresh, recovers active + unshared host, and clears recovery flag
+      messageHandler?.({ data: JSON.stringify({ type: 'heartbeat_ack', [CLOCK_SYNC_FIELD.SENT_AT]: Date.now() }) });
+      await vi.waitFor(() => expect(cliControlFetch).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(cliControlState.isDaemonCliControlEnabled()).toBe(true));
+      expect(cliControlState.isUnsharedHostCliBypassActive()).toBe(true);
+      expect(cliControlState.isDaemonCliControlNeedsRecovery()).toBe(false);
+
+      // Healthy heartbeat_ack no longer issues extra refreshes
+      messageHandler?.({ data: JSON.stringify({ type: 'heartbeat_ack', [CLOCK_SYNC_FIELD.SENT_AT]: Date.now() }) });
+      await Promise.resolve();
+      expect(cliControlFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = origFetch;
+      cliControlState.resetDaemonCliControlState();
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
 });

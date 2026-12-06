@@ -12,6 +12,7 @@ type ServerCredentials = NonNullable<Awaited<ReturnType<typeof loadCredentials>>
  * authoritative confirmation from the server.
  */
 export const CLI_CONTROL_POSITIVE_CACHE_TTL_MS = 15_000;
+export const CLI_CONTROL_RECOVERY_BACKOFF_MS = [2_000, 5_000, 10_000, 15_000, 15_000] as const;
 
 /**
  * In-memory daemon mirror of `servers.cli_control_enabled`.
@@ -32,8 +33,21 @@ let cliControlConfirmedAt = 0;
 let sharedHostPolicy = true;
 let sharedHostConfirmationFailed = false;
 let sharedHostConfirmedAt = 0;
+let policyRecoveryNeeded = false;
 let lastReportedStatus: CliControlRuntimeStatus = 'disabled';
 let inflightRefresh: { gen: number; promise: Promise<boolean> } | null = null;
+let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearRecoveryTimer(): void {
+  if (recoveryTimer) {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  }
+}
+
+export function isDaemonCliControlNeedsRecovery(): boolean {
+  return cliControlConfirmationFailed || sharedHostConfirmationFailed || policyRecoveryNeeded;
+}
 
 function isTimestampWithinLeaseTtl(confirmedAt: number, now: number): boolean {
   return confirmedAt > 0
@@ -89,6 +103,8 @@ export function setDaemonCliControlEnabled(
 ): void {
   cliControlGeneration += 1;
   inflightRefresh = null;
+  clearRecoveryTimer();
+  policyRecoveryNeeded = false;
   const now = options?.now ?? Date.now();
   if (enabled === true) {
     cliControlPolicyEnabled = true;
@@ -114,6 +130,8 @@ export function setDaemonCliControlEnabled(
 export function resetDaemonCliControlState(): void {
   cliControlGeneration += 1;
   inflightRefresh = null;
+  clearRecoveryTimer();
+  policyRecoveryNeeded = false;
   cliControlPolicyEnabled = false;
   cliControlConfirmationFailed = false;
   cliControlConfirmedAt = 0;
@@ -129,7 +147,32 @@ export type CliControlRefreshOptions = {
   now?: () => number;
 };
 
-export async function refreshDaemonCliControlState(options?: CliControlRefreshOptions): Promise<boolean> {
+function scheduleRecoveryRetry(
+  startGen: number,
+  attempt: number,
+  options?: CliControlRefreshOptions,
+): void {
+  clearRecoveryTimer();
+  if (attempt >= CLI_CONTROL_RECOVERY_BACKOFF_MS.length) return;
+  const link = getActiveServerLink();
+  if (link?.isConnected && !link.isConnected()) return;
+  if (!options?.fetchImpl && link?.isConnected?.() !== true) return;
+  const delayMs = CLI_CONTROL_RECOVERY_BACKOFF_MS[attempt]!;
+  recoveryTimer = setTimeout(() => {
+    recoveryTimer = null;
+    if (cliControlGeneration !== startGen) return;
+    const activeLink = getActiveServerLink();
+    if (activeLink?.isConnected && !activeLink.isConnected()) return;
+    if (!isDaemonCliControlNeedsRecovery()) return;
+    void runCliControlRefresh(options, attempt + 1);
+  }, delayMs);
+  recoveryTimer.unref?.();
+}
+
+function runCliControlRefresh(
+  options?: CliControlRefreshOptions,
+  recoveryAttempt = 0,
+): Promise<boolean> {
   const startGen = cliControlGeneration;
   if (!options && inflightRefresh && inflightRefresh.gen === startGen) {
     return inflightRefresh.promise;
@@ -139,6 +182,8 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
     const revokePolicy = (): false => {
       const now = nowFn();
       if (cliControlGeneration === startGen) {
+        clearRecoveryTimer();
+        policyRecoveryNeeded = false;
         cliControlPolicyEnabled = false;
         cliControlConfirmationFailed = false;
         cliControlConfirmedAt = 0;
@@ -149,20 +194,26 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
       }
       return false;
     };
-    const markUnconfirmed = (): false => {
+    const markUnconfirmed = (transientFailure: boolean): false => {
       const now = nowFn();
       if (cliControlGeneration === startGen) {
         cliControlConfirmationFailed = cliControlPolicyEnabled;
         cliControlConfirmedAt = 0;
         sharedHostConfirmationFailed = !sharedHostPolicy;
         sharedHostConfirmedAt = 0;
+        if (transientFailure) {
+          policyRecoveryNeeded = true;
+        }
         publishCliControlStatusIfChanged(now);
+        if (transientFailure && isDaemonCliControlNeedsRecovery()) {
+          scheduleRecoveryRetry(startGen, recoveryAttempt, options);
+        }
       }
       return false;
     };
     const creds = await (options?.loadCreds ?? loadCredentials)().catch(() => null);
     if (!creds?.serverId || !creds.token || !creds.workerUrl) {
-      return markUnconfirmed();
+      return markUnconfirmed(false);
     }
     const doFetch = options?.fetchImpl ?? fetch;
     try {
@@ -178,7 +229,7 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
         return revokePolicy();
       }
       if (!res.ok) {
-        return markUnconfirmed();
+        return markUnconfirmed(true);
       }
       const data = await res.json().catch(() => null) as {
         ok?: unknown;
@@ -190,6 +241,8 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
         return isDaemonCliControlEnabled(nowFn());
       }
       if (data?.ok === true && data.serverId === creds.serverId && typeof data.enabled === 'boolean') {
+        clearRecoveryTimer();
+        policyRecoveryNeeded = false;
         const now = nowFn();
         const nextSharedHost = data.sharedHost === false ? false : true;
         if (!nextSharedHost) {
@@ -214,9 +267,9 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
         publishCliControlStatusIfChanged(now);
         return false;
       }
-      return markUnconfirmed();
+      return markUnconfirmed(true);
     } catch {
-      return markUnconfirmed();
+      return markUnconfirmed(true);
     }
   };
   const promise = run().finally(() => {
@@ -224,10 +277,12 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
       inflightRefresh = null;
     }
   });
-  if (!options) {
-    inflightRefresh = { gen: startGen, promise };
-  }
+  inflightRefresh = { gen: startGen, promise };
   return promise;
+}
+
+export async function refreshDaemonCliControlState(options?: CliControlRefreshOptions): Promise<boolean> {
+  return runCliControlRefresh(options, 0);
 }
 
 export type CliControlVerifyResult = boolean | { enabled: boolean; sharedHost?: boolean };
@@ -249,11 +304,27 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
   options?: CliControlVerifyOptions,
 ): Promise<boolean> {
   const nowFn = options?.now ?? Date.now;
+  let awaitedInflightRefresh = false;
+  const initialStatus = getDaemonCliControlRuntimeStatus(nowFn());
+  const initialUnsharedEligible = sharedHostPolicy === false && !sharedHostConfirmationFailed;
+  if (
+    initialStatus === 'disabled'
+    && !initialUnsharedEligible
+    && inflightRefresh
+    && inflightRefresh.gen === cliControlGeneration
+  ) {
+    awaitedInflightRefresh = true;
+    await inflightRefresh.promise.catch(() => false);
+  }
   const status = getDaemonCliControlRuntimeStatus(nowFn());
   const cliControlEligible = status !== 'disabled' && status !== 'unconfirmed';
   const unsharedEligible = sharedHostPolicy === false && !sharedHostConfirmationFailed;
   if (!cliControlEligible && !unsharedEligible) {
     return false;
+  }
+  if (awaitedInflightRefresh && !options?.verifyCliControl) {
+    const checkNow = nowFn();
+    return isDaemonCliControlEnabled(checkNow) || isUnsharedHostCliBypassActive(checkNow);
   }
   if (options?.verifyCliControl) {
     const startGen = cliControlGeneration;
@@ -272,7 +343,10 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
         cliControlConfirmedAt = 0;
         sharedHostConfirmationFailed = !sharedHostPolicy;
         sharedHostConfirmedAt = 0;
+        policyRecoveryNeeded = true;
       } else if (typeof raw === 'object' && raw !== null) {
+        clearRecoveryTimer();
+        policyRecoveryNeeded = false;
         const nextEnabled = raw.enabled === true;
         const nextSharedHost = raw.sharedHost === false ? false : true;
         if (nextEnabled) {
@@ -294,6 +368,8 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
           sharedHostConfirmedAt = 0;
         }
       } else {
+        clearRecoveryTimer();
+        policyRecoveryNeeded = false;
         const ok = raw === true;
         if (ok) {
           cliControlPolicyEnabled = true;
@@ -311,6 +387,9 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
         }
       }
       publishCliControlStatusIfChanged(now);
+      if (threw && isDaemonCliControlNeedsRecovery()) {
+        scheduleRecoveryRetry(startGen, 0, options);
+      }
     }
     const checkNow = nowFn();
     return isDaemonCliControlEnabled(checkNow) || isUnsharedHostCliBypassActive(checkNow);

@@ -19,7 +19,11 @@ import {
 } from '../../shared/shared-context-runtime-config.js';
 import { setTransportRelaySend } from './transport-relay.js';
 import { invalidateSharedMemoryAclForReconnect } from './shared-context-acl-state.js';
-import { refreshDaemonCliControlState, resetDaemonCliControlState } from './cli-control-state.js';
+import {
+  isDaemonCliControlNeedsRecovery,
+  refreshDaemonCliControlState,
+  resetDaemonCliControlState,
+} from './cli-control-state.js';
 import { cleanupTcpTunnelsForLink } from './tcp-tunnel-relay.js';
 import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
@@ -981,6 +985,9 @@ export class ServerLink {
             lastHeartbeatAckAt: this.lastPong,
             clearError: true,
           });
+          if (isDaemonCliControlNeedsRecovery()) {
+            void refreshDaemonCliControlState().catch(() => {});
+          }
         }
         for (const h of this.handlers) h(msg);
         const inboundId = (event as MessageEvent & { inboundId?: unknown }).inboundId;

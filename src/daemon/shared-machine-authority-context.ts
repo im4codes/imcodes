@@ -1341,6 +1341,7 @@ type LocalTurnAuthorityView =
       actorUserId: string | null;
       authority: string | null;
       treeGeneration: number | null;
+      hasHumanParticipant?: boolean;
     }
   | {
       state: 'owner';
@@ -1371,9 +1372,16 @@ function readLocalTurnAuthorityView(input: {
       }
       if (summary.state === 'participant') {
         if (!summary.authority || !summary.actorUserId) {
+          const isExternalCliOnly = summary.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+            || summary.pureExternalCli === true
+            || summary.hasHumanParticipant === false;
+          const pureExternalCli = summary.pureExternalCli === true
+            || (summary.actorUserId === IMCODES_EXTERNAL_CLI_SENDER && !summary.authority && summary.hasHumanParticipant !== true);
           return {
             state: 'mixed',
             actorUserId: summary.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
+            ...(pureExternalCli ? { pureExternalCli: true } : {}),
+            ...(isExternalCliOnly ? { hasHumanParticipant: false } : {}),
           };
         }
         return {
@@ -1381,6 +1389,9 @@ function readLocalTurnAuthorityView(input: {
           actorUserId: summary.actorUserId,
           authority: summary.authority,
           treeGeneration: localTreeGen,
+          ...(summary.hasHumanParticipant === false || summary.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
+            ? { hasHumanParticipant: false }
+            : {}),
         };
       }
       if (summary.state === 'owner') {
@@ -1465,7 +1476,12 @@ function readLocalTurnAuthorityView(input: {
   if (!sameIdentity(window.identity, input.identity)) {
     if (window.participants.size > 0) {
       const actors = [...window.participants];
-      return { state: 'mixed', actorUserId: actors.length === 1 ? actors[0]! : AMBIGUOUS_TREE_PARTICIPANT_ACTOR };
+      const hasHumanParticipant = actors.some((id) => id !== IMCODES_EXTERNAL_CLI_SENDER);
+      return {
+        state: 'mixed',
+        actorUserId: actors.length === 1 ? actors[0]! : AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
+        ...(!hasHumanParticipant ? { hasHumanParticipant: false } : {}),
+      };
     }
     return { state: 'none' };
   }
@@ -1528,16 +1544,20 @@ export function resolveCanonicalTurnAuthority(input: {
   const treeHasHumanParticipant = Boolean(
     tree
     && (
-      (tree.kind === 'participant' && tree.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER)
+      (tree.kind === 'participant' && tree.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER && tree.hasHumanParticipant !== false)
       || (tree.kind === 'mixed' && !tree.pureExternalCli && tree.hasHumanParticipant !== false)
     ),
+  );
+  const localHasHumanParticipant = Boolean(
+    (local.state === 'participant' && local.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER && local.hasHumanParticipant !== false)
+    || (local.state === 'mixed' && !local.pureExternalCli && local.hasHumanParticipant !== false),
   );
   if (local.state === 'mixed') {
     const pureExternalCli = Boolean(
       local.pureExternalCli
       && (!tree || (tree.kind === 'mixed' && tree.pureExternalCli === true)),
     );
-    const hasHumanParticipant = local.hasHumanParticipant !== false || treeHasHumanParticipant;
+    const hasHumanParticipant = localHasHumanParticipant || treeHasHumanParticipant;
     const nonPureActor = local.actorUserId === IMCODES_EXTERNAL_CLI_SENDER
       ? AMBIGUOUS_TREE_PARTICIPANT_ACTOR
       : local.actorUserId;
@@ -1561,7 +1581,6 @@ export function resolveCanonicalTurnAuthority(input: {
         && tree.pureExternalCli === true
         && local.state === 'none',
       );
-      const localHasHumanParticipant = local.state === 'participant' && local.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER;
       const hasHumanParticipant = treeHasHumanParticipant || localHasHumanParticipant;
       const rawActor = tree.actorUserId ?? (local.state === 'participant' ? local.actorUserId : null) ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR;
       const safeActor = pureExternalCli
@@ -1581,12 +1600,14 @@ export function resolveCanonicalTurnAuthority(input: {
     }
 
     if (local.state === 'participant') {
+      const combinedHasHuman = localHasHumanParticipant || treeHasHumanParticipant;
       if (tree.kind !== 'participant') {
         return {
           required: true,
           isParticipantScoped: true,
           actorUserId: local.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
           authority: null,
+          ...(!combinedHasHuman ? { hasHumanParticipant: false } : {}),
         };
       }
       if (local.actorUserId && tree.actorUserId && local.actorUserId !== tree.actorUserId) {
@@ -1595,6 +1616,7 @@ export function resolveCanonicalTurnAuthority(input: {
           isParticipantScoped: true,
           actorUserId: AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
           authority: null,
+          ...(!combinedHasHuman ? { hasHumanParticipant: false } : {}),
         };
       }
       // Same verified participant in the same tree inherits the live tree authority
@@ -1605,6 +1627,7 @@ export function resolveCanonicalTurnAuthority(input: {
         actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
         actorUserId: tree.actorUserId ?? local.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
         authority: tree.authority,
+        ...(!combinedHasHuman ? { hasHumanParticipant: false } : {}),
       };
     }
 
@@ -1615,6 +1638,7 @@ export function resolveCanonicalTurnAuthority(input: {
           isParticipantScoped: true,
           actorUserId: tree.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
           authority: null,
+          ...(!treeHasHumanParticipant ? { hasHumanParticipant: false } : {}),
         };
       }
       // Same verified owner in the same tree inherits the live tree authority across turns.
@@ -1637,6 +1661,7 @@ export function resolveCanonicalTurnAuthority(input: {
         actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
         actorUserId: tree.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
         authority: tree.authority,
+        ...(!treeHasHumanParticipant ? { hasHumanParticipant: false } : {}),
       };
     }
     return tree.authority
@@ -1657,6 +1682,7 @@ export function resolveCanonicalTurnAuthority(input: {
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
       actorUserId: local.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
       authority: local.authority,
+      ...(!localHasHumanParticipant ? { hasHumanParticipant: false } : {}),
     };
   }
   if (local.state === 'owner' && local.authority) {

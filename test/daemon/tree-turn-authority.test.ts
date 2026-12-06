@@ -2142,4 +2142,192 @@ describe('daemon unified main-tree turn authority', () => {
       tokenHash: sha256(tokO4),
     });
   });
+
+  it('preserves hasHumanParticipant=false across local participant fallback, window identity mismatch, and local/tree conflicts for external CLI while locking real humans', async () => {
+    const { hasActiveSharedParticipantTurnInSessions } = await import('../../src/daemon/cli-control-state.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../shared/imcodes-send.js');
+    const brain: SessionRecord = {
+      name: 'deck_nh_brain',
+      projectName: 'proj-nh',
+      role: 'brain',
+      agentType: 'claude-code',
+      state: 'running',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+      sessionInstanceId: 'inst-nh-b',
+      runtimeEpoch: 'ep-nh-b',
+    };
+    const sub: SessionRecord = {
+      name: 'deck_nh_sub',
+      projectName: 'proj-nh',
+      parentSession: brain.name,
+      role: 'w1',
+      agentType: 'claude-code',
+      state: 'running',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+      sessionInstanceId: 'inst-nh-s',
+      runtimeEpoch: 'ep-nh-s',
+    };
+    upsertSession(brain);
+    upsertSession(sub);
+
+    // 1. readLocalTurnAuthorityView runtime getTurnOriginSummary() state='participant' without authority for IMCODES_EXTERNAL_CLI_SENDER
+    const extOnlyResolved = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: sub.name,
+      identity: { sessionInstanceId: sub.sessionInstanceId!, runtimeEpoch: sub.runtimeEpoch! },
+      sessionRunning: true,
+      runtime: {
+        getTurnOriginSummary: () => ({
+          state: 'participant',
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          authority: null,
+          authorityIssueSeq: null,
+          revokeTokenHashes: [],
+        }),
+      },
+    });
+    expect(extOnlyResolved.required).toBe(true);
+    expect(extOnlyResolved.pureExternalCli).toBe(true);
+    expect(extOnlyResolved.actorUserId).toBe(IMCODES_EXTERNAL_CLI_SENDER);
+
+    const extOnlyCanonical = resolveCanonicalTurnAuthority({
+      sessionName: sub.name,
+      identity: { sessionInstanceId: sub.sessionInstanceId!, runtimeEpoch: sub.runtimeEpoch! },
+      sessionRunning: true,
+      runtime: {
+        getTurnOriginSummary: () => ({
+          state: 'participant',
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          authority: null,
+          authorityIssueSeq: null,
+          revokeTokenHashes: [],
+        }),
+      },
+    });
+    expect(extOnlyCanonical.required).toBe(true);
+    expect(extOnlyCanonical.pureExternalCli).toBe(true);
+    expect(extOnlyCanonical.actorUserId).toBe(IMCODES_EXTERNAL_CLI_SENDER);
+
+    // Contrast: real human state='participant' without authority must NOT set hasHumanParticipant=false
+    const humanMissingAuth = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: sub.name,
+      identity: { sessionInstanceId: sub.sessionInstanceId!, runtimeEpoch: sub.runtimeEpoch! },
+      sessionRunning: true,
+      runtime: {
+        getTurnOriginSummary: () => ({
+          state: 'participant',
+          actorUserId: 'human-u1',
+          authority: null,
+          authorityIssueSeq: null,
+          revokeTokenHashes: [],
+        }),
+      },
+    });
+    expect(humanMissingAuth.required).toBe(true);
+    expect(humanMissingAuth.hasHumanParticipant).toBeUndefined();
+
+    // 2. readLocalTurnAuthorityView window identity mismatch with only IMCODES_EXTERNAL_CLI_SENDER preserves hasHumanParticipant=false
+    bindProcessSharedMachineActivity(
+      brain.name,
+      { sessionInstanceId: 'inst-old', runtimeEpoch: 'ep-old' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    );
+    const mismatchExt = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: brain.name,
+      identity: { sessionInstanceId: brain.sessionInstanceId!, runtimeEpoch: brain.runtimeEpoch! },
+      sessionRunning: true,
+    });
+    expect(mismatchExt.required).toBe(true);
+    expect(mismatchExt.hasHumanParticipant).toBe(false);
+    expect(hasActiveSharedParticipantTurnInSessions([brain, sub], readSenderParticipantTurn)).toBe(false);
+
+    // Contrast: identity mismatch when a real human was in the previous window stays fail-closed (no hasHumanParticipant=false)
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineActivity(
+      brain.name,
+      { sessionInstanceId: 'inst-old', runtimeEpoch: 'ep-old' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'human-prev', authority: 'sma.prev' },
+    );
+    const mismatchHuman = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: brain.name,
+      identity: { sessionInstanceId: brain.sessionInstanceId!, runtimeEpoch: brain.runtimeEpoch! },
+      sessionRunning: true,
+    });
+    expect(mismatchHuman.required).toBe(true);
+    expect(mismatchHuman.hasHumanParticipant).toBeUndefined();
+    expect(hasActiveSharedParticipantTurnInSessions([brain], readSenderParticipantTurn)).toBe(true);
+
+    // 3. resolveCanonicalTurnAuthority conflict: local external-CLI runtime vs tree owner, and local owner vs tree external-CLI participant
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindTreeTurnAuthority(brain.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'trg_owner_conflict' });
+    const localExtVsTreeOwner = resolveCanonicalTurnAuthority({
+      sessionName: sub.name,
+      identity: { sessionInstanceId: sub.sessionInstanceId!, runtimeEpoch: sub.runtimeEpoch! },
+      sessionRunning: true,
+      runtime: {
+        getTurnOriginSummary: () => ({
+          state: 'participant',
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          authority: 'fake-auth',
+          authorityIssueSeq: 1,
+          hasHumanParticipant: false,
+          revokeTokenHashes: [],
+        }),
+      },
+    });
+    expect(localExtVsTreeOwner.required).toBe(true);
+    expect(localExtVsTreeOwner.hasHumanParticipant).toBe(false);
+
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindTreeTurnAuthority(brain.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+    });
+    const localOwnerVsTreeExt = resolveCanonicalTurnAuthority({
+      sessionName: sub.name,
+      identity: { sessionInstanceId: sub.sessionInstanceId!, runtimeEpoch: sub.runtimeEpoch! },
+      sessionRunning: true,
+      runtime: {
+        getTurnOriginSummary: () => ({
+          state: 'owner',
+          actorUserId: null,
+          authority: 'owner-jwt',
+          authorityIssueSeq: 1,
+          revokeTokenHashes: [],
+        }),
+      },
+    });
+    expect(localOwnerVsTreeExt.required).toBe(true);
+    expect(localOwnerVsTreeExt.hasHumanParticipant).toBe(false);
+
+    // Contrast: real human on local or tree keeps fail-closed human restriction
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindTreeTurnAuthority(brain.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'human-tree-1',
+      authority: 'sma.tree.1',
+    });
+    const localOwnerVsTreeHuman = resolveCanonicalTurnAuthority({
+      sessionName: sub.name,
+      identity: { sessionInstanceId: sub.sessionInstanceId!, runtimeEpoch: sub.runtimeEpoch! },
+      sessionRunning: true,
+      runtime: {
+        getTurnOriginSummary: () => ({
+          state: 'owner',
+          actorUserId: null,
+          authority: 'owner-jwt',
+          authorityIssueSeq: 1,
+          revokeTokenHashes: [],
+        }),
+      },
+    });
+    expect(localOwnerVsTreeHuman.required).toBe(true);
+    expect(localOwnerVsTreeHuman.hasHumanParticipant).toBeUndefined();
+    expect(localOwnerVsTreeHuman.actorUserId).toBe('human-tree-1');
+  });
 });

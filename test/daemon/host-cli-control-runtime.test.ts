@@ -49,15 +49,18 @@ vi.mock('../../src/util/logger.js', () => ({
 
 import {
   CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
+  CLI_CONTROL_RECOVERY_BACKOFF_MS,
   getDaemonCliControlRuntimeStatus,
   isCliControlExternalTurnBypassable,
   isDaemonCliControlEnabled,
+  isDaemonCliControlNeedsRecovery,
   isDaemonHostShared,
   isUnsharedHostCliBypassActive,
   refreshDaemonCliControlState,
   resetDaemonCliControlState,
   setDaemonCliControlEnabled,
   verifyCliControlExternalTurnBypassable,
+  verifyDaemonCliControlEnabledForExternalTurn,
 } from '../../src/daemon/cli-control-state.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { dispatchHookSend } from '../../src/daemon/send-tool.js';
@@ -455,5 +458,67 @@ describe('daemon host CLI control runtime unlocking & participant isolation', ()
       () => null,
       { verifyCliControl: async () => ({ enabled: true, sharedHost: true }) },
     )).toBe(false);
+  });
+
+  it('auto-recovers from transient unconfirmed HTTP failure via bounded retry, cancels on 401/403 revocation, and awaits in-flight reconnect refresh', async () => {
+    const creds = { serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 };
+
+    // 1. Bounded retry recovers from transient 502 while keeping sync unconfirmed fail-closed beforehand
+    vi.useFakeTimers();
+    try {
+      setDaemonCliControlEnabled(true);
+      let callCount = 0;
+      const fetchTransientThenOk = vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) return new Response('bad gateway', { status: 502 });
+        return new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: true, sharedHost: false }), { status: 200 });
+      });
+      const firstTry = await refreshDaemonCliControlState({
+        loadCreds: async () => creds,
+        fetchImpl: fetchTransientThenOk,
+      });
+      expect(firstTry).toBe(false);
+      expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+      expect(isDaemonCliControlEnabled()).toBe(false);
+      expect(isDaemonCliControlNeedsRecovery()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(CLI_CONTROL_RECOVERY_BACKOFF_MS[0]);
+      expect(fetchTransientThenOk).toHaveBeenCalledTimes(2);
+      expect(getDaemonCliControlRuntimeStatus()).toBe('active');
+      expect(isDaemonCliControlEnabled()).toBe(true);
+      expect(isUnsharedHostCliBypassActive()).toBe(true);
+      expect(isDaemonCliControlNeedsRecovery()).toBe(false);
+
+      // 2. Explicit 403 revocation immediately cancels retry timer and stops recovery
+      let revCalls = 0;
+      const fetch502Then403 = vi.fn(async () => {
+        revCalls += 1;
+        if (revCalls === 1) return new Response('err', { status: 502 });
+        return new Response('forbidden', { status: 403 });
+      });
+      await refreshDaemonCliControlState({ loadCreds: async () => creds, fetchImpl: fetch502Then403 });
+      expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+      await vi.advanceTimersByTimeAsync(CLI_CONTROL_RECOVERY_BACKOFF_MS[0]);
+      expect(getDaemonCliControlRuntimeStatus()).toBe('disabled');
+      expect(isDaemonCliControlNeedsRecovery()).toBe(false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetch502Then403).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3. Reconnect inflightRefresh race: verifyDaemonCliControlEnabledForExternalTurn awaits live connect refresh instead of failing disabled
+    resetDaemonCliControlState();
+    let releaseConnectFetch: ((res: Response) => void) | undefined;
+    const pendingConnectRefresh = refreshDaemonCliControlState({
+      loadCreds: async () => creds,
+      fetchImpl: () => new Promise<Response>((resolve) => { releaseConnectFetch = resolve; }),
+    });
+    await vi.waitFor(() => expect(releaseConnectFetch).toBeTypeOf('function'));
+    const verifyPromise = verifyDaemonCliControlEnabledForExternalTurn();
+    releaseConnectFetch!(new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: true, sharedHost: true }), { status: 200 }));
+    await pendingConnectRefresh;
+    expect(await verifyPromise).toBe(true);
+    expect(getDaemonCliControlRuntimeStatus()).toBe('active');
   });
 });

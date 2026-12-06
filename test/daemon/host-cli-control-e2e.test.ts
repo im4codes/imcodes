@@ -50,6 +50,7 @@ vi.mock('../../src/util/logger.js', () => ({
 import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
 import {
   CLI_CONTROL_POSITIVE_CACHE_TTL_MS,
+  CLI_CONTROL_RECOVERY_BACKOFF_MS,
   getDaemonCliControlRuntimeStatus,
   isDaemonCliControlEnabled,
   isDaemonHostShared,
@@ -776,5 +777,51 @@ describe('Host CLI control end-to-end (real resolver + hook-server + Streamable 
       name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
       arguments: { text: 'blocked on real human mix' },
     })).toMatchObject({ structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+
+    // 4. End-to-end bounded auto-recovery from transient 503 -> 'unconfirmed' back to active hook & MCP access
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindSdkTurnOriginsAuthority('deck_sub', [{
+      sharedActor: { effectiveActorRole: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    }]);
+    vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      verifyResult = { enabled: true, sharedHost: false };
+      let attempts = 0;
+      const fail503ThenRecover = await refreshDaemonCliControlState({
+        loadCreds: async () => ({ serverId: 'srv-1', token: 'tok-1', workerUrl: 'https://app.im.codes', serverName: 'h', boundAt: 1 }),
+        fetchImpl: async () => {
+          attempts += 1;
+          if (attempts === 1) return new Response('transient 503', { status: 503 });
+          return new Response(JSON.stringify({ ok: true, serverId: 'srv-1', enabled: true, sharedHost: false }), { status: 200 });
+        },
+      });
+      expect(fail503ThenRecover).toBe(false);
+      expect(getDaemonCliControlRuntimeStatus()).toBe('unconfirmed');
+      expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+        sessionInstanceId: 'inst-sub',
+        runtimeEpoch: 'epoch-sub',
+      }, 'deck_sub', 'cred-sub')).toEqual({
+        status: 403,
+        body: { ok: false, error: 'shared_machine_authority_unavailable' },
+      });
+
+      await vi.advanceTimersByTimeAsync(CLI_CONTROL_RECOVERY_BACKOFF_MS[0]);
+      expect(attempts).toBe(2);
+      expect(getDaemonCliControlRuntimeStatus()).toBe('active');
+      expect(await postJson(port, SHARED_MACHINE_AUTHORITY_HOOK_PATH, {
+        sessionInstanceId: 'inst-sub',
+        runtimeEpoch: 'epoch-sub',
+      }, 'deck_sub', 'cred-sub')).toEqual({
+        status: 200,
+        body: { ok: true, required: false, isParticipantScoped: false, authority: null },
+      });
+      expect(await subClient.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+        arguments: { text: 'recovered after 503 retry' },
+      })).toMatchObject({ structuredContent: { status: 'ok', userId: 'owner-1' } });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
