@@ -58,7 +58,8 @@
       "alias_tags_invalid": "Etiquetas no válidas. Usa como máximo 10 etiquetas, cada una de hasta 30 caracteres y sin caracteres de control.",
       "list_unavailable": "Los alias aún se están cargando o no se pudieron cargar. Inténtalo de nuevo en un momento.",
       "generic": "Algo salió mal. Inténtalo de nuevo."
-    }
+    },
+    "copy_link": "Copiar enlace de cita"
   },
   "skill": {
     "category": "Habilidades",
@@ -4792,7 +4793,11 @@
     "search_clear": "Limpiar búsqueda",
     "filter_all": "Todos",
     "filter_online": "Solo en línea",
-    "no_matching_machines": "No hay dispositivos que coincidan."
+    "no_matching_machines": "No hay dispositivos que coincidan.",
+    "cite_action": "Citar nodo",
+    "copy_link_action": "Copiar enlace directo",
+    "link_copied": "Enlace directo de {{name}} copiado",
+    "identity_unavailable": "ID de nodo no disponible"
   },
   "peerAuditQuick": {
     "iconLabel": "Auditoría de pares",
@@ -6340,7 +6345,9 @@
     "scope_shared_project": "Proyecto compartido",
     "role_participant": "Participante",
     "role_viewer": "Solo lectura",
-    "viewer_readonly_hint": "Acceso de solo lectura"
+    "viewer_readonly_hint": "Acceso de solo lectura",
+    "cite_node": "+ Nodo (^^)",
+    "cite_alias": "+ Alias (;;)"
   },
   "client_downloads": {
     "button_title": "Descargar clientes",

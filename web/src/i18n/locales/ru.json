@@ -58,7 +58,8 @@
       "alias_tags_invalid": "Недопустимые теги. Не более 10 тегов, каждый до 30 символов, без управляющих символов.",
       "list_unavailable": "Псевдонимы ещё загружаются или не удалось их загрузить. Повторите попытку через мгновение.",
       "generic": "Что-то пошло не так. Попробуйте ещё раз."
-    }
+    },
+    "copy_link": "Копировать ссылку-цитату"
   },
   "skill": {
     "category": "Навыки",
@@ -4792,7 +4793,11 @@
     "search_clear": "Очистить поиск",
     "filter_all": "Все",
     "filter_online": "Только в сети",
-    "no_matching_machines": "Подходящие устройства не найдены."
+    "no_matching_machines": "Подходящие устройства не найдены.",
+    "cite_action": "Упомянуть узел",
+    "copy_link_action": "Копировать прямую ссылку",
+    "link_copied": "Прямая ссылка для {{name}} скопирована",
+    "identity_unavailable": "ID узла недоступен"
   },
   "peerAuditQuick": {
     "iconLabel": "Пир-аудит",
@@ -6340,7 +6345,9 @@
     "scope_shared_project": "Общий проект",
     "role_participant": "Участник",
     "role_viewer": "Только чтение",
-    "viewer_readonly_hint": "Доступ только для чтения"
+    "viewer_readonly_hint": "Доступ только для чтения",
+    "cite_node": "+ Узел (^^)",
+    "cite_alias": "+ Алиас (;;)"
   },
   "client_downloads": {
     "button_title": "Скачать клиенты",

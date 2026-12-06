@@ -34,6 +34,10 @@ import { ApiError, apiFetch, closeServerTaskPair, getApiBaseUrl, getUserPref, sa
 import { isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
 import { resolveDescendantGroupIds } from './global-task-groups.js';
+import type { AliasEntry } from '@shared/alias-types.js';
+import type { MachineRef } from '@shared/machine-reference.js';
+import { buildAliasSendExtra } from './util/alias-send.js';
+import { buildMachineSendExtra } from './util/machine-send.js';
 
 export const GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY = 'imcodes.global-task-mode.muted-servers';
 export const GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY = 'imcodes.global-task-mode.muted-projects';
@@ -112,6 +116,9 @@ export interface SendGlobalBrainMessageInput {
   locale?: string;
   projectName?: string;
   label?: string;
+  aliases?: readonly AliasEntry[];
+  machines?: readonly MachineRef[];
+  extra?: Record<string, unknown>;
 }
 
 export type BrainTextListener = (event: GlobalTaskBrainTextEvent) => void;
@@ -1527,16 +1534,27 @@ export class GlobalTaskModeStore {
     if (!body) {
       throw new Error('message text is required');
     }
+    // Resolve aliases and machine markers strictly against raw user body BEFORE
+    // wrapping with `taskTitle` so quoted headers never expand markers out of band.
+    const resolvedExtra: Record<string, unknown> = {
+      ...(input.aliases ? buildAliasSendExtra(body, input.aliases) : {}),
+      ...(input.machines ? buildMachineSendExtra(body, input.machines) : {}),
+      ...(input.extra ?? {}),
+    };
+
     const finalText = input.taskTitle?.trim()
       ? formatTaskReplyMessage(input.taskTitle, body, input.locale)
       : body;
 
-    await sendSessionViaHttp(serverId, {
+    const payload: Record<string, unknown> = {
+      ...(Object.keys(resolvedExtra).length > 0 ? resolvedExtra : {}),
       sessionName,
       text: finalText,
       commandId: makeCommandId(),
       deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND,
-    }, { accountUserId: null });
+    };
+
+    await sendSessionViaHttp(serverId, payload, { accountUserId: null });
 
     this.recordRecentBrain({
       serverId,

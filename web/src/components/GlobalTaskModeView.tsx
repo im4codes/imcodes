@@ -2,6 +2,7 @@ import { Fragment } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { isSubSessionRecord } from '@shared/agent-types.js';
+import { parseAliasMarkers } from '@shared/alias-types.js';
 import {
   computeGlobalTaskCompletionStats,
   isGlobalTaskServerSessionScoped,
@@ -64,7 +65,10 @@ import {
 import type { TaskPairCloseAction } from '@shared/task-pair-close.js';
 import { GlobalTaskBriefModal, type GlobalTaskBriefTab } from './GlobalTaskBriefModal.js';
 import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
+import { TaskModeQuickCiteBar, insertCitationIntoTextarea } from './TaskModeQuickCiteBar.js';
 import { buildGlobalTaskGroupRows } from '../global-task-groups.js';
+import { useAliases } from '../hooks/useAliases.js';
+import { useMachines } from '../hooks/useMachines.js';
 
 export type GlobalTaskStatusFilter = 'all' | 'attention' | 'working' | 'audit' | 'done';
 
@@ -486,10 +490,14 @@ export function GlobalTaskModeView({
   const serverFilterBtnRef = useRef<HTMLButtonElement>(null);
   const [serverMenuTop, setServerMenuTop] = useState<number | null>(null);
 
+  const { aliases: aliasAll, loaded: aliasLoaded, error: aliasError, refetch: refetchAliases } = useAliases();
+  const { machines: machineAll, loaded: machineLoaded, error: machineError } = useMachines();
+
   const [composerTarget, setComposerTarget] = useState<TaskModeTargetSnapshot | null>(null);
   const [composerDraft, setComposerDraft] = useState('');
   const [composerSending, setComposerSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const [voiceTarget, setVoiceTarget] = useState<TaskModeTargetSnapshot | null>(null);
 
@@ -499,6 +507,7 @@ export function GlobalTaskModeView({
   const [addMessage, setAddMessage] = useState('');
   const [addSending, setAddSending] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
+  const addTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const [revealedSwipeKey, setRevealedSwipeKey] = useState<string | null>(null);
   const [draggingSwipe, setDraggingSwipe] = useState<{ key: string; offset: number } | null>(null);
@@ -1217,6 +1226,36 @@ export function GlobalTaskModeView({
     setVoiceTarget(snapshot);
   }, []);
 
+  const handleInsertComposerMarker = useCallback((marker: string) => {
+    const el = composerTextareaRef.current;
+    const { nextText, nextCaret } = insertCitationIntoTextarea(el, el?.value ?? composerDraft, marker);
+    setComposerDraft(nextText);
+    setComposerError(null);
+    const restoreFocus = () => {
+      const targetEl = composerTextareaRef.current;
+      if (!targetEl) return;
+      targetEl.focus();
+      targetEl.setSelectionRange(nextCaret, nextCaret);
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restoreFocus);
+    else setTimeout(restoreFocus, 0);
+  }, [composerDraft]);
+
+  const handleInsertAddMarker = useCallback((marker: string) => {
+    const el = addTextareaRef.current;
+    const { nextText, nextCaret } = insertCitationIntoTextarea(el, el?.value ?? addMessage, marker);
+    setAddMessage(nextText);
+    setAddError(null);
+    const restoreFocus = () => {
+      const targetEl = addTextareaRef.current;
+      if (!targetEl) return;
+      targetEl.focus();
+      targetEl.setSelectionRange(nextCaret, nextCaret);
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restoreFocus);
+    else setTimeout(restoreFocus, 0);
+  }, [addMessage]);
+
   const handleSendComposer = useCallback(async () => {
     const target = composerTarget;
     const text = composerDraft.trim();
@@ -1224,6 +1263,11 @@ export function GlobalTaskModeView({
     if (!isBrainSendable(target.serverId, target.sessionName)) {
       setComposerTarget(null);
       setComposerError(t('taskMode.viewer_readonly_hint', 'Read-only access'));
+      return;
+    }
+    if (parseAliasMarkers(text).length > 0 && (!aliasLoaded || aliasError != null)) {
+      setComposerError(t('alias.error.list_unavailable', 'Aliases are still loading or failed to load. Please try again in a moment.'));
+      refetchAliases();
       return;
     }
     setComposerSending(true);
@@ -1237,6 +1281,8 @@ export function GlobalTaskModeView({
         locale,
         projectName: target.projectName,
         label: target.label,
+        aliases: aliasAll,
+        machines: machineAll,
       });
       setComposerTarget(null);
       setComposerDraft('');
@@ -1245,12 +1291,16 @@ export function GlobalTaskModeView({
     } finally {
       setComposerSending(false);
     }
-  }, [composerDraft, composerSending, composerTarget, isBrainSendable, locale, t]);
+  }, [aliasAll, aliasError, aliasLoaded, composerDraft, composerSending, composerTarget, isBrainSendable, locale, machineAll, refetchAliases, t]);
 
   const handleVoiceSend = useCallback((text: string): 'accepted' | 'pending' | 'rejected' => {
     const target = voiceTarget;
     const trimmed = text.trim();
     if (!target || !trimmed || !isBrainSendable(target.serverId, target.sessionName)) return 'rejected';
+    if (parseAliasMarkers(trimmed).length > 0 && (!aliasLoaded || aliasError != null)) {
+      refetchAliases();
+      return 'rejected';
+    }
     void globalTaskModeStore.sendGlobalBrainMessage({
       serverId: target.serverId,
       sessionName: target.sessionName,
@@ -1259,17 +1309,24 @@ export function GlobalTaskModeView({
       locale,
       projectName: target.projectName,
       label: target.label,
+      aliases: aliasAll,
+      machines: machineAll,
     }).catch(() => {
       // Non-blocking error; voice overlay settles cleanly and store preserves recent state on success.
     });
     return 'accepted';
-  }, [isBrainSendable, locale, voiceTarget]);
+  }, [aliasAll, aliasError, aliasLoaded, isBrainSendable, locale, machineAll, refetchAliases, voiceTarget]);
 
   const handleAddDispatch = useCallback(async () => {
     const text = addMessage.trim();
     if (!addServerId || !addSessionName || !text || addSending) return;
     if (!isBrainSendable(addServerId, addSessionName)) {
       setAddError(t('taskMode.viewer_readonly_hint', 'Read-only access'));
+      return;
+    }
+    if (parseAliasMarkers(text).length > 0 && (!aliasLoaded || aliasError != null)) {
+      setAddError(t('alias.error.list_unavailable', 'Aliases are still loading or failed to load. Please try again in a moment.'));
+      refetchAliases();
       return;
     }
     const serverMeta = state.servers.find((s) => s.id === addServerId);
@@ -1284,6 +1341,8 @@ export function GlobalTaskModeView({
         locale,
         projectName: brainMeta?.projectName,
         label: resolveReadableSessionName([brainMeta?.label, brainMeta?.projectName], addSessionName),
+        aliases: aliasAll,
+        machines: machineAll,
       });
       setAddModalOpen(false);
       setAddMessage('');
@@ -1295,7 +1354,7 @@ export function GlobalTaskModeView({
     } finally {
       setAddSending(false);
     }
-  }, [addMessage, addSending, addServerId, addSessionName, isBrainSendable, locale, mutedSet, state.brains, state.servers, t]);
+  }, [addMessage, addSending, addServerId, addSessionName, aliasAll, aliasError, aliasLoaded, isBrainSendable, locale, machineAll, mutedSet, refetchAliases, state.brains, state.servers, t]);
 
   const handleToggleManualSpeak = useCallback((task: GlobalTaskSummaryRow, previewText: string, eventId: string) => {
     const manualMsgId = `gt-manual:${task.serverId}:${task.taskId}:${eventId}`;
@@ -2454,7 +2513,19 @@ export function GlobalTaskModeView({
               </div>
             )}
 
+            <TaskModeQuickCiteBar
+              aliases={aliasAll}
+              aliasLoaded={aliasLoaded}
+              aliasError={aliasError}
+              machines={machineAll}
+              machineLoaded={machineLoaded}
+              machineError={machineError}
+              testIdPrefix="task-mode-composer"
+              onInsertMarker={handleInsertComposerMarker}
+            />
+
             <textarea
+              ref={composerTextareaRef}
               class="global-task-composer-input"
               data-testid="task-mode-composer-input"
               rows={3}
@@ -2615,7 +2686,19 @@ export function GlobalTaskModeView({
               </div>
             )}
 
+            <TaskModeQuickCiteBar
+              aliases={aliasAll}
+              aliasLoaded={aliasLoaded}
+              aliasError={aliasError}
+              machines={machineAll}
+              machineLoaded={machineLoaded}
+              machineError={machineError}
+              testIdPrefix="task-mode-add"
+              onInsertMarker={handleInsertAddMarker}
+            />
+
             <textarea
+              ref={addTextareaRef}
               class="global-task-composer-input"
               data-testid="task-mode-add-input"
               rows={3}

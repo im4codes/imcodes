@@ -13,6 +13,8 @@ import {
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
+import { buildControlledNodeDirectLink } from '../util/direct-link.js';
+import { copyToClipboard } from '../util/clipboard.js';
 
 export interface ControlledNodeMachineMenuProps {
   /** Element the menu hangs from. Clicks inside it do not count as "outside". */
@@ -33,6 +35,10 @@ export interface ControlledNodeMachineMenuProps {
    * asked to close by the time it is called.
    */
   onOpenInWindow?(machine: MachineListItem): void;
+  /** Optional quick-cite callback inserting `^^(nodeId)-(displayName)` into an active composer. */
+  onCiteMachine?(machine: MachineListItem): void;
+  /** Optional copy-direct-link callback (e.g. `https://app.im.codes/open?action=remote-desktop&target=<nodeId>`). */
+  onCopyDirectLink?(machine: MachineListItem, url: string): void;
   /** Optional primary action centered in the menu title bar. */
   titleAction?: ComponentChildren;
   /** A status line shown above the list (e.g. a host limit). */
@@ -77,6 +83,8 @@ function MachineMenuBody({
   onClose,
   onSelect,
   onOpenInWindow,
+  onCiteMachine,
+  onCopyDirectLink,
   isSelectable = canOpenRemoteDesktopMachine,
   disabledReason,
   titleAction,
@@ -90,6 +98,7 @@ function MachineMenuBody({
   const [rememberedGroup, setGroup] = useRememberedMachineGroup();
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const [container, setContainer] = useState<Element>(() => portalTarget(anchorRef.current));
+  const [copiedLinkServerId, setCopiedLinkServerId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
@@ -246,6 +255,42 @@ function MachineMenuBody({
                       onOpenInWindow(machine);
                     }}
                   >↗</button>
+                )}
+                {onCiteMachine && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={`controlled-node-quick-cite${machine.nodeId ? '' : ' is-disabled'}`}
+                    aria-disabled={machine.nodeId ? undefined : 'true'}
+                    aria-label={t('controlled_nodes.cite_action', 'Cite node')}
+                    title={machine.nodeId ? t('controlled_nodes.cite_action', 'Cite node') : t('controlled_nodes.identity_unavailable', 'Node ID unavailable')}
+                    onClick={() => {
+                      if (!machine.nodeId) return;
+                      onClose();
+                      onCiteMachine(machine);
+                    }}
+                  >^^</button>
+                )}
+                {onCopyDirectLink && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class={`controlled-node-quick-copy-link${machine.nodeId ? '' : ' is-disabled'}${copiedLinkServerId === machine.serverId ? ' is-copied' : ''}`}
+                    aria-disabled={machine.nodeId ? undefined : 'true'}
+                    aria-label={copiedLinkServerId === machine.serverId ? t('common.copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
+                    title={copiedLinkServerId === machine.serverId ? t('common.copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
+                    onClick={() => {
+                      if (!machine.nodeId) return;
+                      const url = buildControlledNodeDirectLink(machine.nodeId, 'remote-desktop');
+                      copyToClipboard(url, () => {
+                        setCopiedLinkServerId(machine.serverId);
+                        setTimeout(() => {
+                          setCopiedLinkServerId((cur) => (cur === machine.serverId ? null : cur));
+                        }, 1500);
+                        onCopyDirectLink(machine, url);
+                      });
+                    }}
+                  >{copiedLinkServerId === machine.serverId ? '✓' : '🔗'}</button>
                 )}
               </li>
             );

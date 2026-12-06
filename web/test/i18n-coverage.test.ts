@@ -1478,4 +1478,25 @@ describe('generic i18n coverage guard', () => {
       expect(String(readPath(messages, 'r2_relay.eta'))).toContain('{{seconds}}');
     }
   });
+
+  it('keeps taskMode, alias, and controlled_nodes quick-cite / direct-link keys present across all 7 locales', () => {
+    const keys = [
+      'taskMode.cite_node',
+      'taskMode.cite_alias',
+      'alias.copy_link',
+      'controlled_nodes.cite_action',
+      'controlled_nodes.copy_link_action',
+      'controlled_nodes.link_copied',
+      'controlled_nodes.identity_unavailable',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'controlled_nodes.link_copied'))).toContain('{{name}}');
+    }
+  });
 });

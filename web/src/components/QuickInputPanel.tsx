@@ -28,6 +28,7 @@ import type { MachineListItem } from '../api/machines.js';
 import type { JSX, RefObject } from 'preact';
 import { DEFAULT_QUICK_PHRASES, getDefaultQuickCommands } from '../quick-commands.js';
 import { copyToClipboard } from '../util/clipboard.js';
+import { buildAliasDirectLink } from '../util/direct-link.js';
 import {
   QUICK_DATA_CUSTOM_LIST_MAX,
   QUICK_DATA_HISTORY_MAX,
@@ -2576,6 +2577,7 @@ export function QuickInputPanel({
   const [aliasError, setAliasError] = useState<AliasReason | 'generic' | null>(null);
   const [aliasSaving, setAliasSaving] = useState(false);
   const [aliasManaging, setAliasManaging] = useState(false);
+  const [copiedAliasLinkName, setCopiedAliasLinkName] = useState<string | null>(null);
   const aliasNameInputRef = useRef<HTMLInputElement>(null);
 
   // Reset page when scope, session, or history search filter changes
@@ -3487,6 +3489,21 @@ export function QuickInputPanel({
                       <span class="qp-pill-text" onClick={() => { onInsertAlias?.(a.name); onClose(); }}>{a.name}</span>
                       {aliasManaging && (
                         <span class="qp-alias-item-actions">
+                          <button
+                            type="button"
+                            class={`qp-pill-copy-link${copiedAliasLinkName === a.name ? ' is-copied' : ''}`}
+                            title={copiedAliasLinkName === a.name ? t('common.copied') : t('alias.copy_link', 'Copy citation link')}
+                            aria-label={copiedAliasLinkName === a.name ? t('common.copied') : t('alias.copy_link', 'Copy citation link')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              copyToClipboard(buildAliasDirectLink(a.name), () => {
+                                setCopiedAliasLinkName(a.name);
+                                setTimeout(() => {
+                                  setCopiedAliasLinkName((cur) => (cur === a.name ? null : cur));
+                                }, 1500);
+                              });
+                            }}
+                          >{copiedAliasLinkName === a.name ? '✓' : '🔗'}</button>
                           <button type="button" class="qp-pill-edit" title={t('alias.edit')} onClick={() => openAliasEdit(a.name)}>✎</button>
                           <button type="button" class="qp-pill-del" title={t('alias.delete')} onClick={() => { void deleteAliasEntry(a.name); }}>✕</button>
                         </span>

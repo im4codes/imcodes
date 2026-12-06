@@ -58,7 +58,8 @@
       "alias_tags_invalid": "标签无效。最多 10 个标签，每个不超过 30 个字符，且不能包含控制字符。",
       "list_unavailable": "别名仍在加载或加载失败，请稍后重试。",
       "generic": "出错了，请重试。"
-    }
+    },
+    "copy_link": "复制引用直达链接"
   },
   "skill": {
     "category": "技能",
@@ -4792,7 +4793,11 @@
     "search_clear": "清除搜索",
     "filter_all": "全部",
     "filter_online": "仅在线",
-    "no_matching_machines": "没有匹配的设备。"
+    "no_matching_machines": "没有匹配的设备。",
+    "cite_action": "引用节点",
+    "copy_link_action": "复制直达链接",
+    "link_copied": "已复制 {{name}} 的直达链接",
+    "identity_unavailable": "节点 ID 不可用"
   },
   "peerAuditQuick": {
     "iconLabel": "对等审计",
@@ -6340,7 +6345,9 @@
     "scope_shared_project": "共享项目",
     "role_participant": "参与者",
     "role_viewer": "只读",
-    "viewer_readonly_hint": "只读权限"
+    "viewer_readonly_hint": "只读权限",
+    "cite_node": "+ 节点 (^^)",
+    "cite_alias": "+ 别名 (;;)"
   },
   "client_downloads": {
     "button_title": "下载客户端",

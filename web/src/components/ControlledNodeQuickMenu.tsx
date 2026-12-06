@@ -8,6 +8,8 @@ interface ControlledNodeQuickMenuProps {
   onOpenRemoteDesktop?(machine: MachineListItem): void;
   onOpenRemoteDesktopWall?(): void;
   onConnectById?(): void;
+  onCiteMachine?(machine: MachineListItem): void;
+  onCopyDirectLink?(machine: MachineListItem, url: string): void;
   /** Desktop sidebars allow popping a host into its own browser window; mobile bars hide it. */
   allowStandaloneWindow?: boolean;
 }
@@ -23,6 +25,8 @@ export function ControlledNodeQuickMenu({
   onOpenRemoteDesktop,
   onOpenRemoteDesktopWall,
   onConnectById,
+  onCiteMachine,
+  onCopyDirectLink,
   allowStandaloneWindow = true,
 }: ControlledNodeQuickMenuProps) {
   const { t } = useTranslation();
@@ -56,6 +60,8 @@ export function ControlledNodeQuickMenu({
         onOpenInWindow={allowStandaloneWindow
           ? (machine) => { openRemoteDesktopWindow(machine.serverId); }
           : undefined}
+        onCiteMachine={onCiteMachine}
+        onCopyDirectLink={onCopyDirectLink}
         titleAction={(onOpenRemoteDesktopWall || onConnectById) && <>
           {onConnectById && <button type="button" class="controlled-node-quick-wall" role="menuitem" onClick={() => { close(); onConnectById(); }}>
             {t('remote_desktop.connect_by_id')}

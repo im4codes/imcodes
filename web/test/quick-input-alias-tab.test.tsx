@@ -423,6 +423,19 @@ describe('QuickInputPanel — 别名 tab', () => {
     expect(itemsContainer.classList.contains('is-managing')).toBe(true);
     expect(root().querySelectorAll('.qp-alias-item-actions')).toHaveLength(2);
 
+    // Copy citation direct-link inside Manage actions copies only alias name (never secret value)
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const copyLinkBtn = root().querySelector('.qp-pill-copy-link') as HTMLButtonElement;
+    expect(copyLinkBtn).not.toBeNull();
+    fireEvent.click(copyLinkBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    const copiedUrl = String(writeText.mock.calls[0]?.[0] ?? '');
+    expect(copiedUrl).toContain('/open?action=cite&alias=alias-1');
+    expect(copiedUrl).not.toContain('v1');
+
     // Click Done
     fireEvent.click(manageBtn);
     expect(manageBtn.getAttribute('aria-pressed')).toBe('false');

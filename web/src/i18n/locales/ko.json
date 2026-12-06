@@ -58,7 +58,8 @@
       "alias_tags_invalid": "태그가 잘못되었습니다. 태그는 최대 10개, 각 30자 이하이며 제어 문자를 포함할 수 없습니다.",
       "list_unavailable": "별칭을 아직 불러오는 중이거나 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
       "generic": "문제가 발생했습니다. 다시 시도해 주세요."
-    }
+    },
+    "copy_link": "인용 링크 복사"
   },
   "skill": {
     "category": "스킬",
@@ -4792,7 +4793,11 @@
     "search_clear": "검색 지우기",
     "filter_all": "전체",
     "filter_online": "온라인만",
-    "no_matching_machines": "일치하는 장치가 없습니다."
+    "no_matching_machines": "일치하는 장치가 없습니다.",
+    "cite_action": "노드 인용",
+    "copy_link_action": "바로가기 링크 복사",
+    "link_copied": "{{name}}의 바로가기 링크를 복사했습니다",
+    "identity_unavailable": "노드 ID를 사용할 수 없습니다"
   },
   "peerAuditQuick": {
     "iconLabel": "피어 감사",
@@ -6340,7 +6345,9 @@
     "scope_shared_project": "공유 프로젝트",
     "role_participant": "참여자",
     "role_viewer": "읽기 전용",
-    "viewer_readonly_hint": "읽기 전용 권한"
+    "viewer_readonly_hint": "읽기 전용 권한",
+    "cite_node": "+ 노드 (^^)",
+    "cite_alias": "+ 별칭 (;;)"
   },
   "client_downloads": {
     "button_title": "클라이언트 다운로드",

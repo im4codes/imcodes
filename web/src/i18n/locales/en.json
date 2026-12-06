@@ -58,7 +58,8 @@
       "alias_tags_invalid": "Invalid tags. Use at most 10 tags, each up to 30 characters with no control characters.",
       "list_unavailable": "Aliases are still loading or failed to load. Please try again in a moment.",
       "generic": "Something went wrong. Please try again."
-    }
+    },
+    "copy_link": "Copy citation link"
   },
   "skill": {
     "category": "Skills",
@@ -4792,7 +4793,11 @@
     "search_clear": "Clear search",
     "filter_all": "All",
     "filter_online": "Online only",
-    "no_matching_machines": "No matching devices."
+    "no_matching_machines": "No matching devices.",
+    "cite_action": "Cite node",
+    "copy_link_action": "Copy direct link",
+    "link_copied": "Copied direct link for {{name}}",
+    "identity_unavailable": "Node ID unavailable"
   },
   "peerAuditQuick": {
     "iconLabel": "Peer audit",
@@ -6340,7 +6345,9 @@
     "scope_shared_project": "Shared project",
     "role_participant": "Participant",
     "role_viewer": "Read-only",
-    "viewer_readonly_hint": "Read-only access"
+    "viewer_readonly_hint": "Read-only access",
+    "cite_node": "+ Node (^^)",
+    "cite_alias": "+ Alias (;;)"
   },
   "client_downloads": {
     "button_title": "Download clients",
