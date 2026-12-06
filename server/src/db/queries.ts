@@ -70,6 +70,7 @@ export interface DbServer {
   cli_control_enabled?: boolean;
   cli_control_team_ids?: string[] | null;
   cli_control_runtime_status?: string | null;
+  remark?: string | null;
 }
 
 export interface DbChannelBinding {
@@ -903,6 +904,14 @@ export async function getProviderRemoteSessions(
 
 export async function updateServerName(db: Database, id: string, userId: string, name: string): Promise<boolean> {
   const result = await db.execute('UPDATE servers SET name = $1 WHERE id = $2 AND user_id = $3', [name, id, userId]);
+  return (result.changes ?? 0) > 0;
+}
+
+export async function updateServerRemark(db: Database, id: string, userId: string, remark: string | null): Promise<boolean> {
+  const result = await db.execute(
+    'UPDATE servers SET remark = $1 WHERE id = $2 AND user_id = $3 AND revoked_at IS NULL',
+    [remark, id, userId],
+  );
   return (result.changes ?? 0) > 0;
 }
 

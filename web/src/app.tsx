@@ -269,7 +269,7 @@ import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
 import { isHumanUserMessage, isNonBlockingAskQuestion, type TrailingAskQuestion } from './find-pending-question.js';
-import { ServerContextMenu, DeleteServerDialog, RenameServerDialog } from './components/ServerContextMenu.js';
+import { ServerContextMenu, DeleteServerDialog, RenameServerDialog, EditServerRemarkDialog } from './components/ServerContextMenu.js';
 import { RepoPage, type RepoPageTabKey } from './pages/RepoPage.js';
 import { buildRepoCallbackTargetOptions, resolveFloatingRepoPanelScope } from './repo-callback-prefs.js';
 import { ingestSessionRepoContext, clearSessionRepoContexts } from './session-repo-context-store.js';
@@ -453,6 +453,7 @@ import {
   SharedOpenTimeoutError,
   listManagedSharesForServer,
   updateMyServerPrivateDevicePolicy,
+  updateServerRemark,
   type SharedEntrySummary,
   getApiBaseUrl,
   clearCompanionAccountState,
@@ -973,6 +974,7 @@ interface AuthState {
 interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   status: string;
   lastHeartbeatAt: number | null;
   statusObservedAt?: number | null;
@@ -1927,6 +1929,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // (rooted at sub.cwd, layered above the window) — no shared toggle needed.
   const [serverCtxMenu, setServerCtxMenu] = useState<{ server: ServerInfo; x: number; y: number } | null>(null);
   const [renameServerTarget, setRenameServerTarget] = useState<ServerInfo | null>(null);
+  const [remarkServerTarget, setRemarkServerTarget] = useState<ServerInfo | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ServerInfo | null>(null);
 
   useEffect(() => {
@@ -2779,6 +2782,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       safeLocalStorageSetItem('rcc_server_name', name);
     }
     setRenameServerTarget((current) => current === server ? null : current);
+  }, [serverAccountScope]);
+
+  const confirmUpdateServerRemark = useCallback(async (server: ServerInfo, remark: string | null) => {
+    const authGeneration = authMutationGenerationRef.current;
+    const saved = await updateServerRemark(server.id, remark, serverAccountScope(server));
+    if (!appMountedRef.current || authGeneration !== authMutationGenerationRef.current) return;
+    const applyRemark = (list: ServerInfo[]) => list.map((s) => (
+      s.id === server.id ? { ...s, remark: saved } : s
+    ));
+    primaryServersRef.current = applyRemark(primaryServersRef.current);
+    companionServersRef.current = applyRemark(companionServersRef.current);
+    setServers((prev) => applyRemark(prev));
+    setRemarkServerTarget((current) => current === server ? null : current);
   }, [serverAccountScope]);
 
   const handleUpgradeDaemon = useCallback(async (server: ServerInfo) => {
@@ -6905,6 +6921,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const nextServer: ServerInfo = {
         id: opened.server.id,
         name: opened.server.name,
+        ...(opened.server.remark ? { remark: opened.server.remark } : {}),
         status: opened.server.status ?? 'active',
         lastHeartbeatAt: openedHeartbeat,
         statusObservedAt: openedObservedAt,
@@ -12291,6 +12308,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
     || renameServerTarget !== null
+    || remarkServerTarget !== null
     || deleteTarget !== null
     || renameRequest !== null
     || pendingQuestions.length > 0
@@ -12319,6 +12337,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
     || renameServerTarget !== null
+    || remarkServerTarget !== null
     || deleteTarget !== null
     || pendingQuestions.length > 0
     || pendingSharedPayload !== null
@@ -14154,10 +14173,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : presence === 'offline'
         ? trans('server.offline', { defaultValue: 'Offline' })
         : trans('server.status_unknown', { defaultValue: 'Status unknown' });
+    const serverRemark = 'remark' in s ? (s.remark?.trim() || null) : null;
+    const serverAccessibleLabel = serverRemark ? `${s.name} — ${serverRemark}` : s.name;
     return (
       <button
         key={s.id}
         class={`server-item${s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
+        title={serverAccessibleLabel}
         onClick={() => {
           if (inDrawer) {
             handleUnifiedServerSelect(s);
@@ -14193,7 +14215,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             📌
           </span>
         )}
-        <span class="server-item-name">{s.name}</span>
+        <span class="server-item-text">
+          <span class="server-item-name">{s.name}</span>
+          {serverRemark && (
+            <span class="server-item-remark server-remark-subtitle" title={serverRemark}>
+              {serverRemark}
+            </span>
+          )}
+        </span>
         {s.accountBadge && (
           <span class="account-origin-badge" data-testid={`mobile-server-account-badge-${s.id}`}>
             {s.accountBadge}
@@ -14553,6 +14582,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 servers={orderedServers}
                 onSelectServer={handleSelectServer}
                 onDeleteServer={(server) => setDeleteTarget(server)}
+                onUpdateServerRemark={confirmUpdateServerRemark}
                 onLogout={handleLogout}
                 onOpenUsageSummary={() => setShowUsageSummaryPage(true)}
                 onServersLoaded={applyServerInventory}
@@ -16445,6 +16475,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 : undefined
             }
             onRename={isOwned ? () => setRenameServerTarget(serverCtxMenu.server) : undefined}
+            onEditRemark={isOwned ? () => setRemarkServerTarget(serverCtxMenu.server) : undefined}
             onShare={isOwned ? () => openShareDialogForServer(serverCtxMenu.server) : undefined}
             onUpgrade={isOwned ? () => handleUpgradeDaemon(serverCtxMenu.server) : undefined}
             onUpgradeAll={isOwned && servers.length > 1 ? handleUpgradeAll : undefined}
@@ -16471,6 +16502,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           serverName={renameServerTarget.name}
           onConfirm={(name) => confirmRenameServer(renameServerTarget, name)}
           onCancel={() => setRenameServerTarget(null)}
+        />
+      )}
+
+      {remarkServerTarget && (
+        <EditServerRemarkDialog
+          key={remarkServerTarget.id}
+          serverName={remarkServerTarget.name}
+          initialRemark={remarkServerTarget.remark}
+          onConfirm={(remark) => confirmUpdateServerRemark(remarkServerTarget, remark)}
+          onCancel={() => setRemarkServerTarget(null)}
         />
       )}
 

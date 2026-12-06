@@ -2475,6 +2475,7 @@ export interface SharedEntrySummary {
   id: string;
   serverId: string;
   serverName: string;
+  serverRemark?: string | null;
   role: ShareRole;
   status: 'active' | 'revoked' | 'expired' | 'target-unavailable';
   target: ShareTarget;
@@ -2521,6 +2522,7 @@ export function normalizeSharedEntrySummary(value: unknown): SharedEntrySummary 
     id: typeof raw.id === 'string' ? raw.id : '',
     serverId,
     serverName: typeof raw.serverName === 'string' && raw.serverName.trim() ? raw.serverName : serverId,
+    ...(typeof raw.serverRemark === 'string' && raw.serverRemark.trim() ? { serverRemark: raw.serverRemark.trim() } : {}),
     role: raw.role === 'participant' ? 'participant' : 'viewer',
     status: typeof raw.status === 'string' ? raw.status as SharedEntrySummary['status'] : 'active',
     target,
@@ -2551,10 +2553,27 @@ export async function discoverSharedEntries(
   return Array.isArray(entries) ? entries.map(normalizeSharedEntrySummary) : [];
 }
 
+export async function updateServerRemark(
+  serverId: string,
+  remark: string | null,
+  options?: { accountUserId?: string | null },
+): Promise<string | null> {
+  const res = await apiFetch<{ ok?: boolean; remark?: string | null }>(
+    `/api/server/${encodeURIComponent(serverId)}/remark`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ remark }),
+      ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+    },
+  );
+  return typeof res?.remark === 'string' && res.remark.trim() ? res.remark.trim() : null;
+}
+
 export interface OpenSharedEntryResponse {
   server: {
     id: string;
     name: string;
+    remark?: string | null;
     status: string | null;
     lastHeartbeatAt: number | null;
   };

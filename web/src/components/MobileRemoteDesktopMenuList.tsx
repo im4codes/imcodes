@@ -87,10 +87,12 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
                   ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
                   : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
             const buttonTitle = selectable
-              ? t('mobile_menu.remote_connect_label', {
-                  name: machine.displayName,
-                  defaultValue: `Open remote desktop: ${machine.displayName}`,
-                })
+              ? (machine.remark
+                ? `${t('mobile_menu.remote_connect_label', { name: machine.displayName, defaultValue: `Open remote desktop: ${machine.displayName}` })} — ${machine.remark}`
+                : t('mobile_menu.remote_connect_label', {
+                    name: machine.displayName,
+                    defaultValue: `Open remote desktop: ${machine.displayName}`,
+                  }))
               : disabledReason;
             const accessibleLabel = selectable
               ? buttonTitle
@@ -116,7 +118,14 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
                 >
                   {statusSymbol}
                 </span>
-                <span class="mobile-server-menu-remote-name">{machine.displayName}</span>
+                <span class="mobile-server-menu-remote-text">
+                  <span class="mobile-server-menu-remote-name">{machine.displayName}</span>
+                  {machine.remark && (
+                    <span class="mobile-server-menu-remote-remark server-remark-subtitle" title={machine.remark}>
+                      {machine.remark}
+                    </span>
+                  )}
+                </span>
                 <span class="mobile-server-menu-remote-connect" aria-hidden="true">
                   →
                 </span>

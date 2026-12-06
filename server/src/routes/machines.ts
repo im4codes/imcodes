@@ -25,6 +25,10 @@ import {
   normalizeMachineDisplayName,
 } from '../../../shared/machine-reference.js';
 import {
+  normalizeServerRemarkInput,
+  sanitizeServerRemarkForRead,
+} from '../../../shared/server-remark.js';
+import {
   listAccessibleControlledMachines,
   listHostCliControlledMachines,
   resolveControlledMachineManagementAccess,
@@ -243,12 +247,14 @@ export async function listControlledMachines(
       execEnabled: r.exec_enabled === true,
       participantTurn: Boolean(delegatedActorUserId),
     }, MACHINE_ACTION.EXEC).allowed;
+    const remark = sanitizeServerRemarkForRead(r.remark);
     return {
       serverId: r.id,
       nodeId: r.node_id,
       name: r.display_name ?? r.node_id,
       refName: r.ref_name ?? '',
       displayName: r.display_name ?? r.node_id,
+      ...(remark ? { remark } : {}),
       online,
       nodeRole: NODE_ROLE.CONTROLLED,
       // Actor-facing execute state must match the relay gate: owner and any
@@ -415,6 +421,41 @@ machinesRoutes.post('/:serverId/display-name', requireAuth(), async (c) => {
     details: { serverId, from: row.previous_name, to: displayName },
   }, c.env.DB).catch(() => {});
   return c.json({ ok: true, displayName });
+});
+
+// POST /api/machines/:serverId/remark — operator-controlled short remark subtitle (<= 20 codepoints, nullable).
+machinesRoutes.post('/:serverId/remark', requireAuth(), async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('serverId') ?? '';
+  if (!serverId) return c.json({ error: 'invalid_body' }, 400);
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !('remark' in body)) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+  const normalized = normalizeServerRemarkInput((body as { remark?: unknown }).remark);
+  if (!normalized.ok) {
+    return c.json({ error: normalized.error }, 400);
+  }
+  // Same label-management scope as display-name: owner and machine-group owner/admin.
+  const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now(), 'rename');
+  if (!access) return c.json({ error: 'not_found' }, 404);
+
+  const row = await c.env.DB.queryOne<{ previous_remark: string | null }>(
+    `UPDATE servers SET remark = $2
+       FROM (SELECT remark AS previous_remark FROM servers WHERE id = $1) prev
+      WHERE servers.id = $1 AND servers.node_role = $3 AND servers.revoked_at IS NULL
+      RETURNING prev.previous_remark`,
+    [serverId, normalized.remark, NODE_ROLE.CONTROLLED],
+  );
+  if (!row) return c.json({ error: 'not_found' }, 404);
+  const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
+  logAudit({
+    userId,
+    action: 'machine.remark.update',
+    ip,
+    details: { serverId, from: row.previous_remark, to: normalized.remark },
+  }, c.env.DB).catch(() => {});
+  return c.json({ ok: true, remark: normalized.remark });
 });
 
 // POST /api/machines/:serverId/upgrade — explicit retry for a controlled node.

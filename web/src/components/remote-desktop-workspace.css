@@ -568,6 +568,26 @@
   color: #c9e8f5;
   background: rgb(12 32 50 / 82%);
   text-align: left;
+  min-width: 0;
+}
+
+.remote-desktop-wall-picker-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.remote-desktop-wall-picker-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-wall-picker-remark {
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
 .remote-desktop-wall-context-menu {

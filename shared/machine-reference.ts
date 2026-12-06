@@ -511,7 +511,7 @@ export function buildResolvedMachines(
 
 // ── Deprecated compatibility alias + mutable display name ───────────────────
 
-const CONTROL_BIDI_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+export const CONTROL_BIDI_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const CONTROL_BIDI_GLOBAL_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**

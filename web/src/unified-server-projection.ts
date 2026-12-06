@@ -13,6 +13,7 @@ export { classifyServerPresence };
 export interface UnifiedServerItem extends ServerOrderEntry {
   id: string;
   name: string;
+  remark?: string | null;
   status: string;
   lastHeartbeatAt: number | null;
   statusObservedAt?: number | null;
@@ -193,6 +194,7 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
       unifiedItems.push({
         id: server.id,
         name: server.name,
+        ...(server.remark ? { remark: server.remark } : {}),
         status: server.status,
         lastHeartbeatAt: server.lastHeartbeatAt,
         statusObservedAt: (server as { statusObservedAt?: number | null }).statusObservedAt,
@@ -221,6 +223,7 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
         unifiedItems.push({
           id: server.id,
           name: displayName,
+          ...((server.remark ?? grant.serverRemark) ? { remark: server.remark ?? grant.serverRemark } : {}),
           status: observation.status,
           lastHeartbeatAt: observation.lastHeartbeatAt,
           statusObservedAt: observation.statusObservedAt,
@@ -258,6 +261,7 @@ export function projectUnifiedServerList<T extends OnlineServerInfo>(
     unifiedItems.push({
       id: grant.serverId,
       name: displayName,
+      ...(grant.serverRemark ? { remark: grant.serverRemark } : {}),
       status: observation.status,
       lastHeartbeatAt: observation.lastHeartbeatAt,
       statusObservedAt: observation.statusObservedAt,

@@ -300,7 +300,15 @@ export function RemoteDesktopWall({
             {!pickerError && availableMachines.length === 0 && <p>{t('remote_desktop.workspace_picker_empty')}</p>}
             {availableMachines.map((machine) => (
               <button type="button" key={machine.serverId} onClick={() => { void addHost(machine); }}>
-                <strong>{machine.displayName}</strong><span>{machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
+                <span class="remote-desktop-wall-picker-main">
+                  <strong>{machine.displayName}</strong>
+                  {machine.remark && (
+                    <span class="remote-desktop-wall-picker-remark server-remark-subtitle" title={machine.remark}>
+                      {machine.remark}
+                    </span>
+                  )}
+                </span>
+                <span>{machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
               </button>
             ))}
           </div>

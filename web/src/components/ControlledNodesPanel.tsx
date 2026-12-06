@@ -38,6 +38,7 @@ import {
   requestMachineRemoteDesktopPermissions,
   listAvailableExecutables,
   renameMachine,
+  updateMachineRemark,
   revokeMachine,
   setMachineAutoUnlock,
   setMachineExecEnabled,
@@ -55,6 +56,11 @@ import {
 } from '@shared/remote-desktop-local-management.js';
 import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_OS_MAC } from '@shared/controlled-node-artifacts.js';
+import {
+  countRemarkCodepoints,
+  normalizeServerRemarkInput,
+  SERVER_REMARK_MAX_CHARS,
+} from '@shared/server-remark.js';
 import {
   type ConfiguringTrackingMap,
   beginConfiguringRequest,
@@ -355,6 +361,9 @@ export function ControlledNodesPanel({
   const [autoUnlockValue, setAutoUnlockValue] = useState('');
   const [editingServerId, setEditingServerId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [editingRemarkServerId, setEditingRemarkServerId] = useState<string | null>(null);
+  const [remarkValue, setRemarkValue] = useState('');
+  const [remarkError, setRemarkError] = useState<string | null>(null);
   const [sharingMachine, setSharingMachine] = useState<MachineListItem | null>(null);
   const [sharingMachineSection, setSharingMachineSection] = useState<'account' | 'remote-desktop'>('account');
   const [manualInstallDialogMachine, setManualInstallDialogMachine] = useState<MachineListItem | null>(null);
@@ -1146,6 +1155,8 @@ export function ControlledNodesPanel({
 
   const startRename = (serverId: string, displayName: string) => {
     setActionError(null);
+    setRemarkError(null);
+    setEditingRemarkServerId(null);
     setEditingServerId(serverId);
     setRenameValue(displayName);
   };
@@ -1153,6 +1164,41 @@ export function ControlledNodesPanel({
   const cancelRename = () => {
     setEditingServerId(null);
     setRenameValue('');
+  };
+
+  const startEditRemark = (serverId: string, currentRemark?: string | null) => {
+    setActionError(null);
+    setRemarkError(null);
+    setEditingServerId(null);
+    setEditingRemarkServerId(serverId);
+    setRemarkValue(currentRemark ?? '');
+  };
+
+  const cancelEditRemark = () => {
+    setEditingRemarkServerId(null);
+    setRemarkValue('');
+    setRemarkError(null);
+  };
+
+  const onSaveRemark = async (serverId: string, rawOverride?: string | null) => {
+    const normalized = normalizeServerRemarkInput(rawOverride !== undefined ? rawOverride : remarkValue);
+    if (!normalized.ok) {
+      setRemarkError(t('controlled_nodes.remark_invalid'));
+      return;
+    }
+    setActionError(null);
+    setRemarkError(null);
+    setBusyServerId(serverId);
+    try {
+      await updateMachineRemark(serverId, normalized.remark, ...machineScopeArgs(serverId));
+      cancelEditRemark();
+    } catch {
+      setActionError(t('controlled_nodes.error_generic'));
+      setBusyServerId(null);
+      return;
+    }
+    await refreshPresence();
+    setBusyServerId(null);
   };
 
   const onRename = async (serverId: string) => {
@@ -1211,6 +1257,7 @@ export function ControlledNodesPanel({
       if (!query) return true;
       return (
         machine.displayName.toLowerCase().includes(query)
+        || (machine.remark ?? '').toLowerCase().includes(query)
         || (machine.nodeId ?? '').toLowerCase().includes(query)
         || (machine.os ?? '').toLowerCase().includes(query)
         || (machine.daemonVersion ?? '').toLowerCase().includes(query)
@@ -1436,8 +1483,29 @@ export function ControlledNodesPanel({
         <span class="controlled-nodes-mobile-action-label">{t('common.rename')}</span>
       </button>
     );
+    const editRemarkAction = (
+      <button
+        type="button"
+        class="controlled-nodes-remark-action controlled-nodes-menu-item"
+        data-testid={`controlled-node-edit-remark-${machine.serverId}`}
+        disabled={busyServerId === machine.serverId || editingRemarkServerId === machine.serverId}
+        title={t('controlled_nodes.edit_remark')}
+        onClick={() => {
+          closeMobileActionMenu();
+          startEditRemark(machine.serverId, machine.remark);
+        }}
+      >
+        <span class="controlled-nodes-menu-icon" aria-hidden="true">📝</span>
+        <span class="controlled-nodes-mobile-action-label">{t('controlled_nodes.edit_remark')}</span>
+      </button>
+    );
     if (role !== 'owner') {
-      return role === 'participant' && machine.canRename === true ? renameAction : null;
+      return role === 'participant' && machine.canRename === true ? (
+        <>
+          {renameAction}
+          {editRemarkAction}
+        </>
+      ) : null;
     }
     const canShowLinuxManualFallback = canInstallRemoteDesktopWorker(machine)
       && !isRemoteDesktopConfiguringDisplay(machine, configuringTracking[machine.serverId])
@@ -1461,6 +1529,7 @@ export function ControlledNodesPanel({
           </button>
         )}
         {renameAction}
+        {editRemarkAction}
         <button
           type="button"
           class="share-revoke-btn controlled-nodes-share controlled-nodes-menu-item"
@@ -1770,6 +1839,62 @@ export function ControlledNodesPanel({
                     {m.online ? t('controlled_nodes.online') : isUpgradingRestart ? t('controlled_nodes.status_upgrading') : t('controlled_nodes.offline')}
                   </span>
                 </div>
+                {editingRemarkServerId === m.serverId ? (
+                  <div class="controlled-nodes-remark-editor">
+                    <div class="controlled-nodes-rename-form controlled-nodes-remark-form">
+                      <input
+                        class="controlled-nodes-rename-input controlled-nodes-remark-input"
+                        value={remarkValue}
+                        placeholder={t('controlled_nodes.remark_placeholder')}
+                        aria-label={t('controlled_nodes.remark_label')}
+                        onInput={(e) => {
+                          setRemarkValue((e.target as HTMLInputElement).value);
+                          setRemarkError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') { e.preventDefault(); void onSaveRemark(m.serverId); }
+                          if (e.key === 'Escape') cancelEditRemark();
+                        }}
+                      />
+                      <span class="controlled-nodes-remark-count">
+                        {countRemarkCodepoints(remarkValue.trim())}/{SERVER_REMARK_MAX_CHARS}
+                      </span>
+                      <button
+                        type="button"
+                        class="controlled-nodes-rename-save"
+                        disabled={busyServerId === m.serverId}
+                        title={t('common.save')}
+                        onClick={() => { void onSaveRemark(m.serverId); }}
+                      >✓</button>
+                      {(m.remark || remarkValue) && (
+                        <button
+                          type="button"
+                          class="controlled-nodes-remark-clear"
+                          disabled={busyServerId === m.serverId}
+                          title={t('controlled_nodes.remark_clear')}
+                          aria-label={t('controlled_nodes.remark_clear')}
+                          onClick={() => { void onSaveRemark(m.serverId, null); }}
+                        >⌫</button>
+                      )}
+                      <button
+                        type="button"
+                        class="controlled-nodes-rename-cancel"
+                        disabled={busyServerId === m.serverId}
+                        title={t('common.cancel')}
+                        onClick={cancelEditRemark}
+                      >×</button>
+                    </div>
+                    {remarkError && <div class="controlled-nodes-remark-error" role="alert">{remarkError}</div>}
+                  </div>
+                ) : m.remark && (
+                  <div
+                    class="controlled-nodes-machine-remark server-remark-subtitle"
+                    data-testid={`controlled-node-remark-${m.serverId}`}
+                    title={m.remark}
+                  >
+                    {m.remark}
+                  </div>
+                )}
                 <div class="controlled-nodes-machine-meta">
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   {m.nodeId && (() => {

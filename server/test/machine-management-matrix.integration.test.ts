@@ -71,8 +71,8 @@ beforeAll(async () => {
 });
 afterAll(async () => { await db.close(); });
 
-const stateOf = async (id: string) => (await db.queryOne<{ exec_enabled: boolean; revoked_at: number | null; display_name: string; upgrade: string | null }>(
-  'SELECT exec_enabled, revoked_at, display_name, controlled_upgrade_status AS upgrade FROM servers WHERE id = $1', [id]))!;
+const stateOf = async (id: string) => (await db.queryOne<{ exec_enabled: boolean; revoked_at: number | null; display_name: string; remark: string | null; upgrade: string | null }>(
+  'SELECT exec_enabled, revoked_at, display_name, remark, controlled_upgrade_status AS upgrade FROM servers WHERE id = $1', [id]))!;
 
 interface Route { name: string; method: 'POST' | 'GET'; path: (id: string) => string; body?: unknown }
 const SECURITY_ROUTES: Route[] = [
@@ -144,13 +144,17 @@ describe('group filing and host linking (query-serverId routes) are the OWNER\'s
   });
 });
 
-describe('the display name (a label): the owner and a group owner/admin only', () => {
+describe('the display name and remark (labels): the owner and a group owner/admin only', () => {
   it.each(ACTORS)('%s', async (actor) => {
     const id = await freshNode();
     const response = await app().request(`/api/machines/${id}/display-name`, { method: 'POST', headers: as(actor), body: JSON.stringify({ displayName: 'Renamed' }) });
     const allowed = ['owner', 'groupAdmin', 'groupOwner'].includes(actor);
     expect(response.status, actor).toBe(allowed ? 200 : 404);
     expect((await stateOf(id)).display_name).toBe(allowed ? 'Renamed' : 'Original name');
+
+    const remarkRes = await app().request(`/api/machines/${id}/remark`, { method: 'POST', headers: as(actor), body: JSON.stringify({ remark: '标签备注测试' }) });
+    expect(remarkRes.status, actor).toBe(allowed ? 200 : 404);
+    expect((await stateOf(id)).remark).toBe(allowed ? '标签备注测试' : null);
   });
 });
 

@@ -11,8 +11,10 @@ import { SharedEntriesPanel } from '../components/SharedEntriesPanel.js';
 import {
   apiFetch,
   getServerCliControl,
+  resolveExplicitTargetAccountScope,
   updateMyServerPrivateDevicePolicy,
   updateServerCliControl,
+  updateServerRemark,
   type SharedEntrySummary,
 } from '../api.js';
 
@@ -22,6 +24,7 @@ interface Props {
   servers?: ServerInfo[];
   onSelectServer: (serverId: string, serverName: string) => void;
   onDeleteServer?: (server: ServerInfo) => void;
+  onUpdateServerRemark?: (server: ServerInfo, remark: string | null) => Promise<void> | void;
   onLogout: () => void;
   onOpenUsageSummary: () => void;
   onServersLoaded?: (servers: ServerInfo[]) => void;
@@ -38,6 +41,7 @@ interface Props {
 interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   status: string;
   lastHeartbeatAt: number | null;
   daemonVersion?: string | null;
@@ -66,6 +70,7 @@ export function DashboardPage({
   servers: externalServers,
   onSelectServer,
   onDeleteServer,
+  onUpdateServerRemark,
   onLogout,
   onOpenUsageSummary,
   onServersLoaded,
@@ -198,6 +203,21 @@ export function DashboardPage({
         });
     }
   }, [servers]);
+
+  const handleUpdateRemark = async (server: ServerInfo, remark: string | null) => {
+    if (onUpdateServerRemark) {
+      await onUpdateServerRemark(server, remark);
+      return;
+    }
+    const scope = resolveExplicitTargetAccountScope(
+      server.accountUserId,
+      Boolean(server.accountBadge),
+    );
+    const saved = await updateServerRemark(server.id, remark, scope ?? undefined);
+    setServers((prev) => prev.map((srv) => (
+      srv.id === server.id ? { ...srv, remark: saved } : srv
+    )));
+  };
 
   const handleUpdateCliControl = async (serverId: string, enabled: boolean, teamIds?: string[]) => {
     setCliControlStateByServer((prev) => ({
@@ -387,6 +407,7 @@ export function DashboardPage({
                     servers={servers}
                     onSelectServer={onSelectServer}
                     onDeleteServer={onDeleteServer}
+                    onUpdateRemark={handleUpdateRemark}
                     cliControlStateByServer={cliControlStateByServer}
                     onUpdateCliControl={handleUpdateCliControl}
                   />

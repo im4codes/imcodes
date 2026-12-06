@@ -1,6 +1,12 @@
+import { useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { isServerOnline } from '../server-selection.js';
 import type { CliControlRuntimeStatus, CliControlTeamOption } from '../api.js';
+import {
+  countRemarkCodepoints,
+  normalizeServerRemarkInput,
+  SERVER_REMARK_MAX_CHARS,
+} from '@shared/server-remark.js';
 
 export interface ServerCliControlViewState {
   availableTeams?: CliControlTeamOption[];
@@ -15,6 +21,7 @@ export interface ServerCliControlViewState {
 interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   status: string;
   lastHeartbeatAt: number | null;
   daemonVersion?: string | null;
@@ -33,6 +40,7 @@ interface Props {
   servers: ServerInfo[];
   onSelectServer: (serverId: string, serverName: string) => void;
   onDeleteServer?: (server: ServerInfo) => void;
+  onUpdateRemark?: (server: ServerInfo, remark: string | null) => Promise<void> | void;
   cliControlStateByServer?: Record<string, ServerCliControlViewState | undefined>;
   onUpdateCliControl?: (serverId: string, enabled: boolean, teamIds?: string[]) => Promise<void> | void;
 }
@@ -45,10 +53,16 @@ export function ServerList({
   servers,
   onSelectServer,
   onDeleteServer,
+  onUpdateRemark,
   cliControlStateByServer,
   onUpdateCliControl,
 }: Props) {
   const { t } = useTranslation();
+  const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
+  const [remarkDraft, setRemarkDraft] = useState('');
+  const [remarkError, setRemarkError] = useState<string | null>(null);
+  const [savingRemarkId, setSavingRemarkId] = useState<string | null>(null);
+
   if (servers.length === 0) {
     return (
       <div class="dashboard-empty">
@@ -56,6 +70,37 @@ export function ServerList({
       </div>
     );
   }
+
+  const startEditRemark = (server: ServerInfo) => {
+    setEditingRemarkId(server.id);
+    setRemarkDraft(server.remark ?? '');
+    setRemarkError(null);
+  };
+
+  const cancelEditRemark = () => {
+    setEditingRemarkId(null);
+    setRemarkDraft('');
+    setRemarkError(null);
+  };
+
+  const submitRemark = async (server: ServerInfo, overrideValue?: string | null) => {
+    if (!onUpdateRemark || savingRemarkId === server.id) return;
+    const normalized = normalizeServerRemarkInput(overrideValue !== undefined ? overrideValue : remarkDraft);
+    if (!normalized.ok) {
+      setRemarkError(t('server.remark_invalid'));
+      return;
+    }
+    setSavingRemarkId(server.id);
+    setRemarkError(null);
+    try {
+      await onUpdateRemark(server, normalized.remark);
+      cancelEditRemark();
+    } catch {
+      setRemarkError(t('server.remark_failed'));
+    } finally {
+      setSavingRemarkId(null);
+    }
+  };
 
   return (
     <section class="dashboard-card">
@@ -101,6 +146,79 @@ export function ServerList({
                   {online ? `● ${t('server.online')}` : `○ ${t('server.offline')}`}
                 </span>
               </div>
+              {editingRemarkId === s.id ? (
+                <div class="dashboard-server-remark-editor">
+                  <div class="dashboard-server-remark-form">
+                    <input
+                      class="dashboard-server-remark-input"
+                      value={remarkDraft}
+                      aria-label={t('server.remark_label')}
+                      placeholder={t('server.remark_placeholder')}
+                      disabled={savingRemarkId === s.id}
+                      onInput={(e) => {
+                        setRemarkDraft((e.target as HTMLInputElement).value);
+                        setRemarkError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); void submitRemark(s); }
+                        if (e.key === 'Escape') cancelEditRemark();
+                      }}
+                    />
+                    <span class="dashboard-server-remark-count">
+                      {countRemarkCodepoints(remarkDraft.trim())}/{SERVER_REMARK_MAX_CHARS}
+                    </span>
+                    <button
+                      type="button"
+                      class="dashboard-server-remark-action"
+                      data-testid={`save-server-remark-${s.id}`}
+                      disabled={savingRemarkId === s.id}
+                      title={t('common.save')}
+                      onClick={() => { void submitRemark(s); }}
+                    >✓</button>
+                    {(s.remark || remarkDraft) && (
+                      <button
+                        type="button"
+                        class="dashboard-server-remark-action"
+                        data-testid={`clear-server-remark-${s.id}`}
+                        disabled={savingRemarkId === s.id}
+                        title={t('server.remark_clear')}
+                        onClick={() => { void submitRemark(s, null); }}
+                      >⌫</button>
+                    )}
+                    <button
+                      type="button"
+                      class="dashboard-server-remark-action"
+                      disabled={savingRemarkId === s.id}
+                      title={t('common.cancel')}
+                      onClick={cancelEditRemark}
+                    >×</button>
+                  </div>
+                  {remarkError && <div class="dashboard-server-remark-error" role="alert">{remarkError}</div>}
+                </div>
+              ) : (s.remark || (isOwner && onUpdateRemark)) && (
+                <div class="dashboard-server-remark-row">
+                  {s.remark && (
+                    <span
+                      class="dashboard-server-remark server-remark-subtitle"
+                      data-testid={`server-remark-${s.id}`}
+                      title={s.remark}
+                    >
+                      {s.remark}
+                    </span>
+                  )}
+                  {isOwner && onUpdateRemark && (
+                    <button
+                      type="button"
+                      class="dashboard-server-remark-edit"
+                      data-testid={`edit-server-remark-${s.id}`}
+                      title={s.remark ? t('server.edit_remark') : t('server.add_remark')}
+                      onClick={() => startEditRemark(s)}
+                    >
+                      ✎ {s.remark ? t('server.edit_remark') : t('server.add_remark')}
+                    </button>
+                  )}
+                </div>
+              )}
               <div class="dashboard-server-date">
                 {t('server.added_on', { date: new Date(s.createdAt).toLocaleDateString() })}
               </div>

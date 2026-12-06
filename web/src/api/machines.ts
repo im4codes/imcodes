@@ -14,6 +14,7 @@ import {
   type FileDirectoryEntry,
   type FileDirectoryListQuery,
 } from '@shared/transport/file-transfer.js';
+import { sanitizeServerRemarkForRead } from '@shared/server-remark.js';
 import {
   compareControlledNodeArtifactPairs,
   CONTROLLED_NODE_MINT_ERRORS,
@@ -92,6 +93,7 @@ export interface MachineListItem {
   remoteDesktopHostId?: string;
   refName: string;
   displayName: string;
+  remark?: string | null;
   os?: string;
   online: boolean;
   lastSeenMs?: number;
@@ -400,6 +402,7 @@ function normalizeMachine(raw: unknown): MachineListItem | null {
   const refName = typeof raw.refName === 'string' ? raw.refName : '';
   if (!serverId || !nodeId) return null;
   const capabilities = validateControlledNodeCapabilities(raw.capabilities);
+  const remark = sanitizeServerRemarkForRead(raw.remark);
   return {
     serverId,
     nodeId,
@@ -408,6 +411,7 @@ function normalizeMachine(raw: unknown): MachineListItem | null {
       : {}),
     refName,
     displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : nodeId,
+    ...(remark ? { remark } : {}),
     ...(typeof raw.os === 'string' && raw.os ? { os: raw.os } : {}),
     online: raw.online === true,
     ...(typeof raw.lastSeenMs === 'number' && Number.isFinite(raw.lastSeenMs) && raw.lastSeenMs >= 0
@@ -619,6 +623,23 @@ export async function renameMachine(
     body: JSON.stringify({ displayName }),
     ...machineAccountScope(options),
   });
+}
+
+export async function updateMachineRemark(
+  serverId: string,
+  remark: string | null,
+  options?: MachineAccountScopeOptions,
+): Promise<string | null> {
+  const res = await apiFetch<{ ok?: boolean; remark?: string | null }>(
+    `${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remark`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ remark }),
+      ...machineAccountScope(options),
+    },
+  );
+  return sanitizeServerRemarkForRead(res?.remark);
 }
 
 /** Revoke a controlled machine (owner kill-switch): drops it and terminates its connection. */

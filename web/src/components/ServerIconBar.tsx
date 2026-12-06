@@ -12,6 +12,7 @@ import { buildServerIconLabels } from '@shared/server-icon-label.js';
 interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   status: string;
   lastHeartbeatAt: number | null;
   daemonVersion?: string | null;
@@ -83,12 +84,14 @@ export function ServerIconBar({
     const sharedState = sharedServerStates?.get(server.id) ?? null;
     const isPinned = !foldedServerIds?.has(server.id) && pinnedServerIds?.has(server.id);
     const isSharedIn = Boolean(server.isSharedIn);
+    const remark = server.remark?.trim() || null;
+    const accessibleName = remark ? `${server.name} — ${remark}` : server.name;
     return (
       <button
         key={server.id}
         class={`server-icon server-icon-server${isActive ? ' server-icon-active' : ''}${server.id === returnHintServerId ? ' server-icon-return-hint' : ''}${isSharedIn ? ' server-icon-shared-in' : ''}`}
-        title={server.name}
-        aria-label={server.name}
+        title={accessibleName}
+        aria-label={accessibleName}
         aria-pressed={isActive}
         onClick={() => {
           if (isSharedIn) {
@@ -121,7 +124,7 @@ export function ServerIconBar({
             border: 0,
           }}
         >
-          {server.name}
+          {accessibleName}
         </span>
         {isPinned && (
           <span

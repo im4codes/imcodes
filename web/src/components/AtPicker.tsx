@@ -647,9 +647,22 @@ export function AtPicker({
                 }}
                 title={m.online ? undefined : t('machine.offline')}
               />
-              <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{m.displayName}</span>
-              <span style={dimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
-              {!m.online && <span style={dimStyle}>{t('machine.offline_hint')}</span>}
+              <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
+                  <span style={dimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
+                  {!m.online && <span style={dimStyle}>{t('machine.offline_hint')}</span>}
+                </span>
+                {m.remark && (
+                  <span
+                    class="server-remark-subtitle"
+                    title={m.remark}
+                    style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                  >
+                    {m.remark}
+                  </span>
+                )}
+              </span>
             </div>
           );
         })}

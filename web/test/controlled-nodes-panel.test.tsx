@@ -73,6 +73,7 @@ vi.mock('../src/hooks/useMachines.js', () => ({
 const setMachineExecEnabled = vi.fn(async () => {});
 const revokeMachine = vi.fn(async () => {});
 const renameMachine = vi.fn(async () => {});
+const updateMachineRemark = vi.fn(async () => null);
 const installMachineRemoteDesktopWorker = vi.fn(async () => {});
 const getMachineUpgradeStatus = vi.fn(async () => ({
   currentVersion: '2026.4.904-dev.876',
@@ -101,6 +102,7 @@ vi.mock('../src/api/machines.js', async (importOriginal) => {
     setMachineExecEnabled: (...a: unknown[]) => setMachineExecEnabled(...a),
     revokeMachine: (...a: unknown[]) => revokeMachine(...a),
     renameMachine: (...a: unknown[]) => renameMachine(...a),
+    updateMachineRemark: (...a: unknown[]) => updateMachineRemark(...a),
     installMachineRemoteDesktopWorker: (...a: unknown[]) => installMachineRemoteDesktopWorker(...a),
     getMachineUpgradeStatus: (...a: unknown[]) => getMachineUpgradeStatus(...a),
     requestMachineUpgrade: (...a: unknown[]) => requestMachineUpgrade(...a),
@@ -3930,5 +3932,80 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     } finally {
       removeClipboardStub();
     }
+  });
+
+  it('displays single-line remark subtitle, filters by remark, enforces 20-codepoint limit, and clears remark', async () => {
+    machines = [
+      {
+        serverId: 'srv-remark-1',
+        nodeId: '9535523706',
+        displayName: 'Alpha Node',
+        remark: '东京GPU主节点',
+        os: 'linux',
+        arch: 'x64',
+        online: true,
+        execEnabled: true,
+        accessRole: 'owner',
+        capabilities: [],
+        createdAt: 1,
+        lastSeenAt: 1,
+      },
+      {
+        serverId: 'srv-remark-2',
+        nodeId: '9535523707',
+        displayName: 'Beta Node',
+        os: 'mac',
+        arch: 'arm64',
+        online: true,
+        execEnabled: true,
+        accessRole: 'owner',
+        capabilities: [],
+        createdAt: 1,
+        lastSeenAt: 1,
+      },
+    ];
+
+    updateMachineRemark.mockClear();
+    const { container, unmount } = render(<ControlledNodesPanel />);
+
+    const subtitle = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-remark-srv-remark-1"]') as HTMLElement | null;
+      if (!el) throw new Error('remark subtitle not found');
+      return el;
+    });
+    expect(subtitle.textContent).toBe('东京GPU主节点');
+    expect(subtitle.getAttribute('title')).toBe('东京GPU主节点');
+    expect(subtitle.classList.contains('server-remark-subtitle')).toBe(true);
+
+    // Search filters by remark substring.
+    const searchInput = container.querySelector('.controlled-nodes-search-input') as HTMLInputElement;
+    fireEvent.input(searchInput, { target: { value: '东京GPU' } });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="controlled-node-remark-srv-remark-1"]')).not.toBeNull();
+      expect(container.textContent).not.toContain('Beta Node');
+    });
+    fireEvent.input(searchInput, { target: { value: '' } });
+
+    // Edit remark via overflow menu: reject 21 chars, accept 20 CJK chars, clear to null.
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    const editBtn = container.querySelector('[data-testid="controlled-node-edit-remark-srv-remark-1"]') as HTMLButtonElement;
+    fireEvent.click(editBtn);
+    const remarkInput = container.querySelector('.controlled-nodes-remark-input') as HTMLInputElement;
+    fireEvent.input(remarkInput, { target: { value: '一二三四五六七八九十一二三四五六七八九十一' } });
+    fireEvent.click(container.querySelector('.controlled-nodes-remark-editor .controlled-nodes-rename-save')!);
+    expect(container.querySelector('.controlled-nodes-remark-error')?.textContent).toBe('controlled_nodes.remark_invalid');
+    expect(updateMachineRemark).not.toHaveBeenCalled();
+
+    const cjk20 = '一二三四五六七八九十一二三四五六七八九十';
+    fireEvent.input(remarkInput, { target: { value: cjk20 } });
+    fireEvent.click(container.querySelector('.controlled-nodes-remark-editor .controlled-nodes-rename-save')!);
+    await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('srv-remark-1', cjk20));
+
+    // Reopen editor and clear via clear button.
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-edit-remark-srv-remark-1"]') as HTMLButtonElement);
+    fireEvent.click(container.querySelector('.controlled-nodes-remark-clear') as HTMLButtonElement);
+    await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('srv-remark-1', null));
+    unmount();
   });
 });

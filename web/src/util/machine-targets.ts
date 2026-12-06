@@ -32,6 +32,7 @@ function matchesPinnedQuery(entry: PinnedMachineEntry, needle: string): boolean 
   const haystacks = [
     entry.nodeId ?? '',
     entry.displayName,
+    entry.machine?.remark ?? '',
     entry.agentServerName ?? '',
     entry.kind === 'this_computer' ? 'this computer local pc 这台电脑' : '',
     entry.kind === 'agent_node' ? 'agent node host 节点 本机' : '',

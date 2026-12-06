@@ -224,6 +224,11 @@ function MachineMenuBody({
                   />
                   <span class="controlled-node-quick-identity">
                     <strong>{machine.displayName}</strong>
+                    {machine.remark && (
+                      <span class="controlled-node-quick-remark server-remark-subtitle" title={machine.remark}>
+                        {machine.remark}
+                      </span>
+                    )}
                     <code>{machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   </span>
                 </button>

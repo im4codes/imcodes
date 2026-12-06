@@ -117,6 +117,7 @@ export interface SessionInfo {
 export interface ServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
   online: boolean;
   lastSeen?: number;
   accountUserId?: string;

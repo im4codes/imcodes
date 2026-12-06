@@ -12944,6 +12944,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                                   />
                                 )}
                               </span>
+                              {entry.machine?.remark && (
+                                <span class="target-machine-row-remark server-remark-subtitle" title={entry.machine.remark}>
+                                  {entry.machine.remark}
+                                </span>
+                              )}
                               {subLabel && <span class="target-machine-row-sub">{subLabel}</span>}
                               {!isMerged && entry.needsInstall && (
                                 <span class="target-machine-install-cta">
@@ -13037,6 +13042,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                                 />
                                 <span>{m.displayName}</span>
                               </span>
+                              {m.remark && (
+                                <span class="target-machine-row-remark server-remark-subtitle" title={m.remark}>
+                                  {m.remark}
+                                </span>
+                              )}
                               <span class="target-machine-row-sub">
                                 {m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}{!m.online ? ` · ${t('machine.offline')}` : ''}
                               </span>
@@ -14883,21 +14893,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             }}
                           />
                         )}
-                        <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{label}</span>
-                        <span style={aliasPickerDimStyle}>
-                          {entry.boundToDifferentServer
-                            ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
-                            : entry.unsupportedPlatform
-                              ? t('target_machine.unsupported_platform')
-                              : entry.nodeId
-                                ? `${entry.displayName ? `${entry.displayName} · ` : ''}${entry.nodeId}`
-                                : entry.needsInstall && !isMerged
-                                  ? (localNodeStatus?.installing
-                                    ? t('target_machine.enabling')
-                                    : pendingLocalNodeActivation
-                                      ? t('target_machine.waiting_online')
-                                      : t('target_machine.enable_this_computer'))
-                                  : (entry.agentServerName ? `${entry.agentServerName}` : t('target_machine.pure_daemon_hint'))}
+                        <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+                            <span style={aliasPickerDimStyle}>
+                              {entry.boundToDifferentServer
+                                ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
+                                : entry.unsupportedPlatform
+                                  ? t('target_machine.unsupported_platform')
+                                  : entry.nodeId
+                                    ? `${entry.displayName ? `${entry.displayName} · ` : ''}${entry.nodeId}`
+                                    : entry.needsInstall && !isMerged
+                                      ? (localNodeStatus?.installing
+                                        ? t('target_machine.enabling')
+                                        : pendingLocalNodeActivation
+                                          ? t('target_machine.waiting_online')
+                                          : t('target_machine.enable_this_computer'))
+                                      : (entry.agentServerName ? `${entry.agentServerName}` : t('target_machine.pure_daemon_hint'))}
+                            </span>
+                          </span>
+                          {entry.machine?.remark && (
+                            <span
+                              class="server-remark-subtitle"
+                              title={entry.machine.remark}
+                              style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                            >
+                              {entry.machine.remark}
+                            </span>
+                          )}
                         </span>
                         {isMerged && entry.needsInstall && (
                           <button
@@ -14989,9 +15012,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       }}
                       title={m.online ? undefined : t('machine.offline')}
                     />
-                    <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{m.displayName}</span>
-                    <span style={aliasPickerDimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
-                    {!m.online && <span style={aliasPickerDimStyle}>{t('machine.offline_hint')}</span>}
+                    <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
+                        <span style={aliasPickerDimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
+                        {!m.online && <span style={aliasPickerDimStyle}>{t('machine.offline_hint')}</span>}
+                      </span>
+                      {m.remark && (
+                        <span
+                          class="server-remark-subtitle"
+                          title={m.remark}
+                          style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                        >
+                          {m.remark}
+                        </span>
+                      )}
+                    </span>
                   </div>
                 );
               })}

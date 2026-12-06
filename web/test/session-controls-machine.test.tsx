@@ -1327,4 +1327,62 @@ describe('Target Machine button & pinned entries', () => {
       outsideBlank.remove();
     }
   });
+
+  it('displays single-line remark subtitles and filters inline ^ picker by remark', async () => {
+    activeMachines = [
+      {
+        serverId: 'srv-rem-a',
+        nodeId: '1000000101',
+        refName: 'build-a',
+        displayName: 'Build Alpha',
+        remark: '北京测试GPU机器',
+        os: 'linux',
+        online: true,
+        execEnabled: true,
+      },
+      {
+        serverId: 'srv-rem-b',
+        nodeId: '1000000102',
+        refName: 'win-b',
+        displayName: 'Win Beta',
+        remark: 'Windows桌面环境',
+        os: 'windows',
+        online: true,
+        execEnabled: true,
+      },
+    ];
+    const { container, editor } = renderControls({ serverId: 'srv-host-1' });
+
+    // Target Machine dropdown shows single-line remark subtitle with title.
+    const targetBtn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+    const menu = await openTargetMachineMenu(targetBtn);
+    const remarkSub = menu.querySelector('.target-machine-row-remark') as HTMLElement | null;
+    expect(remarkSub).not.toBeNull();
+    expect(remarkSub!.textContent).toBe('北京测试GPU机器');
+    expect(remarkSub!.getAttribute('title')).toBe('北京测试GPU机器');
+    expect(remarkSub!.classList.contains('server-remark-subtitle')).toBe(true);
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // Inline ^ picker filters by remark and still inserts unchanged ^^() marker.
+    editor.focus();
+    typeInto(editor, 'run on ^北京测试');
+
+    await waitFor(() => {
+      const picker = container.querySelector('.controls-machine-picker') as HTMLElement | null;
+      expect(picker).not.toBeNull();
+      const rows = picker!.querySelectorAll('[data-machine-node-id]');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.getAttribute('data-machine-node-id')).toBe('1000000101');
+      const inlineRemark = rows[0]!.querySelector('.server-remark-subtitle') as HTMLElement | null;
+      expect(inlineRemark?.textContent).toBe('北京测试GPU机器');
+      expect(inlineRemark?.style.whiteSpace).toBe('nowrap');
+      expect(inlineRemark?.style.textOverflow).toBe('ellipsis');
+      expect(inlineRemark?.style.overflow).toBe('hidden');
+    });
+
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    await waitFor(() => {
+      expect(editor.textContent).toContain('^^(1000000101)-(Build Alpha)');
+    });
+  });
 });

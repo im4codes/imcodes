@@ -3211,7 +3211,9 @@ export function QuickInputPanel({
                 type="button"
                 class={`qp-machine-item${machine.online ? '' : ' is-offline'}`}
                 disabled={!onInsertMachine || !machine.nodeId}
-                title={machine.online ? machine.displayName : t('machine.offline_hint')}
+                title={machine.online
+                  ? (machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName)
+                  : t('machine.offline_hint')}
                 onClick={() => {
                   if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName);
                   onClose();
@@ -3219,6 +3221,11 @@ export function QuickInputPanel({
               >
                 <span class="qp-machine-item-main">
                   <strong>{machine.displayName}</strong>
+                  {machine.remark && (
+                    <span class="qp-machine-remark server-remark-subtitle" title={machine.remark}>
+                      {machine.remark}
+                    </span>
+                  )}
                   <code>^^({machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE})</code>
                 </span>
                 <span class={`qp-machine-status ${machine.online ? 'is-online' : 'is-offline'}`}>
@@ -3237,12 +3244,16 @@ export function QuickInputPanel({
             {!verificationLoading && !verificationError && enabledVerificationMachines.length === 0 && (
               <div class="qp-history-empty">{t('quick_input.verification_empty')}</div>
             )}
-            {!verificationLoading && enabledVerificationMachines.map((machine) => (
+            {!verificationLoading && enabledVerificationMachines.map((machine) => {
+              const linkedMachine = machine.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE
+                ? machines.find((m) => m.nodeId === machine.target)
+                : undefined;
+              return (
               <button
                 key={machine.id}
                 type="button"
                 class="qp-machine-item"
-                title={machine.target}
+                title={linkedMachine?.remark ? `${machine.target} — ${linkedMachine.remark}` : machine.target}
                 disabled={!onInsertVerificationMachine}
                 onClick={() => {
                   if (!onInsertVerificationMachine) return;
@@ -3252,13 +3263,19 @@ export function QuickInputPanel({
               >
                 <span class="qp-machine-item-main">
                   <strong>{machine.alias}</strong>
+                  {linkedMachine?.remark && (
+                    <span class="qp-machine-remark server-remark-subtitle" title={linkedMachine.remark}>
+                      {linkedMachine.remark}
+                    </span>
+                  )}
                   <code>{machine.target}</code>
                 </span>
                 <span class={`qp-machine-status is-${machine.lastVerificationStatus}`}>
                   {t(`controlled_nodes.verification.status_${machine.lastVerificationStatus}`)}
                 </span>
               </button>
-            ))}
+              );
+            })}
             <button
               type="button"
               class="qp-toolbar-btn"
@@ -3334,6 +3351,7 @@ export function QuickInputPanel({
                     <button
                       type="button"
                       key={`node:${machine.nodeId}`}
+                      title={machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName}
                       disabled={verificationBusyTarget !== null}
                       onClick={() => { void authorizeVerificationTarget({
                         alias: machine.displayName,
@@ -3341,8 +3359,17 @@ export function QuickInputPanel({
                         target: machine.nodeId!,
                       }); }}
                     >
-                      🖥 {t('quick_input.verification_authorize_node', { name: machine.displayName })}
-                      {verificationBusyTarget === busyKey ? '…' : ''}
+                      <span class="qp-machine-item-main">
+                        <span>
+                          🖥 {t('quick_input.verification_authorize_node', { name: machine.displayName })}
+                          {verificationBusyTarget === busyKey ? '…' : ''}
+                        </span>
+                        {machine.remark && (
+                          <span class="qp-machine-remark server-remark-subtitle" title={machine.remark}>
+                            {machine.remark}
+                          </span>
+                        )}
+                      </span>
                     </button>
                   );
                 })}

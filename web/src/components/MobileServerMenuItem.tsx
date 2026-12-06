@@ -30,7 +30,7 @@ function shortenName(name: string, fits: (candidate: string) => boolean): string
 }
 
 interface MobileServerMenuItemProps {
-  server: Pick<UnifiedServerItem, 'id' | 'name' | 'isSharedIn'>;
+  server: Pick<UnifiedServerItem, 'id' | 'name' | 'remark' | 'isSharedIn'>;
   presence: SharedPresenceState;
   active?: boolean;
   pinned?: boolean;
@@ -45,7 +45,8 @@ export function MobileServerMenuItem({
   server, presence, active, pinned, returnHint, pushEnabled, sharedOut, onClick, onContextMenu,
 }: MobileServerMenuItemProps) {
   const { t } = useTranslation();
-  const { id, name, isSharedIn } = server;
+  const { id, name, remark: rawRemark, isSharedIn } = server;
+  const remark = rawRemark?.trim() || null;
   const labelRef = useRef<HTMLSpanElement>(null);
   const [fitted, setFitted] = useState({ name, text: name, compact: false });
 
@@ -86,16 +87,17 @@ export function MobileServerMenuItem({
       : t('server.status_unknown', { defaultValue: 'Status unknown' });
   const presenceSymbol = presence === 'online' ? '●' : presence === 'offline' ? '○' : '◌';
   const current = fitted.name === name ? fitted : { text: name, compact: false };
+  const accessibleName = remark ? `${name} — ${remark}` : name;
 
   return (
     <button
       type="button"
-      class={`mobile-server-menu-item mobile-server-menu-server${active ? ' active' : ''}${pinned ? ' pinned' : ''}${returnHint ? ' server-return-hint' : ''}`}
+      class={`mobile-server-menu-item mobile-server-menu-server${remark ? ' has-remark' : ''}${active ? ' active' : ''}${pinned ? ' pinned' : ''}${returnHint ? ' server-return-hint' : ''}`}
       data-server-id={id}
       data-shared-in={String(isSharedIn)}
-      aria-label={name}
+      aria-label={accessibleName}
       aria-current={active ? 'true' : undefined}
-      title={name}
+      title={accessibleName}
       onClick={onClick}
       onContextMenu={onContextMenu}
     >
@@ -105,8 +107,15 @@ export function MobileServerMenuItem({
         </span>
         {!isSharedIn && <PushStatusBadge enabled={pushEnabled} variant="inline" />}
       </span>
-      <span class="mobile-server-menu-name" ref={labelRef} style={current.compact ? { fontSize: COMPACT_FONT_SIZE } : undefined}>
-        {current.text}
+      <span class="mobile-server-menu-text">
+        <span class="mobile-server-menu-name" ref={labelRef} style={current.compact ? { fontSize: COMPACT_FONT_SIZE } : undefined}>
+          {current.text}
+        </span>
+        {remark && (
+          <span class="mobile-server-menu-remark server-remark-subtitle" title={remark}>
+            {remark}
+          </span>
+        )}
       </span>
       {(isSharedIn || sharedOut) && (
         <span class="mobile-server-menu-badges mobile-server-menu-badges-right">

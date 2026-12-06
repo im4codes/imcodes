@@ -6,6 +6,7 @@ export { SERVER_PRESENCE_STALENESS_MS };
 export interface SelectableServerInfo {
   id: string;
   name: string;
+  remark?: string | null;
 }
 
 export interface OnlineServerInfo extends SelectableServerInfo {

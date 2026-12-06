@@ -11,6 +11,7 @@ import {
   getFullServersByUserId,
   updateServerHeartbeat,
   updateServerName,
+  updateServerRemark,
   deleteServer,
   getPlatformBotOwnerId,
   upsertChannelBinding,
@@ -58,6 +59,7 @@ import {
 } from '../ws/daemon-pod-rebalance.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { normalizeServerRemarkInput, sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
 import { checkControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
 import { sha256Hex, randomHex } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
@@ -872,9 +874,11 @@ serverRoutes.get('/', requireAuth(), async (c) => {
       }
     }
     const isOwner = s.user_id === userId;
+    const remark = sanitizeServerRemarkForRead(s.remark);
     return {
       id: s.id,
       name: s.name,
+      ...(remark ? { remark } : {}),
       status: s.status,
       lastHeartbeatAt,
       daemonVersion: s.daemon_version,
@@ -1133,6 +1137,37 @@ serverRoutes.patch('/:id/name', requireAuth(), async (c) => {
   if (!updated) return c.json({ error: 'not_found' }, 404);
   WsBridge.find(serverId)?.setServerName(trimmedName);
   return c.json({ ok: true });
+});
+
+// PATCH /api/server/:id/remark — set or clear an optional short remark (owner-only, max 20 codepoints)
+serverRoutes.patch('/:id/remark', requireAuth(), async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id') ?? '';
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !('remark' in body)) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+  const normalized = normalizeServerRemarkInput((body as { remark?: unknown }).remark);
+  if (!normalized.ok) {
+    return c.json({ error: normalized.error }, 400);
+  }
+
+  const server = await getServerById(c.env.DB, serverId);
+  const role = await resolveServerRole(c.env.DB, serverId, userId);
+  if (!server || server.user_id !== userId || role !== 'owner') {
+    return c.json({ error: 'not_found' }, 404);
+  }
+  const updated = await updateServerRemark(c.env.DB, serverId, userId, normalized.remark);
+  if (!updated) return c.json({ error: 'not_found' }, 404);
+  const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
+  logAudit({
+    userId,
+    serverId,
+    action: 'server.remark.update',
+    details: { serverId, from: server.remark ?? null, to: normalized.remark },
+    ip,
+  }, c.env.DB).catch(() => {});
+  return c.json({ ok: true, remark: normalized.remark });
 });
 
 // DELETE /api/server/:id — delete a server (user must own it); notifies daemon to self-destruct after DB authorization

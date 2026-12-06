@@ -13,6 +13,7 @@ import {
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
+import { sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import {
   authorizeTabShareGrantInTx,
@@ -119,6 +120,7 @@ async function recipientShareEntry(
   blockMyPrivateDevices = false,
 ) {
   let serverName: string | null = null;
+  let serverRemark: string | null = null;
   let targetLabel: string | null = null;
   let serverStatus: string | null = null;
   let lastHeartbeatAt: number | null = null;
@@ -127,8 +129,8 @@ async function recipientShareEntry(
   let parentSessionName: string | null = null;
   let targetAvailable = false;
   if (share.target.kind === 'server') {
-    const row = await db.queryOne<{ name: string; node_role: string | null; status: string | null; last_heartbeat_at: number | null }>(
-      'SELECT name, node_role, status, last_heartbeat_at FROM servers WHERE id = $1',
+    const row = await db.queryOne<{ name: string; remark: string | null; node_role: string | null; status: string | null; last_heartbeat_at: number | null }>(
+      'SELECT name, remark, node_role, status, last_heartbeat_at FROM servers WHERE id = $1',
       [share.serverId],
     );
     // A controlled server uses the same FK-backed grant store, but is consumed
@@ -136,6 +138,7 @@ async function recipientShareEntry(
     if (row?.node_role === NODE_ROLE.CONTROLLED) return null;
     targetAvailable = Boolean(row);
     serverName = row?.name ?? null;
+    serverRemark = sanitizeServerRemarkForRead(row?.remark);
     targetLabel = row?.name ?? null;
     serverStatus = row?.status ?? null;
     lastHeartbeatAt = row?.last_heartbeat_at ?? null;
@@ -190,6 +193,7 @@ async function recipientShareEntry(
     id: share.id,
     serverId: share.serverId,
     serverName: serverName ?? share.serverId,
+    ...(serverRemark ? { serverRemark } : {}),
     target: share.target,
     targetRef: shareTargetRef(share.target),
     targetSessionName: shareTargetSessionName(share.target),
@@ -309,8 +313,8 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
     ? { kind: 'server', serverId: target.serverId }
     : target;
 
-  const server = await c.env.DB.queryOne<{ id: string; name: string; status: string | null; last_heartbeat_at: number | null }>(
-    'SELECT id, name, status, last_heartbeat_at FROM servers WHERE id = $1',
+  const server = await c.env.DB.queryOne<{ id: string; name: string; remark: string | null; status: string | null; last_heartbeat_at: number | null }>(
+    'SELECT id, name, remark, status, last_heartbeat_at FROM servers WHERE id = $1',
     [target.serverId],
   );
   if (!server) return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
@@ -397,10 +401,12 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
     });
   })();
 
+  const openedRemark = sanitizeServerRemarkForRead(server.remark);
   return c.json({
     server: {
       id: server.id,
       name: server.name,
+      ...(openedRemark ? { remark: openedRemark } : {}),
       status: server.status,
       lastHeartbeatAt: server.last_heartbeat_at,
     },
