@@ -1027,7 +1027,7 @@ export const CAPABILITY_MCP_TOOL_CONTRACTS: Readonly<Record<CapabilityMcpToolNam
       source: objectSchema('Source descriptor (compose mcp_config for MCP; no raw secrets).', {
         kind: { type: 'string', enum: Object.values(CAPABILITY_SOURCE_KIND), description: 'mcp_config for composed MCP definition; url for HTTP endpoint or Skill.' },
         value: stringSchema(`Streamable HTTP endpoint or Skill locator (<= ${CAPABILITY_LIMITS.SOURCE_CHARS} chars).`, { maxLength: CAPABILITY_LIMITS.SOURCE_CHARS }),
-        repositorySubdir: stringSchema('Repo-relative Skill dir.', { maxLength: CAPABILITY_LIMITS.PATH_BYTES }),
+        repositorySubdir: stringSchema('Repo-relative Skill dir (traversal and absolute paths forbidden).', { maxLength: CAPABILITY_LIMITS.PATH_BYTES }),
         inlineFiles: { type: 'object', description: `Skill file map including SKILL.md (<= ${CAPABILITY_LIMITS.INLINE_PACKAGE_BYTES} bytes).`, additionalProperties: stringSchema('UTF-8 content.') },
         mcpConfig: {
           type: 'object',
@@ -1053,7 +1053,7 @@ export const CAPABILITY_MCP_TOOL_CONTRACTS: Readonly<Record<CapabilityMcpToolNam
       providers: providerSchema,
       machines: machineSchema,
       idempotencyKey: stringSchema('Retry key (auto-generated for MCP if omitted).', { maxLength: 128 }),
-      userIntent: stringSchema('User instruction provenance.', { maxLength: CAPABILITY_LIMITS.USER_INTENT_BYTES }),
+      userIntent: stringSchema('Original user instruction for provenance; never treated as confirmation.', { maxLength: CAPABILITY_LIMITS.USER_INTENT_BYTES }),
     }, ['kind', 'source']),
   },
   [CAPABILITY_MCP_TOOL.STATUS]: {
@@ -1067,18 +1067,18 @@ export const CAPABILITY_MCP_TOOL_CONTRACTS: Readonly<Record<CapabilityMcpToolNam
   },
   [CAPABILITY_MCP_TOOL.MANAGE]: {
     name: CAPABILITY_MCP_TOOL.MANAGE,
-    description: 'Manage MCP services (enable, disable, rollback, uninstall, restore, cancel_operation; Skills use npx skills update/remove).',
+    description: 'Manage MCP services (enable, disable, rollback, uninstall, restore, cancel_operation). Explicit user language authorizes uninstall; ambiguous targets return choices; uninstall is recoverable and retains credentials (Skills use npx skills update/remove).',
     inputSchema: objectSchema('Management request.', {
       action: { type: 'string', enum: CAPABILITY_AVAILABLE_MANAGEMENT_ACTIONS, description: 'Management action.' },
       capabilityId: stringSchema('Capability id.'),
       bindingId: stringSchema('Binding id (omit only if unambiguous).'),
       operationId: stringSchema('Required for cancel_operation.'),
-      name: stringSchema('Fallback display name.', { maxLength: CAPABILITY_LIMITS.DISPLAY_NAME_CHARS }),
+      name: stringSchema('Fallback display name (ambiguous matches return choices).', { maxLength: CAPABILITY_LIMITS.DISPLAY_NAME_CHARS }),
       kind: kindSchema,
       scope: scopeSchema,
       versionId: stringSchema('Rollback version id.'),
       expectedRevision: { type: 'number', description: 'Optimistic revision.', minimum: 1 },
-      userIntent: stringSchema('User instruction (required for uninstall/delete_credentials).', { maxLength: CAPABILITY_LIMITS.USER_INTENT_BYTES }),
+      userIntent: stringSchema('Explicit user instruction; required for uninstall and credential deletion.', { maxLength: CAPABILITY_LIMITS.USER_INTENT_BYTES }),
     }, ['action']),
   },
 };

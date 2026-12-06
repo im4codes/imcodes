@@ -43,10 +43,10 @@ export const voiceHotwordsMcpSchemas: Record<VoiceHotwordsMcpToolName, z.ZodType
   }),
   [VOICE_HOTWORDS_MCP_TOOLS.SET]: z.strictObject({
     scope: z.enum(['project', 'user']),
-    raw: z.string().max(VOICE_HOTWORDS_MAX_RAW_CHARS).optional().describe('Newline-separated terms/aliases.'),
+    raw: z.string().max(VOICE_HOTWORDS_MAX_RAW_CHARS).optional().describe('Newline-separated terms/aliases; empty with replace clears.'),
     entries: z.array(z.string().max(VOICE_HOTWORDS_MAX_TERM_CHARS * 3)).max(VOICE_HOTWORDS_MAX_ENTRIES).optional()
-      .describe('Array of terms/aliases.'),
-    mode: z.enum(['merge', 'replace']).optional().describe('Default merge.'),
+      .describe('Array of terms/aliases; empty with replace clears.'),
+    mode: z.enum(['merge', 'replace']).optional().describe('Default merge; replace overwrites.'),
   }),
 };
 

@@ -6,6 +6,7 @@ import { createMemoryMcpServerFromEnv } from '../../src/daemon/memory-mcp-server
 import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES } from '../../shared/mcp-tool-surface-budget.js';
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared/capability-management.js';
 import { TASK_PAIR_ECONOMY_POOL_SHORT_RULE, TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE } from '../../shared/task-pair.js';
 
 async function liveCatalog(mode?: 'static_full') {
@@ -94,5 +95,51 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
+  });
+
+  it('preserves unique authorization, confirmation, and destructive-action warnings after description compression', () => {
+    const findCatalogTool = (name: string) => catalog.static_full.find((entry) => entry.name === name) as {
+      description?: string;
+      inputSchema?: { properties?: Record<string, { description?: string }> };
+    } | undefined;
+
+    const sessionClose = findCatalogTool(MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE);
+    expect(sessionClose?.description).toMatch(/discards/i);
+    expect(sessionClose?.description).toContain('never unread receipts');
+    expect(sessionClose?.inputSchema?.properties?.force?.description).toMatch(/discard/i);
+    expect(sessionClose?.inputSchema?.properties?.force?.description).toContain('never unread receipts');
+
+    const capInstall = findCatalogTool(CAPABILITY_MCP_TOOL.INSTALL);
+    expect(capInstall?.inputSchema?.properties?.userIntent?.description).toContain('never treated as confirmation');
+    expect(
+      (CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.INSTALL].inputSchema.properties?.userIntent as { description?: string } | undefined)?.description,
+    ).toContain('never treated as confirmation');
+
+    const capManage = findCatalogTool(CAPABILITY_MCP_TOOL.MANAGE);
+    expect(capManage?.description).toMatch(/Explicit user.*uninstall/i);
+    expect(capManage?.description).toMatch(/retains credentials/i);
+    expect(capManage?.inputSchema?.properties?.userIntent?.description).toMatch(/Explicit user instruction/i);
+    expect(
+      (CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].inputSchema.properties?.userIntent as { description?: string } | undefined)?.description,
+    ).toMatch(/Explicit user instruction/i);
+
+    const destroyClone = findCatalogTool(MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE);
+    expect(destroyClone?.description).toContain('target_not_found');
+
+    const vmSet = findCatalogTool(MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_SET);
+    expect(vmSet?.description).toContain('never uploads credentials');
+
+    const vmVerify = findCatalogTool(MEMORY_MCP_TOOL_NAMES.VERIFICATION_MACHINE_VERIFY);
+    expect(vmVerify?.description).toMatch(/not connectivity/i);
+
+    const sendFile = findCatalogTool(MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE);
+    expect(sendFile?.description).toContain('unsafe/credential paths rejected');
+
+    const cronCancelSelf = findCatalogTool(MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF);
+    expect(cronCancelSelf?.inputSchema?.properties?.force?.description).toMatch(/explicit user/i);
+
+    const voiceHotwordsSet = findCatalogTool('voice_hotwords_set');
+    expect(voiceHotwordsSet?.inputSchema?.properties?.raw?.description).toContain('empty with replace clears');
+    expect(voiceHotwordsSet?.inputSchema?.properties?.entries?.description).toContain('empty with replace clears');
   });
 });

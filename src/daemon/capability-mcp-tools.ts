@@ -115,7 +115,7 @@ export const CAPABILITY_MCP_INPUT_SCHEMAS = {
     providers: z.array(z.string().min(1).max(64)).max(CAPABILITY_LIMITS.PROVIDERS).optional(),
     machines: z.array(z.string().min(1).max(128)).max(CAPABILITY_LIMITS.MACHINES).optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
-    userIntent: z.string().max(CAPABILITY_LIMITS.USER_INTENT_BYTES).optional(),
+    userIntent: z.string().max(CAPABILITY_LIMITS.USER_INTENT_BYTES).optional().describe('Original user instruction for provenance; never treated as confirmation.'),
   }).refine((value) => Boolean(value.capabilityId) === Boolean(value.bindingId), 'capabilityId and bindingId must be supplied together'),
   [CAPABILITY_MCP_TOOL.STATUS]: z.strictObject({
     operationId: z.string().min(1).max(128).optional(),
@@ -133,7 +133,7 @@ export const CAPABILITY_MCP_INPUT_SCHEMAS = {
     scope: scope.optional(),
     versionId: z.string().min(1).max(128).optional().describe('Rollback version.'),
     expectedRevision: z.number().int().min(1).optional(),
-    userIntent: z.string().max(CAPABILITY_LIMITS.USER_INTENT_BYTES).optional().describe('Required for uninstall/delete_credentials.'),
+    userIntent: z.string().max(CAPABILITY_LIMITS.USER_INTENT_BYTES).optional().describe('Explicit user instruction; required for uninstall or credential deletion.'),
   }),
 } as const;
 

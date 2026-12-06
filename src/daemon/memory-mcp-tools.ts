@@ -6329,7 +6329,7 @@ function toolResult(result: ToolResult, name?: MemoryMcpToolName): CallToolResul
 const sendMessageInputSchema = z.object({
   target: z.string().optional().describe('Exact target; omit for autoProvision.'),
   message: z.string().describe('Request and expected output.'),
-  emergency: z.boolean().optional().describe('Auto-stop busy targets without in-flight turn append before delivery.'),
+  emergency: z.boolean().optional().describe('When true, force-stops busy targets without in-flight append before delivery.'),
   enmergency: z.boolean().optional(),
   enmergacy: z.boolean().optional(),
   deliveryMode: z.enum(Object.values(MEMORY_MCP_SEND_DELIVERY_MODES) as [MemoryMcpSendDeliveryMode, ...MemoryMcpSendDeliveryMode[]])
@@ -6359,7 +6359,7 @@ const sendMessageInputSchema = z.object({
       .describe('Identity file path (relative to caller project, or absolute for session startup).'),
   }).strict().refine((value) => Boolean(value.content?.trim()) !== Boolean(value.filePath?.trim()), {
     message: 'provide exactly one of content or filePath',
-  }).describe('Startup identity for autoProvision (set content or filePath).').optional(),
+  }).describe('Startup identity for autoProvision (content or filePath; different content never reuses a session).').optional(),
   audit: z.object({
     kind: z.literal(AGENT_DELEGATION_PURPOSES.SUPERVISION_AUDIT),
     attemptId: z.string().min(1),
@@ -6497,8 +6497,8 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE]: z.object({
     target: z.string().trim().min(1).describe('Exact sub-session name.'),
-    force: z.boolean().optional().describe('Brain only: force close despite active work/queue.'),
-    confirmUserCreated: z.boolean().optional().describe('Brain only: confirm closing user-created session.'),
+    force: z.boolean().optional().describe('Brain only: force close and discard open pair, running turn, or queued messages (never unread receipts).'),
+    confirmUserCreated: z.boolean().optional().describe('Brain only: required for user-created sessions.'),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_MODEL]: z.object({
     target: z.string().trim().min(1).optional().describe('Exact session name; default caller.'),
@@ -6711,7 +6711,7 @@ const schemas = {
     id: z.string().optional().describe('Job id.'),
     name: z.string().optional().describe('Unique job name.'),
     all: z.boolean().optional().describe('Cancel all self jobs.'),
-    force: z.boolean().optional().describe('Required for recurring jobs.'),
+    force: z.boolean().optional().describe('Required for recurring jobs (explicit user request only).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_PAUSE_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_RESUME_SELF]: z.object({ id: z.string() }),
