@@ -2142,7 +2142,7 @@ Gtk.main()
     }
   }, 45_000);
 
-  it('keeps mobile top bar, quick-return button, latency, chevron, and full tool actions single-row and clickable across 320/360/375/390/420 web and android in shared return state', { timeout: 60_000 }, async () => {
+  it('keeps mobile top bar, quick-return button, latency, chevron, and full tool actions single-row and clickable across 320-640px web and android in shared return state', { timeout: 60_000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -2165,9 +2165,9 @@ Gtk.main()
       <div class="mobile-server-bar has-shared-return" data-testid="mobile-server-bar">
         <button class="mobile-sidebar-toggle" type="button">☰</button>
         <div class="mobile-server-switcher-wrap">
-          <button class="mobile-server-btn mobile-server-btn-return-hint" type="button" title="Very Long Production Node Identifier Alpha">
+          <button class="mobile-server-btn mobile-server-btn-return-hint" type="button" title="Very Long Production Node Identifier Alpha With Extended Shared Workspace Label">
             <span class="mobile-server-btn-icon" aria-hidden="true">☁</span>
-            <span class="mobile-server-btn-name">Very Long Production Node Identifier Alpha</span>
+            <span class="mobile-server-btn-name">Very Long Production Node Identifier Alpha With Extended Shared Workspace Label</span>
             <span class="share-state-indicator share-state-indicator-icon-only share-state-indicator-shared-in" aria-label="Shared"><span class="share-state-icon">⇄</span></span>
             <span class="mobile-server-latency" title="32ms">●<span class="mobile-server-latency-val"> 32ms</span></span>
             <span class="mobile-server-btn-chevron" aria-hidden="true">▾</span>
@@ -2207,10 +2207,19 @@ Gtk.main()
         { width: 390, height: 844, platform: 'android' },
         { width: 420, height: 844, platform: 'web' },
         { width: 420, height: 844, platform: 'android' },
+        { width: 421, height: 844, platform: 'web' },
+        { width: 421, height: 844, platform: 'android' },
+        { width: 430, height: 932, platform: 'web' },
+        { width: 430, height: 932, platform: 'android' },
+        { width: 480, height: 932, platform: 'web' },
+        { width: 480, height: 932, platform: 'android' },
+        { width: 640, height: 932, platform: 'web' },
+        { width: 640, height: 932, platform: 'android' },
       ];
 
       for (const tc of testCases) {
         const page = await browser.newPage({ viewport: { width: tc.width, height: tc.height } });
+        await page.emulateMedia({ reducedMotion: 'reduce' });
         await page.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
         await page.goto('https://imcodes.test/');
         if (tc.platform === 'android') {

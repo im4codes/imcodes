@@ -28763,29 +28763,89 @@ html.native-mac-desktop .remote-desktop-window-blocked {
 @media (max-width: 640px) {
   .mobile-server-bar.has-shared-return,
   html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
-    gap: 4px;
-    padding: 5px 6px;
+    gap: 3px;
+    padding: 4px 5px;
   }
 
   .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
   html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle {
-    width: 30px;
-    height: 30px;
-    font-size: 15px;
-    border-radius: 8px;
+    width: 28px;
+    height: 28px;
+    font-size: 13.5px;
+    border-radius: 7px;
   }
 
   .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
   html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
     width: 28px;
     height: 28px;
-    border-radius: 8px;
+    border-radius: 7px;
     font-size: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    min-height: 30px;
+    gap: 3px;
+    padding: 2px 5px;
+    border-radius: 9px;
+    font-size: 12px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  .mobile-server-bar.has-shared-return .mobile-server-btn-chevron,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-chevron {
+    width: 17px;
+    height: 17px;
+    min-width: 17px;
+    border-radius: 5px;
+    font-size: 10.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-name,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-name {
+    min-width: 20px;
+    font-size: 11.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-latency,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-latency {
+    font-size: 9.5px;
+    gap: 2px;
   }
 
   .mobile-server-bar.has-shared-return .mobile-server-actions,
   html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
-    gap: 2.5px;
+    gap: 2px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 4px;
+    font-size: 11px;
+    height: 26px;
+    min-height: 26px;
+    min-width: 20px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 12px;
+    min-width: 12px;
+    height: 26px;
+    font-size: 9px;
   }
 }
 

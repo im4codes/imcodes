@@ -2666,6 +2666,12 @@ describe('styles.css regression contracts', () => {
     expect(appSource).toContain('has-shared-return');
     expect(css).toContain('.mobile-server-bar.has-shared-return');
 
+    const sharedReturn640Block = css.slice(css.indexOf('/* Reclaim inline header capacity'));
+    expect(sharedReturn640Block).toMatch(/@media \(max-width: 640px\)[\s\S]*?\.mobile-server-bar\.has-shared-return \.mobile-server-btn-chevron/);
+    expect(sharedReturn640Block).toMatch(/@media \(max-width: 640px\)[\s\S]*?\.mobile-server-bar\.has-shared-return \.mobile-server-actions \.view-toggle/);
+    expect(sharedReturn640Block).toMatch(/@media \(max-width: 420px\)/);
+    expect(sharedReturn640Block).toMatch(/@media \(max-width: 360px\)/);
+
     expect(css).toMatch(/\.mobile-server-btn\.mobile-server-btn-return-hint\s*\{[^}]*animation:\s*mobile-server-return-pulse/);
     const quickBtnRule = css.match(/\.mobile-shared-return-btn\s*\{[^}]*\}/)?.[0] ?? '';
     expect(quickBtnRule).toMatch(/flex:\s*0\s+0\s+auto/);
