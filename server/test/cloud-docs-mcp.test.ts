@@ -410,6 +410,14 @@ function createInMemoryMcpCloudDocsDb() {
         shares.set(id, { id, target_kind, target_id, share_mode, target_team_id, target_user_id, role, allow_download, created_by, created_at, updated_at, revoked_at: null });
         return { changes: 1 };
       }
+      if (s.startsWith('UPDATE cloud_doc_shares SET revoked_at = $1, updated_at = $2 WHERE id = $3 AND revoked_at IS NULL')) {
+        const [revoked_at, updated_at, id] = params as [number, number, string];
+        const row = shares.get(id);
+        if (!row || row.revoked_at !== null) return { changes: 0 };
+        row.revoked_at = revoked_at;
+        row.updated_at = updated_at;
+        return { changes: 1 };
+      }
       if (s.startsWith('UPDATE cloud_doc_shares SET revoked_at = $1, updated_at = $2 WHERE id = $3 AND created_by = $4')) {
         const [revoked_at, updated_at, id, created_by] = params as [number, number, string, string];
         const row = shares.get(id);
