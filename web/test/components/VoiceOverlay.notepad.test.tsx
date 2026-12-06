@@ -1125,7 +1125,7 @@ describe('VoiceOverlay mobile microphone gestures', () => {
           open
           initialText="dictated text"
           autoStartListening={false}
-          projectKey={{ id: 'proj-1', name: 'myproj' } as never}
+          projectKey={{ projectName: 'myproj', serverId: 'srv-1' }}
           onSend={onSendPolished}
           onClose={vi.fn()}
         />,

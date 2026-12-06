@@ -24,9 +24,7 @@ import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 import { holdScreenAwake } from '../screen-awake.js';
 import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
 import {
-  getCompiledVoiceHotwordsForProject,
   hasVoiceHotwordsSettingsHandler,
-  normalizeVoiceHotwordProjectKey,
   openVoiceHotwordsSettings,
   type VoiceHotwordProjectInput,
 } from '../voice-hotwords.js';
@@ -848,14 +846,16 @@ export function VoiceOverlay({
   }
 
   const resolvePolishContext = useCallback(() => {
-    const project = projectKey ? (normalizeVoiceHotwordProjectKey(projectKey) ?? undefined) : undefined;
-    const hotwords = project ? getCompiledVoiceHotwordsForProject(projectKey).terms : undefined;
+    const project = typeof projectKey === 'string'
+      ? (projectKey.trim() || undefined)
+      : (projectKey && typeof projectKey === 'object'
+        ? (projectKey.projectName?.trim() || undefined)
+        : undefined);
     const language = typeof document !== 'undefined' ? (document.documentElement?.lang?.trim() || undefined) : undefined;
-    if (!language && !project && (!hotwords || hotwords.length === 0)) return undefined;
+    if (!language && !project) return undefined;
     return {
       ...(language ? { language } : {}),
       ...(project ? { project } : {}),
-      ...(hotwords && hotwords.length > 0 ? { hotwords } : {}),
     };
   }, [projectKey]);
 
