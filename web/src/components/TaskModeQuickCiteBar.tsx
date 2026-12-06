@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { buildAliasMarker, type AliasEntry } from '@shared/alias-types.js';
+import { isControlledNodeId } from '@shared/controlled-node-identity.js';
 import { buildMachineComposerReference, MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import type { MachineListItem } from '../api/machines.js';
 import { filterAliases } from '../hooks/useAliases.js';
 import { filterMachines } from '../hooks/useMachines.js';
-import { buildAliasDirectLink, buildControlledNodeDirectLink } from '../util/direct-link.js';
+import { tryBuildAliasDirectLink, tryBuildControlledNodeDirectLink } from '../util/direct-link.js';
 import { copyToClipboard } from '../util/clipboard.js';
 
 export interface TextareaInsertResult {
@@ -149,6 +150,8 @@ export function TaskModeQuickCiteBar({
             <div class="global-task-cite-list">
               {filteredMachines.map((m) => {
                 const nodeId = m.nodeId;
+                const isCanonicalNode = Boolean(nodeId && isControlledNodeId(nodeId));
+                const directUrl = tryBuildControlledNodeDirectLink(nodeId, 'cite');
                 const copyKey = `m:${m.serverId}`;
                 const isCopied = copiedId === copyKey;
                 return (
@@ -157,9 +160,9 @@ export function TaskModeQuickCiteBar({
                       type="button"
                       class="global-task-cite-item"
                       data-testid={`${testIdPrefix}-cite-machine-${m.serverId}`}
-                      disabled={!nodeId}
+                      disabled={!isCanonicalNode}
                       onClick={() => {
-                        if (!nodeId) return;
+                        if (!isCanonicalNode || !nodeId) return;
                         onInsertMarker(buildMachineComposerReference(nodeId, m.displayName));
                         setActivePicker(null);
                         setQuery('');
@@ -172,14 +175,14 @@ export function TaskModeQuickCiteBar({
                       <span class="global-task-cite-name">{m.displayName}</span>
                       <code class="global-task-cite-code">{nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                     </button>
-                    {nodeId && (
+                    {directUrl && (
                       <button
                         type="button"
                         class={`global-task-cite-link-btn${isCopied ? ' is-copied' : ''}`}
                         data-testid={`${testIdPrefix}-cite-machine-link-${m.serverId}`}
                         title={isCopied ? t('common.copied', 'Copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
                         aria-label={isCopied ? t('common.copied', 'Copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
-                        onClick={() => handleCopyLink(copyKey, buildControlledNodeDirectLink(nodeId, 'cite'))}
+                        onClick={() => handleCopyLink(copyKey, directUrl)}
                       >
                         {isCopied ? '✓' : '🔗'}
                       </button>
@@ -225,6 +228,7 @@ export function TaskModeQuickCiteBar({
               {filteredAliases.map((a) => {
                 const copyKey = `a:${a.name}`;
                 const isCopied = copiedId === copyKey;
+                const aliasDirectUrl = tryBuildAliasDirectLink(a.name);
                 return (
                   <div key={a.name} class="global-task-cite-row">
                     <button
@@ -242,16 +246,18 @@ export function TaskModeQuickCiteBar({
                         <span class="global-task-cite-desc">{a.description}</span>
                       )}
                     </button>
-                    <button
-                      type="button"
-                      class={`global-task-cite-link-btn${isCopied ? ' is-copied' : ''}`}
-                      data-testid={`${testIdPrefix}-cite-alias-link-${a.name}`}
-                      title={isCopied ? t('common.copied', 'Copied') : t('alias.copy_link', 'Copy citation link')}
-                      aria-label={isCopied ? t('common.copied', 'Copied') : t('alias.copy_link', 'Copy citation link')}
-                      onClick={() => handleCopyLink(copyKey, buildAliasDirectLink(a.name))}
-                    >
-                      {isCopied ? '✓' : '🔗'}
-                    </button>
+                    {aliasDirectUrl && (
+                      <button
+                        type="button"
+                        class={`global-task-cite-link-btn${isCopied ? ' is-copied' : ''}`}
+                        data-testid={`${testIdPrefix}-cite-alias-link-${a.name}`}
+                        title={isCopied ? t('common.copied', 'Copied') : t('alias.copy_link', 'Copy citation link')}
+                        aria-label={isCopied ? t('common.copied', 'Copied') : t('alias.copy_link', 'Copy citation link')}
+                        onClick={() => handleCopyLink(copyKey, aliasDirectUrl)}
+                      >
+                        {isCopied ? '✓' : '🔗'}
+                      </button>
+                    )}
                   </div>
                 );
               })}

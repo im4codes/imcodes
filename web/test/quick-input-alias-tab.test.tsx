@@ -433,7 +433,7 @@ describe('QuickInputPanel — 别名 tab', () => {
       expect(writeText).toHaveBeenCalledTimes(1);
     });
     const copiedUrl = String(writeText.mock.calls[0]?.[0] ?? '');
-    expect(copiedUrl).toContain('/open?action=cite&alias=alias-1');
+    expect(copiedUrl).toContain('/open?action=session&quoteAlias=alias-1');
     expect(copiedUrl).not.toContain('v1');
 
     // Click Done

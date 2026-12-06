@@ -21,8 +21,8 @@ import { __resetMachinesForTests } from '../src/hooks/useMachines.js';
 import {
   buildAliasDirectLink,
   buildControlledNodeDirectLink,
-  formatDirectOpenCiteText,
-  parseDirectOpenAction,
+  tryBuildAliasDirectLink,
+  tryBuildControlledNodeDirectLink,
 } from '../src/util/direct-link.js';
 
 vi.mock('../src/components/VoiceOverlay.js', () => ({
@@ -174,28 +174,30 @@ describe('Task Mode & Workspace quick-cite + direct links', () => {
     vi.restoreAllMocks();
   });
 
-  it('builds and parses controlled-node & alias direct links cleanly without exposing alias secrets', () => {
+  it('builds canonical Universal Links compatible with native-deep-link without throwing on non-canonical ids or exposing alias secrets', () => {
     const rdUrl = buildControlledNodeDirectLink('8435862698', 'remote-desktop', 'https://app.im.codes');
     expect(rdUrl).toBe('https://app.im.codes/open?action=remote-desktop&target=8435862698');
-    expect(parseDirectOpenAction(rdUrl)).toEqual({ kind: 'remote-desktop', target: '8435862698' });
+    expect(new URL(rdUrl).searchParams.get('action')).toBe('remote-desktop');
+    expect(new URL(rdUrl).searchParams.get('target')).toBe('8435862698');
 
     const citeNodeUrl = buildControlledNodeDirectLink('8435862698', 'cite', 'https://app.im.codes');
-    expect(citeNodeUrl).toBe('https://app.im.codes/open?action=cite&machine=8435862698');
+    expect(citeNodeUrl).toBe('https://app.im.codes/open?action=session&quoteNode=8435862698');
+    expect(new URL(citeNodeUrl).searchParams.get('action')).toBe('session');
+    expect(new URL(citeNodeUrl).searchParams.get('quoteNode')).toBe('8435862698');
 
     const citeAliasUrl = buildAliasDirectLink('prod-ssh', 'https://app.im.codes');
-    expect(citeAliasUrl).toBe('https://app.im.codes/open?action=cite&alias=prod-ssh');
+    expect(citeAliasUrl).toBe('https://app.im.codes/open?action=session&quoteAlias=prod-ssh');
     expect(citeAliasUrl).not.toContain('super-secret-password-999');
+    expect(new URL(citeAliasUrl).searchParams.get('action')).toBe('session');
+    expect(new URL(citeAliasUrl).searchParams.get('quoteAlias')).toBe('prod-ssh');
 
-    const customScheme = parseDirectOpenAction('imcodes://open?action=cite&machine=8435862698&alias=prod-ssh');
-    expect(customScheme).toEqual({ kind: 'cite', machine: '8435862698', alias: 'prod-ssh' });
-    if (customScheme?.kind === 'cite') {
-      expect(formatDirectOpenCiteText(customScheme, mockMachines, mockAliases)).toBe(
-        '^^(8435862698)-(Linping Node) ;;(prod-ssh)',
-      );
-    }
-
-    expect(parseDirectOpenAction('https://app.im.codes/open?action=remote-desktop&target=invalid')).toBeNull();
-    expect(parseDirectOpenAction('https://app.im.codes/open?action=cite&alias=bad%20space')).toBeNull();
+    expect(tryBuildControlledNodeDirectLink('node-1', 'remote-desktop', 'https://app.im.codes')).toBeNull();
+    expect(tryBuildControlledNodeDirectLink(null, 'cite', 'https://app.im.codes')).toBeNull();
+    expect(tryBuildControlledNodeDirectLink(undefined, 'remote-desktop', 'https://app.im.codes')).toBeNull();
+    expect(() => buildControlledNodeDirectLink('node-1', 'remote-desktop')).toThrow(/Invalid controlled node id/);
+    expect(tryBuildAliasDirectLink('bad space', 'https://app.im.codes')).toBeNull();
+    expect(tryBuildAliasDirectLink('', 'https://app.im.codes')).toBeNull();
+    expect(() => buildAliasDirectLink('bad space')).toThrow(/Invalid alias name/);
   });
 
   it('inserts citation markers cleanly at textarea caret preserving surrounding text', () => {
@@ -419,5 +421,59 @@ describe('Task Mode & Workspace quick-cite + direct links', () => {
       expect(writeText).toHaveBeenCalledWith(expectedUrl);
       expect(onCopyDirectLink).toHaveBeenCalledWith(NODE_A, expectedUrl);
     });
+  });
+
+  it('safely renders ControlledNodeMachineMenu and TaskModeQuickCiteBar when a machine carries a non-canonical nodeId', async () => {
+    const LEGACY_NODE: MachineListItem = {
+      serverId: 'srv-legacy',
+      name: 'Legacy Node',
+      online: true,
+      nodeId: 'node-1',
+    };
+    mockMachines = [LEGACY_NODE, NODE_A];
+
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    const onSelect = vi.fn();
+    const onOpenInWindow = vi.fn();
+    const onCiteMachine = vi.fn();
+    const onCopyDirectLink = vi.fn();
+
+    render(
+      <ControlledNodeMachineMenu
+        anchorRef={{ current: anchor }}
+        open
+        onClose={vi.fn()}
+        onSelect={onSelect}
+        onOpenInWindow={onOpenInWindow}
+        onCiteMachine={onCiteMachine}
+        onCopyDirectLink={onCopyDirectLink}
+      />,
+    );
+
+    const citeBtns = await screen.findAllByRole('menuitem', { name: 'Cite node' });
+    const copyLinkBtns = screen.getAllByRole('menuitem', { name: 'Copy direct link' });
+    expect(citeBtns[0].getAttribute('aria-disabled')).toBe('true');
+    expect(copyLinkBtns[0].getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(citeBtns[0]);
+    fireEvent.click(copyLinkBtns[0]);
+    expect(onCiteMachine).not.toHaveBeenCalled();
+    expect(onCopyDirectLink).not.toHaveBeenCalled();
+
+    // TaskModeQuickCiteBar in GlobalTaskModeView also skips crashing on non-canonical nodeId
+    cleanup();
+    clearGlobalTaskModeSessionState();
+    __resetMachinesForTests();
+    MockWebSocket.instances = [];
+    await mountTaskModeWithSnapshot([]);
+    fireEvent.click(screen.getByTestId('task-mode-add-brain-btn'));
+    fireEvent.click(screen.getByTestId('task-mode-add-cite-machine-toggle'));
+
+    const validBtn = await screen.findByTestId('task-mode-add-cite-machine-srv-node-1') as HTMLButtonElement;
+    const legacyBtn = screen.getByTestId('task-mode-add-cite-machine-srv-legacy') as HTMLButtonElement;
+    expect(validBtn.disabled).toBe(false);
+    expect(legacyBtn.disabled).toBe(true);
+    expect(screen.getByTestId('task-mode-add-cite-machine-link-srv-node-1')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-add-cite-machine-link-srv-legacy')).toBeNull();
   });
 });

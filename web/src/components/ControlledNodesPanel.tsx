@@ -86,7 +86,7 @@ import {
 } from '@shared/machine-reference.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { copyToClipboard, copyToClipboardWhenReady } from '../util/clipboard.js';
-import { buildControlledNodeDirectLink } from '../util/direct-link.js';
+import { tryBuildControlledNodeDirectLink } from '../util/direct-link.js';
 import { useMachines } from '../hooks/useMachines.js';
 import { isNative } from '../native.js';
 import { ShareSessionDialog } from './ShareSessionDialog.js';
@@ -1906,7 +1906,7 @@ export function ControlledNodesPanel({
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   {m.nodeId && (() => {
                     const nodeRef = formatMachineComposerReference(m.nodeId, m.displayName);
-                    const directUrl = buildControlledNodeDirectLink(m.nodeId, 'remote-desktop');
+                    const directUrl = tryBuildControlledNodeDirectLink(m.nodeId, 'remote-desktop');
                     const isNodeRefCopied = copiedNodeServerId === m.serverId;
                     const isLinkCopied = copiedLinkServerId === m.serverId;
                     const label = isNodeRefCopied ? t('common.copied') : `${t('common.copy')} ${nodeRef}`;
@@ -1943,27 +1943,29 @@ export function ControlledNodesPanel({
                             </svg>
                           )}
                         </button>
-                        <button
-                          type="button"
-                          class={`controlled-nodes-copy-ref-btn${isLinkCopied ? ' is-copied' : ''}`}
-                          data-testid={`controlled-node-copy-link-${m.serverId}`}
-                          data-copy-text={directUrl}
-                          title={linkLabel}
-                          aria-label={linkLabel}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            copyToClipboard(directUrl, () => {
-                              setCopiedLinkServerId(m.serverId);
-                              if (copiedLinkTimerRef.current) clearTimeout(copiedLinkTimerRef.current);
-                              copiedLinkTimerRef.current = setTimeout(() => {
-                                copiedLinkTimerRef.current = null;
-                                setCopiedLinkServerId(null);
-                              }, 2000);
-                            });
-                          }}
-                        >
-                          {isLinkCopied ? '✓' : '🔗'}
-                        </button>
+                        {directUrl && (
+                          <button
+                            type="button"
+                            class={`controlled-nodes-copy-ref-btn${isLinkCopied ? ' is-copied' : ''}`}
+                            data-testid={`controlled-node-copy-link-${m.serverId}`}
+                            data-copy-text={directUrl}
+                            title={linkLabel}
+                            aria-label={linkLabel}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              copyToClipboard(directUrl, () => {
+                                setCopiedLinkServerId(m.serverId);
+                                if (copiedLinkTimerRef.current) clearTimeout(copiedLinkTimerRef.current);
+                                copiedLinkTimerRef.current = setTimeout(() => {
+                                  copiedLinkTimerRef.current = null;
+                                  setCopiedLinkServerId(null);
+                                }, 2000);
+                              });
+                            }}
+                          >
+                            {isLinkCopied ? '✓' : '🔗'}
+                          </button>
+                        )}
                       </>
                     );
                   })()}

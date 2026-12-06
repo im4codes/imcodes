@@ -12,8 +12,9 @@ import {
   resolveMachineGroup,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
+import { isControlledNodeId } from '@shared/controlled-node-identity.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
-import { buildControlledNodeDirectLink } from '../util/direct-link.js';
+import { tryBuildControlledNodeDirectLink } from '../util/direct-link.js';
 import { copyToClipboard } from '../util/clipboard.js';
 
 export interface ControlledNodeMachineMenuProps {
@@ -256,42 +257,47 @@ function MachineMenuBody({
                     }}
                   >↗</button>
                 )}
-                {onCiteMachine && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    class={`controlled-node-quick-cite${machine.nodeId ? '' : ' is-disabled'}`}
-                    aria-disabled={machine.nodeId ? undefined : 'true'}
-                    aria-label={t('controlled_nodes.cite_action', 'Cite node')}
-                    title={machine.nodeId ? t('controlled_nodes.cite_action', 'Cite node') : t('controlled_nodes.identity_unavailable', 'Node ID unavailable')}
-                    onClick={() => {
-                      if (!machine.nodeId) return;
-                      onClose();
-                      onCiteMachine(machine);
-                    }}
-                  >^^</button>
-                )}
-                {onCopyDirectLink && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    class={`controlled-node-quick-copy-link${machine.nodeId ? '' : ' is-disabled'}${copiedLinkServerId === machine.serverId ? ' is-copied' : ''}`}
-                    aria-disabled={machine.nodeId ? undefined : 'true'}
-                    aria-label={copiedLinkServerId === machine.serverId ? t('common.copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
-                    title={copiedLinkServerId === machine.serverId ? t('common.copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
-                    onClick={() => {
-                      if (!machine.nodeId) return;
-                      const url = buildControlledNodeDirectLink(machine.nodeId, 'remote-desktop');
-                      copyToClipboard(url, () => {
-                        setCopiedLinkServerId(machine.serverId);
-                        setTimeout(() => {
-                          setCopiedLinkServerId((cur) => (cur === machine.serverId ? null : cur));
-                        }, 1500);
-                        onCopyDirectLink(machine, url);
-                      });
-                    }}
-                  >{copiedLinkServerId === machine.serverId ? '✓' : '🔗'}</button>
-                )}
+                {onCiteMachine && (() => {
+                  const canCite = Boolean(machine.nodeId && isControlledNodeId(machine.nodeId));
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={`controlled-node-quick-cite${canCite ? '' : ' is-disabled'}`}
+                      aria-disabled={canCite ? undefined : 'true'}
+                      aria-label={t('controlled_nodes.cite_action', 'Cite node')}
+                      title={canCite ? t('controlled_nodes.cite_action', 'Cite node') : t('controlled_nodes.identity_unavailable', 'Node ID unavailable')}
+                      onClick={() => {
+                        if (!canCite) return;
+                        onClose();
+                        onCiteMachine(machine);
+                      }}
+                    >^^</button>
+                  );
+                })()}
+                {onCopyDirectLink && (() => {
+                  const directUrl = tryBuildControlledNodeDirectLink(machine.nodeId, 'remote-desktop');
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={`controlled-node-quick-copy-link${directUrl ? '' : ' is-disabled'}${copiedLinkServerId === machine.serverId ? ' is-copied' : ''}`}
+                      aria-disabled={directUrl ? undefined : 'true'}
+                      aria-label={copiedLinkServerId === machine.serverId ? t('common.copied') : t('controlled_nodes.copy_link_action', 'Copy direct link')}
+                      title={copiedLinkServerId === machine.serverId ? t('common.copied') : (directUrl ? t('controlled_nodes.copy_link_action', 'Copy direct link') : t('controlled_nodes.identity_unavailable', 'Node ID unavailable'))}
+                      onClick={() => {
+                        if (!directUrl) return;
+                        copyToClipboard(directUrl, () => {
+                          setCopiedLinkServerId(machine.serverId);
+                          setTimeout(() => {
+                            setCopiedLinkServerId((cur) => (cur === machine.serverId ? null : cur));
+                          }, 1500);
+                          onCopyDirectLink(machine, directUrl);
+                        });
+                      }}
+                    >{copiedLinkServerId === machine.serverId ? '✓' : '🔗'}</button>
+                  );
+                })()}
               </li>
             );
           })}

@@ -310,7 +310,6 @@ import { peekMachinesSnapshot, reloadMachines } from './hooks/useMachines.js';
 import { openRemoteDesktopReference } from './remote-desktop-open.js';
 import { buildMachineComposerReference } from '@shared/machine-reference.js';
 import { copyToClipboard } from './util/clipboard.js';
-import { formatDirectOpenCiteText, parseDirectOpenAction, type DirectOpenAction } from './util/direct-link.js';
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
 import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
@@ -4601,49 +4600,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleCopyMachineDirectLink = useCallback((machine: MachineListItem) => {
     showSuccessToast(trans('controlled_nodes.link_copied', { name: machine.displayName }));
   }, [showSuccessToast, trans]);
-
-  const pendingDirectOpenRef = useRef<DirectOpenAction | null>(
-    typeof window !== 'undefined' ? parseDirectOpenAction(window.location.href) : null,
-  );
-  useEffect(() => {
-    if (!auth) return;
-    const pending = pendingDirectOpenRef.current;
-    if (!pending) return;
-
-    const clearQueryParams = () => {
-      if (typeof window === 'undefined') return;
-      try {
-        const cleanUrl = new URL(window.location.href);
-        if (cleanUrl.pathname === '/open') cleanUrl.pathname = '/';
-        cleanUrl.searchParams.delete('action');
-        cleanUrl.searchParams.delete('target');
-        cleanUrl.searchParams.delete('machine');
-        cleanUrl.searchParams.delete('alias');
-        window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
-      } catch {
-        /* ignore history failures */
-      }
-    };
-
-    if (pending.kind === 'remote-desktop') {
-      pendingDirectOpenRef.current = null;
-      clearQueryParams();
-      handleOpenRemoteDesktopRef(pending.target);
-      return;
-    }
-
-    if (pending.kind === 'cite') {
-      const inputEl = activeSession ? inputRefsMap.current.get(activeSession) : null;
-      if (!inputEl) return;
-      pendingDirectOpenRef.current = null;
-      clearQueryParams();
-      const citedText = formatDirectOpenCiteText(pending, peekMachinesSnapshot().machines);
-      if (citedText) {
-        const existing = inputEl.textContent?.trim() ?? '';
-        appendContentEditableTextPreservingNewlines(inputEl, existing ? ` ${citedText} ` : `${citedText} `);
-      }
-    }
-  }, [activeSession, auth, handleOpenRemoteDesktopRef, sessions]);
 
   const closeRemoteDesktopWall = useCallback((hostKeys: readonly string[]) => {
     const retained = new Set(remoteDesktopWorkspace.orderedHostKeys);
