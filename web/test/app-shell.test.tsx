@@ -21507,4 +21507,239 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
     vi.unstubAllGlobals();
   }, 20000);
+
+  it('defers cold-start proOpenSession label routing and preserves 8-20s delayed cross-server proOpenVoice across stale server recovery and logout', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    let resolveServers!: (data: { servers: unknown[] }) => void;
+    let resolveSrv1Sessions!: (data: { sessions: unknown[] }) => void;
+    let resolveSrv2Sessions!: (data: { sessions: unknown[] }) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return new Promise((resolve) => {
+          resolveServers = resolve as (data: { servers: unknown[] }) => void;
+        });
+      }
+      if (path === '/api/server/srv-stale/sessions') {
+        return Promise.resolve({ sessions: [] });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv1Sessions = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv2Sessions = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-stale');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(proListeners.has('proOpenSession')).toBe(true));
+
+      // 1. Retained cold-start proOpenSession({ label: 'Beta' }) fires BEFORE servers or sessions hydrate (while rcc_server='srv-stale')
+      await act(async () => {
+        proListeners.get('proOpenSession')?.({ label: 'Beta' });
+      });
+
+      await act(async () => {
+        resolveServers({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      });
+
+      await waitFor(() => expect(typeof resolveSrv1Sessions).toBe('function'));
+      await act(async () => {
+        resolveSrv1Sessions({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha Project', label: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_srv1_b', project_name: 'Beta Project', label: 'Beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_srv1_b').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // 2. Cross-server proOpenVoice waits past old 8s limit (12s, after 5s REST abort) while srv-2 WS hydrates, then activates deck_srv2_b & fires voice once
+      await act(async () => {
+        proListeners.get('proOpenVoice')?.({ serverId: 'srv-2', sessionName: 'deck_srv2_b' });
+      });
+      await waitFor(() => expect(typeof resolveSrv2Sessions).toBe('function'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12_000);
+      });
+      const ws2 = await getActiveWsClient();
+      await act(async () => {
+        ws2.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv2_a', project: 'Two A', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+            { name: 'deck_srv2_b', project: 'Two B', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_srv2_b').getAttribute('data-is-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_srv2_b').getAttribute('data-voice-open-count')).toBe('1');
+      });
+      expect(screen.getByTestId('session-pane-deck_srv2_a').getAttribute('data-voice-open-count')).toBe('0');
+
+      // 3. Account/session logout clears any unconsumed proOpenVoice intent cleanly
+      await act(async () => {
+        proListeners.get('proOpenVoice')?.({ serverId: 'srv-2', sessionName: 'deck_srv2_a' });
+        authExpiredState.handler?.('expired');
+      });
+      await waitFor(() => expect(screen.getByText('login-page')).toBeTruthy());
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
+  it('minimizes active mobile remote desktop surface on proOpenSession/proOpenVoice and defers voice during blocking Ask dialogs', async () => {
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const proListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (eventName: string, fn: (payload: Record<string, unknown>) => void) => {
+            proListeners.set(eventName, fn);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    useSubSessionsState.subSessions = [
+      {
+        id: 'sub-1',
+        sessionName: 'deck_sub_1',
+        parentSession: 'deck_alpha_brain',
+        label: 'Helper',
+        description: 'Helper session',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+    ];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    const layout = () => view.container.querySelector('.layout') as HTMLElement;
+
+    try {
+      await waitFor(() => expect(proListeners.has('proOpenSession')).toBe(true));
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+
+      // Open mobile floating sub-session window and full-screen Remote Desktop workspace
+      fireEvent.click(screen.getByText('subbar-open-sub-1'));
+      const subWindow = await screen.findByTestId('sub-session-window-sub-1');
+      fireEvent.click(document.querySelector('.mobile-server-btn')!);
+      fireEvent.click(await screen.findByText('controlled_nodes.title'));
+      fireEvent.click(screen.getByText('controlled-nodes-panel'));
+      await screen.findByTestId('remote-desktop-workspace');
+      await waitFor(() => {
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(true);
+        expect((subWindow.closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('none');
+      });
+
+      // 1. proOpenSession({}) minimizes remote desktop (preserving connection) and reveals workspace/sub-window
+      await act(async () => {
+        proListeners.get('proOpenSession')?.({});
+      });
+      await waitFor(() => {
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(false);
+        expect((subWindow.closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('contents');
+      });
+      expect(screen.getByTestId('remote-desktop-workspace')).toBeTruthy();
+
+      // 2. Restore mobile remote desktop, then proOpenVoice minimizes it and triggers voice once on visible target
+      fireEvent.click(screen.getByText('remote-desktop-restore'));
+      await waitFor(() => {
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(true);
+      });
+      await act(async () => {
+        proListeners.get('proOpenVoice')?.({ serverId: 'srv-1', sessionName: 'deck_sub_1' });
+      });
+      await waitFor(() => {
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(false);
+        expect((subWindow.closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('contents');
+        expect(subWindow.getAttribute('data-voice-open-count')).toBe('1');
+      });
+
+      // 3. When a mandatory Ask dialog is open, generic proOpenVoice must NOT trigger behind the dialog
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-ask-block',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_block_1', waitMs: 60_000, questions: [{ question: 'Confirm release?' }] },
+          },
+        });
+      });
+      await waitFor(() => expect(screen.getByText('Confirm release?')).toBeTruthy());
+      const mainPane = screen.getByTestId('session-pane-deck_alpha_brain');
+      const countBeforeAsk = mainPane.getAttribute('data-voice-open-count');
+      await act(async () => {
+        proListeners.get('proOpenVoice')?.({ serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+      });
+      expect(mainPane.getAttribute('data-voice-open-count')).toBe(countBeforeAsk);
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
 });
