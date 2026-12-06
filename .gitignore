@@ -65,6 +65,8 @@ tmp/
 
 docs/
 dist-node-exe
+dist-edge
+target/
 apps/pc-app/release/
 .pc-app-stage/
 

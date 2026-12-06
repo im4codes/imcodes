@@ -1,0 +1,146 @@
+name: build-edge-node
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_version:
+        description: Runtime version advertised by the edge node and matched by the server
+        required: false
+        type: string
+  push:
+    tags:
+      - 'edge-node-v*'
+    branches:
+      - dev
+      - main
+      - master
+    paths:
+      - 'crates/imcodes-edge/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/build-edge-node.mjs'
+      - '.github/workflows/build-edge-node.yml'
+  pull_request:
+    paths:
+      - 'crates/imcodes-edge/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/build-edge-node.mjs'
+      - '.github/workflows/build-edge-node.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test-edge:
+    name: edge test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+      - name: Build edge node artifact
+        run: node scripts/build-edge-node.mjs --out-dir dist-node-exe
+      - name: Verify version and integration suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ci-npm-ci.sh .
+          npx vitest run --config vitest.integration.config.ts test/node/edge-node.integration.test.ts
+
+  build-edge:
+    name: build-edge (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            artifact: imcodes-edge-linux
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            artifact: imcodes-edge-linux-arm64
+          - target: macos
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact: imcodes-edge-macos
+          - target: win-x64
+            runner: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            artifact: imcodes-edge.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install Linux musl tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve build version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.build_version }}" ]; then
+            VERSION="${{ inputs.build_version }}"
+          elif [[ "${GITHUB_REF_NAME:-}" == edge-node-v* ]]; then
+            VERSION="${GITHUB_REF_NAME#edge-node-v}"
+          else
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build stripped edge binary + manifest
+        shell: bash
+        env:
+          IMCODES_BUILD_VERSION: ${{ steps.ver.outputs.version }}
+          IMCODES_REQUIRE_UNIVERSAL: '1'
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
+      - name: Verify built artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh "dist-node-exe/${{ matrix.artifact }}" "dist-node-exe/${{ matrix.artifact }}.manifest.json"
+          if [ "${{ matrix.target }}" = "macos" ]; then
+            lipo -info "dist-node-exe/${{ matrix.artifact }}"
+            "dist-node-exe/${{ matrix.artifact }}" --version
+          elif [ "${{ matrix.target }}" = "linux-x64" ] || [ "${{ matrix.target }}" = "linux-arm64" ]; then
+            file "dist-node-exe/${{ matrix.artifact }}"
+            "dist-node-exe/${{ matrix.artifact }}" --version
+          else
+            "dist-node-exe/${{ matrix.artifact }}" --version
+          fi
+      - name: Upload edge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
+          if-no-files-found: error
+          retention-days: 30

@@ -757,6 +757,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  edge-node-tests:
+    name: Edge Controlled-Node Tests (Rust + TS Integration)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
+          cache: 'npm'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/ci-npm-ci.sh .
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+      - name: Build stripped edge node artifact
+        run: node scripts/build-edge-node.mjs --out-dir dist-edge
+      - name: Run TS <-> compiled edge binary integration suite
+        run: npx vitest run --config vitest.integration.config.ts test/node/edge-node.integration.test.ts
+
   # ── Coverage ──────────────────────────────────────────────────────────────
 
   coverage-shard:
@@ -1846,6 +1866,67 @@ jobs:
             dist-node-exe/${{ steps.compat.outputs.artifact }}
             dist-node-exe/${{ steps.compat.outputs.artifact }}.manifest.json
             dist-node-exe/source-commit-*.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  controlled-node-edge-executables:
+    name: Edge Controlled-Node Executables (${{ matrix.target }})
+    needs: [release_version]
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
+      IMCODES_REQUIRE_UNIVERSAL: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            artifact: imcodes-edge-linux
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            artifact: imcodes-edge-linux-arm64
+          - target: macos
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact: imcodes-edge-macos
+          - target: win-x64
+            runner: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            artifact: imcodes-edge.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
+          cache: 'npm'
+      - name: Install Linux musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/ci-npm-ci.sh .
+      - name: Build stripped edge binary + manifest
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe
+      - name: Upload edge executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlled-node-edge-${{ matrix.target }}
+          path: |
+            dist-node-exe/${{ matrix.artifact }}
+            dist-node-exe/${{ matrix.artifact }}.manifest.json
           if-no-files-found: error
           retention-days: 30
 
