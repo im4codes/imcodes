@@ -3662,6 +3662,22 @@ describe('ChatView', () => {
       selection.removeAllRanges();
     }
 
+    // Selection covering only an ignored action button must still intercept copy and write '' rather than falling back to native button text
+    const quoteOnlyBtn = container.querySelector('.chat-assistant [data-testid="chat-remote-desktop-quote-btn"]') as HTMLElement;
+    const chromeRange = document.createRange();
+    chromeRange.selectNodeContents(quoteOnlyBtn);
+    selection.removeAllRanges();
+    selection.addRange(chromeRange);
+    const chromeSetData = vi.fn();
+    const chromeCopy = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(chromeCopy, 'clipboardData', { value: { setData: chromeSetData } });
+    try {
+      expect(fireEvent(document.body, chromeCopy)).toBe(false);
+      expect(chromeSetData).toHaveBeenCalledWith('text/plain', '');
+    } finally {
+      selection.removeAllRanges();
+    }
+
     // Preview mode must hide quick quote buttons even if onQuote is provided
     rerender(
       <ChatView

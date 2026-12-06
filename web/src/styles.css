@@ -14312,6 +14312,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   border-color: rgba(52, 211, 153, 0.56);
 }
 .chat-remote-desktop-action-btn svg { display: block; }
+.chat-view [data-copy-ignore="true"],
+[data-copy-ignore="true"],
 .chat-dl-btn,
 .chat-html-preview-btn,
 .chat-attachment-dl-btn,
@@ -14319,12 +14321,20 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-tts-btn,
 .chat-tool-fold-btn,
 .chat-tool-fold-collapse,
+.chat-tool-activity-collapse-footer,
 .chat-tool-block-toggle,
 .chat-tool-detail-summary,
 .chat-user-message-fold-toggle,
 .chat-user-retry-btn,
 .chat-supervision-prompt-toggle,
 .chat-supervision-status-run-toggle,
+.chat-cron-run-toggle,
+.chat-memory-context-collapse-bottom,
+.chat-snapshot-toggle,
+.expandable-task-objective-toggle,
+.delegation-reply-card-findings > summary,
+.task-pair-card-payload-label,
+.task-pair-split-btn,
 .chat-loopback-actions,
 .chat-loopback-action,
 .chat-remote-desktop-actions,
@@ -14367,6 +14377,12 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-path-actions-badge:hover {
   background: rgba(14, 165, 233, 0.22);
   border-color: rgba(34, 211, 238, 0.62);
+}
+.chat-path-badge-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
 }
 .chat-path-badge-index {
   display: inline-flex;
@@ -14477,6 +14493,10 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   box-shadow: none;
   gap: 4px;
   font-size: 1em;
+}
+.chat-local-image-preview-caption .chat-path-badge-content {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .chat-local-image-preview-caption .chat-path-actions-badge .chat-path-link {
   min-width: 0;

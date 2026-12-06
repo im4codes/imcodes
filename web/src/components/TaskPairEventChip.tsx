@@ -408,7 +408,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
           <span class="task-pair-card-meta">
             <span class={`task-pair-chip-status status-${statusBadgeClass}`}>{status}</span>
             {eventTime && <time class="task-pair-card-time" dateTime={new Date(timestamp!).toISOString()}>{eventTime}</time>}
-            <span class={`task-pair-card-chevron${expanded ? ' is-expanded' : ''}`} aria-hidden="true">⌄</span>
+            <span class={`task-pair-card-chevron${expanded ? ' is-expanded' : ''}`} data-copy-ignore="true" aria-hidden="true">⌄</span>
           </span>
           <span class="task-pair-chip-task" title={title}>
             <svg class="task-pair-title-preview-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
@@ -427,6 +427,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
         {canOpenSplit && <button
           type="button"
           class="task-pair-split-btn"
+          data-copy-ignore="true"
           title={t('taskPair.panel_open_split')}
           aria-label={t('taskPair.panel_open_split')}
           onPointerEnter={closeHoverPreview}
@@ -474,7 +475,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
           {event.unusual && <span class="task-pair-chip-unusual">{t('taskPair.unusual')}</span>}
         </footer>}
         <details class="task-pair-card-payload">
-          <summary class="task-pair-card-payload-label">{t('taskPair.card_payload')}</summary>
+          <summary class="task-pair-card-payload-label" data-copy-ignore="true">{t('taskPair.card_payload')}</summary>
           <pre>{payloadJson}</pre>
         </details>
       </>}

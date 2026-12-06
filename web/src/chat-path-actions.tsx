@@ -129,13 +129,15 @@ function ChatPathActions({
   const copyText = badgePrefix ? `${badgePrefix}:(${path})` : formatCopyReference(path, label);
   const shouldRenderCode = asCode || code;
   const resolvedPathClass = pathClass ?? (shouldRenderCode ? 'chat-inline-code chat-path-link' : 'chat-path-link');
+  const useBadgeContentGroup = Boolean(compactPathBadge && badgePrefix);
+  const pathCopyProps = useBadgeContentGroup ? {} : { 'data-copy-text': copyText };
   const pathLabel = resolvedHandlers.onPathClick
     ? shouldRenderCode
-      ? <code class={resolvedPathClass} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</code>
-      : <span class={resolvedPathClass} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</span>
+      ? <code class={resolvedPathClass} {...pathCopyProps} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</code>
+      : <span class={resolvedPathClass} {...pathCopyProps} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</span>
     : shouldRenderCode
-      ? <code class={resolvedPathClass} title={path}>{nodeContent}</code>
-      : <span class={resolvedPathClass} title={path}>{nodeContent}</span>;
+      ? <code class={resolvedPathClass} {...pathCopyProps} title={path}>{nodeContent}</code>
+      : <span class={resolvedPathClass} {...pathCopyProps} title={path}>{nodeContent}</span>;
   const showDownload = !!resolvedHandlers.onDownload && chatPathHasFileExtension(path);
   const showHtmlPreview = canRenderHtmlPreviewAction(path, resolvedHandlers);
   const showImagePreview = !hideInlineImagePreview && !!resolvedHandlers.onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
@@ -146,11 +148,13 @@ function ChatPathActions({
 
   return (
     <>
-      <span class={actionsClass} data-copy-text={copyText}>
-        {compactPathBadge && badgePrefix && (
-          <span class="chat-path-badge-index">{badgePrefix}</span>
-        )}
-        {pathLabel}
+      <span class={actionsClass}>
+        {useBadgeContentGroup ? (
+          <span class="chat-path-badge-content" data-copy-text={copyText}>
+            <span class="chat-path-badge-index">{badgePrefix}</span>
+            {pathLabel}
+          </span>
+        ) : pathLabel}
         {showDownload && (
           <button
             type="button"
@@ -385,12 +389,13 @@ function ChatRemoteDesktopActions({
   };
 
   return (
-    <span class="chat-remote-desktop-actions-wrap" data-copy-text={title}>
+    <span class="chat-remote-desktop-actions-wrap">
       <button
         type="button"
         class="chat-remote-desktop-chip"
         data-testid="chat-remote-desktop-link"
         data-remote-desktop-id={targetId}
+        data-copy-text={title}
         title={title}
         aria-label={title}
         disabled={!onRemoteDesktopClick}

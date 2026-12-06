@@ -6057,10 +6057,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const target = event.target as HTMLElement | null;
       if (target?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
       const selection = doc.getSelection();
-      if (!selection || selection.isCollapsed || !selection.rangeCount
-        || !container.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      if (!selection || selection.isCollapsed || !selection.rangeCount) return;
+      const range = selection.getRangeAt(0);
+      const ancestor = range.commonAncestorContainer;
+      if (!container.contains(ancestor)) return;
+      const ancestorEl = ancestor.nodeType === Node.ELEMENT_NODE ? ancestor as Element : ancestor.parentElement;
+      if (ancestorEl?.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
       const text = selectionToPlainText(selection);
-      if (!text) return;
       event.clipboardData.setData('text/plain', text);
       event.preventDefault();
     };
@@ -8019,9 +8022,10 @@ function AttachmentDownloadButton({
   };
 
   return (
-    <span class="chat-attachment-row" data-copy-text={copyReference || att.daemonPath || label} style={error ? { color: '#ef4444' } : undefined}>
+    <span class="chat-attachment-row" style={error ? { color: '#ef4444' } : undefined}>
       <button
         class="chat-attachment-dl"
+        data-copy-text={copyReference || att.daemonPath || label}
         onClick={() => {
           setError(null);
           // Relative source references are still opened in the file browser.
@@ -8178,6 +8182,7 @@ function CronRunCard({ run, locale }: { run: CronRunTimelineProjection; locale?:
       <button
         type="button"
         class="chat-cron-run-toggle"
+        data-copy-ignore="true"
         aria-expanded={expanded}
         aria-controls={detailsId}
         onClick={() => setExpanded((value) => !value)}
@@ -8613,7 +8618,7 @@ const ChatEvent = memo(function ChatEvent({
           )}
           {findingsPreview && (
             <details>
-              <summary>{t('peerAuditResult.findingsPreview')}</summary>
+              <summary data-copy-ignore="true">{t('peerAuditResult.findingsPreview')}</summary>
               <ChatMarkdown text={findingsPreview} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onOpenLocalWebPreview={onOpenLocalWebPreview} />
             </details>
           )}
@@ -8690,7 +8695,7 @@ const ChatEvent = memo(function ChatEvent({
           {result && (
             verdict ? (
               <details class="delegation-reply-card-findings">
-                <summary>{t('peerAuditResult.findingsPreview')}</summary>
+                <summary data-copy-ignore="true">{t('peerAuditResult.findingsPreview')}</summary>
                 <div class="delegation-reply-card-body">
                   <ChatMarkdown
                     text={result}
@@ -9456,7 +9461,7 @@ const MemoryContextEvent = memo(function MemoryContextEvent({ event }: { event: 
           >
             <span class="chat-memory-context-status-title">{t(titleKey)}</span>
             <span class="chat-memory-context-status-summary">{statusSummary}</span>
-            <span class="chat-memory-context-caret">{expanded ? '▲' : '▼'}</span>
+            <span class="chat-memory-context-caret" data-copy-ignore="true">{expanded ? '▲' : '▼'}</span>
           </button>
         ) : (
           <div class="chat-memory-context-status-row">
@@ -9476,7 +9481,7 @@ const MemoryContextEvent = memo(function MemoryContextEvent({ event }: { event: 
       <button class="chat-memory-context-toggle" onClick={() => setExpanded((value) => !value)}>
         <span class="chat-memory-context-title">{t(titleKey)}</span>
         <span class="chat-memory-context-summary">{statusSummary}</span>
-        <span class="chat-memory-context-caret">{expanded ? '▲' : '▼'}</span>
+        <span class="chat-memory-context-caret" data-copy-ignore="true">{expanded ? '▲' : '▼'}</span>
       </button>
       {expanded && (
         <div class="chat-memory-context-body">
@@ -9525,7 +9530,7 @@ const MemoryContextEvent = memo(function MemoryContextEvent({ event }: { event: 
               </div>
             ))}
           </div>
-          <button class="chat-memory-context-collapse-bottom" onClick={() => setExpanded(false)}>
+          <button class="chat-memory-context-collapse-bottom" data-copy-ignore="true" onClick={() => setExpanded(false)}>
             {t('chat.memory_context_collapse_bottom')}
           </button>
         </div>
@@ -9542,6 +9547,7 @@ function SnapshotEvent({ event }: { event: TimelineEvent }) {
     <div class="chat-event chat-system">
       <button
         class="chat-snapshot-toggle"
+        data-copy-ignore="true"
         onClick={() => setExpanded(!expanded)}
       >
         {expanded ? '[-] Terminal snapshot' : '[+] Terminal snapshot'}

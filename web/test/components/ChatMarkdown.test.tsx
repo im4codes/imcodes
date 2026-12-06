@@ -1533,6 +1533,28 @@ describe('streaming render mode', () => {
       '查看 [RemoteDesktop: Mac Studio | id=6000000001] 与 [RemoteDesktop: Prod Win | id=srv_win_01] 以及 ./report.html\n\nconst ok = true;',
     );
 
+    // Fenced code blocks containing RemoteDesktop citations and downloadable/previewable file paths strip chrome buttons and preserve indentation & full citations
+    rerender(
+      <ChatMarkdown
+        text={[
+          '```sh',
+          '  connect [RemoteDesktop: Mac Studio | id=6000000001]',
+          '    open ./report.html',
+          '```',
+        ].join('\n')}
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onHtmlPreview={vi.fn()}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onRemoteDesktopQuote={onRemoteDesktopQuote}
+      />,
+    );
+    expect(container.querySelector('pre code [data-testid="chat-remote-desktop-copy-btn"]')).not.toBeNull();
+    expect(container.querySelector('pre code .chat-html-preview-btn')).not.toBeNull();
+    expect(domNodeToPlainText(container)).toBe(
+      'connect [RemoteDesktop: Mac Studio | id=6000000001]\n    open ./report.html',
+    );
+
     // Without onRemoteDesktopQuote (e.g. preview mode), quote button is omitted while copy button stays available even when chip click is disabled
     rerender(
       <ChatMarkdown

@@ -37,10 +37,19 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-tts-btn',
   'chat-tool-fold-btn',
   'chat-tool-fold-collapse',
+  'chat-tool-activity-collapse-footer',
   'chat-tool-block-toggle',
   'chat-tool-detail-summary',
   'chat-supervision-prompt-toggle',
   'chat-supervision-status-run-toggle',
+  'chat-cron-run-toggle',
+  'chat-memory-context-collapse-bottom',
+  'chat-memory-context-caret',
+  'chat-snapshot-toggle',
+  'expandable-task-objective-toggle',
+  'task-pair-split-btn',
+  'task-pair-card-chevron',
+  'task-pair-card-payload-label',
   'chat-code-lang',
   'chat-code-titlebar',
   'chat-code-header',
@@ -123,6 +132,58 @@ export function formatCopyReference(path: string, label?: string): string {
   return label && label !== path ? `${label} (${path})` : path;
 }
 
+function hasCopyableSubtreeContent(node: Node): boolean {
+  if (node.nodeType === 3 /* TEXT_NODE */) {
+    return (node.textContent ?? '').trim().length > 0;
+  }
+  if (node.nodeType === 11 /* DOCUMENT_FRAGMENT_NODE */) {
+    for (const child of Array.from(node.childNodes)) {
+      if (hasCopyableSubtreeContent(child)) return true;
+    }
+    return false;
+  }
+  if (node.nodeType !== 1 /* ELEMENT_NODE */) return false;
+  const el = node as Element;
+  if (hasIgnoredClass(el)) return false;
+  const tag = el.tagName;
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return false;
+  if (tag === 'IMG') {
+    const source = (el.getAttribute(CHAT_IMAGE_PATH_ATTR) || el.getAttribute('src'))?.trim();
+    const alt = el.getAttribute('alt')?.trim();
+    return Boolean((source && !/^(?:data|blob|javascript|vbscript):/i.test(source)) || alt);
+  }
+  for (const child of Array.from(el.childNodes)) {
+    if (hasCopyableSubtreeContent(child)) return true;
+  }
+  return false;
+}
+
+function walkPre(node: Node, out: CopyPart[]): void {
+  if (node.nodeType === 3 /* TEXT_NODE */) {
+    out.push(node.textContent ?? '');
+    return;
+  }
+  if (node.nodeType === 11 /* DOCUMENT_FRAGMENT_NODE */) {
+    for (const child of Array.from(node.childNodes)) walkPre(child, out);
+    return;
+  }
+  if (node.nodeType !== 1 /* ELEMENT_NODE */) return;
+  const el = node as Element;
+  if (hasIgnoredClass(el)) return;
+  const tag = el.tagName;
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+  const copyText = el.getAttribute(COPY_TEXT_ATTR)?.trim();
+  if (copyText && hasCopyableSubtreeContent(el)) {
+    out.push({ reference: copyText });
+    return;
+  }
+  if (tag === 'BR') {
+    out.push('\n');
+    return;
+  }
+  for (const child of Array.from(el.childNodes)) walkPre(child, out);
+}
+
 function walk(node: Node, out: CopyPart[], ctx: WalkContext): void {
   if (node.nodeType === 3 /* TEXT_NODE */) {
     out.push(node.textContent ?? '');
@@ -139,7 +200,7 @@ function walk(node: Node, out: CopyPart[], ctx: WalkContext): void {
   const tag = el.tagName;
   if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
   const copyText = el.getAttribute(COPY_TEXT_ATTR)?.trim();
-  if (copyText) {
+  if (copyText && hasCopyableSubtreeContent(el)) {
     if (BLOCK_TAGS.has(tag)) out.push('\n');
     out.push({ reference: copyText });
     if (BLOCK_TAGS.has(tag)) out.push('\n');
@@ -172,13 +233,12 @@ function walk(node: Node, out: CopyPart[], ctx: WalkContext): void {
   }
 
   if (tag === 'PRE') {
-    // Preserve preformatted text verbatim. If the <pre> wraps a single <code>
-    // element (the common markdown shape) use its textContent — otherwise
-    // fall back to the <pre>'s own textContent.
+    // Preserve preformatted whitespace and newlines verbatim while still
+    // stripping ignored action buttons and expanding citation references.
     const child = el.firstElementChild;
-    const source = child && child.tagName === 'CODE' ? child : el;
+    const source = child && child.tagName === 'CODE' && el.children.length === 1 ? child : el;
     out.push('\n');
-    out.push(source.textContent ?? '');
+    walkPre(source, out);
     out.push('\n');
     return;
   }
@@ -294,8 +354,28 @@ export function selectionToPlainText(sel: Selection | null): string {
   )?.closest(SELECTION_BOUNDARY);
   const start = boundary(range.startContainer);
   const end = boundary(range.endContainer);
-  if (start?.parentNode) range.setStartBefore(start);
-  if (end?.parentNode) range.setEndAfter(end);
+  const startAtTextEnd = (
+    range.startContainer.nodeType === Node.TEXT_NODE
+    && range.startOffset >= (range.startContainer.textContent?.length ?? 0)
+  );
+  const endAtTextStart = (
+    range.endContainer.nodeType === Node.TEXT_NODE
+    && range.endOffset === 0
+  );
+  if (start?.parentNode) {
+    if (startAtTextEnd && !start.contains(range.endContainer)) {
+      range.setStartAfter(start);
+    } else {
+      range.setStartBefore(start);
+    }
+  }
+  if (end?.parentNode) {
+    if (endAtTextStart && !end.contains(range.startContainer)) {
+      range.setEndBefore(end);
+    } else {
+      range.setEndAfter(end);
+    }
+  }
   return domNodeToPlainText(range.cloneContents());
 }
 
@@ -305,5 +385,5 @@ export function readChatClipboardText(html: string, plainText: string): string |
   const template = document.createElement('template');
   template.innerHTML = html;
   if (!template.content.querySelector(`${COPY_REFERENCE}, .chat-event`)) return null;
-  return domNodeToPlainText(template.content) || plainText;
+  return domNodeToPlainText(template.content);
 }

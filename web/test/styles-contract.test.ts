@@ -2619,6 +2619,8 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.chat-remote-desktop-actions\s*\{[^}]*display:\s*inline-flex/);
     expect(cssWithoutComments).toMatch(/\.chat-remote-desktop-action-btn\s*\{[^}]*display:\s*inline-flex/);
     const noSelectSelectors = [
+      '.chat-view [data-copy-ignore="true"]',
+      '[data-copy-ignore="true"]',
       '.chat-dl-btn',
       '.chat-html-preview-btn',
       '.chat-attachment-dl-btn',
@@ -2626,12 +2628,20 @@ describe('styles.css regression contracts', () => {
       '.chat-tts-btn',
       '.chat-tool-fold-btn',
       '.chat-tool-fold-collapse',
+      '.chat-tool-activity-collapse-footer',
       '.chat-tool-block-toggle',
       '.chat-tool-detail-summary',
       '.chat-user-message-fold-toggle',
       '.chat-user-retry-btn',
       '.chat-supervision-prompt-toggle',
       '.chat-supervision-status-run-toggle',
+      '.chat-cron-run-toggle',
+      '.chat-memory-context-collapse-bottom',
+      '.chat-snapshot-toggle',
+      '.expandable-task-objective-toggle',
+      '.delegation-reply-card-findings > summary',
+      '.task-pair-card-payload-label',
+      '.task-pair-split-btn',
       '.chat-loopback-actions',
       '.chat-loopback-action',
       '.chat-remote-desktop-actions',
@@ -2639,7 +2649,7 @@ describe('styles.css regression contracts', () => {
       '.chat-bubble-time',
       '.chat-sel-menu',
     ];
-    const noSelectMatch = cssWithoutComments.match(/\.chat-dl-btn,\s*\n\.chat-html-preview-btn[\s\S]*?\{[^}]*user-select:\s*none[^}]*-webkit-user-select:\s*none[^}]*\}/)?.[0] ?? '';
+    const noSelectMatch = cssWithoutComments.match(/\.chat-view \[data-copy-ignore="true"\],[\s\S]*?\{[^}]*user-select:\s*none[^}]*-webkit-user-select:\s*none[^}]*\}/)?.[0] ?? '';
     for (const sel of noSelectSelectors) {
       expect(noSelectMatch).toContain(sel);
     }

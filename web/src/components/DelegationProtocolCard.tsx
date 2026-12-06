@@ -66,7 +66,7 @@ export function DelegationReplyInstructionCardView({ card }: { card: DelegationR
           </span>
         )}
         <details class="delegation-protocol-card-raw">
-          <summary>{t('delegation.protocol.reply_raw', 'Raw instruction')}</summary>
+          <summary data-copy-ignore="true">{t('delegation.protocol.reply_raw', 'Raw instruction')}</summary>
           <pre>{card.raw}</pre>
         </details>
       </div>
