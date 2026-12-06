@@ -7,6 +7,7 @@ import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES } from '..
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared/capability-management.js';
+import { CAPABILITY_MCP_INPUT_SCHEMAS } from '../../src/daemon/capability-mcp-tools.js';
 import { TASK_PAIR_ECONOMY_POOL_SHORT_RULE, TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE } from '../../shared/task-pair.js';
 
 async function liveCatalog(mode?: 'static_full') {
@@ -109,16 +110,18 @@ describe('memory MCP bootstrap catalog', () => {
     expect(sessionClose?.inputSchema?.properties?.force?.description).toMatch(/discard/i);
     expect(sessionClose?.inputSchema?.properties?.force?.description).toContain('never unread receipts');
 
-    const capInstall = findCatalogTool(CAPABILITY_MCP_TOOL.INSTALL);
-    expect(capInstall?.inputSchema?.properties?.userIntent?.description).toContain('never treated as confirmation');
+    expect(
+      CAPABILITY_MCP_INPUT_SCHEMAS[CAPABILITY_MCP_TOOL.INSTALL].shape.userIntent.description,
+    ).toContain('never treated as confirmation');
     expect(
       (CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.INSTALL].inputSchema.properties?.userIntent as { description?: string } | undefined)?.description,
     ).toContain('never treated as confirmation');
 
-    const capManage = findCatalogTool(CAPABILITY_MCP_TOOL.MANAGE);
-    expect(capManage?.description).toMatch(/Explicit user.*uninstall/i);
-    expect(capManage?.description).toMatch(/retains credentials/i);
-    expect(capManage?.inputSchema?.properties?.userIntent?.description).toMatch(/Explicit user instruction/i);
+    expect(CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].description).toMatch(/Explicit user.*uninstall/i);
+    expect(CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].description).toMatch(/retains credentials/i);
+    expect(
+      CAPABILITY_MCP_INPUT_SCHEMAS[CAPABILITY_MCP_TOOL.MANAGE].shape.userIntent.description,
+    ).toMatch(/Explicit user instruction/i);
     expect(
       (CAPABILITY_MCP_TOOL_CONTRACTS[CAPABILITY_MCP_TOOL.MANAGE].inputSchema.properties?.userIntent as { description?: string } | undefined)?.description,
     ).toMatch(/Explicit user instruction/i);
