@@ -142,6 +142,25 @@ describe('pro-extension thin Capacitor bridge', () => {
       updatedAt: 123,
     });
 
+    await updateNativeProLiveActivity({
+      runningCount: 2,
+      totalCount: 5,
+      waitingCount: 1,
+      activeLabel: 'Brain',
+      urgentPrompt: 'Approve?',
+      locale: 'zh-CN',
+      updatedAt: 456,
+    });
+    expect(mockPlugin.updateLiveActivity).toHaveBeenCalledWith({
+      runningCount: 2,
+      totalCount: 5,
+      waitingCount: 1,
+      activeLabel: 'Brain',
+      urgentPrompt: 'Approve?',
+      locale: 'zh-CN',
+      updatedAt: 456,
+    });
+
     await triggerNativeProHapticSignature('warning');
     expect(mockPlugin.triggerHapticSignature).toHaveBeenCalledWith({ kind: 'warning' });
 

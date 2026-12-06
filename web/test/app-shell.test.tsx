@@ -20251,4 +20251,74 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
     vi.unstubAllGlobals();
   }, 20000);
+
+  it('forwards totalCount and UI locale in native Pro Live Activity updates and updates snapshotKey when session states change', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+        },
+      },
+    });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'running' },
+            { name: 'deck_srv1_b', project_name: 'Beta', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const ws1 = wsInstances[wsInstances.length - 1]!;
+    ws1.connected = true;
+    await act(async () => {
+      ws1.emit({ type: 'session.event', event: 'connected' });
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+          { name: 'deck_srv1_b', project: 'Beta', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+          { name: 'deck_srv1_c', project: 'Gamma', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(lastCall).toBeTruthy();
+      expect(lastCall?.runningCount).toBe(1);
+      expect(lastCall?.totalCount).toBe(3);
+      expect(lastCall?.waitingCount).toBe(0);
+      expect(lastCall?.locale).toBe('en');
+    });
+
+    view.unmount();
+    nativeState.value = false;
+    vi.unstubAllGlobals();
+  }, 20000);
 });

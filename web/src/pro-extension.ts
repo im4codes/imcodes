@@ -13,9 +13,11 @@ export type NativeProEventPayload =
 
 export interface NativeProLiveActivitySnapshot {
   runningCount: number;
+  totalCount?: number;
   waitingCount: number;
   activeLabel?: string;
   urgentPrompt?: string;
+  locale?: string;
   updatedAt: number;
 }
 

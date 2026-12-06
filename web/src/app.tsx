@@ -13519,7 +13519,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const runningMain = visibleMainSessions.filter((session) => isWorkingSessionState(session.state));
     const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
     const runningCount = runningMain.length + runningSubs.length;
+    const totalCount = Math.max(runningCount, visibleMainSessions.length + subSessions.length);
     const waitingCount = pendingQuestions.length;
+    const locale = (i18n?.resolvedLanguage || i18n?.language || '').trim() || undefined;
     const urgentPrompt = pendingQuestions[0]?.questions
       .map((item) => item.question.trim())
       .find(Boolean) || undefined;
@@ -13532,20 +13534,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || runningSubs[0]?.label?.trim()
       || runningSubs[0]?.sessionName
       || undefined;
-    const snapshotKey = JSON.stringify([runningCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '']);
+    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '']);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
     const timer = setTimeout(() => {
       lastNativeProLiveActivityKeyRef.current = snapshotKey;
       void updateNativeProLiveActivity({
         runningCount,
+        totalCount,
         waitingCount,
         ...(activeLabel ? { activeLabel } : {}),
         ...(urgentPrompt ? { urgentPrompt } : {}),
+        ...(locale ? { locale } : {}),
         updatedAt: Date.now(),
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, pendingQuestions, subSessions, visibleMainSessions]);
+  }, [activeSession, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, subSessions, visibleMainSessions]);
 
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
     .filter((session) => session.executionCloneKind !== EXECUTION_CLONE_KIND && typeof session.parentRunId !== 'string')
