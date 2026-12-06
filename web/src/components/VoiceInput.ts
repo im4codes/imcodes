@@ -30,7 +30,10 @@ import {
   type NativeSpeechRecognition,
   type VoiceRecognitionEngine,
 } from '../voice-recognition-backend.js';
-import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
+import {
+  REMOTE_VOICE_ERROR_CODES,
+  type RemoteVoiceProviderInfo,
+} from '@shared/remote-voice.js';
 import {
   applyVoiceHotwordPostProcess,
   stripVoiceHotwordHallucination,
@@ -76,6 +79,7 @@ import {
   markNativeRawPcmPermissionKnownGranted,
   primeRemoteVoiceCapture,
   probeRemoteMicPermission,
+  refreshRemoteVoiceProviders,
   resolveRemoteVoiceRoute,
   setRemoteVoiceFallbackNotice,
   startRemoteVoiceSession,
@@ -760,6 +764,7 @@ interface EagerRemoteStartState {
   maxAudioLevel?: number;
   onListeningChange?: (listening: boolean) => void;
   adoptedOwner: CaptureOwner | null;
+  wakeBusyDrainWait?: (() => void) | null;
   handoffPromise: Promise<void>;
   resolveHandoff: () => void;
   donePromise: Promise<void>;
@@ -817,6 +822,7 @@ function invalidateVoiceSessionsOnAuthScopeChange(): void {
     const eager = _pendingRemoteStart;
     _pendingRemoteStart = null;
     eager.aborted = true;
+    eager.wakeBusyDrainWait?.();
     cancelRemoteVoiceCapturePrime();
     if (eager.listeningNotified) {
       eager.listeningNotified = false;
@@ -3835,14 +3841,9 @@ export async function startListening(
       });
     }
 
-    // Run route resolution and any remaining prior-utterance WS drain in parallel while audio buffers locally.
-    const routePromise = resolveRemoteVoiceRoute();
-    if (_pendingRemoteStop) {
-      await _pendingRemoteStop;
-    }
-    const route = await routePromise;
-
-    if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+    const shouldAbortEagerBeforeRoute = (): boolean =>
+      eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope);
+    const finalizeAbortedEagerBeforeRoute = (): false => {
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
       cancelRemoteVoiceCapturePrime();
       if (eager.listeningNotified) {
@@ -3856,6 +3857,58 @@ export async function startListening(
       eager.resolveHandoff();
       eager.resolveDone();
       return false;
+    };
+
+    // Wait for any prior remote utterance WS drain to finish BEFORE resolving the next route,
+    // while local PCM capture (started above) keeps buffering uninterrupted in memory.
+    if (_pendingRemoteStop) {
+      await _pendingRemoteStop;
+      if (shouldAbortEagerBeforeRoute()) {
+        return finalizeAbortedEagerBeforeRoute();
+      }
+    }
+
+    let route = await resolveRemoteVoiceRoute();
+    if (
+      route.route === 'local_fallback'
+      && route.reason === REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY
+      && !eager.releasedToSend
+      && !shouldAbortEagerBeforeRoute()
+    ) {
+      for (const delayMs of [250, 300]) {
+        if (eager.releasedToSend || shouldAbortEagerBeforeRoute()) {
+          break;
+        }
+        await new Promise<void>((resolveWait) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (eager.wakeBusyDrainWait === finish) {
+              eager.wakeBusyDrainWait = null;
+            }
+            resolveWait();
+          };
+          eager.wakeBusyDrainWait = finish;
+          const timer = setTimeout(finish, delayMs);
+        });
+        if (eager.releasedToSend || shouldAbortEagerBeforeRoute()) {
+          break;
+        }
+        await refreshRemoteVoiceProviders({ timeoutMs: 800 });
+        if (eager.releasedToSend || shouldAbortEagerBeforeRoute()) {
+          break;
+        }
+        route = await resolveRemoteVoiceRoute();
+        if (route.route !== 'local_fallback' || route.reason !== REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY) {
+          break;
+        }
+      }
+    }
+
+    if (shouldAbortEagerBeforeRoute()) {
+      return finalizeAbortedEagerBeforeRoute();
     }
 
     if (route.route === 'remote') {
@@ -4667,6 +4720,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
 
   if (!abort && activePendingRemote) {
     activePendingRemote.releasedToSend = true;
+    activePendingRemote.wakeBusyDrainWait?.();
     const donePromise = activePendingRemote.donePromise;
     _listening = false;
     syncTtsVoiceSuppression();
@@ -4690,6 +4744,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     _pendingFinalizeAbort = null;
     if (activePendingRemote) {
       activePendingRemote.aborted = true;
+      activePendingRemote.wakeBusyDrainWait?.();
       if (_pendingRemoteStart === activePendingRemote) {
         _pendingRemoteStart = null;
       }

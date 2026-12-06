@@ -121,6 +121,8 @@ function formatRemoteVoiceModelLabel(choice: PcAppSpeechModelChoice): PcAppRemot
   return null;
 }
 
+const REMOTE_SESSION_STOP_DRAIN_WAIT_MS = 1_000;
+
 const PC_APP_REMOTE_ERROR_ALLOWLIST = new Set<string>([
   'provider_offline',
   'provider_not_ready',
@@ -1512,6 +1514,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
       emitWorkerUtteranceEvent(utt, { type: 'end' });
       resolveUtteranceWaiters(utt);
+      emitRemoteProviderInfoChanged();
     }
 
     appendVoiceLog(`mlx serve shutdown variant=${worker.variant}`);
@@ -1708,6 +1711,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
               }
               emitWorkerUtteranceEvent(utt, parsed);
               resolveUtteranceWaiters(utt);
+              emitRemoteProviderInfoChanged();
             }
             continue;
           }
@@ -1752,6 +1756,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           }
           emitWorkerUtteranceEvent(utt, { type: 'end' });
           resolveUtteranceWaiters(utt);
+          emitRemoteProviderInfoChanged();
         }
       });
 
@@ -1783,6 +1788,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           }
           emitWorkerUtteranceEvent(utt, { type: 'end' });
           resolveUtteranceWaiters(utt);
+          emitRemoteProviderInfoChanged();
         }
       });
 
@@ -2005,6 +2011,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         detachAndAbortWorker(worker, utt);
         resolveUtteranceWaiters(utt);
         emitWorkerUtteranceEvent(utt, { type: 'end' });
+        emitRemoteProviderInfoChanged();
         return;
       }
 
@@ -2013,6 +2020,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         if (worker) worker.utterance = null;
         resolveUtteranceWaiters(utt);
         emitWorkerUtteranceEvent(utt, { type: 'end' });
+        emitRemoteProviderInfoChanged();
         return;
       }
 
@@ -2024,6 +2032,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         worker.utterance = null;
         resolveUtteranceWaiters(utt);
         shutdownMlxWorker(worker);
+        emitRemoteProviderInfoChanged();
         return;
       }
 
@@ -2048,6 +2057,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           }
           emitWorkerUtteranceEvent(utt, { type: 'end' });
           resolveUtteranceWaiters(utt);
+          emitRemoteProviderInfoChanged();
           done();
         }, QWEN_LOCAL_FINALIZE_TIMEOUT_MS);
       });
@@ -2069,6 +2079,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         child.kill('SIGTERM');
       } catch { /* already exited */ }
       notifyVoiceEvent({ type: 'end' });
+      emitRemoteProviderInfoChanged();
       return;
     }
     try {
@@ -2095,6 +2106,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           activeChild = null;
           activeChildIsMlx = false;
           activeChildSource = undefined;
+          emitRemoteProviderInfoChanged();
         }
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
         done();
@@ -2227,6 +2239,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           };
           worker.utterance = utterance;
           activeWorkerUtterance = utterance;
+          emitRemoteProviderInfoChanged();
           clearPendingStartIfCurrent();
           try {
             const hotwordsTerms = normalizePcAppVoiceHotwordsTerms(options?.hotwords);
@@ -2271,6 +2284,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             if (activeWorkerUtterance === utterance) {
               activeWorkerUtterance = null;
             }
+            emitRemoteProviderInfoChanged();
             shutdownMlxWorker(worker);
           }
         }
@@ -2382,6 +2396,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     activeChild = child;
     activeChildIsMlx = isMlxHelper;
     activeChildSource = options?.source;
+    emitRemoteProviderInfoChanged();
 
     let stdoutBuffer = '';
     let stderrBuffer = '';
@@ -2457,6 +2472,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         activeChild = null;
         activeChildIsMlx = false;
         activeChildSource = undefined;
+        emitRemoteProviderInfoChanged();
         if (code && code !== 0) {
           const message = stderrBuffer.trim();
           emitSafe({
@@ -2475,6 +2491,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         activeChild = null;
         activeChildIsMlx = false;
         activeChildSource = undefined;
+        emitRemoteProviderInfoChanged();
       }
       emitSafe({ type: 'error', code: 'helper_spawn_failed', message: err.message });
       emitSafe({ type: 'end' });
@@ -2626,6 +2643,33 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     return selectedInputDevice;
   };
 
+    const waitForStopRequestedRemoteDrain = (
+      utt: ActiveWorkerUtterance,
+      timeoutMs: number,
+    ): Promise<void> => {
+      if (controllerDisposed || activeRemoteSession?.utt !== utt || !utt.stopRequested) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          resolve();
+        };
+        utt.waitersForEnd.push(done);
+        timer = setTimeout(done, timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      });
+    };
+
     const startRemoteSession = async (options: {
       sessionId: string;
       locale?: string;
@@ -2640,6 +2684,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       if (controllerDisposed) {
         appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=controller_disposed sessionId=${sessionId}`);
         return { ok: false, error: 'not_ready' };
+      }
+      const hasLocalActiveInitial = Boolean(
+        activeChild
+        || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
+      );
+      if (!hasLocalActiveInitial && activeRemoteSession?.utt.stopRequested) {
+        appendVoiceLog(
+          `startRemoteSession draining stopping remote session sessionId=${sessionId} prev=${activeRemoteSession.sessionId}`,
+        );
+        await waitForStopRequestedRemoteDrain(activeRemoteSession.utt, REMOTE_SESSION_STOP_DRAIN_WAIT_MS);
+        if (controllerDisposed) {
+          appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=controller_disposed sessionId=${sessionId}`);
+          return { ok: false, error: 'not_ready' };
+        }
       }
       const hasLocalActive = Boolean(
         activeChild

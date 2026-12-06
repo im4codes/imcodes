@@ -3583,4 +3583,116 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       vi.useRealTimers();
     }
   });
+
+  it('emits busy=false when local dictation ends and drains stopRequested remote session before busy rejection', async () => {
+    vi.useFakeTimers();
+    try {
+      const weights = Buffer.from('weights-busy-drain');
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-ctrl-0.6b',
+          revision: 'ctrl1',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-ctrl-1.7b',
+          revision: 'ctrl17',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+
+      const dir = path.join(tempDir, 'busy-drain');
+      mkdirSync(path.join(dir, 'speech-models', '0.6b'), { recursive: true });
+      writeFileSync(path.join(dir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+      writeFileSync(path.join(dir, 'speech-models', '0.6b', '.verified-ctrl1'), '');
+
+      const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+      const remoteEvents: PcAppRemoteVoiceEvent[] = [];
+
+      const voice = createPcAppVoiceController({
+        platform: 'linux',
+        arch: 'x64',
+        userDataDir: dir,
+        linuxSpeechHelperPath: '/opt/imcodes/imcodes-speech-linux',
+        useResidentMlxWorker: true,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted',
+        askForMediaAccess: async () => true,
+        manifests,
+        runHelperAsync: async (_bin, args) => {
+          if (args[0] === 'probe') {
+            return JSON.stringify({
+              ok: true,
+              gpuName: 'NVIDIA A100-SXM4-80GB',
+              vramMb: 81151,
+              adapterIndex: 0,
+              provider: 'cuda',
+              cudaEligible: true,
+              localAsrSupported: true,
+            });
+          }
+          return '[]';
+        },
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          procs.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
+      await voice.setSpeechModel('qwen3-0.6b');
+      await voice.getRemoteProviderInfo();
+
+      // 1. Local resident worker start emits busy=true and end emits busy=false
+      remoteEvents.length = 0;
+      expect(await voice.startListening({ source: 'global', onEvent: () => {} })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"ready","variant":"0.6b","provider":"cuda"}\n{"type":"start"}\n');
+      expect(remoteEvents).toContainEqual(
+        expect.objectContaining({ type: 'provider.info', info: expect.objectContaining({ busy: true }) }),
+      );
+      const stopLocalP = voice.stopListening({ abort: false, source: 'global' });
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"本地说完","isFinal":true}\n{"type":"end"}\n');
+      await stopLocalP;
+      expect(remoteEvents).toContainEqual(
+        expect.objectContaining({ type: 'provider.info', info: expect.objectContaining({ busy: false }) }),
+      );
+
+      // 2. While rem-drain-1 has stopRequested=true, rem-drain-2 waits boundedly and succeeds once rem-drain-1 ends
+      expect(await voice.startRemoteSession({ sessionId: 'rem-drain-1' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopDrain1P = voice.stopRemoteSession({ sessionId: 'rem-drain-1' });
+      const startDrain2P = voice.startRemoteSession({ sessionId: 'rem-drain-2' });
+
+      // Finish rem-drain-1 after 120ms (inside 1000ms drain wait window) -> rem-drain-2 must succeed!
+      await vi.advanceTimersByTimeAsync(120);
+      procs[0]!.stdout.emit('data', '{"type":"result","text":"第一句","isFinal":true}\n{"type":"end"}\n');
+      expect(await stopDrain1P).toEqual({ ok: true });
+      expect(await startDrain2P).toEqual({ ok: true });
+
+      // 3. Active non-stopping rem-drain-2 still rejects immediately with busy
+      expect(await voice.startRemoteSession({ sessionId: 'rem-active-reject' })).toEqual({ ok: false, error: 'busy' });
+
+      // 4. Permanently stuck stopRequested remote session times out boundedly (~1000ms) -> busy
+      const stopStuckP = voice.stopRemoteSession({ sessionId: 'rem-drain-2' });
+      const startTimedOutP = voice.startRemoteSession({ sessionId: 'rem-drain-timeout' });
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(await startTimedOutP).toEqual({ ok: false, error: 'busy' });
+
+      procs[0]!.stdout.emit('data', '{"type":"end"}\n');
+      await stopStuckP;
+      await voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

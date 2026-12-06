@@ -6607,4 +6607,213 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('awaits _pendingRemoteStop before querying providers and recovers from transient provider_busy across VoiceInput and startRemoteVoiceSession', async () => {
+    vi.useFakeTimers();
+    try {
+      const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-busy-recovery' });
+
+      // Part 1: VoiceInput back-to-back utterances must finish _pendingRemoteStop BEFORE querying stale /providers
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      FakeWebSocket.instances.length = 0;
+
+      let utterance1Ended = false;
+      const providerFetchesDuringStop: boolean[] = [];
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(async () => {
+        providerFetchesDuringStop.push(utterance1Ended);
+        return {
+          primaryDeviceId: 'pc-1',
+          canManageServerSharing: false,
+          providers: [{
+            deviceId: 'pc-1',
+            displayName: 'PC',
+            model: 'm',
+            modelLabel: 'm',
+            ready: true,
+            busy: !utterance1Ended,
+            shareScope: 'account',
+            isOwnDevice: true,
+          }],
+        };
+      });
+
+      const r1: string[] = [];
+      const s1P = VoiceInput.startListening((t, f) => { if (f) r1.push(t); });
+      await vi.advanceTimersByTimeAsync(10);
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.emitOpen();
+      const f1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+      ws1.emitMessage({ type: 'voice.session.ready', sessionId: f1.sessionId });
+      expect(await s1P).toBe(true);
+
+      // Begin stopping #1 (ws1 stays open draining) AND mark cache stale right as #2 starts
+      const stop1P = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(5);
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: true, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now() - 60_000,
+      });
+
+      const r2: string[] = [];
+      const s2P = VoiceInput.startListening((t, f) => { if (f) r2.push(t); });
+      await vi.advanceTimersByTimeAsync(20);
+      // MUST NOT have queried /providers while ws1 is still draining!
+      expect(providerFetchesDuringStop).toEqual([]);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      // Emit #1 completion -> now #2 queries /providers (sees busy: false!) and opens ws2 without fallback
+      utterance1Ended = true;
+      ws1.emitMessage({ type: 'voice.session.result', sessionId: f1.sessionId, text: '一句完成', isFinal: true });
+      ws1.emitMessage({ type: 'voice.session.end', sessionId: f1.sessionId });
+      await stop1P;
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(providerFetchesDuringStop).toEqual([true]);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      const ws2 = FakeWebSocket.instances[1]!;
+      ws2.emitOpen();
+      const f2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
+      ws2.emitMessage({ type: 'voice.session.ready', sessionId: f2.sessionId });
+      expect(await s2P).toBe(true);
+      expect(getRemoteVoiceState().fallbackNotice).toBeNull();
+      ws2.emitMessage({ type: 'voice.session.result', sessionId: f2.sessionId, text: '二句直通', isFinal: true });
+      ws2.emitMessage({ type: 'voice.session.end', sessionId: f2.sessionId });
+      await VoiceInput.stopListening({ abort: false });
+      expect(r1).toEqual(['一句完成']);
+      expect(r2).toEqual(['二句直通']);
+
+      // Part 2: VoiceInput bounded route re-check recovers when initial /providers reports provider_busy then frees
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: true, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now() - 60_000,
+      });
+      FakeWebSocket.instances.length = 0;
+      let routeCalls = 0;
+      apiMocks.fetchRemoteVoiceProviders.mockImplementation(async () => {
+        routeCalls += 1;
+        return {
+          primaryDeviceId: 'pc-1',
+          canManageServerSharing: false,
+          providers: [{
+            deviceId: 'pc-1',
+            displayName: 'PC',
+            model: 'm',
+            modelLabel: 'm',
+            ready: true,
+            busy: routeCalls < 2,
+            shareScope: 'account',
+            isOwnDevice: true,
+          }],
+        };
+      });
+      const rRecover: string[] = [];
+      const recoverP = VoiceInput.startListening((t, f) => { if (f) rRecover.push(t); });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const wsRecover = FakeWebSocket.instances[0]!;
+      wsRecover.emitOpen();
+      const fRecover = JSON.parse(wsRecover.sent[0]!) as { sessionId: string };
+      wsRecover.emitMessage({ type: 'voice.session.ready', sessionId: fRecover.sessionId });
+      expect(await recoverP).toBe(true);
+      wsRecover.emitMessage({ type: 'voice.session.end', sessionId: fRecover.sessionId });
+      await VoiceInput.stopListening({ abort: false });
+
+      // Part 3: startRemoteVoiceSession pre-ready provider_busy retries with fresh sessionId + preserves buffered PCM
+      FakeWebSocket.instances.length = 0;
+      const retrySessionP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        onResult: () => {},
+        busyRetryDelayMs: 100,
+        maxBusyRetries: 2,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsRetry = FakeWebSocket.instances[0]!;
+      wsRetry.emitOpen();
+      audio.emitSamples(new Float32Array([0.5, -0.5]));
+      const start1 = JSON.parse(wsRetry.sent[0]!) as { sessionId: string; type: string };
+      expect(start1.type).toBe('voice.session.start');
+      wsRetry.emitMessage({ type: 'voice.session.error', sessionId: start1.sessionId, code: 'provider_busy' });
+
+      // Advance retry delay -> sends second voice.session.start with a NEW sessionId!
+      await vi.advanceTimersByTimeAsync(110);
+      const start2 = JSON.parse(wsRetry.sent[1]!) as { sessionId: string; type: string };
+      expect(start2.type).toBe('voice.session.start');
+      expect(start2.sessionId).not.toBe(start1.sessionId);
+      wsRetry.emitMessage({ type: 'voice.session.ready', sessionId: start2.sessionId });
+      const retryOutcome = await retrySessionP;
+      expect(retryOutcome).toMatchObject({ ok: true });
+      // Flushed pre-roll audio onto the recovered sessionId
+      const audioFrames = wsRetry.sent
+        .map((raw) => JSON.parse(raw) as { type: string; sessionId?: string })
+        .filter((f) => f.type === 'voice.session.audio');
+      expect(audioFrames.some((f) => f.sessionId === start2.sessionId)).toBe(true);
+      if (retryOutcome.ok) {
+        const stopDone = retryOutcome.handle.stop(false);
+        wsRetry.emitMessage({ type: 'voice.session.end', sessionId: start2.sessionId });
+        await stopDone;
+      }
+
+      // Part 4: Genuine long-lived provider_busy (> maxBusyRetries) fails cleanly with bufferedPcm,
+      // and handle.stop(false) mid-retry settles IMMEDIATELY without waiting out busyRetryDelayMs!
+      FakeWebSocket.instances.length = 0;
+      const failBusyP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        onResult: () => {},
+        busyRetryDelayMs: 50,
+        maxBusyRetries: 1,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsFail = FakeWebSocket.instances[0]!;
+      wsFail.emitOpen();
+      audio.emitSamples(new Float32Array([0.25, -0.25]));
+      const sf1 = JSON.parse(wsFail.sent[0]!) as { sessionId: string };
+      wsFail.emitMessage({ type: 'voice.session.error', sessionId: sf1.sessionId, code: 'provider_busy' });
+      await vi.advanceTimersByTimeAsync(60);
+      const sf2 = JSON.parse(wsFail.sent[1]!) as { sessionId: string };
+      wsFail.emitMessage({ type: 'voice.session.error', sessionId: sf2.sessionId, code: 'provider_busy' });
+      const exhausted = await failBusyP;
+      expect(exhausted).toMatchObject({ ok: false, cancelled: false, reason: 'provider_busy' });
+      if (!exhausted.ok) {
+        expect(exhausted.bufferedPcm?.length).toBeGreaterThan(0);
+      }
+
+      // Release mid-retry cancels wait timer immediately (even with 5000ms delay!)
+      FakeWebSocket.instances.length = 0;
+      let releaseHandle: { stop: (abort?: boolean) => Promise<void> } | null = null;
+      const cancelMidRetryP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        onResult: () => {},
+        onCaptureStarted: (h) => { releaseHandle = h; },
+        busyRetryDelayMs: 5_000,
+        maxBusyRetries: 2,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsCancel = FakeWebSocket.instances[0]!;
+      wsCancel.emitOpen();
+      audio.emitSamples(new Float32Array([0.2, -0.2]));
+      const sc1 = JSON.parse(wsCancel.sent[0]!) as { sessionId: string };
+      wsCancel.emitMessage({ type: 'voice.session.error', sessionId: sc1.sessionId, code: 'provider_busy' });
+      await releaseHandle!.stop(false);
+      const midCancelRes = await cancelMidRetryP;
+      expect(midCancelRes).toMatchObject({ ok: false, cancelled: false, reason: 'provider_busy' });
+      expect(wsCancel.sent.filter((raw) => JSON.parse(raw).type === 'voice.session.start')).toHaveLength(1);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+    }
+  });
 });

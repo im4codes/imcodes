@@ -1,4 +1,5 @@
 import {
+  REMOTE_VOICE_ERROR_CODES,
   REMOTE_VOICE_MAX_PCM_CHUNK_BYTES,
   REMOTE_VOICE_SAMPLE_RATE,
   REMOTE_VOICE_WS_PATH,
@@ -39,6 +40,8 @@ function getApiBaseUrlSafe(): string {
 }
 
 export const REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS = 3_000;
+export const REMOTE_VOICE_CLIENT_BUSY_RETRIES = 2;
+export const REMOTE_VOICE_CLIENT_BUSY_RETRY_DELAY_MS = 250;
 export const REMOTE_VOICE_CLIENT_STOP_DRAIN_MS = 5_000;
 export const REMOTE_VOICE_CLIENT_HTTP_ASR_STOP_DRAIN_MS = 28_000;
 export const REMOTE_VOICE_CLIENT_PING_INTERVAL_MS = 4_000;
@@ -744,6 +747,8 @@ export interface StartRemoteVoiceSessionOptions {
   pongTimeoutMs?: number;
   sendStallTimeoutMs?: number;
   maxBufferedBytes?: number;
+  maxBusyRetries?: number;
+  busyRetryDelayMs?: number;
   fetchTicket?: (options?: { signal?: AbortSignal }) => Promise<{ ticket: string }>;
   getWsBaseUrl?: () => string;
   createSocket?: (url: string) => WebSocket;
@@ -1605,8 +1610,10 @@ export async function startRemoteVoiceSession(
   | { ok: true; cancelled?: false; handle: ActiveRemoteVoiceSessionHandle }
   | { ok: false; cancelled: boolean; reason: string; bufferedPcm?: Int16Array }
 > {
-  const sessionId = makeSessionId();
+  let sessionId = makeSessionId();
   const readyTimeoutMs = opts.readyTimeoutMs ?? REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS;
+  const maxBusyRetries = Math.max(0, opts.maxBusyRetries ?? REMOTE_VOICE_CLIENT_BUSY_RETRIES);
+  const busyRetryDelayMs = Math.max(10, opts.busyRetryDelayMs ?? REMOTE_VOICE_CLIENT_BUSY_RETRY_DELAY_MS);
   const stopDrainMs = opts.stopDrainMs ?? REMOTE_VOICE_CLIENT_STOP_DRAIN_MS;
   const pingIntervalMs = opts.pingIntervalMs ?? REMOTE_VOICE_CLIENT_PING_INTERVAL_MS;
   const pongTimeoutMs = opts.pongTimeoutMs ?? REMOTE_VOICE_CLIENT_PONG_TIMEOUT_MS;
@@ -1649,6 +1656,8 @@ export async function startRemoteVoiceSession(
   let adoptedPrime: PrimedRemoteVoiceCapture | null = null;
   let ws: WebSocket | null = null;
   let readyTimer: ReturnType<typeof setTimeout> | null = null;
+  let busyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let busyRetryCount = 0;
   let livenessTimer: ReturnType<typeof setInterval> | null = null;
   let offlineCleanup: (() => void) | null = null;
   let connectPhase: 'ticket' | 'ws_open' | 'ws_ready' = 'ticket';
@@ -1859,7 +1868,15 @@ export async function startRemoteVoiceSession(
     if (p) await p;
   };
 
+  const clearBusyRetryTimer = () => {
+    if (busyRetryTimer !== null) {
+      clearTimeout(busyRetryTimer);
+      busyRetryTimer = null;
+    }
+  };
+
   const cleanupWs = () => {
+    clearBusyRetryTimer();
     if (!ticketAbortCtrl.signal.aborted) {
       ticketAbortCtrl.abort();
     }
@@ -1957,6 +1974,7 @@ export async function startRemoteVoiceSession(
   let setupFailed = false;
   const beginTermination = (reason: string): boolean => {
     if (cancelled || terminated) return false;
+    clearBusyRetryTimer();
     terminated = true;
     terminalReason = reason;
     setupFailed = true;
@@ -2032,6 +2050,7 @@ export async function startRemoteVoiceSession(
   };
 
   const cancelOrStopEarly = () => {
+    clearBusyRetryTimer();
     cancelled = true;
     terminated = true;
     terminalReason = 'cancelled';
@@ -2066,6 +2085,14 @@ export async function startRemoteVoiceSession(
         return;
       }
       stoppedByCaller = true;
+      if (busyRetryTimer !== null && !readyReceived && !readySettled) {
+        clearBusyRetryTimer();
+        await stopCaptureBeforeDrain();
+        handlePreReadyFailure(REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY);
+        await readyPromise;
+        cleanupWs();
+        return;
+      }
       await stopCaptureBeforeDrain();
       if (!readyReceived) {
         const outcome = await readyPromise;
@@ -2487,9 +2514,11 @@ export async function startRemoteVoiceSession(
     const wsUrl = `${wsBase.replace(/^http/, 'ws').replace(/\/$/, '')}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
     ws = opts.createSocket ? opts.createSocket(wsUrl) : new WebSocket(wsUrl);
 
-    ws.addEventListener('open', () => {
-      connectPhase = 'ws_ready';
-      if (cancelled || terminated || !ws) return;
+    const sendVoiceSessionStart = (isRetry = false) => {
+      if (cancelled || terminated || readySettled || !ws) return;
+      if (isRetry && (stoppedByCaller || opts.signal?.aborted || ws.readyState !== WebSocket.OPEN)) {
+        return;
+      }
       const livePayload = opts.resolveStartPayload?.();
       if (livePayload && !livePayload.valid) {
         if (beginTermination('auth_scope_changed')) {
@@ -2522,6 +2551,12 @@ export async function startRemoteVoiceSession(
           });
         }
       }
+    };
+
+    ws.addEventListener('open', () => {
+      connectPhase = 'ws_ready';
+      if (cancelled || terminated || !ws) return;
+      sendVoiceSessionStart();
     });
 
     ws.addEventListener('message', (event) => {
@@ -2580,6 +2615,40 @@ export async function startRemoteVoiceSession(
         return;
       }
       if (frame.type === 'voice.session.error') {
+        if (
+          frame.code === REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY
+          && !readySettled
+          && !cancelled
+          && !terminated
+          && !stoppedByCaller
+          && !opts.signal?.aborted
+          && busyRetryCount < maxBusyRetries
+        ) {
+          busyRetryCount += 1;
+          clearBusyRetryTimer();
+          busyRetryTimer = setTimeout(() => {
+            busyRetryTimer = null;
+            if (
+              cancelled
+              || terminated
+              || stoppedByCaller
+              || readySettled
+              || opts.signal?.aborted
+              || !ws
+              || ws.readyState !== WebSocket.OPEN
+            ) {
+              if (!cancelled && !terminated && !readySettled) {
+                handlePreReadyFailure(
+                  stoppedByCaller ? REMOTE_VOICE_ERROR_CODES.PROVIDER_BUSY : 'ws_closed',
+                );
+              }
+              return;
+            }
+            sessionId = makeSessionId();
+            sendVoiceSessionStart(true);
+          }, busyRetryDelayMs);
+          return;
+        }
         endReceived = true;
         if (!beginTermination(frame.code)) return;
         runAfterDrain(cancelled, () => {
