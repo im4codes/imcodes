@@ -5360,14 +5360,16 @@ describe('App shell', () => {
       expect(wsInstances[0].disconnect).not.toHaveBeenCalled();
       expect(activePaneName()).toBe('deck_alpha_notes');
 
-      // Open shared entry -> shows shared pane + shared-return-guide
+      // Open shared entry -> shows shared pane without floating shared-return-guide, marks origin in ServerIconBar
       fireEvent.click((await screen.findByText('Shared Beta')).closest('button')!);
       await expectActive('deck_beta_brain');
-      expect(screen.getByTestId('shared-return-guide')).toBeTruthy();
-
-      // Return to owned server via shared-return-guide button -> clears shared state in-app without reload
-      fireEvent.click(screen.getByTestId('shared-return-guide').querySelector('.shared-return-guide-return')!);
       expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+      expect(screen.getByTestId('server-icon-bar').getAttribute('data-return-hint-server-id')).toBe('srv-1');
+
+      // Return to owned server via origin server icon -> clears shared state and return hint in-app without reload
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+      expect(screen.getByTestId('server-icon-bar').getAttribute('data-return-hint-server-id')).toBe('');
       await expectActive('deck_alpha_notes');
     }, 30_000);
 
@@ -8740,14 +8742,13 @@ describe('App shell', () => {
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active-dispatch-id')).toBe('dispatch-live-2');
     });
-    const guide = await screen.findByTestId('shared-return-guide');
-    expect(guide.textContent).toContain('share.sharedWithMe.guideReturn');
-    expect(guide.textContent).toContain('share.sharedWithMe.guideDismiss');
+    expect(screen.queryByTestId('shared-return-guide')).toBeNull();
     expect(screen.getByTestId('server-icon-bar').getAttribute('data-return-hint-server-id')).toBe('srv-1');
 
-    fireEvent.click(screen.getByRole('button', { name: 'share.sharedWithMe.guideDismiss' }));
+    fireEvent.click(screen.getByText('server-select-srv-1'));
+    await screen.findByTestId('session-pane-deck_alpha_brain');
     expect(screen.queryByTestId('shared-return-guide')).toBeNull();
-    expect(screen.getByText('server-select-srv-1')).toBeTruthy();
+    expect(screen.getByTestId('server-icon-bar').getAttribute('data-return-hint-server-id')).toBe('');
   }, 20_000);
 
   it.each([false, true])('retains the previous shared server after dismiss and inventory refresh (mobile=%s)', async (mobile) => {
@@ -8786,8 +8787,11 @@ describe('App shell', () => {
       await screen.findByTestId('session-pane-deck_local_brain');
       await openProject('Project other');
       await screen.findByTestId('session-pane-deck_other_brain');
-      fireEvent.click(within(screen.getByTestId('shared-return-guide')).getByRole('button', { name: 'share.sharedWithMe.guideDismiss' }));
       expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+      if (mobile) {
+        expect(view.container.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeTruthy();
+        expect(screen.getByTestId('shared-return-quick-btn')).toBeTruthy();
+      }
       const refresh = intervals.mock.calls.find(([, ms]) => ms === 30_000)![0] as () => void;
       await act(async () => { refresh(); await Promise.resolve(); });
       if (mobile) {
@@ -8904,7 +8908,9 @@ describe('App shell', () => {
       expect(window.location.hash).toBe('#/srv-shared/deck_beta_brain?shared=share-settled-switch');
     });
 
-    fireEvent.click(screen.getByTestId('shared-return-guide').querySelector('.shared-return-guide-return')!);
+    expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+    expect(screen.getByTestId('server-icon-bar').getAttribute('data-return-hint-server-id')).toBe('srv-1');
+    fireEvent.click(screen.getByText('server-select-srv-1'));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
@@ -8919,6 +8925,69 @@ describe('App shell', () => {
       sessionName: 'deck_alpha_brain',
       sharedEntryId: null,
     });
+  }, 20_000);
+
+  it('shows pulsing mobile header return hint and inline quick-return button instead of floating popover, and clears them on return', async () => {
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const sharedEntry = {
+        id: 'share-mobile-quick-return',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant',
+        status: 'active',
+        targetLabel: 'Shared Beta',
+        target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+      } as const;
+      discoverSharedEntriesMock.mockResolvedValue([sharedEntry]);
+      openSharedEntryMock.mockResolvedValue(sharedMainOpenResult(
+        'share-mobile-quick-return',
+        'dispatch-mobile-quick-return',
+      ));
+
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      expect(view.container.querySelector('.mobile-server-btn')).toBeTruthy();
+      expect(view.container.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeNull();
+      expect(screen.queryByTestId('shared-return-quick-btn')).toBeNull();
+
+      // Open mobile sidebar and enter shared workspace
+      fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+      await waitFor(() => expect(screen.getByTitle('Server bar')).toBeTruthy());
+      ensureMobileSidebarServerListExpanded(view.container);
+      fireEvent.click((await screen.findByText('Shared Beta')).closest('button')!);
+      await screen.findByTestId('session-pane-deck_beta_brain');
+
+      // Floating popover must never render; header button pulses and inline quick-return button renders in .mobile-server-bar
+      expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+      const mobileBar = view.container.querySelector('.mobile-server-bar')!;
+      expect(mobileBar.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeTruthy();
+      const quickBtn = within(mobileBar as HTMLElement).getByTestId('shared-return-quick-btn');
+      expect(quickBtn.classList.contains('mobile-shared-return-btn')).toBe(true);
+      expect(quickBtn.getAttribute('aria-label')).toContain('share.sharedWithMe.guideReturn');
+      expect(quickBtn.getAttribute('title')).toContain('share.sharedWithMe.guideReturn');
+
+      // Origin server inside mobile server menu also retains .server-return-hint
+      fireEvent.click(mobileBar.querySelector('.mobile-server-btn')!);
+      const menu = view.container.querySelector('.mobile-server-menu')!;
+      expect(menu.querySelector('.mobile-server-menu-server.server-return-hint')).toBeTruthy();
+
+      // Tapping inline quick-return button switches back to origin server and clears all return hints
+      fireEvent.click(quickBtn);
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      expect(window.location.hash).toBe('#/srv-1/deck_alpha_brain');
+      expect(view.container.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeNull();
+      expect(screen.queryByTestId('shared-return-quick-btn')).toBeNull();
+      expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
   }, 20_000);
 
   it('does not let a pending shared open undo Back to dashboard', async () => {
@@ -9761,6 +9830,7 @@ describe('App shell', () => {
     expect(window.location.hash).toBe('#/srv-shared/deck_beta_brain?shared=share-refresh-1');
     expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
     expect(screen.queryByTestId('shared-return-guide')).toBeNull();
+    expect(screen.queryByTestId('shared-return-quick-btn')).toBeNull();
     await waitFor(() => {
       expect(wsInstances.some((instance) => instance.options?.shareTarget === sharedEntry.target)).toBe(true);
     });

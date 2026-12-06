@@ -14169,32 +14169,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       class={`layout${isMobile ? ' layout-mobile' : ''}${isMobile && isExpandedMobile ? ' layout-mobile-expanded' : ''}${mobileRemoteSurfaceActive ? ' layout-mobile-remote-surface-active' : ''}`}
       key={selectedServerId ?? ''}
     >
-      {showSharedReturnGuide && sharedReturnServer && selectedShareTarget && (
-        <aside
-          class="shared-return-guide"
-          role="dialog"
-          aria-modal="false"
-          aria-label={trans('share.sharedWithMe.title')}
-          data-testid="shared-return-guide"
-        >
-          <div class="shared-return-guide-actions">
-            <button
-              class="shared-return-guide-return"
-              type="button"
-              onClick={() => void handleSelectServer(sharedReturnServer.id, sharedReturnServer.name)}
-            >
-              ← {trans('share.sharedWithMe.guideReturn', { server: sharedReturnServer.name })}
-            </button>
-            <button
-              class="shared-return-guide-dismiss"
-              type="button"
-              onClick={() => setShowSharedReturnGuide(false)}
-            >
-              {trans('share.sharedWithMe.guideDismiss')}
-            </button>
-          </div>
-        </aside>
-      )}
       {/* Desktop flow: the vertical rail is a real root flex child, docked on either side of MainContent. */}
       {!isMobile && (
         <>
@@ -14552,7 +14526,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <div class="mobile-server-switcher-wrap">
                 <button
                   type="button"
-                  class="mobile-server-btn"
+                  class={`mobile-server-btn${showSharedReturnGuide && sharedReturnServer && selectedShareTarget ? ' mobile-server-btn-return-hint' : ''}`}
                   aria-expanded={showMobileServerMenu}
                   aria-haspopup="menu"
                   onClick={() => {
@@ -14635,6 +14609,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   </>
                 )}
               </div>
+              {showSharedReturnGuide && sharedReturnServer && selectedShareTarget && (
+                <button
+                  type="button"
+                  class="mobile-shared-return-btn"
+                  data-testid="shared-return-quick-btn"
+                  aria-label={trans('share.sharedWithMe.guideReturn', { server: sharedReturnServer.name })}
+                  title={trans('share.sharedWithMe.guideReturn', { server: sharedReturnServer.name })}
+                  onClick={() => void handleSelectServer(sharedReturnServer.id, sharedReturnServer.name)}
+                >
+                  ←
+                </button>
+              )}
               <div class="mobile-server-actions">
                 {/* Left of the file-manager button, on purpose: remote-desktop
                     launch/enable + quick-node dropdown are the first actions in this row. */}

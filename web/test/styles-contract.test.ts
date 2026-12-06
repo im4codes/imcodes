@@ -2654,4 +2654,32 @@ describe('styles.css regression contracts', () => {
       expect(noSelectMatch).toContain(sel);
     }
   });
+
+  it('replaces blocking shared-return-guide overlay with non-blocking mobile header pulse and compact quick-return button across narrow breakpoints', () => {
+    const appPath = resolve(import.meta.dirname, '../src/app.tsx');
+    const appSource = readFileSync(appPath, 'utf8');
+
+    expect(css).not.toContain('.shared-return-guide');
+    expect(appSource).not.toContain('shared-return-guide');
+    expect(appSource).toContain('mobile-server-btn-return-hint');
+    expect(appSource).toContain('mobile-shared-return-btn');
+
+    expect(css).toMatch(/\.mobile-server-btn\.mobile-server-btn-return-hint\s*\{[^}]*animation:\s*mobile-server-return-pulse/);
+    const quickBtnRule = css.match(/\.mobile-shared-return-btn\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(quickBtnRule).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(quickBtnRule).toMatch(/width:\s*34px/);
+    expect(quickBtnRule).toMatch(/height:\s*34px/);
+
+    const mobile420 = css.match(/@media \(max-width: 420px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(mobile420).toMatch(/\.mobile-shared-return-btn\s*\{[^}]*width:\s*30px[^}]*height:\s*30px/);
+
+    const mobile360 = css.match(/@media \(max-width: 360px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(mobile360).toMatch(/\.mobile-shared-return-btn\s*\{[^}]*width:\s*26px[^}]*height:\s*26px/);
+
+    expect(css).toMatch(/html\[data-native-platform="android"\]\s+\.mobile-shared-return-btn\s*\{[^}]*width:\s*28px[^}]*height:\s*28px/);
+    expect(css).toMatch(/html\[data-native-platform="android"\]\s+\.mobile-shared-return-btn\s*\{[^}]*width:\s*24px[^}]*height:\s*24px/);
+
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.server-icon-return-hint[^}]*\.server-return-hint[^}]*animation:\s*none/s);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.mobile-server-btn\.mobile-server-btn-return-hint\s*\{[^}]*animation:\s*none/s);
+  });
 });
