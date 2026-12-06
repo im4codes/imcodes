@@ -8577,24 +8577,27 @@ export class WsBridge {
         return;
       }
 
-      if (!shareState && (browserMessageType === 'session.send' || SHARE_PROCESS_INPUT_COMMANDS.has(browserMessageType))) {
+      const isOwnerTurnCommand = this.isTurnAuthorityCommandType(browserMessageType);
+      if (!shareState && (isOwnerTurnCommand || SHARE_PROCESS_INPUT_COMMANDS.has(browserMessageType))) {
         const targetSession = typeof msg.sessionName === 'string'
           ? msg.sessionName.trim()
           : (typeof msg.session === 'string' ? msg.session.trim() : '');
         const capturedMsg = msg;
         const capturedRaw = raw;
         await this.enqueueOwnerCommand(ws, async () => {
-          const isSessionSend = capturedMsg.type === 'session.send'
-            && typeof capturedMsg.commandId === 'string'
-            && targetSession.length > 0;
-          if (isSessionSend && this.inflightCommands.has(capturedMsg.commandId as string)) {
+          const commandId = typeof capturedMsg.commandId === 'string' ? capturedMsg.commandId : '';
+          const isTrackedAckTurn = isOwnerTurnCommand && commandId.length > 0 && targetSession.length > 0;
+          if (isTrackedAckTurn && this.inflightCommands.has(commandId)) {
             return;
           }
-          if (isSessionSend && !this.isDaemonConnected()) {
-            this.handleOutboundSessionSend(ws, capturedMsg.commandId as string, targetSession, capturedRaw);
+          if (isTrackedAckTurn && !this.isDaemonConnected()) {
+            if (capturedMsg.type === ASK_ANSWER_COMMAND) {
+              this.commandAckOrigins.record(commandId, ws);
+            }
+            this.handleOutboundSessionSend(ws, commandId, targetSession, capturedRaw);
             return;
           }
-          if (!isSessionSend && !this.isDaemonConnected()) {
+          if (!isTrackedAckTurn && !this.isDaemonConnected()) {
             this.sendToDaemon(capturedRaw);
             return;
           }
@@ -8603,15 +8606,13 @@ export class WsBridge {
           const expectedGen = this.daemonConnectionGeneration();
           const canMintTurnAuthority = this.isDaemonConnected() && this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1);
           if (canMintTurnAuthority && targetSession && this.db && this.directFileTransferTicketSigningKey && userId) {
-            const token = browserMessageType === 'session.send'
+            const token = isOwnerTurnCommand
               ? await issueOwnerMachineAuthorityForSession(this.db, {
                   actorUserId: userId,
                   sourceServerId: this.serverId,
                   sessionName: targetSession,
                   projectName: this.activeMainSessions.get(targetSession)?.project,
-                  actionId: typeof capturedMsg.commandId === 'string' && capturedMsg.commandId
-                    ? capturedMsg.commandId
-                    : `owner-send-${randomHex(8)}`,
+                  actionId: commandId || `${browserMessageType === ASK_ANSWER_COMMAND ? 'owner-ask' : 'owner-send'}-${randomHex(8)}`,
                   signingKey: this.directFileTransferTicketSigningKey,
                 })
               : await this.ownerInputMachineAuthority(ws, userId, targetSession);
@@ -8624,8 +8625,11 @@ export class WsBridge {
               }
             }
           }
-          if (isSessionSend) {
-            this.handleOutboundSessionSend(ws, stampedMsg.commandId as string, targetSession, stampedRaw);
+          if (isTrackedAckTurn) {
+            if (stampedMsg.type === ASK_ANSWER_COMMAND) {
+              this.commandAckOrigins.record(commandId, ws);
+            }
+            this.handleOutboundSessionSend(ws, commandId, targetSession, stampedRaw);
             return;
           }
           this.sendToDaemon(stampedRaw);
@@ -8983,10 +8987,11 @@ export class WsBridge {
         return rateLimitedDecision;
       }
     }
-    const isDuplicateInflight = msg.type === 'session.send'
+    const isTurnCommand = typeof msg.type === 'string' && this.isTurnAuthorityCommandType(msg.type);
+    const isDuplicateInflight = isTurnCommand
       && typeof msg.commandId === 'string'
       && this.inflightCommands.has(msg.commandId);
-    if (decision.allowed && sessionName && msg.type === 'session.send' && decision.stampedMessage && !isDuplicateInflight) {
+    if (decision.allowed && sessionName && isTurnCommand && decision.stampedMessage && !isDuplicateInflight) {
       const daemonGraceOrHandshake = !this.isDaemonConnected() && Boolean(this.graceTimer || this.daemonWs);
       if (!daemonGraceOrHandshake) {
         const actor = decision.stampedMessage.sharedActor as SharedActorEnvelope | undefined;
@@ -9375,13 +9380,13 @@ export class WsBridge {
     now: number,
   ): ShareReason | null {
     const type = typeof msg.type === 'string' ? msg.type : '';
-    if (type !== 'session.send'
+    if (!this.isTurnAuthorityCommandType(type)
       && type !== 'subsession.set_model'
       && type !== TRANSPORT_MSG.LIST_MODELS
       && type !== DAEMON_COMMAND_TYPES.SESSION_CANCEL) return null;
     const commandId = typeof msg.commandId === 'string' ? msg.commandId.trim() : '';
     if (commandId && this.inflightCommands.has(commandId)) return null;
-    if (type === 'session.send' || type === 'subsession.set_model' || type === TRANSPORT_MSG.LIST_MODELS) {
+    if (this.isTurnAuthorityCommandType(type) || type === 'subsession.set_model' || type === TRANSPORT_MSG.LIST_MODELS) {
       const pending = [...this.inflightCommands.values()].filter((entry) => (
         entry.share?.userId === state.userId
         && entry.sessionName === sessionName
@@ -13275,7 +13280,8 @@ export class WsBridge {
     ) return;
     let effectiveRawPayload = entry.rawPayload;
     const isRetryDispatch = markBridgeRetry || entry.dispatchAttempts > 0;
-    if (this.rawPayloadType(effectiveRawPayload) === 'session.send') {
+    const inflightType = this.rawPayloadType(effectiveRawPayload);
+    if (this.isTurnAuthorityCommandType(inflightType)) {
       try {
         const parsed = JSON.parse(effectiveRawPayload) as Record<string, unknown>;
         if (entry.share) {
@@ -13444,6 +13450,10 @@ export class WsBridge {
     } catch {
       return rawPayload;
     }
+  }
+
+  private isTurnAuthorityCommandType(type: string | null | undefined): boolean {
+    return type === 'session.send' || type === ASK_ANSWER_COMMAND;
   }
 
   private rawPayloadType(rawPayload: string): string | null {

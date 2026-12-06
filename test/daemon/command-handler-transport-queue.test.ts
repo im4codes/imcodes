@@ -71,6 +71,10 @@ import { TransportSessionRuntime } from '../../src/agent/transport-session-runti
 import type { TransportProvider } from '../../src/agent/transport-provider.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
 import { resetMemoryFeatureConfigStoreForTests } from '../../src/store/memory-feature-config-store.js';
+import {
+  clearProcessSharedMachineAuthoritiesForTests,
+  readProcessSharedMachineAuthority,
+} from '../../src/daemon/shared-machine-authority-context.js';
 import logger from '../../src/util/logger.js';
 
 const {
@@ -1614,6 +1618,110 @@ describe('handleWebCommand transport queue behavior', () => {
           sharedMachineAuthority: 'trg_share_queued',
         }),
       );
+    });
+
+    it('binds ownerMachineAuthority cleanly across transport in_place/front-queue and process ask.answer paths', async () => {
+      clearProcessSharedMachineAuthoritiesForTests();
+
+      // 1. Owner transport in_place binds ownerMachineAuthority via recordInPlaceAnswerOrigin
+      const recordInPlaceAnswerOrigin = vi.fn();
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        recordInPlaceAnswerOrigin,
+        send: vi.fn(),
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'resolved'),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Owner pick in place',
+        commandId: 'ans-own-1',
+        toolUseId: 'toolu_own_1',
+        ownerMachineAuthority: 'trg_owner_in_place',
+      }, serverLink as any);
+      await flushAsync();
+      expect(recordInPlaceAnswerOrigin).toHaveBeenCalledWith(expect.objectContaining({
+        ownerMachineAuthority: 'trg_owner_in_place',
+      }));
+
+      // 2. Owner transport front-queue runtime.send receives ownerMachineAuthority metadata
+      const send = vi.fn(() => 'queued');
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'no_pending'),
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Owner pick queued',
+        commandId: 'ans-own-2',
+        toolUseId: 'toolu_own_2',
+        ownerMachineAuthority: 'trg_owner_queued',
+      }, serverLink as any);
+      await flushAsync();
+      expect(send).toHaveBeenCalledWith(
+        'Owner pick queued',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          queuePlacement: 'front',
+          ownerMachineAuthority: 'trg_owner_queued',
+        }),
+      );
+
+      // 3. Process/tmux ask.answer binds ownerMachineAuthority cleanly for subsequent MCP/HTTP checks
+      getSessionMock.mockImplementation((name: string) => (
+        name === 'deck_proc_brain'
+          ? {
+              name: 'deck_proc_brain',
+              projectName: 'proc_proj',
+              role: 'brain',
+              agentType: 'claude-code',
+              runtimeType: 'process',
+              state: 'idle',
+              sessionInstanceId: 'inst-proc-ask',
+              runtimeEpoch: 'epoch-proc-ask',
+            }
+          : {
+              name: 'deck_transport_brain',
+              projectName: 'transport_proj',
+              role: 'brain',
+              agentType: 'mock-provider',
+              runtimeType: 'transport',
+            }
+      ));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_brain',
+        answer: 'Process pick',
+        commandId: 'ans-proc-own',
+        toolUseId: 'toolu_proc_1',
+        ownerMachineAuthority: 'trg_owner_proc',
+      }, serverLink as any);
+      await new Promise((r) => setTimeout(r, 220));
+      await flushAsync();
+
+      expect(readProcessSharedMachineAuthority(
+        'deck_proc_brain',
+        { sessionInstanceId: 'inst-proc-ask', runtimeEpoch: 'epoch-proc-ask' },
+      )).toMatchObject({
+        required: false,
+        authority: 'trg_owner_proc',
+      });
+      expect(ackCalls('ans-proc-own')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.TERMINAL,
+      })]);
     });
 
     it('rejects ask.answer with DELIVERY_FAILED when async provider reply fails and never falls back to runtime.send', async () => {

@@ -17,6 +17,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ASK_ANSWER_COMMAND } from '../../shared/ask-answer.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -52,6 +53,7 @@ import {
   revokeTurnAuthorityGrantsForTree,
 } from '../src/share/shared-machine-authority.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { SHARE_REASONS } from '../src/ws/share-policy.js';
 import { createPortForwardRoutes } from '../src/routes/port-forward.js';
 import { machinesRoutes } from '../src/routes/machines.js';
 import { createMachineExecRoutes } from '../src/routes/machine-exec.js';
@@ -1293,5 +1295,240 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
     expect(machinesDenied.status).toBe(403);
     expect(machinesDenied.headers.get(AUTHORITY_DENIAL_HEADER)).toBeNull();
     expect(await machinesDenied.json()).toEqual({ error: 'forbidden', reason: PERMISSION_DENIED_REASON });
+  });
+
+  it('WS ask.answer mints ownerMachineAuthority and sharedMachineAuthority cleanly across live, buffered replay, and share sockets without re-minting on retry', async () => {
+    const srvShareId = `sh-ask-srv-${tag}`;
+    const serverTarget = { kind: 'server' as const, serverId: M_SHARED };
+    await createOrUpdateShare(db, {
+      id: srvShareId,
+      target: serverTarget,
+      targetUserId: PART_P1,
+      role: 'participant',
+      createdBy: OWNER_O,
+      now: Date.now(),
+    });
+    const bridge = WsBridge.get(M_SHARED);
+
+    const waitForDaemonAsk = async (
+      sock: FakeWs,
+      predicate: (m: Record<string, unknown>) => boolean,
+    ): Promise<Record<string, unknown>> => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const hit = sock.sent
+          .map((s) => JSON.parse(s) as Record<string, unknown>)
+          .find(predicate);
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('Timed out waiting for daemon ask.answer frame');
+    };
+
+    let daemonWs1 = await connectFakeBridgeDaemon(M_SHARED, TOK_SHARED);
+    daemonWs1.emit('message', Buffer.from(JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: M_SHARED,
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+    })), false);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const ownerWs = new FakeWs();
+    bridge.handleBrowserConnection(ownerWs as never, OWNER_O, db);
+
+    const partSrvWs = new FakeWs();
+    bridge.handleShareBrowserConnection(partSrvWs as never, PART_P1, db, {
+      ticketId: `tkt-ask-srv-${tag}`,
+      target: serverTarget,
+      snapshot: {
+        target: serverTarget,
+        effectiveRole: 'participant',
+        serverParticipantAuthority: true,
+        historyCutoffAt: 0,
+        coveringShareIds: [srvShareId],
+        authorizedAt: Date.now(),
+        nextCoverageRecheckAt: null,
+      },
+    });
+
+    let daemonWs2: FakeWs | null = null;
+    try {
+      // 1. Owner WS live ask.answer with commandId -> mints valid ownerMachineAuthority -> /api/machines & /api/machine/exec return 200 (never 403)
+      ownerWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ1_MAIN,
+        commandId: 'cmd-ask-owner-live',
+        toolUseId: 'toolu_ask_live_1',
+        answer: 'Proceed live',
+      }));
+      const ownerFrame1 = await waitForDaemonAsk(daemonWs1, (m) => m.type === ASK_ANSWER_COMMAND && m.commandId === 'cmd-ask-owner-live');
+      const ownerTok1 = String(ownerFrame1[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(ownerTok1.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_SHARED, TOK_SHARED, ownerTok1) })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/exec?serverId=${CTL_O.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_SHARED, TOK_SHARED, ownerTok1), 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'pwd' }),
+      })).status).toBe(200);
+
+      // 2. Owner WS legacy ask.answer WITHOUT commandId -> still mints valid ownerMachineAuthority
+      ownerWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ2_MAIN,
+        toolUseId: 'toolu_ask_legacy',
+        answer: 'Proceed legacy',
+      }));
+      const ownerLegacy = await waitForDaemonAsk(daemonWs1, (m) => m.type === ASK_ANSWER_COMMAND && m.toolUseId === 'toolu_ask_legacy');
+      const ownerLegacyTok = String(ownerLegacy[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(ownerLegacyTok.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_SHARED, TOK_SHARED, ownerLegacyTok) })).status).toBe(200);
+
+      // 3. Whole-server participant Share WS ask.answer -> mints sharedMachineAuthority & stamps sharedActor
+      partSrvWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ1_MAIN,
+        commandId: 'cmd-ask-part-live',
+        toolUseId: 'toolu_ask_part_1',
+        answer: 'Participant choice',
+      }));
+      const partFrame1 = await waitForDaemonAsk(daemonWs1, (m) => m.type === ASK_ANSWER_COMMAND && m.commandId === 'cmd-ask-part-live');
+      const partTok1 = String(partFrame1[SHARED_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(partTok1.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect((partFrame1.sharedActor as Record<string, unknown> | undefined)?.actorUserId).toBe(PART_P1);
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_SHARED, TOK_SHARED, partTok1) })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/exec?serverId=${CTL_P1_OWN.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_SHARED, TOK_SHARED, partTok1), 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'pwd' }),
+      })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/exec?serverId=${CTL_O.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_SHARED, TOK_SHARED, partTok1), 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'pwd' }),
+      })).status).toBe(403);
+
+      // 4. ACK-timeout retry on ask.answer must NEVER mint or overwrite newer grant (tokNew)
+      ownerWs.emit('message', JSON.stringify({
+        type: 'session.send',
+        sessionName: PROJ1_MAIN,
+        commandId: 'cmd-after-ask-turn',
+        text: 'next turn',
+      }));
+      const newerFrame = await waitForDaemonAsk(daemonWs1, (m) => m.commandId === 'cmd-after-ask-turn');
+      const tokNew = String(newerFrame[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(tokNew.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect(tokNew).not.toBe(partTok1);
+      daemonWs1.sent.length = 0;
+      (bridge as unknown as { onAckTimeout(commandId: string): void }).onAckTimeout('cmd-ask-part-live');
+      const retryAsk = await waitForDaemonAsk(daemonWs1, (m) => m.commandId === 'cmd-ask-part-live' && m.__bridgeRetry === true);
+      expect(retryAsk[SHARED_MACHINE_AUTHORITY_FIELD]).toBeUndefined();
+      expect(retryAsk[OWNER_MACHINE_AUTHORITY_FIELD]).toBeUndefined();
+      await expect(resolveSharedMachineAuthority(db, {
+        token: tokNew,
+        authenticatedSourceServerId: M_SHARED,
+        sourceOwnerUserId: OWNER_O,
+        now: Date.now(),
+      })).resolves.toMatchObject({ kind: 'owner', actorUserId: OWNER_O });
+
+      // 5. Buffered ask.answer during daemon grace window mints fresh ownerMachineAuthority on reconnect replay
+      daemonWs1.close();
+      await new Promise((r) => setTimeout(r, 20));
+      ownerWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ3_MAIN,
+        commandId: 'cmd-ask-owner-buffered',
+        toolUseId: 'toolu_ask_buffered',
+        answer: 'Buffered reply',
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+      daemonWs2 = new FakeWs();
+      bridge.handleDaemonConnection(daemonWs2 as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
+      daemonWs2.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
+      daemonWs2.emit('message', Buffer.from(JSON.stringify({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: M_SHARED,
+        helloEpoch: 2,
+        sentAt: Date.now(),
+        capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+      })), false);
+      const replayedAsk = await waitForDaemonAsk(daemonWs2, (m) => m.type === ASK_ANSWER_COMMAND && m.commandId === 'cmd-ask-owner-buffered');
+      const replayedTok = String(replayedAsk[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(replayedTok.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_SHARED, TOK_SHARED, replayedTok) })).status).toBe(200);
+
+      // 6. Generation mismatch during async owner mint on WS ask.answer revokes stale token and avoids emitting an orphaned grant
+      let releaseRaceQuery!: () => void;
+      let pausedOnce = false;
+      const raceDb: Database = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
+        async queryOne(sql: string, params?: unknown[]) {
+          if (!pausedOnce && sql.includes('FROM servers s')) {
+            pausedOnce = true;
+            await new Promise<void>((res) => { releaseRaceQuery = res; });
+          }
+          return db.queryOne(sql, params);
+        },
+      }) as Database;
+      const raceOwnerWs = new FakeWs();
+      bridge.handleBrowserConnection(raceOwnerWs as never, OWNER_O, raceDb);
+      raceOwnerWs.emit('message', JSON.stringify({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: PROJ2_MAIN,
+        commandId: 'cmd-ask-gen-race',
+        toolUseId: 'toolu_ask_race',
+        answer: 'Race answer',
+      }));
+      while (!releaseRaceQuery) await new Promise((r) => setTimeout(r, 5));
+      // Close daemonWs2 cleanly while mint is still in flight (disconnects + starts grace)
+      daemonWs2.close();
+      releaseRaceQuery();
+      await new Promise((r) => setTimeout(r, 30));
+      // Nothing was emitted to stale daemonWs2 with cmd-ask-gen-race, and buffered entry replays on fresh reconnect
+      expect(daemonWs2.sent.some((s) => s.includes('cmd-ask-gen-race'))).toBe(false);
+      const daemonWs3 = new FakeWs();
+      bridge.handleDaemonConnection(daemonWs3 as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
+      daemonWs3.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
+      daemonWs3.emit('message', Buffer.from(JSON.stringify({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: M_SHARED,
+        helloEpoch: 3,
+        sentAt: Date.now(),
+        capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+      })), false);
+      const raceReplay = await waitForDaemonAsk(daemonWs3, (m) => m.type === ASK_ANSWER_COMMAND && m.commandId === 'cmd-ask-gen-race');
+      const raceReplayTok = String(raceReplay[OWNER_MACHINE_AUTHORITY_FIELD] ?? '');
+      expect(raceReplayTok.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_SHARED, TOK_SHARED, raceReplayTok) })).status).toBe(200);
+      raceOwnerWs.close();
+
+      // 7. Share WS ask.answer fails closed with SHARE_REASONS.TARGET_UNAVAILABLE when daemon lacks TURN_AUTHORITY_REVOKE_CAPABILITY_V1
+      daemonWs3.close();
+      await new Promise((r) => setTimeout(r, 20));
+      const daemonNoCap = await connectFakeBridgeDaemon(M_SHARED, TOK_SHARED);
+      try {
+        partSrvWs.sent.length = 0;
+        daemonNoCap.sent.length = 0;
+        partSrvWs.emit('message', JSON.stringify({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: PROJ1_MAIN,
+          commandId: 'cmd-ask-part-nocap',
+          toolUseId: 'toolu_ask_nocap',
+          answer: 'Should refuse',
+        }));
+        await new Promise((r) => setTimeout(r, 40));
+        expect(partSrvWs.sent.some((s) => s.includes('cmd-ask-part-nocap') && s.includes(SHARE_REASONS.TARGET_UNAVAILABLE))).toBe(true);
+        expect(daemonNoCap.sent.some((s) => s.includes('cmd-ask-part-nocap'))).toBe(false);
+      } finally {
+        daemonNoCap.close();
+      }
+    } finally {
+      ownerWs.close();
+      partSrvWs.close();
+      daemonWs1.close();
+      daemonWs2?.close();
+      await db.execute(`DELETE FROM server_shares WHERE id = $1`, [srvShareId]);
+      await new Promise((r) => setTimeout(r, 20));
+    }
   });
 });
