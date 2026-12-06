@@ -3709,6 +3709,11 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       const startNextP = voice.startRemoteSession({ sessionId: 'rem-next' });
       await vi.advanceTimersByTimeAsync(50);
 
+      // Empty / missing / mismatched abort IDs MUST NOT wildcard-cancel legitimate pending rem-next
+      await expect(voice.stopRemoteSession({ sessionId: '', abort: true })).resolves.toEqual({ ok: false, error: 'session_not_found' });
+      await expect(voice.stopRemoteSession({ sessionId: undefined as unknown as string, abort: true })).resolves.toEqual({ ok: false, error: 'session_not_found' });
+      await expect(voice.stopRemoteSession({ sessionId: 'rem-unknown', abort: true })).resolves.toEqual({ ok: false, error: 'session_not_found' });
+
       // rem-drain-base finishes: ONLY rem-next starts on the worker, rem-aborted stays dead!
       procs[0]!.stdout.emit('data', '{"type":"result","text":"基句完成","isFinal":true}\n{"type":"end"}\n');
       expect(await stopBaseP).toEqual({ ok: true });

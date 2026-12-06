@@ -1969,25 +1969,28 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     remoteIdleTimer = timer;
   };
 
-  const cancelPendingRemoteStarts = (targetSessionId?: string): boolean => {
-    if (targetSessionId && targetSessionId !== '*') {
-      const pending = pendingRemoteStarts.get(targetSessionId);
-      if (!pending) return false;
-      pending.aborted = true;
-      const wake = pending.wakeOnCancel;
-      pending.wakeOnCancel = undefined;
-      wake?.();
-      return true;
+  const cancelPendingRemoteStarts = (targetSessionId: string): boolean => {
+    if (targetSessionId === '*') {
+      let cancelledAny = false;
+      for (const pending of pendingRemoteStarts.values()) {
+        cancelledAny = true;
+        pending.aborted = true;
+        const wake = pending.wakeOnCancel;
+        pending.wakeOnCancel = undefined;
+        wake?.();
+      }
+      return cancelledAny;
     }
-    let cancelledAny = false;
-    for (const pending of pendingRemoteStarts.values()) {
-      cancelledAny = true;
-      pending.aborted = true;
-      const wake = pending.wakeOnCancel;
-      pending.wakeOnCancel = undefined;
-      wake?.();
+    if (!isValidRemoteVoiceId(targetSessionId)) {
+      return false;
     }
-    return cancelledAny;
+    const pending = pendingRemoteStarts.get(targetSessionId);
+    if (!pending) return false;
+    pending.aborted = true;
+    const wake = pending.wakeOnCancel;
+    pending.wakeOnCancel = undefined;
+    wake?.();
+    return true;
   };
 
   const abortRemoteSessionForLocalPriority = (): void => {
@@ -2954,8 +2957,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       sessionId: string;
       abort?: boolean;
     }): Promise<{ ok: boolean; error?: string }> => {
+      const targetSessionId = typeof options?.sessionId === 'string' ? options.sessionId : '';
+      if (!targetSessionId) {
+        return { ok: false, error: 'session_not_found' };
+      }
       const current = activeRemoteSession;
-      if (options?.sessionId === '*' && options.abort) {
+      if (targetSessionId === '*' && options.abort) {
         cancelPendingRemoteStarts('*');
         if (!current) return { ok: true };
         cleanupRemoteSession(current.utt, {
@@ -2965,10 +2972,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         });
         return { ok: true };
       }
-      const cancelledPending = options?.abort
-        ? cancelPendingRemoteStarts(options?.sessionId)
+      const cancelledPending = options?.abort && targetSessionId !== '*'
+        ? cancelPendingRemoteStarts(targetSessionId)
         : false;
-      if (!current || current.sessionId !== options?.sessionId) {
+      if (!current || current.sessionId !== targetSessionId) {
         if (cancelledPending) {
           return { ok: true };
         }

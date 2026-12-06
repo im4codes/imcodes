@@ -105,6 +105,9 @@ let _state: RemoteVoiceClientState = { ...DEFAULT_STATE };
 const _listeners = new Set<(state: RemoteVoiceClientState) => void>();
 let _inFlightRefresh: Promise<RemoteVoiceClientState> | null = null;
 let _refreshEpoch = 0;
+let _refreshSeq = 0;
+let _latestAppliedRefreshSeq = 0;
+const _activeRefreshTokens = new Set<symbol>();
 const REMOTE_MIC_PERMISSION_TTL_MS = 300_000;
 let _nativeRawPcmPermissionKnownGranted: boolean | null = null;
 let _nativeRawPcmPermissionCheckedAt = 0;
@@ -314,6 +317,9 @@ export function resetRemoteVoiceClientForTesting(next?: Partial<RemoteVoiceClien
   invalidateRemoteMicPermissionCache();
   _preferredBuiltInMicDeviceId = null;
   _refreshEpoch += 1;
+  _refreshSeq = 0;
+  _latestAppliedRefreshSeq = 0;
+  _activeRefreshTokens.clear();
   _inFlightRefresh = null;
   _state = {
     ...DEFAULT_STATE,
@@ -338,19 +344,42 @@ export async function refreshRemoteVoiceProviders(
   }
 
   const epoch = _refreshEpoch;
+  const refreshSeq = ++_refreshSeq;
+  const refreshToken = Symbol('remote-voice-refresh');
+  _activeRefreshTokens.add(refreshToken);
+  let tokenReleased = false;
+  const releaseRefreshToken = (): boolean => {
+    if (tokenReleased) {
+      return epoch === _refreshEpoch && _activeRefreshTokens.size > 0;
+    }
+    tokenReleased = true;
+    if (epoch !== _refreshEpoch) return false;
+    _activeRefreshTokens.delete(refreshToken);
+    return _activeRefreshTokens.size > 0;
+  };
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeoutMs = options.timeoutMs;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let rejectAbortWait: ((err: Error) => void) | null = null;
-  const triggerAbort = () => {
+  let callerAborted = false;
+  const abortControllerWait = () => {
     controller?.abort();
     rejectAbortWait?.(new Error('aborted'));
   };
+  const onCallerAbort = () => {
+    callerAborted = true;
+    const stillLoading = releaseRefreshToken();
+    if (epoch === _refreshEpoch && !stillLoading && _state.loading) {
+      _state = { ..._state, loading: false };
+      emitState();
+    }
+    abortControllerWait();
+  };
   if (options.signal) {
-    options.signal.addEventListener('abort', triggerAbort, { once: true });
+    options.signal.addEventListener('abort', onCallerAbort, { once: true });
   }
   if (controller && typeof timeoutMs === 'number' && timeoutMs > 0) {
-    timer = setTimeout(triggerAbort, timeoutMs);
+    timer = setTimeout(abortControllerWait, timeoutMs);
   }
 
   _state = { ..._state, loading: true };
@@ -358,6 +387,14 @@ export async function refreshRemoteVoiceProviders(
 
   const run = (async (): Promise<RemoteVoiceClientState> => {
     try {
+      if (epoch !== _refreshEpoch || options.signal?.aborted || callerAborted) {
+        const stillLoading = releaseRefreshToken();
+        if (epoch === _refreshEpoch && _state.loading !== stillLoading) {
+          _state = { ..._state, loading: stillLoading };
+          emitState();
+        }
+        return getRemoteVoiceState();
+      }
       const fetchPromise = Promise.resolve(
         fetchProvidersFn(controller ? { signal: controller.signal } : undefined),
       );
@@ -368,13 +405,29 @@ export async function refreshRemoteVoiceProviders(
             fetchPromise,
             new Promise<never>((_res, rej) => {
               rejectAbortWait = rej;
-              if (options.signal?.aborted) {
+              if (options.signal?.aborted || callerAborted) {
                 rej(new Error('aborted'));
               }
             }),
           ])
         : await fetchPromise;
-      if (epoch !== _refreshEpoch || options.signal?.aborted) return getRemoteVoiceState();
+      const stillLoading = releaseRefreshToken();
+      if (epoch !== _refreshEpoch) return getRemoteVoiceState();
+      if (options.signal?.aborted || callerAborted) {
+        if (_state.loading !== stillLoading) {
+          _state = { ..._state, loading: stillLoading };
+          emitState();
+        }
+        return getRemoteVoiceState();
+      }
+      if (refreshSeq < _latestAppliedRefreshSeq) {
+        if (_state.loading !== stillLoading) {
+          _state = { ..._state, loading: stillLoading };
+          emitState();
+        }
+        return getRemoteVoiceState();
+      }
+      _latestAppliedRefreshSeq = refreshSeq;
       _state = {
         ..._state,
         primaryDeviceId: snap.primaryDeviceId ?? null,
@@ -382,16 +435,29 @@ export async function refreshRemoteVoiceProviders(
         canShareOwnProviderToServer: Boolean(snap.canShareOwnProviderToServer ?? snap.canManageServerSharing),
         providers: Array.isArray(snap.providers) ? [...snap.providers] : [],
         fetchedAt: Date.now(),
-        loading: false,
+        loading: stillLoading,
       };
       emitState();
     } catch {
-      if (epoch !== _refreshEpoch || options.signal?.aborted) return getRemoteVoiceState();
-      _state = { ..._state, loading: false };
+      const stillLoading = releaseRefreshToken();
+      if (epoch !== _refreshEpoch) return getRemoteVoiceState();
+      if (options.signal?.aborted || callerAborted) {
+        if (_state.loading !== stillLoading) {
+          _state = { ..._state, loading: stillLoading };
+          emitState();
+        }
+        return getRemoteVoiceState();
+      }
+      _state = { ..._state, loading: stillLoading };
       emitState();
     } finally {
       if (timer !== null) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', triggerAbort);
+      options.signal?.removeEventListener('abort', onCallerAbort);
+      const stillLoading = releaseRefreshToken();
+      if (epoch === _refreshEpoch && !stillLoading && _state.loading) {
+        _state = { ..._state, loading: false };
+        emitState();
+      }
     }
     return getRemoteVoiceState();
   })();

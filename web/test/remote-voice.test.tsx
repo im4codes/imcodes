@@ -6875,21 +6875,56 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const startReleaseP = VoiceInput.startListening((t, f) => releaseResults.push({ text: t, isFinal: f }));
       await vi.advanceTimersByTimeAsync(260); // enter hung fetchCalls === 2 inside busy re-check
       expect(fetchCalls).toBe(2);
+      expect(getRemoteVoiceState().loading).toBe(true);
       audio.emitSamples(new Float32Array([0.5, -0.5, 0.25, -0.25]));
 
-      // Release BEFORE resolveHungRecheck ever resolves: stopListening MUST complete promptly and transcribe PCM!
+      // Release BEFORE resolveHungRecheck ever resolves: stopListening MUST complete promptly, clear loading, and transcribe PCM!
       const stopReleaseP = VoiceInput.stopListening({ abort: false });
       await vi.advanceTimersByTimeAsync(10);
       await expect(stopReleaseP).resolves.toBeUndefined();
       await expect(startReleaseP).resolves.toBe(false);
+      expect(getRemoteVoiceState().loading).toBe(false);
       expect(transcribePcm).toHaveBeenCalledTimes(1);
       expect(releaseResults).toEqual([{ text: '释放立即本地兜底', isFinal: true }]);
-      // Resolve orphaned hung HTTP fetch late -> must not disrupt subsequent clean state
+      // Resolve orphaned hung HTTP fetch late -> must not publish cancelled snapshot or leave loading=true
       resolveHungRecheck?.({
         primaryDeviceId: 'pc-1',
         canManageServerSharing: false,
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
       });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getRemoteVoiceState().loading).toBe(false);
+      expect(getRemoteVoiceState().providers[0]?.busy).toBe(true);
+
+      // Overlapping refresh case: cancelling one signalled refresh while another refresh is in flight MUST keep loading=true until the active refresh completes
+      let resolveConcurrentA!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      let resolveConcurrentB!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      apiMocks.fetchRemoteVoiceProviders
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveConcurrentA = res; }))
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveConcurrentB = res; }));
+      const concurrentCtrl = new AbortController();
+      const refreshConcurrentAP = refreshRemoteVoiceProviders({ signal: concurrentCtrl.signal, timeoutMs: 800 });
+      const refreshConcurrentBP = refreshRemoteVoiceProviders();
+      expect(getRemoteVoiceState().loading).toBe(true);
+      concurrentCtrl.abort();
+      await refreshConcurrentAP;
+      expect(getRemoteVoiceState().loading).toBe(true);
+      resolveConcurrentB({
+        primaryDeviceId: 'pc-1',
+        canManageServerSharing: false,
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+      });
+      await refreshConcurrentBP;
+      expect(getRemoteVoiceState().loading).toBe(false);
+      expect(getRemoteVoiceState().providers[0]?.busy).toBe(false);
+      resolveConcurrentA({
+        primaryDeviceId: 'pc-1',
+        canManageServerSharing: false,
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: true, shareScope: 'account', isOwnDevice: true }],
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(getRemoteVoiceState().loading).toBe(false);
+      expect(getRemoteVoiceState().providers[0]?.busy).toBe(false);
 
       // Case B: Abort #1 while its HTTP route check is hung, immediately start #2 with PCM, then resolve #1 late ->
       // #1's delayed teardown MUST NOT cancel #2's prime PCM or emit extra route checks!
