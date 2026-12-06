@@ -1566,3 +1566,131 @@ describe('streaming render mode', () => {
     expect(container.querySelector('[data-testid="chat-remote-desktop-quote-btn"]')).toBeNull();
   });
 });
+
+describe('inline emStrong/del scan budget', () => {
+  it('renders all bold spans in a dense 4.9k traffic comparison report with inline code, globs, <br>, and tokens', () => {
+      const rows = Array.from({ length: 72 }, (_, idx) => {
+        const i = idx + 1;
+        return `- **项目 ${i}**：接口 \`macvlan4vr*\` / \`eth*\`、字段 \`snake_case_metric_${i}\` 与 [RemoteDesktop: node-${i} | id=node_${i}] 状态正常<br>**汇总 ${i}**：峰值 \`${100 + i}Mbps\`，波动 ~${i}ms`;
+      });
+      const md = `**总体结论**：全网链路稳定，以下为分项核对。\n\n${rows.join('\n')}`;
+      expect(md.length).toBeGreaterThan(4500);
+      expect(md.length).toBeLessThan(20_000);
+
+      const { container } = render(<ChatMarkdown text={md} />);
+      const strongs = Array.from(container.querySelectorAll('strong')).map((el) => el.textContent);
+      expect(strongs.length).toBe(145);
+      expect(strongs[0]).toBe('总体结论');
+      expect(strongs[strongs.length - 1]).toBe('汇总 72');
+      expect(container.textContent).not.toContain('**');
+    });
+
+    it('renders all bold spans in a single dense <20k paragraph mixing snake_case, globs, codespans, <br>, and unparsed pipes', () => {
+      const segments = Array.from({ length: 130 }, (_, idx) => {
+        const i = idx + 1;
+        return `**Metric_${i}** uses snake_case_key_${i}, eth* glob, macvlan4vr* link, \`code_${i}\`, | pipe_${i} |<br>and **Summary_${i}**`;
+      });
+      const singleParagraph = segments.join(' ');
+      expect(singleParagraph.length).toBeGreaterThan(12_000);
+      expect(singleParagraph.length).toBeLessThan(19_500);
+
+      const { container } = render(<ChatMarkdown text={singleParagraph} />);
+      const strongs = container.querySelectorAll('strong');
+      expect(strongs.length).toBe(260);
+      expect(container.textContent).not.toContain('**');
+    });
+
+    it('handles prevChar === "" at start of string for closed bold and unclosed leading delimiters', () => {
+      const closed = render(<ChatMarkdown text="**lead** middle **tail**" />);
+      expect(Array.from(closed.container.querySelectorAll('strong')).map((el) => el.textContent)).toEqual([
+        'lead',
+        'tail',
+      ]);
+
+      const unclosed = render(<ChatMarkdown text="*lead unclosed followed by **closed**" />);
+      expect(Array.from(unclosed.container.querySelectorAll('strong')).map((el) => el.textContent)).toEqual([
+        'closed',
+      ]);
+    });
+
+    it('preserves paired ~~strikethrough~~ alongside single ~ ranges and stops adversarial backtracking cleanly', () => {
+      const paired = render(<ChatMarkdown text="Range 1~5 and ~~removed~~ then **bold**" />);
+      expect(paired.container.querySelector('del')?.textContent).toBe('removed');
+      expect(paired.container.querySelector('strong')?.textContent).toBe('bold');
+      expect(paired.container.textContent).toContain('1~5');
+
+      const adversarialEm = '*a '.repeat(5000);
+      const t0 = performance.now();
+      const emRes = render(<ChatMarkdown text={adversarialEm} />);
+      const emElapsed = performance.now() - t0;
+      expect(emElapsed).toBeLessThan(250);
+      expect(emRes.container.textContent).toContain('*a *a');
+
+      const adversarialDel = '~~a '.repeat(5000);
+      const t1 = performance.now();
+      const delRes = render(<ChatMarkdown text={adversarialDel} />);
+      const delElapsed = performance.now() - t1;
+      expect(delElapsed).toBeLessThan(250);
+      expect(delRes.container.querySelector('del')).toBeNull();
+      expect(delRes.container.textContent).toContain('~~a ~~a');
+    });
+
+    it('renders dense bold spans reliably across streaming updates with cacheKey', () => {
+      const fullLines = Array.from(
+        { length: 60 },
+        (_, idx) => `**条目 ${idx + 1}**：字段 foo_bar_${idx + 1}、\`code_${idx + 1}\`、**状态 ${idx + 1}**`,
+      );
+      const halfText = fullLines.slice(0, 30).join('\n\n');
+      const fullText = fullLines.join('\n\n');
+
+      const { container, rerender } = render(
+        <ChatMarkdown text={halfText} streaming={true} cacheKey="dense-stream" />,
+      );
+      expect(container.querySelectorAll('strong').length).toBe(60);
+
+      rerender(<ChatMarkdown text={fullText} streaming={false} cacheKey="dense-stream" />);
+      expect(container.querySelectorAll('strong').length).toBe(120);
+      expect(container.textContent).not.toContain('**');
+    });
+
+  it('renders bare <br>, <br/>, and <br /> as <br> elements while keeping attributed or other HTML as plain text', () => {
+    const md = [
+      '| 节点 | 带宽 |',
+      '| --- | --- |',
+      '| node-1 | peak `100M`<br>avg `50M`<br/>min `10M`<br />cap `120M` |',
+      '',
+      'Line one<BR />Line two <br onclick="alert(1)"> <img src=x onerror=alert(1)> <script>alert(1)</script>',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    const tableCellBrs = container.querySelectorAll('td br');
+    expect(tableCellBrs.length).toBe(3);
+    expect(container.querySelectorAll('br').length).toBe(4);
+    expect(container.textContent).not.toContain('<br>');
+    expect(container.textContent).not.toContain('<br/>');
+    expect(container.textContent).not.toContain('<br />');
+    expect(container.textContent).toContain('<br onclick="alert(1)">');
+    expect(container.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(container.textContent).toContain('<script>alert(1)</script>');
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('keeps tilde adjacent to backtick (~`3175M`) from inverting subsequent codespans', () => {
+    const md = [
+      '| 项目 | 值 | 备注 |',
+      '| --- | --- | --- |',
+      '| 峰值 | ~`3175M` | ~`4000M` 上限，波动 1~5ms |',
+      '',
+      'Summary: ~`3175M` vs ~~`delcode`~~ and ``~tilde`` and `a`~`b` plus `~3175M`',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    const codes = Array.from(container.querySelectorAll('code')).map((el) => el.textContent);
+    expect(codes).toEqual(['3175M', '4000M', '3175M', 'delcode', '~tilde', 'a', 'b', '~3175M']);
+    expect(container.querySelector('del code')?.textContent).toBe('delcode');
+    expect(container.textContent).toContain('~3175M');
+    expect(container.textContent).toContain('1~5ms');
+    expect(container.textContent).not.toContain('`');
+  });
+});

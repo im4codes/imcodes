@@ -512,8 +512,11 @@ function renderToken(
       return <span key={key} />;
 
     case 'html': {
-      // Strip raw HTML for security — render as plain text
+      // Allow bare <br> tags (common in GFM table cells); strip all other raw HTML to plain text
       const t = token as Tokens.HTML;
+      if (/^<br\s*\/?>$/i.test(t.raw.trim())) {
+        return <br key={key} />;
+      }
       return <span key={key}>{t.raw}</span>;
     }
 
@@ -684,8 +687,24 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // or raw logs under the 20k markdown limit). Once the failed-scan budget for a
 // single parse pass is exhausted, remaining unclosed delimiters degrade cleanly to
 // plain text instead of wedging the main thread.
-const MAX_FAILED_INLINE_SCAN_CHARS = 120_000;
+const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
+
+/**
+ * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
+ * intraword underscores like `foo_bar`, trailing globs like `eth*`) do not
+ * drain the failed-scan budget; only unclosed opening candidates that scanned
+ * `src` are charged by `src.length`.
+ */
+function didEnterInlineDelimiterScan(
+  lDelimMatch: RegExpExecArray | null,
+  leadingPrefix: string | undefined,
+  prevChar: string,
+  punctuation: RegExp,
+): boolean {
+  if (!lDelimMatch) return false;
+  return !leadingPrefix || !prevChar || Boolean(punctuation.exec(prevChar));
+}
 function escapeUnescapedPipes(value: string): string {
   let out = '';
   for (let i = 0; i < value.length; i += 1) {
@@ -779,17 +798,62 @@ const chatMarkdownLexer = new Marked({
       if (token) token.raw = cap[0];
       return token;
     },
+    inlineText(src) {
+      // Prevent marked's `^([`~]+|[^`~])` inline.text rule from swallowing adjacent
+      // `~` + `` ` `` together (e.g. `~`3175M``) and inverting later backticks.
+      const boundary = /^(?:~+(?=`)|`+(?=~))/.exec(src);
+      if (boundary) {
+        return {
+          type: 'text',
+          raw: boundary[0],
+          text: boundary[0],
+          escaped: this.lexer.state.inRawBlock,
+        };
+      }
+      return Tokenizer.prototype.inlineText.call(this, src);
+    },
     emStrong(src, maskedSrc, prevChar) {
+      if (src[0] !== '*' && src[0] !== '_') return undefined;
       if (activeFailedInlineScanBudget.remaining <= 0) return undefined;
       const token = Tokenizer.prototype.emStrong.call(this, src, maskedSrc, prevChar);
-      if (!token) activeFailedInlineScanBudget.remaining -= maskedSrc.length;
+      if (!token) {
+        const prev = prevChar ?? '';
+        const lDelim = this.rules.inline.emStrongLDelim.exec(src);
+        const intrawordUnderscore = Boolean(
+          lDelim?.[3] && prev.match(this.rules.other.unicodeAlphaNumeric),
+        );
+        if (
+          !intrawordUnderscore &&
+          didEnterInlineDelimiterScan(
+            lDelim,
+            lDelim?.[1] || lDelim?.[2],
+            prev,
+            this.rules.inline.punctuation,
+          )
+        ) {
+          activeFailedInlineScanBudget.remaining -= src.length;
+        }
+      }
       return token;
     },
     del(src, maskedSrc, prevChar) {
       if (!src.startsWith('~~')) return undefined;
       if (activeFailedInlineScanBudget.remaining <= 0) return undefined;
       const token = Tokenizer.prototype.del.call(this, src, maskedSrc, prevChar);
-      if (!token) activeFailedInlineScanBudget.remaining -= maskedSrc.length;
+      if (!token) {
+        const prev = prevChar ?? '';
+        const lDelim = this.rules.inline.delLDelim.exec(src);
+        if (
+          didEnterInlineDelimiterScan(
+            lDelim,
+            lDelim?.[1],
+            prev,
+            this.rules.inline.punctuation,
+          )
+        ) {
+          activeFailedInlineScanBudget.remaining -= src.length;
+        }
+      }
       return token;
     },
   },
