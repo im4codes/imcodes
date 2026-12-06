@@ -31,6 +31,7 @@ import {
 } from '../../../shared/task-pair.js';
 import { assertNotRealImcodesPathInTests } from '../../util/test-home-guard.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import { randomUUID } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
@@ -1148,8 +1149,36 @@ export class TaskPairStore {
     const now = entry.updatedAt ?? Date.now();
     const key = pairKey(project, taskId);
     if (entry.kind === 'participant') {
-      const actorUserId = entry.actorUserId.trim() || 'participant';
-      const authority = typeof entry.authority === 'string' && entry.authority.trim() ? entry.authority.trim() : null;
+      const incomingActor = entry.actorUserId.trim() || 'participant';
+      const incomingAuthority = typeof entry.authority === 'string' && entry.authority.trim() ? entry.authority.trim() : null;
+      const existingRow = this.#db.prepare(
+        'SELECT kind, actor_user_id FROM task_pair_private_authority WHERE project = ? AND task_id = ?',
+      ).get(project, taskId) as { kind?: string; actor_user_id?: string | null } | undefined;
+      const existingMem = this.#inMemoryPrivateAuthorities.get(key);
+      const dbActor = existingRow?.kind === 'participant'
+        ? ((typeof existingRow.actor_user_id === 'string' && existingRow.actor_user_id.trim()) ? existingRow.actor_user_id.trim() : 'participant')
+        : null;
+      const memActor = existingMem?.kind === 'participant'
+        ? (existingMem.actorUserId.trim() || 'participant')
+        : null;
+      // Preserve real-human provenance monotonically across restarts and later non-human/other-actor updates.
+      const existingRealHuman = (dbActor && dbActor !== IMCODES_EXTERNAL_CLI_SENDER)
+        ? dbActor
+        : ((memActor && memActor !== IMCODES_EXTERNAL_CLI_SENDER) ? memActor : null);
+      let actorUserId = incomingActor;
+      let authority = incomingAuthority;
+      if (existingRealHuman) {
+        if (incomingActor === IMCODES_EXTERNAL_CLI_SENDER) {
+          actorUserId = existingRealHuman;
+          authority = null;
+        } else if (incomingActor !== existingRealHuman) {
+          actorUserId = 'participant';
+          authority = null;
+        }
+      } else if ((dbActor === IMCODES_EXTERNAL_CLI_SENDER || memActor === IMCODES_EXTERNAL_CLI_SENDER)
+        && incomingActor !== IMCODES_EXTERNAL_CLI_SENDER) {
+        authority = null;
+      }
       this.#db.prepare(`
         INSERT INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at)
         VALUES (?, ?, 'participant', ?, NULL, ?)

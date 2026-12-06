@@ -842,10 +842,11 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       });
       expect(readActiveTreeAuthorityForSession(EXEC)).toMatchObject({ kind: 'mixed', hasHumanParticipant: false });
 
-      // 2. captureTaskPairCallerAuthority with HTTP caller.isParticipantTurn=false on mixed non-human turn must NOT poison SQLite with 'participant'
-      store.savePair(PROJECT, {
-        taskId: 'tsk_bypassed_http',
-        title: 'Bypassed HTTP create',
+      // 2. Bare caller.isParticipantTurn=false must NEVER bypass when CLI control is disabled/unconfirmed/revoked on sharedHost=true;
+      //    only an active confirmed CLI-control (or confirmed unshared host) lease allows non-human bypass.
+      const saveWorkingPair = (taskId: string, createdAt: number) => store.savePair(PROJECT, {
+        taskId,
+        title: taskId,
         brain: BRAIN,
         executor: EXEC,
         auditor: 'none',
@@ -857,81 +858,62 @@ describe('task-pairs machine authority capture, private persistence, and deliver
         previousAuditors: [],
         capCounts: {},
         resourceClaims: [],
-        createdAt: 41,
-        updatedAt: 41,
+        createdAt,
+        updatedAt: createdAt,
       });
-      captureTaskPairCallerAuthority(PROJECT, 'tsk_bypassed_http', EXEC, {
+
+      resetDaemonCliControlState();
+      saveWorkingPair('tsk_bare_false_disabled', 41);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_bare_false_disabled', EXEC, {
         caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
       });
-      expect(store.getPrivateAuthority(PROJECT, 'tsk_bypassed_http')).toBeUndefined();
-
-      // 3. captureTaskPairCallerAuthority without options.caller:
-      //    - skips when cliControlEnabled=true on sharedHost=true
-      //    - records IMCODES_EXTERNAL_CLI_SENDER (NEVER 'participant') when disabled/unconfirmed on sharedHost=true
-      store.savePair(PROJECT, {
-        taskId: 'tsk_cli_enabled_internal',
-        title: 'CLI control enabled internal call',
-        brain: BRAIN,
-        executor: EXEC,
-        auditor: 'none',
-        status: 'working',
-        round: 1,
-        flags: [],
-        flagSides: {},
-        blocking: [],
-        previousAuditors: [],
-        capCounts: {},
-        resourceClaims: [],
-        createdAt: 42,
-        updatedAt: 42,
-      });
-      setDaemonCliControlEnabled(true, { sharedHost: true });
-      captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_enabled_internal', EXEC);
-      expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_enabled_internal')).toBeUndefined();
-
-      store.savePair(PROJECT, {
-        taskId: 'tsk_cli_disabled_internal',
-        title: 'CLI control disabled fail closed',
-        brain: BRAIN,
-        executor: EXEC,
-        auditor: 'none',
-        status: 'working',
-        round: 1,
-        flags: [],
-        flagSides: {},
-        blocking: [],
-        previousAuditors: [],
-        capCounts: {},
-        resourceClaims: [],
-        createdAt: 43,
-        updatedAt: 43,
-      });
-      resetDaemonCliControlState();
-      captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_disabled_internal', EXEC);
-      expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_disabled_internal')).toMatchObject({
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_bare_false_disabled')).toMatchObject({
         kind: 'participant',
         actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
         authority: null,
       });
 
-      // 4. Real human collaborator MUST fail closed even if caller passes isParticipantTurn=false!
-      store.savePair(PROJECT, {
-        taskId: 'tsk_human_lock',
-        title: 'Human collaborator fail closed',
-        brain: BRAIN,
-        executor: EXEC,
-        auditor: 'none',
-        status: 'working',
-        round: 1,
-        flags: [],
-        flagSides: {},
-        blocking: [],
-        previousAuditors: [],
-        capCounts: {},
-        resourceClaims: [],
-        createdAt: 44,
-        updatedAt: 44,
+      // After active CLI-control confirmation, both caller.isParticipantTurn=false and undefined bypass non-human restrictions
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      saveWorkingPair('tsk_bypassed_http', 42);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_bypassed_http', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
       });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_bypassed_http')).toBeUndefined();
+
+      saveWorkingPair('tsk_cli_enabled_internal', 43);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_cli_enabled_internal', EXEC);
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_cli_enabled_internal')).toBeUndefined();
+
+      // Revoking / disabling CLI control immediately fails closed even if caller passes isParticipantTurn=false
+      setDaemonCliControlEnabled(false, { sharedHost: true });
+      saveWorkingPair('tsk_revoked_bare_false', 44);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_revoked_bare_false', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_revoked_bare_false')).toMatchObject({
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // Stale / unconfirmed CLI control (disconnect/refresh failure) also fails closed even if caller passes isParticipantTurn=false
+      const { refreshDaemonCliControlState } = await import('../../../src/daemon/cli-control-state.js');
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      await refreshDaemonCliControlState({ loadCreds: async () => null });
+      saveWorkingPair('tsk_unconfirmed_bare_false', 45);
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_unconfirmed_bare_false', EXEC, {
+        caller: { isParticipantTurn: false, userId: 'owner-1', participantAuthority: null },
+      });
+      expect(store.getPrivateAuthority(PROJECT, 'tsk_unconfirmed_bare_false')).toMatchObject({
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+
+      // 3. Real human collaborator MUST fail closed even if CLI control is enabled and caller passes isParticipantTurn=false
+      setDaemonCliControlEnabled(true, { sharedHost: true });
+      saveWorkingPair('tsk_human_lock', 46);
       bindTreeTurnAuthority(BRAIN, {
         kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
         actorUserId: 'human-p1',
@@ -943,6 +925,108 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       expect(store.getPrivateAuthority(PROJECT, 'tsk_human_lock')).toMatchObject({
         kind: 'participant',
         actorUserId: 'human-p1',
+      });
+
+      // 4. Persisted real-human restriction must stay monotonically locked against later non-human events (in RAM and across SQLite restart)
+      const dir = mkdtempSync(join(tmpdir(), 'tp-human-lock-'));
+      tempDirs.push(dir);
+      const dbPath = join(dir, 'human-lock.sqlite');
+      const diskStore = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(diskStore);
+      diskStore.savePair(PROJECT, {
+        taskId: 'tsk_human_persisted',
+        title: 'Persisted human lock',
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 47,
+        updatedAt: 47,
+      });
+      diskStore.recordPrivateAuthority(PROJECT, 'tsk_human_persisted', {
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: 'sma.human.persisted',
+      });
+
+      // Subsequent non-human external-CLI capture (CLI control disabled) & direct store write must NOT overwrite human attribution
+      resetDaemonCliControlState();
+      clearProcessSharedMachineAuthoritiesForTests();
+      bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-1' });
+      bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+      captureTaskPairCallerAuthority(PROJECT, 'tsk_human_persisted', EXEC);
+      expect(diskStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+
+      // Delivery during non-human mixed tree keeps locked real-human actorUserId
+      capturedSends.length = 0;
+      await sendTaskPairMessage(EXEC, 'tsk_human_persisted', 'nudge', 'Keep human lock');
+      expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+        actorUserId: 'human-persisted-1',
+        effectiveActorRole: 'participant',
+      });
+
+      // Simulate daemon restart: reopen SQLite, confirm lock survives and still rejects post-restart non-human downgrade
+      diskStore.close();
+      const restartedStore = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(restartedStore);
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_human_persisted', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_human_persisted', { kind: 'owner', authority: 'owner-never' });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_human_persisted')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-persisted-1',
+        authority: null,
+      });
+
+      // Contrast: external-CLI pair monotonically escalates when a real human later participates, and distinct humans lock to 'participant'
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_to_human', {
+        kind: 'participant',
+        actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_to_human', {
+        kind: 'participant',
+        actorUserId: 'human-escalated-1',
+        authority: 'sma.human.esc',
+      });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_ext_to_human')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'human-escalated-1',
+        authority: null,
+      });
+      restartedStore.recordPrivateAuthority(PROJECT, 'tsk_ext_to_human', {
+        kind: 'participant',
+        actorUserId: 'human-escalated-2',
+        authority: 'sma.human.esc2',
+      });
+      expect(restartedStore.getPrivateAuthority(PROJECT, 'tsk_ext_to_human')).toMatchObject({
+        kind: 'participant',
+        actorUserId: 'participant',
+        authority: null,
       });
     } finally {
       resetDaemonCliControlState();
