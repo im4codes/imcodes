@@ -825,11 +825,31 @@ function validSupervisionSendBinding(value: unknown): value is NonNullable<SendR
     && (record.auditRevision === undefined || validBoundedString(record.auditRevision));
 }
 
-function isExternalControlSend(commandMode: boolean, message: string): boolean {
+function isExternalControlOrDestructiveSend(commandMode: boolean, body: SendRequest): boolean {
   return commandMode
-    || classifySessionControlCommand(message) !== null
-    || isSessionModelSwitchCommandText(message)
-    || isSlashControlCommandText(message);
+    || classifySessionControlCommand(body.message) !== null
+    || isSessionModelSwitchCommandText(body.message)
+    || isSlashControlCommandText(body.message)
+    || body.emergency === true
+    || body.enmergency === true
+    || body.enmergacy === true
+    || body.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+    || body.reply === true
+    || body.supervision !== undefined
+    || body.messageId !== undefined;
+}
+
+function isSameActiveTargetInstance(
+  expected: SessionRecord,
+  current: SessionRecord | null | undefined,
+): current is SessionRecord {
+  if (!current || current.state === 'stopped') return false;
+  return (expected.sessionInstanceId ?? null) === (current.sessionInstanceId ?? null)
+    && (expected.runtimeEpoch ?? null) === (current.runtimeEpoch ?? null)
+    && (expected.hookCredential ?? null) === (current.hookCredential ?? null)
+    && expected.createdAt === current.createdAt
+    && expected.projectName === current.projectName
+    && expected.agentType === current.agentType;
 }
 
 async function handleSend(
@@ -891,7 +911,7 @@ async function handleSend(
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
   const activeSharedParticipantTurn = !senderRecord && hasActiveSharedParticipantTurn(allSessions);
-  if (activeSharedParticipantTurn && isExternalControlSend(commandMode, message)) {
+  if (activeSharedParticipantTurn && isExternalControlOrDestructiveSend(commandMode, body)) {
     return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
   }
 
@@ -910,13 +930,25 @@ async function handleSend(
     }
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
   }
+  let dispatchTargets = result.targets;
+  let forceNonDestructiveQueue = false;
   if (activeSharedParticipantTurn) {
+    const expectedTarget = result.targets[0];
     const unsharedAllowed = await verifyDaemonUnsharedHostForExternalSend(verifyOptions);
     if (!unsharedAllowed) {
       return { status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } };
     }
+    const latestTarget = expectedTarget ? getSession(expectedTarget.name) : null;
+    if (!latestTarget || latestTarget.state === 'stopped') {
+      return { status: 404, body: { ok: false, error: 'target session is no longer active' } };
+    }
+    if (!isSameActiveTargetInstance(expectedTarget, latestTarget)) {
+      return { status: 409, body: { ok: false, error: 'target_session_identity_changed' } };
+    }
+    dispatchTargets = [latestTarget];
+    forceNonDestructiveQueue = true;
   }
-  if (body.supervision && result.targets.length !== 1) {
+  if (body.supervision && dispatchTargets.length !== 1) {
     return { status: 400, body: { ok: false, error: 'supervision binding requires one exact target' } };
   }
 
@@ -965,24 +997,31 @@ async function handleSend(
   try {
     dispatch = await dispatchHookSend({
       from: canonicalFrom,
-      targetRecords: result.targets,
+      targetRecords: dispatchTargets,
       message,
       files: body.files,
       projectRoot,
       senderRecord,
-      reply: body.reply === true,
-      ...(body.emergency === true || body.enmergency === true || body.enmergacy === true ? { emergency: true } : {}),
-      ...(commandMode ? { command: true } : {}),
-      ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
-      ...(body.supervision ? { supervision: body.supervision } : {}),
-      ...(body.messageId ? { messageId: body.messageId } : {}),
+      ...(forceNonDestructiveQueue
+        ? {
+            reply: false,
+            deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          }
+        : {
+            reply: body.reply === true,
+            ...(body.emergency === true || body.enmergency === true || body.enmergacy === true ? { emergency: true } : {}),
+            ...(commandMode ? { command: true } : {}),
+            ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
+            ...(body.supervision ? { supervision: body.supervision } : {}),
+            ...(body.messageId ? { messageId: body.messageId } : {}),
+          }),
     });
   } catch (err) {
     return { status: 400, body: { ok: false, error: (err as Error).message } };
   }
 
-  if (result.targets.length === 1) {
-    const target = result.targets[0].name;
+  if (dispatchTargets.length === 1) {
+    const target = dispatchTargets[0].name;
     const messageId = dispatch.messages[0]?.messageId;
     if (dispatch.delivered.length === 1) {
       return {
