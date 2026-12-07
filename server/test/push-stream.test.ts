@@ -447,13 +447,102 @@ describe('GET /api/push/stream and pushStreamHub', () => {
       // while legacy token push remained suppressed (no fetch calls).
       expect(receivedFrames).toHaveLength(2);
       expect(receivedFrames[0]).toContain('Finished work while app backgrounded');
+      expect(receivedFrames[0]).toContain('"serverName":"my-host"');
       expect(receivedFrames[1]).toContain('tsk_bg_1');
+      expect(receivedFrames[1]).toContain('"serverName":"my-host"');
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(notifyPushNotificationSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
       mobileWs.emit('close');
       bridge.dispose();
+    }
+  });
+
+  it('bounds and sanitizes serverName inside dispatchEventPush and dispatchTaskPairPush data without breaking on long/emoji/blank names', async () => {
+    const dispatched: Array<Record<string, unknown>> = [];
+    const subId = 'user-srvname-sse';
+    pushStreamHub.subscribe(subId, {
+      send: (frame) => {
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('data: ')) {
+            dispatched.push(JSON.parse(line.slice(6)));
+          }
+        }
+        return true;
+      },
+      close: () => {},
+    });
+
+    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+    const makeBridgeDb = (serverName: string) => ({
+      queryOne: vi.fn(async () => ({ user_id: subId, name: serverName })),
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-long', 'srv-blank'],
+            push_notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
+          }];
+        }
+        return [];
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+    } as any);
+
+    const longServerName = `  ${'M'.repeat(63)}🚀Extra  `;
+    const bridgeLong = WsBridge.get('srv-long');
+    const bridgeBlank = WsBridge.get('srv-blank');
+    const mockWs = new EventEmitter() as any;
+    mockWs.readyState = 1;
+    mockWs.send = vi.fn();
+    mockWs.close = vi.fn();
+    const dbLong = makeBridgeDb(longServerName);
+    const dbBlank = makeBridgeDb('   \n\t  ');
+    bridgeLong.handleBrowserConnection(mockWs, subId, dbLong, true);
+
+    try {
+      await (bridgeLong as any).dispatchEventPush(dbLong, { DB: dbLong } as any, {
+        type: 'session.idle',
+        session: 'deck_s1',
+        lastText: 'Done',
+        eventId: 'evt-srvname-1',
+      });
+      await (bridgeLong as any).dispatchTaskPairPush(
+        dbLong,
+        { DB: dbLong } as any,
+        'deck_s1',
+        { taskId: 'tsk_srvname_1', title: 'Task 1', verb: 'DONE', toStatus: 'done', round: 1 },
+      );
+
+      await (bridgeBlank as any).dispatchEventPush(dbBlank, { DB: dbBlank } as any, {
+        type: 'session.idle',
+        session: 'deck_s2',
+        lastText: 'Done blank',
+        eventId: 'evt-srvname-2',
+      });
+      await (bridgeBlank as any).dispatchTaskPairPush(
+        dbBlank,
+        { DB: dbBlank } as any,
+        'deck_s2',
+        { taskId: 'tsk_srvname_2', title: 'Task 2', verb: 'DONE', toStatus: 'done', round: 1 },
+      );
+
+      expect(dispatched).toHaveLength(4);
+      for (const idx of [0, 1]) {
+        const data = dispatched[idx]!.data as Record<string, unknown>;
+        expect(data.serverName).toBe('M'.repeat(63));
+        expect((data.serverName as string).length).toBeLessThanOrEqual(64);
+        expect(hasLoneSurrogate(data.serverName as string)).toBe(false);
+      }
+      for (const idx of [2, 3]) {
+        const data = dispatched[idx]!.data as Record<string, unknown>;
+        expect('serverName' in data).toBe(false);
+      }
+    } finally {
+      mockWs.emit('close');
+      bridgeLong.dispose();
+      bridgeBlank.dispose();
     }
   });
 

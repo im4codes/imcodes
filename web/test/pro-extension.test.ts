@@ -1654,4 +1654,116 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(resolveOpts(false, ['banner', 'sound'])).toEqual(['banner', 'sound']);
     expect(resolveOpts(false, null)).toEqual(['banner', 'sound', 'badge']);
   });
+
+  it('populates, sanitizes, and isolates serverName across activeItems without cross-server leakage', async () => {
+    const {
+      buildLiveActivityProjection,
+      MAX_LIVE_ACTIVITY_SERVER_NAME_LENGTH,
+      sanitizeLiveActivityItem,
+    } = await import('../../shared/live-activity.js');
+
+    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+    // 1. Direct item sanitization: trims whitespace, caps <= 32 UTF-16 units without splitting surrogates, omits blanks
+    const longEmojiName = `  ${'S'.repeat(31)}🚀Tail  `;
+    const cleanItem = sanitizeLiveActivityItem({
+      label: 'Alpha',
+      state: 'running',
+      serverId: 'srv-1',
+      serverName: longEmojiName,
+    });
+    expect(cleanItem.serverName).toBe('S'.repeat(31));
+    expect(cleanItem.serverName!.length).toBeLessThanOrEqual(MAX_LIVE_ACTIVITY_SERVER_NAME_LENGTH);
+    expect(hasLoneSurrogate(cleanItem.serverName!)).toBe(false);
+
+    const blankItem = sanitizeLiveActivityItem({
+      label: 'Beta',
+      state: 'waiting',
+      serverName: '   \n\t  ',
+    });
+    expect('serverName' in blankItem).toBe(false);
+
+    // 2. Projection populates serverName for tasks, pendingQuestions (main/sub/fallback), permission & running sessions
+    const proj = buildLiveActivityProjection(
+      {
+        selectedServerId: 'srv-a',
+        servers: [
+          { id: 'srv-a', name: '  Mac Studio  ' },
+          { id: 'srv-b', name: 'Build   Linux' },
+        ],
+        visibleMainSessions: [
+          { serverId: 'srv-a', name: 'deck_perm_main', label: 'Perm Main', agentType: 'claude-code-sdk', state: 'permission' },
+          { serverId: 'srv-a', name: 'deck_q_main', label: 'Q Main', agentType: 'codex-sdk', state: 'idle' },
+          { serverId: 'srv-b', name: 'deck_run_main', label: 'Run Main', agentType: 'agy-sdk', state: 'running' },
+          { name: 'deck_unscoped', label: 'Unscoped', agentType: 'codex-sdk', state: 'running' },
+        ],
+        subSessions: [
+          { serverId: 'srv-b', sessionName: 'deck_sub_perm', label: 'Sub Perm', type: 'codex-sdk', state: 'permission' },
+          { serverId: 'srv-a', sessionName: 'deck_sub_q', label: 'Sub Q', type: 'claude-code-sdk', state: 'idle' },
+          { serverId: 'srv-b', sessionName: 'deck_sub_run', label: 'Sub Run', type: 'agy-sdk', state: 'running' },
+        ],
+        runningMain: [
+          { serverId: 'srv-b', name: 'deck_run_main', label: 'Run Main', agentType: 'agy-sdk', state: 'running' },
+          { name: 'deck_unscoped', label: 'Unscoped', agentType: 'codex-sdk', state: 'running' },
+        ],
+        runningSubs: [
+          { serverId: 'srv-b', sessionName: 'deck_sub_run', label: 'Sub Run', type: 'agy-sdk', state: 'running' },
+        ],
+        pendingQuestions: [
+          { serverId: 'srv-a', sessionName: 'deck_q_main', questions: [{ question: 'Pick env?' }] },
+          { serverId: 'srv-a', sessionName: 'deck_sub_q', questions: [{ question: 'Retry build?' }] },
+          { serverId: 'srv-unknown', sessionName: 'deck_unknown', questions: [{ header: 'Unknown Server', question: 'Confirm?' }] },
+        ],
+        activeTasks: [
+          { serverId: 'srv-b', serverName: 'Explicit Task Box', taskId: 'tsk_1', title: 'Task One', status: 'rework', round: 2 },
+        ],
+      },
+      { includeSubSessions: true },
+    );
+
+    const bySessionOrTask = (key: string) => proj.activeItems.find((i) => i.taskId === key || i.sessionName === key);
+    expect(bySessionOrTask('deck_q_main')?.serverName).toBe('Mac Studio');
+    expect(bySessionOrTask('deck_sub_q')?.serverName).toBe('Mac Studio');
+    expect(bySessionOrTask('deck_perm_main')?.serverName).toBe('Mac Studio');
+    expect(bySessionOrTask('deck_sub_perm')?.serverName).toBe('Build Linux');
+    expect(bySessionOrTask('tsk_1')?.serverName).toBe('Explicit Task Box');
+    expect(bySessionOrTask('deck_run_main')?.serverName).toBe('Build Linux');
+    // Unscoped item inherits selectedServerId ('srv-a') consistently with serverId attribution
+    expect(bySessionOrTask('deck_unscoped')).toMatchObject({ serverId: 'srv-a', serverName: 'Mac Studio' });
+    // Unknown serverId never borrows another server's name
+    expect('serverName' in (bySessionOrTask('deck_unknown') ?? {})).toBe(false);
+
+    // Without selectedServerId and without explicit serverId, never borrows a server name from servers map
+    const noSelectionProj = buildLiveActivityProjection({
+      servers: [{ id: 'srv-a', name: 'Mac Studio' }],
+      visibleMainSessions: [{ name: 'deck_only', label: 'Only', state: 'running' }],
+      subSessions: [],
+      runningMain: [{ name: 'deck_only', label: 'Only', state: 'running' }],
+      runningSubs: [],
+      pendingQuestions: [],
+    });
+    expect('serverName' in noSelectionProj.activeItems[0]!).toBe(false);
+
+    // 3. Forwarded cleanly through updateNativeProLiveActivity
+    const { updateNativeProLiveActivity } = await import('../src/pro-extension.js');
+    const updateLiveActivity = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { updateLiveActivity } },
+    });
+    await updateNativeProLiveActivity({
+      runningCount: 1,
+      waitingCount: 0,
+      activeItems: [
+        { label: 'Prod Task', state: 'running', serverId: 'srv-a', serverName: '  Mac   Studio  ' },
+        { label: 'Blank Server', state: 'running', serverName: '   ' },
+      ],
+      updatedAt: 1234,
+    });
+    const forwarded = updateLiveActivity.mock.calls[0]![0] as { activeItems: Array<Record<string, unknown>> };
+    expect(forwarded.activeItems).toEqual([
+      { label: 'Prod Task', state: 'running', serverId: 'srv-a', serverName: 'Mac Studio' },
+      { label: 'Blank Server', state: 'running' },
+    ]);
+  });
 });

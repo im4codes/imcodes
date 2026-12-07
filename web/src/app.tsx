@@ -117,6 +117,7 @@ import type {
   GlobalTaskBrainSummary,
   GlobalTaskBrainTextEvent,
   GlobalTaskCompletionStats,
+  GlobalTaskServerSummary,
   GlobalTaskSummaryRow,
 } from '@shared/global-task-mode.js';
 import type { PendingTaskQuotePayload } from './hooks/usePendingTaskQuote.js';
@@ -1868,6 +1869,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [globalTaskSnapshot, setGlobalTaskSnapshot] = useState<{
     activeTasks: GlobalTaskSummaryRow[];
     brains: GlobalTaskBrainSummary[];
+    servers: GlobalTaskServerSummary[];
     latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
     stats: GlobalTaskCompletionStats | null;
   }>(() => {
@@ -1875,6 +1877,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return {
       activeTasks: initial.tasks.filter((t) => !t.isTerminal),
       brains: initial.brains,
+      servers: initial.servers,
       latestBrainTexts: initial.latestBrainTexts,
       stats: initial.stats,
     };
@@ -1882,21 +1885,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     let prevTasks = globalTaskModeStore.getState().tasks;
     let prevBrains = globalTaskModeStore.getState().brains;
+    let prevServers = globalTaskModeStore.getState().servers;
     let prevLatestBrainTexts = globalTaskModeStore.getState().latestBrainTexts;
     let prevStats = globalTaskModeStore.getState().stats;
     const syncSnapshot = (state: {
       tasks: GlobalTaskSummaryRow[];
       brains: GlobalTaskBrainSummary[];
+      servers: GlobalTaskServerSummary[];
       latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
       stats: GlobalTaskCompletionStats | null;
     }) => {
       prevTasks = state.tasks;
       prevBrains = state.brains;
+      prevServers = state.servers;
       prevLatestBrainTexts = state.latestBrainTexts;
       prevStats = state.stats;
       setGlobalTaskSnapshot({
         activeTasks: state.tasks.filter((t) => !t.isTerminal),
         brains: state.brains,
+        servers: state.servers,
         latestBrainTexts: state.latestBrainTexts,
         stats: state.stats,
       });
@@ -1905,6 +1912,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (
         next.tasks === prevTasks
         && next.brains === prevBrains
+        && next.servers === prevServers
         && next.latestBrainTexts === prevLatestBrainTexts
         && next.stats === prevStats
       ) return;
@@ -1914,6 +1922,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (
       current.tasks !== prevTasks
       || current.brains !== prevBrains
+      || current.servers !== prevServers
       || current.latestBrainTexts !== prevLatestBrainTexts
       || current.stats !== prevStats
     ) {
@@ -15365,6 +15374,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => watchProjectionStore.subscribeLiveActivityHints?.(() => {
     setWatchLiveActivityHintVersion((prev) => prev + 1);
   }) ?? (() => {}), []);
+  const liveActivityServerNamesById = useStructuralIdentity(useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const srv of globalTaskSnapshot.servers) {
+      if (srv.id && srv.name?.trim()) {
+        map[srv.id] = srv.name.trim();
+      }
+    }
+    for (const srv of unifiedServers) {
+      if (srv.id && srv.name?.trim()) {
+        map[srv.id] = srv.name.trim();
+      }
+    }
+    return map;
+  }, [globalTaskSnapshot.servers, unifiedServers]));
   const lastNativeProLiveActivityKeyRef = useRef('');
   useEffect(() => {
     if (!hasNativeProPlugin()) return;
@@ -15403,6 +15426,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         activeTasks: globalTaskSnapshot.activeTasks,
         selectedServerId,
         globalBrains: globalTaskSnapshot.brains,
+        serverNamesById: liveActivityServerNamesById,
       },
       { includeSubSessions, ...(locale ? { locale } : {}) },
     );
@@ -15438,7 +15462,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
+  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
   const hasRunningTask = useMemo(() => (
     activeGlobalTasks.length > 0
@@ -15679,6 +15703,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setGlobalTaskSnapshot({
       activeTasks: current.tasks.filter((t) => !t.isTerminal),
       brains: current.brains,
+      servers: current.servers,
       latestBrainTexts: current.latestBrainTexts,
       stats: current.stats,
     });

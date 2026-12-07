@@ -10,6 +10,7 @@ import {
 } from '../services/live-activity-push.js';
 import {
   cleanStrictLiveActivityDetail,
+  sliceUtf16Safe,
   type LiveActivityDetailKind,
 } from '../../../shared/live-activity.js';
 import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
@@ -19789,6 +19790,9 @@ export class WsBridge {
     // cannot both increment badge_count. A dispatch attempt is intentionally
     // retained as delivered even when a provider later rejects it: dispatchPush
     // owns token cleanup and badge semantics for that attempt.
+    const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
+    const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
+
     this.inFlightPushKeys.add(pushKey);
     try {
       await dispatchPush({
@@ -19799,7 +19803,13 @@ export class WsBridge {
         type: pushType,
         eventId: pushKey,
         ...suppressionFlags,
-        data: { serverId: this.serverId, session: sessionName, type: eventType, ...extraPushData },
+        data: {
+          serverId: this.serverId,
+          ...(boundedServerName ? { serverName: boundedServerName } : {}),
+          session: sessionName,
+          type: eventType,
+          ...extraPushData,
+        },
       }, env);
       this.deliveredPushKeys.set(pushKey, now);
     } finally {
@@ -19899,6 +19909,9 @@ export class WsBridge {
     const now = Date.now();
     if (this.wasPushDelivered(pushKey, now)) return;
 
+    const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
+    const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
+
     this.inFlightPushKeys.add(pushKey);
     try {
       await dispatchPush({
@@ -19911,6 +19924,7 @@ export class WsBridge {
         ...suppressionFlags,
         data: {
           serverId: this.serverId,
+          ...(boundedServerName ? { serverName: boundedServerName } : {}),
           ...(sessionName ? { session: sessionName } : {}),
           taskId,
           type: notifType,

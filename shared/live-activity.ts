@@ -63,6 +63,7 @@ export function inferAgentTypeFromModel(rawModel: string | null | undefined): st
 export const MAX_LIVE_ACTIVITY_ACTIVE_ITEMS = 8;
 export const MAX_LIVE_ACTIVITY_ITEM_LABEL_LENGTH = 48;
 export const MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH = 120;
+export const MAX_LIVE_ACTIVITY_SERVER_NAME_LENGTH = 32;
 export const MAX_LIVE_ACTIVITY_ID_LENGTH = 160;
 export const MAX_LIVE_ACTIVITY_LABEL_LENGTH = 80;
 export const MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH = 200;
@@ -101,6 +102,7 @@ export interface LiveActivityItem {
   isAbnormal?: boolean;
   taskId?: string;
   serverId?: string;
+  serverName?: string;
   sessionName?: string;
 }
 
@@ -130,6 +132,7 @@ export type LiveActivityDetailKind = 'user_prompt' | 'reply' | 'tool';
 
 export interface LiveActivityActiveMainSessionLike {
   serverId?: string | null;
+  serverName?: string | null;
   name: string;
   label?: string | null;
   project?: string | null;
@@ -142,6 +145,7 @@ export interface LiveActivityActiveMainSessionLike {
 
 export interface LiveActivityActiveSubSessionLike {
   serverId?: string | null;
+  serverName?: string | null;
   sessionName: string;
   label?: string | null;
   type?: string | null;
@@ -150,6 +154,7 @@ export interface LiveActivityActiveSubSessionLike {
 
 export interface LiveActivityPendingQuestionLike {
   serverId?: string | null;
+  serverName?: string | null;
   sessionName: string;
   questions?: ReadonlyArray<{ header?: string | null; question?: string | null }>;
 }
@@ -162,6 +167,7 @@ export interface LiveActivityActiveBrainLike {
 
 export interface LiveActivityActiveTaskLike {
   serverId?: string | null;
+  serverName?: string | null;
   taskId?: string;
   title?: string | null;
   status: string;
@@ -215,7 +221,7 @@ function stripLiveActivityNoise(input: string): string {
   return text;
 }
 
-function sliceUtf16Safe(text: string, maxUnits: number): string {
+export function sliceUtf16Safe(text: string, maxUnits: number): string {
   if (maxUnits <= 0) return '';
   if (text.length <= maxUnits) return text;
   let end = maxUnits;
@@ -429,6 +435,13 @@ export function cleanLiveActivityItemId(raw: unknown): string | undefined {
   return sliceUtf16Safe(trimmed, MAX_LIVE_ACTIVITY_ID_LENGTH) || undefined;
 }
 
+export function cleanLiveActivityServerName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return undefined;
+  return sliceUtf16Safe(trimmed, MAX_LIVE_ACTIVITY_SERVER_NAME_LENGTH).trim() || undefined;
+}
+
 export function normalizeLiveActivityEpochMs(raw: unknown): number | undefined {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
   return Math.floor(raw);
@@ -454,6 +467,7 @@ export function sanitizeLiveActivityItem(item: LiveActivityItem): LiveActivityIt
   const detail = cleanLiveActivityItemDetail(item.detail);
   const taskId = cleanLiveActivityItemId(item.taskId);
   const serverId = cleanLiveActivityItemId(item.serverId);
+  const serverName = cleanLiveActivityServerName(item.serverName);
   const sessionName = cleanLiveActivityItemId(item.sessionName);
   return {
     ...(key ? { key } : {}),
@@ -468,6 +482,7 @@ export function sanitizeLiveActivityItem(item: LiveActivityItem): LiveActivityIt
     ...(item.isAbnormal === true ? { isAbnormal: true } : {}),
     ...(taskId ? { taskId } : {}),
     ...(serverId ? { serverId } : {}),
+    ...(serverName ? { serverName } : {}),
     ...(sessionName ? { sessionName } : {}),
   };
 }
@@ -488,6 +503,7 @@ function toLiveActivityItem(
     isAbnormal?: boolean;
     taskId?: string;
     serverId?: string;
+    serverName?: string;
     sessionName?: string;
   },
 ): LiveActivityItem {
@@ -503,6 +519,7 @@ function toLiveActivityItem(
     ...(enrichment?.isAbnormal ? { isAbnormal: true } : {}),
     ...(enrichment?.taskId ? { taskId: enrichment.taskId } : {}),
     ...(enrichment?.serverId ? { serverId: enrichment.serverId } : {}),
+    ...(enrichment?.serverName ? { serverName: enrichment.serverName } : {}),
     ...(enrichment?.sessionName ? { sessionName: enrichment.sessionName } : {}),
   };
 }
@@ -553,6 +570,7 @@ function normalizeActiveTaskEntry(
   lookupSub: (sessionName: string, serverId?: string | null) => LiveActivityActiveSubSessionLike | undefined,
   lookupMain: (sessionName: string, serverId?: string | null) => LiveActivityActiveMainSessionLike | undefined,
   brainByServerAndSession: ReadonlyMap<string, LiveActivityActiveBrainLike>,
+  resolveServerName: (rawServerName: string | null | undefined, serverId: string | null | undefined) => string | undefined,
   includeKey: boolean,
 ): NormalizedTaskEntry | null {
   const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
@@ -623,6 +641,7 @@ function normalizeActiveTaskEntry(
   const key = `task:${buildServerScopedKey(serverScope, idPart)}`;
   const taskId = cleanLiveActivityItemId(task.taskId);
   const resolvedServerId = cleanLiveActivityItemId(task.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+  const resolvedServerName = resolveServerName(task.serverName, resolvedServerId);
   const resolvedSessionName = cleanLiveActivityItemId(task.brainSession);
 
   return {
@@ -640,6 +659,7 @@ function normalizeActiveTaskEntry(
       ...(isAbnormal ? { isAbnormal: true } : {}),
       ...(taskId ? { taskId } : {}),
       ...(resolvedServerId ? { serverId: resolvedServerId } : {}),
+      ...(resolvedServerName ? { serverName: resolvedServerName } : {}),
       ...(resolvedSessionName ? { sessionName: resolvedSessionName } : {}),
     },
   };
@@ -677,12 +697,49 @@ export function buildLiveActivityProjection(
     activeTasks?: ReadonlyArray<LiveActivityActiveTaskLike>;
     selectedServerId?: string | null;
     globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
+    servers?: ReadonlyArray<{ id: string; name?: string | null }>;
+    serverNamesById?: ReadonlyMap<string, string> | Readonly<Record<string, string | null | undefined>>;
   },
   options?: { includeKey?: boolean; includeSubSessions?: boolean; locale?: string },
 ): LiveActivityProjectionResult {
   const includeKey = options?.includeKey === true;
   const includeSubSessions = options?.includeSubSessions === true;
   const selectedServerId = params.selectedServerId?.trim() || '';
+
+  const serverNameMap = new Map<string, string>();
+  for (const srv of params.servers ?? []) {
+    const sid = srv.id?.trim() || '';
+    const name = cleanLiveActivityServerName(srv.name);
+    if (sid && name) {
+      serverNameMap.set(sid, name);
+    }
+  }
+  if (params.serverNamesById instanceof Map) {
+    for (const [rawId, rawName] of params.serverNamesById.entries()) {
+      const sid = typeof rawId === 'string' ? rawId.trim() : '';
+      const name = cleanLiveActivityServerName(rawName);
+      if (sid && name) {
+        serverNameMap.set(sid, name);
+      }
+    }
+  } else if (params.serverNamesById && typeof params.serverNamesById === 'object') {
+    for (const [rawId, rawName] of Object.entries(params.serverNamesById)) {
+      const sid = rawId.trim();
+      const name = cleanLiveActivityServerName(rawName);
+      if (sid && name) {
+        serverNameMap.set(sid, name);
+      }
+    }
+  }
+  const resolveServerName = (
+    rawServerName: string | null | undefined,
+    serverId: string | null | undefined,
+  ): string | undefined => {
+    const explicit = cleanLiveActivityServerName(rawServerName);
+    if (explicit) return explicit;
+    const cleanSid = serverId?.trim() || '';
+    return cleanSid ? serverNameMap.get(cleanSid) : undefined;
+  };
 
   const mainByServerAndName = new Map<string, LiveActivityActiveMainSessionLike>();
   const mainByUnscopedName = new Map<string, LiveActivityActiveMainSessionLike>();
@@ -763,6 +820,7 @@ export function buildLiveActivityProjection(
       lookupSub,
       lookupMain,
       brainByServerAndSession,
+      resolveServerName,
       includeKey,
     );
     if (!entry) continue;
@@ -839,6 +897,7 @@ export function buildLiveActivityProjection(
       if (!firstQuestionDetail && mainDetail) {
         firstQuestionDetail = mainDetail;
       }
+      const serverName = resolveServerName(q.serverName ?? main.serverName, scopedServerId);
       fullItems.push(
         toLiveActivityItem(label, main.agentType, 'waiting', {
           ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
@@ -848,6 +907,7 @@ export function buildLiveActivityProjection(
           ...(mainStartedAt !== undefined ? { startedAt: mainStartedAt } : {}),
           ...(mainDetail ? { detail: mainDetail } : {}),
           ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          ...(serverName ? { serverName } : {}),
           sessionName: cleanLiveActivityItemId(q.sessionName),
         }),
       );
@@ -856,6 +916,8 @@ export function buildLiveActivityProjection(
     if (!firstQuestionDetail && legacyQuestionDetail) {
       firstQuestionDetail = legacyQuestionDetail;
     }
+    const sub = lookupSub(q.sessionName, scopedServerId);
+    const serverName = resolveServerName(q.serverName ?? sub?.serverName, scopedServerId);
     const questionEnrichment = {
       ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
       ...(hasTaskEnrichment || includeKey
@@ -866,9 +928,9 @@ export function buildLiveActivityProjection(
           }
         : {}),
       ...(scopedServerId ? { serverId: scopedServerId } : {}),
+      ...(serverName ? { serverName } : {}),
       sessionName: cleanLiveActivityItemId(q.sessionName),
     };
-    const sub = lookupSub(q.sessionName, scopedServerId);
     if (sub) {
       const label = sub.label?.trim() || sub.sessionName;
       fullItems.push(toLiveActivityItem(label, sub.type, 'waiting', questionEnrichment));
@@ -889,6 +951,7 @@ export function buildLiveActivityProjection(
     const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
     const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
+    const serverName = resolveServerName(session.serverName, scopedServerId);
     fullItems.push(
       toLiveActivityItem(label, session.agentType, 'waiting', {
         ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${session.name}`) } : {}),
@@ -897,6 +960,7 @@ export function buildLiveActivityProjection(
         ...(detail ? { detail } : {}),
         isAbnormal: true,
         ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        ...(serverName ? { serverName } : {}),
         sessionName: cleanLiveActivityItemId(session.name),
       }),
     );
@@ -911,12 +975,14 @@ export function buildLiveActivityProjection(
       seen.add(dedupKey);
       waitingSessionCount += 1;
       const label = sub.label?.trim() || sub.sessionName;
+      const serverName = resolveServerName(sub.serverName, scopedServerId);
       fullItems.push(
         toLiveActivityItem(label, sub.type, 'waiting', {
           ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
           stage: LIVE_ACTIVITY_STAGE_WAITING,
           isAbnormal: true,
           ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          ...(serverName ? { serverName } : {}),
           sessionName: cleanLiveActivityItemId(sub.sessionName),
         }),
       );
@@ -939,12 +1005,14 @@ export function buildLiveActivityProjection(
     const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
     const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
+    const serverName = resolveServerName(session.serverName, scopedServerId);
     fullItems.push(
       toLiveActivityItem(label, session.agentType, 'running', {
         ...(includeKey ? { key: cleanLiveActivityItemId(`session:${scopedServerId ?? ''}:${session.name}`) } : {}),
         ...(startedAt !== undefined ? { startedAt } : {}),
         ...(detail ? { detail } : {}),
         ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        ...(serverName ? { serverName } : {}),
         sessionName: cleanLiveActivityItemId(session.name),
       }),
     );
@@ -959,10 +1027,12 @@ export function buildLiveActivityProjection(
       seen.add(dedupKey);
       nonWaitingRunningSessionCount += 1;
       const label = sub.label?.trim() || sub.sessionName;
+      const serverName = resolveServerName(sub.serverName, scopedServerId);
       fullItems.push(
         toLiveActivityItem(label, sub.type, 'running', {
           ...(includeKey ? { key: cleanLiveActivityItemId(`sub:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
           ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          ...(serverName ? { serverName } : {}),
           sessionName: cleanLiveActivityItemId(sub.sessionName),
         }),
       );
@@ -1027,6 +1097,8 @@ export function buildLiveActivityActiveItems(
     activeTasks?: ReadonlyArray<LiveActivityActiveTaskLike>;
     selectedServerId?: string | null;
     globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
+    servers?: ReadonlyArray<{ id: string; name?: string | null }>;
+    serverNamesById?: ReadonlyMap<string, string> | Readonly<Record<string, string | null | undefined>>;
   },
   options?: { includeKey?: boolean; includeSubSessions?: boolean; locale?: string },
 ): LiveActivityItem[] {

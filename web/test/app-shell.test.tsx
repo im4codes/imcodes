@@ -20362,7 +20362,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.waitingCount).toBe(0);
       expect(lastCall?.locale).toBe('en');
       expect(lastCall?.activeItems).toEqual([
-        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
+        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_a' },
       ]);
     });
 
@@ -20396,11 +20396,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.totalCount).toBe(5);
       expect(lastCall?.waitingCount).toBe(1);
       expect(lastCall?.activeItems).toEqual([
-        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting', detail: 'Approve Beta?', serverId: 'srv-1', sessionName: 'deck_srv1_b' },
-        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
-        { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_c' },
-        { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_d' },
-        { label: 'Echo', badge: 'sc', colorHex: '#64748b', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_e' },
+        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting', detail: 'Approve Beta?', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_b' },
+        { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_a' },
+        { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_c' },
+        { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_d' },
+        { label: 'Echo', badge: 'sc', colorHex: '#64748b', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_e' },
       ]);
     });
 
@@ -20599,6 +20599,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           detail: 'Editing Pro bridge',
           taskId: 'tsk_shared',
           serverId: 'srv-1',
+          serverName: 'Server One',
           sessionName: 'deck_shared_brain',
         },
         {
@@ -20611,6 +20612,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           startedAt: 1_700_000_600_000,
           taskId: 'tsk_shared',
           serverId: 'srv-2',
+          serverName: 'Server Two',
           sessionName: 'deck_shared_brain',
         },
       ]);
@@ -20680,6 +20682,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           isAbnormal: true,
           taskId: 'tsk_shared',
           serverId: 'srv-1',
+          serverName: 'Server One',
           sessionName: 'deck_shared_brain',
         },
         {
@@ -20692,6 +20695,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           startedAt: 1_700_000_600_000,
           taskId: 'tsk_shared',
           serverId: 'srv-2',
+          serverName: 'Server Two',
           sessionName: 'deck_shared_brain',
         },
       ]);
@@ -20808,7 +20812,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(lastCall?.waitingCount).toBe(0);
         expect(lastCall?.urgentPrompt).toBeUndefined();
         expect(lastCall?.activeItems).toEqual([
-          { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
+          { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_a' },
         ]);
       });
 
@@ -21179,7 +21183,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
         expect(lastCall?.runningCount).toBe(1);
         expect(lastCall?.activeItems).toEqual([
-          { label: 'Kept Sub', badge: 'cx', colorHex: '#d97706', state: 'running', serverId: 'srv-1', sessionName: 'deck_sub_keep' },
+          { label: 'Kept Sub', badge: 'cx', colorHex: '#d97706', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_sub_keep' },
         ]);
       });
       expect(pushMod.syncPushNotificationPreferences).not.toHaveBeenCalled();
@@ -23279,6 +23283,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             state: 'running',
             detail: 'Running migration unit tests now',
             serverId: 'srv-1',
+            serverName: 'Server One',
             sessionName: 'deck_srv1_a',
           },
         ]);
@@ -23310,6 +23315,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             state: 'running',
             detail: 'All 18 tests passed, committing locally',
             serverId: 'srv-1',
+            serverName: 'Server One',
             sessionName: 'deck_srv1_a',
           },
         ]);
@@ -23509,6 +23515,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             startedAt: baseTs + 1000,
             detail: '正在处理「检查灵动岛同步」',
             serverId: 'srv-1',
+            serverName: 'Server One',
             sessionName: 'deck_srv1_a',
           },
         ]);
@@ -23536,6 +23543,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             startedAt: baseTs + 1000,
             detail: '正在核对 bridge 状态推送逻辑',
             serverId: 'srv-1',
+            serverName: 'Server One',
             sessionName: 'deck_srv1_a',
           },
         ]);

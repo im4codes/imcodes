@@ -401,6 +401,7 @@ const EXACT_PUSH_STREAM_DATA_KEYS = new Set([
 ]);
 const ALLOWED_PUSH_STREAM_DATA_KEYS = new Set([
   ...EXACT_PUSH_STREAM_DATA_KEYS,
+  'serverName',
   'recommendedAnswer',
   'recommendedLabel',
 ]);

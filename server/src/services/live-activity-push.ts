@@ -1,8 +1,10 @@
 import {
   buildLiveActivityProjection,
+  cleanLiveActivityServerName,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   normalizeLiveActivityCount,
+  sliceUtf16Safe,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
   type LiveActivityActiveTaskLike,
@@ -353,7 +355,7 @@ function isUnregisteredPushError(err: unknown): boolean {
 type LiveActivityStartAlertState = Pick<
   LiveActivityContentState,
   'activeLabel' | 'urgentPrompt' | 'runningCount' | 'waitingCount'
->;
+> & { serverName?: string };
 
 function extractAttentionAlert(
   event?: LiveActivityPushEventInput,
@@ -378,7 +380,13 @@ function buildStartAlert(
 ): LiveActivityApnsAlert {
   if (attentionAlert) return attentionAlert;
   const isZh = typeof locale === 'string' && locale.toLowerCase().startsWith('zh');
-  const title = cleanLabel(startState.activeLabel) || 'IM.codes';
+  const activeLabel = cleanLabel(startState.activeLabel);
+  const serverName = cleanLiveActivityServerName(startState.serverName);
+  const title = activeLabel
+    ? (serverName && !activeLabel.toLowerCase().includes(serverName.toLowerCase())
+        ? sliceUtf16Safe(`${activeLabel} · ${serverName}`, 120)
+        : activeLabel)
+    : 'IM.codes';
   let body = cleanUrgentPrompt(startState.urgentPrompt);
   if (!body) {
     if (startState.waitingCount > 0) {
@@ -747,6 +755,20 @@ async function buildContentStateForUser(
     );
   const pushEventAllowedInContentState = pushEventMatchesAccess && !pushEventExcludedBySubFilter;
 
+  const serverNamesById = new Map<string, string>();
+  for (const srv of snapshot?.servers ?? []) {
+    const cleanName = cleanLiveActivityServerName(srv.name);
+    if (srv.id && cleanName) {
+      serverNamesById.set(srv.id, cleanName);
+    }
+  }
+  for (const access of accesses.accesses) {
+    const cleanName = cleanLiveActivityServerName(access.server.name);
+    if (access.server.id && cleanName) {
+      serverNamesById.set(access.server.id, cleanName);
+    }
+  }
+
   const projection = buildLiveActivityProjection(
     {
       visibleMainSessions,
@@ -756,6 +778,7 @@ async function buildContentStateForUser(
       pendingQuestions,
       activeTasks,
       globalBrains: snapshot?.brains,
+      serverNamesById,
     },
     {
       includeKey: true,
@@ -829,6 +852,7 @@ async function buildContentStateForUser(
       pendingQuestions: alertPendingQuestions,
       activeTasks,
       globalBrains: snapshot?.brains,
+      serverNamesById,
     },
     {
       includeKey: true,
@@ -841,10 +865,31 @@ async function buildContentStateForUser(
     pushEventAllowedInContentState && attentionAlert && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
       ? Math.max(1, alertProjection.waitingCount)
       : alertProjection.waitingCount;
-  const startActiveLabel = cleanLabel(alertProjection.attentionItem?.label)
-    ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
-    ?? cleanLabel(alertProjection.activeItems[0]?.label)
-    ?? (pushEventAllowedInContentState && attentionAlert ? cleanLabel(pushEvent?.title) : undefined);
+  const startAttentionLabel = cleanLabel(alertProjection.attentionItem?.label);
+  const startRunningMainLabel = !startAttentionLabel
+    ? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
+    : undefined;
+  const startFirstActiveLabel = !startAttentionLabel && !startRunningMainLabel
+    ? cleanLabel(alertProjection.activeItems[0]?.label)
+    : undefined;
+  const startPushEventLabel =
+    !startAttentionLabel && !startRunningMainLabel && !startFirstActiveLabel && pushEventAllowedInContentState && attentionAlert
+      ? cleanLabel(pushEvent?.title)
+      : undefined;
+  const startActiveLabel =
+    startAttentionLabel
+    ?? startRunningMainLabel
+    ?? startFirstActiveLabel
+    ?? startPushEventLabel;
+  const startServerName = startAttentionLabel
+    ? alertProjection.attentionItem?.serverName
+    : startRunningMainLabel
+      ? cleanLiveActivityServerName(runningMain[0]?.serverId ? serverNamesById.get(runningMain[0].serverId) : undefined)
+      : startFirstActiveLabel
+        ? alertProjection.activeItems[0]?.serverName
+        : startPushEventLabel
+          ? cleanLiveActivityServerName(pushEvent?.data?.serverName ?? (pushEvent?.serverId ? serverNamesById.get(pushEvent.serverId) : undefined))
+          : undefined;
   const startUrgentPrompt =
     pushEventAllowedInContentState && attentionAlert && isUrgentPromptEventType(pushEvent?.type)
       ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(alertProjection.attentionDetail))
@@ -871,6 +916,7 @@ async function buildContentStateForUser(
       runningCount: alertProjection.runningCount,
       waitingCount: alertWaitingCount,
       ...(startActiveLabel ? { activeLabel: startActiveLabel } : {}),
+      ...(startServerName ? { serverName: startServerName } : {}),
       ...(startUrgentPrompt ? { urgentPrompt: startUrgentPrompt } : {}),
     },
     startEligible,

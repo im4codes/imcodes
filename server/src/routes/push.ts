@@ -1674,7 +1674,7 @@ export function buildApnsPayload(payload: PushPayload): Record<string, unknown> 
   // Step 5: Identity or extra metadata alone exceeded 4096 bytes — rebuild a fresh minimal
   // tap-to-open notification preserving only intact routing fields that still fit whole.
   const fallbackData: Record<string, string> = {};
-  for (const key of ['type', 'serverId', 'session'] as const) {
+  for (const key of ['type', 'serverId', 'session', 'serverName'] as const) {
     const val = rawData[key];
     if (typeof val === 'string' && val.length > 0) {
       const next = { ...fallbackData, [key]: val };
@@ -1852,7 +1852,41 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     if (fits(candidate)) return candidate;
   }
 
-  // Step 3: Trim tail activeItems (keeping highest-priority items at the front).
+  // Step 3: Truncate serverName strings across activeItems (tail first) without ever deleting them;
+  // if shrinking to the minimum floor still overflows 4096 bytes, Step 4 pops tail items so every
+  // retained item preserves a non-empty (truncated) serverName.
+  const MIN_SERVER_NAME_CHARS = 6;
+  if (workingState.activeItems) {
+    for (let i = workingState.activeItems.length - 1; i >= 0; i -= 1) {
+      const item = workingState.activeItems[i]!;
+      if (item.serverName) {
+        const chars = Array.from(item.serverName);
+        const minChars = Math.min(chars.length, MIN_SERVER_NAME_CHARS);
+        const minServerName = chars.length <= minChars
+          ? item.serverName
+          : truncateUtf8ByPrefix(item.serverName, minChars);
+        const fittedServerName = fitStringFieldToApnsBudget(
+          (s) => {
+            const copyItems = workingState.activeItems!.map((entry, idx) => (idx === i ? { ...entry, serverName: s } : entry));
+            return assemble({ ...workingState, activeItems: copyItems }, workingAlert) as unknown as Record<string, unknown>;
+          },
+          item.serverName,
+          APNS_MAX_PAYLOAD_BYTES,
+        );
+        if (fittedServerName && Array.from(fittedServerName).length >= minChars) {
+          item.serverName = fittedServerName;
+          candidate = assemble(workingState, workingAlert);
+          if (fits(candidate)) return candidate;
+        } else {
+          item.serverName = minServerName;
+          candidate = assemble(workingState, workingAlert);
+          if (fits(candidate)) return candidate;
+        }
+      }
+    }
+  }
+
+  // Step 4: Trim tail activeItems (keeping highest-priority items at the front).
   if (workingState.activeItems) {
     while (workingState.activeItems.length > 0 && !fits(assemble(workingState, workingAlert))) {
       workingState.activeItems.pop();
@@ -1867,7 +1901,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     if (fits(candidate)) return candidate;
   }
 
-  // Step 4: Shrink activeLabel, then alert.body, then alert.title.
+  // Step 5: Shrink activeLabel, then alert.body, then alert.title.
   if (workingState.activeLabel) {
     const fittedLabel = fitStringFieldToApnsBudget(
       (l) => {
@@ -1908,7 +1942,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     }
   }
 
-  // Step 5: Minimal guaranteed-budget fallback.
+  // Step 6: Minimal guaranteed-budget fallback.
   // Push-to-Start requires attributes-type, attributes, AND alert; keep all three intact.
   const minimalState: LiveActivityContentState = {
     runningCount: workingState.runningCount,

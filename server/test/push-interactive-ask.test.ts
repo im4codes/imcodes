@@ -181,6 +181,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     expect(recPush.body).toBe('Which environment?\n推荐: Staging (Recommended)');
     expect(recPush.data).toEqual({
       serverId,
+      serverName: 'dev-box',
       session: 'deck_proj_brain',
       type: 'ask.question',
       userId: 'user-1',
@@ -221,6 +222,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     expect(partialPush.body).toBe('Which environment?');
     expect(partialPush.data).toEqual({
       serverId,
+      serverName: 'dev-box',
       session: 'deck_proj_brain',
       type: 'ask.question',
       userId: 'user-1',

@@ -75,6 +75,7 @@ vi.mock('../src/db/global-task-summaries.js', async () => {
 });
 
 import {
+  buildApnsPayload,
   buildLiveActivityApnsPayload,
   dispatchPush,
   pushRoutes,
@@ -1720,7 +1721,7 @@ describe('Live Activity remote push & registration', () => {
     expect(mixedAps.event).toBe('start');
     expect(mixedAps['content-state']).toMatchObject({ runningCount: 1, waitingCount: 0, totalCount: 1 });
     expect(mixedAps.alert).toEqual({
-      title: 'Main Brain',
+      title: 'Main Brain · Mac Studio',
       body: '1 running',
     });
 
@@ -1821,7 +1822,7 @@ describe('Live Activity remote push & registration', () => {
     expect(optedInStart).toEqual({ dispatched: 1, alertDelivered: true });
     expect(calls).toHaveLength(4);
     expect((calls[3]!.body.aps as Record<string, unknown>).alert).toEqual({
-      title: 'Worker 1',
+      title: 'Worker 1 · Mac Studio',
       body: 'Approve opted-in sub?',
     });
   });
@@ -5382,5 +5383,218 @@ describe('Live Activity remote push & registration', () => {
     scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { transport });
     await vi.waitFor(() => expect(sentStates).toHaveLength(2), { timeout: 1000 });
     expect('completedCount' in sentStates[1]!).toBe(false);
+  });
+
+  it('includes serverName on activeItems, synthetic start alerts, APNs Live Activity budget shrinking, and ordinary push fallbackData', async () => {
+    const env = {
+      DB: mockDb as unknown as Database,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    } as any;
+
+    // 1. Multi-server dispatch: populates item.serverName per server and appends serverName to synthetic start alert title
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+      accesses: [
+        { server: { id: 'srv-mac', name: 'Mac Studio', status: 'online' }, scope: 'all' },
+        { server: { id: 'srv-linux', name: 'Linux Build Box', status: 'online' }, scope: 'all' },
+      ],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      servers: [
+        { id: 'srv-mac', name: 'Mac Studio', online: true },
+        { id: 'srv-linux', name: 'Linux Build Box', online: true },
+      ],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-linux',
+          taskId: 'tsk_srv_1',
+          title: 'Build Release',
+          status: 'working',
+          round: 1,
+          brainSession: 'deck_linux_brain',
+        },
+      ],
+      stats: { h24: { completedCount: 2, avgDurationMs: 1000 } },
+      ts: Date.now(),
+    });
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-mac',
+          mainSessions: [
+            { name: 'deck_mac_brain', label: 'Mac Brain', agentType: 'claude-code-sdk', state: 'permission', detail: 'Confirm deploy?' },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-mac', 'srv-linux'],
+        token: VALID_TOKEN_160,
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+
+    const sentStartPayloads: Array<Record<string, any>> = [];
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-srv-name',
+      reason: 'start',
+      transport: {
+        sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+          sentStartPayloads.push(payload);
+        }),
+      },
+    });
+    expect(sentStartPayloads).toHaveLength(1);
+    const startAps = sentStartPayloads[0]!.aps;
+    expect(startAps.alert.title).toBe('Mac Brain · Mac Studio');
+    expect(startAps['content-state'].activeItems).toEqual([
+      expect.objectContaining({ label: 'Mac Brain', serverId: 'srv-mac', serverName: 'Mac Studio' }),
+      expect.objectContaining({ label: 'Build Release', serverId: 'srv-linux', serverName: 'Linux Build Box' }),
+    ]);
+
+    // When activeLabel already includes serverName (case-insensitive), synthetic start alert does not duplicate it
+    resetLiveActivityPushForTesting();
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+      accesses: [{ server: { id: 'srv-mac', name: 'Mac Studio', status: 'online' }, scope: 'all' }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      servers: [{ id: 'srv-mac', name: 'Mac Studio', online: true }],
+      brains: [],
+      tasks: [],
+      ts: Date.now(),
+    });
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-mac',
+          mainSessions: [{ name: 'deck_dup', label: 'Mac Studio Deploy', agentType: 'claude-code-sdk', state: 'running' }],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-mac'],
+        token: VALID_TOKEN_160,
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-srv-dup',
+      reason: 'start',
+      transport: {
+        sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+          sentStartPayloads.push(payload);
+        }),
+      },
+    });
+    expect(sentStartPayloads[1]!.aps.alert.title).toBe('Mac Studio Deploy');
+
+    // 2. APNs Live Activity budget truncates serverName (tail-first, >= 6 chars with ellipsis) after detail/urgentPrompt
+    //    and NEVER deletes item.serverName; if even minimum-floor truncation still overflows, tail items pop while
+    //    every retained item keeps its (truncated) serverName.
+    const tightItems = Array.from({ length: 8 }, (_, idx) => ({
+      label: `Task-${idx}-${'L'.repeat(38)}`,
+      badge: 'cc',
+      colorHex: '#7c3aed',
+      state: 'running' as const,
+      stage: 'working' as const,
+      taskId: `tsk_${idx}_${'x'.repeat(120)}`,
+      serverId: `srv_${idx}_${'y'.repeat(120)}`,
+      serverName: idx === 7 ? '🚀EmojiServerLongNameHere12345' : idx === 6 ? 'Mac' : `Server-${idx}-${'N'.repeat(23)}`,
+      sessionName: `deck_${idx}_${'z'.repeat(30)}`,
+    }));
+    const tightPayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 8,
+          waitingCount: 0,
+          activeItems: tightItems,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(tightPayload), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    const retainedTight = tightPayload.aps['content-state'].activeItems!;
+    expect(retainedTight).toHaveLength(8);
+    expect(retainedTight[0]!.serverName).toBe(`Server-0-${'N'.repeat(23)}`);
+    expect(retainedTight[6]!.serverName).toBe('Mac');
+    expect(retainedTight[7]!.serverName!.endsWith('…')).toBe(true);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(retainedTight[7]!.serverName!)).toBe(false);
+    for (const item of retainedTight) {
+      expect(typeof item.serverName).toBe('string');
+      expect(Array.from(item.serverName!).length).toBeGreaterThanOrEqual(3);
+    }
+
+    // Even when 8 items STILL overflow after shrinking every serverName to its minimum floor, tail items pop
+    // and every surviving item still retains a non-empty truncated serverName.
+    const overflowItems = tightItems.map((it, idx) => ({
+      ...it,
+      serverName: `Server-${idx}-${'N'.repeat(23)}`,
+      sessionName: `${it.sessionName}${'s'.repeat(80)}`,
+    }));
+    const overflowPayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 8,
+          waitingCount: 0,
+          activeItems: overflowItems,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(overflowPayload), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    const retainedOverflow = overflowPayload.aps['content-state'].activeItems!;
+    expect(retainedOverflow.length).toBeGreaterThan(0);
+    expect(retainedOverflow.length).toBeLessThan(8);
+    for (const item of retainedOverflow) {
+      expect(typeof item.serverName).toBe('string');
+      expect(item.serverName!.length).toBeGreaterThanOrEqual(6);
+      expect(item.serverName!.endsWith('…')).toBe(true);
+    }
+
+    // 3. Ordinary push Step 5 minimal fallbackData preserves serverName after type, serverId, session
+    const oversizedMeta = {
+      type: 'session.idle',
+      serverId: 'srv-1',
+      session: 'deck_main_1',
+      serverName: 'Mac Studio',
+      extraBlob: 'E'.repeat(4200),
+    };
+    const fallbackPush = buildApnsPayload({
+      userId: 'user-fb',
+      serverId: 'srv-1',
+      title: 'Title',
+      body: 'Body',
+      type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      data: oversizedMeta,
+    });
+    expect(Buffer.byteLength(JSON.stringify(fallbackPush), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(fallbackPush).toMatchObject({
+      type: 'session.idle',
+      serverId: 'srv-1',
+      session: 'deck_main_1',
+      serverName: 'Mac Studio',
+    });
+    expect('extraBlob' in fallbackPush).toBe(false);
   });
 });
