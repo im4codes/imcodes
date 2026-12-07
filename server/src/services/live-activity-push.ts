@@ -510,6 +510,7 @@ async function buildContentStateForUser(
         agentType: liveMain.agentType ?? existing?.agentType,
         state: liveMain.state,
         ...(liveMain.detail ? { detail: liveMain.detail } : {}),
+        ...(liveMain.detailKind ? { detailKind: liveMain.detailKind } : {}),
         ...(liveMain.startedAt !== undefined && liveMain.startedAt !== null
           ? { startedAt: liveMain.startedAt }
           : existing?.startedAt !== undefined
@@ -682,7 +683,11 @@ async function buildContentStateForUser(
       activeTasks,
       globalBrains: snapshot?.brains,
     },
-    { includeKey: true, includeSubSessions: includeSubSessionsInLiveActivity },
+    {
+      includeKey: true,
+      includeSubSessions: includeSubSessionsInLiveActivity,
+      ...(locale ? { locale } : {}),
+    },
   );
 
   const runningCount = projection.runningCount;
@@ -750,7 +755,11 @@ async function buildContentStateForUser(
       activeTasks,
       globalBrains: snapshot?.brains,
     },
-    { includeKey: true, includeSubSessions: includeSubSessionsInLiveActivity },
+    {
+      includeKey: true,
+      includeSubSessions: includeSubSessionsInLiveActivity,
+      ...(locale ? { locale } : {}),
+    },
   );
 
   const alertWaitingCount =
