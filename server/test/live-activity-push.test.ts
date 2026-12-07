@@ -4119,6 +4119,40 @@ describe('Live Activity remote push & registration', () => {
           payload: { tool: 'Bash', toolSummary: 'Pre-idle late tool' },
         },
       }));
+      // Late pre-idle normal active session.state (running / permission) must NOT overwrite idle,
+      // recreate startedAt, or schedule a push.
+      const beforeLateStateCount = relayedPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-fence-late-running',
+          sessionId: 'deck_hard_brain',
+          ts: base + 7960,
+          seq: 21.1,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'running' },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-fence-late-permission',
+          sessionId: 'deck_hard_brain',
+          ts: base + 7970,
+          seq: 21.2,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'permission' },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(relayedPayloads.length).toBe(beforeLateStateCount);
+      const snapAfterLateActive = bridge.getLiveActivitySessionsSnapshot().mainSessions[0];
+      expect(snapAfterLateActive?.state).toBe('idle');
+      expect(snapAfterLateActive?.startedAt).toBeUndefined();
+      expect(snapAfterLateActive?.detail).toBe('Turn answer before idle at 7900');
+
       const beforeAutoStateCount = relayedPayloads.length;
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
@@ -4154,6 +4188,23 @@ describe('Live Activity remote push & registration', () => {
       }));
       expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.state).toBe('idle');
       expect((bridge as any).activeDispatchIds.has('deck_hard_brain')).toBe(false);
+
+      // Genuinely newer real active session.state (ts >= 8000) resumes timer & pushes normally
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-fence-real-new-turn',
+          sessionId: 'deck_hard_brain',
+          ts: base + 8300,
+          seq: 24,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'running' },
+        },
+      }));
+      const snapNewTurn = bridge.getLiveActivitySessionsSnapshot().mainSessions[0];
+      expect(snapNewTurn?.state).toBe('running');
+      expect(typeof snapNewTurn?.startedAt).toBe('number');
     } finally {
       daemonWs.close();
       fetchSpy.mockRestore();

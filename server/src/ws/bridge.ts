@@ -11238,18 +11238,26 @@ export class WsBridge {
         if (rawEvent.type === 'session.state') {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           if (typeof payload?.state === 'string') {
-            const hadPendingQuestion = !isPrivate
-              && (payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error')
+            const isTerminalState = payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error';
+            const isActiveState = isWorkingSessionState(payload.state) || payload.state === 'permission';
+            const prevTerm = this.liveActivityLastTerminalTsBySession.get(sessionId);
+            const hasFiniteTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts);
+            const stateTs = hasFiniteTs ? (rawEvent.ts as number) : Date.now();
+            const staleActiveBeforeTerminal =
+              !isPrivate
+              && isActiveState
+              && prevTerm !== undefined
+              && hasFiniteTs
+              && stateTs < prevTerm;
+            const hadPendingQuestion = !isPrivate && isTerminalState
               ? this.clearPendingLiveActivityQuestionState(sessionId)
               : false;
-            if (!isPrivate && (payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error')) {
-              const stateTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : Date.now();
-              const prevTerm = this.liveActivityLastTerminalTsBySession.get(sessionId);
-              if (prevTerm === undefined || stateTs > prevTerm) {
-                this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
-              }
+            if (!isPrivate && isTerminalState && (prevTerm === undefined || stateTs > prevTerm)) {
+              this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
             }
-            this.updateAuthoritativeSessionState(sessionId, payload.state, payload.automation === true);
+            if (!staleActiveBeforeTerminal) {
+              this.updateAuthoritativeSessionState(sessionId, payload.state, payload.automation === true);
+            }
             if (hadPendingQuestion) {
               this.maybeScheduleLiveActivityUpdate();
             }
