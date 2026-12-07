@@ -761,9 +761,12 @@ async fn ensure_worker_started(
     let (handle, nonce) = match started {
         Ok(pair) => {
             if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
-                if let Some(pid) = pair.0.worker_pid {
-                    terminate_pid(pid);
+                {
+                    let mut state = inner.fence.lock().unwrap();
+                    state.pending_cleanups.insert(pair.0.connection_generation);
                 }
+                let _ = finalize_taken_worker_cleanup(inner, pair.0, true).await;
+                refresh_local_worker_state_inner(inner);
                 return Err("session_revoked".to_string());
             }
             pair
@@ -3475,6 +3478,99 @@ mod tests {
         assert_eq!(term2["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
         assert_eq!(term2["detail"], "session_locked");
         assert!(bridge.inner.worker_handle.lock().await.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn origin_revoked_after_start_worker_tracks_confirmed_cleanup_fence() {
+        struct LateRevokeLauncher {
+            auth_tx: watch::Sender<bool>,
+            closed: Arc<StdMutex<bool>>,
+            closed_rx: watch::Receiver<bool>,
+            exit_tx: StdMutex<Option<watch::Sender<bool>>>,
+            exit_rx: watch::Receiver<bool>,
+        }
+        impl WorkerLauncher for LateRevokeLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                _event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                Box::pin(async move {
+                    // Simulate origin revocation winning right as start_worker finishes.
+                    let _ = self.auth_tx.send(false);
+                    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+                    let handle = WorkerSessionHandle::from_raw_with_close_for_test(
+                        cmd_tx,
+                        connection_generation,
+                        None,
+                        Arc::clone(&self.closed),
+                        self.closed_rx.clone(),
+                        Some(self.exit_rx.clone()),
+                    );
+                    Ok((handle, None))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_br_rev_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let closed = Arc::new(StdMutex::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        let launcher = Arc::new(LateRevokeLauncher {
+            auth_tx,
+            closed: Arc::clone(&closed),
+            closed_rx,
+            exit_tx: StdMutex::new(Some(exit_tx)),
+            exit_rx,
+        });
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(15), Duration::from_millis(20))
+            .await;
+        bridge.inner.auth_epoch.store(1, Ordering::Release);
+
+        let err = ensure_worker_started(&bridge.inner, 1, &auth_rx)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "session_revoked");
+        assert!(
+            !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty(),
+            "unconfirmed worker cleanup after late origin revocation must block upgrade fence"
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        *closed.lock().unwrap() = true;
+        let _ = closed_tx.send(true);
+        if let Some(etx) = launcher.exit_tx.lock().unwrap().take() {
+            let _ = etx.send(true);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fence should clear once revoked worker confirms close and exit");
 
         let _ = fs::remove_dir_all(&dir);
     }

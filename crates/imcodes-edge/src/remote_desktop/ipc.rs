@@ -65,6 +65,10 @@ pub const MACOS_AIDESK_RESPONSIBLE_APP_PATH: &str =
     "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app";
 #[allow(dead_code)]
 pub const MACOS_AIDESK_COMPONENT_DIR_ARG_PREFIX: &str = "--aidesk-component-dir=";
+#[allow(dead_code)]
+pub const MACOS_AIDESK_BUNDLE_ID: &str = "to.aidesk.app";
+#[allow(dead_code)]
+pub const MACOS_AIDESK_EXECUTABLE: &str = "aidesk-agent";
 #[cfg(unix)]
 #[allow(dead_code)]
 const MACOS_OPEN_PATH: &str = "/usr/bin/open";
@@ -74,6 +78,24 @@ const MACOS_LAUNCHCTL_PATH: &str = "/bin/launchctl";
 #[cfg(unix)]
 #[allow(dead_code)]
 const MACOS_ENV_PATH: &str = "/usr/bin/env";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_SUDO_PATH: &str = "/usr/bin/sudo";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_STAT_PATH: &str = "/usr/bin/stat";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_ID_PATH: &str = "/usr/bin/id";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_DSCL_PATH: &str = "/usr/bin/dscl";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_GETCONF_PATH: &str = "/usr/bin/getconf";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
 #[cfg(target_os = "macos")]
 const MACOS_DEV_CONSOLE_PATH: &str = "/dev/console";
 
@@ -234,6 +256,319 @@ pub(crate) fn parse_launchctl_aqua_asid(output: &str) -> Result<u32, String> {
 
 #[cfg(unix)]
 #[allow(dead_code)]
+pub(crate) fn is_eligible_macos_user_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !value.starts_with('-')
+        && !matches!(value, "root" | "loginwindow" | "_mbsetupuser")
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn parse_macos_user_id(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|&id| id > 0 && id <= 0xffff_fffe)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn is_absolute_bounded_macos_field(value: &str) -> bool {
+    value.starts_with('/')
+        && !value.contains('\0')
+        && !value.contains('\n')
+        && !value.contains('\r')
+        && value.len() <= 4096
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct MacosAquaUserSession {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub temp_dir: String,
+    pub audit_session_id: u32,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum MacosLaunchSessionContext {
+    NonRoot {
+        uid: u32,
+        audit_session_id: u32,
+    },
+    RootAquaUser(MacosAquaUserSession),
+}
+
+#[cfg(unix)]
+impl MacosLaunchSessionContext {
+    #[allow(dead_code)]
+    pub(crate) fn target_uid(&self) -> u32 {
+        match self {
+            Self::NonRoot { uid, .. } => *uid,
+            Self::RootAquaUser(u) => u.uid,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn audit_session_id(&self) -> u32 {
+        match self {
+            Self::NonRoot {
+                audit_session_id, ..
+            } => *audit_session_id,
+            Self::RootAquaUser(u) => u.audit_session_id,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_root_daemon(&self) -> bool {
+        matches!(self, Self::RootAquaUser(_))
+    }
+}
+
+#[cfg(unix)]
+pub(crate) trait MacosSystemCommandRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[&str]) -> BoxFuture<'static, Result<String, String>>;
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+struct RealMacosSystemCommandRunner;
+
+#[cfg(unix)]
+impl MacosSystemCommandRunner for RealMacosSystemCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> BoxFuture<'static, Result<String, String>> {
+        let program = program.to_string();
+        let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        Box::pin(async move {
+            let output = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::process::Command::new(&program)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await
+            .map_err(|_| format!("macos_cmd_timeout:{program}"))?
+            .map_err(|e| format!("macos_cmd_exec:{program}:{e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("macos_cmd_status:{program}:{}", output.status)
+                } else {
+                    format!("macos_cmd_failed:{program}:{stderr}")
+                });
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        })
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn resolve_macos_aqua_user_session_with(
+    console_dev_uid: Option<u32>,
+    runner: &dyn MacosSystemCommandRunner,
+) -> Result<MacosAquaUserSession, String> {
+    let raw_name = runner
+        .run(MACOS_STAT_PATH, &["-f", "%Su", "/dev/console"])
+        .await
+        .map_err(|_| "macos_no_active_aqua_user".to_string())?;
+    let name = raw_name.trim().to_string();
+    if !is_eligible_macos_user_name(&name) {
+        return Err("macos_no_active_aqua_user".to_string());
+    }
+    let uid_str = runner
+        .run(MACOS_ID_PATH, &["-u", &name])
+        .await
+        .map_err(|_| "macos_invalid_console_user".to_string())?;
+    let uid = parse_macos_user_id(uid_str.trim())
+        .ok_or_else(|| "macos_invalid_console_user".to_string())?;
+    match console_dev_uid {
+        Some(c_uid) if c_uid > 0 && c_uid == uid => {}
+        _ => return Err("macos_no_active_aqua_user".to_string()),
+    }
+    let gid_str = runner
+        .run(MACOS_ID_PATH, &["-g", &name])
+        .await
+        .map_err(|_| "macos_invalid_console_user".to_string())?;
+    let gid = parse_macos_user_id(gid_str.trim())
+        .ok_or_else(|| "macos_invalid_console_user".to_string())?;
+
+    let user_rec = format!("/Users/{name}");
+    let dscl_out = runner
+        .run(MACOS_DSCL_PATH, &[".", "-read", &user_rec, "NFSHomeDirectory"])
+        .await
+        .map_err(|_| "macos_invalid_console_user_home".to_string())?;
+    let home = dscl_out
+        .trim()
+        .strip_prefix("NFSHomeDirectory:")
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if !is_absolute_bounded_macos_field(&home) {
+        return Err("macos_invalid_console_user_home".to_string());
+    }
+
+    let temp_dir = runner
+        .run(
+            MACOS_SUDO_PATH,
+            &["-n", "-u", &name, MACOS_GETCONF_PATH, "DARWIN_USER_TEMP_DIR"],
+        )
+        .await
+        .map_err(|_| "macos_invalid_console_user_temp".to_string())?
+        .trim()
+        .to_string();
+    if !is_absolute_bounded_macos_field(&temp_dir) {
+        return Err("macos_invalid_console_user_temp".to_string());
+    }
+
+    let domain = format!("gui/{uid}");
+    let print_out = runner
+        .run(MACOS_LAUNCHCTL_PATH, &["print", &domain])
+        .await
+        .map_err(|_| "macos_no_active_aqua_user".to_string())?;
+    let audit_session_id = parse_launchctl_aqua_asid(&print_out)?;
+
+    Ok(MacosAquaUserSession {
+        name,
+        uid,
+        gid,
+        home,
+        temp_dir,
+        audit_session_id,
+    })
+}
+
+#[cfg(unix)]
+pub(crate) trait MacosResponsibleAppVerifier: Send + Sync {
+    fn verify_app(
+        &self,
+        canonical_app_path: &Path,
+        expected_bundle_id: &str,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String>;
+}
+
+#[cfg(unix)]
+struct RealMacosResponsibleAppVerifier;
+
+#[cfg(unix)]
+impl MacosResponsibleAppVerifier for RealMacosResponsibleAppVerifier {
+    fn verify_app(
+        &self,
+        canonical_app_path: &Path,
+        _expected_bundle_id: &str,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let req_flag = format!("-R={expected_designated_requirement}");
+            let verify_out = std::process::Command::new(MACOS_CODESIGN_PATH)
+                .args(["--verify", "--deep", "--strict", &req_flag])
+                .arg(canonical_app_path)
+                .output()
+                .map_err(|e| format!("macos_remote_desktop_responsible_app_verify_exec:{e}"))?;
+            if !verify_out.status.success() {
+                return Err("macos_remote_desktop_responsible_app_identity_mismatch".to_string());
+            }
+
+            let dv_out = std::process::Command::new(MACOS_CODESIGN_PATH)
+                .args(["-dvv"])
+                .arg(canonical_app_path)
+                .output()
+                .map_err(|e| format!("macos_remote_desktop_responsible_app_dv_exec:{e}"))?;
+            if !dv_out.status.success() {
+                return Err("macos_remote_desktop_responsible_app_identity_mismatch".to_string());
+            }
+            let dv_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&dv_out.stdout),
+                String::from_utf8_lossy(&dv_out.stderr)
+            );
+            let expected_team_line = format!("TeamIdentifier={expected_team_id}");
+            if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
+                return Err("macos_remote_desktop_responsible_app_team_mismatch".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                canonical_app_path,
+                expected_team_id,
+                expected_designated_requirement,
+            );
+            Err("macos_codesign_requires_macos".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn verify_macos_responsible_app_identity_with(
+    app_path: &Path,
+    verifier: &dyn MacosResponsibleAppVerifier,
+) -> Result<PathBuf, String> {
+    let meta = match std::fs::symlink_metadata(app_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("macos_remote_desktop_responsible_app_unavailable".to_string());
+        }
+        Err(_) => {
+            return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+    }
+    let canonical_app = std::fs::canonicalize(app_path)
+        .map_err(|_| "macos_remote_desktop_responsible_app_unavailable".to_string())?;
+    let exec_rel = Path::new("Contents")
+        .join("MacOS")
+        .join(MACOS_AIDESK_EXECUTABLE);
+    let exec_path = canonical_app.join(&exec_rel);
+    let exec_meta = std::fs::symlink_metadata(&exec_path)
+        .map_err(|_| "macos_remote_desktop_responsible_app_unavailable".to_string())?;
+    if exec_meta.file_type().is_symlink() || !exec_meta.file_type().is_file() {
+        return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+    }
+    let resolved_exec = std::fs::canonicalize(&exec_path)
+        .map_err(|_| "macos_remote_desktop_responsible_app_untrusted".to_string())?;
+    if !resolved_exec.starts_with(canonical_app.join("Contents").join("MacOS"))
+        || resolved_exec != exec_path
+    {
+        return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+    }
+
+    let expected_req = crate::remote_desktop::artifact::apple_designated_requirement(
+        MACOS_AIDESK_BUNDLE_ID,
+        crate::remote_desktop::artifact::REMOTE_DESKTOP_MACOS_TEAM_ID,
+    );
+    verifier.verify_app(
+        &canonical_app,
+        MACOS_AIDESK_BUNDLE_ID,
+        crate::remote_desktop::artifact::REMOTE_DESKTOP_MACOS_TEAM_ID,
+        &expected_req,
+    )?;
+    Ok(canonical_app)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
 pub(crate) fn build_macos_open_responsible_args(
     app_path: &Path,
     component_dir: &Path,
@@ -260,57 +595,80 @@ pub(crate) fn build_macos_open_responsible_args(
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) fn build_macos_worker_command_spec(
-    exe: &Path,
-    responsible_app: Option<&Path>,
-    sealed_component_dir: Option<&Path>,
-    root_console_uid: Option<u32>,
-    env_vars: &[(&str, &OsStr)],
-) -> (OsString, Vec<OsString>, bool) {
-    match (root_console_uid, responsible_app, sealed_component_dir) {
-        (Some(uid), Some(app_path), Some(canon_dir)) => {
-            let mut args = vec![
-                OsString::from("asuser"),
-                OsString::from(uid.to_string()),
-                OsString::from(MACOS_OPEN_PATH),
-            ];
-            args.extend(build_macos_open_responsible_args(app_path, canon_dir, env_vars));
-            (OsString::from(MACOS_LAUNCHCTL_PATH), args, false)
-        }
-        (None, Some(app_path), Some(canon_dir)) => {
-            let args = build_macos_open_responsible_args(app_path, canon_dir, env_vars);
-            (OsString::from(MACOS_OPEN_PATH), args, false)
-        }
-        (Some(uid), _, _) => {
-            let mut args = vec![
-                OsString::from("asuser"),
-                OsString::from(uid.to_string()),
-                OsString::from(MACOS_ENV_PATH),
-            ];
-            for &(key, val) in env_vars {
-                let mut kv = OsString::from(key);
-                kv.push("=");
-                kv.push(val);
-                args.push(kv);
-            }
-            args.push(exe.as_os_str().to_os_string());
-            args.push(OsString::from(MACOS_RD_LAUNCH_AGENT_ARG));
-            (OsString::from(MACOS_LAUNCHCTL_PATH), args, false)
-        }
-        (None, _, _) => (
-            exe.as_os_str().to_os_string(),
-            vec![OsString::from(MACOS_RD_LAUNCH_AGENT_ARG)],
-            true,
-        ),
-    }
+pub(crate) struct MacosWorkerLaunchSpec {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub pass_env_to_command: bool,
+    pub wrapper_mode: bool,
 }
 
-#[cfg(target_os = "macos")]
-struct MacosLaunchSessionContext {
-    uid: u32,
-    audit_session_id: u32,
-    is_root_daemon: bool,
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn plan_macos_worker_launch(
+    exe: &Path,
+    session: &MacosLaunchSessionContext,
+    sealed_component_dir: Option<&Path>,
+    responsible_app_res: Result<PathBuf, String>,
+    env_vars: &[(&str, &OsStr)],
+) -> Result<MacosWorkerLaunchSpec, String> {
+    let valid_sealed_dir = sealed_component_dir.filter(|dir| is_sealed_root_component_dir(dir));
+    match session {
+        MacosLaunchSessionContext::RootAquaUser(user) => {
+            let Some(canon_dir) = valid_sealed_dir else {
+                return Err("macos_root_requires_sealed_component_dir".to_string());
+            };
+            let canonical_app = responsible_app_res?;
+            let mut open_env_vars: Vec<(&str, &OsStr)> = Vec::with_capacity(2 + env_vars.len());
+            open_env_vars.push(("HOME", OsStr::new(&user.home)));
+            open_env_vars.push(("TMPDIR", OsStr::new(&user.temp_dir)));
+            open_env_vars.extend_from_slice(env_vars);
+
+            let mut args = vec![
+                OsString::from("asuser"),
+                OsString::from(user.uid.to_string()),
+                OsString::from(MACOS_SUDO_PATH),
+                OsString::from("-n"),
+                OsString::from("-u"),
+                OsString::from(&user.name),
+                OsString::from(MACOS_ENV_PATH),
+                OsString::from(format!("HOME={}", user.home)),
+                OsString::from(format!("TMPDIR={}", user.temp_dir)),
+                OsString::from(MACOS_OPEN_PATH),
+            ];
+            args.extend(build_macos_open_responsible_args(
+                &canonical_app,
+                canon_dir,
+                &open_env_vars,
+            ));
+            Ok(MacosWorkerLaunchSpec {
+                program: OsString::from(MACOS_LAUNCHCTL_PATH),
+                args,
+                pass_env_to_command: false,
+                wrapper_mode: true,
+            })
+        }
+        MacosLaunchSessionContext::NonRoot { .. } => {
+            match (valid_sealed_dir, responsible_app_res) {
+                (Some(canon_dir), Ok(canonical_app)) => Ok(MacosWorkerLaunchSpec {
+                    program: OsString::from(MACOS_OPEN_PATH),
+                    args: build_macos_open_responsible_args(&canonical_app, canon_dir, env_vars),
+                    pass_env_to_command: false,
+                    wrapper_mode: true,
+                }),
+                (Some(_), Err(e)) if e != "macos_remote_desktop_responsible_app_unavailable" => {
+                    Err(e)
+                }
+                _ => Ok(MacosWorkerLaunchSpec {
+                    program: exe.as_os_str().to_os_string(),
+                    args: vec![OsString::from(MACOS_RD_LAUNCH_AGENT_ARG)],
+                    pass_env_to_command: true,
+                    wrapper_mode: false,
+                }),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -319,40 +677,17 @@ async fn resolve_macos_launch_session_context() -> Result<MacosLaunchSessionCont
     let euid = unsafe { libc::geteuid() };
     if euid > 0 {
         let audit_session_id = current_macos_audit_session_id()?;
-        return Ok(MacosLaunchSessionContext {
+        return Ok(MacosLaunchSessionContext::NonRoot {
             uid: euid,
             audit_session_id,
-            is_root_daemon: false,
         });
     }
-    let meta = std::fs::metadata(MACOS_DEV_CONSOLE_PATH)
-        .map_err(|e| format!("macos_no_active_aqua_user:{e}"))?;
-    let console_uid = meta.uid();
-    if console_uid == 0 {
-        return Err("macos_no_active_aqua_user".to_string());
-    }
-    let domain = format!("gui/{console_uid}");
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(MACOS_LAUNCHCTL_PATH)
-            .arg("print")
-            .arg(&domain)
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| "macos_launchctl_print_timeout".to_string())?
-    .map_err(|e| format!("macos_launchctl_print:{e}"))?;
-    if !output.status.success() {
-        return Err("macos_no_active_aqua_user".to_string());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let audit_session_id = parse_launchctl_aqua_asid(&stdout)?;
-    Ok(MacosLaunchSessionContext {
-        uid: console_uid,
-        audit_session_id,
-        is_root_daemon: true,
-    })
+    let console_dev_uid = std::fs::metadata(MACOS_DEV_CONSOLE_PATH)
+        .ok()
+        .map(|m| m.uid());
+    let runner = RealMacosSystemCommandRunner;
+    let aqua_user = resolve_macos_aqua_user_session_with(console_dev_uid, &runner).await?;
+    Ok(MacosLaunchSessionContext::RootAquaUser(aqua_user))
 }
 
 #[allow(dead_code)]
@@ -887,34 +1222,175 @@ pub fn protocol_error_terminal(val: &Value) -> Option<Value> {
 }
 
 #[cfg(unix)]
-fn chown_unix_path(path: &Path, uid: u32) -> Result<(), String> {
+fn lchown_unix_path(path: &Path, uid: u32) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| "uds_chown_invalid_path".to_string())?;
-    let rc = unsafe { libc::chown(c_path.as_ptr(), uid as libc::uid_t, (-1i32) as libc::gid_t) };
+    let rc = unsafe { libc::lchown(c_path.as_ptr(), uid as libc::uid_t, (-1i32) as libc::gid_t) };
     if rc != 0 {
-        return Err(format!("uds_chown_failed:{}", std::io::Error::last_os_error()));
+        return Err(format!("uds_lchown_failed:{}", std::io::Error::last_os_error()));
     }
     Ok(())
 }
 
 #[cfg(unix)]
-pub fn create_secure_uds_listener(
-    runtime_dir: &Path,
-    socket_name: &str,
-) -> Result<(PathBuf, tokio::net::UnixListener), String> {
-    create_secure_uds_listener_for_uid(runtime_dir, socket_name, None)
+struct UnixFdGuard(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for UnixFdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
-pub fn create_secure_uds_listener_for_uid(
-    runtime_dir: &Path,
-    socket_name: &str,
-    owner_uid: Option<u32>,
-) -> Result<(PathBuf, tokio::net::UnixListener), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+pub(crate) struct UdsCleanupGuard {
+    runtime_dir: PathBuf,
+    socket_name: Option<String>,
+    dir_dev_ino: Option<(u64, u64)>,
+    remove_dir: bool,
+    active: bool,
+}
 
+#[cfg(unix)]
+impl UdsCleanupGuard {
+    fn for_shared_socket(sock_path: PathBuf) -> Self {
+        let runtime_dir = sock_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let socket_name = sock_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned());
+        Self {
+            runtime_dir,
+            socket_name,
+            dir_dev_ino: None,
+            remove_dir: false,
+            active: true,
+        }
+    }
+
+    fn for_exclusive_dir(runtime_dir: PathBuf, dir_dev: u64, dir_ino: u64) -> Self {
+        Self {
+            runtime_dir,
+            socket_name: None,
+            dir_dev_ino: Some((dir_dev, dir_ino)),
+            remove_dir: true,
+            active: true,
+        }
+    }
+
+    fn set_socket_name(&mut self, name: String) {
+        self.socket_name = Some(name);
+    }
+
+    pub(crate) fn cleanup_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some((expected_dev, expected_ino)) = self.dir_dev_ino else {
+            if let Some(ref sock_name) = self.socket_name {
+                let sock_path = self.runtime_dir.join(sock_name);
+                if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+                    if !meta.file_type().is_symlink() {
+                        let _ = std::fs::remove_file(&sock_path);
+                    }
+                }
+            }
+            return;
+        };
+
+        let Ok(c_dir) = CString::new(self.runtime_dir.as_os_str().as_bytes()) else {
+            return;
+        };
+        let fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        let dir_fd = UnixFdGuard(fd);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd.0, &mut st) } != 0 {
+            return;
+        }
+        if (st.st_dev as u64, st.st_ino as u64) != (expected_dev, expected_ino) {
+            return;
+        }
+        if let Some(ref sock_name) = self.socket_name {
+            if let Ok(c_sock) = CString::new(sock_name.as_bytes()) {
+                unsafe {
+                    libc::unlinkat(dir_fd.0, c_sock.as_ptr(), 0);
+                }
+            }
+        }
+        drop(dir_fd);
+
+        if self.remove_dir {
+            if let (Some(parent), Some(base_name)) =
+                (self.runtime_dir.parent(), self.runtime_dir.file_name())
+            {
+                if let (Ok(c_parent), Ok(c_base)) = (
+                    CString::new(parent.as_os_str().as_bytes()),
+                    CString::new(base_name.as_bytes()),
+                ) {
+                    let pfd = unsafe {
+                        libc::open(
+                            c_parent.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                        )
+                    };
+                    if pfd >= 0 {
+                        let parent_fd = UnixFdGuard(pfd);
+                        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe {
+                            libc::fstatat(
+                                parent_fd.0,
+                                c_base.as_ptr(),
+                                &mut child_st,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } == 0
+                            && (child_st.st_dev as u64, child_st.st_ino as u64)
+                                == (expected_dev, expected_ino)
+                        {
+                            unsafe {
+                                libc::unlinkat(
+                                    parent_fd.0,
+                                    c_base.as_ptr(),
+                                    libc::AT_REMOVEDIR,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UdsCleanupGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+#[cfg(unix)]
+fn validate_uds_name_and_bound(runtime_dir: &Path, socket_name: &str) -> Result<PathBuf, String> {
     if runtime_dir.as_os_str().is_empty()
         || socket_name.is_empty()
         || socket_name.contains('/')
@@ -922,6 +1398,41 @@ pub fn create_secure_uds_listener_for_uid(
     {
         return Err("invalid_uds_path".to_string());
     }
+    let sock_path = runtime_dir.join(socket_name);
+    if sock_path.to_string_lossy().len() > MACOS_UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err("uds_socket_path_too_long".to_string());
+    }
+    Ok(sock_path)
+}
+
+#[cfg(unix)]
+fn bind_and_secure_uds_socket(
+    sock_path: &Path,
+    lchown_uid: Option<u32>,
+) -> Result<tokio::net::UnixListener, String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let listener =
+        tokio::net::UnixListener::bind(sock_path).map_err(|e| format!("uds_bind:{e}"))?;
+    let meta = std::fs::symlink_metadata(sock_path).map_err(|e| format!("uds_stat_sock:{e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err("uds_socket_symlink_refused".to_string());
+    }
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("uds_chmod_sock:{e}"))?;
+    if let Some(target_uid) = lchown_uid {
+        lchown_unix_path(sock_path, target_uid)?;
+    }
+    Ok(listener)
+}
+
+#[cfg(unix)]
+pub fn create_secure_uds_listener(
+    runtime_dir: &Path,
+    socket_name: &str,
+) -> Result<(PathBuf, tokio::net::UnixListener), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sock_path = validate_uds_name_and_bound(runtime_dir, socket_name)?;
     if crate::remote_desktop::is_symlink_path(runtime_dir) {
         return Err("uds_runtime_dir_symlink_refused".to_string());
     }
@@ -931,27 +1442,12 @@ pub fn create_secure_uds_listener_for_uid(
         }
     }
     std::fs::create_dir_all(runtime_dir).map_err(|e| format!("uds_mkdir:{e}"))?;
-    let dir_meta =
-        std::fs::symlink_metadata(runtime_dir).map_err(|e| format!("uds_stat_dir:{e}"))?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+    if crate::remote_desktop::is_symlink_path(runtime_dir) {
         return Err("uds_runtime_dir_symlink_refused".to_string());
-    }
-    let euid = unsafe { libc::geteuid() };
-    if let Some(target_uid) = owner_uid {
-        if dir_meta.uid() != euid && dir_meta.uid() != target_uid {
-            return Err("uds_runtime_dir_wrong_owner".to_string());
-        }
     }
     std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("uds_chmod_dir:{e}"))?;
-    if let Some(target_uid) = owner_uid.filter(|&uid| uid != euid) {
-        chown_unix_path(runtime_dir, target_uid)?;
-    }
 
-    let sock_path = runtime_dir.join(socket_name);
-    if sock_path.to_string_lossy().len() > MACOS_UNIX_SOCKET_PATH_MAX_BYTES {
-        return Err("uds_socket_path_too_long".to_string());
-    }
     if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
         if meta.file_type().is_symlink() {
             return Err("uds_socket_symlink_refused".to_string());
@@ -959,14 +1455,88 @@ pub fn create_secure_uds_listener_for_uid(
         std::fs::remove_file(&sock_path).map_err(|e| format!("uds_remove_stale:{e}"))?;
     }
 
-    let listener =
-        tokio::net::UnixListener::bind(&sock_path).map_err(|e| format!("uds_bind:{e}"))?;
-    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("uds_chmod_sock:{e}"))?;
-    if let Some(target_uid) = owner_uid.filter(|&uid| uid != euid) {
-        chown_unix_path(&sock_path, target_uid)?;
-    }
+    let listener = bind_and_secure_uds_socket(&sock_path, None)?;
     Ok((sock_path, listener))
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn create_exclusive_uds_listener(
+    runtime_dir: &Path,
+    socket_name: &str,
+    owner_uid: Option<u32>,
+) -> Result<(UdsCleanupGuard, PathBuf, tokio::net::UnixListener), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let sock_path = validate_uds_name_and_bound(runtime_dir, socket_name)?;
+    if crate::remote_desktop::is_symlink_path(runtime_dir) {
+        return Err("uds_runtime_dir_symlink_refused".to_string());
+    }
+    if let Some(parent) = runtime_dir.parent() {
+        if crate::remote_desktop::is_symlink_path(parent)
+            || crate::remote_desktop::has_symlink_component_from(parent, runtime_dir)
+        {
+            return Err("uds_parent_symlink_refused".to_string());
+        }
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(runtime_dir)
+        .map_err(|e| format!("uds_mkdir_exclusive:{e}"))?;
+
+    let c_dir = CString::new(runtime_dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid_uds_path".to_string())?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        let _ = std::fs::remove_dir(runtime_dir);
+        return Err(format!("uds_open_dir:{}", std::io::Error::last_os_error()));
+    }
+    let dir_fd = UnixFdGuard(fd);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.0, &mut st) } != 0 {
+        let _ = std::fs::remove_dir(runtime_dir);
+        return Err(format!("uds_fstat_dir:{}", std::io::Error::last_os_error()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != euid {
+        let _ = std::fs::remove_dir(runtime_dir);
+        return Err("uds_runtime_dir_wrong_owner".to_string());
+    }
+    let mut guard =
+        UdsCleanupGuard::for_exclusive_dir(runtime_dir.to_path_buf(), st.st_dev as u64, st.st_ino as u64);
+
+    if unsafe { libc::fchmod(dir_fd.0, 0o700) } != 0 {
+        return Err(format!("uds_fchmod_dir:{}", std::io::Error::last_os_error()));
+    }
+
+    let lchown_uid = owner_uid.filter(|&uid| uid != euid);
+    // Bind, chmod, and lchown the socket while `runtime_dir` is still exclusively
+    // `euid`-owned (`0o700`), then transfer directory ownership via `fchown` last.
+    guard.set_socket_name(socket_name.to_string());
+    let listener = bind_and_secure_uds_socket(&sock_path, lchown_uid)?;
+    if let Some(target_uid) = lchown_uid {
+        if unsafe {
+            libc::fchown(
+                dir_fd.0,
+                target_uid as libc::uid_t,
+                (-1i32) as libc::gid_t,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "uds_fchown_dir:{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok((guard, sock_path, listener))
 }
 
 #[cfg(unix)]
@@ -1458,15 +2028,50 @@ async fn pump_framed_stream<R, W>(
     }
 }
 
-/// Connects and authenticates over a bound Unix Domain Socket listener.
 #[cfg(unix)]
-pub async fn accept_uds_worker(
+fn query_unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut libc::pid_t as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc == 0 && pid > 0 {
+            u32::try_from(pid).ok()
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        stream
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
+    }
+}
+
+/// Connects and authenticates over a bound Unix Domain Socket listener, recording
+/// the kernel-verified peer PID as soon as the UDS peer connects.
+#[cfg(unix)]
+pub async fn accept_uds_worker_with_observer(
     listener: tokio::net::UnixListener,
     mode: IpcMode,
     connection_generation: u64,
     connect_timeout: Duration,
     hello_timeout: Duration,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    peer_pid_observer: Option<Arc<StdMutex<Option<u32>>>>,
 ) -> Result<WorkerSessionHandle, String> {
     let (stream, _) = tokio::time::timeout(connect_timeout, listener.accept())
         .await
@@ -1477,12 +2082,10 @@ pub async fn accept_uds_worker(
         IpcMode::RawWorkerJsonl { .. } => unsafe { libc::geteuid() },
     };
     verify_unix_peer_uid(&stream, expected_uid)?;
-    let peer_pid = stream
-        .peer_cred()
-        .ok()
-        .and_then(|c| c.pid())
-        .and_then(|p| u32::try_from(p).ok())
-        .filter(|&p| p > 0);
+    let peer_pid = query_unix_peer_pid(&stream);
+    if let (Some(pid), Some(obs)) = (peer_pid, peer_pid_observer) {
+        *obs.lock().unwrap() = Some(pid);
+    }
     let (reader, writer) = stream.into_split();
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(StdMutex::new(false));
@@ -1518,6 +2121,28 @@ pub async fn accept_uds_worker(
         session_check: None,
         revoke_action: None,
     })
+}
+
+/// Connects and authenticates over a bound Unix Domain Socket listener.
+#[cfg(unix)]
+pub async fn accept_uds_worker(
+    listener: tokio::net::UnixListener,
+    mode: IpcMode,
+    connection_generation: u64,
+    connect_timeout: Duration,
+    hello_timeout: Duration,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+) -> Result<WorkerSessionHandle, String> {
+    accept_uds_worker_with_observer(
+        listener,
+        mode,
+        connection_generation,
+        connect_timeout,
+        hello_timeout,
+        event_tx,
+        None,
+    )
+    .await
 }
 
     #[allow(dead_code)]
@@ -2377,14 +3002,112 @@ pub trait WorkerLauncher: Send + Sync {
 
 pub type LaunchTrustVerifier = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 
+#[cfg(unix)]
+#[allow(dead_code)]
+async fn wait_for_pid_exit(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    loop {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            continue;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::ESRCH {
+            return true;
+        }
+        // EPERM or other error prevents confirming worker exit; fail closed.
+        return false;
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+struct MacosLaunchLifecycleGuard {
+    uds_guard: Option<UdsCleanupGuard>,
+    child: Option<tokio::process::Child>,
+    observed_peer_pid: Arc<StdMutex<Option<u32>>>,
+    disarmed: bool,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl MacosLaunchLifecycleGuard {
+    fn new(uds_guard: UdsCleanupGuard) -> Self {
+        Self {
+            uds_guard: Some(uds_guard),
+            child: None,
+            observed_peer_pid: Arc::new(StdMutex::new(None)),
+            disarmed: false,
+        }
+    }
+
+    fn set_child(&mut self, child: tokio::process::Child) {
+        self.child = Some(child);
+    }
+
+    fn into_active_parts(mut self) -> (Option<tokio::process::Child>, Option<UdsCleanupGuard>) {
+        self.disarmed = true;
+        (self.child.take(), self.uds_guard.take())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MacosLaunchLifecycleGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(mut g) = self.uds_guard.take() {
+            g.cleanup_now();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                });
+            }
+        }
+        if let Some(pid) = self.observed_peer_pid.lock().unwrap().take().filter(|&p| p > 0) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+                    if alive {
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+type MacosLaunchPlanHook = Arc<
+    dyn Fn(&Path, &[(&str, &OsStr)]) -> Result<MacosWorkerLaunchSpec, String> + Send + Sync,
+>;
+
 pub struct PlatformWorkerLauncher {
     #[allow(dead_code)]
     state_dir: PathBuf,
     launch_verifier: LaunchTrustVerifier,
     #[allow(dead_code)]
     capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    responsible_verifier: Arc<dyn MacosResponsibleAppVerifier>,
     #[cfg(test)]
     spawn_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    #[cfg(all(unix, test))]
+    macos_launch_plan_hook: Option<MacosLaunchPlanHook>,
 }
 
 impl PlatformWorkerLauncher {
@@ -2397,8 +3120,12 @@ impl PlatformWorkerLauncher {
             state_dir,
             launch_verifier,
             capabilities_provider,
+            #[cfg(unix)]
+            responsible_verifier: Arc::new(RealMacosResponsibleAppVerifier),
             #[cfg(test)]
             spawn_hook: None,
+            #[cfg(all(unix, test))]
+            macos_launch_plan_hook: None,
         }
     }
 
@@ -2413,7 +3140,29 @@ impl PlatformWorkerLauncher {
             state_dir,
             launch_verifier,
             capabilities_provider,
+            #[cfg(unix)]
+            responsible_verifier: Arc::new(RealMacosResponsibleAppVerifier),
             spawn_hook: Some(spawn_hook),
+            #[cfg(all(unix, test))]
+            macos_launch_plan_hook: None,
+        }
+    }
+
+    #[cfg(all(unix, test))]
+    #[allow(dead_code)]
+    pub(crate) fn with_macos_launch_plan_hook_for_test(
+        state_dir: PathBuf,
+        launch_verifier: LaunchTrustVerifier,
+        capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        macos_launch_plan_hook: MacosLaunchPlanHook,
+    ) -> Self {
+        Self {
+            state_dir,
+            launch_verifier,
+            capabilities_provider,
+            responsible_verifier: Arc::new(RealMacosResponsibleAppVerifier),
+            spawn_hook: None,
+            macos_launch_plan_hook: Some(macos_launch_plan_hook),
         }
     }
 }
@@ -2453,37 +3202,29 @@ impl WorkerLauncher for PlatformWorkerLauncher {
             #[cfg(target_os = "macos")]
             {
                 let session = resolve_macos_launch_session_context().await?;
+                let target_uid = session.target_uid();
                 let worker_generation = connection_generation.max(1);
                 let challenge = generate_nonce_b64url();
                 let preferred_dir = self.state_dir.join("rd-run");
                 let sock_name = format!("rd-{worker_generation}.sock");
-                let (runtime_dir, remove_runtime_dir) = if session.is_root_daemon {
-                    (
-                        PathBuf::from(format!(
-                            "/private/tmp/imcodes-rd-{}-{}-{}",
-                            std::process::id(),
-                            session.uid,
-                            worker_generation
-                        )),
-                        true,
-                    )
+                let (uds_guard, sock_path, listener) = if session.is_root_daemon() {
+                    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..12];
+                    let runtime_dir = PathBuf::from(format!("/private/tmp/imcodes-rd-{nonce}"));
+                    create_exclusive_uds_listener(&runtime_dir, &sock_name, Some(target_uid))?
                 } else if preferred_dir.join(&sock_name).to_string_lossy().len()
                     <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES
                 {
-                    (preferred_dir, false)
+                    let (sock_path, listener) = create_secure_uds_listener(&preferred_dir, &sock_name)?;
+                    (UdsCleanupGuard::for_shared_socket(sock_path.clone()), sock_path, listener)
                 } else {
-                    (
-                        std::env::temp_dir().join(format!("imcodes-rd-{}", std::process::id())),
-                        true,
-                    )
+                    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..12];
+                    let runtime_dir = std::env::temp_dir().join(format!("imcodes-rd-{nonce}"));
+                    create_exclusive_uds_listener(&runtime_dir, &sock_name, None)?
                 };
-                let (sock_path, listener) = create_secure_uds_listener_for_uid(
-                    &runtime_dir,
-                    &sock_name,
-                    session.is_root_daemon.then_some(session.uid),
-                )?;
+                let mut launch_guard = MacosLaunchLifecycleGuard::new(uds_guard);
+
                 let gen_str = worker_generation.to_string();
-                let asid_str = session.audit_session_id.to_string();
+                let asid_str = session.audit_session_id().to_string();
                 let env_pairs: [(&str, &OsStr); 5] = [
                     (MACOS_RD_ENV_SOCKET, sock_path.as_os_str()),
                     (MACOS_RD_ENV_LAUNCH_CHALLENGE, OsStr::new(&challenge)),
@@ -2491,43 +3232,57 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                     (MACOS_RD_ENV_SESSION_TYPE, OsStr::new(MACOS_RD_SESSION_TYPE_AQUA)),
                     (MACOS_RD_ENV_AUDIT_SESSION_ID, OsStr::new(&asid_str)),
                 ];
-                let canon_component_dir = std::fs::canonicalize(&exe)
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
-                    .filter(|dir| is_sealed_root_component_dir(dir));
-                let app_path = Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH);
-                let responsible_app = std::fs::symlink_metadata(app_path)
-                    .ok()
-                    .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-                    .map(|_| app_path);
-                let (program, args, pass_env_to_command) = build_macos_worker_command_spec(
-                    &exe,
-                    responsible_app,
-                    canon_component_dir.as_deref(),
-                    session.is_root_daemon.then_some(session.uid),
-                    &env_pairs,
-                );
-                let mut cmd = tokio::process::Command::new(&program);
-                cmd.args(&args)
+                let launch_spec = {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.macos_launch_plan_hook {
+                        Some(hook(&exe, &env_pairs)?)
+                    } else {
+                        None
+                    }
+                    #[cfg(not(test))]
+                    {
+                        None
+                    }
+                };
+                let launch_spec = match launch_spec {
+                    Some(spec) => spec,
+                    None => {
+                        let canon_component_dir = std::fs::canonicalize(&exe)
+                            .ok()
+                            .and_then(|p| p.parent().map(Path::to_path_buf))
+                            .filter(|dir| is_sealed_root_component_dir(dir));
+                        let responsible_app_res = verify_macos_responsible_app_identity_with(
+                            Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
+                            self.responsible_verifier.as_ref(),
+                        );
+                        plan_macos_worker_launch(
+                            &exe,
+                            &session,
+                            canon_component_dir.as_deref(),
+                            responsible_app_res,
+                            &env_pairs,
+                        )?
+                    }
+                };
+
+                let mut cmd = tokio::process::Command::new(&launch_spec.program);
+                cmd.args(&launch_spec.args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::inherit())
                     .kill_on_drop(true);
-                if pass_env_to_command {
+                if launch_spec.pass_env_to_command {
                     cmd.envs(env_pairs);
                 }
-                let mut child = cmd.spawn().map_err(|e| {
-                    let _ = std::fs::remove_file(&sock_path);
-                    if remove_runtime_dir {
-                        let _ = std::fs::remove_dir(&runtime_dir);
-                    }
-                    format!("macos_worker_spawn:{e}")
-                })?;
-                let pid = child.id();
-                let handle = accept_uds_worker(
+                let child = cmd.spawn().map_err(|e| format!("macos_worker_spawn:{e}"))?;
+                let child_pid = child.id();
+                launch_guard.set_child(child);
+
+                let observer = Arc::clone(&launch_guard.observed_peer_pid);
+                let mut h = accept_uds_worker_with_observer(
                     listener,
                     IpcMode::MacosEnvelope {
-                        uid: session.uid,
+                        uid: target_uid,
                         expected_generation: Some(worker_generation),
                         expected_challenge: Some(challenge),
                         send_authenticated: false,
@@ -2536,34 +3291,57 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                     Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
                     Duration::from_millis(15_000),
                     event_tx,
+                    Some(observer),
                 )
-                .await;
-                match handle {
-                    Ok(mut h) => {
-                        h.worker_pid = h.worker_pid.or(pid);
-                        let (exit_tx, exit_rx) = watch::channel(false);
-                        h.exit_rx = Some(exit_rx);
-                        tokio::spawn(async move {
-                            if child.wait().await.is_ok() {
-                                let _ = exit_tx.send(true);
-                            }
-                            let _ = std::fs::remove_file(&sock_path);
-                            if remove_runtime_dir {
-                                let _ = std::fs::remove_dir(&runtime_dir);
-                            }
-                        });
-                        Ok((h, None))
+                .await?;
+
+                if launch_spec.wrapper_mode {
+                    if h.worker_pid.is_none() {
+                        return Err("macos_worker_peer_pid_unavailable".to_string());
                     }
-                    Err(e) => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        let _ = std::fs::remove_file(&sock_path);
-                        if remove_runtime_dir {
-                            let _ = std::fs::remove_dir(&runtime_dir);
-                        }
-                        Err(e)
-                    }
+                } else {
+                    h.worker_pid = h.worker_pid.or(child_pid);
                 }
+
+                let tracked_worker_pid = h.worker_pid;
+                let wrapper_mode = launch_spec.wrapper_mode;
+                let (exit_tx, exit_rx) = watch::channel(false);
+                h.exit_rx = Some(exit_rx);
+                let (child_opt, mut uds_guard_opt) = launch_guard.into_active_parts();
+                tokio::spawn(async move {
+                    let confirmed_exit = if wrapper_mode {
+                        let peer_dead = match tracked_worker_pid {
+                            Some(wpid) => wait_for_pid_exit(wpid).await,
+                            None => false,
+                        };
+                        if let Some(mut c) = child_opt {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                        }
+                        peer_dead
+                    } else {
+                        let child_ok = match child_opt {
+                            Some(mut c) => {
+                                let c_id = c.id();
+                                c.wait().await.is_ok()
+                                    && match tracked_worker_pid {
+                                        Some(wpid) if Some(wpid) != c_id => {
+                                            wait_for_pid_exit(wpid).await
+                                        }
+                                        _ => true,
+                                    }
+                            }
+                            None => false,
+                        };
+                        child_ok
+                    };
+                    if confirmed_exit {
+                        let _ = exit_tx.send(true);
+                    }
+                    if let Some(ref mut g) = uds_guard_opt {
+                        g.cleanup_now();
+                    }
+                });
+                Ok((h, None))
             }
 
             #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -4165,78 +4943,530 @@ gui/501 = {
         .collect();
         assert_eq!(open_args, expected_open);
 
-        // 1. Non-root + sealed + responsible app -> /usr/bin/open
-        let (prog1, args1, pass_env1) =
-            build_macos_worker_command_spec(&exe_path, Some(app_path), Some(comp_dir), None, &envs);
-        assert_eq!(prog1, OsString::from("/usr/bin/open"));
-        assert_eq!(args1, expected_open);
-        assert!(!pass_env1);
+        let non_root = MacosLaunchSessionContext::NonRoot {
+            uid: 501,
+            audit_session_id: 100017,
+        };
+        let root_aqua = MacosLaunchSessionContext::RootAquaUser(MacosAquaUserSession {
+            name: "alice".to_string(),
+            uid: 501,
+            gid: 20,
+            home: "/Users/alice".to_string(),
+            temp_dir: "/var/folders/xx/T/".to_string(),
+            audit_session_id: 100017,
+        });
 
-        // 2. Root + sealed + responsible app -> /bin/launchctl asuser <uid> /usr/bin/open ...
-        let (prog2, args2, pass_env2) = build_macos_worker_command_spec(
-            &exe_path,
-            Some(app_path),
-            Some(comp_dir),
-            Some(501),
-            &envs,
+        // Root without sealed component dir MUST fail closed (no unsupported direct fallback).
+        assert_eq!(
+            plan_macos_worker_launch(
+                &exe_path,
+                &root_aqua,
+                None,
+                Ok(app_path.to_path_buf()),
+                &envs,
+            )
+            .unwrap_err(),
+            "macos_root_requires_sealed_component_dir"
         );
-        assert_eq!(prog2, OsString::from("/bin/launchctl"));
-        assert_eq!(args2[0], OsString::from("asuser"));
-        assert_eq!(args2[1], OsString::from("501"));
-        assert_eq!(args2[2], OsString::from("/usr/bin/open"));
-        assert_eq!(&args2[3..], expected_open.as_slice());
-        assert!(!pass_env2);
 
-        // 3. Root fallback (unsealed or app missing) -> /bin/launchctl asuser <uid> /usr/bin/env K=V ... exe --macos-remote-desktop-launch-agent
-        let (prog3, args3, pass_env3) =
-            build_macos_worker_command_spec(&exe_path, None, None, Some(501), &envs);
-        assert_eq!(prog3, OsString::from("/bin/launchctl"));
-        assert!(!pass_env3);
-        let expected_root_fallback: Vec<OsString> = vec![
-            OsString::from("asuser"),
-            OsString::from("501"),
-            OsString::from("/usr/bin/env"),
-            OsString::from("IMCODES_REMOTE_DESKTOP_SOCKET=/private/tmp/imcodes rd/rd-1.sock"),
-            OsString::from("IMCODES_REMOTE_DESKTOP_LAUNCH_CHALLENGE=chal_123"),
-            OsString::from("IMCODES_REMOTE_DESKTOP_WORKER_GENERATION=7"),
-            OsString::from("IMCODES_REMOTE_DESKTOP_SESSION_TYPE=Aqua"),
-            OsString::from("IMCODES_REMOTE_DESKTOP_AUDIT_SESSION_ID=100017"),
-            exe_path.as_os_str().to_os_string(),
-            OsString::from(MACOS_RD_LAUNCH_AGENT_ARG),
-        ];
-        assert_eq!(args3, expected_root_fallback);
+        // Non-root with unsealed temp exe falls back to direct execution cleanly.
+        let non_root_direct = plan_macos_worker_launch(
+            &exe_path,
+            &non_root,
+            None,
+            Err("macos_remote_desktop_responsible_app_unavailable".to_string()),
+            &envs,
+        )
+        .unwrap();
+        assert_eq!(non_root_direct.program, exe_path.as_os_str().to_os_string());
+        assert_eq!(non_root_direct.args, vec![OsString::from(MACOS_RD_LAUNCH_AGENT_ARG)]);
+        assert!(non_root_direct.pass_env_to_command);
+        assert!(!non_root_direct.wrapper_mode);
 
-        // 4. Non-root fallback -> direct exe + --macos-remote-desktop-launch-agent with envs
-        let (prog4, args4, pass_env4) =
-            build_macos_worker_command_spec(&exe_path, Some(app_path), None, None, &envs);
-        assert_eq!(prog4, exe_path.as_os_str().to_os_string());
-        assert_eq!(args4, vec![OsString::from(MACOS_RD_LAUNCH_AGENT_ARG)]);
-        assert!(pass_env4);
+        // Build root & non-root responsible specs using sealed `/usr/bin` (exists & root-owned on unix).
+        let sealed_usr_bin = Path::new("/usr/bin");
+        if is_sealed_root_component_dir(sealed_usr_bin) {
+            let root_spec = plan_macos_worker_launch(
+                &exe_path,
+                &root_aqua,
+                Some(sealed_usr_bin),
+                Ok(app_path.to_path_buf()),
+                &envs,
+            )
+            .unwrap();
+            assert_eq!(root_spec.program, OsString::from("/bin/launchctl"));
+            assert!(!root_spec.pass_env_to_command);
+            assert!(root_spec.wrapper_mode);
+            assert_eq!(
+                &root_spec.args[..10],
+                &[
+                    OsString::from("asuser"),
+                    OsString::from("501"),
+                    OsString::from("/usr/bin/sudo"),
+                    OsString::from("-n"),
+                    OsString::from("-u"),
+                    OsString::from("alice"),
+                    OsString::from("/usr/bin/env"),
+                    OsString::from("HOME=/Users/alice"),
+                    OsString::from("TMPDIR=/var/folders/xx/T/"),
+                    OsString::from("/usr/bin/open"),
+                ]
+            );
+            assert!(root_spec.args.contains(&OsString::from("HOME=/Users/alice")));
+            assert!(root_spec.args.contains(&OsString::from("TMPDIR=/var/folders/xx/T/")));
+
+            // Root with untrusted/missing responsible app MUST fail closed.
+            assert_eq!(
+                plan_macos_worker_launch(
+                    &exe_path,
+                    &root_aqua,
+                    Some(sealed_usr_bin),
+                    Err("macos_remote_desktop_responsible_app_identity_mismatch".to_string()),
+                    &envs,
+                )
+                .unwrap_err(),
+                "macos_remote_desktop_responsible_app_identity_mismatch"
+            );
+
+            // Non-root with sealed dir + tampered responsible app MUST fail closed too.
+            assert_eq!(
+                plan_macos_worker_launch(
+                    &exe_path,
+                    &non_root,
+                    Some(sealed_usr_bin),
+                    Err("macos_remote_desktop_responsible_app_identity_mismatch".to_string()),
+                    &envs,
+                )
+                .unwrap_err(),
+                "macos_remote_desktop_responsible_app_identity_mismatch"
+            );
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn unix_uds_listener_and_peer_uid_verification_enforce_expected_uid() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let dir = std::env::temp_dir().join(format!("rd_uid_{short_id}"));
-        let my_uid = unsafe { libc::geteuid() };
-        let (sock_path, listener) =
-            create_secure_uds_listener_for_uid(&dir, "u.sock", Some(my_uid)).unwrap();
-        let client_fut = tokio::net::UnixStream::connect(&sock_path);
-        let accept_fut = listener.accept();
-        let (client_res, accept_res) = tokio::join!(client_fut, accept_fut);
-        let _client = client_res.unwrap();
-        let (server_stream, _) = accept_res.unwrap();
+    async fn macos_aqua_user_session_resolver_drops_privileges_and_rejects_ineligible_users() {
+        struct MockRunner {
+            stat_user: String,
+            uid_out: Result<String, String>,
+            gid_out: Result<String, String>,
+            dscl_out: Result<String, String>,
+            tmp_out: Result<String, String>,
+            launchctl_out: Result<String, String>,
+        }
+        impl MacosSystemCommandRunner for MockRunner {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+            ) -> BoxFuture<'static, Result<String, String>> {
+                let res = match program {
+                    MACOS_STAT_PATH => Ok(self.stat_user.clone()),
+                    MACOS_ID_PATH if _args.first() == Some(&"-u") => self.uid_out.clone(),
+                    MACOS_ID_PATH => self.gid_out.clone(),
+                    MACOS_DSCL_PATH => self.dscl_out.clone(),
+                    MACOS_SUDO_PATH => self.tmp_out.clone(),
+                    MACOS_LAUNCHCTL_PATH => self.launchctl_out.clone(),
+                    _ => Err("unexpected_cmd".to_string()),
+                };
+                Box::pin(async move { res })
+            }
+        }
 
-        assert_eq!(verify_unix_peer_uid(&server_stream, my_uid).unwrap(), my_uid);
-        assert_eq!(verify_unix_peer_same_uid(&server_stream).unwrap(), my_uid);
-        let mismatched = my_uid.saturating_add(1);
-        let err = verify_unix_peer_uid(&server_stream, mismatched).unwrap_err();
+        let valid_runner = MockRunner {
+            stat_user: "alice".to_string(),
+            uid_out: Ok("501".to_string()),
+            gid_out: Ok("20".to_string()),
+            dscl_out: Ok("NFSHomeDirectory: /Users/alice".to_string()),
+            tmp_out: Ok("/var/folders/aa/T/".to_string()),
+            launchctl_out: Ok("gui/501 = {\n\tsession = Aqua\n\tsecurity context = {\n\t\tasid = 100017\n\t}\n}".to_string()),
+        };
+        let sess = resolve_macos_aqua_user_session_with(Some(501), &valid_runner)
+            .await
+            .unwrap();
+        assert_eq!(sess.name, "alice");
+        assert_eq!(sess.uid, 501);
+        assert_eq!(sess.gid, 20);
+        assert_eq!(sess.home, "/Users/alice");
+        assert_eq!(sess.temp_dir, "/var/folders/aa/T/");
+        assert_eq!(sess.audit_session_id, 100017);
+
+        for bad_user in ["root", "loginwindow", "_mbsetupuser", "-bad", ""] {
+            let bad = MockRunner {
+                stat_user: bad_user.to_string(),
+                uid_out: Ok("501".to_string()),
+                gid_out: Ok("20".to_string()),
+                dscl_out: valid_runner.dscl_out.clone(),
+                tmp_out: valid_runner.tmp_out.clone(),
+                launchctl_out: valid_runner.launchctl_out.clone(),
+            };
+            assert!(
+                resolve_macos_aqua_user_session_with(Some(501), &bad)
+                    .await
+                    .is_err(),
+                "must reject ineligible console user `{bad_user}`"
+            );
+        }
+
+        // /dev/console st_uid mismatch fails closed
+        assert!(resolve_macos_aqua_user_session_with(Some(502), &valid_runner)
+            .await
+            .is_err());
+
+        // Background non-Aqua session fails closed
+        let bg_runner = MockRunner {
+            launchctl_out: Ok("user/501 = {\n\tsession = Background\n\tsecurity context = {\n\t\tasid = 100001\n\t}\n}".to_string()),
+            stat_user: valid_runner.stat_user.clone(),
+            uid_out: valid_runner.uid_out.clone(),
+            gid_out: valid_runner.gid_out.clone(),
+            dscl_out: valid_runner.dscl_out.clone(),
+            tmp_out: valid_runner.tmp_out.clone(),
+        };
         assert_eq!(
-            err,
-            format!("uds_peer_uid_mismatch:expected={mismatched},actual={my_uid}")
+            resolve_macos_aqua_user_session_with(Some(501), &bg_runner)
+                .await
+                .unwrap_err(),
+            "macos_no_active_aqua_user"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_responsible_app_identity_verification_enforces_bundle_and_codesign() {
+        struct MockVerifier(Result<(), String>);
+        impl MacosResponsibleAppVerifier for MockVerifier {
+            fn verify_app(
+                &self,
+                _canonical_app_path: &Path,
+                expected_bundle_id: &str,
+                expected_team_id: &str,
+                expected_designated_requirement: &str,
+            ) -> Result<(), String> {
+                assert_eq!(expected_bundle_id, MACOS_AIDESK_BUNDLE_ID);
+                assert_eq!(
+                    expected_team_id,
+                    crate::remote_desktop::artifact::REMOTE_DESKTOP_MACOS_TEAM_ID
+                );
+                assert!(expected_designated_requirement.contains("identifier \"to.aidesk.app\""));
+                assert!(expected_designated_requirement.contains("subject.OU] = M675E26Q67"));
+                self.0.clone()
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("rd_appver_{}", Uuid::new_v4().simple()));
+        let app = base.join("aiDesk.to by IM.codes.app");
+        let missing = verify_macos_responsible_app_identity_with(&app, &MockVerifier(Ok(())));
+        assert_eq!(
+            missing.unwrap_err(),
+            "macos_remote_desktop_responsible_app_unavailable"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        let real_app = base.join("real.app");
+        let macos_dir = real_app.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        let sym_app = base.join("sym.app");
+        std::os::unix::fs::symlink(&real_app, &sym_app).unwrap();
+        assert_eq!(
+            verify_macos_responsible_app_identity_with(&sym_app, &MockVerifier(Ok(())))
+                .unwrap_err(),
+            "macos_remote_desktop_responsible_app_untrusted"
+        );
+
+        // Missing Contents/MacOS/aidesk-agent
+        assert_eq!(
+            verify_macos_responsible_app_identity_with(&real_app, &MockVerifier(Ok(())))
+                .unwrap_err(),
+            "macos_remote_desktop_responsible_app_unavailable"
+        );
+
+        // Symlinked Contents/MacOS/aidesk-agent refused
+        let dummy_bin = base.join("other_bin");
+        fs::write(&dummy_bin, b"#!/bin/sh\n").unwrap();
+        let agent_exec = macos_dir.join(MACOS_AIDESK_EXECUTABLE);
+        std::os::unix::fs::symlink(&dummy_bin, &agent_exec).unwrap();
+        assert_eq!(
+            verify_macos_responsible_app_identity_with(&real_app, &MockVerifier(Ok(())))
+                .unwrap_err(),
+            "macos_remote_desktop_responsible_app_untrusted"
+        );
+        fs::remove_file(&agent_exec).unwrap();
+
+        // Regular Contents/MacOS/aidesk-agent + failing codesign rejected
+        fs::write(&agent_exec, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            verify_macos_responsible_app_identity_with(
+                &real_app,
+                &MockVerifier(Err(
+                    "macos_remote_desktop_responsible_app_identity_mismatch".to_string()
+                ))
+            )
+            .unwrap_err(),
+            "macos_remote_desktop_responsible_app_identity_mismatch"
+        );
+
+        // Valid bundle + passing verifier returns canonicalized path
+        let ok = verify_macos_responsible_app_identity_with(&real_app, &MockVerifier(Ok(()))).unwrap();
+        assert_eq!(ok, fs::canonicalize(&real_app).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exclusive_root_uds_dir_refuses_preexisting_or_symlink_cleans_on_partial_failure_and_ignores_swapped_dir() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("re_{short_id}"));
+        fs::create_dir_all(&base).unwrap();
+        let my_uid = unsafe { libc::geteuid() };
+
+        // 1. Pre-existing directory must be refused cleanly without mutating it.
+        let pre_dir = base.join("pre");
+        fs::create_dir(&pre_dir).unwrap();
+        assert!(create_exclusive_uds_listener(&pre_dir, "s.sock", Some(my_uid)).is_err());
+        assert!(pre_dir.exists());
+
+        // 2. Pre-existing symlink must be refused.
+        let sym_dir = base.join("sym");
+        std::os::unix::fs::symlink(&pre_dir, &sym_dir).unwrap();
+        assert!(create_exclusive_uds_listener(&sym_dir, "s.sock", Some(my_uid)).is_err());
+
+        // 3. Partial failure AFTER mkdir and socket bind (e.g., lchown EPERM as non-root) cleans up both socket and created dir.
+        if my_uid != 0 {
+            let partial_dir = base.join("part");
+            assert!(
+                create_exclusive_uds_listener(&partial_dir, "s.sock", Some(my_uid.saturating_add(1)))
+                    .is_err()
+            );
+            assert!(
+                !partial_dir.exists(),
+                "partial failure after mkdir + bind must clean up created socket and directory"
+            );
+        }
+
+        // 4. Successful exclusive creation -> drop removes socket & dir; if swapped with symlink, cleanup refuses to touch victim.
+        let victim = base.join("vic");
+        fs::create_dir(&victim).unwrap();
+        let victim_file = victim.join("keep.txt");
+        fs::write(&victim_file, b"preserve").unwrap();
+
+        let target_dir = base.join("ok");
+        let (guard, sock_path, listener) =
+            create_exclusive_uds_listener(&target_dir, "r.sock", Some(my_uid)).unwrap();
+        assert!(sock_path.exists());
+        drop(listener);
+        drop(guard);
+        assert!(!sock_path.exists());
+        assert!(!target_dir.exists());
+
+        // Swapped-dir protection: create exclusive dir, then simulate swap to symlink pointing to victim before Drop runs.
+        let swapped_dir = base.join("swp");
+        let (guard2, sock2, listener2) =
+            create_exclusive_uds_listener(&swapped_dir, "r.sock", Some(my_uid)).unwrap();
+        drop(listener2);
+        fs::remove_file(&sock2).unwrap();
+        fs::remove_dir(&swapped_dir).unwrap();
+        std::os::unix::fs::symlink(&victim, &swapped_dir).unwrap();
+        drop(guard2);
+        assert!(
+            victim_file.exists(),
+            "guard must never unlink inside a swapped symlink target"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_wrapper_exit_never_marks_live_worker_exited_and_tracks_real_peer_pid() {
+        let base = std::env::temp_dir().join(format!("rd_wrap_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        let worker_py = base.join("detached_worker.py");
+        let worker_pid_file = base.join("real_worker.pid");
+        fs::write(
+            &worker_py,
+            format!(
+                r#"import json, os, signal, socket, sys, time
+with open({pid_file:?}, "w") as f:
+    f.write(str(os.getpid()))
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["IMCODES_REMOTE_DESKTOP_SOCKET"])
+hello = {{
+    "type": "remote_desktop.macos_ipc.hello",
+    "ipcVersion": 1,
+    "workerGeneration": int(os.environ["IMCODES_REMOTE_DESKTOP_WORKER_GENERATION"]),
+    "challenge": os.environ["IMCODES_REMOTE_DESKTOP_LAUNCH_CHALLENGE"],
+}}
+sock.sendall((json.dumps(hello) + "\n").encode())
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(0.2)
+"#,
+                pid_file = worker_pid_file.to_string_lossy().into_owned(),
+            ),
+        )
+        .unwrap();
+
+        let wrapper_sh = base.join("wrapper.sh");
+        let wrapper_pid_file = base.join("wrapper.pid");
+        fs::write(
+            &wrapper_sh,
+            format!(
+                r#"#!/bin/sh
+echo "$$" > {wpid:?}
+nohup python3 {py:?} >/dev/null 2>&1 &
+exit 0
+"#,
+                wpid = wrapper_pid_file.to_string_lossy().into_owned(),
+                py = worker_py.to_string_lossy().into_owned(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper_sh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper_for_verifier = wrapper_sh.clone();
+        let wrapper_for_hook = wrapper_sh.clone();
+        let launcher = PlatformWorkerLauncher::with_macos_launch_plan_hook_for_test(
+            base.clone(),
+            Arc::new(move || Ok(wrapper_for_verifier.clone())),
+            Arc::new(Vec::new),
+            Arc::new(move |_exe, _envs| {
+                Ok(MacosWorkerLaunchSpec {
+                    program: wrapper_for_hook.as_os_str().to_os_string(),
+                    args: Vec::new(),
+                    pass_env_to_command: true,
+                    wrapper_mode: true,
+                })
+            }),
+        );
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let (mut handle, _nonce) = launcher.start_worker(1, ev_tx).await.unwrap();
+        let wrapper_pid: u32 = fs::read_to_string(&wrapper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let real_pid: u32 = fs::read_to_string(&worker_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(wrapper_pid, real_pid);
+        assert_eq!(
+            handle.worker_pid,
+            Some(real_pid),
+            "must track UDS LOCAL_PEERPID of actual worker, never wrapper PID"
+        );
+
+        // Wrapper already exited 0, yet real worker is still alive -> wait_fully_closed MUST remain false.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !handle.wait_fully_closed(Duration::from_millis(80)).await,
+            "wrapper exit must never fake worker exit while real UDS peer PID stays alive"
+        );
+
+        // Terminating real worker PID confirms exit & cleans socket.
+        handle.close_outbound();
+        unsafe {
+            libc::kill(real_pid as libc::pid_t, libc::SIGTERM);
+        }
+        assert!(
+            handle.wait_fully_closed(Duration::from_secs(2)).await,
+            "killing real worker PID must converge exit watcher"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_start_worker_cancellation_cleans_socket_dir_and_observed_peer() {
+        let base = std::env::temp_dir().join(format!("rd_cancel_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        // Long state_dir forces exclusive temp runtime dir creation.
+        let long_state = base.join("very_long_state_dir_segment_to_trigger_exclusive_temp_runtime_dir_cleanup_test");
+        fs::create_dir_all(&long_state).unwrap();
+
+        let captured_sock_file = base.join("sock_path.txt");
+        let worker_pid_file = base.join("peer.pid");
+        let slow_worker = base.join("slow_hello.py");
+        fs::write(
+            &slow_worker,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, socket, time
+with open({sock_file:?}, "w") as f:
+    f.write(os.environ["IMCODES_REMOTE_DESKTOP_SOCKET"])
+with open({pid_file:?}, "w") as f:
+    f.write(str(os.getpid()))
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["IMCODES_REMOTE_DESKTOP_SOCKET"])
+# Hold connected WITHOUT sending HELLO so accept_uds_worker blocks until cancelled.
+time.sleep(30)
+"#,
+                sock_file = captured_sock_file.to_string_lossy().into_owned(),
+                pid_file = worker_pid_file.to_string_lossy().into_owned(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&slow_worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let worker_for_verifier = slow_worker.clone();
+        let launcher = PlatformWorkerLauncher::new(
+            long_state,
+            Arc::new(move || Ok(worker_for_verifier.clone())),
+            Arc::new(Vec::new),
+        );
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let cancel_rx = Arc::clone(&cancel_notify);
+        let cancel_sock_check = captured_sock_file.clone();
+        let cancel_pid_check = worker_pid_file.clone();
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if cancel_pid_check.exists() && cancel_sock_check.exists() {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    cancel_rx.notify_one();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            cancel_rx.notify_one();
+        });
+
+        let outcome = tokio::select! {
+            _ = cancel_notify.notified() => Err("cancelled".to_string()),
+            res = launcher.start_worker(1, ev_tx) => res.map(|_| ()),
+        };
+        assert_eq!(outcome.unwrap_err(), "cancelled");
+
+        let sock_path = PathBuf::from(fs::read_to_string(&captured_sock_file).unwrap().trim());
+        let excl_dir = sock_path.parent().unwrap().to_path_buf();
+        assert!(!sock_path.exists(), "cancelled start_worker must clean up UDS socket");
+        assert!(!excl_dir.exists(), "cancelled start_worker must clean up exclusive runtime dir");
+
+        let peer_pid: i32 = fs::read_to_string(&base.join("peer.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rc = unsafe { libc::kill(peer_pid, 0) };
+                if rc != 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("cancelled start_worker must kill observed peer process");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
