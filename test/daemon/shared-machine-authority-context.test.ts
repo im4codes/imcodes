@@ -11,6 +11,7 @@ import {
   readProcessSharedMachineAuthority,
   refreshOwnerTurnAuthorityForSession,
   releaseProcessSharedMachineAuthority,
+  resolveSessionEffectiveSharedMachineAuthority,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, type SharedMachineActivity } from '../../shared/shared-machine-authority.js';
 
@@ -547,6 +548,119 @@ describe('process session: origin chain rows', () => {
       verifyCliControl: async () => ({ enabled: true, sharedHost: true, personalSharesPresent: false }),
       requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
     })).resolves.toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+    resetDaemonCliControlState();
+
+    // Pending or rejected refresh MUST remain fail-closed (never open/absent) across ALL canonical loaders
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_pending_fail_closed' }, 7_000);
+    let releasePendingWs!: () => void;
+    const pendingRefresh = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_pending_fail_closed',
+      sessionRunning: true,
+      requestWsRefresh: async () => {
+        await new Promise<void>((resolve) => { releasePendingWs = resolve; });
+        return { ok: false, reason: 'shared_tree_turn_unverified' };
+      },
+    });
+    while (!releasePendingWs) await new Promise((r) => setTimeout(r, 5));
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_010, true)).toEqual(CLOSED);
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      now: 7_010,
+    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+    releasePendingWs();
+    await expect(pendingRefresh).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+    // After denial, subsequent canonical reads MUST stay fail-closed (NOT open absent)
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_020, true)).toEqual(CLOSED);
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      now: 7_020,
+    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+
+    // Transport adapter holding stale trg_ while denied MUST also stay fail-closed (never resurrects trg_old or open absent)
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      now: 7_025,
+      runtime: {
+        sending: true,
+        getTurnOriginSummary: () => ({
+          state: 'owner',
+          actorUserId: null,
+          authority: 'trg_pending_fail_closed',
+          authorityIssueSeq: 1,
+          revokeTokenHashes: [],
+        }),
+      },
+    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+
+    // Only explicit Option 1 confirmation transitions denied -> confirmed absent
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_pending_fail_closed',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_030, true)).toEqual(OPEN);
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      now: 7_030,
+    })).toMatchObject({ required: false, isParticipantScoped: false, authority: null });
+
+    // Denied offline PG fallback also keeps fail-closed across subsequent canonical reads
+    resetDaemonCliControlState();
+    clearProcessSharedMachineAuthoritiesForTests();
+    setDaemonCliControlEnabled(true, { sharedHost: true });
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_offline_denied' }, 7_100);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_offline_denied',
+      sessionRunning: true,
+      verifyCliControl: async () => ({ enabled: true, sharedHost: true, personalSharesPresent: true }),
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_110, true)).toEqual(CLOSED);
+    expect(resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      now: 7_110,
+    })).toMatchObject({ required: true, isParticipantScoped: false, actorKind: 'owner', authority: null });
+
+    // Fresh owner trg_new clears denied state immediately and rejects late denial
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run-1\r', ownerMachineAuthority: 'trg_old_denial_race' }, 7_200);
+    let releaseDeniedRace!: () => void;
+    const deniedRacePromise = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_old_denial_race',
+      sessionRunning: true,
+      requestWsRefresh: async () => {
+        await new Promise<void>((resolve) => { releaseDeniedRace = resolve; });
+        return { ok: false, reason: 'shared_tree_turn_unverified' };
+      },
+    });
+    while (!releaseDeniedRace) await new Promise((r) => setTimeout(r, 5));
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run-2\r', ownerMachineAuthority: 'trg_new_denial_race' }, 7_210);
+    releaseDeniedRace();
+    await expect(deniedRacePromise).resolves.toEqual({ retry: true, authority: 'trg_new_denial_race', source: 'cached' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 7_220, true)).toEqual({
+      required: false,
+      actorKind: 'owner',
+      authority: 'trg_new_denial_race',
+    });
     resetDaemonCliControlState();
   });
 });

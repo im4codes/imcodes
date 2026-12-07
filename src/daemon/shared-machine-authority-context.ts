@@ -84,6 +84,8 @@ export interface TreeAuthorityState {
   sessionActors: Map<string, TreeSessionActorBinding>;
   supersededTokenHashes: Set<string>;
   pendingRevokeHashes: Map<string, number | undefined>;
+  ownerRefreshState?: 'pending' | 'denied';
+  ownerRefreshReason?: string | null;
   updatedAt: number;
 }
 
@@ -783,6 +785,8 @@ export function bindTreeTurnAuthority(
         existing.tokenHash = incomingHash;
         existing.tokenIssueSeq = incomingIssueSeq;
         existing.linkGeneration = currentLinkGeneration;
+        delete existing.ownerRefreshState;
+        delete existing.ownerRefreshReason;
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
           recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
         }
@@ -791,6 +795,8 @@ export function bindTreeTurnAuthority(
         existing.tokenHash = incomingHash;
         existing.tokenIssueSeq = incomingIssueSeq;
         existing.linkGeneration = currentLinkGeneration;
+        delete existing.ownerRefreshState;
+        delete existing.ownerRefreshReason;
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
           recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
         }
@@ -973,6 +979,7 @@ export function readActiveTreeAuthorityForSession(
   generation: number;
   pureExternalCli?: boolean;
   hasHumanParticipant?: boolean;
+  ownerRefreshState?: 'pending' | 'denied';
   activeSessionCount: number;
 } | null {
   const rootSessionName = resolveDaemonRootSessionName(sessionName);
@@ -986,6 +993,7 @@ export function readActiveTreeAuthorityForSession(
     generation: entry.generation,
     ...(entry.pureExternalCli ? { pureExternalCli: true } : {}),
     ...(entry.hasHumanParticipant !== undefined ? { hasHumanParticipant: entry.hasHumanParticipant } : {}),
+    ...(entry.ownerRefreshState ? { ownerRefreshState: entry.ownerRefreshState } : {}),
     activeSessionCount: entry.activeSessions.size,
   };
 }
@@ -1720,6 +1728,15 @@ export function resolveCanonicalTurnAuthority(input: {
           ...(!treeHasHumanParticipant ? { hasHumanParticipant: false } : {}),
         };
       }
+      if (tree.ownerRefreshState === 'pending' || tree.ownerRefreshState === 'denied') {
+        return {
+          required: true,
+          isParticipantScoped: false,
+          actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+          actorUserId: null,
+          authority: null,
+        };
+      }
       // Same verified owner in the same tree inherits the live tree authority across turns.
       return tree.authority
         ? {
@@ -1741,6 +1758,15 @@ export function resolveCanonicalTurnAuthority(input: {
         actorUserId: tree.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
         authority: tree.authority,
         ...(!treeHasHumanParticipant ? { hasHumanParticipant: false } : {}),
+      };
+    }
+    if (tree.ownerRefreshState === 'pending' || tree.ownerRefreshState === 'denied') {
+      return {
+        required: true,
+        isParticipantScoped: false,
+        actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+        actorUserId: null,
+        authority: null,
       };
     }
     return tree.authority
@@ -1825,6 +1851,10 @@ export function readProcessSharedMachineAuthority(
       authority: local.authority,
     };
   }
+  const tree = readActiveTreeAuthorityForSession(sessionName);
+  if (tree?.kind === 'owner' && (tree.ownerRefreshState === 'pending' || tree.ownerRefreshState === 'denied')) {
+    return { required: true, authority: null };
+  }
   if (local.state === 'owner' && local.authority) {
     return { required: false, actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER, authority: local.authority };
   }
@@ -1859,18 +1889,31 @@ export interface RefreshOwnerTurnAuthorityInput {
   }) => Promise<{ ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string }>;
 }
 
-function evictOwnerAuthorityIfMatches(
+function beginOwnerAuthorityRefreshIfMatches(
   rootSessionName: string,
   usedAuthority: string,
   usedHash: string,
 ): number | null {
   const entry = treeAuthorities.get(rootSessionName);
-  if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName) && entry.tokenHash === usedHash) {
-    recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
-    entry.authority = null;
-    entry.tokenHash = null;
-    entry.generation = ++globalTreeGeneration;
-    entry.updatedAt = Date.now();
+  if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+    if (entry.tokenHash === usedHash) {
+      recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
+      entry.authority = null;
+      entry.tokenHash = null;
+      entry.ownerRefreshState = 'pending';
+      entry.ownerRefreshReason = null;
+      entry.generation = ++globalTreeGeneration;
+      entry.updatedAt = Date.now();
+    } else if (
+      entry.tokenHash === null
+      && (entry.ownerRefreshState === 'pending' || entry.ownerRefreshState === 'denied')
+      && entry.supersededTokenHashes.has(usedHash)
+    ) {
+      entry.ownerRefreshState = 'pending';
+      entry.ownerRefreshReason = null;
+      entry.generation = ++globalTreeGeneration;
+      entry.updatedAt = Date.now();
+    }
   }
   for (const [windowSession, window] of windows.entries()) {
     if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
@@ -1881,32 +1924,34 @@ function evictOwnerAuthorityIfMatches(
   return entry?.generation ?? null;
 }
 
-function clearOwnerAuthorityIfMatches(
+function finalizeOwnerAuthorityRefreshIfMatches(
   rootSessionName: string,
-  usedAuthority: string,
-  usedHash: string,
   expectedEvictedGeneration: number | null,
+  usedAuthority: string,
+  outcomeState: 'confirmed_absent' | 'denied',
+  reason?: string,
 ): void {
   const entry = treeAuthorities.get(rootSessionName);
-  const canClearEntry = Boolean(
+  const canFinalize = Boolean(
     entry
     && entry.kind === 'owner'
     && !hasParticipantWindowInTree(rootSessionName)
-    && (
-      entry.tokenHash === usedHash
-      || (entry.tokenHash === null && entry.generation === expectedEvictedGeneration)
-    ),
+    && entry.tokenHash === null
+    && entry.generation === expectedEvictedGeneration,
   );
-  if (entry && canClearEntry) {
-    if (entry.tokenHash) {
-      recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
+  if (entry && canFinalize) {
+    if (outcomeState === 'confirmed_absent') {
+      delete entry.ownerRefreshState;
+      delete entry.ownerRefreshReason;
       entry.generation = ++globalTreeGeneration;
       entry.updatedAt = Date.now();
+    } else {
+      entry.ownerRefreshState = 'denied';
+      entry.ownerRefreshReason = reason ?? null;
+      entry.updatedAt = Date.now();
     }
-    entry.authority = null;
-    entry.tokenHash = null;
   }
-  if (!entry || canClearEntry) {
+  if (outcomeState === 'confirmed_absent' && (!entry || canFinalize)) {
     for (const [windowSession, window] of windows.entries()) {
       if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
       if (window.participants.size === 0 && window.ownerAuthority === usedAuthority) {
@@ -1914,6 +1959,21 @@ function clearOwnerAuthorityIfMatches(
       }
     }
   }
+}
+
+function isOwnedPendingOrDeniedResolution(
+  rootSessionName: string,
+  resolved: ReturnType<typeof resolveSessionEffectiveSharedMachineAuthority>,
+): boolean {
+  if (resolved.isParticipantScoped || resolved.actorKind !== SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER) {
+    return false;
+  }
+  const entry = treeAuthorities.get(rootSessionName);
+  return Boolean(
+    entry
+    && entry.kind === 'owner'
+    && (entry.ownerRefreshState === 'pending' || entry.ownerRefreshState === 'denied'),
+  );
 }
 
 function readParticipantTurnSummaryForSession(
@@ -1936,7 +1996,9 @@ function readParticipantTurnSummaryForSession(
     sessionRunning: overrideRunning ?? (record?.state === 'running'),
     runtime,
   });
-  if (!resolved.isParticipantScoped && !resolved.required) return null;
+  if (!resolved.isParticipantScoped && (!resolved.required || resolved.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER)) {
+    return null;
+  }
   return {
     actorUserId: resolved.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
     authority: resolved.authority,
@@ -1993,7 +2055,7 @@ export async function refreshOwnerTurnAuthorityForSession(
   });
   if (initial.required || initial.isParticipantScoped) {
     if (
-      !isNonHumanBypassCandidate(initial)
+      (!isOwnedPendingOrDeniedResolution(rootSessionName, initial) && !isNonHumanBypassCandidate(initial))
       || hasActiveSharedParticipantTurnInSessions(listSessions(), readTurnForSummary)
     ) {
       return { retry: false, reason: 'participant_turn_forbidden' };
@@ -2042,7 +2104,7 @@ export async function refreshOwnerTurnAuthorityForSession(
         };
       }
 
-      const evictedGeneration = evictOwnerAuthorityIfMatches(rootSessionName, normalizedUsed, usedHash);
+      const evictedGeneration = beginOwnerAuthorityRefreshIfMatches(rootSessionName, normalizedUsed, usedHash);
 
       let wsResult: { ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string };
       if (input.requestWsRefresh) {
@@ -2093,7 +2155,8 @@ export async function refreshOwnerTurnAuthorityForSession(
       }
 
       if (wsResult.ok && wsResult.mode === 'absent_owner') {
-        clearOwnerAuthorityIfMatches(rootSessionName, normalizedUsed, usedHash, evictedGeneration);
+        // Keep ownerRefreshState='pending' until the per-caller runtime/fence/CLI/participant
+        // checks confirm before committing 'confirmed_absent'.
         return { wsResult, disconnected: false, evictedGeneration, wsBoundAuthority: null };
       }
 
@@ -2111,6 +2174,17 @@ export async function refreshOwnerTurnAuthorityForSession(
           }
         }
         return { wsResult, disconnected: false, evictedGeneration, wsBoundAuthority: freshAuthority };
+      }
+
+      const failReason = wsResult.reason ?? 'ws_unavailable';
+      if (failReason !== 'ws_unavailable' && failReason !== 'ws_timeout') {
+        finalizeOwnerAuthorityRefreshIfMatches(
+          rootSessionName,
+          evictedGeneration,
+          normalizedUsed,
+          'denied',
+          failReason,
+        );
       }
       return { wsResult, disconnected: false, evictedGeneration, wsBoundAuthority: null };
     })().finally(() => {
@@ -2170,9 +2244,16 @@ export async function refreshOwnerTurnAuthorityForSession(
   const { wsResult } = outcome;
   if (postCheck.required || postCheck.isParticipantScoped) {
     if (
-      !isNonHumanBypassCandidate(postCheck)
+      (!isOwnedPendingOrDeniedResolution(rootSessionName, postCheck) && !isNonHumanBypassCandidate(postCheck))
       || hasActiveSharedParticipantTurnInSessions(listSessions(), firstLive.readSummary)
     ) {
+      finalizeOwnerAuthorityRefreshIfMatches(
+        rootSessionName,
+        outcome.evictedGeneration,
+        normalizedUsed,
+        'denied',
+        'participant_turn_forbidden',
+      );
       return { retry: false, reason: 'participant_turn_forbidden' };
     }
   }
@@ -2199,7 +2280,10 @@ export async function refreshOwnerTurnAuthorityForSession(
   }
 
   if (wsResult.ok && wsResult.mode === 'absent_owner') {
-    if (postCheck.required || postCheck.isParticipantScoped) {
+    if (
+      (postCheck.required || postCheck.isParticipantScoped)
+      && !isOwnedPendingOrDeniedResolution(rootSessionName, postCheck)
+    ) {
       const cliVerified = await verifyCliControlExternalTurnBypassable(
         () => firstLive.readSummary(input.sessionName),
         listSessions,
@@ -2207,6 +2291,13 @@ export async function refreshOwnerTurnAuthorityForSession(
         input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
       );
       if (!cliVerified) {
+        finalizeOwnerAuthorityRefreshIfMatches(
+          rootSessionName,
+          outcome.evictedGeneration,
+          normalizedUsed,
+          'denied',
+          'participant_turn_forbidden',
+        );
         return { retry: false, reason: 'participant_turn_forbidden' };
       }
       if (!waiterFence.isCurrent()) {
@@ -2220,9 +2311,22 @@ export async function refreshOwnerTurnAuthorityForSession(
         return { retry: false, reason: 'stale_runtime' };
       }
       if (hasActiveSharedParticipantTurnInSessions(listSessions(), afterCli.readSummary)) {
+        finalizeOwnerAuthorityRefreshIfMatches(
+          rootSessionName,
+          outcome.evictedGeneration,
+          normalizedUsed,
+          'denied',
+          'participant_turn_forbidden',
+        );
         return { retry: false, reason: 'participant_turn_forbidden' };
       }
     }
+    finalizeOwnerAuthorityRefreshIfMatches(
+      rootSessionName,
+      outcome.evictedGeneration,
+      normalizedUsed,
+      'confirmed_absent',
+    );
     return { retry: true, authority: null, source: 'ws_refresh' };
   }
 
@@ -2235,6 +2339,13 @@ export async function refreshOwnerTurnAuthorityForSession(
 
   const reason = wsResult.reason ?? 'ws_unavailable';
   if (reason !== 'ws_unavailable' && reason !== 'ws_timeout') {
+    finalizeOwnerAuthorityRefreshIfMatches(
+      rootSessionName,
+      outcome.evictedGeneration,
+      normalizedUsed,
+      'denied',
+      reason,
+    );
     return { retry: false, reason };
   }
 
@@ -2246,9 +2357,19 @@ export async function refreshOwnerTurnAuthorityForSession(
     input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
   );
   if (!offlinePgConfirmed) {
+    finalizeOwnerAuthorityRefreshIfMatches(
+      rootSessionName,
+      outcome.evictedGeneration,
+      normalizedUsed,
+      'denied',
+      reason,
+    );
     return { retry: false, reason };
   }
-  if (postCheck.required || postCheck.isParticipantScoped) {
+  if (
+    (postCheck.required || postCheck.isParticipantScoped)
+    && !isOwnedPendingOrDeniedResolution(rootSessionName, postCheck)
+  ) {
     const extVerified = await verifyCliControlExternalTurnBypassable(
       () => {
         const cur = readLive();
@@ -2262,6 +2383,13 @@ export async function refreshOwnerTurnAuthorityForSession(
       input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
     );
     if (!extVerified) {
+      finalizeOwnerAuthorityRefreshIfMatches(
+        rootSessionName,
+        outcome.evictedGeneration,
+        normalizedUsed,
+        'denied',
+        'participant_turn_forbidden',
+      );
       return { retry: false, reason: 'participant_turn_forbidden' };
     }
   }
@@ -2278,11 +2406,24 @@ export async function refreshOwnerTurnAuthorityForSession(
   if (
     hasActiveSharedParticipantTurnInSessions(listSessions(), afterFallback.readSummary)
     || ((afterFallback.postCheck.required || afterFallback.postCheck.isParticipantScoped)
+      && !isOwnedPendingOrDeniedResolution(rootSessionName, afterFallback.postCheck)
       && !isNonHumanBypassCandidate(afterFallback.postCheck))
   ) {
+    finalizeOwnerAuthorityRefreshIfMatches(
+      rootSessionName,
+      outcome.evictedGeneration,
+      normalizedUsed,
+      'denied',
+      'participant_turn_forbidden',
+    );
     return { retry: false, reason: 'participant_turn_forbidden' };
   }
-  clearOwnerAuthorityIfMatches(rootSessionName, normalizedUsed, usedHash, outcome.evictedGeneration);
+  finalizeOwnerAuthorityRefreshIfMatches(
+    rootSessionName,
+    outcome.evictedGeneration,
+    normalizedUsed,
+    'confirmed_absent',
+  );
   return { retry: true, authority: null, source: 'absent_fallback' };
 }
 

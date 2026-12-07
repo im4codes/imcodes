@@ -41,7 +41,9 @@ export function readSenderParticipantTurn(senderSessionName: string | null | und
     sessionRunning: record.state === 'running',
     runtime,
   });
-  if (!resolved.isParticipantScoped && !resolved.required) return null;
+  if (!resolved.isParticipantScoped && (!resolved.required || resolved.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER)) {
+    return null;
+  }
   return {
     actorUserId: resolved.actorUserId ?? AMBIGUOUS_PARTICIPANT_ACTOR,
     authority: resolved.authority,

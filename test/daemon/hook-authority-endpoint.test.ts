@@ -957,6 +957,51 @@ describe('hook endpoint authority against a real listener', () => {
         await closeHookServer(cliServer.server);
         rmSync(cliHome, { recursive: true, force: true });
       }
+
+      // Live /shared-machine-authority HTTP loader fails closed (403) while owner refresh is pending OR denied,
+      // and recovers to null (absent_owner) ONLY after explicit server confirmation
+      const pendingOwnerSession = {
+        name: ownerSession,
+        state: 'running',
+        sessionInstanceId: 'inst-own',
+        runtimeEpoch: 'ep-own',
+        projectName: 'hook-refresh',
+      };
+      getSessionMock.mockImplementation((name: string) => (name === ownerSession ? pendingOwnerSession : null));
+      listSessionsMock.mockReturnValue([pendingOwnerSession]);
+      clearProcessSharedMachineAuthoritiesForTests();
+      bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
+        data: 'run\r',
+        ownerMachineAuthority: 'trg_hook_pending_denied',
+      }, Date.now());
+      let wsControlMode: 'deny_shared' | 'confirm_absent' = 'deny_shared';
+      let releaseHookPendingWs!: () => void;
+      setActiveServerLink({
+        isConnected: () => true,
+        getConnectionGeneration: () => 4,
+        requestOwnerTurnAuthorityRefresh: async () => {
+          if (wsControlMode === 'deny_shared') {
+            await new Promise<void>((resolve) => { releaseHookPendingWs = resolve; });
+            return { ok: false, reason: 'shared_tree_turn_unverified' };
+          }
+          return { ok: true, mode: 'absent_owner' };
+        },
+      });
+      const loadOwnerHook = createSessionSharedMachineAuthorityLoader({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      const pendingHookRefresh = refreshOwner('trg_hook_pending_denied');
+      while (!releaseHookPendingWs) await new Promise((r) => setTimeout(r, 5));
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      releaseHookPendingWs();
+      await expect(pendingHookRefresh).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+
+      wsControlMode = 'confirm_absent';
+      await expect(refreshOwner('trg_hook_pending_denied')).resolves.toEqual({ retry: true, authority: null });
+      await expect(loadOwnerHook()).resolves.toBeNull();
     } finally {
       setActiveServerLink(null);
       clearProcessSharedMachineAuthoritiesForTests();
