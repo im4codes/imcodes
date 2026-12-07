@@ -87,6 +87,8 @@ describe('shared daemon/server/web wire protocol contracts', () => {
       CONTROLLED_NODE_LOCAL_DAEMONS: 'controlled_node.local_daemons',
       CONTROLLED_NODE_WORKER_REFRESH_STATUS: 'controlled_node.worker_refresh_status',
       TURN_AUTHORITY_REVOKE: 'turn_authority.revoke',
+      TURN_AUTHORITY_REFRESH: 'turn_authority.refresh',
+      TURN_AUTHORITY_REFRESH_ACK: 'turn_authority.refresh_ack',
       CLI_CONTROL_STATUS: 'cli_control.status',
     });
 
