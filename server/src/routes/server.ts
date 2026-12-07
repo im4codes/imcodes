@@ -1281,6 +1281,22 @@ serverRoutes.post('/:id/heartbeat', async (c) => {
   return c.json({ ok: true });
 });
 
+// GET /api/server/:id/health/daemon — authenticated via Bearer server token (FULL or CONTROLLED);
+// verifies server credential against DB, triggers cross-pod rebalance if not locally connected,
+// and reports local WS connection status.
+serverRoutes.get('/:id/health/daemon', async (c) => {
+  const serverId = c.req.param('id');
+  const authed = await authenticateDaemonServer(c, serverId, { allowControlledNode: true });
+  if (!authed.ok) return daemonAuthFailure(c, authed);
+  const bridge = WsBridge.find(serverId);
+  return c.json({
+    ok: true,
+    serverId,
+    daemonConnected: bridge?.isDaemonConnected() ?? false,
+    ts: Date.now(),
+  });
+});
+
 function resolveHttpDaemonCompatibleRuntimeConfig(
   config: ContextModelConfig,
   rawHeader?: string | null,

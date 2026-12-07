@@ -45,7 +45,10 @@ import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { USER_STATUS } from '../../shared/user-status.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { SERVER_HEALTH_PATH } from '../../shared/daemon-upgrade.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
+import { markEnterpriseDrainRequested, resetEnterpriseDrainForTests } from '../src/enterprise-host.js';
 import { environment as baseEnvironment, signingKey, token as daemonToken, key as apiKey, headers as daemonHeaders } from './helpers/daemon-token-env.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 
@@ -382,6 +385,7 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
   });
 
   afterEach(async () => {
+    resetEnterpriseDrainForTests();
     WsBridge.getAll().clear();
     await daemonPodRebalancer.stop();
     vi.useRealTimers();
@@ -1014,5 +1018,154 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     expect(dbA.row.last_offline_at).toBe(nowMs);
     expect(dbA.row.connected_providers).toEqual({});
     expect(notifySpy.mock.calls.some(([, sid, online]) => sid === serverId && online === false)).toBe(true);
+  });
+
+  it('serves /api/server/:id/health/daemon for full and controlled daemons, triggers rebalance when disconnected, and reports local WS status', async () => {
+    const { env, pgNotifies } = makeRouteEnv('srv-health-1');
+    await daemonPodRebalancer.start('postgres://pod-a.local/imcodes', env.DB);
+    const app = buildApp(env);
+
+    // 1. Unauthenticated request is rejected with 401.
+    const unauth = await app.request('/api/server/srv-health-1/health/daemon');
+    expect(unauth.status).toBe(401);
+
+    // 2. Authenticated FULL daemon when not locally connected -> 200 daemonConnected: false + pg_notify rebalance.
+    const disconnectedRes = await app.request('/api/server/srv-health-1/health/daemon', {
+      headers: daemonHeaders,
+    });
+    expect(disconnectedRes.status).toBe(200);
+    expect(await disconnectedRes.json()).toMatchObject({
+      ok: true,
+      serverId: 'srv-health-1',
+      daemonConnected: false,
+    });
+    await flushAsync();
+    expect(pgNotifies.some((n) => n.channel === DAEMON_REBALANCE_NOTIFY_CHANNEL && n.payload.serverId === 'srv-health-1')).toBe(true);
+
+    // 3. Controlled node credential is also permitted on /health/daemon.
+    const controlledEnv = baseEnvironment(NODE_ROLE.CONTROLLED);
+    const controlledRes = await buildApp(controlledEnv).request('/api/server/srv-1/health/daemon', {
+      headers: daemonHeaders,
+    });
+    expect(controlledRes.status).toBe(200);
+    expect(await controlledRes.json()).toMatchObject({
+      ok: true,
+      serverId: 'srv-1',
+      daemonConnected: false,
+    });
+
+    // 4. Connected local bridge -> 200 daemonConnected: true and does not emit extra rebalance notify.
+    pgNotifies.length = 0;
+    await connectAuthenticatedDaemon('srv-health-1', 'daemon-secret', makeBridgeAuthDb('daemon-secret'));
+    const connectedRes = await app.request('/api/server/srv-health-1/health/daemon', {
+      headers: daemonHeaders,
+    });
+    expect(connectedRes.status).toBe(200);
+    expect(await connectedRes.json()).toMatchObject({
+      ok: true,
+      serverId: 'srv-health-1',
+      daemonConnected: true,
+    });
+    await flushAsync();
+    expect(pgNotifies).toHaveLength(0);
+  });
+
+  it('requests cross-pod rebalance when WsBridge sends or fails fast while locally disconnected', async () => {
+    const serverId = 'srv-bridge-offline';
+    const { env, pgNotifies } = makeRouteEnv(serverId);
+    await daemonPodRebalancer.start('postgres://pod-a.local/imcodes', env.DB);
+    const rebalanceSpy = vi.spyOn(daemonPodRebalancer, 'requestDaemonRebalance');
+
+    // Attach DB to bridge via handleBrowserConnection while daemon is offline.
+    const bridge = WsBridge.get(serverId);
+    const browserWs = new MockWs();
+    bridge.handleBrowserConnection(browserWs as never, 'user-1', env.DB);
+
+    // 1. sendToDaemon while offline queues and triggers rebalance.
+    expect(bridge.sendToDaemon(JSON.stringify({ type: 'ping' }))).toBe(false);
+    expect(rebalanceSpy).toHaveBeenCalledWith(serverId, env.DB);
+    await flushAsync();
+    expect(pgNotifies.some((n) => n.channel === DAEMON_REBALANCE_NOTIFY_CHANNEL && n.payload.serverId === serverId)).toBe(true);
+
+    // 2. dispatchAutoBootstrapSubSessionStart while offline triggers rebalance.
+    rebalanceSpy.mockClear();
+    const outcome = bridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'sub-auto-1',
+      type: 'claude-code',
+    });
+    expect(outcome).toBe('queued');
+    expect(rebalanceSpy).toHaveBeenCalledWith(serverId, env.DB);
+
+    // 3. Browser session.send offline fail-fast triggers rebalance + sends daemon_offline ack.
+    rebalanceSpy.mockClear();
+    browserWs.emit('message', Buffer.from(JSON.stringify({
+      type: 'session.send',
+      session: 'deck_test_brain',
+      text: 'hello',
+      commandId: 'cmd-offline-1',
+    })));
+    await flushAsync();
+    expect(rebalanceSpy).toHaveBeenCalledWith(serverId, env.DB);
+    const sentMsgs = browserWs.sent.map((m) => JSON.parse(String(m)) as Record<string, unknown>);
+    expect(sentMsgs.some((m) => m.type === 'command.failed' && m.commandId === 'cmd-offline-1' && m.reason === 'daemon_offline')).toBe(true);
+  });
+
+  it('supports shallow and deep DB health checks on /health and drain + DB readiness checks on /readyz', async () => {
+    const prevVersion = process.env.APP_VERSION;
+    process.env.APP_VERSION = '9.9.9-test';
+    let dbFails = false;
+    const queryOne = vi.fn(async () => {
+      if (dbFails) throw new Error('db down');
+      return { ok: 1 };
+    });
+    const env = {
+      ...makeRouteEnv('srv-probes').env,
+      DB: {
+        ...makeRouteEnv('srv-probes').env.DB,
+        queryOne,
+      } as unknown as Database,
+    };
+    const app = buildApp(env);
+
+    try {
+      // Shallow /health preserves appVersion + Cache-Control: no-store without touching DB.
+      const shallow = await app.request(SERVER_HEALTH_PATH);
+      expect(shallow.status).toBe(200);
+      expect(shallow.headers.get('cache-control')).toBe('no-store');
+      expect(await shallow.json()).toMatchObject({ ok: true, appVersion: '9.9.9-test' });
+      expect(queryOne).not.toHaveBeenCalled();
+
+      // Deep /health?deep=1 and ?db=1 succeed when DB responds 200 and fail 503 with appVersion + no-store when DB throws.
+      const deepOk = await app.request(`${SERVER_HEALTH_PATH}?deep=1`);
+      expect(deepOk.status).toBe(200);
+      expect(deepOk.headers.get('cache-control')).toBe('no-store');
+      expect(await deepOk.json()).toMatchObject({ ok: true, appVersion: '9.9.9-test' });
+      expect(queryOne).toHaveBeenCalledWith('SELECT 1');
+
+      dbFails = true;
+      const deepFail = await app.request(`${SERVER_HEALTH_PATH}?db=1`);
+      expect(deepFail.status).toBe(503);
+      expect(deepFail.headers.get('cache-control')).toBe('no-store');
+      expect(await deepFail.json()).toMatchObject({ ok: false, appVersion: '9.9.9-test' });
+
+      // /readyz reports db_unavailable (503), draining (503), and ready (200).
+      const readyDbDown = await app.request('/readyz');
+      expect(readyDbDown.status).toBe(503);
+      expect(await readyDbDown.json()).toMatchObject({ ok: false, status: 'db_unavailable' });
+
+      dbFails = false;
+      const readyOk = await app.request('/readyz');
+      expect(readyOk.status).toBe(200);
+      expect(await readyOk.json()).toMatchObject({ ok: true, status: 'ready' });
+
+      markEnterpriseDrainRequested();
+      const readyDraining = await app.request('/readyz');
+      expect(readyDraining.status).toBe(503);
+      expect(await readyDraining.json()).toMatchObject({ ok: false, status: 'draining' });
+    } finally {
+      resetEnterpriseDrainForTests();
+      if (prevVersion === undefined) delete process.env.APP_VERSION;
+      else process.env.APP_VERSION = prevVersion;
+    }
   });
 });

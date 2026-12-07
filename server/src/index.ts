@@ -986,8 +986,20 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     );
   }
 
-  app.get(SERVER_HEALTH_PATH, (c) => {
+  app.get(SERVER_HEALTH_PATH, async (c) => {
     const appVersion = process.env.APP_VERSION?.trim();
+    const deep = c.req.query('deep') === '1' || c.req.query('db') === '1';
+    if (deep && typeof c.env?.DB?.queryOne === 'function') {
+      try {
+        await c.env.DB.queryOne('SELECT 1');
+      } catch {
+        return c.json<ServerHealthResponse>(
+          { ok: false, ts: Date.now(), ...(appVersion ? { appVersion } : {}) },
+          503,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+    }
     return c.json<ServerHealthResponse>(
       { ok: true, ts: Date.now(), ...(appVersion ? { appVersion } : {}) },
       200,
@@ -995,9 +1007,16 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     );
   });
 
-  app.get('/readyz', (c) => {
+  app.get('/readyz', async (c) => {
     if (isEnterpriseDrainRequested()) {
       return c.json({ ok: false, status: 'draining' }, 503);
+    }
+    if (typeof c.env?.DB?.queryOne === 'function') {
+      try {
+        await c.env.DB.queryOne('SELECT 1');
+      } catch {
+        return c.json({ ok: false, status: 'db_unavailable' }, 503);
+      }
     }
     return c.json({ ok: true, status: 'ready', ts: Date.now() });
   });

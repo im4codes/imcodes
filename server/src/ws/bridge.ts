@@ -60,7 +60,7 @@ import { performance } from 'node:perf_hooks';
 import { randomUUID, createHash } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { getPodIdentity } from '../util/pod-identity.js';
-import { DAEMON_REBALANCE_WS_CLOSE_CODE, DAEMON_REBALANCE_WS_CLOSE_REASON } from './daemon-pod-rebalance.js';
+import { DAEMON_REBALANCE_WS_CLOSE_CODE, DAEMON_REBALANCE_WS_CLOSE_REASON, daemonPodRebalancer } from './daemon-pod-rebalance.js';
 import type { Env } from '../env.js';
 import { MemoryRateLimiter } from './rate-limiter.js';
 import { SHARE_MESSAGE_LANE, SHARE_MESSAGE_LANE_MAX_PENDING, shareBrowserMessageLane, type ShareMessageLane } from './share-lanes.js';
@@ -13833,6 +13833,9 @@ export class WsBridge {
     }
 
     // Fully offline (no daemon WS, no grace window): fail fast.
+    if (this.db) {
+      daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
+    }
     this.emitInflightFailure({
       commandId,
       sessionName,
@@ -16154,6 +16157,9 @@ export class WsBridge {
         return false;
       }
     } else {
+      if (this.db) {
+        daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
+      }
       if (this.queue.length < MAX_QUEUE_SIZE) {
         this.queue.push({ message, queuedAt: Date.now() });
       }
@@ -16551,6 +16557,9 @@ export class WsBridge {
         logger.error({ serverId: this.serverId, err }, 'Failed to send auto-bootstrap subsession.start to daemon');
         return 'rejected';
       }
+    }
+    if (this.db) {
+      daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
     }
     if (this.hasQueuedAutoBootstrapStart(sub.id)) {
       return 'queued';
