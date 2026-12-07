@@ -60,7 +60,7 @@ export interface MigrationLintResult {
   enforcedFiles: number;
 }
 
-export const PUBLIC_HISTORICAL_FREEZE_NUMBER = 123;
+export const PUBLIC_HISTORICAL_FREEZE_NUMBER = 141;
 export const ENTERPRISE_HISTORICAL_FREEZE_NUMBER = 1;
 
 function wordAt(tokens: SqlToken[], idx: number): string | null {

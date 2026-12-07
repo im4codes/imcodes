@@ -61,10 +61,10 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     expect(res.checkedFiles).toBe(diskFiles.length);
     expect(res.enforcedFiles).toBe(expectedEnforced);
 
-    // Enforces new >= 124 files when added alongside historical files
-    const mixedDir = makeTempDir('imcodes-pub-124-');
-    writeFileSync(join(mixedDir, '123_legacy.sql'), 'CREATE INDEX idx_old ON users(id);');
-    writeFileSync(join(mixedDir, '124_new_bad.sql'), 'CREATE INDEX idx_new ON users(id);');
+    // Enforces new > PUBLIC_HISTORICAL_FREEZE_NUMBER files when added alongside historical files
+    const mixedDir = makeTempDir('imcodes-pub-freeze-');
+    writeFileSync(join(mixedDir, `${String(PUBLIC_HISTORICAL_FREEZE_NUMBER).padStart(3, '0')}_legacy.sql`), 'CREATE INDEX idx_old ON users(id);');
+    writeFileSync(join(mixedDir, `${String(PUBLIC_HISTORICAL_FREEZE_NUMBER + 1).padStart(3, '0')}_new_bad.sql`), 'CREATE INDEX idx_new ON users(id);');
     const mixedLint = await lintMigrationFiles([{ dir: mixedDir, kind: 'public' }]);
     expect(mixedLint.enforcedFiles).toBe(1);
     expect(mixedLint.violations.map((v) => v.rule)).toEqual(['require-concurrent-index']);
