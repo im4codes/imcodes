@@ -9,6 +9,7 @@ import type { MachineListItem } from '../../src/api/machines.js';
 
 const refetch = vi.fn(async (): Promise<MachineListItem[] | null> => null);
 let machines: MachineListItem[] = [];
+let machinesError: unknown | null = null;
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -23,8 +24,8 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
       filtered: machines,
       loaded: true,
       loading: false,
-      error: null,
-      stale: false,
+      error: machinesError,
+      stale: machinesError != null,
       refetch,
     }),
   };
@@ -39,6 +40,7 @@ import { resetRemoteDesktopWindowNoticeForTests } from '../../src/remote-desktop
 afterEach(() => {
   cleanup();
   machines = [];
+  machinesError = null;
   vi.clearAllMocks();
   localStorage.clear();
 });
@@ -662,5 +664,38 @@ describe('ControlledNodeQuickMenu search box', () => {
     fireEvent.input(searchInput, { target: { value: 'abc' } });
     expect(menu.querySelector('.controlled-node-quick-state')?.textContent).toBe('controlled_nodes.empty');
     expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('0');
+  });
+
+  it('shows no_matching_machines without error banner when cached machines exist but background refetch failed', async () => {
+    machines = [
+      node({ serverId: 's-1', nodeId: '8435862698', refName: 'cached-box', displayName: 'Cached Box' }),
+    ];
+    machinesError = new Error('network timeout');
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+
+    const menu = await screen.findByRole('menu');
+    const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
+    expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('1');
+    expect(menu.querySelector('.controlled-node-quick-state.is-error')).toBeNull();
+
+    // Non-matching search over stale cache must display no_matching_machines (no error banner)
+    fireEvent.input(searchInput, { target: { value: 'missing-host' } });
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('0'));
+    const stateEl = menu.querySelector('.controlled-node-quick-state');
+    expect(stateEl?.textContent).toBe('controlled_nodes.no_matching_machines');
+    expect(stateEl?.classList.contains('is-error')).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('still shows the error banner when error occurs with empty cache', async () => {
+    machines = [];
+    machinesError = new Error('offline');
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe('controlled_nodes.refresh_error');
+    expect(alert.classList.contains('is-error')).toBe(true);
   });
 });

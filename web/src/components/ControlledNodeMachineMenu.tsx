@@ -244,12 +244,11 @@ function MachineMenuBody({
       {error != null && machines.length === 0 && (
         <div class="controlled-node-quick-state is-error" role="alert">{errorText ?? t('controlled_nodes.refresh_error')}</div>
       )}
-      {loaded && visible.length === 0 && error == null && (
-        <div class="controlled-node-quick-state">
-          {trimmedSearch && groupFiltered.length > 0
-            ? t('controlled_nodes.no_matching_machines')
-            : (emptyText ?? t('controlled_nodes.empty'))}
-        </div>
+      {loaded && visible.length === 0 && Boolean(trimmedSearch && groupFiltered.length > 0) && (
+        <div class="controlled-node-quick-state">{t('controlled_nodes.no_matching_machines')}</div>
+      )}
+      {loaded && visible.length === 0 && error == null && !(trimmedSearch && groupFiltered.length > 0) && (
+        <div class="controlled-node-quick-state">{emptyText ?? t('controlled_nodes.empty')}</div>
       )}
       {visible.length > 0 && (
         <ul class="controlled-node-quick-list" role="none">
