@@ -3223,6 +3223,8 @@ export class WsBridge {
 
   /** Lightweight per-session hot cache for Watch first-paint text. */
   private recentTextBySession = new Map<string, WatchRecentTextRow[]>();
+  /** Latest completed (non-streaming) live main-session text for Live Activity detail. */
+  private liveActivityCompletedTextBySession = new Map<string, { eventId: string; text: string; ts: number }>();
   /** Content-bearing timeline events discarded because nobody was subscribed. */
   private timelineNoSubscriberDrops = 0;
   private lastTimelineNoSubscriberLogAt = 0;
@@ -6778,6 +6780,7 @@ export class WsBridge {
           ? advertisedRuntimeBackends
           : [...LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS];
         this.recentTextBySession.clear();
+        this.liveActivityCompletedTextBySession.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -7663,6 +7666,7 @@ export class WsBridge {
         }
         this.supportedSharedContextRuntimeBackends = null;
         this.recentTextBySession.clear();
+        this.liveActivityCompletedTextBySession.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -10107,9 +10111,7 @@ export class WsBridge {
     const mainSessions: BridgeLiveActivityServerSnapshot['mainSessions'] = [];
     for (const session of this.activeMainSessions.values()) {
       if (this.incognitoSessions.has(session.name)) continue;
-      const rows = this.recentTextBySession.get(session.name);
-      const latestText = rows?.[rows.length - 1]?.text ?? null;
-      const detail = cleanLiveActivityItemDetail(latestText);
+      const detail = this.liveActivityCompletedTextBySession.get(session.name)?.text;
       mainSessions.push({
         name: session.name,
         label: session.label ?? null,
@@ -11039,10 +11041,12 @@ export class WsBridge {
         const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(msg.session);
         if (msg.event === 'deleted' || msg.event === 'removed') {
           this.activeMainSessions.delete(msg.session);
+          this.liveActivityCompletedTextBySession.delete(msg.session);
         }
         if (msg.event === 'stopped') {
           this.incognitoSessions.delete(msg.session);
           this.recentTextBySession.delete(msg.session);
+          this.liveActivityCompletedTextBySession.delete(msg.session);
         }
         if (hadPendingQuestion) {
           this.maybeScheduleLiveActivityUpdate();
@@ -11091,7 +11095,10 @@ export class WsBridge {
         logger.warn({ serverId: this.serverId }, 'timeline event missing sessionId - discarded');
         return;
       }
-      if (isIncognitoSession(rawEvent.payload)) this.incognitoSessions.add(sessionId);
+      if (isIncognitoSession(rawEvent.payload)) {
+        this.incognitoSessions.add(sessionId);
+        this.liveActivityCompletedTextBySession.delete(sessionId);
+      }
       if (rawEvent.type !== 'session.state' || (rawEvent.payload as Record<string, unknown> | undefined)?.state !== 'error') {
         this.markIncognitoSubSessionStarted(sessionId);
       }
@@ -11148,22 +11155,13 @@ export class WsBridge {
             }
           }
         }
-        const prevRecentRows = this.recentTextBySession.get(sessionId);
-        const prevLatestText = prevRecentRows?.[prevRecentRows.length - 1]?.text;
         this.ingestRecentTextFromTimelineEvent(rawEvent);
-        const nextRecentRows = this.recentTextBySession.get(sessionId);
-        const nextLatestText = nextRecentRows?.[nextRecentRows.length - 1]?.text;
-        const rawPayload = rawEvent.payload as Record<string, unknown> | undefined;
+        const completedTextUpdated = !isPrivate && this.ingestLiveActivityCompletedTextFromTimelineEvent(rawEvent);
         const mainSession = this.activeMainSessions.get(sessionId);
         if (
-          !isPrivate
+          completedTextUpdated
           && mainSession
           && (isWorkingSessionState(mainSession.state) || mainSession.state === 'permission')
-          && rawPayload?.streaming !== true
-          && rawPayload?.automation !== true
-          && (typeof rawEvent.ts !== 'number' || Date.now() - rawEvent.ts <= 5 * 60 * 1000)
-          && nextLatestText
-          && nextLatestText !== prevLatestText
         ) {
           this.maybeScheduleLiveActivityUpdate();
         }
@@ -12084,6 +12082,38 @@ export class WsBridge {
       if (sessionName.startsWith('deck_sub_')) continue;
       if (!activeMainSessions.has(sessionName)) this.recentTextBySession.delete(sessionName);
     }
+    for (const sessionName of this.liveActivityCompletedTextBySession.keys()) {
+      if (!activeMainSessions.has(sessionName)) this.liveActivityCompletedTextBySession.delete(sessionName);
+    }
+  }
+
+  private ingestLiveActivityCompletedTextFromTimelineEvent(rawEvent: Record<string, unknown>): boolean {
+    const sessionId = rawEvent.sessionId;
+    const eventType = rawEvent.type;
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.startsWith(SUBSESSION_NAME_PREFIX)) return false;
+    if (eventType !== 'user.message' && eventType !== 'assistant.text') return false;
+    if (isIncognitoSession(rawEvent.payload) || this.incognitoSessions.has(sessionId)) return false;
+    const payload = rawEvent.payload as Record<string, unknown> | undefined;
+    if (payload?.streaming === true || payload?.automation === true) return false;
+    const rawTs = rawEvent.ts;
+    if (typeof rawTs !== 'number' || !Number.isFinite(rawTs)) return false;
+    if (Date.now() - rawTs > 5 * 60 * 1000) return false;
+    const detail = cleanLiveActivityItemDetail(payload?.text);
+    if (!detail) return false;
+    const rawEventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim()
+      ? rawEvent.eventId.trim()
+      : `${eventType}:${rawTs}`;
+    const prev = this.liveActivityCompletedTextBySession.get(sessionId);
+    if (prev) {
+      if (prev.eventId === rawEventId && prev.text === detail) return false;
+      if (rawTs < prev.ts) return false;
+    }
+    this.liveActivityCompletedTextBySession.set(sessionId, {
+      eventId: rawEventId,
+      text: detail,
+      ts: rawTs,
+    });
+    return true;
   }
 
   private ingestRecentTextFromTimelineEvent(rawEvent: Record<string, unknown>): void {

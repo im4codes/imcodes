@@ -1725,4 +1725,105 @@ describe('push device token registration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('honors explicit clear and per-kind token rotation/invalidation races during language resync without resurrecting stale tokens from ledger', async () => {
+    const initialUpdateTok = '1'.repeat(64);
+    const rotatedUpdateTok = '2'.repeat(64);
+    const ptsTok = '3'.repeat(128);
+    let tokenListener: ((payload: Record<string, unknown>) => void) | null = null;
+    let resolveDelayedGetter: ((val: Record<string, unknown> | null) => void) | null = null;
+    let useDelayedGetter = false;
+    let getterSnapshot: Record<string, unknown> | null = {
+      updateToken: initialUpdateTok,
+      pushToStartToken: ptsTok,
+      bundleId: 'com.im.codes',
+      locale: 'en-US',
+    };
+
+    localStorage.setItem('imcodes_lang', 'ja');
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(() => {
+            if (useDelayedGetter) {
+              return new Promise<Record<string, unknown> | null>((resolve) => {
+                resolveDelayedGetter = resolve;
+              });
+            }
+            return Promise.resolve(getterSnapshot);
+          }),
+          addListener: vi.fn(async (eventName: string, cb: (payload: Record<string, unknown>) => void) => {
+            if (eventName === 'liveActivityToken') tokenListener = cb;
+            return { remove: vi.fn(async () => undefined) };
+          }),
+        },
+      },
+    };
+
+    try {
+      const { initPushNotifications, resyncNativeProLiveActivityLocale, stopAndroidBackgroundPushOnLogout } = await import('../src/push-notifications.js');
+      await initPushNotifications('key-race', 'https://race.im.codes', 'user-race');
+
+      await vi.waitFor(() => {
+        expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'))).toHaveLength(2);
+      });
+
+      // 1. Delayed getter started on language change -> live listener rotates update token meanwhile -> stale getter updateToken is dropped!
+      fetchSpy.mockClear();
+      useDelayedGetter = true;
+      localStorage.setItem('imcodes_lang', 'ko');
+      const pendingResync = resyncNativeProLiveActivityLocale();
+      await vi.waitFor(() => expect(resolveDelayedGetter).not.toBeNull());
+
+      tokenListener?.({ updateToken: rotatedUpdateTok, bundleId: 'com.im.codes' });
+      await vi.waitFor(() => {
+        const reg = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+        expect(reg).toHaveLength(1);
+        expect(JSON.parse(String((reg[0]?.[1] as RequestInit).body))).toMatchObject({
+          token: rotatedUpdateTok,
+          tokenKind: 'update',
+          locale: 'ko',
+        });
+      });
+
+      // Resolve delayed getter with old initialUpdateTok: only ptsTok re-registers; initialUpdateTok is NOT resurrected!
+      resolveDelayedGetter!(getterSnapshot);
+      await pendingResync;
+      const regsAfterRace = fetchSpy.mock.calls
+        .filter(([url]) => String(url).includes('/api/push/live-activity/register'))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
+      expect(regsAfterRace.map((b) => b.token)).toEqual([rotatedUpdateTok, ptsTok]);
+      expect(regsAfterRace.every((b) => b.locale === 'ko')).toBe(true);
+
+      // 2. Explicit clear in native getter unregisters cleared kind and never resurrects from ledger; null getter is a safe no-op
+      fetchSpy.mockClear();
+      useDelayedGetter = false;
+      getterSnapshot = { updateToken: null, pushToStartToken: ptsTok, bundleId: 'com.im.codes' };
+      localStorage.setItem('imcodes_lang', 'es');
+      await resyncNativeProLiveActivityLocale();
+
+      const regsAfterClear = fetchSpy.mock.calls
+        .filter(([url]) => String(url).includes('/api/push/live-activity/register'))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
+      const unregsAfterClear = fetchSpy.mock.calls
+        .filter(([url]) => String(url).includes('/api/push/live-activity/unregister'))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
+      expect(regsAfterClear).toEqual([expect.objectContaining({ token: ptsTok, tokenKind: 'push_to_start', locale: 'es' })]);
+      expect(unregsAfterClear).toEqual([{ token: rotatedUpdateTok, tokenKind: 'update' }]);
+
+      fetchSpy.mockClear();
+      getterSnapshot = null;
+      await resyncNativeProLiveActivityLocale();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      await stopAndroidBackgroundPushOnLogout();
+    } finally {
+      localStorage.removeItem('imcodes_lang');
+      vi.unstubAllGlobals();
+    }
+  });
 });

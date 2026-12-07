@@ -2642,29 +2642,33 @@ describe('Live Activity remote push & registration', () => {
         },
       }));
 
-      // Streaming chunk must not trigger premature APNs push
+      // Streaming chunk (transport-relay stableEventId) must not trigger premature APNs push or leak into Live Activity detail
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
-          eventId: 'evt-stream-1',
+          eventId: 'transport:deck_det_brain:msg-1',
           sessionId: 'deck_det_brain',
           ts: Date.now(),
           seq: 2,
           epoch: 1,
           type: 'assistant.text',
-          payload: { text: 'Partial...', streaming: true },
+          payload: { text: '  Completed   API migration  \n  and tests  ', streaming: true },
         },
       }));
       await new Promise((r) => setTimeout(r, 40));
       expect(relayedPayloads.length).toBe(beforeMsgCount);
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBeUndefined();
+      // Watch hot cache still tracks streaming row unchanged
+      expect(bridge.getRecentText('deck_det_brain').at(-1)?.text).toBe('Completed API migration and tests');
 
-      // Final assistant.text updates snapshot detail and schedules background APNs update
+      // Finalized event with IDENTICAL stableEventId AND IDENTICAL text must still trigger one Live Activity update
+      const finalizedTs = Date.now();
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
-          eventId: 'evt-final-1',
+          eventId: 'transport:deck_det_brain:msg-1',
           sessionId: 'deck_det_brain',
-          ts: Date.now(),
+          ts: finalizedTs,
           seq: 3,
           epoch: 1,
           type: 'assistant.text',
@@ -2685,7 +2689,7 @@ describe('Live Activity remote push & registration', () => {
       ]);
 
       await vi.waitFor(() => {
-        expect(relayedPayloads.length).toBeGreaterThan(beforeMsgCount);
+        expect(relayedPayloads.length).toBe(beforeMsgCount + 1);
         const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
         expect(last.locale).toBe('zh-CN');
         expect(last.activeItems).toEqual([
@@ -2697,6 +2701,36 @@ describe('Live Activity remote push & registration', () => {
           }),
         ]);
       });
+
+      // Exact duplicate final event and stale historical replay (>5 min old) must not schedule extra refreshes or overwrite newer detail
+      const afterFinalCount = relayedPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'transport:deck_det_brain:msg-1',
+          sessionId: 'deck_det_brain',
+          ts: finalizedTs,
+          seq: 4,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: '  Completed   API migration  \n  and tests  ', streaming: false },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-historical-1',
+          sessionId: 'deck_det_brain',
+          ts: Date.now() - 10 * 60 * 1000,
+          seq: 5,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Old replayed message', streaming: false },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(relayedPayloads.length).toBe(afterFinalCount);
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Completed API migration and tests');
     } finally {
       fetchSpy.mockRestore();
       resetLiveActivityPushForTesting();

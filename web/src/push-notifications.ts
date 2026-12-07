@@ -116,12 +116,7 @@ let apnsFcmListenerHandles: Array<{ remove?: () => Promise<void> }> = [];
 const DEFAULT_LIVE_ACTIVITY_SYNC_TIMEOUT_MS = 5000;
 let liveActivitySyncTimeoutMs = DEFAULT_LIVE_ACTIVITY_SYNC_TIMEOUT_MS;
 let liveActivityTokenDispose: (() => void) | null = null;
-let activeLiveActivitySyncContext: {
-  apiKey: string;
-  serverUrl: string;
-  generation: number;
-  explicitUserId?: string | null;
-} | null = null;
+let activeLiveActivityLocaleResync: (() => Promise<void>) | null = null;
 let liveActivitySyncQueue: Promise<void> = Promise.resolve();
 const liveActivityInFlightControllers = new Set<AbortController>();
 let androidBgLifecycleQueue: Promise<void> = Promise.resolve();
@@ -502,7 +497,7 @@ export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
   nativePushGeneration += 1;
   androidBgAuthGeneration += 1;
   activeAndroidBgAuth = null;
-  activeLiveActivitySyncContext = null;
+  activeLiveActivityLocaleResync = null;
   pushSupported = false;
   await removeApnsFcmListeners();
   await clearNativePushReplyAuth();
@@ -552,7 +547,7 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
   nativePushGeneration = 0;
   apnsFcmListenerHandles = [];
   liveActivityTokenDispose = null;
-  activeLiveActivitySyncContext = null;
+  activeLiveActivityLocaleResync = null;
   liveActivitySyncTimeoutMs = DEFAULT_LIVE_ACTIVITY_SYNC_TIMEOUT_MS;
   liveActivitySyncQueue = Promise.resolve();
   for (const c of liveActivityInFlightControllers) {
@@ -1532,44 +1527,9 @@ async function syncNativeProLiveActivityTokenPayload(
 
 export async function resyncNativeProLiveActivityLocale(): Promise<void> {
   if (getPlatform() !== 'ios' || !hasNativeProPlugin()) return;
-  const ctx = activeLiveActivitySyncContext;
-  if (!ctx || ctx.generation !== nativePushGeneration) return;
-
-  const currentTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
-  if (ctx.generation !== nativePushGeneration) return;
-
-  const normalizedUrl = ctx.serverUrl.replace(/\/+$/, '');
-  const activeUserId = await resolveLiveActivityUserId(normalizedUrl, ctx.explicitUserId);
-  if (ctx.generation !== nativePushGeneration) return;
-
-  const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId).catch(() => []);
-  if (ctx.generation !== nativePushGeneration) return;
-
-  const updateFromTargets = existingTargets.find(
-    (t) => t.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE && isValidLiveActivityToken(t.token),
-  );
-  const ptsFromTargets = existingTargets.find(
-    (t) => t.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START && isValidLiveActivityToken(t.token),
-  );
-
-  const updateToken = currentTokens?.updateToken ?? updateFromTargets?.token;
-  const pushToStartToken = currentTokens?.pushToStartToken ?? ptsFromTargets?.token;
-  const bundleId = currentTokens?.bundleId ?? updateFromTargets?.bundleId ?? ptsFromTargets?.bundleId ?? undefined;
-  const locale = currentTokens?.locale;
-
-  if (!updateToken && !pushToStartToken) return;
-  await syncNativeProLiveActivityTokenPayload(
-    {
-      ...(updateToken ? { updateToken } : {}),
-      ...(pushToStartToken ? { pushToStartToken } : {}),
-      ...(bundleId ? { bundleId } : {}),
-      ...(locale ? { locale } : {}),
-    },
-    ctx.apiKey,
-    ctx.serverUrl,
-    ctx.generation,
-    ctx.explicitUserId,
-  );
+  const resync = activeLiveActivityLocaleResync;
+  if (!resync) return;
+  await resync();
 }
 
 async function initNativeProLiveActivityTokenSync(
@@ -1582,8 +1542,35 @@ async function initNativeProLiveActivityTokenSync(
   let observedSeq = 0;
   let latestUpdateSeq = 0;
   let latestPushToStartSeq = 0;
+  let latestGetterReqSeq = 0;
 
-  activeLiveActivitySyncContext = { apiKey, serverUrl, generation, explicitUserId };
+  const syncAuthoritativeGetterSnapshot = async (): Promise<void> => {
+    if (generation !== nativePushGeneration) return;
+    const reqSeq = ++latestGetterReqSeq;
+    const getterStartSeq = ++observedSeq;
+    const snapshotTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
+    if (generation !== nativePushGeneration || reqSeq !== latestGetterReqSeq || !snapshotTokens) return;
+
+    const filtered: NormalizedNativeProLiveActivityTokens = {
+      ...(latestUpdateSeq <= getterStartSeq && snapshotTokens.updateToken ? { updateToken: snapshotTokens.updateToken } : {}),
+      ...(latestUpdateSeq <= getterStartSeq && snapshotTokens.updateTokenCleared ? { updateTokenCleared: true } : {}),
+      ...(latestPushToStartSeq <= getterStartSeq && snapshotTokens.pushToStartToken ? { pushToStartToken: snapshotTokens.pushToStartToken } : {}),
+      ...(latestPushToStartSeq <= getterStartSeq && snapshotTokens.pushToStartTokenCleared ? { pushToStartTokenCleared: true } : {}),
+      ...(snapshotTokens.bundleId ? { bundleId: snapshotTokens.bundleId } : {}),
+      ...(snapshotTokens.locale ? { locale: snapshotTokens.locale } : {}),
+    };
+    if (
+      !filtered.updateToken
+      && !filtered.pushToStartToken
+      && !filtered.updateTokenCleared
+      && !filtered.pushToStartTokenCleared
+    ) {
+      return;
+    }
+    await syncNativeProLiveActivityTokenPayload(filtered, apiKey, serverUrl, generation, explicitUserId);
+  };
+
+  activeLiveActivityLocaleResync = syncAuthoritativeGetterSnapshot;
 
   const disposeTokenSub = subscribeNativeProLiveActivityToken((tokens) => {
     if (generation !== nativePushGeneration) return;
@@ -1595,7 +1582,7 @@ async function initNativeProLiveActivityTokenSync(
   const LANGUAGE_CHANGED_HANDLER_KEY = '__imcodesLiveActivityLanguageChangedHandler';
   const onLanguageChanged = () => {
     if (generation !== nativePushGeneration) return;
-    void resyncNativeProLiveActivityLocale();
+    void syncAuthoritativeGetterSnapshot();
   };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const prevHandler = (globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY];
@@ -1606,8 +1593,8 @@ async function initNativeProLiveActivityTokenSync(
     window.addEventListener('imcodes:languageChanged', onLanguageChanged);
   }
   const dispose = () => {
-    if (activeLiveActivitySyncContext?.generation === generation) {
-      activeLiveActivitySyncContext = null;
+    if (activeLiveActivityLocaleResync === syncAuthoritativeGetterSnapshot) {
+      activeLiveActivityLocaleResync = null;
     }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('imcodes:languageChanged', onLanguageChanged);
@@ -1622,27 +1609,7 @@ async function initNativeProLiveActivityTokenSync(
     return;
   }
   liveActivityTokenDispose = dispose;
-  const getterStartSeq = ++observedSeq;
-  const initialTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
-  if (generation !== nativePushGeneration || !initialTokens) return;
-
-  const filteredInitial: NormalizedNativeProLiveActivityTokens = {
-    ...(latestUpdateSeq <= getterStartSeq && initialTokens.updateToken ? { updateToken: initialTokens.updateToken } : {}),
-    ...(latestUpdateSeq <= getterStartSeq && initialTokens.updateTokenCleared ? { updateTokenCleared: true } : {}),
-    ...(latestPushToStartSeq <= getterStartSeq && initialTokens.pushToStartToken ? { pushToStartToken: initialTokens.pushToStartToken } : {}),
-    ...(latestPushToStartSeq <= getterStartSeq && initialTokens.pushToStartTokenCleared ? { pushToStartTokenCleared: true } : {}),
-    ...(initialTokens.bundleId ? { bundleId: initialTokens.bundleId } : {}),
-    ...(initialTokens.locale ? { locale: initialTokens.locale } : {}),
-  };
-  if (
-    !filteredInitial.updateToken
-    && !filteredInitial.pushToStartToken
-    && !filteredInitial.updateTokenCleared
-    && !filteredInitial.pushToStartTokenCleared
-  ) {
-    return;
-  }
-  await syncNativeProLiveActivityTokenPayload(filteredInitial, apiKey, serverUrl, generation, explicitUserId);
+  await syncAuthoritativeGetterSnapshot();
 }
 
 export function isPushSupported(): boolean {
