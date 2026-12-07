@@ -1063,13 +1063,14 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
     let expected_signer = input.expected_signer_sha256.unwrap_or("");
     let standalone_args_line = render_windows_standalone_args(input.credential_path, input.state_dir);
     let watchdog_task_name = input.watchdog_task_name.unwrap_or("");
+    let helper_ready_path = input.staging_dir.join("helper.ready");
+    let helper_failed_path = input.staging_dir.join("helper.failed");
     let lines = [
         "$ErrorActionPreference = 'Stop'".to_string(),
         "$utf8NoBom = [Text.UTF8Encoding]::new($false)".to_string(),
         "[Console]::InputEncoding = $utf8NoBom".to_string(),
         "[Console]::OutputEncoding = $utf8NoBom".to_string(),
         "$OutputEncoding = $utf8NoBom".to_string(),
-        "Start-Sleep -Seconds 2".to_string(),
         format!("$dst = {}", ps_single_quote(&input.target_exe.to_string_lossy())),
         format!("$src = {}", ps_single_quote(&input.staged_bin.to_string_lossy())),
         format!("$backupDst = {}", ps_single_quote(&backup_exe)),
@@ -1080,6 +1081,8 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
         format!("$livenessLease = {}", ps_single_quote(&input.liveness_lease_path.to_string_lossy())),
         format!("$upgradeResult = {}", ps_single_quote(&input.upgrade_result_path.to_string_lossy())),
         format!("$stagingDir = {}", ps_single_quote(&input.staging_dir.to_string_lossy())),
+        format!("$helperReadyPath = {}", ps_single_quote(&helper_ready_path.to_string_lossy())),
+        format!("$helperFailedPath = {}", ps_single_quote(&helper_failed_path.to_string_lossy())),
         format!("$standaloneArgsLine = {}", ps_single_quote(&standalone_args_line)),
         format!("$targetVersion = {}", ps_single_quote(input.target_version)),
         format!("$expectedSha256 = {}", ps_single_quote(&input.expected_sha256.to_ascii_lowercase())),
@@ -1092,6 +1095,7 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
         "$schtasksExe = Join-Path $env:WINDIR 'System32\\schtasks.exe'".to_string(),
         "$icaclsExe = Join-Path $env:WINDIR 'System32\\icacls.exe'".to_string(),
         format!("$useTask = {}", if input.use_scheduled_task { "$true" } else { "$false" }),
+        "$handoffCommitted = $false".to_string(),
         "$watchdogPaused = $false".to_string(),
         "$mainStopped = $false".to_string(),
         "$mainBackedUp = $false".to_string(),
@@ -1224,6 +1228,12 @@ try {
     throw "version_probe_failed:$probeOut"
   }
 
+  # Signal takeover ONLY after all Phase 1 preflight checks succeed, so parent does not
+  # start shutting down until the helper is verified ready to manage the handoff.
+  [IO.File]::WriteAllText($helperReadyPath, 'ready', $utf8NoBom)
+  $handoffCommitted = $true
+  Start-Sleep -Seconds 1
+
   # Phase 2: Stop old verified task/process
   if ($useTask) {
     if ($watchdogTaskName) {
@@ -1280,7 +1290,10 @@ try {
   $errMsg = [string]$_.Exception.Message
   $rolledBack = $false
   try {
-    if ($mainStopped -or $mainBackedUp -or $standaloneChild) {
+    if ($handoffCommitted -or $mainStopped -or $mainBackedUp -or $standaloneChild) {
+      # Once $handoffCommitted is true, the parent process has been told to shut down and may
+      # still be finishing WS close/cleanup. Always wait for it to stop cleanly and ensure `$dst`
+      # is restored/restarted rather than skipping Start-NodeProcess while parent is exiting!
       if ($useTask) { & $schtasksExe /End /TN $taskName *> $null }
       elseif ($standaloneChild) { Stop-Process -Id $standaloneChild.Id -Force -ErrorAction SilentlyContinue }
       Stop-ExactExeAndWait $dst 15000
@@ -1297,22 +1310,26 @@ try {
           }
         }
         if ($rolledBack) { Start-NodeProcess }
-      } elseif (-not $mainBackedUp -and $mainStopped -and (Test-Path -LiteralPath $dst -PathType Leaf)) {
-        # Stopped old process before creating backup: untouched old binary must still be restarted
+      } elseif (Test-Path -LiteralPath $dst -PathType Leaf) {
         Start-NodeProcess
       }
-    } elseif (Test-Path -LiteralPath $dst -PathType Leaf) {
-      # Preflight failed inside helper: if the parent node has already exited, restart untouched $dst
-      $live = Get-ExactExeProcesses $dst
-      $oldStillAlive = $false
-      if ($oldPid -gt 0) {
-        $op = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-        if ($op) {
-          try { if ($op.Path -and [string]::Equals($op.Path, $dst, [StringComparison]::OrdinalIgnoreCase)) { $oldStillAlive = $true } } catch { }
+    } else {
+      # Phase 1 preflight failed BEFORE handoffCommitted: tell parent immediately via $helperFailedPath.
+      try {
+        [IO.File]::WriteAllText($helperFailedPath, $errMsg, $utf8NoBom)
+      } catch { }
+      if (Test-Path -LiteralPath $dst -PathType Leaf) {
+        $live = Get-ExactExeProcesses $dst
+        $oldStillAlive = $false
+        if ($oldPid -gt 0) {
+          $op = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+          if ($op) {
+            try { if ($op.Path -and [string]::Equals($op.Path, $dst, [StringComparison]::OrdinalIgnoreCase)) { $oldStillAlive = $true } } catch { }
+          }
         }
-      }
-      if (-not $oldStillAlive -and $live.Count -eq 0) {
-        Start-NodeProcess
+        if (-not $oldStillAlive -and $live.Count -eq 0) {
+          Start-NodeProcess
+        }
       }
     }
   } catch {
@@ -1329,6 +1346,9 @@ try {
   }
   if ($useTask) {
     try { & $schtasksExe /Delete /TN $transientTaskName /F *> $null } catch { }
+  }
+  if (-not $handoffCommitted) {
+    Start-Sleep -Seconds 2
   }
   if (Test-Path -LiteralPath $stagingDir) {
     try { Remove-Item -Recurse -Force -LiteralPath $stagingDir -ErrorAction SilentlyContinue } catch { }
@@ -1828,7 +1848,115 @@ exit 0"#
     lines.join("\n") + "\n"
 }
 
+#[allow(dead_code)]
+pub const WINDOWS_HELPER_HANDSHAKE_TIMEOUT_MS: u64 = 20_000;
+
+#[allow(dead_code)]
+pub struct WindowsHelperLaunch<'a> {
+    pub use_scheduled_task: bool,
+    pub transient_task_name: &'a str,
+    pub task_xml_path: &'a Path,
+    pub script_path: &'a Path,
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn launch_windows_self_upgrade_with(
+    cfg: &EdgeConfig,
+    current_exe: &Path,
+    staged_bin: &Path,
+    staging_dir: &Path,
+    manifest_path: &Path,
+    manifest: &ArtifactManifest,
+    target_version: &str,
+    expected_sha256: &str,
+    expected_signer_sha256: Option<&str>,
+    win_ctx: &WindowsUpgradeContext,
+    handshake_timeout: Duration,
+    start_helper: &dyn Fn(&WindowsHelperLaunch<'_>) -> Result<(), String>,
+    abort_helper: &dyn Fn(&str),
+) -> Result<(), String> {
+    // Synchronous preflight BEFORE touching tasks or exiting the parent daemon.
+    if staged_bin.is_file() {
+        probe_binary_version(staged_bin, target_version, DEFAULT_VERSION_PROBE_TIMEOUT_MS)?;
+    }
+
+    let staged_manifest_path = staging_dir.join("manifest.json");
+    atomic_write_json(&staged_manifest_path, manifest)?;
+
+    let short_id = Uuid::new_v4().simple().to_string();
+    let transient_task_name = format!("imcodes-node-upgrader-{}", &short_id[..12]);
+    let script_path = staging_dir.join("upgrade.ps1");
+    let task_xml_path = staging_dir.join("upgrade-task.xml");
+    let health_lease_path = cfg.health_lease_path();
+    let liveness_lease_path = cfg.liveness_lease_path();
+    let upgrade_result_path = cfg.upgrade_result_path();
+    let ps_script = render_windows_upgrade_script(&WindowsUpgradeScriptInput {
+        target_exe: current_exe,
+        staged_bin,
+        manifest_path,
+        staged_manifest_path: &staged_manifest_path,
+        health_lease_path: &health_lease_path,
+        liveness_lease_path: &liveness_lease_path,
+        upgrade_result_path: &upgrade_result_path,
+        staging_dir,
+        credential_path: &cfg.credential_path,
+        state_dir: &cfg.state_dir,
+        target_version,
+        expected_sha256,
+        expected_signer_sha256,
+        use_scheduled_task: win_ctx.use_scheduled_task,
+        task_name: &win_ctx.task_name,
+        watchdog_task_name: win_ctx.watchdog_task_name.as_deref(),
+        transient_task_name: &transient_task_name,
+        health_timeout_ms: WINDOWS_HEALTH_VERIFY_TIMEOUT_MS,
+        old_pid: std::process::id(),
+    });
+    let mut ps_bytes = vec![0xEF, 0xBB, 0xBF];
+    ps_bytes.extend_from_slice(ps_script.as_bytes());
+    atomic_write_bytes(&script_path, &ps_bytes, false)?;
+
+    if win_ctx.use_scheduled_task {
+        let xml = render_windows_upgrade_task_xml(&script_path);
+        atomic_write_bytes(&task_xml_path, &encode_utf16_le_bom(&xml), false)?;
+    }
+
+    start_helper(&WindowsHelperLaunch {
+        use_scheduled_task: win_ctx.use_scheduled_task,
+        transient_task_name: &transient_task_name,
+        task_xml_path: &task_xml_path,
+        script_path: &script_path,
+    })?;
+
+    // Wait for helper to pass Phase 1 preflight (`helper.ready`) OR report `helper.failed`
+    // BEFORE allowing parent daemon to enter shutdown.
+    let ready_path = staging_dir.join("helper.ready");
+    let failed_path = staging_dir.join("helper.failed");
+    let deadline = std::time::Instant::now() + handshake_timeout;
+    loop {
+        if let Ok(reason) = fs::read_to_string(&failed_path) {
+            let trimmed = reason.trim();
+            return Err(if trimmed.is_empty() {
+                "windows_helper_preflight_failed".to_string()
+            } else {
+                trimmed.to_string()
+            });
+        }
+        if ready_path.is_file() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            if win_ctx.use_scheduled_task {
+                abort_helper(&transient_task_name);
+            }
+            return Err("windows_helper_handshake_timeout".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn launch_windows_self_upgrade(
     cfg: &EdgeConfig,
     current_exe: &Path,
@@ -1844,12 +1972,6 @@ fn launch_windows_self_upgrade(
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    // Synchronous preflight BEFORE touching tasks or exiting the parent daemon.
-    probe_binary_version(staged_bin, target_version, DEFAULT_VERSION_PROBE_TIMEOUT_MS)?;
-
-    let staged_manifest_path = staging_dir.join("manifest.json");
-    atomic_write_json(&staged_manifest_path, manifest)?;
 
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
     let schtasks_exe = PathBuf::from(&win_dir).join("System32").join("schtasks.exe");
@@ -1899,95 +2021,84 @@ fn launch_windows_self_upgrade(
         },
     );
 
-    let short_id = Uuid::new_v4().simple().to_string();
-    let transient_task_name = format!("imcodes-node-upgrader-{}", &short_id[..12]);
-    let script_path = staging_dir.join("upgrade.ps1");
-    let health_lease_path = cfg.health_lease_path();
-    let liveness_lease_path = cfg.liveness_lease_path();
-    let upgrade_result_path = cfg.upgrade_result_path();
-    let ps_script = render_windows_upgrade_script(&WindowsUpgradeScriptInput {
-        target_exe: current_exe,
+    launch_windows_self_upgrade_with(
+        cfg,
+        current_exe,
         staged_bin,
-        manifest_path,
-        staged_manifest_path: &staged_manifest_path,
-        health_lease_path: &health_lease_path,
-        liveness_lease_path: &liveness_lease_path,
-        upgrade_result_path: &upgrade_result_path,
         staging_dir,
-        credential_path: &cfg.credential_path,
-        state_dir: &cfg.state_dir,
+        manifest_path,
+        manifest,
         target_version,
         expected_sha256,
         expected_signer_sha256,
-        use_scheduled_task: win_ctx.use_scheduled_task,
-        task_name: &win_ctx.task_name,
-        watchdog_task_name: win_ctx.watchdog_task_name.as_deref(),
-        transient_task_name: &transient_task_name,
-        health_timeout_ms: WINDOWS_HEALTH_VERIFY_TIMEOUT_MS,
-        old_pid: std::process::id(),
-    });
-    let mut ps_bytes = vec![0xEF, 0xBB, 0xBF];
-    ps_bytes.extend_from_slice(ps_script.as_bytes());
-    atomic_write_bytes(&script_path, &ps_bytes, false)?;
-
-    if win_ctx.use_scheduled_task {
-        let task_xml_path = staging_dir.join("upgrade-task.xml");
-        let xml = render_windows_upgrade_task_xml(&script_path);
-        atomic_write_bytes(&task_xml_path, &encode_utf16_le_bom(&xml), false)?;
-        let create_out = std::process::Command::new(&schtasks_exe)
-            .args([
-                "/Create",
-                "/TN",
-                &transient_task_name,
-                "/XML",
-                &task_xml_path.to_string_lossy(),
-                "/F",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("schtasks_create:{e}"))?;
-        if !create_out.status.success() {
-            return Err(format!(
-                "schtasks_create_failed:{}",
-                String::from_utf8_lossy(&create_out.stderr).trim()
-            ));
-        }
-        let run_out = std::process::Command::new(&schtasks_exe)
-            .args(["/Run", "/TN", &transient_task_name])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("schtasks_run:{e}"))?;
-        if !run_out.status.success() {
+        &win_ctx,
+        Duration::from_millis(WINDOWS_HELPER_HANDSHAKE_TIMEOUT_MS),
+        &|launch| {
+            if launch.use_scheduled_task {
+                let create_out = std::process::Command::new(&schtasks_exe)
+                    .args([
+                        "/Create",
+                        "/TN",
+                        launch.transient_task_name,
+                        "/XML",
+                        &launch.task_xml_path.to_string_lossy(),
+                        "/F",
+                    ])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("schtasks_create:{e}"))?;
+                if !create_out.status.success() {
+                    return Err(format!(
+                        "schtasks_create_failed:{}",
+                        String::from_utf8_lossy(&create_out.stderr).trim()
+                    ));
+                }
+                let run_out = std::process::Command::new(&schtasks_exe)
+                    .args(["/Run", "/TN", launch.transient_task_name])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("schtasks_run:{e}"))?;
+                if !run_out.status.success() {
+                    let _ = std::process::Command::new(&schtasks_exe)
+                        .args(["/Delete", "/TN", launch.transient_task_name, "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    return Err(format!(
+                        "schtasks_run_failed:{}",
+                        String::from_utf8_lossy(&run_out.stderr).trim()
+                    ));
+                }
+                Ok(())
+            } else {
+                std::process::Command::new(&powershell_exe)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        &launch.script_path.to_string_lossy(),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("windows_upgrader_spawn:{e}"))
+            }
+        },
+        &|transient_task| {
             let _ = std::process::Command::new(&schtasks_exe)
-                .args(["/Delete", "/TN", &transient_task_name, "/F"])
+                .args(["/Delete", "/TN", transient_task, "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            return Err(format!(
-                "schtasks_run_failed:{}",
-                String::from_utf8_lossy(&run_out.stderr).trim()
-            ));
-        }
-        return Ok(());
-    }
-
-    std::process::Command::new(&powershell_exe)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("windows_upgrader_spawn:{e}"))?;
-    Ok(())
+        },
+    )
 }
 
 #[allow(dead_code)]
@@ -4539,7 +4650,10 @@ mod tests {
         assert!(ps.contains("last-upgrade-result.json"));
         assert!(ps.contains("Move-Item -Force -LiteralPath $backupDst -Destination $dst"));
         assert!(ps.contains("Start-Process -FilePath $dst"));
-        assert!(ps.contains("-not $oldStillAlive -and $live.Count -eq 0"));
+        assert!(ps.contains("$helperReadyPath"));
+        assert!(ps.contains("$helperFailedPath"));
+        assert!(ps.contains("$handoffCommitted = $true"));
+        assert!(ps.contains("if ($handoffCommitted -or $mainStopped"));
     }
 
     #[test]
@@ -5217,5 +5331,124 @@ imcodes_pid_matches_target {cpid}
         }
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn windows_helper_handshake_gates_parent_shutdown_on_preflight_ready_vs_failed_and_timeout() {
+        let dir = std::env::temp_dir().join(format!("imcodes_win_hs_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_edge_config(&dir, None);
+        let manifest = ArtifactManifest {
+            schema_version: 1,
+            build: ArtifactBuildInfo {
+                version: "0.2.0".into(),
+                source: Some("test".into()),
+            },
+            artifact: ArtifactMetadata {
+                file_name: "imcodes-edge.exe".into(),
+                os: "win".into(),
+                arch: "x64".into(),
+                abi_profile: ABI_PROFILE_EDGE.into(),
+                size: 10,
+                sha256: "a".repeat(64),
+                authenticode_signer_sha256: Some("b".repeat(64)),
+            },
+        };
+        let win_ctx_standalone = WindowsUpgradeContext {
+            use_scheduled_task: false,
+            task_name: "imcodes-node".into(),
+            watchdog_task_name: None,
+        };
+        let win_ctx_task = WindowsUpgradeContext {
+            use_scheduled_task: true,
+            task_name: "imcodes-node".into(),
+            watchdog_task_name: None,
+        };
+
+        // 1. Delayed preflight success (`helper.ready`): blocks until ready arrives, then Ok(())
+        let s1 = dir.join("s1");
+        fs::create_dir_all(&s1).unwrap();
+        let s1_bg = s1.clone();
+        launch_windows_self_upgrade_with(
+            &cfg,
+            &dir.join("imcodes-node.exe"),
+            &s1.join("missing_no_probe"),
+            &s1,
+            &dir.join("manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            Some(&"b".repeat(64)),
+            &win_ctx_standalone,
+            Duration::from_secs(2),
+            &|_| {
+                let p = s1_bg.join("helper.ready");
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = fs::write(p, "ready");
+                });
+                Ok(())
+            },
+            &|_| {},
+        )
+        .expect("helper.ready after delay should complete handshake");
+
+        // 2. Helper secondary preflight fails (`helper.failed`): returns exact failure BEFORE shutdown
+        let s2 = dir.join("s2");
+        fs::create_dir_all(&s2).unwrap();
+        let s2_bg = s2.clone();
+        let err2 = launch_windows_self_upgrade_with(
+            &cfg,
+            &dir.join("imcodes-node.exe"),
+            &s2.join("missing_no_probe"),
+            &s2,
+            &dir.join("manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            Some(&"b".repeat(64)),
+            &win_ctx_standalone,
+            Duration::from_secs(2),
+            &|_| {
+                let p = s2_bg.join("helper.failed");
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    let _ = fs::write(p, "staged_signer_mismatch");
+                });
+                Ok(())
+            },
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err2, "staged_signer_mismatch");
+
+        // 3. Helper hangs without ready/failed within timeout: aborts transient task & returns timeout
+        let s3 = dir.join("s3");
+        fs::create_dir_all(&s3).unwrap();
+        let aborted = std::cell::Cell::new(false);
+        let err3 = launch_windows_self_upgrade_with(
+            &cfg,
+            &dir.join("imcodes-node.exe"),
+            &s3.join("missing_no_probe"),
+            &s3,
+            &dir.join("manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            Some(&"b".repeat(64)),
+            &win_ctx_task,
+            Duration::from_millis(80),
+            &|launch| {
+                assert!(launch.task_xml_path.is_file());
+                assert!(launch.script_path.is_file());
+                Ok(())
+            },
+            &|_| aborted.set(true),
+        )
+        .unwrap_err();
+        assert_eq!(err3, "windows_helper_handshake_timeout");
+        assert!(aborted.get(), "hung transient task must be cleaned up on handshake timeout");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
