@@ -333,5 +333,24 @@ describe('mergeRestSessionEntry', () => {
     expect(readCachedServerSessions('srv-200', storage).map((s) => s.name)).toEqual(['deck_fallback_brain']);
     clearCachedServerSessions(storage);
     expect(readCachedServerSessions('srv-200', storage)).toEqual([]);
+
+    // Repeated updates for A and B under persistent partial-fit / quota limits keep BOTH A and B in memory,
+    // and critical small nav writes must never wipe the directory cache.
+    storage.clear();
+    const bucketA = JSON.stringify({
+      'srv-A': { updatedAt: 1, sessions: [{ name: 'deck_a_brain', project: 'a', role: 'brain', agentType: 'codex-sdk' }] },
+    });
+    const bucketB = JSON.stringify({
+      'srv-B': { updatedAt: 2, sessions: [{ name: 'deck_b_brain', project: 'b', role: 'brain', agentType: 'codex-sdk' }] },
+    });
+    storage.maxTotalLength = Math.max(bucketA.length, bucketB.length) + 40;
+    writeCachedServerSessions('srv-A', [makeSession({ name: 'deck_a_brain', project: 'a' })], storage);
+    writeCachedServerSessions('srv-B', [makeSession({ name: 'deck_b_brain', project: 'b' })], storage);
+
+    expect(readCachedServerSessions('srv-A', storage).map((s) => s.name)).toEqual(['deck_a_brain']);
+    expect(readCachedServerSessions('srv-B', storage).map((s) => s.name)).toEqual(['deck_b_brain']);
+    clearCachedServerSessions(storage);
+    expect(readCachedServerSessions('srv-A', storage)).toEqual([]);
+    expect(readCachedServerSessions('srv-B', storage)).toEqual([]);
   });
 });

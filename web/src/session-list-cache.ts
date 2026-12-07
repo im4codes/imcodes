@@ -1,7 +1,7 @@
 import { sanitizeProviderQuotaMeta, type ProviderQuotaMeta } from '@shared/provider-quota.js';
 import type { SessionInfo } from './types.js';
 import { isNavigableMainSession } from './session-list-merge.js';
-import { writeCriticalStorageItem } from './local-storage-quota.js';
+import { writeCriticalStorageItemDetailed } from './local-storage-quota.js';
 
 export const SESSION_LIST_CACHE_STORAGE_KEY = 'imcodes_session_list_cache_v1';
 export const MAX_CACHED_SERVERS = 16;
@@ -112,14 +112,11 @@ function writeCacheStore(
   try {
     const entries = Object.entries(payload);
     if (entries.length === 0) {
+      pendingCacheFallbackByStorage.delete(storage);
       try {
         storage.removeItem(SESSION_LIST_CACHE_STORAGE_KEY);
-        pendingCacheFallbackByStorage.delete(storage);
       } catch {
-        pendingCacheFallbackByStorage.set(storage, {
-          payload: {},
-          storageLengthWhenStored: safeCacheStorageLength(storage),
-        });
+        // Best-effort clear; never resurrect cleared entries.
       }
       return;
     }
@@ -127,36 +124,52 @@ function writeCacheStore(
     if (entries.length > MAX_CACHED_SERVERS) {
       entries.length = MAX_CACHED_SERVERS;
     }
-    // Try writing bounded multi-server payload via critical reclaim; if even after
-    // reclaiming caches/snapshots localStorage cannot fit all servers, trim the
-    // oldest server buckets down toward the preferred server before falling back.
-    while (entries.length > 0) {
-      const bounded: SessionListCachePayload = Object.fromEntries(entries);
-      const serialized = JSON.stringify(bounded);
-      if (writeCriticalStorageItem(
+    const fullBounded: SessionListCachePayload = Object.fromEntries(entries);
+    try {
+      storage.getItem(SESSION_LIST_CACHE_STORAGE_KEY);
+    } catch {
+      return;
+    }
+    const diskEntries = [...entries];
+    while (diskEntries.length > 0) {
+      const serialized = JSON.stringify(Object.fromEntries(diskEntries));
+      const status = writeCriticalStorageItemDetailed(
         storage,
         SESSION_LIST_CACHE_STORAGE_KEY,
         serialized,
-        { preferredServerId, allowEvictSessionListCache: false },
-      )) {
-        pendingCacheFallbackByStorage.delete(storage);
+        preferredServerId ? { preferredServerId } : undefined,
+      );
+      if (status === 'error') {
         return;
       }
-      if (entries.length === 1) {
+      if (status === 'ok') {
+        if (diskEntries.length === entries.length) {
+          pendingCacheFallbackByStorage.delete(storage);
+        } else {
+          // Only a trimmed subset fit on disk; retain the full MRU logical
+          // multi-server directory in memory so switching back keeps A & B.
+          pendingCacheFallbackByStorage.set(storage, {
+            payload: fullBounded,
+            storageLengthWhenStored: safeCacheStorageLength(storage),
+          });
+        }
+        return;
+      }
+      if (diskEntries.length === 1) {
         pendingCacheFallbackByStorage.set(storage, {
-          payload: bounded,
+          payload: fullBounded,
           storageLengthWhenStored: safeCacheStorageLength(storage),
         });
         return;
       }
-      let dropIndex = entries.length - 1;
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        if (entries[i]![0] !== preferredServerId) {
+      let dropIndex = diskEntries.length - 1;
+      for (let i = diskEntries.length - 1; i >= 0; i -= 1) {
+        if (diskEntries[i]![0] !== preferredServerId) {
           dropIndex = i;
           break;
         }
       }
-      entries.splice(dropIndex, 1);
+      diskEntries.splice(dropIndex, 1);
     }
   } catch {
     // Storage quota exceeded or unavailable — degrade gracefully without throwing.

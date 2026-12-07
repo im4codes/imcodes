@@ -1609,10 +1609,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
-    localStorage.removeItem('rcc_auth');
-    localStorage.removeItem('rcc_server');
-    localStorage.removeItem('rcc_server_name');
-    localStorage.removeItem('rcc_session');
+    safeLocalStorageRemoveItem('rcc_auth');
+    safeLocalStorageRemoveItem('rcc_server');
+    safeLocalStorageRemoveItem('rcc_server_name');
+    safeLocalStorageRemoveItem('rcc_session');
     clearSharedTabRestoreMarker();
     clearMessagePinsCache();
     clearMessagePinNavigation();
@@ -11040,17 +11040,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setDaemonOnline(false);
     setLatencyMs(null);
     setDaemonStats(null);
-    localStorage.removeItem('rcc_auth');
-    localStorage.removeItem('rcc_server');
-    localStorage.removeItem('rcc_server_name');
-    localStorage.removeItem('rcc_session');
     clearServerTabState();
-    localStorage.removeItem('rcc_tab_pinned');
-    localStorage.removeItem('rcc_tab_order');
-    localStorage.removeItem('rcc_push_target');
-    localStorage.removeItem('rcc_push_quote');
-    localStorage.removeItem('rcc_login_username');
-    localStorage.removeItem('rcc_login_password');
+    safeLocalStorageRemoveItem('rcc_auth');
+    safeLocalStorageRemoveItem('rcc_server');
+    safeLocalStorageRemoveItem('rcc_server_name');
+    safeLocalStorageRemoveItem('rcc_session');
+    safeLocalStorageRemoveItem('rcc_tab_pinned');
+    safeLocalStorageRemoveItem('rcc_tab_order');
+    safeLocalStorageRemoveItem('rcc_push_target');
+    safeLocalStorageRemoveItem('rcc_push_quote');
+    safeLocalStorageRemoveItem('rcc_login_username');
+    safeLocalStorageRemoveItem('rcc_login_password');
     try {
       for (const k of Object.keys(localStorage)) {
         if (

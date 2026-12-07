@@ -151,33 +151,36 @@ export function pruneOverflowTimelineSnapshots(
   }
 }
 
+export type CriticalStorageWriteStatus = 'ok' | 'quota' | 'error';
+
 /**
  * Persist critical small navigation/routing keys (`rcc_session_*`, `rcc_server`,
  * `imcodes_session_list_cache_v1`) even when `localStorage` has been saturated
  * by per-session `rcc_timeline_snapshot:*` caches (which remain backed in IDB).
  * Preserves the stricter non-eviction contract of `safeLocalStorageSetItem` for
- * general keys.
+ * general keys, and distinguishes `'quota'` from `'error'` (`SecurityError`, etc.)
+ * so callers never build an in-memory fallback on non-quota failures.
  */
-export function writeCriticalStorageItem(
+export function writeCriticalStorageItemDetailed(
   storage: Storage,
   key: string,
   value: string,
-  options?: { preferredServerId?: string; allowEvictSessionListCache?: boolean },
-): boolean {
+  options?: { preferredServerId?: string },
+): CriticalStorageWriteStatus {
   try {
     storage.setItem(key, value);
-    return true;
+    return 'ok';
   } catch (error) {
-    if (!isQuotaExceededError(error)) return false;
+    if (!isQuotaExceededError(error)) return 'error';
   }
 
   for (const candidate of collectReclaimableStorageKeys(storage, key)) {
     try {
       storage.removeItem(candidate);
       storage.setItem(key, value);
-      return true;
+      return 'ok';
     } catch (error) {
-      if (!isQuotaExceededError(error)) return false;
+      if (!isQuotaExceededError(error)) return 'error';
     }
   }
 
@@ -185,31 +188,28 @@ export function writeCriticalStorageItem(
     try {
       storage.removeItem(candidate.key);
       storage.setItem(key, value);
-      return true;
+      return 'ok';
     } catch (error) {
-      if (!isQuotaExceededError(error)) return false;
+      if (!isQuotaExceededError(error)) return 'error';
     }
   }
 
-  const sessionListCacheKey = 'imcodes_session_list_cache_v1';
-  if (options?.allowEvictSessionListCache !== false && key !== sessionListCacheKey) {
-    try {
-      if (storage.getItem(sessionListCacheKey) !== null) {
-        storage.removeItem(sessionListCacheKey);
-        storage.setItem(key, value);
-        return true;
-      }
-    } catch {
-      return false;
-    }
-  }
-  return false;
+  return 'quota';
+}
+
+export function writeCriticalStorageItem(
+  storage: Storage,
+  key: string,
+  value: string,
+  options?: { preferredServerId?: string },
+): boolean {
+  return writeCriticalStorageItemDetailed(storage, key, value, options) === 'ok';
 }
 
 export function safeCriticalLocalStorageSetItem(
   key: string,
   value: string,
-  options?: { preferredServerId?: string; allowEvictSessionListCache?: boolean },
+  options?: { preferredServerId?: string },
 ): boolean {
   try {
     return writeCriticalStorageItem(window.localStorage, key, value, options);

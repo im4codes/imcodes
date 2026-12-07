@@ -8,6 +8,7 @@ import {
   safeSessionStorageSetItem,
   safeLocalStorageSetItem,
   writeCriticalStorageItem,
+  writeCriticalStorageItemDetailed,
 } from '../src/local-storage-quota.js';
 
 class FakeStorage implements Storage {
@@ -258,5 +259,23 @@ describe('writeCriticalStorageItem & pruneOverflowTimelineSnapshots', () => {
     expect(remaining).toBeLessThanOrEqual(MAX_LOCAL_TIMELINE_SNAPSHOT_COUNT - 1);
     expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-active:tab`)).not.toBeNull();
     expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-1:tab`)).toBeNull();
+  });
+
+  it('distinguishes ok, quota, and non-quota error statuses and never evicts session list cache', () => {
+    const storage = new FakeStorage();
+    storage.setItem('imcodes_session_list_cache_v1', '{"srv-1":{"updatedAt":1,"sessions":[]}}');
+    storage.maxTotalLength = storage.getItem('imcodes_session_list_cache_v1')!.length;
+
+    expect(writeCriticalStorageItemDetailed(storage, 'rcc_server', 'srv-1')).toBe('quota');
+    expect(storage.getItem('imcodes_session_list_cache_v1')).not.toBeNull();
+
+    const deniedStorage = {
+      length: 0,
+      key: () => null,
+      getItem: () => null,
+      removeItem: () => {},
+      setItem: () => { throw new DOMException('denied', 'SecurityError'); },
+    } as unknown as Storage;
+    expect(writeCriticalStorageItemDetailed(deniedStorage, 'rcc_server', 'srv-1')).toBe('error');
   });
 });

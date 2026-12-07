@@ -186,4 +186,49 @@ describe('server tab state', () => {
     expect(readServerSession('srv-108', storage)).toBeNull();
     expect(readLastRememberedServerId(storage)).toBeNull();
   });
+
+  it('never builds an in-memory fallback on readable-but-SecurityError writes, heals on quota recovery, and isolates legacy vs encoded server ids on forget', () => {
+    class ConfigurableWriteErrorStorage extends MemoryStorage {
+      setErrorName: 'QuotaExceededError' | 'SecurityError' | null = null;
+      override setItem(key: string, value: string): void {
+        if (this.setErrorName) {
+          throw new DOMException(this.setErrorName, this.setErrorName);
+        }
+        super.setItem(key, value);
+      }
+    }
+
+    const storage = new ConfigurableWriteErrorStorage();
+    writeServerSession('srv-1', 'deck_before', storage);
+
+    // Storage remains readable (getItem works), but setItem throws SecurityError -> MUST NOT populate fallback!
+    storage.setErrorName = 'SecurityError';
+    writeServerSession('srv-1', 'deck_denied_write', storage);
+    expect(readServerSession('srv-1', storage)).toBe('deck_before');
+
+    // Switch to QuotaExceededError -> readable quota failure populates fallback, then recovery persists durably
+    storage.setErrorName = 'QuotaExceededError';
+    writeServerSession('srv-1', 'deck_quota_fallback', storage);
+    expect(readServerSession('srv-1', storage)).toBe('deck_quota_fallback');
+    storage.setErrorName = null;
+    writeServerSession('srv-1', 'deck_recovered', storage);
+    expect(readServerSession('srv-1', storage)).toBe('deck_recovered');
+    expect(storage.getItem(serverSessionStorageKey('srv-1'))).toBe('deck_recovered');
+
+    // Legacy unencoded key cleanup + adjacent encoded ID isolation:
+    // 'a/b' encodes to 'rcc_session_a%2Fb'; forgetting 'a%2Fb' MUST NOT delete 'rcc_session_a%2Fb',
+    // while forgetting 'a/b' clears its unencoded legacy 'rcc_session_a/b' key cleanly.
+    const iso = new MemoryStorage();
+    iso.setItem('rcc_session_a/b', 'legacy_slash');
+    expect(readServerSession('a/b', iso)).toBe('legacy_slash');
+    writeServerSession('a/b', null, iso);
+    expect(readServerSession('a/b', iso)).toBeNull();
+    expect(iso.getItem('rcc_session_a/b')).toBeNull();
+
+    writeServerSession('a/b', 'tab_slash', iso);
+    writeServerSession('a%2Fb', 'tab_encoded', iso);
+    writeServerSession('a%2Fb', null, iso);
+    expect(readServerSession('a%2Fb', iso)).toBeNull();
+    expect(readServerSession('a/b', iso)).toBe('tab_slash');
+  });
 });
