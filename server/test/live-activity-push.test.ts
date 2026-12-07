@@ -2791,6 +2791,9 @@ describe('Live Activity remote push & registration', () => {
     const iosToken3 = '3'.repeat(64);
     const iosToken4 = '4'.repeat(64);
     const iosToken5 = '5'.repeat(64);
+    const iosToken6 = '6'.repeat(64);
+    const iosToken7 = '7'.repeat(64);
+    const iosToken8 = '8'.repeat(64);
 
     const http2Calls = makeFakeHttp2Client([
       { status: 200 }, // 1. LA update w/ alert (iOS-only)
@@ -2800,6 +2803,10 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 }, // 4b. Regular iOS fallback after LA failure
       { status: 200 }, // 5a. Silent LA update when attachAlert=false
       { status: 200 }, // 5b. Regular iOS fallback when LA attachAlert=false
+      { status: 200 }, // 5c-1. Synthetic LA start when active snapshot + push_to_start only + attachAlert=false
+      { status: 200 }, // 5c-2. Regular iOS fallback retained despite synthetic start alert
+      { status: 200 }, // 5d. LA start w/ attachAlert=true suppresses regular iOS banner
+      { status: 200 }, // 5e. LA end w/ attachAlert=true suppresses regular iOS banner
     ]);
 
     const { globalTaskHub } = await import('../src/services/global-task-hub.js');
@@ -3023,7 +3030,153 @@ describe('Live Activity remote push & registration', () => {
       expect(http2Calls[6]!.headers[':path']).toBe(`/3/device/${iosToken5}`);
       expect(http2Calls[6]!.headers['apns-push-type']).toBe('alert');
 
-      // Case 6: Direct dispatchLiveActivityForPushEvent returns alertDelivered=false on silent event vs true on alerted event
+      // Case 5c (P0 counterexample): Active snapshot + push_to_start only + attachAlert=false (blank title, meaningful body) ->
+      //         ActivityKit start STILL sends its synthetic aps.alert, AND dispatchPush preserves regular iOS APNs fallback + badge_count!
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+        tasks: [],
+        brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_other', projectName: 'App', label: 'OtherBrain', state: 'running', agentType: 'claude-code-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      });
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: iosToken6,
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_160,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 4 }]);
+      await dispatchPush({
+        userId: 'user-fallback-synthetic-start',
+        serverId: 'srv-1',
+        title: '   ', // blank title -> attachAlert=false -> synthetic start alert only
+        body: 'Task complete while another session running',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+      }, env);
+
+      expect(http2Calls).toHaveLength(9);
+      expect(http2Calls[7]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      const syntheticStartAps = http2Calls[7]!.body.aps as { event?: string; alert?: { title?: string; body?: string } };
+      expect(syntheticStartAps.event).toBe('start');
+      expect(syntheticStartAps.alert).toBeDefined();
+      expect(syntheticStartAps.alert?.body).not.toBe('Task complete while another session running');
+      expect(http2Calls[8]!.headers[':path']).toBe(`/3/device/${iosToken6}`);
+      expect(http2Calls[8]!.headers['apns-push-type']).toBe('alert');
+      expect(http2Calls[8]!.body).toMatchObject({
+        aps: {
+          alert: { body: 'Task complete while another session running' },
+          badge: 4,
+        },
+      });
+
+      // Case 5d: Active snapshot + push_to_start only + attachAlert=true -> LA start delivers event alert, suppresses regular iOS APNs & badge_count
+      const badgeCountBefore5d = mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length;
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+        tasks: [],
+        brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_other', projectName: 'App', label: 'OtherBrain', state: 'running', agentType: 'claude-code-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      });
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: iosToken7,
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_160,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }]);
+      await dispatchPush({
+        userId: 'user-suppress-la-start',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Start with attention alert',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'ask.question' },
+      }, env);
+
+      expect(http2Calls).toHaveLength(10);
+      expect(http2Calls[9]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[9]!.body.aps as { event?: string; alert?: unknown }).event).toBe('start');
+      expect((http2Calls[9]!.body.aps as { alert?: unknown }).alert).toEqual({
+        title: 'Mac Studio · Brain',
+        body: 'Start with attention alert',
+        sound: 'default',
+      });
+      expect(mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length).toBe(badgeCountBefore5d);
+
+      // Case 5e: Idle snapshot + update token + attachAlert=true -> LA end delivers event alert, suppresses regular iOS APNs & badge_count
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+        tasks: [],
+        brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'claude-code-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      });
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: iosToken8,
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }]);
+      await dispatchPush({
+        userId: 'user-suppress-la-end',
+        serverId: 'srv-1',
+        title: 'Mac Studio · App',
+        body: 'All done',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+      }, env);
+
+      expect(http2Calls).toHaveLength(11);
+      expect(http2Calls[10]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect((http2Calls[10]!.body.aps as { event?: string; alert?: unknown }).event).toBe('end');
+      expect((http2Calls[10]!.body.aps as { alert?: unknown }).alert).toEqual({
+        title: 'Mac Studio · App',
+        body: 'All done',
+        sound: 'default',
+      });
+      expect(mockDb.query.mock.calls.filter(([sql]) => typeof sql === 'string' && sql.includes('badge_count')).length).toBe(badgeCountBefore5d);
+
+      // Case 6: Direct dispatchLiveActivityForPushEvent returns alertDelivered=false on silent update, true on alerted update & synthetic start
       mockDb.query.mockResolvedValueOnce([{
         user_status: 'active',
         push_enabled_server_ids: ['srv-1'],
@@ -3047,6 +3200,37 @@ describe('Live Activity remote push & registration', () => {
         { sendApnsLiveActivity: async () => {}, relayLiveActivityPush: async () => {} },
       );
       expect(silentEventRes).toEqual({ dispatched: 1, alertDelivered: false });
+
+      listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+        tasks: [],
+        brains: [{ serverId: 'srv-1', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_proj_other', projectName: 'App', label: 'OtherBrain', state: 'running', agentType: 'claude-code-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      });
+      mockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        token: VALID_TOKEN_160,
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      const syntheticStartEventRes = await dispatchLiveActivityForPushEvent(
+        mockDb as unknown as Database,
+        env,
+        {
+          userId: 'user-direct-la-start-synthetic',
+          serverId: 'srv-1',
+          type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          title: 'Done',
+          body: 'ok',
+          attachAlert: false,
+        },
+        { sendApnsLiveActivity: async () => {}, relayLiveActivityPush: async () => {} },
+      );
+      expect(syntheticStartEventRes).toEqual({ dispatched: 1, alertDelivered: true });
 
       mockDb.query.mockResolvedValueOnce([{
         user_status: 'active',

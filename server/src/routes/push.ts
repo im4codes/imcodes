@@ -1342,6 +1342,7 @@ export async function dispatchPush(
       tokenNotificationTypeLists,
       effectivePayload,
     );
+    const laAttachAlert = alertAllowed && Boolean(effectivePayload.title?.trim());
     const laResult = await dispatchLiveActivityForPushEvent(
       db,
       env,
@@ -1353,14 +1354,17 @@ export async function dispatchPush(
         body: effectivePayload.body,
         data: effectivePayload.data,
         tokenNotificationTypeLists,
-        attachAlert: alertAllowed && Boolean(effectivePayload.title?.trim()),
+        attachAlert: laAttachAlert,
       },
       { sendApnsLiveActivity, relayLiveActivityPush },
     ).catch((err) => {
       logger.warn({ err, userId: effectivePayload.userId }, 'Live Activity push dispatch failed');
       return { dispatched: 0, alertDelivered: false };
     });
-    suppressIosTokenPush = laResult?.alertDelivered === true;
+    // Synthetic ActivityKit `start` alerts sent when attachAlert=false do not deliver the
+    // original event alert, so regular iOS APNs fallback must only be suppressed when an
+    // attention alert was actually requested and delivered.
+    suppressIosTokenPush = laAttachAlert && laResult?.alertDelivered === true;
   }
 
   const tokensToDispatch = suppressIosTokenPush
