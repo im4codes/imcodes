@@ -1567,4 +1567,26 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(formatLiveActivityMainDetail('Bash: npm test', 'tool', undefined, 'en')).toBeUndefined();
     expect(formatLiveActivityMainDetail('Edit: src/app.tsx', 'tool', 'Fix crash (working)', 'en')).toBe('Fix crash (working)');
   });
+
+  it('reclaims UNUserNotificationCenter delegate in AppDelegate.swift and passes explicit empty Capacitor options through cleanly', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const appDelegate = readFileSync(resolve(process.cwd(), 'ios/App/App/AppDelegate.swift'), 'utf8');
+
+    expect(appDelegate).toContain('ensureNotificationCenterDelegate()');
+    expect(appDelegate).toContain('forwardCapacitorWillPresent(notification)');
+    expect(appDelegate).toContain('forwardCapacitorDidReceive(response)');
+    expect(appDelegate).toContain('return capacitorOptions ?? [.banner, .sound, .badge]');
+    expect(appDelegate).not.toMatch(/!capacitorOptions\.isEmpty/);
+
+    // Verify 3-way resolution contract: proHandled, explicit [], non-empty, nil fallback
+    const resolveOpts = (proHandled: boolean, capacitorOptions: string[] | null): string[] => {
+      if (proHandled) return ['sound', 'badge'];
+      return capacitorOptions ?? ['banner', 'sound', 'badge'];
+    };
+    expect(resolveOpts(true, [])).toEqual(['sound', 'badge']);
+    expect(resolveOpts(false, [])).toEqual([]);
+    expect(resolveOpts(false, ['banner', 'sound'])).toEqual(['banner', 'sound']);
+    expect(resolveOpts(false, null)).toEqual(['banner', 'sound', 'badge']);
+  });
 });

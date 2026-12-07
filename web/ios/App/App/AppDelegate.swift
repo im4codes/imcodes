@@ -124,6 +124,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
     }
 
+    static func resolveForegroundPresentationOptions(
+        proHandled: Bool,
+        capacitorOptions: UNNotificationPresentationOptions?
+    ) -> UNNotificationPresentationOptions {
+        if proHandled {
+            return [.sound, .badge]
+        }
+        return capacitorOptions ?? [.banner, .sound, .badge]
+    }
+
     // Show push notifications even when app is in foreground
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
@@ -132,23 +142,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             self.handleShareInboxNotification()
         }
         let capacitorOptions = self.forwardCapacitorWillPresent(notification)
+        var proHandled = false
         #if canImport(IMCodesProKit)
         let content = notification.request.content
-        if ProLiveActivityManager.shared.handleForegroundPushPresentation(
+        proHandled = ProLiveActivityManager.shared.handleForegroundPushPresentation(
             title: content.title,
             subtitle: content.subtitle,
             body: content.body,
             userInfo: content.userInfo
-        ) {
-            completionHandler([.sound, .badge])
-            return
-        }
+        )
         #endif
-        if let capacitorOptions, !capacitorOptions.isEmpty {
-            completionHandler(capacitorOptions)
-            return
-        }
-        completionHandler([.banner, .sound, .badge])
+        completionHandler(Self.resolveForegroundPresentationOptions(
+            proHandled: proHandled,
+            capacitorOptions: capacitorOptions
+        ))
     }
 
     // Drain SharedInbox and flush to WebView when user taps a local share notification banner
