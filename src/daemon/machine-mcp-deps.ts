@@ -39,6 +39,12 @@ import {
 import { computerUseCall as clientComputerUseCall } from './computer-use-client.js';
 import { fetchFileFromMachine as clientFetchFileFromMachine, sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
 import {
+  listMachineGroups as clientListMachineGroups,
+  renameControlledMachine as clientRenameControlledMachine,
+  setControlledMachineRemark as clientSetControlledMachineRemark,
+  setMachineGroupMembership as clientSetMachineGroupMembership,
+} from './controlled-node-manage-client.js';
+import {
   closePortForward as clientClosePortForward,
   listPortForwards as clientListPortForwards,
   openPortForward as clientOpenPortForward,
@@ -46,7 +52,17 @@ import {
 import { PORT_FORWARD_ERRORS, type PortForwardErrorCode } from '../../shared/port-forward.js';
 import { runComputerUseTool } from '../node/computer-use-runner.js';
 import type { SessionResourceOwnerIdentity } from '../../shared/session-resource-lifecycle.js';
-import type { ComputerUseToolResult, MachineFileToolResult, MachineToolDeps, MachineSummaryForTool, MachineExecToolResult } from './memory-mcp-tools.js';
+import type {
+  ComputerUseToolResult,
+  ListMachineGroupsToolResult,
+  MachineExecToolResult,
+  MachineFileToolResult,
+  MachineGroupMembershipToolResult,
+  MachineSummaryForTool,
+  MachineToolDeps,
+  RenameMachineToolResult,
+  SetMachineRemarkToolResult,
+} from './memory-mcp-tools.js';
 import { classifyMachineTarget, isLocalComputerUseAlias } from '../../shared/machine-reference.js';
 import type { MachineListItem } from './machine-exec-client.js';
 
@@ -78,6 +94,10 @@ export interface DaemonMachineToolDepsOverrides {
   openPortForward?: typeof clientOpenPortForward;
   listPortForwards?: typeof clientListPortForwards;
   closePortForward?: typeof clientClosePortForward;
+  renameControlledMachine?: typeof clientRenameControlledMachine;
+  setControlledMachineRemark?: typeof clientSetControlledMachineRemark;
+  listMachineGroups?: typeof clientListMachineGroups;
+  setMachineGroupMembership?: typeof clientSetMachineGroupMembership;
   localComputerUseCall?: (input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal }) => Promise<ComputerUseToolResult> | ComputerUseToolResult;
   resourceOwner?: SessionResourceOwnerIdentity | null;
   loadSharedMachineAuthority?: () => Promise<string | null>;
@@ -108,6 +128,19 @@ function matchingMachines(all: readonly MachineListItem[], machine: string): Mac
   return target.kind === 'node_id'
     ? all.filter((candidate) => candidate.nodeId === target.value)
     : all.filter((candidate) => candidate.refName === target.value);
+}
+
+function matchingManagementMachines(all: readonly MachineListItem[], machine: string): MachineListItem[] {
+  const trimmed = machine.trim();
+  if (!trimmed) return [];
+  const target = classifyMachineTarget(trimmed);
+  if (target?.kind === 'node_id') {
+    return all.filter((candidate) => candidate.nodeId === target.value);
+  }
+  const serverIdNeedle = target ? target.value : trimmed;
+  const byServerId = all.filter((candidate) => candidate.serverId === serverIdNeedle);
+  if (byServerId.length > 0) return byServerId;
+  return target ? all.filter((candidate) => candidate.refName === target.value) : [];
 }
 
 /** Translate the server's route-level denial into the stable MCP vocabulary. */
@@ -200,6 +233,10 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   const pfOpen = overrides.openPortForward ?? clientOpenPortForward;
   const pfList = overrides.listPortForwards ?? clientListPortForwards;
   const pfClose = overrides.closePortForward ?? clientClosePortForward;
+  const renameClient = overrides.renameControlledMachine ?? clientRenameControlledMachine;
+  const remarkClient = overrides.setControlledMachineRemark ?? clientSetControlledMachineRemark;
+  const listGroupsClient = overrides.listMachineGroups ?? clientListMachineGroups;
+  const setMembershipClient = overrides.setMachineGroupMembership ?? clientSetMachineGroupMembership;
   const localComputerUse = overrides.localComputerUseCall ?? defaultLocalComputerUseCall;
   const resourceOwner = overrides.resourceOwner ?? undefined;
   const loadSharedMachineAuthority = overrides.loadSharedMachineAuthority ?? (async () => null);
@@ -815,5 +852,302 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       }
       return { ok: true, closedCount: res.closedCount, closedTunnelIds: res.closedTunnelIds };
     },
+
+    ...(() => {
+      const managementError = (err: MachineControlPlaneError): { ok: false; reason: MCPErrorReason; error: string } => {
+        if (err.kind === 'unbound') {
+          return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+        }
+        const classification = classifyAuthorityDenial(err);
+        if (classification !== 'none') {
+          return {
+            ok: false,
+            reason: classification === 'confirmed_turn_invalidation'
+              ? MCP_ERROR_REASONS.IDENTITY_REJECTED
+              : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+            error: formatTurnAuthorityInvalidationMessage(err.message, {
+              classification,
+              postDispatch: false,
+            }),
+          };
+        }
+        const status = err.details?.status;
+        const serverReason = err.details?.serverReason;
+        const serverError = err.details?.serverError;
+        if (status === 404 || serverReason === 'not_found' || serverError === 'not_found') {
+          return { ok: false, reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: err.message };
+        }
+        if (status === 429 || serverReason === 'rate_limited' || serverError === 'rate_limited') {
+          return { ok: false, reason: MCP_ERROR_REASONS.RATE_LIMITED, error: err.message };
+        }
+        const validationCodes = new Set(['invalid_display_name', 'invalid_remark', 'invalid_body', 'desk_required']);
+        if (err.kind === 'malformed' || status === 400 || (serverReason && validationCodes.has(serverReason)) || (serverError && validationCodes.has(serverError))) {
+          return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: err.message };
+        }
+        const policyDeniedCodes = new Set([
+          'controlled_node_forbidden',
+          'shared_participant_forbidden',
+          SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+          SHARED_MACHINE_AUTHORITY_INVALID_REASON,
+          'desk_membership_required',
+          'daemon_token_route_not_allowed',
+          PERMISSION_DENIED_REASON,
+          'target_forbidden',
+          'forbidden',
+          'unauthorized',
+        ]);
+        if (
+          status === 401
+          || status === 403
+          || (serverReason && policyDeniedCodes.has(serverReason))
+          || (serverError && policyDeniedCodes.has(serverError))
+        ) {
+          return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: formatControlPlaneFailure(err, { postDispatch: false }) };
+        }
+        return {
+          ok: false,
+          reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+          error: formatControlPlaneFailure(err, { postDispatch: false }),
+        };
+      };
+
+      const runWithAuthorityRetry = async <T>(
+        authority: string | null,
+        fn: (auth: string | null) => Promise<T>,
+      ): Promise<{ value: T; authority: string | null }> => {
+        try {
+          return { value: await fn(authority), authority };
+        } catch (err) {
+          if (isConfirmed403ControlPlaneError(err)) {
+            const retry = await resolveRetryAuthority(authority);
+            if (retry.retry) {
+              return { value: await fn(retry.authority), authority: retry.authority };
+            }
+          }
+          throw err;
+        }
+      };
+
+      const resolveManagedTarget = async (machine: string): Promise<
+        | { ok: true; creds: DaemonCredential; target: MachineListItem; authority: string | null }
+        | { ok: false; failure: { ok: false; reason: MCPErrorReason; error: string } }
+      > => {
+        const creds = await load();
+        if (!creds) {
+          return { ok: false, failure: { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' } };
+        }
+        try {
+          const { machines, sharedMachineAuthority } = await listWithActiveAuthority(creds, true);
+          const matches = matchingManagementMachines(machines, machine);
+          if (matches.length === 0) {
+            return { ok: false, failure: { ok: false, reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` } };
+          }
+          if (matches.length > 1) {
+            return { ok: false, failure: { ok: false, reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` } };
+          }
+          return { ok: true, creds, target: matches[0]!, authority: sharedMachineAuthority };
+        } catch (err) {
+          if (err instanceof MachineControlPlaneError) {
+            return { ok: false, failure: managementError(err) };
+          }
+          throw err;
+        }
+      };
+
+      const findTargetGroupName = (target: MachineListItem, teamId: string): string | undefined => {
+        if (!target.teamIds || !target.teamNames || target.teamIds.length !== target.teamNames.length) return undefined;
+        const idx = target.teamIds.indexOf(teamId);
+        return idx >= 0 ? target.teamNames[idx] : undefined;
+      };
+
+      const changeGroupMembership = async (
+        input: { machine: string; teamId?: string; groupName?: string },
+        member: boolean,
+      ): Promise<MachineGroupMembershipToolResult> => {
+        const resolved = await resolveManagedTarget(input.machine);
+        if (!resolved.ok) return resolved.failure;
+        const { creds, target } = resolved;
+        let authority = resolved.authority;
+        const requestedTeamId = input.teamId?.trim() || undefined;
+        const requestedGroupName = input.groupName?.trim() || undefined;
+        if (!requestedTeamId && !requestedGroupName) {
+          return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'either teamId or groupName is required' };
+        }
+
+        let teamId = requestedTeamId;
+        let groupName: string | undefined = requestedTeamId ? findTargetGroupName(target, requestedTeamId) : undefined;
+
+        if (requestedGroupName) {
+          let groups;
+          try {
+            const listed = await runWithAuthorityRetry(authority, (auth) => listGroupsClient({
+              serverUrl: creds.serverUrl,
+              sourceServerId: creds.serverId,
+              sourceToken: creds.token,
+              ...(auth ? { sharedMachineAuthority: auth } : {}),
+            }));
+            groups = listed.value;
+            authority = listed.authority;
+          } catch (err) {
+            if (err instanceof MachineControlPlaneError) return managementError(err);
+            throw err;
+          }
+
+          if (teamId) {
+            const byId = groups.find((g) => g.id === teamId);
+            if (byId && byId.name !== requestedGroupName) {
+              return {
+                ok: false,
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                error: `teamId "${teamId}" belongs to "${byId.name}", not "${requestedGroupName}"`,
+              };
+            }
+            const byName = groups.filter((g) => g.name === requestedGroupName);
+            if (byName.length > 0 && !byName.some((g) => g.id === teamId)) {
+              return {
+                ok: false,
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                error: `groupName "${requestedGroupName}" does not match teamId "${teamId}"`,
+              };
+            }
+            groupName = requestedGroupName;
+          } else {
+            const matches = groups.filter((g) => g.name === requestedGroupName);
+            const fallbackMatches: Array<{ id: string; name: string }> = [];
+            if (
+              matches.length === 0
+              && !member
+              && target.teamIds
+              && target.teamNames
+              && target.teamIds.length === target.teamNames.length
+            ) {
+              for (let i = 0; i < target.teamNames.length; i += 1) {
+                if (target.teamNames[i] === requestedGroupName && target.teamIds[i]) {
+                  fallbackMatches.push({ id: target.teamIds[i]!, name: target.teamNames[i]! });
+                }
+              }
+            }
+            const candidates = matches.length > 0 ? matches : fallbackMatches;
+            if (candidates.length === 0) {
+              return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `machine group "${requestedGroupName}" not found` };
+            }
+            if (candidates.length > 1) {
+              return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `multiple machine groups named "${requestedGroupName}"; specify teamId` };
+            }
+            teamId = candidates[0]!.id;
+            groupName = candidates[0]!.name;
+          }
+        } else if (teamId && !groupName) {
+          try {
+            const listed = await runWithAuthorityRetry(authority, (auth) => listGroupsClient({
+              serverUrl: creds.serverUrl,
+              sourceServerId: creds.serverId,
+              sourceToken: creds.token,
+              ...(auth ? { sharedMachineAuthority: auth } : {}),
+            }));
+            authority = listed.authority;
+            groupName = listed.value.find((g) => g.id === teamId)?.name;
+          } catch (err) {
+            if (err instanceof MachineControlPlaneError) {
+              // On removal with explicit teamId, only abort on authority/control-plane failure if
+              // it is not simply absent from GET /api/team; still return hard auth denials.
+              const mapped = managementError(err);
+              if (mapped.reason !== MCP_ERROR_REASONS.VALIDATION_FAILED) return mapped;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        try {
+          const { value } = await runWithAuthorityRetry(authority, (auth) => setMembershipClient({
+            serverUrl: creds.serverUrl,
+            sourceServerId: creds.serverId,
+            sourceToken: creds.token,
+            ...(auth ? { sharedMachineAuthority: auth } : {}),
+            targetServerId: target.serverId,
+            teamId: teamId!,
+            member,
+          }));
+          return {
+            ok: true,
+            machine: target.nodeId,
+            serverId: target.serverId,
+            teamId: value.teamId,
+            ...(groupName ? { groupName } : {}),
+            member: value.member,
+          };
+        } catch (err) {
+          if (err instanceof MachineControlPlaneError) return managementError(err);
+          throw err;
+        }
+      };
+
+      return {
+        async renameMachine({ machine, displayName }): Promise<RenameMachineToolResult> {
+          const resolved = await resolveManagedTarget(machine);
+          if (!resolved.ok) return resolved.failure;
+          const { creds, target, authority } = resolved;
+          try {
+            const { value } = await runWithAuthorityRetry(authority, (auth) => renameClient({
+              serverUrl: creds.serverUrl,
+              sourceServerId: creds.serverId,
+              sourceToken: creds.token,
+              ...(auth ? { sharedMachineAuthority: auth } : {}),
+              targetServerId: target.serverId,
+              displayName,
+            }));
+            return { ok: true, machine: target.nodeId, serverId: target.serverId, displayName: value.displayName };
+          } catch (err) {
+            if (err instanceof MachineControlPlaneError) return managementError(err);
+            throw err;
+          }
+        },
+
+        async setMachineRemark({ machine, remark }): Promise<SetMachineRemarkToolResult> {
+          const resolved = await resolveManagedTarget(machine);
+          if (!resolved.ok) return resolved.failure;
+          const { creds, target, authority } = resolved;
+          try {
+            const { value } = await runWithAuthorityRetry(authority, (auth) => remarkClient({
+              serverUrl: creds.serverUrl,
+              sourceServerId: creds.serverId,
+              sourceToken: creds.token,
+              ...(auth ? { sharedMachineAuthority: auth } : {}),
+              targetServerId: target.serverId,
+              remark,
+            }));
+            return { ok: true, machine: target.nodeId, serverId: target.serverId, remark: value.remark };
+          } catch (err) {
+            if (err instanceof MachineControlPlaneError) return managementError(err);
+            throw err;
+          }
+        },
+
+        async listMachineGroups(): Promise<ListMachineGroupsToolResult> {
+          const creds = await load();
+          if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+          const sharedMachineAuthority = await loadSharedMachineAuthority();
+          try {
+            const { value } = await runWithAuthorityRetry(sharedMachineAuthority, (auth) => listGroupsClient({
+              serverUrl: creds.serverUrl,
+              sourceServerId: creds.serverId,
+              sourceToken: creds.token,
+              ...(auth ? { sharedMachineAuthority: auth } : {}),
+            }));
+            return {
+              ok: true,
+              groups: value.map((g) => ({ id: g.id, name: g.name, role: g.role ?? 'member' })),
+            };
+          } catch (err) {
+            if (err instanceof MachineControlPlaneError) return managementError(err);
+            throw err;
+          }
+        },
+
+        addMachineToGroup: (input) => changeGroupMembership(input, true),
+        removeMachineFromGroup: (input) => changeGroupMembership(input, false),
+      };
+    })(),
   };
 }

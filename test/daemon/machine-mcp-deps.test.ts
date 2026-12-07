@@ -1,5 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
+import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import {
+  listMachineGroups as clientListMachineGroups,
+  renameControlledMachine as clientRenameControlledMachine,
+  setControlledMachineRemark as clientSetControlledMachineRemark,
+  setMachineGroupMembership as clientSetMachineGroupMembership,
+} from '../../src/daemon/controlled-node-manage-client.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { CONTROLLED_NODE_ID_MIN, CONTROLLED_NODE_ID_MAX } from '../../shared/controlled-node-identity.js';
 
@@ -1161,5 +1168,146 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     await expect(noRetryNullInitialDeps.listMachines({})).rejects.toThrow();
     expect(listSharedHostRequired).toHaveBeenCalledTimes(1);
     expect(noRefreshFn).not.toHaveBeenCalled();
+  });
+
+  it('resolves management targets by nodeId, ^^(nodeId), or serverId regardless of online/execEnabled and retries once on 403 invalidation', async () => {
+    const offlineMachine = m({ serverId: 'srv_offline_1', nodeId: CONTROLLED_NODE_ID_MAX, online: false, execEnabled: false });
+    const listMachines = vi.fn(async () => [offlineMachine]);
+    const renameClient = vi.fn(async (opts: { targetServerId: string; displayName: string; sharedMachineAuthority?: string }) => {
+      if (opts.sharedMachineAuthority === 'trg_stale') {
+        throw new MachineControlPlaneError('http_status', 'machine display-name API returned http_403 (turn_authority_invalidated)', {
+          status: 403,
+          serverReason: 'turn_authority_invalidated',
+          authorityInvalidatedHeader: true,
+        });
+      }
+      return { ok: true as const, displayName: opts.displayName };
+    });
+    const remarkClient = vi.fn(async () => ({ ok: true as const, remark: null }));
+    const listGroups = vi.fn(async () => [
+      { id: 't1', name: 'Ops', role: 'owner' },
+      { id: 't2', name: 'Dup', role: 'owner' },
+      { id: 't3', name: 'Dup', role: 'admin' },
+    ]);
+    const setMembership = vi.fn(async (opts: { teamId: string; member: boolean }) => ({
+      ok: true as const,
+      teamId: opts.teamId,
+      member: opts.member,
+    }));
+    const refresh = vi.fn(async () => ({ retry: true as const, authority: 'trg_fresh' }));
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => 'trg_stale',
+      refreshSharedMachineAuthority: refresh,
+      listMachines,
+      renameControlledMachine: renameClient,
+      setControlledMachineRemark: remarkClient,
+      listMachineGroups: listGroups,
+      setMachineGroupMembership: setMembership,
+    });
+
+    // Supports canonical nodeId, ^^(nodeId), and serverId even when offline & execDisabled
+    await expect(deps.renameMachine?.({ machine: `^^(${CONTROLLED_NODE_ID_MAX})`, displayName: 'Updated' })).resolves.toEqual({
+      ok: true,
+      machine: CONTROLLED_NODE_ID_MAX,
+      serverId: 'srv_offline_1',
+      displayName: 'Updated',
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(renameClient).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      targetServerId: 'srv_offline_1',
+      sharedMachineAuthority: 'trg_fresh',
+    }));
+
+    await expect(deps.setMachineRemark?.({ machine: 'srv_offline_1', remark: null })).resolves.toEqual({
+      ok: true,
+      machine: CONTROLLED_NODE_ID_MAX,
+      serverId: 'srv_offline_1',
+      remark: null,
+    });
+
+    // groupName resolves uniquely, rejects ambiguous or conflicting groupName/teamId
+    await expect(deps.addMachineToGroup?.({ machine: CONTROLLED_NODE_ID_MAX, groupName: 'Ops' })).resolves.toEqual({
+      ok: true,
+      machine: CONTROLLED_NODE_ID_MAX,
+      serverId: 'srv_offline_1',
+      teamId: 't1',
+      groupName: 'Ops',
+      member: true,
+    });
+    await expect(deps.addMachineToGroup?.({ machine: CONTROLLED_NODE_ID_MAX, groupName: 'Dup' })).resolves.toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+    });
+    await expect(deps.addMachineToGroup?.({ machine: CONTROLLED_NODE_ID_MAX, teamId: 't1', groupName: 'Dup' })).resolves.toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+    });
+
+    // removeMachineFromGroup with explicit teamId succeeds even when owner is no longer in GET /api/team
+    await expect(deps.removeMachineFromGroup?.({ machine: 'srv_offline_1', teamId: 't_former' })).resolves.toEqual({
+      ok: true,
+      machine: CONTROLLED_NODE_ID_MAX,
+      serverId: 'srv_offline_1',
+      teamId: 't_former',
+      member: false,
+    });
+  });
+
+  it('maps controlled-node management HTTP errors to stable MCP reasons and exercises client HTTP serialization', async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/display-name')) {
+        expect(init?.method).toBe('POST');
+        return new Response(JSON.stringify({ ok: true, displayName: 'Box 1' }), { status: 200 });
+      }
+      if (url.endsWith('/remark')) {
+        return new Response(JSON.stringify({ ok: true, remark: 'rack-2' }), { status: 200 });
+      }
+      if (url.endsWith('/api/team')) {
+        return new Response(JSON.stringify({ teams: [{ id: 'g1', name: 'Prod', role: 'owner' }] }), { status: 200 });
+      }
+      if (url.includes('/api/machines/desk-binding?serverId=srv-1')) {
+        return new Response(JSON.stringify({ error: 'forbidden', reason: 'shared_participant_forbidden' }), { status: 403 });
+      }
+      return new Response('unexpected', { status: 500 });
+    });
+
+    await expect(clientRenameControlledMachine({
+      ...creds,
+      sourceServerId: creds.serverId,
+      sourceToken: creds.token,
+      targetServerId: 'srv-1',
+      displayName: 'Box 1',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })).resolves.toEqual({ ok: true, displayName: 'Box 1' });
+
+    await expect(clientSetControlledMachineRemark({
+      ...creds,
+      sourceServerId: creds.serverId,
+      sourceToken: creds.token,
+      targetServerId: 'srv-1',
+      remark: 'rack-2',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })).resolves.toEqual({ ok: true, remark: 'rack-2' });
+
+    await expect(clientListMachineGroups({
+      ...creds,
+      sourceServerId: creds.serverId,
+      sourceToken: creds.token,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })).resolves.toEqual([{ id: 'g1', name: 'Prod', role: 'owner' }]);
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      listMachineGroups: (opts) => clientListMachineGroups({ ...opts, fetchImpl: fetchImpl as unknown as typeof fetch }),
+      setMachineGroupMembership: (opts) => clientSetMachineGroupMembership({ ...opts, fetchImpl: fetchImpl as unknown as typeof fetch }),
+    });
+    await expect(deps.addMachineToGroup?.({ machine: CONTROLLED_NODE_ID_MIN, groupName: 'Prod' })).resolves.toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
   });
 });

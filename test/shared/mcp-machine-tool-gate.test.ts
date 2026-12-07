@@ -82,14 +82,24 @@ describe('machine MCP tools join the contract surface (10.12)', () => {
 });
 
 describe('FULL-only role gate (10.12)', () => {
-  it('both machine tools are marked FULL-only', () => {
+  it('all machine and machine-management tools are marked FULL-only', () => {
     expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.LIST_MACHINES)).toBe(true);
     expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE)).toBe(true);
+    expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE)).toBe(true);
+    expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK)).toBe(true);
+    expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS)).toBe(true);
+    expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP)).toBe(true);
+    expect(FULL_ONLY_MCP_TOOLS.has(MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP)).toBe(true);
   });
 
   it('a controlled node cannot access the machine tools but can access ordinary tools', () => {
     expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, NODE_ROLE.CONTROLLED)).toBe(false);
     expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, NODE_ROLE.CONTROLLED)).toBe(false);
+    expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE, NODE_ROLE.CONTROLLED)).toBe(false);
+    expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK, NODE_ROLE.CONTROLLED)).toBe(false);
+    expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS, NODE_ROLE.CONTROLLED)).toBe(false);
+    expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP, NODE_ROLE.CONTROLLED)).toBe(false);
+    expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP, NODE_ROLE.CONTROLLED)).toBe(false);
     expect(isToolAvailableForRole(MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY, NODE_ROLE.CONTROLLED)).toBe(true);
   });
 

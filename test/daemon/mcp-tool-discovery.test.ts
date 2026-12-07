@@ -105,6 +105,35 @@ describe('exact MCP discovery fallback', () => {
     expect(targets.every((tool) => tool.enabled === false)).toBe(true);
   });
 
+  it('publishes managed-machines group with machine management tools for machine-management aliases', async () => {
+    const names = [
+      MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
+      MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+      MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+      MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+      MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
+      MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+      MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+      'unrelated_hidden_tool',
+    ];
+    const targets = names.map((name) => registeredTool({
+      name,
+      handler: vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] })),
+    }));
+    const { call, sendToolListChanged } = harness(targets);
+    const expected = names.slice(0, 7);
+
+    await expect(call({ query: 'rename machine' })).resolves.toMatchObject({
+      structuredContent: {
+        status: 'ok',
+        publishedGroups: ['managed-machines'],
+        published: expected,
+      },
+    });
+    expect(targets.find((tool) => tool.name === 'unrelated_hidden_tool')?.enabled).toBe(false);
+    expect(sendToolListChanged).toHaveBeenCalledOnce();
+  });
+
   it('publishes only the bounded cloud-docs group for cloud doc / 云文档 / 共享文档 / onlyoffice aliases and tokenizes Chinese queries cleanly', async () => {
     const cloudDocNames = [
       MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,

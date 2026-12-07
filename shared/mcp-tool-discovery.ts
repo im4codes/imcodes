@@ -123,8 +123,17 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   }),
   Object.freeze({
     id: 'managed-machines',
-    summary: 'List authorized managed machines and execute bounded remote commands.',
-    tools: Object.freeze([MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]),
+    aliases: Object.freeze(['machine', 'machines', 'rename machine', 'remark', 'group', 'groups', '受控节点', '重命名', '备注', '分组']),
+    summary: 'List, rename, set remark, manage groups, and execute remote commands on authorized controlled machines.',
+    tools: Object.freeze([
+      MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
+      MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+      MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+      MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+      MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
+      MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+      MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+    ]),
   }),
   Object.freeze({
     id: 'file-transfer-computer-use',

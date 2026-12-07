@@ -151,6 +151,11 @@ describe('memory MCP shared contracts', () => {
       'port_forward_open',
       'port_forward_list',
       'port_forward_close',
+      'rename_machine',
+      'set_machine_remark',
+      'list_machine_groups',
+      'add_machine_to_group',
+      'remove_machine_from_group',
     ]);
     expect(VOICE_HOTWORDS_MCP_TOOL_CONTRACTS.voice_hotwords_get.inputSchema.properties?.scope?.enum).toEqual([
       'all', 'project', 'user',

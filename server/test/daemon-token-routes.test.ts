@@ -24,7 +24,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('daemon credentials are admitted only on explicitly called routes', () => {
   const blocked: [string, string, unknown?][] = [
-    ['GET', '/api/server/srv-1/shares'], ['GET', '/api/team'], ['GET', '/api/bot'],
+    ['GET', '/api/server/srv-1/shares'], ['POST', '/api/team', { name: 'x' }], ['GET', '/api/bot'],
     ['POST', '/api/push/register', { token: 'fixture-push-device', platform: PUSH_PLATFORM_IOS }],
     ['GET', '/api/auth/user/me'], ['GET', '/api/auth/user/me/keys'],
     ['POST', '/api/auth/user/me/keys', {}], ['PATCH', '/api/auth/user/me', { display_name: 'x' }],
@@ -47,11 +47,11 @@ describe('daemon credentials are admitted only on explicitly called routes', () 
   it('HEAD and credential-bearing OPTIONS cannot bypass admission; bare preflight is unchanged', async () => {
     const app = buildApp(environment());
     for (const method of ['HEAD', 'OPTIONS']) {
-      const response = await app.request('/api/team', { method, headers });
+      const response = await app.request('/api/bot', { method, headers });
       expect(response.status).toBe(403);
       if (method === 'OPTIONS') expect(await response.json()).toMatchObject({ reason: DAEMON_TOKEN_ROUTE_NOT_ALLOWED });
     }
-    expect((await app.request('/api/team', { method: 'OPTIONS' })).status).toBe(204);
+    expect((await app.request('/api/bot', { method: 'OPTIONS' })).status).toBe(204);
   });
 
   it.each(DAEMON_TOKEN_ROUTES)('$method $path passes real credential middleware', async (route) => {
@@ -75,7 +75,7 @@ describe('daemon credentials are admitted only on explicitly called routes', () 
 
   it('logs a count, route template and verified server id without secrets or queries', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    await buildApp(environment()).request('/api/team?secret=private-query', { headers });
+    await buildApp(environment()).request('/api/bot?secret=private-query', { headers });
     const logs = spy.mock.calls.flat().join(' ');
     expect(logs).toContain('"serverId":"srv-1"');
     expect(logs).toContain('"deniedCount":');
@@ -109,7 +109,7 @@ describe('daemon credentials are admitted only on explicitly called routes', () 
     });
     expect(mixedDaemonCookie.status).toBe(403);
     expect(await mixedDaemonCookie.json()).toEqual({ error: 'forbidden', reason: DAEMON_TOKEN_ROUTE_NOT_ALLOWED });
-    expect((await app.request('/api/team', { headers: { Authorization: 'Bearer invalid', [SERVER_ID_HEADER]: 'srv-1' } })).status).toBe(401);
+    expect((await app.request('/api/bot', { headers: { Authorization: 'Bearer invalid', [SERVER_ID_HEADER]: 'srv-1' } })).status).toBe(401);
   });
 
   it.each(['srv-1', 'missing-server'])('incidental %s header does not replace account bearer authority', async serverId => {
@@ -143,8 +143,15 @@ describe('daemon credentials are admitted only on explicitly called routes', () 
   it('matches methods and encoded identifier segments exactly and preserves sticky query', () => {
     const path = '/api/server/server%2Fid/cron/job%3Fid?serverId=server%2Fid';
     expect(daemonApiUrl('https://example.invalid/', 'PUT', path)).toBe(`https://example.invalid${path}`);
-    for (const path of ['/api/server//cron', '/api/team', '/api/server/id/cron/id/admin', '/api/aliases-extra']) {
+    for (const path of ['/api/server//cron', '/api/bot', '/api/server/id/cron/id/admin', '/api/aliases-extra']) {
       expect(matchDaemonTokenRoute('GET', path, NODE_ROLE.FULL)).toBeUndefined();
+    }
+    expect(matchDaemonTokenRoute('POST', '/api/team', NODE_ROLE.FULL)).toBeUndefined();
+    expect(matchDaemonTokenRoute('GET', '/api/team', NODE_ROLE.FULL)).toBeDefined();
+    expect(matchDaemonTokenRoute('GET', '/api/team', NODE_ROLE.CONTROLLED)).toBeUndefined();
+    for (const path of ['/api/machines/srv-1/display-name', '/api/machines/srv-1/remark', '/api/machines/desk-binding']) {
+      expect(matchDaemonTokenRoute('POST', path, NODE_ROLE.FULL)).toBeDefined();
+      expect(matchDaemonTokenRoute('POST', path, NODE_ROLE.CONTROLLED)).toBeUndefined();
     }
     expect(() => daemonApiUrl('https://example.invalid', 'DELETE', '/api/machines')).toThrow(DAEMON_TOKEN_ROUTE_NOT_ALLOWED);
     expect(matchDaemonTokenRoute('GET', '/api/aliases', NODE_ROLE.CONTROLLED)).toBeUndefined();

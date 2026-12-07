@@ -18,6 +18,8 @@ import { enrollRoutes } from '../src/routes/enroll.js';
 import { machinesRoutes } from '../src/routes/machines.js';
 import { serverRoutes } from '../src/routes/server.js';
 import { bindRoutes } from '../src/routes/bind.js';
+import { teamRoutes } from '../src/routes/team.js';
+import { createOrUpdateShare } from '../src/db/tab-sharing.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { DaemonPodRebalancer, daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { enrollmentOsFromNodePlatform, MACHINE_LIST_MAX_ITEMS, NODE_ROLE, NODE_ROLE_REFUSAL } from '../../shared/remote-exec.js';
@@ -53,7 +55,25 @@ import { signJwt } from '../src/security/crypto.js';
 import { generateControlledNodeId } from '../src/services/controlled-node-identity.js';
 import { listMachines as decodeMachineList } from '../../src/daemon/machine-exec-client.js';
 import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
+import {
+  listMachineGroups as clientListMachineGroups,
+  renameControlledMachine as clientRenameControlledMachine,
+  setControlledMachineRemark as clientSetControlledMachineRemark,
+  setMachineGroupMembership as clientSetMachineGroupMembership,
+} from '../../src/daemon/controlled-node-manage-client.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  OWNER_MACHINE_AUTHORITY_TYPE,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  SHARED_MACHINE_AUTHORITY_TYPE,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../shared/shared-machine-authority.js';
+import {
+  issueOwnerMachineAuthority,
+  issueSharedMachineAuthority,
+  revokeTurnAuthorityGrantByToken,
+} from '../src/share/shared-machine-authority.js';
 
 let db: Database;
 const JWT_KEY = 'test-signing-key-32chars-padding!!';
@@ -76,6 +96,7 @@ function buildApp() {
   app.route('/api/machines', machinesRoutes);
   app.route('/api/server', serverRoutes);
   app.route('/api/bind', bindRoutes);
+  app.route('/api/team', teamRoutes);
   return app;
 }
 
@@ -1563,5 +1584,221 @@ describe('controlled-node lost-response recovery across ticket revocation/expiry
 
   it('refuses stale idempotent replay after token rotation (rebind) + ticket revocation and proceeds with new ticket', async () => {
     await runLostResponseFlow('ticket_rebound_before_revoke');
+  });
+});
+
+describe('FULL-daemon machine management authority boundaries (rename, remark, groups, desk-binding)', () => {
+  it('allows owner FULL daemon via client+deps E2E, while denying participant, shared-host absent authority, revoked trg_, controlled nodes, and cross-owners', async () => {
+    const app = buildApp();
+    const ownerId = `u_${hex(4)}`;
+    const participantId = `u_${hex(4)}`;
+    const outsiderId = `u_${hex(4)}`;
+    await createUser(db, ownerId);
+    await createUser(db, participantId);
+    await createUser(db, outsiderId);
+
+    const owner = await fullCredential(ownerId);
+    const outsider = await fullCredential(outsiderId);
+    const teamId = await seedDesk(ownerId);
+    const now = Date.now();
+    const controlledId = `ctl_${hex(8)}`;
+    const controlledNodeId = generateControlledNodeId();
+    const controlledToken = hex(16);
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, status, created_at, node_role, exec_enabled, ref_name, display_name, os, node_id)
+       VALUES ($1,$2,'controlled',$3,'offline',$4,$5,false,'ctl-ref','Initial Name','linux',$6)`,
+      [controlledId, ownerId, sha256(controlledToken), now, NODE_ROLE.CONTROLLED, controlledNodeId],
+    );
+
+    await db.execute(
+      `INSERT INTO sessions (id, server_id, name, project_name, role, agent_type, project_dir, state, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,'executor','codex-sdk','/tmp/shared','idle',$5,$5)`,
+      [hex(16), owner.serverId, 'deck_proj_w1', 'proj', now],
+    );
+    await createOrUpdateShare(db, {
+      id: `share_${hex(8)}`,
+      target: { kind: 'main', serverId: owner.serverId, sessionName: 'deck_proj_w1' },
+      targetUserId: participantId,
+      role: 'participant',
+      createdBy: ownerId,
+      expiresAt: null,
+      now,
+    });
+
+    const ownerAuthority = issueOwnerMachineAuthority({
+      type: OWNER_MACHINE_AUTHORITY_TYPE,
+      sub: ownerId,
+      sourceServerId: owner.serverId,
+      sessionName: 'deck_proj_brain',
+      projectName: 'proj',
+      actionId: 'act-owner',
+    }, JWT_KEY);
+
+    const participantAuthority = issueSharedMachineAuthority({
+      type: SHARED_MACHINE_AUTHORITY_TYPE,
+      sub: participantId,
+      ownerUserId: ownerId,
+      sourceServerId: owner.serverId,
+      sessionName: 'deck_proj_w1',
+      projectName: 'proj',
+      shareTarget: { kind: 'main', serverId: owner.serverId, sessionName: 'deck_proj_w1' },
+      actionId: 'act-part',
+    }, JWT_KEY);
+
+    const appFetch: typeof fetch = (input, init) => {
+      const req = new Request(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url, init);
+      const path = new URL(req.url).pathname + new URL(req.url).search;
+      return Promise.resolve(app.request(path, {
+        method: req.method,
+        headers: req.headers,
+        body: req.body ?? undefined,
+        // @ts-expect-error undici duplex option for Request forwarding
+        duplex: 'half',
+      }));
+    };
+
+    const creds = { serverUrl: 'http://test.local', serverId: owner.serverId, token: owner.token };
+
+    // 1. E2E owner FULL daemon manages offline/exec-disabled controlled node via createDaemonMachineToolDeps
+    const ownerDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => ownerAuthority,
+      listMachines: (opts) => decodeMachineList({ ...opts, fetchImpl: appFetch }),
+      renameControlledMachine: (opts) => clientRenameControlledMachine({ ...opts, fetchImpl: appFetch }),
+      setControlledMachineRemark: (opts) => clientSetControlledMachineRemark({ ...opts, fetchImpl: appFetch }),
+      listMachineGroups: (opts) => clientListMachineGroups({ ...opts, fetchImpl: appFetch }),
+      setMachineGroupMembership: (opts) => clientSetMachineGroupMembership({ ...opts, fetchImpl: appFetch }),
+    });
+
+    await expect(ownerDeps.renameMachine?.({ machine: `^^(${controlledNodeId})`, displayName: 'Rack Box 9' })).resolves.toEqual({
+      ok: true,
+      machine: controlledNodeId,
+      serverId: controlledId,
+      displayName: 'Rack Box 9',
+    });
+    await expect(ownerDeps.setMachineRemark?.({ machine: controlledNodeId, remark: 'GPU node' })).resolves.toEqual({
+      ok: true,
+      machine: controlledNodeId,
+      serverId: controlledId,
+      remark: 'GPU node',
+    });
+    await expect(ownerDeps.listMachineGroups?.({})).resolves.toMatchObject({
+      ok: true,
+      groups: expect.arrayContaining([expect.objectContaining({ id: teamId, name: 'AI Desk', role: 'owner' })]),
+    });
+    await expect(ownerDeps.addMachineToGroup?.({ machine: controlledNodeId, groupName: 'AI Desk' })).resolves.toEqual({
+      ok: true,
+      machine: controlledNodeId,
+      serverId: controlledId,
+      teamId,
+      groupName: 'AI Desk',
+      member: true,
+    });
+    await expect(ownerDeps.removeMachineFromGroup?.({ machine: controlledId, teamId })).resolves.toEqual({
+      ok: true,
+      machine: controlledNodeId,
+      serverId: controlledId,
+      teamId,
+      groupName: 'AI Desk',
+      member: false,
+    });
+
+    // Clear remark back to null
+    await expect(ownerDeps.setMachineRemark?.({ machine: controlledId, remark: null })).resolves.toMatchObject({
+      ok: true,
+      remark: null,
+    });
+
+    // 2. Participant daemon MUST receive 403 shared_participant_forbidden on all 4 endpoints
+    const participantHeaders = {
+      Authorization: `Bearer ${owner.token}`,
+      'X-Server-Id': owner.serverId,
+      [SHARED_MACHINE_AUTHORITY_HEADER]: participantAuthority,
+      'content-type': 'application/json',
+    };
+    const partRequests = [
+      app.request(`/api/machines/${controlledId}/display-name`, { method: 'POST', headers: participantHeaders, body: JSON.stringify({ displayName: 'Pwn' }) }),
+      app.request(`/api/machines/${controlledId}/remark`, { method: 'POST', headers: participantHeaders, body: JSON.stringify({ remark: 'pwn' }) }),
+      app.request(`/api/machines/desk-binding?serverId=${encodeURIComponent(controlledId)}`, { method: 'POST', headers: participantHeaders, body: JSON.stringify({ teamId, member: true }) }),
+      app.request('/api/team', { method: 'GET', headers: participantHeaders }),
+    ];
+    for (const req of partRequests) {
+      const res = await req;
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: 'forbidden', reason: 'shared_participant_forbidden' });
+    }
+
+    // 3. Shared/contributed host with absent authority MUST fail closed (403 shared_host_daemon_authority_required)
+    await db.execute(
+      `INSERT INTO server_shares (id, server_id, target_user_id, role, created_by, created_at, updated_at)
+       VALUES ($1, $2, $3, 'viewer', $4, $5, $5)`,
+      [`srv_share_${hex(6)}`, owner.serverId, participantId, ownerId, now],
+    );
+    const sharedAbsentHeaders = {
+      Authorization: `Bearer ${owner.token}`,
+      'X-Server-Id': owner.serverId,
+      'content-type': 'application/json',
+    };
+    for (const [method, path, body] of [
+      ['POST', `/api/machines/${controlledId}/display-name`, { displayName: 'NoAuth' }],
+      ['POST', `/api/machines/${controlledId}/remark`, { remark: 'noauth' }],
+      ['POST', `/api/machines/desk-binding?serverId=${encodeURIComponent(controlledId)}`, { teamId, member: true }],
+      ['GET', '/api/team', undefined],
+    ] as const) {
+      const res = await app.request(path, {
+        method,
+        headers: sharedAbsentHeaders,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' });
+    }
+
+    // 4. Revoked trg_ authority MUST fail with 403 + X-IMCodes-Authority-Denial: turn_authority_invalidated
+    revokeTurnAuthorityGrantByToken(owner.serverId, ownerAuthority);
+    const revokedRes = await app.request('/api/team', {
+      headers: {
+        Authorization: `Bearer ${owner.token}`,
+        'X-Server-Id': owner.serverId,
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerAuthority,
+      },
+    });
+    expect(revokedRes.status).toBe(403);
+    expect(revokedRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
+
+    // 5. Controlled node credential MUST be refused (403) at token middleware/route gate
+    for (const [method, path, body] of [
+      ['POST', `/api/machines/${controlledId}/display-name`, { displayName: 'Ctl' }],
+      ['POST', `/api/machines/${controlledId}/remark`, { remark: 'ctl' }],
+      ['POST', `/api/machines/desk-binding?serverId=${encodeURIComponent(controlledId)}`, { teamId, member: true }],
+      ['GET', '/api/team', undefined],
+    ] as const) {
+      const res = await app.request(path, {
+        method,
+        headers: {
+          Authorization: `Bearer ${controlledToken}`,
+          'X-Server-Id': controlledId,
+          'content-type': 'application/json',
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(res.status).toBe(403);
+    }
+
+    // 6. Cross-user FULL daemon gets 404 (not_found) without mutating owner's machine
+    const outsiderRes = await app.request(`/api/machines/${controlledId}/display-name`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${outsider.token}`,
+        'X-Server-Id': outsider.serverId,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'CrossOwner' }),
+    });
+    expect(outsiderRes.status).toBe(404);
+    expect(await db.queryOne<{ display_name: string; remark: string | null }>(
+      'SELECT display_name, remark FROM servers WHERE id = $1',
+      [controlledId],
+    )).toEqual({ display_name: 'Rack Box 9', remark: null });
   });
 });

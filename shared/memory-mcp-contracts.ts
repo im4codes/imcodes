@@ -46,9 +46,11 @@ import {
 import { MACHINE_FILE_TRANSFER_TRANSPORT } from './machine-direct-file-transfer.js';
 import { TRANSPORT_EFFORT_LEVELS } from './effort-levels.js';
 import {
+  MACHINE_DISPLAY_NAME_MAX,
   MACHINE_TARGET_MAX,
   MACHINE_TARGET_PATTERN,
 } from './machine-reference.js';
+import { SERVER_REMARK_MAX_CHARS } from './server-remark.js';
 import {
   CONTROLLED_NODE_ID_LENGTH,
   CONTROLLED_NODE_ID_PATTERN_SOURCE,
@@ -195,6 +197,11 @@ export const MEMORY_MCP_TOOL_NAMES = {
   PORT_FORWARD_OPEN: 'port_forward_open',
   PORT_FORWARD_LIST: 'port_forward_list',
   PORT_FORWARD_CLOSE: 'port_forward_close',
+  RENAME_MACHINE: 'rename_machine',
+  SET_MACHINE_REMARK: 'set_machine_remark',
+  LIST_MACHINE_GROUPS: 'list_machine_groups',
+  ADD_MACHINE_TO_GROUP: 'add_machine_to_group',
+  REMOVE_MACHINE_FROM_GROUP: 'remove_machine_from_group',
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -280,6 +287,11 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
+  MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+  MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+  MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
+  MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+  MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -340,6 +352,11 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
+  MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+  MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+  MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
+  MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+  MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -1672,6 +1689,84 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
         items: stringSchema('Closed tunnel id.'),
       },
     }, ['status', 'closedCount', 'closedTunnelIds']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE]: {
+    name: MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
+    description: 'Rename controlled machine display name. FULL nodes only.',
+    inputSchema: objectSchema({
+      machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
+      displayName: stringSchema(`New name (1..${MACHINE_DISPLAY_NAME_MAX}).`, { minLength: 1, maxLength: MACHINE_DISPLAY_NAME_MAX }),
+    }, ['machine', 'displayName']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      machine: stringSchema('Canonical nodeId.'),
+      serverId: stringSchema('Server id.'),
+      displayName: stringSchema('Saved display name.'),
+    }, ['status', 'machine', 'serverId', 'displayName']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK]: {
+    name: MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
+    description: `Set or clear controlled machine remark (<=${SERVER_REMARK_MAX_CHARS} cp; null/"" clears). FULL nodes only.`,
+    inputSchema: objectSchema({
+      machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
+      remark: { type: ['string', 'null'], description: `Remark <=${SERVER_REMARK_MAX_CHARS} cp; null or "" clears.` },
+    }, ['machine', 'remark']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      machine: stringSchema('Canonical nodeId.'),
+      serverId: stringSchema('Server id.'),
+      remark: { type: ['string', 'null'], description: 'Saved remark or null.' },
+    }, ['status', 'machine', 'serverId', 'remark']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS]: {
+    name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
+    description: 'List accessible machine groups. FULL nodes only.',
+    inputSchema: objectSchema({}),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      groups: {
+        type: 'array',
+        items: objectSchema({
+          id: stringSchema('Group id.'),
+          name: stringSchema('Group name.'),
+          role: stringSchema('Role.'),
+        }, ['id', 'name', 'role']),
+      },
+    }, ['status', 'groups']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP]: {
+    name: MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
+    description: 'Add owned controlled machine to group (teamId or groupName). FULL nodes only.',
+    inputSchema: objectSchema({
+      machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
+      teamId: stringSchema('Group id.', { minLength: 1, maxLength: 128 }),
+      groupName: stringSchema('Exact group name.', { minLength: 1, maxLength: 120 }),
+    }, ['machine']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      machine: stringSchema('Canonical nodeId.'),
+      serverId: stringSchema('Server id.'),
+      teamId: stringSchema('Group id.'),
+      groupName: stringSchema('Group name.'),
+      member: booleanSchema('True.'),
+    }, ['status', 'machine', 'serverId', 'teamId', 'member']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP]: {
+    name: MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+    description: 'Remove owned controlled machine from group (teamId or groupName). FULL nodes only.',
+    inputSchema: objectSchema({
+      machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
+      teamId: stringSchema('Group id.', { minLength: 1, maxLength: 128 }),
+      groupName: stringSchema('Exact group name.', { minLength: 1, maxLength: 120 }),
+    }, ['machine']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      machine: stringSchema('Canonical nodeId.'),
+      serverId: stringSchema('Server id.'),
+      teamId: stringSchema('Group id.'),
+      groupName: stringSchema('Group name.'),
+      member: booleanSchema('False.'),
+    }, ['status', 'machine', 'serverId', 'teamId', 'member']),
   },
 };
 

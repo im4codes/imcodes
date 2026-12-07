@@ -1,5 +1,5 @@
 import { mutateAndRevalidateMachineGroupAccess } from '../ws/machine-group-revalidation.js';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
@@ -86,7 +86,7 @@ import {
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../../shared/shared-machine-authority.js';
 import { listActorOperableMachineAccess, resolveMachineOperationalUserWithReason } from '../share/shared-machine-authority.js';
-import { isSharedOrContributedServer } from '../security/daemon-scope.js';
+import { daemonScopeFailure, isSharedOrContributedServer, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import {
   CONTROLLED_NODE_UPGRADE_STATUS,
   DAEMON_UPGRADE_DELIVERY_STATUS,
@@ -108,6 +108,18 @@ export const machinesRoutes = new Hono<{
   Bindings: Env;
   Variables: { userId: string; role: string; nodeRole?: string; authServerId?: string };
 }>();
+
+async function requireOwnerDaemonOrInteractiveUser<
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  E extends { Bindings: Env; Variables?: any },
+>(c: Context<E>): Promise<Response | null> {
+  if (c.get('nodeRole' as never) === NODE_ROLE.CONTROLLED) {
+    return c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403);
+  }
+  const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
+  if (!authority.ok) return daemonScopeFailure(c, authority);
+  return null;
+}
 
 /**
  * Shared access-scoped controlled-machine query + DTO mapping (F1: presence is
@@ -397,6 +409,8 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
 // POST /api/machines/:serverId/display-name — operator-controlled render name.
 // A deprecated legacy `ref_name` remains immutable so historical markers stay valid.
 machinesRoutes.post('/:serverId/display-name', requireAuth(), async (c) => {
+  const denied = await requireOwnerDaemonOrInteractiveUser(c);
+  if (denied) return denied;
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('serverId') ?? '';
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
@@ -429,6 +443,8 @@ machinesRoutes.post('/:serverId/display-name', requireAuth(), async (c) => {
 
 // POST /api/machines/:serverId/remark — operator-controlled short remark subtitle (<= 20 codepoints, nullable).
 machinesRoutes.post('/:serverId/remark', requireAuth(), async (c) => {
+  const denied = await requireOwnerDaemonOrInteractiveUser(c);
+  if (denied) return denied;
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('serverId') ?? '';
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
@@ -545,6 +561,8 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
 // default" would silently decide who can reach the machine. Every ambiguous or
 // unauthorized shape below fails closed and changes no membership.
 machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
+  const denied = await requireOwnerDaemonOrInteractiveUser(c);
+  if (denied) return denied;
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.query('serverId')?.trim();
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);

@@ -300,6 +300,13 @@ const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
   FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE,
   'invalid_body',
   'request_too_large',
+  'controlled_node_forbidden',
+  'shared_participant_forbidden',
+  'shared_machine_authority_invalid',
+  'invalid_display_name',
+  'invalid_remark',
+  'desk_required',
+  'desk_membership_required',
 ]);
 
 const EXEC_DISABLED_HINT =
@@ -605,9 +612,9 @@ export function formatTurnAuthorityInvalidationMessage(
 }
 
 /** List responses are small JSON; bound independently of the exec output envelope. */
-const MAX_LIST_RESPONSE_BYTES = 1_000_000;
+export const MAX_LIST_RESPONSE_BYTES = 1_000_000;
 
-function authHeaders(sourceServerId: string, sourceToken: string, sharedMachineAuthority?: string): Record<string, string> {
+export function authHeaders(sourceServerId: string, sourceToken: string, sharedMachineAuthority?: string): Record<string, string> {
   return {
     'X-Server-Id': sourceServerId,
     authorization: `Bearer ${sourceToken}`,
@@ -796,7 +803,14 @@ export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteRes
   });
 }
 
-export type MachineListItem = MachineSummary & { nodeId: string; refName: string; displayName: string; execEnabled: boolean };
+export type MachineListItem = MachineSummary & {
+  nodeId: string;
+  refName: string;
+  displayName: string;
+  execEnabled: boolean;
+  teamIds?: string[];
+  teamNames?: string[];
+};
 
 /** Strict per-item validation: known keys only, controlled role, canonical OS (or absent). */
 function isValidMachineListItem(v: unknown): v is MachineListItem {

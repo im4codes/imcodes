@@ -123,7 +123,8 @@ import {
 } from '../../shared/computer-use.js';
 import { FILE_TRANSFER_LIMITS, FILE_TRANSFER_PATH_MAX_BYTES } from '../../shared/transport/file-transfer.js';
 import { MACHINE_FILE_TRANSFER_TRANSPORT, type MachineFileTransferTransport } from '../../shared/machine-direct-file-transfer.js';
-import { isValidMachineTarget, normalizeMachineTarget } from '../../shared/machine-reference.js';
+import { isValidMachineTarget, MACHINE_DISPLAY_NAME_MAX, normalizeMachineDisplayName, normalizeMachineTarget } from '../../shared/machine-reference.js';
+import { normalizeServerRemarkInput, SERVER_REMARK_MAX_CHARS } from '../../shared/server-remark.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { MEMORY_PROJECT_SCOPE_REASON } from '../../shared/memory-project-scope.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
@@ -616,6 +617,28 @@ export type PortForwardCloseToolResult =
   | { ok: true; closedCount: number; closedTunnelIds: string[] }
   | { ok: false; reason: MCPErrorReason; error?: string };
 
+export type RenameMachineToolResult =
+  | { ok: true; machine: string; serverId: string; displayName: string }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export type SetMachineRemarkToolResult =
+  | { ok: true; machine: string; serverId: string; remark: string | null }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export interface MachineGroupSummaryForTool {
+  id: string;
+  name: string;
+  role: string;
+}
+
+export type ListMachineGroupsToolResult =
+  | { ok: true; groups: MachineGroupSummaryForTool[] }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export type MachineGroupMembershipToolResult =
+  | { ok: true; machine: string; serverId: string; teamId: string; groupName?: string; member: boolean }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
 export interface MachineToolDeps {
   listMachines: (input: { includeOffline?: boolean }) => Promise<MachineSummaryForTool[]> | MachineSummaryForTool[];
   execRemote: (input: {
@@ -666,6 +689,31 @@ export interface MachineToolDeps {
     node?: string;
     signal?: AbortSignal;
   }) => Promise<PortForwardCloseToolResult> | PortForwardCloseToolResult;
+  renameMachine?: (input: {
+    machine: string;
+    displayName: string;
+    signal?: AbortSignal;
+  }) => Promise<RenameMachineToolResult> | RenameMachineToolResult;
+  setMachineRemark?: (input: {
+    machine: string;
+    remark: string | null;
+    signal?: AbortSignal;
+  }) => Promise<SetMachineRemarkToolResult> | SetMachineRemarkToolResult;
+  listMachineGroups?: (input: {
+    signal?: AbortSignal;
+  }) => Promise<ListMachineGroupsToolResult> | ListMachineGroupsToolResult;
+  addMachineToGroup?: (input: {
+    machine: string;
+    teamId?: string;
+    groupName?: string;
+    signal?: AbortSignal;
+  }) => Promise<MachineGroupMembershipToolResult> | MachineGroupMembershipToolResult;
+  removeMachineFromGroup?: (input: {
+    machine: string;
+    teamId?: string;
+    groupName?: string;
+    signal?: AbortSignal;
+  }) => Promise<MachineGroupMembershipToolResult> | MachineGroupMembershipToolResult;
 }
 
 export interface MachineListToolSuccess extends Record<string, unknown> {
@@ -6289,6 +6337,86 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         closedTunnelIds: result.closedTunnelIds,
       };
     },
+    [MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE]: async (input, context) => {
+      if (!deps.machineDeps?.renameMachine) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine management is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['machine', 'displayName']);
+      const machine = stringArg(args, 'machine');
+      const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
+      if (!machine || machine.length > 128) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine (nodeId, ^^(nodeId), or serverId) is required');
+      const displayName = rawDisplayName !== undefined ? normalizeMachineDisplayName(rawDisplayName) : null;
+      if (!displayName) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `displayName must be 1..${MACHINE_DISPLAY_NAME_MAX} non-whitespace characters without control characters`);
+      const result = await deps.machineDeps.renameMachine({
+        machine,
+        displayName,
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return { status: 'ok', machine: result.machine, serverId: result.serverId, displayName: result.displayName };
+    },
+    [MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK]: async (input, context) => {
+      if (!deps.machineDeps?.setMachineRemark) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine management is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['machine', 'remark']);
+      const machine = stringArg(args, 'machine');
+      if (!machine || machine.length > 128) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine (nodeId, ^^(nodeId), or serverId) is required');
+      if (!('remark' in args)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'remark is required (null or "" clears)');
+      const normalized = normalizeServerRemarkInput(args.remark);
+      if (!normalized.ok) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `remark must be null or at most ${SERVER_REMARK_MAX_CHARS} characters without control characters`);
+      }
+      const result = await deps.machineDeps.setMachineRemark({
+        machine,
+        remark: normalized.remark,
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return { status: 'ok', machine: result.machine, serverId: result.serverId, remark: result.remark };
+    },
+    [MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS]: async (_input, context) => {
+      if (!deps.machineDeps?.listMachineGroups) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine group management is not available on this node');
+      const result = await deps.machineDeps.listMachineGroups({
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return {
+        status: 'ok',
+        groups: result.groups.map((g) => ({ id: g.id, name: g.name, role: g.role })),
+      };
+    },
+    ...(() => {
+      const handleGroupMembership = (member: boolean) => async (input: unknown, context?: MemoryMcpToolContext): Promise<ToolResult> => {
+        const fn = member ? deps.machineDeps?.addMachineToGroup : deps.machineDeps?.removeMachineFromGroup;
+        if (!fn) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine group management is not available on this node');
+        const args = pickAllowedMcpArgs(input, ['machine', 'teamId', 'groupName']);
+        const machine = stringArg(args, 'machine');
+        const teamId = stringArg(args, 'teamId');
+        const groupName = stringArg(args, 'groupName');
+        if (!machine || machine.length > 128) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine (nodeId, ^^(nodeId), or serverId) is required');
+        if (args.teamId !== undefined && !teamId) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'teamId must be a non-empty string');
+        if (args.groupName !== undefined && !groupName) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'groupName must be a non-empty string');
+        if (!teamId && !groupName) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'either teamId or groupName is required');
+        if (teamId && teamId.length > 128) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'teamId is too long');
+        if (groupName && groupName.length > 120) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'groupName is too long');
+        const result = await fn({
+          machine,
+          ...(teamId ? { teamId } : {}),
+          ...(groupName ? { groupName } : {}),
+          ...(context?.signal ? { signal: context.signal } : {}),
+        });
+        if (!result.ok) return error(result.reason, result.error);
+        return {
+          status: 'ok',
+          machine: result.machine,
+          serverId: result.serverId,
+          teamId: result.teamId,
+          ...(result.groupName ? { groupName: result.groupName } : {}),
+          member: result.member,
+        };
+      };
+      return {
+        [MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP]: handleGroupMembership(true),
+        [MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP]: handleGroupMembership(false),
+      };
+    })(),
   };
   if (deps.invokeDaemonMemoryTool) {
     for (const name of MEMORY_MCP_DAEMON_TOOL_NAMES) {
@@ -6852,6 +6980,25 @@ const schemas = {
     all: z.boolean().optional(),
     node: z.string().min(1).max(128).optional(),
   }),
+  [MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE]: z.strictObject({
+    machine: z.string().min(1).max(128),
+    displayName: z.string().min(1).max(MACHINE_DISPLAY_NAME_MAX),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK]: z.strictObject({
+    machine: z.string().min(1).max(128),
+    remark: z.string().nullable(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS]: z.strictObject({}),
+  [MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP]: z.strictObject({
+    machine: z.string().min(1).max(128),
+    teamId: z.string().min(1).max(128).optional(),
+    groupName: z.string().min(1).max(120).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP]: z.strictObject({
+    machine: z.string().min(1).max(128),
+    teamId: z.string().min(1).max(128).optional(),
+    groupName: z.string().min(1).max(120).optional(),
+  }),
 } as const;
 
 /**
@@ -6986,6 +7133,42 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     status: z.literal('ok'),
     closedCount: z.number().int().nonnegative(),
     closedTunnelIds: z.array(z.string()),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE]: z.strictObject({
+    status: z.literal('ok'),
+    machine: controlledNodeIdRuntimeSchema,
+    serverId: z.string().min(1),
+    displayName: z.string().min(1),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK]: z.strictObject({
+    status: z.literal('ok'),
+    machine: controlledNodeIdRuntimeSchema,
+    serverId: z.string().min(1),
+    remark: z.string().nullable(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS]: z.strictObject({
+    status: z.literal('ok'),
+    groups: z.array(z.strictObject({
+      id: z.string().min(1),
+      name: z.string(),
+      role: z.string().min(1),
+    })),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP]: z.strictObject({
+    status: z.literal('ok'),
+    machine: controlledNodeIdRuntimeSchema,
+    serverId: z.string().min(1),
+    teamId: z.string().min(1),
+    groupName: z.string().optional(),
+    member: z.literal(true),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP]: z.strictObject({
+    status: z.literal('ok'),
+    machine: controlledNodeIdRuntimeSchema,
+    serverId: z.string().min(1),
+    teamId: z.string().min(1),
+    groupName: z.string().optional(),
+    member: z.literal(false),
   }),
 } as const;
 

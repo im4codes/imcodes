@@ -14,6 +14,8 @@ import {
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
 import type { EnterpriseMutationDispatchResult, EnterpriseTeamMutationContext } from '../enterprise-contract.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 
 class TeamRouteAbortError extends Error {
   constructor(
@@ -40,11 +42,19 @@ async function runTeamPluginInTx(
 /** A group name is a label, never a paragraph. */
 const GROUP_NAME_MAX_CHARS = 120;
 
-export const teamRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+export const teamRoutes = new Hono<{
+  Bindings: Env;
+  Variables: { userId: string; role: string; nodeRole?: string; authServerId?: string };
+}>();
 
-// GET /api/team — list teams accessible to the authenticated user
+// GET /api/team — list teams accessible to the authenticated user (or FULL owner daemon)
 teamRoutes.get('/', requireAuth(), async (c) => {
-  const userId = c.get('userId' as never) as string;
+  if (c.get('nodeRole') === NODE_ROLE.CONTROLLED) {
+    return c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403);
+  }
+  const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
+  if (!authority.ok) return daemonScopeFailure(c, authority);
+  const userId = authority.actorUserId;
   const directTeams = await c.env.DB.query<{ id: string; name: string; role: string }>(
     `SELECT t.id, t.name, tm.role
      FROM teams t
