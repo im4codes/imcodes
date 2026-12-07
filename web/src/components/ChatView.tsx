@@ -2516,6 +2516,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   const topSpacerElRef = useRef<HTMLDivElement | null>(null);
   const topSpacerBaseRef = useRef(0);
   const atTopRef = useRef(false);
+  const itemsLengthRef = useRef(items.length);
+  itemsLengthRef.current = items.length;
   const projectedBottomFromTopRef = useRef(false);
   const suppressBottomProjectionForZeroScrollRef = useRef(false);
   const lastRenderScrollVersionRef = useRef(0);
@@ -2767,7 +2769,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (scopeChanged) {
       resetVirtualizerStateForScope(false);
     }
-    const becameMeasurable = root.clientHeight > 0 && viewportRef.current <= 0;
+    const becameMeasurable = root.clientHeight > 0 && (viewportRef.current <= 0 || lastCommitClientHeightRef.current <= 0);
     if (!scopeChanged && !becameMeasurable && itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items)) return;
     itemKeysRef.current = snapshotItemKeys(resumeGeneration, items);
     const maxScrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
@@ -2984,15 +2986,10 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // establishes its baseline signature before any non-rendered update arrives.
     if (isDocumentHidden || (clientHeight <= 0 && (lastCommitClientHeightRef.current > 0 || heightsRef.current.size > 0))) {
       if (clientHeight <= 0) {
-        const hadViewport = viewportRef.current > 0;
         lastCommitClientHeightRef.current = 0;
-        viewportRef.current = 0;
         scrollTopRef.current = root.scrollTop;
         projectedBottomFromTopRef.current = false;
         suppressBottomProjectionForZeroScrollRef.current = false;
-        if (hadViewport) {
-          setLayoutVersion((v) => v + 1);
-        }
       }
       return;
     }
@@ -3126,17 +3123,14 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     observed.clear();
     const observer = new ResizeObserver((entries) => {
       if (root.clientHeight <= 0) {
-        const hadViewport = viewportRef.current > 0;
         lastCommitClientHeightRef.current = 0;
-        viewportRef.current = 0;
+        scrollTopRef.current = root.scrollTop;
         projectedBottomFromTopRef.current = false;
         suppressBottomProjectionForZeroScrollRef.current = false;
-        if (hadViewport) {
-          setLayoutVersion((v) => v + 1);
-        }
         return;
       }
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (itemsLengthRef.current <= 24) return;
       // Bound ResizeObserver-driven re-layout per external signature/items epoch so
       // oscillating row heights (CSS zoom, subpixel rounding, scrollbar toggles)
       // after background resume settle instead of spinning layoutVersion forever.
