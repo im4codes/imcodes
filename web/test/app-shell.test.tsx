@@ -21544,6 +21544,126 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20000);
 
+  it('causes zero root App re-renders during touchmove on rapid unsettled enter->exit swipe/pinch and during the 220ms swipe-exit closing window', async () => {
+    const origInnerWidth = window.innerWidth;
+    const origUserAgent = navigator.userAgent;
+    const win = window as unknown as {
+      __imcodesRenderDebug?: { enabled?: boolean; renders?: Record<string, Record<string, number>> };
+      ontouchstart?: unknown;
+    };
+    win.ontouchstart = null;
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true, writable: true });
+    Object.defineProperty(navigator, 'userAgent', { value: 'iPhone', configurable: true });
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_beta_brain');
+    win.__imcodesRenderDebug = { enabled: true };
+
+    const getAppRenders = () => win.__imcodesRenderDebug?.renders?.App?.other ?? 0;
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      const betaPane = await screen.findByTestId('session-pane-deck_beta_brain');
+      const chatView = document.createElement('div');
+      chatView.className = 'chat-view';
+      betaPane.appendChild(chatView);
+      const layoutEl = view.container.querySelector('.layout') as HTMLElement;
+
+      const sendTouch = async (
+        target: Element,
+        type: 'touchstart' | 'touchmove' | 'touchend',
+        points: Array<{ identifier?: number; x: number; y: number }>,
+      ) => {
+        await act(async () => {
+          const ev = new Event(type, { bubbles: true, cancelable: true });
+          const touchList = points.map((p, i) => ({
+            identifier: p.identifier ?? i + 1,
+            clientX: p.x,
+            clientY: p.y,
+            target,
+          }));
+          Object.defineProperty(ev, 'touches', { configurable: true, value: touchList });
+          Object.defineProperty(ev, 'changedTouches', { configurable: true, value: touchList });
+          target.dispatchEvent(ev);
+        });
+      };
+
+      // 1) Left-edge swipe enter into Task Mode, do NOT fire animationend (remains unsettled!)
+      await sendTouch(chatView, 'touchstart', [{ x: 18, y: 200 }]);
+      await sendTouch(chatView, 'touchmove', [{ x: 165, y: 200 }]);
+      await sendTouch(chatView, 'touchend', []);
+      const overlay1 = await screen.findByTestId('global-task-mode-overlay');
+      expect(overlay1.classList.contains('is-transition-settled')).toBe(false);
+
+      // Isolate touchstart -> multi-frame touchmove -> touchend during unsettled state: ZERO App renders on touchmove!
+      await sendTouch(overlay1, 'touchstart', [{ x: 320, y: 200 }]);
+      const rendersBeforeExitMoves = getAppRenders();
+      await sendTouch(overlay1, 'touchmove', [{ x: 260, y: 200 }]);
+      expect(getAppRenders()).toBe(rendersBeforeExitMoves);
+      expect(overlay1.classList.contains('is-transition-settled')).toBe(true);
+      await sendTouch(overlay1, 'touchmove', [{ x: 200, y: 200 }]);
+      expect(getAppRenders()).toBe(rendersBeforeExitMoves);
+      await sendTouch(overlay1, 'touchmove', [{ x: 140, y: 200 }]);
+      expect(getAppRenders()).toBe(rendersBeforeExitMoves);
+      expect(screen.getByTestId('task-mode-swipe-scrim').classList.contains('is-exit')).toBe(true);
+
+      // Release -> overlay stays mounted in 220ms .is-swipe-exiting closing window
+      await sendTouch(overlay1, 'touchend', []);
+      expect(overlay1.classList.contains('is-swipe-exiting')).toBe(true);
+
+      // 2) Immediately start a new right-edge swipe enter inside the 220ms swipeExitClosing window!
+      await sendTouch(chatView, 'touchstart', [{ x: 375, y: 200 }]);
+      const rendersBeforeClosingWindowMoves = getAppRenders();
+      await sendTouch(chatView, 'touchmove', [{ x: 315, y: 200 }]);
+      expect(getAppRenders()).toBe(rendersBeforeClosingWindowMoves);
+      expect(overlay1.style.display).toBe('none');
+      expect(screen.getByTestId('task-mode-swipe-preview').classList.contains('is-from-right')).toBe(true);
+      await sendTouch(chatView, 'touchmove', [{ x: 245, y: 200 }]);
+      expect(getAppRenders()).toBe(rendersBeforeClosingWindowMoves);
+      await sendTouch(chatView, 'touchmove', [{ x: 195, y: 200 }]);
+      expect(getAppRenders()).toBe(rendersBeforeClosingWindowMoves);
+
+      // Release -> Task Mode re-opens cleanly and overlay visibility is restored
+      await sendTouch(chatView, 'touchend', []);
+      const overlay2 = await screen.findByTestId('global-task-mode-overlay');
+      expect(overlay2.classList.contains('is-transition-settled')).toBe(false);
+      expect(overlay2.style.display).toBe('');
+
+      // 3) Immediately start two-finger pinch exit BEFORE entry animation settles -> ZERO App renders on pinch touchmove!
+      await sendTouch(overlay2, 'touchstart', [{ identifier: 1, x: 40, y: 220 }]);
+      await sendTouch(overlay2, 'touchstart', [
+        { identifier: 1, x: 40, y: 220 },
+        { identifier: 2, x: 280, y: 220 },
+      ]);
+      const rendersBeforePinchMoves = getAppRenders();
+      await sendTouch(overlay2, 'touchmove', [
+        { identifier: 1, x: 80, y: 220 },
+        { identifier: 2, x: 240, y: 220 },
+      ]);
+      expect(getAppRenders()).toBe(rendersBeforePinchMoves);
+      expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(true);
+      expect(overlay2.classList.contains('is-transition-settled')).toBe(true);
+      await sendTouch(overlay2, 'touchmove', [
+        { identifier: 1, x: 125, y: 220 },
+        { identifier: 2, x: 195, y: 220 },
+      ]);
+      expect(getAppRenders()).toBe(rendersBeforePinchMoves);
+      await sendTouch(overlay2, 'touchend', [{ identifier: 2, x: 195, y: 220 }]);
+      await sendTouch(overlay2, 'touchend', []);
+      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+    } finally {
+      view.unmount();
+      globalTaskModeStore.clearSessionState();
+      delete win.__imcodesRenderDebug;
+      delete win.ontouchstart;
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true, writable: true });
+      Object.defineProperty(navigator, 'userAgent', { value: origUserAgent, configurable: true });
+    }
+  }, 20000);
+
   it('buffers cold-launch App.getLaunchUrl until authenticated & ready, applies raw prefill with citations + mounts Remote Desktop without auto-send, and handles warm appUrlOpen', async () => {
     nativeState.value = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
