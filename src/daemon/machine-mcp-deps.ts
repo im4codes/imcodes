@@ -333,6 +333,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     // /api/machines returns only controlled nodes by definition; publish the
     // literal role the spec/output-schema require.
     role: NODE_ROLE.CONTROLLED,
+    ...(Array.isArray(m.teamIds) && m.teamIds.length > 0 ? { teamIds: m.teamIds } : {}),
+    ...(Array.isArray(m.teamNames) && m.teamNames.length > 0 ? { teamNames: m.teamNames } : {}),
   });
 
   const formatControlPlaneFailure = (
@@ -889,6 +891,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           'shared_participant_forbidden',
           SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
           SHARED_MACHINE_AUTHORITY_INVALID_REASON,
+          MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
           'desk_membership_required',
           'daemon_token_route_not_allowed',
           PERMISSION_DENIED_REASON,
@@ -960,6 +963,32 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         return idx >= 0 ? target.teamNames[idx] : undefined;
       };
 
+      const collectGroupCandidates = (
+        visibleGroups: ReadonlyArray<{ id: string; name: string }>,
+        target: MachineListItem,
+        includeBound: boolean,
+      ): Map<string, { id: string; name: string }> => {
+        const candidates = new Map<string, { id: string; name: string }>();
+        for (const g of visibleGroups) {
+          candidates.set(g.id, { id: g.id, name: g.name });
+        }
+        if (
+          includeBound
+          && target.teamIds
+          && target.teamNames
+          && target.teamIds.length === target.teamNames.length
+        ) {
+          for (let i = 0; i < target.teamIds.length; i += 1) {
+            const id = target.teamIds[i];
+            const name = target.teamNames[i];
+            if (id && name !== undefined && !candidates.has(id)) {
+              candidates.set(id, { id, name });
+            }
+          }
+        }
+        return candidates;
+      };
+
       const changeGroupMembership = async (
         input: { machine: string; teamId?: string; groupName?: string },
         member: boolean,
@@ -993,49 +1022,35 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
             throw err;
           }
 
+          const candidates = collectGroupCandidates(groups, target, !member);
+
           if (teamId) {
-            const byId = groups.find((g) => g.id === teamId);
-            if (byId && byId.name !== requestedGroupName) {
+            const byId = candidates.get(teamId);
+            if (!byId) {
+              return {
+                ok: false,
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                error: `teamId "${teamId}" could not be verified against groupName "${requestedGroupName}"`,
+              };
+            }
+            if (byId.name !== requestedGroupName) {
               return {
                 ok: false,
                 reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
                 error: `teamId "${teamId}" belongs to "${byId.name}", not "${requestedGroupName}"`,
               };
             }
-            const byName = groups.filter((g) => g.name === requestedGroupName);
-            if (byName.length > 0 && !byName.some((g) => g.id === teamId)) {
-              return {
-                ok: false,
-                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
-                error: `groupName "${requestedGroupName}" does not match teamId "${teamId}"`,
-              };
-            }
-            groupName = requestedGroupName;
+            groupName = byId.name;
           } else {
-            const matches = groups.filter((g) => g.name === requestedGroupName);
-            const fallbackMatches: Array<{ id: string; name: string }> = [];
-            if (
-              matches.length === 0
-              && !member
-              && target.teamIds
-              && target.teamNames
-              && target.teamIds.length === target.teamNames.length
-            ) {
-              for (let i = 0; i < target.teamNames.length; i += 1) {
-                if (target.teamNames[i] === requestedGroupName && target.teamIds[i]) {
-                  fallbackMatches.push({ id: target.teamIds[i]!, name: target.teamNames[i]! });
-                }
-              }
-            }
-            const candidates = matches.length > 0 ? matches : fallbackMatches;
-            if (candidates.length === 0) {
+            const matches = [...candidates.values()].filter((g) => g.name === requestedGroupName);
+            if (matches.length === 0) {
               return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `machine group "${requestedGroupName}" not found` };
             }
-            if (candidates.length > 1) {
+            if (matches.length > 1) {
               return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `multiple machine groups named "${requestedGroupName}"; specify teamId` };
             }
-            teamId = candidates[0]!.id;
-            groupName = candidates[0]!.name;
+            teamId = matches[0]!.id;
+            groupName = matches[0]!.name;
           }
         } else if (teamId && !groupName) {
           try {

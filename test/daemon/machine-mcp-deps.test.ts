@@ -12,7 +12,7 @@ import { CONTROLLED_NODE_ID_MIN, CONTROLLED_NODE_ID_MAX } from '../../shared/con
 
 const creds = { serverUrl: 'https://relay.example', serverId: 's1', token: 't1' };
 type ClientMachine = { serverId: string; nodeId: string; name: string; refName: string; displayName: string; os?: string; online: boolean; nodeRole: 'controlled'; execEnabled: boolean };
-const m = (over: Partial<ClientMachine>): ClientMachine => ({ serverId: 'x', nodeId: CONTROLLED_NODE_ID_MIN, name: 'x', refName: 'x', displayName: 'X', online: true, nodeRole: 'controlled', execEnabled: true, ...over });
+const m = (over: Partial<ClientMachine> & { teamIds?: string[]; teamNames?: string[] }): ClientMachine & { teamIds?: string[]; teamNames?: string[] } => ({ serverId: 'x', nodeId: CONTROLLED_NODE_ID_MIN, name: 'x', refName: 'x', displayName: 'X', online: true, nodeRole: 'controlled', execEnabled: true, ...over });
 
 describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', () => {
   it('loads and forwards the active shared-turn authority once for exec and computer use', async () => {
@@ -1309,5 +1309,74 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
       ok: false,
       reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
     });
+  });
+
+  it('rejects unverified teamId+groupName, enforces visible+bound duplicate ambiguity on remove, and preserves listMachines team metadata', async () => {
+    const setMembership = vi.fn(async (opts: { teamId: string; member: boolean }) => ({
+      ok: true as const,
+      teamId: opts.teamId,
+      member: opts.member,
+    }));
+    const targetWithBoundDup = m({
+      serverId: 'srv-1',
+      nodeId: CONTROLLED_NODE_ID_MIN,
+      teamIds: ['t-vis', 't-hidden'],
+      teamNames: ['Ops', 'Ops'],
+    });
+    const targetWithoutGroups = m({ serverId: 'srv-2', nodeId: CONTROLLED_NODE_ID_MAX });
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [targetWithBoundDup, targetWithoutGroups],
+      listMachineGroups: async () => [{ id: 't-vis', name: 'Ops', role: 'owner' }],
+      setMachineGroupMembership: setMembership,
+    });
+
+    // listMachines keeps optional teamIds/teamNames when present and omits when absent (legacy servers)
+    await expect(deps.listMachines({})).resolves.toEqual([
+      {
+        name: CONTROLLED_NODE_ID_MIN,
+        displayName: 'X',
+        online: true,
+        execEnabled: true,
+        role: 'controlled',
+        teamIds: ['t-vis', 't-hidden'],
+        teamNames: ['Ops', 'Ops'],
+      },
+      {
+        name: CONTROLLED_NODE_ID_MAX,
+        displayName: 'X',
+        online: true,
+        execEnabled: true,
+        role: 'controlled',
+      },
+    ]);
+
+    // Unverified teamId + groupName pair (both absent) MUST fail closed without mutating
+    await expect(deps.addMachineToGroup?.({ machine: CONTROLLED_NODE_ID_MIN, teamId: 'missing-id', groupName: 'Missing Name' })).resolves.toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+    });
+    await expect(deps.removeMachineFromGroup?.({ machine: CONTROLLED_NODE_ID_MIN, teamId: 'missing-id', groupName: 'Missing Name' })).resolves.toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+    });
+
+    // Ambiguous visible ('t-vis') + invisible bound ('t-hidden') duplicate groupName MUST reject remove without mutating
+    await expect(deps.removeMachineFromGroup?.({ machine: CONTROLLED_NODE_ID_MIN, groupName: 'Ops' })).resolves.toMatchObject({
+      ok: false,
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+    });
+    expect(setMembership).not.toHaveBeenCalled();
+
+    // Explicit teamId + matching bound groupName succeeds cleanly for the removed-from-team binding
+    await expect(deps.removeMachineFromGroup?.({ machine: CONTROLLED_NODE_ID_MIN, teamId: 't-hidden', groupName: 'Ops' })).resolves.toEqual({
+      ok: true,
+      machine: CONTROLLED_NODE_ID_MIN,
+      serverId: 'srv-1',
+      teamId: 't-hidden',
+      groupName: 'Ops',
+      member: false,
+    });
+    expect(setMembership).toHaveBeenCalledTimes(1);
   });
 });

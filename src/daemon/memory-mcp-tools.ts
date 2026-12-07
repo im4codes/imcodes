@@ -575,6 +575,8 @@ export interface MachineSummaryForTool {
   execEnabled: boolean;
   /** Node role — always `controlled` for controllable machines (spec: list returns role). */
   role: typeof NODE_ROLE.CONTROLLED;
+  teamIds?: string[];
+  teamNames?: string[];
 }
 
 /** The end-to-end outcome of `exec_remote`, preserving the discriminated union. */
@@ -750,6 +752,8 @@ const machineSummaryShape = {
   online: z.boolean(),
   execEnabled: z.boolean(),
   role: z.literal(NODE_ROLE.CONTROLLED),
+  teamIds: z.array(z.string()).optional(),
+  teamNames: z.array(z.string()).optional(),
 } as const;
 
 const machineSummaryRuntimeSchema: z.ZodType<MachineSummaryForTool> = z.strictObject(machineSummaryShape);

@@ -16,6 +16,7 @@ import {
 import type { EnterpriseMutationDispatchResult, EnterpriseTeamMutationContext } from '../enterprise-contract.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { resolveHostCliControlPolicy } from '../share/host-cli-control.js';
 
 class TeamRouteAbortError extends Error {
   constructor(
@@ -67,6 +68,18 @@ teamRoutes.get('/', requireAuth(), async (c) => {
   const teams = plugin?.enrichTeamList
     ? await plugin.enrichTeamList(c.env.DB, userId, directTeams)
     : directTeams;
+  if (authority.isDaemon && authority.kind === 'owner_daemon') {
+    const cliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
+      sourceServerId: authority.sourceServerId,
+      sourceOwnerUserId: authority.actorUserId,
+      authorityKind: authority.hasTurnAuthority ? 'owner' : 'absent',
+      now: Date.now(),
+    });
+    if (cliPolicy.enabled) {
+      const authorized = new Set(cliPolicy.authorizedTeamIds);
+      return c.json({ teams: teams.filter((team) => authorized.has(team.id)) });
+    }
+  }
   return c.json({ teams });
 });
 

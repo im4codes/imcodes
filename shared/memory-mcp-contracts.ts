@@ -1507,6 +1507,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
           online: booleanSchema('Advisory online flag.'),
           execEnabled: booleanSchema('Exec enabled flag.'),
           role: stringSchema('Node role.', { enum: [NODE_ROLE.CONTROLLED] }),
+          teamIds: { type: 'array', description: 'Group ids.', items: stringSchema('') },
+          teamNames: { type: 'array', description: 'Group names.', items: stringSchema('') },
         }, ['name', 'online', 'execEnabled', 'role']),
       },
     }, ['status', 'machines']),

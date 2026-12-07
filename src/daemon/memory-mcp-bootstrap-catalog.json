@@ -4475,6 +4475,18 @@
                 "role": {
                   "type": "string",
                   "const": "controlled"
+                },
+                "teamIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "teamNames": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "required": [

@@ -20,6 +20,7 @@ import { serverRoutes } from '../src/routes/server.js';
 import { bindRoutes } from '../src/routes/bind.js';
 import { teamRoutes } from '../src/routes/team.js';
 import { createOrUpdateShare } from '../src/db/tab-sharing.js';
+import { setServerPrivateDeviceBlock } from '../src/security/server-share-boundary.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { DaemonPodRebalancer, daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { enrollmentOsFromNodePlatform, MACHINE_LIST_MAX_ITEMS, NODE_ROLE, NODE_ROLE_REFUSAL } from '../../shared/remote-exec.js';
@@ -1800,5 +1801,143 @@ describe('FULL-daemon machine management authority boundaries (rename, remark, g
       'SELECT display_name, remark FROM servers WHERE id = $1',
       [controlledId],
     )).toEqual({ display_name: 'Rack Box 9', remark: null });
+  });
+
+  it('enforces restricted host-CLI team scope and private-device source-host isolation on management & GET /api/team routes', async () => {
+    const app = buildApp();
+    const ownerId = `u_${hex(4)}`;
+    const memberId = `u_${hex(4)}`;
+    await createUser(db, ownerId);
+    await createUser(db, memberId);
+
+    const cliHost = await fullCredential(ownerId);
+    const privateHost = await fullCredential(ownerId);
+    const memberHost = await fullCredential(memberId);
+    const now = Date.now();
+
+    const teamAllowed = `team_allow_${hex(4)}`;
+    const teamBlocked = `team_block_${hex(4)}`;
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, 'Allowed Group', $3, 'free', $4), ($2, 'Blocked Group', $3, 'free', $4)`,
+      [teamAllowed, teamBlocked, ownerId, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $3, 'owner', $4), ($2, $3, 'owner', $4), ($1, $5, 'member', $4)`,
+      [teamAllowed, teamBlocked, ownerId, now, memberId],
+    );
+
+    const ctlInAllowed = `ctl_allow_${hex(6)}`;
+    const ctlInBlocked = `ctl_block_${hex(6)}`;
+    const ctlSolo = `ctl_solo_${hex(6)}`;
+    for (const [id, name] of [[ctlInAllowed, 'InAllowed'], [ctlInBlocked, 'InBlocked'], [ctlSolo, 'SoloPrivate']] as const) {
+      await db.execute(
+        `INSERT INTO servers (id, user_id, name, token_hash, status, created_at, node_role, exec_enabled, ref_name, display_name, os, node_id)
+         VALUES ($1,$2,$3,$4,'offline',$5,$6,true,$3,$3,'linux',$7)`,
+        [id, ownerId, name, sha256(hex(16)), now, NODE_ROLE.CONTROLLED, generateControlledNodeId()],
+      );
+    }
+    await db.execute(
+      `INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $3, $5), ($2, $4, $5)`,
+      [ctlInAllowed, ctlInBlocked, teamAllowed, teamBlocked, now],
+    );
+
+    // Enable restricted host-CLI control limited ONLY to `teamAllowed`.
+    await db.execute(
+      'UPDATE servers SET cli_control_enabled = TRUE, cli_control_team_ids = $2 WHERE id = $1',
+      [cliHost.serverId, [teamAllowed]],
+    );
+    const cliHeaders = {
+      Authorization: `Bearer ${cliHost.token}`,
+      'X-Server-Id': cliHost.serverId,
+      'content-type': 'application/json',
+    };
+
+    // GET /api/team filters to authorized CLI team only
+    const cliTeamRes = await app.request('/api/team', { headers: cliHeaders });
+    expect(cliTeamRes.status).toBe(200);
+    expect(await cliTeamRes.json()).toEqual({ teams: [{ id: teamAllowed, name: 'Allowed Group', role: 'owner' }] });
+
+    // In-scope target succeeds
+    const allowRename = await app.request(`/api/machines/${ctlInAllowed}/display-name`, {
+      method: 'POST', headers: cliHeaders, body: JSON.stringify({ displayName: 'RenamedAllowed' }),
+    });
+    expect(allowRename.status).toBe(200);
+
+    // Out-of-scope targets (ctlInBlocked and solo private machine) MUST fail 403 target_forbidden without mutating DB
+    for (const target of [ctlInBlocked, ctlSolo]) {
+      const r1 = await app.request(`/api/machines/${target}/display-name`, {
+        method: 'POST', headers: cliHeaders, body: JSON.stringify({ displayName: 'Forbidden' }),
+      });
+      expect(r1.status).toBe(403);
+      expect(await r1.json()).toMatchObject({ error: 'forbidden', reason: 'target_forbidden' });
+
+      const r2 = await app.request(`/api/machines/${target}/remark`, {
+        method: 'POST', headers: cliHeaders, body: JSON.stringify({ remark: 'nope' }),
+      });
+      expect(r2.status).toBe(403);
+      expect(await r2.json()).toMatchObject({ error: 'forbidden', reason: 'target_forbidden' });
+
+      const r3 = await app.request(`/api/machines/desk-binding?serverId=${encodeURIComponent(target)}`, {
+        method: 'POST', headers: cliHeaders, body: JSON.stringify({ teamId: teamAllowed, member: true }),
+      });
+      expect(r3.status).toBe(403);
+      expect(await r3.json()).toMatchObject({ error: 'forbidden', reason: 'target_forbidden' });
+    }
+
+    // Even for an in-scope machine, desk-binding targeting an out-of-scope team is rejected
+    const forbiddenGroupBind = await app.request(`/api/machines/desk-binding?serverId=${encodeURIComponent(ctlInAllowed)}`, {
+      method: 'POST', headers: cliHeaders, body: JSON.stringify({ teamId: teamBlocked, member: true }),
+    });
+    expect(forbiddenGroupBind.status).toBe(403);
+    expect(await forbiddenGroupBind.json()).toMatchObject({ error: 'forbidden', reason: 'target_forbidden' });
+    expect(await db.queryOne<{ team_id: string }>('SELECT team_id FROM machine_groups WHERE server_id = $1 AND team_id = $2', [ctlInAllowed, teamBlocked])).toBeNull();
+
+    // Plain team member (not owner/admin) still denied on rename/remark even if target is in CLI scope
+    await db.execute(
+      'UPDATE servers SET cli_control_enabled = TRUE, cli_control_team_ids = $2 WHERE id = $1',
+      [memberHost.serverId, [teamAllowed]],
+    );
+    const memberRename = await app.request(`/api/machines/${ctlInAllowed}/display-name`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memberHost.token}`, 'X-Server-Id': memberHost.serverId, 'content-type': 'application/json' },
+      body: JSON.stringify({ displayName: 'MemberAttempt' }),
+    });
+    expect(memberRename.status).toBe(404);
+
+    // Private-device source-host isolation (!cliPolicy): host in shared `teamAllowed` with block_private_devices=true
+    // MUST block owner's private/different-team machines while keeping common non-solo group machines editable.
+    await db.execute('INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)', [privateHost.serverId, teamAllowed, now]);
+    await setServerPrivateDeviceBlock(db, privateHost.serverId, ownerId, true);
+    const privOwnerAuthority = issueOwnerMachineAuthority({
+      type: OWNER_MACHINE_AUTHORITY_TYPE,
+      sub: ownerId,
+      sourceServerId: privateHost.serverId,
+      sessionName: 'deck_priv_brain',
+      projectName: 'priv-proj',
+      actionId: 'act-priv-owner',
+    }, JWT_KEY);
+    const privHeaders = {
+      Authorization: `Bearer ${privateHost.token}`,
+      'X-Server-Id': privateHost.serverId,
+      [SHARED_MACHINE_AUTHORITY_HEADER]: privOwnerAuthority,
+      'content-type': 'application/json',
+    };
+    const blockedPrivRename = await app.request(`/api/machines/${ctlSolo}/display-name`, {
+      method: 'POST', headers: privHeaders, body: JSON.stringify({ displayName: 'PrivFail' }),
+    });
+    expect(blockedPrivRename.status).toBe(403);
+    expect(await blockedPrivRename.json()).toMatchObject({ error: 'private_device_blocked_for_host' });
+
+    const blockedPrivBind = await app.request(`/api/machines/desk-binding?serverId=${encodeURIComponent(ctlSolo)}`, {
+      method: 'POST', headers: privHeaders, body: JSON.stringify({ teamId: teamAllowed, member: true }),
+    });
+    expect(blockedPrivBind.status).toBe(403);
+    expect(await blockedPrivBind.json()).toMatchObject({ error: 'private_device_blocked_for_host' });
+
+    const commonGroupRemark = await app.request(`/api/machines/${ctlInAllowed}/remark`, {
+      method: 'POST', headers: privHeaders, body: JSON.stringify({ remark: 'shared-ok' }),
+    });
+    expect(commonGroupRemark.status).toBe(200);
+    expect(await db.queryOne<{ display_name: string }>('SELECT display_name FROM servers WHERE id = $1', [ctlSolo])).toEqual({ display_name: 'SoloPrivate' });
   });
 });

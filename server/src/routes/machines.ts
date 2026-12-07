@@ -7,7 +7,7 @@ import { requireAuth } from '../security/authorization.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
-import { MACHINE_ACTION, evaluateMachineAction, type MachineAccessSource } from '../../../shared/machine-access-policy.js';
+import { MACHINE_ACTION, MACHINE_DENIAL_REASON, evaluateMachineAction, type MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
   NODE_ROLE,
@@ -32,6 +32,7 @@ import {
   listAccessibleControlledMachines,
   listHostCliControlledMachines,
   resolveControlledMachineManagementAccess,
+  resolveHostCliControlledMachineOperatorAccess,
 } from '../share/machine-access.js';
 import {
   resolveHostCliControlPolicy,
@@ -86,7 +87,8 @@ import {
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../../shared/shared-machine-authority.js';
 import { listActorOperableMachineAccess, resolveMachineOperationalUserWithReason } from '../share/shared-machine-authority.js';
-import { daemonScopeFailure, isSharedOrContributedServer, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { daemonScopeFailure, isSharedOrContributedServer, resolveDaemonCallerAuthority, type DaemonCallerAuthority } from '../security/daemon-scope.js';
+import { isPrivateDeviceBlockedForActorOnSource } from '../security/server-share-boundary.js';
 import {
   CONTROLLED_NODE_UPGRADE_STATUS,
   DAEMON_UPGRADE_DELIVERY_STATUS,
@@ -109,16 +111,81 @@ export const machinesRoutes = new Hono<{
   Variables: { userId: string; role: string; nodeRole?: string; authServerId?: string };
 }>();
 
+type OwnerOrInteractiveCaller = Extract<DaemonCallerAuthority, { ok: true }>;
+
 async function requireOwnerDaemonOrInteractiveUser<
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   E extends { Bindings: Env; Variables?: any },
->(c: Context<E>): Promise<Response | null> {
+>(c: Context<E>): Promise<
+  | { ok: true; caller: OwnerOrInteractiveCaller }
+  | { ok: false; response: Response }
+> {
   if (c.get('nodeRole' as never) === NODE_ROLE.CONTROLLED) {
-    return c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403);
+    return { ok: false, response: c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403) };
   }
   const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
-  if (!authority.ok) return daemonScopeFailure(c, authority);
-  return null;
+  if (!authority.ok) return { ok: false, response: daemonScopeFailure(c, authority) };
+  return { ok: true, caller: authority };
+}
+
+async function enforceDaemonTargetScope(
+  db: Database,
+  caller: OwnerOrInteractiveCaller,
+  targetServerId: string,
+  options: { targetOwnerUserId?: string | null; deskTeamId?: string; now: number },
+): Promise<
+  | { denied: Response }
+  | { denied: null }
+> {
+  if (!caller.isDaemon || caller.kind !== 'owner_daemon') return { denied: null };
+  const cliPolicy = await resolveHostCliControlPolicy(db, {
+    sourceServerId: caller.sourceServerId,
+    sourceOwnerUserId: caller.actorUserId,
+    authorityKind: caller.hasTurnAuthority ? 'owner' : 'absent',
+    now: options.now,
+  });
+  if (cliPolicy.enabled) {
+    const cliTarget = await resolveHostCliControlledMachineOperatorAccess(db, cliPolicy, targetServerId);
+    if (!cliTarget) {
+      return {
+        denied: new Response(JSON.stringify({ error: 'forbidden', reason: 'target_forbidden' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        }),
+      };
+    }
+    if (
+      options.deskTeamId !== undefined
+      && cliPolicy.mode !== 'owner_and_teams'
+      && !cliPolicy.authorizedTeamIds.includes(options.deskTeamId)
+    ) {
+      return {
+        denied: new Response(JSON.stringify({ error: 'forbidden', reason: 'target_forbidden' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        }),
+      };
+    }
+    return { denied: null };
+  }
+  if (await isPrivateDeviceBlockedForActorOnSource(db, {
+    sourceServerId: caller.sourceServerId,
+    actingUserId: caller.actorUserId,
+    targetServerId,
+    ...(options.targetOwnerUserId !== undefined ? { targetOwnerUserId: options.targetOwnerUserId } : {}),
+    now: options.now,
+  })) {
+    return {
+      denied: new Response(
+        JSON.stringify({
+          error: MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
+          reason: MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
+        }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      ),
+    };
+  }
+  return { denied: null };
 }
 
 /**
@@ -409,9 +476,9 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
 // POST /api/machines/:serverId/display-name — operator-controlled render name.
 // A deprecated legacy `ref_name` remains immutable so historical markers stay valid.
 machinesRoutes.post('/:serverId/display-name', requireAuth(), async (c) => {
-  const denied = await requireOwnerDaemonOrInteractiveUser(c);
-  if (denied) return denied;
-  const userId = c.get('userId' as never) as string;
+  const auth = await requireOwnerDaemonOrInteractiveUser(c);
+  if (!auth.ok) return auth.response;
+  const userId = auth.caller.actorUserId;
   const serverId = c.req.param('serverId') ?? '';
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
   const body = await c.req.json().catch(() => null);
@@ -419,9 +486,15 @@ machinesRoutes.post('/:serverId/display-name', requireAuth(), async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const displayName = normalizeMachineDisplayName(parsed.data.displayName);
   if (!displayName) return c.json({ error: MACHINE_REASONS.INVALID_DISPLAY_NAME }, 400);
+  const now = Date.now();
   // The label only: the owner and a group owner/admin (see ControlledMachineManagementScope).
-  const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now(), 'rename');
+  const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, now, 'rename');
   if (!access) return c.json({ error: 'not_found' }, 404);
+  const scope = await enforceDaemonTargetScope(c.env.DB, auth.caller, serverId, {
+    targetOwnerUserId: access.user_id,
+    now,
+  });
+  if (scope.denied) return scope.denied;
 
   const row = await c.env.DB.queryOne<{ previous_name: string | null }>(
     `UPDATE servers SET display_name = $2
@@ -443,9 +516,9 @@ machinesRoutes.post('/:serverId/display-name', requireAuth(), async (c) => {
 
 // POST /api/machines/:serverId/remark — operator-controlled short remark subtitle (<= 20 codepoints, nullable).
 machinesRoutes.post('/:serverId/remark', requireAuth(), async (c) => {
-  const denied = await requireOwnerDaemonOrInteractiveUser(c);
-  if (denied) return denied;
-  const userId = c.get('userId' as never) as string;
+  const auth = await requireOwnerDaemonOrInteractiveUser(c);
+  if (!auth.ok) return auth.response;
+  const userId = auth.caller.actorUserId;
   const serverId = c.req.param('serverId') ?? '';
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
   const body = await c.req.json().catch(() => null);
@@ -456,9 +529,15 @@ machinesRoutes.post('/:serverId/remark', requireAuth(), async (c) => {
   if (!normalized.ok) {
     return c.json({ error: normalized.error }, 400);
   }
+  const now = Date.now();
   // Same label-management scope as display-name: owner and machine-group owner/admin.
-  const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now(), 'rename');
+  const access = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, now, 'rename');
   if (!access) return c.json({ error: 'not_found' }, 404);
+  const scope = await enforceDaemonTargetScope(c.env.DB, auth.caller, serverId, {
+    targetOwnerUserId: access.user_id,
+    now,
+  });
+  if (scope.denied) return scope.denied;
 
   const row = await c.env.DB.queryOne<{ previous_remark: string | null }>(
     `UPDATE servers SET remark = $2
@@ -561,9 +640,9 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
 // default" would silently decide who can reach the machine. Every ambiguous or
 // unauthorized shape below fails closed and changes no membership.
 machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
-  const denied = await requireOwnerDaemonOrInteractiveUser(c);
-  if (denied) return denied;
-  const userId = c.get('userId' as never) as string;
+  const auth = await requireOwnerDaemonOrInteractiveUser(c);
+  if (!auth.ok) return auth.response;
+  const userId = auth.caller.actorUserId;
   const serverId = c.req.query('serverId')?.trim();
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
   const body = await c.req.json().catch(() => null);
@@ -578,6 +657,11 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
   }).safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body', reason: 'desk_required' }, 400);
   const { teamId, member } = parsed.data;
+  const scope = await enforceDaemonTargetScope(c.env.DB, auth.caller, serverId, {
+    deskTeamId: teamId,
+    now: Date.now(),
+  });
+  if (scope.denied) return scope.denied;
 
   const plugin = getLoadedEnterpriseServerPlugin();
   try {

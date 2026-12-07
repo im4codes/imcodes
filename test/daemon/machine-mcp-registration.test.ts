@@ -382,12 +382,19 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     }
   });
 
-  it('tools/call list_machines returns machines carrying role + os', async () => {
-    const client = await connect(okDeps);
+  it('tools/call list_machines returns machines carrying role + os and optional teamIds/teamNames', async () => {
+    const client = await connect({
+      ...okDeps,
+      listMachines: () => [
+        { name: CONTROLLED_NODE_ID_MIN, displayName: 'Win Box', os: 'win', online: true, execEnabled: true, role: NODE_ROLE.CONTROLLED, teamIds: ['t1'], teamNames: ['Ops'] },
+        { name: CONTROLLED_NODE_ID_MIN, displayName: 'Legacy Box', os: 'linux', online: true, execEnabled: false, role: NODE_ROLE.CONTROLLED },
+      ],
+    });
     const res = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: {} });
     expect(res.isError).toBeFalsy();
     const machines = (res.structuredContent as { machines: Array<Record<string, unknown>> }).machines;
-    expect(machines[0]).toMatchObject({ name: CONTROLLED_NODE_ID_MIN, role: 'controlled', os: 'win', online: true });
+    expect(machines[0]).toEqual({ name: CONTROLLED_NODE_ID_MIN, displayName: 'Win Box', role: 'controlled', os: 'win', online: true, execEnabled: true, teamIds: ['t1'], teamNames: ['Ops'] });
+    expect(machines[1]).toEqual({ name: CONTROLLED_NODE_ID_MIN, displayName: 'Legacy Box', role: 'controlled', os: 'linux', online: true, execEnabled: false });
     await client.close();
   });
 
