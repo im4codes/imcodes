@@ -1628,14 +1628,21 @@ describe('pro-extension thin Capacitor bridge', () => {
 
   it('reclaims UNUserNotificationCenter delegate in AppDelegate.swift and passes explicit empty Capacitor options through cleanly', async () => {
     const { readFileSync } = await import('node:fs');
-    const { resolve } = await import('node:path');
-    const appDelegate = readFileSync(resolve(process.cwd(), 'ios/App/App/AppDelegate.swift'), 'utf8');
+    const { dirname, resolve } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const appDelegate = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), '../ios/App/App/AppDelegate.swift'),
+      'utf8',
+    );
 
     expect(appDelegate).toContain('ensureNotificationCenterDelegate()');
     expect(appDelegate).toContain('forwardCapacitorWillPresent(notification)');
     expect(appDelegate).toContain('forwardCapacitorDidReceive(response)');
     expect(appDelegate).toContain('return capacitorOptions ?? [.banner, .sound, .badge]');
     expect(appDelegate).not.toMatch(/!capacitorOptions\.isEmpty/);
+    expect(appDelegate).toContain('static let voiceReplyActionId = "IMCODES_VOICE_REPLY"');
+    expect(appDelegate).toContain('IMCodesProLifecycle.shared.dispatchVoiceReply(');
+    expect(appDelegate).toContain('IMCodesProLifecycle.shared.onApproveInteractiveQuestion =');
 
     // Verify 3-way resolution contract: proHandled, explicit [], non-empty, nil fallback
     const resolveOpts = (proHandled: boolean, capacitorOptions: string[] | null): string[] => {

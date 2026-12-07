@@ -199,6 +199,23 @@ describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
     expect(appDelegate).toContain('router.pushNotificationHandler?.didReceive(response: response)');
     expect(appDelegate).toContain('router.localNotificationHandler?.didReceive(response: response)');
     expect(appDelegate).toContain('ProLiveActivityManager.shared.handleForegroundPushPresentation(');
+    expect(appDelegate).toContain('static let voiceReplyActionId = "IMCODES_VOICE_REPLY"');
+    expect(appDelegate).toContain('actions: [approveAction, voiceReplyAction, replyAction]');
+    expect(appDelegate).toContain('actions: [voiceReplyAction, replyAction]');
+    expect(appDelegate).toContain('IMCodesProLifecycle.shared.dispatchVoiceReply(');
+    expect(appDelegate).toContain('IMCodesProLifecycle.shared.onApproveInteractiveQuestion =');
+    expect(appDelegate).toContain('static func submitInteractiveAskAnswer(');
+    // All IMCodesProLifecycle references must stay strictly inside #if canImport(IMCodesProKit)
+    const unguardedMatches = appDelegate
+      .split('\n')
+      .reduce<{ depth: number; unguarded: string[] }>((acc, line) => {
+        const trimmed = line.trim();
+        if (/^#if\s+canImport\(IMCodesProKit\)/.test(trimmed)) acc.depth += 1;
+        else if (trimmed.startsWith('#endif') && acc.depth > 0) acc.depth -= 1;
+        else if (trimmed.includes('IMCodesProLifecycle') && acc.depth === 0) acc.unguarded.push(trimmed);
+        return acc;
+      }, { depth: 0, unguarded: [] });
+    expect(unguardedMatches.unguarded).toEqual([]);
   });
 
   it('typechecks SceneDelegate.swift + AppDelegate.swift together on macOS Catalyst SDK', async () => {

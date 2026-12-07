@@ -82,6 +82,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
         self.ensureNotificationCenterDelegate()
+        self.configureProLifecycleCallbacks()
         #if canImport(IMCodesProKit)
         IMCodesProLifecycle.shared.didBecomeActive(window: window)
         #endif
@@ -165,6 +166,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         if response.actionIdentifier == Self.approveRecommendedActionId
             || response.actionIdentifier == Self.directReplyActionId {
             Self.handleInteractiveAskQuestionResponse(response, completionHandler: completionHandler)
+            return
+        }
+        if response.actionIdentifier == Self.voiceReplyActionId {
+            let userInfo = response.notification.request.content.userInfo
+            let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self.registerLocalPluginsIfNeeded()
+            ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
+            ShareReceiverPlugin.shared.flushToWebView()
+            #if canImport(IMCodesProKit)
+            DispatchQueue.main.async {
+                IMCodesProLifecycle.shared.dispatchVoiceReply(
+                    serverId: serverId.isEmpty ? nil : serverId,
+                    sessionName: session.isEmpty ? nil : session
+                )
+            }
+            #endif
+            completionHandler()
             return
         }
         if Self.isShareInboxNotification(response.notification.request) {
@@ -253,6 +272,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
         self.ensureNotificationCenterDelegate()
+        self.configureProLifecycleCallbacks()
         #if canImport(IMCodesProKit)
         IMCodesProLifecycle.shared.didBecomeActive(window: window)
         #endif
@@ -366,6 +386,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
 
         ensureNotificationCenterDelegate()
+        configureProLifecycleCallbacks()
 
         if !didRegisterLocalPlugins {
             bridge.registerPluginInstance(AuthSessionPlugin())
@@ -394,6 +415,26 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 refreshMacHostSignal(webView)
             }
         }
+    }
+
+    private func configureProLifecycleCallbacks() {
+        #if canImport(IMCodesProKit)
+        IMCodesProLifecycle.shared.onApproveInteractiveQuestion = { request, completion in
+            Self.submitInteractiveAskAnswer(
+                serverId: request.serverId,
+                session: request.sessionName,
+                toolUseId: request.toolUseId,
+                notifUserId: request.userId,
+                notifServerOrigin: request.serverOrigin,
+                replyAuth: request.replyAuth,
+                answer: request.answer,
+                title: request.notificationTitle,
+                removeNotificationIdentifier: nil,
+                postErrorNotification: false,
+                completion: completion
+            )
+        }
+        #endif
     }
 
     static func isMacDesktopHost(isiOSAppOnMac: Bool, isMacCatalyst: Bool) -> Bool {
@@ -1078,6 +1119,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     static let askQuestionCategoryId = "IMCODES_ASK_QUESTION"
     static let askQuestionReplyOnlyCategoryId = "IMCODES_ASK_QUESTION_REPLY"
     static let approveRecommendedActionId = "IMCODES_APPROVE_RECOMMENDED"
+    static let voiceReplyActionId = "IMCODES_VOICE_REPLY"
     static let directReplyActionId = "IMCODES_DIRECT_REPLY"
     private static let pushReplyLogger = Logger(subsystem: "com.im.codes", category: "PushReply")
     private static let replyStateLock = NSLock()
@@ -1142,15 +1184,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         return origin
     }
 
-    private static func localizedNotificationActionStrings() -> (approve: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
+    private static func localizedNotificationActionStrings() -> (approve: String, voiceReply: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
         let lang = (Locale.preferredLanguages.first ?? "en").lowercased()
         if lang.hasPrefix("zh-hant") || lang.hasPrefix("zh-tw") || lang.hasPrefix("zh-hk") || lang.hasPrefix("zh-mo") {
-            return ("批准推薦", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
+            return ("批准推薦", "語音回覆", "回覆", "傳送", "輸入回覆...", "回覆發送失敗", "請打開應用後重試。")
         }
         if lang.hasPrefix("zh") {
-            return ("批准推荐", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
+            return ("批准推荐", "语音回复", "回复", "发送", "输入回复...", "回复发送失败", "请打开应用后重试。")
         }
-        return ("Approve Recommended", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
+        return ("Approve Recommended", "Voice Reply", "Reply", "Send", "Type a reply...", "Reply Failed", "Open IM.codes to retry.")
     }
 
     static func registerInteractiveNotificationCategories() {
@@ -1159,6 +1201,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             identifier: approveRecommendedActionId,
             title: strings.approve,
             options: [.authenticationRequired]
+        )
+        let voiceReplyAction = UNNotificationAction(
+            identifier: voiceReplyActionId,
+            title: strings.voiceReply,
+            options: [.foreground]
         )
         let replyAction = UNTextInputNotificationAction(
             identifier: directReplyActionId,
@@ -1169,13 +1216,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         )
         let askCategory = UNNotificationCategory(
             identifier: askQuestionCategoryId,
-            actions: [approveAction, replyAction],
+            actions: [approveAction, voiceReplyAction, replyAction],
             intentIdentifiers: [],
             options: []
         )
         let askReplyOnlyCategory = UNNotificationCategory(
             identifier: askQuestionReplyOnlyCategoryId,
-            actions: [replyAction],
+            actions: [voiceReplyAction, replyAction],
             intentIdentifiers: [],
             options: []
         )
@@ -1203,6 +1250,45 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             answer = ""
         }
 
+        let deliveredId = response.notification.request.identifier
+        let contentTitle = response.notification.request.content.title
+        submitInteractiveAskAnswer(
+            serverId: serverId,
+            session: session,
+            toolUseId: toolUseId,
+            notifUserId: notifUserId,
+            notifServerOrigin: notifServerOrigin,
+            replyAuth: replyAuth,
+            answer: answer,
+            title: contentTitle,
+            removeNotificationIdentifier: deliveredId,
+            postErrorNotification: true
+        ) { _ in
+            completionHandler()
+        }
+    }
+
+    static func submitInteractiveAskAnswer(
+        serverId rawServerId: String,
+        session rawSession: String,
+        toolUseId rawToolUseId: String,
+        notifUserId rawNotifUserId: String,
+        notifServerOrigin rawNotifServerOrigin: String,
+        replyAuth rawReplyAuth: String,
+        answer rawAnswer: String,
+        title: String,
+        removeNotificationIdentifier: String? = nil,
+        postErrorNotification: Bool = false,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        let serverId = rawServerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let session = rawSession.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolUseId = rawToolUseId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notifUserId = rawNotifUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notifServerOrigin = rawNotifServerOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replyAuth = rawReplyAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+        let answer = rawAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let (capturedGeneration, initialCreds): (UInt64, NotificationReplyCredentials?) = withReplyStateLock {
             (activeReplyAuthGeneration, NotificationReplyAuthStore.loadLocked())
         }
@@ -1212,7 +1298,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
               !notifUserId.isEmpty,
               !notifServerOrigin.isEmpty,
               !replyAuth.isEmpty,
-              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !answer.isEmpty,
               let creds = initialCreds,
               creds.userId == notifUserId,
               let baseURL = URL(string: creds.serverUrl),
@@ -1220,12 +1306,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
               let notifOriginUrl = URL(string: notifServerOrigin),
               let normalizedNotifOrigin = originString(for: notifOriginUrl),
               normalizedNotifOrigin == activeOrigin else {
-            postBackgroundAskAnswerErrorNotification(
-                title: response.notification.request.content.title,
-                serverId: serverId,
-                session: session
-            )
-            completionHandler()
+            if postErrorNotification {
+                postBackgroundAskAnswerErrorNotification(title: title, serverId: serverId, session: session)
+            }
+            DispatchQueue.main.async {
+                completion(false)
+            }
             return
         }
 
@@ -1246,12 +1332,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             "replyAuth": replyAuth,
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
-            postBackgroundAskAnswerErrorNotification(
-                title: response.notification.request.content.title,
-                serverId: serverId,
-                session: session
-            )
-            completionHandler()
+            if postErrorNotification {
+                postBackgroundAskAnswerErrorNotification(title: title, serverId: serverId, session: session)
+            }
+            DispatchQueue.main.async {
+                completion(false)
+            }
             return
         }
 
@@ -1263,38 +1349,50 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         request.setValue(creds.userId, forHTTPHeaderField: "x-imcodes-expected-user-id")
         request.httpBody = bodyData
 
-        let finishLock = NSLock()
-        var didFinish = false
-        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        final class FinishState: @unchecked Sendable {
+            let lock = NSLock()
+            var didFinish = false
+            var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        }
+        let finishState = FinishState()
         var dataTask: URLSessionDataTask?
 
-        let finishOnce: () -> Void = {
-            finishLock.lock()
-            if didFinish {
-                finishLock.unlock()
+        let finishOnce: @Sendable (Bool) -> Void = { confirmed in
+            finishState.lock.lock()
+            if finishState.didFinish {
+                finishState.lock.unlock()
                 return
             }
-            didFinish = true
-            let taskToEnd = bgTaskId
-            bgTaskId = .invalid
-            finishLock.unlock()
+            finishState.didFinish = true
+            let taskToEnd = finishState.bgTaskId
+            finishState.bgTaskId = .invalid
+            finishState.lock.unlock()
 
             DispatchQueue.main.async {
-                completionHandler()
+                completion(confirmed)
                 if taskToEnd != .invalid {
                     UIApplication.shared.endBackgroundTask(taskToEnd)
                 }
             }
         }
 
-        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "IMCodesAskAnswer") {
+        let startedBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "IMCodesAskAnswer") {
             let taskToCancel: URLSessionDataTask? = withReplyStateLock { dataTask }
             taskToCancel?.cancel()
-            finishOnce()
+            finishOnce(false)
         }
-
-        let deliveredId = response.notification.request.identifier
-        let contentTitle = response.notification.request.content.title
+        finishState.lock.lock()
+        if finishState.didFinish {
+            finishState.lock.unlock()
+            if startedBgTaskId != .invalid {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(startedBgTaskId)
+                }
+            }
+        } else {
+            finishState.bgTaskId = startedBgTaskId
+            finishState.lock.unlock()
+        }
 
         // Atomically verify generation & credential match + register + start task inside replyStateLock
         // so logout / account-switch invalidation can never miss a task about to start.
@@ -1305,7 +1403,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
               let liveBaseURL = URL(string: liveCreds.serverUrl),
               originString(for: liveBaseURL) == activeOrigin else {
             replyStateLock.unlock()
-            finishOnce()
+            finishOnce(false)
             return
         }
 
@@ -1324,16 +1422,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 isConfirmed = true
             }
             if isConfirmed {
-                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredId])
-            } else if authStillValid && (err as NSError?)?.code != NSURLErrorCancelled {
+                if let deliveredId = removeNotificationIdentifier, !deliveredId.isEmpty {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredId])
+                }
+            } else if postErrorNotification && authStillValid && (err as NSError?)?.code != NSURLErrorCancelled {
                 Self.pushReplyLogger.error("Background ask-answer failed: status=\(statusCode) err=\(err?.localizedDescription ?? "none")")
                 Self.postBackgroundAskAnswerErrorNotification(
-                    title: contentTitle,
+                    title: title,
                     serverId: serverId,
                     session: session
                 )
             }
-            finishOnce()
+            finishOnce(isConfirmed)
         }
         if let createdTask {
             dataTask = createdTask
@@ -1342,7 +1442,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             replyStateLock.unlock()
         } else {
             replyStateLock.unlock()
-            finishOnce()
+            finishOnce(false)
         }
     }
 
