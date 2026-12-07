@@ -23,6 +23,7 @@ import {
   getAuthIdentityEpoch,
   listControlledNodeRemoteInstallLinks,
   listMintableDesks,
+  listTeams,
   resolveExplicitTargetAccountScope,
   revokeControlledNodeRemoteInstallLink,
   subscribeAuthIdentityChange,
@@ -42,12 +43,14 @@ import {
   revokeMachine,
   setMachineAutoUnlock,
   setMachineExecEnabled,
+  setMachineGroupMembership,
   upgradeControlledMachine,
   getMachineUpgradeStatus,
   requestMachineUpgrade,
   type ControlledNodeArtifactMetadata,
   type ControlledNodeArtifactSelection,
   type ControlledNodeOs,
+  type MachineAccountScopeOptions,
 } from '../api/machines.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '@shared/controlled-node-auto-unlock.js';
 import {
@@ -100,7 +103,9 @@ import { RemoteDesktopReadiness } from './RemoteDesktopReadiness.js';
 import { RemoteDesktopGlyphIcon } from './DaemonRemoteDesktopControl.js';
 import { TeamManagementPanel } from './TeamManagementPanel.js';
 import {
+  formatTeamApiError,
   machineGroupsOf,
+  machineIsInGroup,
   machinesInGroup,
   resolveMachineGroup,
   useRememberedMachineGroup,
@@ -229,6 +234,165 @@ export interface ControlledNodesPanelProps {
 }
 
 const CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH = 640;
+
+interface MachineGroupPickerDialogProps {
+  machine: MachineListItem;
+  scopeArgs: [MachineAccountScopeOptions] | [];
+  onRefreshMachines: () => Promise<void>;
+  onOpenGroupsTab: () => void;
+  onClose: () => void;
+}
+
+function MachineGroupPickerDialog({
+  machine,
+  scopeArgs,
+  onRefreshMachines,
+  onOpenGroupsTab,
+  onClose,
+}: MachineGroupPickerDialogProps) {
+  const { t } = useTranslation();
+  const [teams, setTeams] = useState<TeamSummary[]>([]);
+  const [loadingTeams, setLoadingTeams] = useState(true);
+  const [groupError, setGroupError] = useState<string | null>(null);
+  const [busyTeamIds, setBusyTeamIds] = useState<Record<string, boolean>>({});
+  const [optimisticByTeamId, setOptimisticByTeamId] = useState<Record<string, boolean>>({});
+  const pendingTeamIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingTeams(true);
+    setGroupError(null);
+    setOptimisticByTeamId({});
+    setBusyTeamIds({});
+    pendingTeamIdsRef.current.clear();
+    void listTeams().then((rows) => {
+      if (!active) return;
+      setTeams(rows);
+      setLoadingTeams(false);
+    }).catch((cause) => {
+      if (!active) return;
+      setGroupError(formatTeamApiError(cause, t));
+      setLoadingTeams(false);
+    });
+    return () => { active = false; };
+  }, [machine.serverId, t]);
+
+  const visibleTeams = teams.filter(
+    (team) => team.role === 'owner' || team.role === 'admin' || machineIsInGroup(machine, team.id),
+  );
+
+  const toggleGroup = async (team: TeamSummary, nextChecked: boolean) => {
+    if (pendingTeamIdsRef.current.has(team.id)) return;
+    pendingTeamIdsRef.current.add(team.id);
+    setGroupError(null);
+    setBusyTeamIds((prev) => ({ ...prev, [team.id]: true }));
+    try {
+      await setMachineGroupMembership(machine.serverId, team.id, nextChecked, ...scopeArgs);
+      setOptimisticByTeamId((prev) => ({ ...prev, [team.id]: nextChecked }));
+      await onRefreshMachines();
+    } catch (cause) {
+      setGroupError(formatTeamApiError(cause, t));
+    } finally {
+      pendingTeamIdsRef.current.delete(team.id);
+      setBusyTeamIds((prev) => {
+        const next = { ...prev };
+        delete next[team.id];
+        return next;
+      });
+    }
+  };
+
+  return (
+    <div
+      class="ask-dialog-overlay"
+      data-testid={`controlled-node-group-dialog-${machine.serverId}`}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <div class="ask-dialog controlled-nodes-group-dialog" role="dialog" aria-modal="true" aria-labelledby={`group-picker-title-${machine.serverId}`}>
+        <div class="controlled-nodes-group-dialog-head">
+          <div>
+            <h3 id={`group-picker-title-${machine.serverId}`} class="controlled-nodes-group-dialog-title">
+              {t('controlled_nodes.manage_groups_title', { name: machine.displayName })}
+            </h3>
+            <p class="controlled-nodes-group-dialog-hint">{t('controlled_nodes.manage_groups_hint')}</p>
+          </div>
+          <button
+            type="button"
+            class="controlled-nodes-group-dialog-close"
+            aria-label={t('common.close')}
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+
+        {loadingTeams ? (
+          <p class="controlled-nodes-muted">{t('common.loading')}</p>
+        ) : visibleTeams.length === 0 && !groupError ? (
+          <div class="controlled-nodes-group-empty">
+            <p class="controlled-nodes-muted">{t('controlled_nodes.no_groups_yet')}</p>
+            <button
+              type="button"
+              class="controlled-nodes-action-btn"
+              data-testid={`controlled-node-group-open-tab-${machine.serverId}`}
+              onClick={() => {
+                onClose();
+                onOpenGroupsTab();
+              }}
+            >
+              {t('controlled_nodes.manage_groups_open_tab')}
+            </button>
+          </div>
+        ) : (
+          <div class="controlled-nodes-group-list">
+            {visibleTeams.map((team) => {
+              const checked = optimisticByTeamId[team.id] ?? machineIsInGroup(machine, team.id);
+              const busy = Boolean(busyTeamIds[team.id]);
+              return (
+                <label
+                  key={team.id}
+                  class={`controlled-nodes-group-option${checked ? ' is-checked' : ''}${busy ? ' is-busy' : ''}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy}
+                    data-testid={`controlled-node-group-checkbox-${machine.serverId}-${team.id}`}
+                    onChange={(e) => {
+                      void toggleGroup(team, (e.target as HTMLInputElement).checked);
+                    }}
+                  />
+                  <span class="controlled-nodes-group-option-name">{team.name}</span>
+                  <span class="controlled-nodes-group-option-role">
+                    {t(`controlled_nodes.team_role_${team.role}`)}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+
+        {groupError && (
+          <p class="controlled-nodes-error" role="alert">{groupError}</p>
+        )}
+
+        <div class="controlled-nodes-group-dialog-foot">
+          <button type="button" class="ask-btn-clear" onClick={onClose}>
+            {t('common.close')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function ControlledNodesPanel({
   isAdmin = false,
@@ -371,6 +535,7 @@ export function ControlledNodesPanel({
   const [remarkError, setRemarkError] = useState<string | null>(null);
   const [sharingMachine, setSharingMachine] = useState<MachineListItem | null>(null);
   const [sharingMachineSection, setSharingMachineSection] = useState<'account' | 'remote-desktop'>('account');
+  const [groupPickerServerId, setGroupPickerServerId] = useState<string | null>(null);
   const [manualInstallDialogMachine, setManualInstallDialogMachine] = useState<MachineListItem | null>(null);
   const [mobileActions, setMobileActions] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH,
@@ -1537,6 +1702,20 @@ export function ControlledNodesPanel({
         {editRemarkAction}
         <button
           type="button"
+          class="controlled-nodes-add-to-group controlled-nodes-menu-item"
+          data-testid={`controlled-node-add-to-group-${machine.serverId}`}
+          disabled={busyServerId === machine.serverId}
+          title={t('controlled_nodes.add_to_group')}
+          onClick={() => {
+            closeMobileActionMenu();
+            setGroupPickerServerId(machine.serverId);
+          }}
+        >
+          <span class="controlled-nodes-menu-icon" aria-hidden="true">⊞</span>
+          <span>{t('controlled_nodes.add_to_group')}</span>
+        </button>
+        <button
+          type="button"
           class="share-revoke-btn controlled-nodes-share controlled-nodes-menu-item"
           disabled={busyServerId === machine.serverId}
           onClick={() => {
@@ -1795,6 +1974,8 @@ export function ControlledNodesPanel({
             const isMenuOpen = mobileActionMenuServerId === m.serverId;
             const showOverflowMenu = hasOverflowActions(m);
             const upgradeMeta = resolveUpgradeMeta(m);
+            const role = machineAccessRole(m);
+            const canEditMachine = role === 'owner' || (role === 'participant' && m.canRename === true);
             return (
             <li
               key={m.serverId}
@@ -1833,7 +2014,22 @@ export function ControlledNodesPanel({
                       >×</button>
                     </div>
                   ) : (
-                    <span class="controlled-nodes-machine-name">{m.displayName}</span>
+                    <span class="controlled-nodes-machine-name-group">
+                      <span class="controlled-nodes-machine-name">{m.displayName}</span>
+                      {canEditMachine && (
+                        <button
+                          type="button"
+                          class="controlled-nodes-inline-rename"
+                          data-testid={`controlled-node-inline-rename-${m.serverId}`}
+                          disabled={busyServerId === m.serverId}
+                          aria-label={t('common.rename')}
+                          title={t('common.rename')}
+                          onClick={() => startRename(m.serverId, m.displayName)}
+                        >
+                          <span aria-hidden="true">✎</span>
+                        </button>
+                      )}
+                    </span>
                   )}
                   {m.accountBadge && (
                     <span class="account-origin-badge" data-testid={`controlled-node-account-badge-${m.serverId}`}>
@@ -1893,15 +2089,45 @@ export function ControlledNodesPanel({
                     </div>
                     {remarkError && <div class="controlled-nodes-remark-error" role="alert">{remarkError}</div>}
                   </div>
-                ) : m.remark && (
-                  <div
-                    class="controlled-nodes-machine-remark server-remark-subtitle"
-                    data-testid={`controlled-node-remark-${m.serverId}`}
-                    title={m.remark}
-                  >
-                    {m.remark}
+                ) : m.remark ? (
+                  <div class="controlled-nodes-remark-row">
+                    <div
+                      class="controlled-nodes-machine-remark server-remark-subtitle"
+                      data-testid={`controlled-node-remark-${m.serverId}`}
+                      title={m.remark}
+                    >
+                      {m.remark}
+                    </div>
+                    {canEditMachine && (
+                      <button
+                        type="button"
+                        class="controlled-nodes-inline-remark-btn"
+                        data-testid={`controlled-node-inline-remark-${m.serverId}`}
+                        disabled={busyServerId === m.serverId}
+                        aria-label={t('controlled_nodes.edit_remark')}
+                        title={t('controlled_nodes.edit_remark')}
+                        onClick={() => startEditRemark(m.serverId, m.remark)}
+                      >
+                        <span aria-hidden="true">✎</span>
+                      </button>
+                    )}
                   </div>
-                )}
+                ) : canEditMachine ? (
+                  <div class="controlled-nodes-remark-row is-empty">
+                    <button
+                      type="button"
+                      class="controlled-nodes-inline-remark-btn is-add"
+                      data-testid={`controlled-node-inline-remark-${m.serverId}`}
+                      disabled={busyServerId === m.serverId}
+                      aria-label={t('controlled_nodes.add_remark')}
+                      title={t('controlled_nodes.add_remark')}
+                      onClick={() => startEditRemark(m.serverId, m.remark)}
+                    >
+                      <span aria-hidden="true">📝</span>
+                      <span>+ {t('controlled_nodes.add_remark')}</span>
+                    </button>
+                  </div>
+                ) : null}
                 <div class="controlled-nodes-machine-meta">
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   {m.nodeId && (() => {
@@ -2472,6 +2698,22 @@ export function ControlledNodesPanel({
           onClose={() => setManualInstallDialogMachine(null)}
         />
       )}
+
+      {groupPickerServerId && (() => {
+        const groupPickerMachine = machines.find((item) => item.serverId === groupPickerServerId);
+        if (!groupPickerMachine) return null;
+        return (
+          <MachineGroupPickerDialog
+            machine={groupPickerMachine}
+            scopeArgs={machineScopeArgs(groupPickerMachine.serverId)}
+            onRefreshMachines={async () => {
+              await refreshPresence();
+            }}
+            onOpenGroupsTab={() => setTab('teams')}
+            onClose={() => setGroupPickerServerId(null)}
+          />
+        );
+      })()}
 
       {localGuestConnect && typeof document !== 'undefined' && createPortal(
         <RemoteDesktopGuestAccess

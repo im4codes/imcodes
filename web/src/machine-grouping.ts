@@ -157,3 +157,25 @@ export function useRememberedMachineGroup(active = true): [string, (group: strin
   }, []);
   return [group, setGroup];
 }
+
+const KNOWN_TEAM_API_ERROR_CODES = new Set([
+  'user_not_found',
+  'user_required',
+  'self_add_denied',
+  'group_manage_denied',
+  'desk_membership_required',
+  'group_has_machines',
+  'group_owner_required',
+  'group_name_required',
+  'group_name_too_long',
+]);
+
+/** Format group/team API errors consistently using `controlled_nodes.team_error_*` i18n keys. */
+export function formatTeamApiError(cause: unknown, t: (key: string) => string): string {
+  const rawCode = cause instanceof Error ? (cause as Error & { code?: unknown }).code : null;
+  const code = typeof rawCode === 'string' ? rawCode : null;
+  if (code && KNOWN_TEAM_API_ERROR_CODES.has(code)) {
+    return t(`controlled_nodes.team_error_${code}`);
+  }
+  return cause instanceof Error && cause.message ? cause.message : String(cause);
+}

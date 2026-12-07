@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
-  ApiError,
   addTeamMember,
   deleteTeam,
   renameTeam,
@@ -16,7 +15,7 @@ import {
 } from '../api.js';
 import type { MachineListItem } from '../api/machines.js';
 import { ConfirmButton } from './ConfirmButton.js';
-import { machineIsInGroup } from '../machine-grouping.js';
+import { formatTeamApiError, machineIsInGroup } from '../machine-grouping.js';
 
 /**
  * Teams: make one, put people in it, put machines in it.
@@ -50,21 +49,7 @@ export function TeamManagementPanel({
    * here -- a button that does nothing is indistinguishable from a broken app.
    */
   const report = (cause: unknown): void => {
-    const code = cause instanceof ApiError ? cause.code : null;
-    const known = code && [
-      'user_not_found',
-      'user_required',
-      'self_add_denied',
-      'group_manage_denied',
-      'desk_membership_required',
-      'group_has_machines',
-      'group_owner_required',
-      'group_name_required',
-      'group_name_too_long',
-    ].includes(code);
-    setError(known
-      ? t(`controlled_nodes.team_error_${code}`)
-      : cause instanceof Error && cause.message ? cause.message : String(cause));
+    setError(formatTeamApiError(cause, t));
   };
 
   const loadTeams = useCallback(async () => {

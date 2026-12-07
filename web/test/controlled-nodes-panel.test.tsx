@@ -103,6 +103,7 @@ vi.mock('../src/api/machines.js', async (importOriginal) => {
     revokeMachine: (...a: unknown[]) => revokeMachine(...a),
     renameMachine: (...a: unknown[]) => renameMachine(...a),
     updateMachineRemark: (...a: unknown[]) => updateMachineRemark(...a),
+    setMachineGroupMembership: (...a: unknown[]) => setMachineGroupMembership(...a),
     installMachineRemoteDesktopWorker: (...a: unknown[]) => installMachineRemoteDesktopWorker(...a),
     getMachineUpgradeStatus: (...a: unknown[]) => getMachineUpgradeStatus(...a),
     requestMachineUpgrade: (...a: unknown[]) => requestMachineUpgrade(...a),
@@ -4023,5 +4024,175 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('srv-remark-1', '输入法测试'));
 
     unmount();
+  });
+
+  it('provides inline rename and inline remark add/edit buttons on editable cards without opening the overflow menu, while hiding them for read-only viewers', async () => {
+    machines = [
+      machine({ serverId: 'own-unset', displayName: 'Node One', accessRole: 'owner', remark: null }),
+      machine({ serverId: 'own-set', displayName: 'Node Two', accessRole: 'owner', remark: '主力测试机' }),
+      machine({ serverId: 'part-can', displayName: 'Part Editable', accessRole: 'participant', canRename: true, remark: null }),
+      machine({ serverId: 'part-ro', displayName: 'Part Readonly', accessRole: 'participant', canRename: false, remark: '只读备注' }),
+      machine({ serverId: 'view-ro', displayName: 'Viewer Readonly', accessRole: 'viewer', canRename: false, remark: '访客备注' }),
+    ];
+
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Node One'));
+
+    // Overflow menu stays closed initially
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+
+    // Read-only participant & viewer have NO inline rename or inline remark buttons
+    expect(container.querySelector('[data-testid="controlled-node-inline-rename-part-ro"]')).toBeNull();
+    expect(container.querySelector('[data-testid="controlled-node-inline-remark-part-ro"]')).toBeNull();
+    expect(container.querySelector('[data-testid="controlled-node-inline-rename-view-ro"]')).toBeNull();
+    expect(container.querySelector('[data-testid="controlled-node-inline-remark-view-ro"]')).toBeNull();
+
+    // Editable participant (canRename=true) sees inline rename & inline add-remark controls
+    expect(container.querySelector('[data-testid="controlled-node-inline-rename-part-can"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="controlled-node-inline-remark-part-can"]')).not.toBeNull();
+
+    // 1. Inline rename directly next to Node One display name without opening ⋯ menu
+    const inlineRename = container.querySelector('[data-testid="controlled-node-inline-rename-own-unset"]') as HTMLButtonElement;
+    expect(inlineRename).not.toBeNull();
+    expect(inlineRename.closest('.controlled-nodes-machine-heading')).not.toBeNull();
+    fireEvent.click(inlineRename);
+    const renameInput = container.querySelector('.controlled-nodes-rename-input') as HTMLInputElement;
+    fireEvent.input(renameInput, { target: { value: 'Node One Renamed' } });
+    fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
+    await waitFor(() => expect(renameMachine).toHaveBeenCalledWith('own-unset', 'Node One Renamed'));
+
+    // 2. Inline add remark when remark is unset
+    const addRemarkBtn = container.querySelector('[data-testid="controlled-node-inline-remark-own-unset"]') as HTMLButtonElement;
+    expect(addRemarkBtn).not.toBeNull();
+    expect(addRemarkBtn.textContent).toContain('controlled_nodes.add_remark');
+    fireEvent.click(addRemarkBtn);
+    const addInput = container.querySelector('.controlled-nodes-remark-input') as HTMLInputElement;
+    fireEvent.input(addInput, { target: { value: '新建备注' } });
+    fireEvent.click(container.querySelector('.controlled-nodes-remark-editor .controlled-nodes-rename-save')!);
+    await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('own-unset', '新建备注'));
+
+    // 3. Inline edit remark when remark is already set
+    const editRemarkBtn = container.querySelector('[data-testid="controlled-node-inline-remark-own-set"]') as HTMLButtonElement;
+    expect(editRemarkBtn).not.toBeNull();
+    fireEvent.click(editRemarkBtn);
+    const editInput = container.querySelector('.controlled-nodes-remark-input') as HTMLInputElement;
+    expect(editInput.value).toBe('主力测试机');
+    fireEvent.input(editInput, { target: { value: '已更新备注' } });
+    fireEvent.click(container.querySelector('.controlled-nodes-remark-editor .controlled-nodes-rename-save')!);
+    await waitFor(() => expect(updateMachineRemark).toHaveBeenCalledWith('own-set', '已更新备注'));
+  });
+
+  it('adds "Add to group" in owner overflow menu to toggle multi-group membership, guard concurrent double-clicks, surface errors, and navigate on empty groups', async () => {
+    listTeams.mockResolvedValue([
+      { id: 'team-a', name: 'Alpha Group', role: 'owner' },
+      { id: 'team-b', name: 'Beta Group', role: 'admin' },
+      { id: 'team-c', name: 'Member ReadOnly', role: 'member' },
+    ]);
+    machines = [
+      machine({
+        serverId: 'srv-grp-1',
+        displayName: 'Group Box',
+        accessRole: 'owner',
+        teamIds: ['team-a'],
+        teamNames: ['Alpha Group'],
+      }),
+      machine({
+        serverId: 'srv-part-1',
+        displayName: 'Shared Box',
+        accessRole: 'participant',
+        canRename: true,
+      }),
+    ];
+
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Group Box'));
+
+    // Participant overflow menu does NOT show add-to-group
+    const triggers = container.querySelectorAll('.controlled-nodes-mobile-menu-trigger');
+    fireEvent.click(triggers[1]!);
+    expect(container.querySelector('[data-testid="controlled-node-add-to-group-srv-part-1"]')).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // Owner overflow menu shows add-to-group
+    fireEvent.click(triggers[0]!);
+    const addToGroupBtn = container.querySelector('[data-testid="controlled-node-add-to-group-srv-grp-1"]') as HTMLButtonElement;
+    expect(addToGroupBtn).not.toBeNull();
+    fireEvent.click(addToGroupBtn);
+
+    const dialog = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-grp-1"]');
+      if (!el) throw new Error('group dialog not open');
+      return el;
+    });
+    await waitFor(() => expect(dialog.textContent).toContain('Alpha Group'));
+    expect(dialog.textContent).toContain('Beta Group');
+    // Unaffiliated 'member' team without membership is omitted
+    expect(dialog.textContent).not.toContain('Member ReadOnly');
+
+    const cbA = container.querySelector('[data-testid="controlled-node-group-checkbox-srv-grp-1-team-a"]') as HTMLInputElement;
+    const cbB = container.querySelector('[data-testid="controlled-node-group-checkbox-srv-grp-1-team-b"]') as HTMLInputElement;
+    expect(cbA.checked).toBe(true);
+    expect(cbB.checked).toBe(false);
+
+    // Adding Beta Group must keep Alpha Group intact and prevent concurrent double submit on Beta
+    let resolveToggleB!: () => void;
+    setMachineGroupMembership.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveToggleB = resolve; }),
+    );
+    fireEvent.click(cbB);
+    fireEvent.click(cbB);
+    expect(setMachineGroupMembership).toHaveBeenCalledTimes(1);
+    expect(setMachineGroupMembership).toHaveBeenCalledWith('srv-grp-1', 'team-b', true);
+    await waitFor(() => expect(cbB.disabled).toBe(true));
+    resolveToggleB();
+    await waitFor(() => expect(cbB.disabled).toBe(false));
+    expect(cbB.checked).toBe(true);
+    expect(cbA.checked).toBe(true);
+    expect(refetch).toHaveBeenCalled();
+
+    // Error on toggle stays visible inside the modal and preserves previous checkbox state
+    setMachineGroupMembership.mockRejectedValueOnce(new ApiError(403, JSON.stringify({ error: 'group_manage_denied' })));
+    fireEvent.click(cbA);
+    await waitFor(() => expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('controlled_nodes.team_error_group_manage_denied'));
+    expect(cbA.checked).toBe(true);
+
+    // Close via Escape
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(container.querySelector('[data-testid="controlled-node-group-dialog-srv-grp-1"]')).toBeNull();
+
+    // Empty teams case shows empty hint and button navigating to Groups tab
+    listTeams.mockResolvedValueOnce([]);
+    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[0]!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-grp-1"]')!);
+    const openTabBtn = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controlled-node-group-open-tab-srv-grp-1"]');
+      if (!btn) throw new Error('open groups tab button not found');
+      return btn;
+    });
+    expect(container.textContent).toContain('controlled_nodes.no_groups_yet');
+    fireEvent.click(openTabBtn);
+    await waitFor(() => expect(container.querySelector('[data-testid="controlled-nodes-tab-teams"]')?.getAttribute('aria-selected')).toBe('true'));
+  });
+
+  it('defines new inline rename, remark, and group-picker translation keys across all 7 locales', () => {
+    const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const requiredKeys = [
+      'add_remark',
+      'edit_remark',
+      'add_to_group',
+      'manage_groups_title',
+      'manage_groups_hint',
+      'no_groups_yet',
+      'manage_groups_open_tab',
+    ];
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru']) {
+      const messages = JSON.parse(readFileSync(resolve(webRoot, `src/i18n/locales/${locale}.json`), 'utf8')) as {
+        controlled_nodes?: Record<string, string>;
+      };
+      for (const key of requiredKeys) {
+        expect(typeof messages.controlled_nodes?.[key], `${locale} missing controlled_nodes.${key}`).toBe('string');
+        expect(messages.controlled_nodes![key]!.trim().length, `${locale} empty controlled_nodes.${key}`).toBeGreaterThan(0);
+      }
+    }
   });
 });
