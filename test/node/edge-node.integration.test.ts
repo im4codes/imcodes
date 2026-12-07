@@ -292,9 +292,11 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       nodeRole: 'controlled',
     }));
 
+    let stderrLog = '';
     const child = spawn(binaryPath, ['--headless', '--credential', credPath, '--state-dir', stateDir], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    child.stderr.on('data', (d) => { stderrLog += d.toString(); });
 
     try {
       const auth = await waitFor(
@@ -332,9 +334,21 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         requestId: 'preauth-denied-dir',
         path: sampleDir,
       }));
+      // Pre-auth node_context notifications must succeed cleanly without rejection warnings
+      connectedWs!.send(JSON.stringify({
+        type: 'remote_desktop.node_context.current',
+        hostId: 'host_preauth_1',
+        daemonGeneration: 1,
+      }));
+      connectedWs!.send(JSON.stringify({
+        type: 'remote_desktop.node_context.unavailable',
+        daemonGeneration: 1,
+      }));
       await new Promise((r) => setTimeout(r, 150));
       expect(inboundMessages.some((m) => m.correlationId === 'preauth-denied-exec')).toBe(false);
       expect(inboundMessages.some((m) => m.requestId === 'preauth-denied-dir')).toBe(false);
+      expect(inboundMessages.some((m) => m.type === 'remote_desktop.terminal')).toBe(false);
+      expect(stderrLog).not.toContain('remote_desktop.node_context.');
 
       // Send complete authenticated heartbeat_ack -> adopts nodeId, unlocks session
       connectedWs!.send(JSON.stringify({
@@ -357,6 +371,19 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       );
       const pubId = JSON.parse(await readFile(join(stateDir, 'public-identity.json'), 'utf8'));
       expect(pubId.nodeId).toBe('9876543210');
+
+      // Post-auth node_context notifications must be accepted without protocol_error/worker_failed
+      connectedWs!.send(JSON.stringify({
+        type: 'remote_desktop.node_context.current',
+        hostId: 'host_postauth_1',
+        daemonGeneration: 2,
+      }));
+      connectedWs!.send(JSON.stringify({
+        type: 'remote_desktop.node_context.unavailable',
+        daemonGeneration: 2,
+      }));
+      await new Promise((r) => setTimeout(r, 100));
+      expect(inboundMessages.some((m) => m.type === 'remote_desktop.terminal')).toBe(false);
 
       const execShell = process.platform === 'win32' ? 'cmd' : 'sh';
       const execCmd = process.platform === 'win32' ? 'echo edge-exec-ok' : 'printf "edge-exec-ok\\n"';

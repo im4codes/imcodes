@@ -1012,6 +1012,450 @@ pub async fn accept_uds_worker(
     })
 }
 
+    #[allow(dead_code)]
+    pub const X11_SOCKET_DIR: &str = "/tmp/.X11-unix";
+    #[allow(dead_code)]
+    pub const LINUX_DESKTOP_DISPLAY_MARKER_PATH: &str = "/usr/local/lib/imcodes/desktop-display";
+    #[allow(dead_code)]
+    pub const LINUX_DESKTOP_SESSION_SCRIPT_PATH: &str =
+        "/usr/local/lib/imcodes/imcodes-desktop-session.sh";
+    #[allow(dead_code)]
+    pub const LINUX_DESKTOP_SESSION_SERVICE_PATH: &str =
+        "/etc/systemd/system/imcodes-desktop-session.service";
+    #[allow(dead_code)]
+    pub const LINUX_PASSWD_PATH: &str = "/etc/passwd";
+    #[allow(dead_code)]
+    pub const LINUX_RUNTIME_ROOT_DIR: &str = "/run";
+    #[allow(dead_code)]
+    pub const LINUX_RUN_USER_DIR: &str = "/run/user";
+    #[allow(dead_code)]
+    const DEFAULT_X11_DISPLAY_NUMBER: u32 = 99;
+    #[allow(dead_code)]
+    const PHYSICAL_X11_DISPLAY_THRESHOLD: u32 = 10;
+
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LinuxRuntimePathStat {
+        pub uid: u32,
+        pub gid: u32,
+        pub is_directory: bool,
+        pub is_socket: bool,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ResolveLinuxDisplayOptions<'a> {
+        pub display_marker_path: Option<&'a Path>,
+        pub session_script_path: Option<&'a Path>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    pub struct ResolveLinuxAudioOptions<'a> {
+        pub display_marker_path: Option<&'a Path>,
+        pub session_script_path: Option<&'a Path>,
+        pub session_service_path: Option<&'a Path>,
+        pub runtime_root_dir: Option<&'a Path>,
+        pub passwd_path: Option<&'a Path>,
+        pub run_user_dir: Option<&'a Path>,
+        pub current_uid: Option<u32>,
+    }
+
+    #[allow(dead_code)]
+    fn parse_digits_u32(s: &str) -> Option<u32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    }
+
+    #[allow(dead_code)]
+    fn parse_display_var_number(display: &str) -> Option<u32> {
+        let rest = display.strip_prefix(':')?;
+        match rest.split_once('.') {
+            Some((num, screen)) => {
+                parse_digits_u32(screen)?;
+                parse_digits_u32(num)
+            }
+            None => parse_digits_u32(rest),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn list_x11_display_numbers(socket_dir: &Path) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir(socket_dir) else {
+            return Vec::new();
+        };
+        let mut numbers: Vec<u32> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter_map(|name| name.strip_prefix('X').and_then(parse_digits_u32))
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
+    }
+
+    #[allow(dead_code)]
+    pub fn read_managed_linux_desktop_display_number(
+        display_marker_path: Option<&Path>,
+        session_script_path: Option<&Path>,
+    ) -> Option<u32> {
+        if let Some(marker) = display_marker_path {
+            if let Ok(raw) = std::fs::read_to_string(marker) {
+                if let Some(n) = raw.trim().strip_prefix(':').and_then(parse_digits_u32) {
+                    return Some(n);
+                }
+            }
+        }
+        if let Some(script_path) = session_script_path {
+            if let Ok(script) = std::fs::read_to_string(script_path) {
+                for line in script.lines() {
+                    let trimmed = line.trim_end();
+                    if let Some(num) = trimmed
+                        .strip_prefix("export DISPLAY=\":")
+                        .and_then(|s| s.strip_suffix('"'))
+                        .and_then(parse_digits_u32)
+                    {
+                        return Some(num);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(dead_code)]
+    pub fn resolve_linux_worker_display_env_with(
+        env: &HashMap<String, String>,
+        socket_dir: &Path,
+        accessible: Option<&[u32]>,
+        options: Option<&ResolveLinuxDisplayOptions<'_>>,
+    ) -> HashMap<String, String> {
+        if env.get("DISPLAY").is_some_and(|d| !d.is_empty()) {
+            return env.clone();
+        }
+        let numbers = list_x11_display_numbers(socket_dir);
+        let usable: Vec<u32> = match accessible {
+            Some(acc) => numbers
+                .iter()
+                .copied()
+                .filter(|n| acc.contains(n))
+                .collect(),
+            None => Vec::new(),
+        };
+        let chosen = if !usable.is_empty() {
+            let managed = match options {
+                Some(opts) => read_managed_linux_desktop_display_number(
+                    opts.display_marker_path,
+                    opts.session_script_path,
+                ),
+                None if socket_dir == Path::new(X11_SOCKET_DIR) => {
+                    read_managed_linux_desktop_display_number(
+                        Some(Path::new(LINUX_DESKTOP_DISPLAY_MARKER_PATH)),
+                        Some(Path::new(LINUX_DESKTOP_SESSION_SCRIPT_PATH)),
+                    )
+                }
+                None => None,
+            };
+            if let Some(m) = managed.filter(|m| usable.contains(m)) {
+                Some(m)
+            } else if let Some(&phys) = usable.iter().find(|&&n| n < PHYSICAL_X11_DISPLAY_THRESHOLD) {
+                Some(phys)
+            } else if usable.contains(&DEFAULT_X11_DISPLAY_NUMBER) {
+                Some(DEFAULT_X11_DISPLAY_NUMBER)
+            } else {
+                usable.first().copied()
+            }
+        } else {
+            numbers.first().copied()
+        };
+        let mut out = env.clone();
+        out.insert(
+            "DISPLAY".to_string(),
+            format!(":{}", chosen.unwrap_or(DEFAULT_X11_DISPLAY_NUMBER)),
+        );
+        out
+    }
+
+    #[allow(dead_code)]
+    struct ParsedManagedDesktopUnit {
+        user: String,
+        runtime_dir_name: String,
+    }
+
+    #[allow(dead_code)]
+    fn parse_managed_desktop_service_unit(unit_content: &str) -> Option<ParsedManagedDesktopUnit> {
+        let mut user: Option<String> = None;
+        let mut runtime_dir_name = "imcodes-desktop".to_string();
+        let mut in_service = false;
+        for raw_line in unit_content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_service = line == "[Service]";
+                continue;
+            }
+            if !in_service {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if key == "User" && !val.is_empty() {
+                user = Some(val.to_string());
+            } else if key == "RuntimeDirectory" && !val.is_empty() {
+                let first = val.split_whitespace().next()?;
+                if first.is_empty() || first.contains('/') || first.contains("..") {
+                    return None;
+                }
+                runtime_dir_name = first.to_string();
+            }
+        }
+        let user = user.filter(|u| u != "root")?;
+        Some(ParsedManagedDesktopUnit {
+            user,
+            runtime_dir_name,
+        })
+    }
+
+    #[allow(dead_code)]
+    struct PasswdUserEntry {
+        uid: u32,
+        gid: u32,
+        home: String,
+    }
+
+    #[allow(dead_code)]
+    fn lookup_passwd_user(passwd_content: &str, user_name: &str) -> Option<PasswdUserEntry> {
+        for raw_line in passwd_content.lines() {
+            if raw_line.is_empty() || raw_line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = raw_line.split(':').collect();
+            if fields.len() < 6 || fields[0] != user_name {
+                continue;
+            }
+            let uid = fields[2].parse::<u32>().ok().filter(|&u| u > 0)?;
+            let gid = fields[3].parse::<u32>().ok().filter(|&g| g > 0)?;
+            let home = fields[5];
+            if home.is_empty() {
+                return None;
+            }
+            return Some(PasswdUserEntry {
+                uid,
+                gid,
+                home: home.to_string(),
+            });
+        }
+        None
+    }
+
+    #[allow(dead_code)]
+    pub fn resolve_linux_worker_audio_env_with<F>(
+        env: &HashMap<String, String>,
+        options: &ResolveLinuxAudioOptions<'_>,
+        stat_fn: F,
+    ) -> HashMap<String, String>
+    where
+        F: Fn(&Path) -> Option<LinuxRuntimePathStat>,
+    {
+        let has_explicit_pulse = env.get("PULSE_SERVER").is_some_and(|v| !v.is_empty());
+        let has_explicit_policy = env
+            .get("IMCODES_RD_AUDIO_POLICY")
+            .is_some_and(|v| !v.is_empty());
+        let has_explicit_uid = env.get("IMCODES_RD_AUDIO_UID").is_some_and(|v| !v.is_empty());
+        if has_explicit_pulse || has_explicit_policy || has_explicit_uid {
+            return env.clone();
+        }
+
+        let mut out = env.clone();
+        let chosen_display = env
+            .get("DISPLAY")
+            .and_then(|d| parse_display_var_number(d));
+        let managed_display = read_managed_linux_desktop_display_number(
+            options.display_marker_path,
+            options.session_script_path,
+        );
+
+        if chosen_display.is_some() && chosen_display == managed_display {
+            if let (Some(service_path), Some(runtime_root), Some(passwd_path)) = (
+                options.session_service_path,
+                options.runtime_root_dir,
+                options.passwd_path,
+            ) {
+                if let (Ok(unit_content), Ok(passwd_content)) = (
+                    std::fs::read_to_string(service_path),
+                    std::fs::read_to_string(passwd_path),
+                ) {
+                    if let Some(parsed_unit) = parse_managed_desktop_service_unit(&unit_content) {
+                        if let Some(user_entry) =
+                            lookup_passwd_user(&passwd_content, &parsed_unit.user)
+                        {
+                            if options
+                                .current_uid
+                                .is_none_or(|uid| uid == 0 || uid == user_entry.uid)
+                            {
+                                let runtime_dir = runtime_root.join(&parsed_unit.runtime_dir_name);
+                                let pulse_socket = runtime_dir.join("pulse").join("native");
+                                let runtime_stat = stat_fn(&runtime_dir);
+                                let socket_stat = stat_fn(&pulse_socket);
+                                let runtime_bad = runtime_stat
+                                    .is_some_and(|s| !s.is_directory || s.uid != user_entry.uid);
+                                let socket_bad = socket_stat
+                                    .is_some_and(|s| !s.is_socket || s.uid != user_entry.uid);
+                                if runtime_bad || socket_bad {
+                                    out.insert(
+                                        "IMCODES_RD_AUDIO_POLICY".to_string(),
+                                        "disabled".to_string(),
+                                    );
+                                    return out;
+                                }
+                                let rt_str = runtime_dir.to_string_lossy().into_owned();
+                                let sock_str = pulse_socket.to_string_lossy().into_owned();
+                                out.insert(
+                                    "IMCODES_RD_AUDIO_POLICY".to_string(),
+                                    "managed".to_string(),
+                                );
+                                out.insert("XDG_RUNTIME_DIR".to_string(), rt_str.clone());
+                                out.insert("PULSE_SERVER".to_string(), format!("unix:{sock_str}"));
+                                out.insert("IMCODES_RD_AUDIO_RUNTIME_DIR".to_string(), rt_str);
+                                out.insert("IMCODES_RD_AUDIO_SOCKET".to_string(), sock_str);
+                                out.insert(
+                                    "IMCODES_RD_AUDIO_UID".to_string(),
+                                    user_entry.uid.to_string(),
+                                );
+                                out.insert(
+                                    "IMCODES_RD_AUDIO_GID".to_string(),
+                                    user_entry.gid.to_string(),
+                                );
+                                out.insert("IMCODES_RD_AUDIO_HOME".to_string(), user_entry.home);
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(run_user_dir), Some(uid)) = (options.run_user_dir, options.current_uid) {
+            if uid > 0 {
+                let user_runtime_dir = run_user_dir.join(uid.to_string());
+                let user_pulse_socket = user_runtime_dir.join("pulse").join("native");
+                let rt_ok = stat_fn(&user_runtime_dir)
+                    .is_some_and(|s| s.is_directory && s.uid == uid);
+                let sock_ok = stat_fn(&user_pulse_socket)
+                    .is_some_and(|s| s.is_socket && s.uid == uid);
+                if rt_ok && sock_ok {
+                    let rt_str = user_runtime_dir.to_string_lossy().into_owned();
+                    let sock_str = user_pulse_socket.to_string_lossy().into_owned();
+                    out.insert("IMCODES_RD_AUDIO_POLICY".to_string(), "user".to_string());
+                    out.insert("XDG_RUNTIME_DIR".to_string(), rt_str.clone());
+                    out.insert("PULSE_SERVER".to_string(), format!("unix:{sock_str}"));
+                    out.insert("IMCODES_RD_AUDIO_RUNTIME_DIR".to_string(), rt_str);
+                    out.insert("IMCODES_RD_AUDIO_SOCKET".to_string(), sock_str);
+                    return out;
+                }
+            }
+        }
+
+        out.insert(
+            "IMCODES_RD_AUDIO_POLICY".to_string(),
+            "disabled".to_string(),
+        );
+        out
+    }
+
+    #[cfg(unix)]
+    async fn probe_x11_display(socket_path: &Path) -> bool {
+        use tokio::io::AsyncReadExt;
+        const X11_SETUP_REQUEST: [u8; 12] = [0x6c, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let fut = async {
+            let mut stream = tokio::net::UnixStream::connect(socket_path).await.ok()?;
+            stream.write_all(&X11_SETUP_REQUEST).await.ok()?;
+            let mut buf = [0u8; 8];
+            let n = stream.read(&mut buf).await.ok()?;
+            Some(n > 0 && buf[0] == 1)
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_millis(1500), fut).await,
+            Ok(Some(true))
+        )
+    }
+
+    #[cfg(unix)]
+    pub async fn accessible_x11_display_numbers(socket_dir: &Path) -> Vec<u32> {
+        let numbers = list_x11_display_numbers(socket_dir);
+        let mut futs = Vec::with_capacity(numbers.len());
+        for n in numbers {
+            let sock = socket_dir.join(format!("X{n}"));
+            futs.push(async move {
+                if probe_x11_display(&sock).await {
+                    Some(n)
+                } else {
+                    None
+                }
+            });
+        }
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn default_linux_runtime_path_stat(path: &Path) -> Option<LinuxRuntimePathStat> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::metadata(path).ok()?;
+        Some(LinuxRuntimePathStat {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            is_directory: meta.is_dir(),
+            is_socket: meta.file_type().is_socket(),
+        })
+    }
+
+    #[cfg(unix)]
+    pub async fn resolve_linux_worker_runtime_env(
+        base_env: &HashMap<String, String>,
+        socket_dir: &Path,
+    ) -> HashMap<String, String> {
+        let display_env = if base_env.get("DISPLAY").is_some_and(|d| !d.is_empty()) {
+            base_env.clone()
+        } else {
+            let accessible = accessible_x11_display_numbers(socket_dir).await;
+            resolve_linux_worker_display_env_with(base_env, socket_dir, Some(&accessible), None)
+        };
+        let current_uid = Some(unsafe { libc::geteuid() } as u32);
+        let audio_opts = if socket_dir == Path::new(X11_SOCKET_DIR) {
+            ResolveLinuxAudioOptions {
+                display_marker_path: Some(Path::new(LINUX_DESKTOP_DISPLAY_MARKER_PATH)),
+                session_script_path: Some(Path::new(LINUX_DESKTOP_SESSION_SCRIPT_PATH)),
+                session_service_path: Some(Path::new(LINUX_DESKTOP_SESSION_SERVICE_PATH)),
+                runtime_root_dir: Some(Path::new(LINUX_RUNTIME_ROOT_DIR)),
+                passwd_path: Some(Path::new(LINUX_PASSWD_PATH)),
+                run_user_dir: Some(Path::new(LINUX_RUN_USER_DIR)),
+                current_uid,
+            }
+        } else {
+            ResolveLinuxAudioOptions {
+                display_marker_path: None,
+                session_script_path: None,
+                session_service_path: None,
+                runtime_root_dir: None,
+                passwd_path: None,
+                run_user_dir: None,
+                current_uid,
+            }
+        };
+        resolve_linux_worker_audio_env_with(&display_env, &audio_opts, default_linux_runtime_path_stat)
+    }
+
 /// Spawns `imcodes-linux-remote-desktop-worker` using stdio JSONL pipes (matching `linux-remote-desktop-worker-host.ts`).
 #[allow(dead_code)]
 pub async fn spawn_linux_stdio_worker(
@@ -1019,8 +1463,31 @@ pub async fn spawn_linux_stdio_worker(
     connection_generation: u64,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
 ) -> Result<WorkerSessionHandle, String> {
+    let resolved_env = {
+        #[cfg(unix)]
+        {
+            let base: HashMap<String, String> = std::env::vars().collect();
+            resolve_linux_worker_runtime_env(&base, Path::new(X11_SOCKET_DIR)).await
+        }
+        #[cfg(not(unix))]
+        {
+            HashMap::<String, String>::new()
+        }
+    };
+    spawn_linux_stdio_worker_with_env(worker_path, connection_generation, event_tx, &resolved_env)
+        .await
+}
+
+#[allow(dead_code)]
+pub async fn spawn_linux_stdio_worker_with_env(
+    worker_path: &Path,
+    connection_generation: u64,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    env_overrides: &HashMap<String, String>,
+) -> Result<WorkerSessionHandle, String> {
     let mut cmd = tokio::process::Command::new(worker_path);
-    cmd.stdin(Stdio::piped())
+    cmd.envs(env_overrides)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
@@ -1789,5 +2256,221 @@ mod tests {
             WorkerInboundOutcome::Forward(v) if v["type"] == REMOTE_DESKTOP_MSG_TERMINAL
         ));
         assert!(!core.has_active_sessions());
+    }
+
+    #[test]
+    fn linux_display_and_audio_env_resolution_matches_node_host() {
+        let dir = std::env::temp_dir().join(format!("rd_lin_env_{}", Uuid::new_v4()));
+        let sock_dir = dir.join("X11-unix");
+        let imcodes_dir = dir.join("imcodes");
+        let systemd_dir = dir.join("systemd");
+        let run_dir = dir.join("run");
+        let run_user_dir = run_dir.join("user");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::create_dir_all(&imcodes_dir).unwrap();
+        fs::create_dir_all(&systemd_dir).unwrap();
+        fs::create_dir_all(&run_user_dir).unwrap();
+
+        // Socket files X0 (Xwayland login greeter), X98 (demo), X99 (managed)
+        fs::write(sock_dir.join("X0"), b"").unwrap();
+        fs::write(sock_dir.join("X98"), b"").unwrap();
+        fs::write(sock_dir.join("X99"), b"").unwrap();
+        let marker = imcodes_dir.join("desktop-display");
+        let script = imcodes_dir.join("imcodes-desktop-session.sh");
+        fs::write(&marker, ":99\n").unwrap();
+
+        // Explicit DISPLAY is never overridden
+        let explicit = HashMap::from([("DISPLAY".to_string(), ":7".to_string())]);
+        let disp_opts = ResolveLinuxDisplayOptions {
+            display_marker_path: Some(&marker),
+            session_script_path: Some(&script),
+        };
+        assert_eq!(
+            resolve_linux_worker_display_env_with(&explicit, &sock_dir, Some(&[99]), Some(&disp_opts))
+                .get("DISPLAY")
+                .map(String::as_str),
+            Some(":7")
+        );
+
+        // Prefers accessible managed display (:99) over inaccessible :0 / accessible :98
+        let empty = HashMap::new();
+        let resolved_disp = resolve_linux_worker_display_env_with(
+            &empty,
+            &sock_dir,
+            Some(&[98, 99]),
+            Some(&disp_opts),
+        );
+        assert_eq!(resolved_disp.get("DISPLAY").map(String::as_str), Some(":99"));
+
+        // Falls back to legacy session script when marker is missing
+        fs::remove_file(&marker).unwrap();
+        fs::write(&script, "#!/bin/sh\nexport DISPLAY=\":98\"\n").unwrap();
+        let resolved_script = resolve_linux_worker_display_env_with(
+            &empty,
+            &sock_dir,
+            Some(&[98, 99]),
+            Some(&disp_opts),
+        );
+        assert_eq!(
+            resolved_script.get("DISPLAY").map(String::as_str),
+            Some(":98")
+        );
+
+        // Falls back to :99 when socket dir is missing
+        let resolved_empty = resolve_linux_worker_display_env_with(
+            &empty,
+            &dir.join("missing-x11"),
+            None,
+            None,
+        );
+        assert_eq!(resolved_empty.get("DISPLAY").map(String::as_str), Some(":99"));
+
+        // Managed audio env resolves uid/gid/home/socket when managed unit & display match
+        fs::write(&marker, ":99\n").unwrap();
+        let service_file = systemd_dir.join("imcodes-desktop-session.service");
+        fs::write(
+            &service_file,
+            "[Unit]\nDescription=Desktop\n[Service]\nUser=desktopuser\nRuntimeDirectory=imcodes-desktop\n",
+        )
+        .unwrap();
+        let passwd_file = dir.join("passwd");
+        fs::write(
+            &passwd_file,
+            "root:x:0:0:root:/root:/bin/bash\ndesktopuser:x:1001:1002::/home/desktopuser:/bin/bash\n",
+        )
+        .unwrap();
+        let audio_opts = ResolveLinuxAudioOptions {
+            display_marker_path: Some(&marker),
+            session_script_path: Some(&script),
+            session_service_path: Some(&service_file),
+            runtime_root_dir: Some(&run_dir),
+            passwd_path: Some(&passwd_file),
+            run_user_dir: Some(&run_user_dir),
+            current_uid: Some(0),
+        };
+        let expected_rt = run_dir.join("imcodes-desktop");
+        let expected_sock = expected_rt.join("pulse").join("native");
+        let audio_managed = resolve_linux_worker_audio_env_with(&resolved_disp, &audio_opts, |p| {
+            if p == expected_rt {
+                Some(LinuxRuntimePathStat {
+                    uid: 1001,
+                    gid: 1002,
+                    is_directory: true,
+                    is_socket: false,
+                })
+            } else if p == expected_sock {
+                Some(LinuxRuntimePathStat {
+                    uid: 1001,
+                    gid: 1002,
+                    is_directory: false,
+                    is_socket: true,
+                })
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            audio_managed.get("IMCODES_RD_AUDIO_POLICY").map(String::as_str),
+            Some("managed")
+        );
+        assert_eq!(
+            audio_managed.get("XDG_RUNTIME_DIR"),
+            Some(&expected_rt.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            audio_managed.get("PULSE_SERVER"),
+            Some(&format!("unix:{}", expected_sock.display()))
+        );
+        assert_eq!(
+            audio_managed.get("IMCODES_RD_AUDIO_UID").map(String::as_str),
+            Some("1001")
+        );
+
+        // Wrong uid on pulse socket disables managed audio safely
+        let audio_bad_uid = resolve_linux_worker_audio_env_with(&resolved_disp, &audio_opts, |p| {
+            if p == expected_rt {
+                Some(LinuxRuntimePathStat {
+                    uid: 9999,
+                    gid: 9999,
+                    is_directory: true,
+                    is_socket: false,
+                })
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            audio_bad_uid.get("IMCODES_RD_AUDIO_POLICY").map(String::as_str),
+            Some("disabled")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_stdio_worker_passes_env_overrides_and_x11_socket_probe_filters_accessible() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let dir = std::env::temp_dir().join(format!("rd_x11_probe_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Bind a mock X11 unix socket X42 that accepts unauthenticated handshake ([1, ...])
+        let ok_sock = dir.join("X42");
+        let ok_listener = tokio::net::UnixListener::bind(&ok_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = ok_listener.accept().await {
+                let mut req = [0u8; 12];
+                let _ = s.read_exact(&mut req).await;
+                let _ = s.write_all(&[1, 0, 11, 0, 0, 0, 0, 0]).await;
+            }
+        });
+
+        // Bind a mock X11 unix socket X7 that rejects ([0, ...])
+        let bad_sock = dir.join("X7");
+        let bad_listener = tokio::net::UnixListener::bind(&bad_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = bad_listener.accept().await {
+                let mut req = [0u8; 12];
+                let _ = s.read_exact(&mut req).await;
+                let _ = s.write_all(&[0, 0, 11, 0, 0, 0, 0, 0]).await;
+            }
+        });
+
+        let resolved = resolve_linux_worker_runtime_env(&HashMap::new(), &dir).await;
+        assert_eq!(resolved.get("DISPLAY").map(String::as_str), Some(":42"));
+        assert_eq!(
+            resolved.get("IMCODES_RD_AUDIO_POLICY").map(String::as_str),
+            Some("disabled")
+        );
+
+        let script = dir.join("env-echo.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nread line\nprintf '{\"type\":\"remote_desktop.answer\",\"requestId\":\"req_1\",\"sessionId\":\"s1\",\"capability\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sdp\":\"%s|%s\"}\\n' \"$DISPLAY\" \"$IMCODES_RD_AUDIO_POLICY\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = spawn_linux_stdio_worker_with_env(&script, 1, ev_tx, &resolved)
+            .await
+            .unwrap();
+        handle.send(sample_prepare("s1", "view", 0)).unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            WorkerEvent::Line(line) => {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["sdp"], ":42|disabled");
+            }
+            WorkerEvent::Disconnected(e) => panic!("unexpected disconnect: {e}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

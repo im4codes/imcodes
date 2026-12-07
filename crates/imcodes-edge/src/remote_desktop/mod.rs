@@ -33,14 +33,15 @@ pub const REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY: &str =
 #[allow(dead_code)]
 pub const REMOTE_DESKTOP_DISPLAY_CONTROL_CAPABILITY: &str = "remote.desktop.display.control.v1";
 
-pub const REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT: &str = "local_consent";
-pub const REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY: &str = "capture_privacy";
-pub const REMOTE_DESKTOP_ADAPTER_INPUT: &str = "input";
-pub const REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN: &str = "lock_screen";
-pub const REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING: &str = "canonical_branding";
-pub const REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE: &str = "local_disclosure";
+pub const REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT: &str = "remote.desktop.consent.local.v1";
+pub const REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY: &str = "remote.desktop.privacy.capture.v1";
+pub const REMOTE_DESKTOP_ADAPTER_INPUT: &str = "remote.desktop.input.v1";
+pub const REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN: &str = "remote.desktop.lock_screen.v1";
+pub const REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING: &str = "remote.desktop.branding.canonical.v1";
+pub const REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE: &str = "remote.desktop.disclosure.local.v1";
 #[allow(dead_code)]
-pub const REMOTE_DESKTOP_ADAPTER_SIGNED_SHELL: &str = "signed_account_shell";
+pub const REMOTE_DESKTOP_ADAPTER_SIGNED_SHELL: &str = "remote.desktop.shell.signed.v1";
+pub const REMOTE_DESKTOP_RELAY_CAP_CAPABILITY: &str = "relay.bitrate-cap.v1";
 
 pub const REMOTE_DESKTOP_INSTALLABLE_CAPABILITY: &str = "remote.desktop.windows.installable.v1";
 pub const REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY: &str = "remote.desktop.macos.installable.v1";
@@ -65,6 +66,9 @@ pub const REMOTE_DESKTOP_MSG_TERMINAL: &str = "remote_desktop.terminal";
 pub const REMOTE_DESKTOP_INSTALL_MSG_REQUEST: &str = "remote_desktop.worker_install";
 pub const REMOTE_DESKTOP_INSTALL_MSG_STATE: &str = "remote_desktop.worker_install_state";
 pub const REMOTE_DESKTOP_PERMISSION_MSG_REQUEST: &str = "remote_desktop.permission_request";
+pub const REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT: &str = "remote_desktop.node_context.current";
+pub const REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE: &str =
+    "remote_desktop.node_context.unavailable";
 
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
     "controlled_node.worker_refresh_request";

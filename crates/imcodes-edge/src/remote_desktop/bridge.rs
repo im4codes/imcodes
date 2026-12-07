@@ -18,7 +18,8 @@ use crate::remote_desktop::{
     REMOTE_DESKTOP_INSTALL_MSG_STATE, REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
     REMOTE_DESKTOP_INSTALL_STATE_FAILED, REMOTE_DESKTOP_INSTALL_STATE_INSTALLED,
     REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP,
-    REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_PERMISSION_MSG_REQUEST,
+    REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+    REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE, REMOTE_DESKTOP_PERMISSION_MSG_REQUEST,
     REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED,
     REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE, REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED,
     REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, WORKER_REFRESH_PHASE_DEFERRED,
@@ -1364,6 +1365,11 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         out_tx: &mpsc::UnboundedSender<Value>,
         auth_rx: &watch::Receiver<bool>,
     ) -> bool {
+        if msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT
+            || msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
+        {
+            return true;
+        }
         let origin_epoch = {
             let outbound = self.inner.outbound.lock().unwrap();
             let current_epoch = self.inner.auth_epoch.load(Ordering::Acquire);
@@ -2766,6 +2772,67 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(bridge.inner.session_queues.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_messages_dispatch_cleanly_without_error() {
+        let dir = std::env::temp_dir().join(format!("rd_br_ctx_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Pre-auth (before on_authenticated)
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_1",
+                "daemonGeneration": 1
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(out_rx.try_recv().is_err());
+
+        // Post-auth
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_1",
+                "daemonGeneration": 2
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+                "daemonGeneration": 2
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(out_rx.try_recv().is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

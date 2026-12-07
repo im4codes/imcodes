@@ -45,6 +45,11 @@ pub enum InboundDecision {
 }
 
 pub fn is_privileged_command(msg_type: &str) -> bool {
+    if msg_type == crate::remote_desktop::REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT
+        || msg_type == crate::remote_desktop::REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
+    {
+        return false;
+    }
     msg_type == "machine.exec"
         || msg_type == "daemon.upgrade"
         || msg_type == "daemon.upgrade_blocked_ack"
@@ -1385,6 +1390,180 @@ mod tests {
         let replayed = out_rx.try_recv().unwrap();
         assert_eq!(replayed["type"], "daemon.upgrade_blocked");
         assert_eq!(replayed["reason"], "version_probe_failed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_notifications_are_accepted_pre_and_post_auth_and_caps_stay_within_limit() {
+        use crate::remote_desktop::artifact::{
+            linux_verified_capabilities, macos_verified_capabilities, windows_verified_capabilities,
+        };
+        use crate::remote_desktop::{
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT, REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+        };
+
+        assert!(!is_privileged_command(REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT));
+        assert!(!is_privileged_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
+        ));
+        assert!(is_privileged_command("remote_desktop.prepare"));
+
+        let dir = std::env::temp_dir().join(format!("ws_node_ctx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: dir.join("credential.json"),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_ctx".into(),
+            server_url: "https://imcodes.test".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: ABI_PROFILE_EDGE.into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            cred.server_id.clone(),
+            cred.server_url.clone(),
+            cfg.clone(),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let bridge: Arc<dyn RemoteDesktopBridge> =
+            Arc::new(crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
+                cfg.clone(),
+                cred_shared.clone(),
+            ));
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let mut session = SessionAuthState::default();
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
+        let current_frame = json!({
+            "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            "hostId": "host_canonical_1",
+            "daemonGeneration": 1
+        })
+        .to_string();
+        let unavail_frame = json!({
+            "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+            "daemonGeneration": 1
+        })
+        .to_string();
+        let hb_ack = json!({
+            "type": "heartbeat_ack",
+            "serverId": cred.server_id,
+            "nodeId": cred.node_id,
+            "abiProfile": "edge"
+        })
+        .to_string();
+
+        // Pre-auth notifications succeed with no error/reconnect/outbound noise
+        for frame in [&current_frame, &unavail_frame] {
+            assert_eq!(
+                handle_inbound_text_frame_with_probe_mode(
+                    frame,
+                    &mut session,
+                    &auth_tx,
+                    &auth_rx,
+                    &cred_shared,
+                    &cfg,
+                    &exec_worker,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &bridge,
+                    &out_tx,
+                    &shutdown_tx,
+                    false,
+                )
+                .await,
+                InboundDecision::Continue
+            );
+            assert!(out_rx.try_recv().is_err());
+        }
+
+        // Authenticate via heartbeat_ack, then re-verify post-auth delivery
+        assert_eq!(
+            handle_inbound_text_frame_with_probe_mode(
+                &hb_ack,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+                false,
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        for frame in [&current_frame, &unavail_frame] {
+            assert_eq!(
+                handle_inbound_text_frame_with_probe_mode(
+                    frame,
+                    &mut session,
+                    &auth_tx,
+                    &auth_rx,
+                    &cred_shared,
+                    &cfg,
+                    &exec_worker,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &bridge,
+                    &out_tx,
+                    &shutdown_tx,
+                    false,
+                )
+                .await,
+                InboundDecision::Continue
+            );
+            assert!(out_rx.try_recv().is_err());
+        }
+
+        // Verify total auth capabilities for each platform stay <= MAX_AUTH_CAPABILITIES (32)
+        struct StaticCapsBridge(Vec<String>);
+        impl RemoteDesktopBridge for StaticCapsBridge {
+            fn capabilities(&self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+        for (posix, rd_caps) in [
+            (false, windows_verified_capabilities()),
+            (true, macos_verified_capabilities()),
+            (true, linux_verified_capabilities()),
+        ] {
+            let full = build_advertised_capabilities_for(&StaticCapsBridge(rd_caps), posix);
+            assert!(
+                full.len() <= MAX_AUTH_CAPABILITIES,
+                "capability count {} exceeds {MAX_AUTH_CAPABILITIES}",
+                full.len()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

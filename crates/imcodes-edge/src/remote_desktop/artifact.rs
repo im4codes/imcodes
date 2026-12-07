@@ -13,7 +13,8 @@ use crate::remote_desktop::{
     REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_LINUX_PLATFORM_DIR,
     REMOTE_DESKTOP_LINUX_WORKER_FILENAME, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
     REMOTE_DESKTOP_PLATFORM_LINUX, REMOTE_DESKTOP_PLATFORM_MAC,
-    REMOTE_DESKTOP_PROTOCOL_VERSION, REMOTE_DESKTOP_SESSION_CAPABILITY,
+    REMOTE_DESKTOP_PROTOCOL_VERSION, REMOTE_DESKTOP_RELAY_CAP_CAPABILITY,
+    REMOTE_DESKTOP_SESSION_CAPABILITY,
     REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
     REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME, REMOTE_DESKTOP_WIN_WORKER_FILENAME,
     REMOTE_DESKTOP_WORKER_IPC_VERSION, REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
@@ -923,9 +924,112 @@ pub fn verify_installed_macos_release_dir(
     Ok(manifest)
 }
 
-pub fn verify_linux_worker_dir(
+pub const LEGACY_LINUX_WORKER_DIR: &str = "/var/lib/imcodes-node/remote-desktop-worker/linux-x64";
+
+pub trait LinuxSharedLibVerifier: Send + Sync {
+    fn verify(&self, bin_path: &Path) -> Result<(), String>;
+}
+
+pub struct RealLinuxSharedLibVerifier;
+
+#[cfg(target_os = "linux")]
+fn run_bounded_lib_probe(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    env_pair: Option<(&str, &str)>,
+) -> Result<bool, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some((k, v)) = env_pair {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("lib_probe_spawn:{e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err("lib_probe_timeout".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("lib_probe_wait:{e}"));
+            }
+        }
+    };
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("lib_probe_exit:{}", status.code().unwrap_or(-1)));
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    Ok(!stdout.contains("not found") && !stderr.contains("not found"))
+}
+
+impl LinuxSharedLibVerifier for RealLinuxSharedLibVerifier {
+    fn verify(&self, bin_path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(ok) =
+                run_bounded_lib_probe(bin_path.as_os_str(), &[], Some(("LD_TRACE_LOADED_OBJECTS", "1")))
+            {
+                if ok {
+                    return Ok(());
+                }
+                return Err("linux_worker_missing_shared_libs".to_string());
+            }
+            match run_bounded_lib_probe(std::ffi::OsStr::new("ldd"), &[bin_path.as_os_str()], None)
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("linux_worker_missing_shared_libs".to_string()),
+                Err(e) => Err(format!("linux_worker_ldd_failed:{e}")),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = bin_path;
+            Err("linux_ldd_unsupported_os".to_string())
+        }
+    }
+}
+
+pub fn verify_linux_worker_dir_with(
     worker_dir: &Path,
     expected_arch: &str,
+    lib_verifier: &dyn LinuxSharedLibVerifier,
 ) -> Result<LinuxWorkerManifest, String> {
     if is_symlink_path(worker_dir) || !worker_dir.is_dir() {
         return Err("linux_worker_dir_invalid".to_string());
@@ -950,7 +1054,89 @@ pub fn verify_linux_worker_dir(
     if bytes.len() != manifest.artifact.size || sha256_hex(&bytes) != manifest.artifact.sha256 {
         return Err("linux_worker_sha256_mismatch".to_string());
     }
+    lib_verifier.verify(&bin)?;
     Ok(manifest)
+}
+
+#[allow(dead_code)]
+pub fn verify_linux_worker_dir(
+    worker_dir: &Path,
+    expected_arch: &str,
+) -> Result<LinuxWorkerManifest, String> {
+    verify_linux_worker_dir_with(worker_dir, expected_arch, &RealLinuxSharedLibVerifier)
+}
+
+/// Safely migrates a verified, non-symlink legacy Node.js Linux worker
+/// (`/var/lib/imcodes-node/remote-desktop-worker/linux-x64`) into `state_dir` when
+/// no verified worker is already installed there. Never overwrites an existing
+/// verified worker and leaves the legacy files intact for rollback.
+pub fn migrate_legacy_linux_worker_dir_with(
+    state_dir: &Path,
+    legacy_dir: &Path,
+    expected_arch: &str,
+    lib_verifier: &dyn LinuxSharedLibVerifier,
+) -> Result<bool, String> {
+    if expected_arch != "x64" {
+        return Ok(false);
+    }
+    let dest_dir = state_dir
+        .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+        .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+    if has_symlink_component_from(state_dir, &dest_dir) {
+        return Err("linux_worker_symlink_refused".to_string());
+    }
+    if verify_linux_worker_dir_with(&dest_dir, expected_arch, lib_verifier).is_ok() {
+        return Ok(false);
+    }
+    if is_symlink_path(legacy_dir)
+        || legacy_dir.parent().is_some_and(is_symlink_path)
+        || legacy_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .is_some_and(is_symlink_path)
+    {
+        return Err("linux_legacy_worker_symlink_refused".to_string());
+    }
+    let manifest = verify_linux_worker_dir_with(legacy_dir, expected_arch, lib_verifier)?;
+    let manifest_name = format!(
+        "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+    );
+    let src_bin = legacy_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+    let src_manifest = legacy_dir.join(&manifest_name);
+    if is_symlink_path(&src_bin) || is_symlink_path(&src_manifest) {
+        return Err("linux_legacy_worker_symlink_refused".to_string());
+    }
+    let m_bytes = fs::read(&src_manifest).map_err(|e| format!("linux_legacy_manifest_read:{e}"))?;
+    let bin_bytes = fs::read(&src_bin).map_err(|e| format!("linux_legacy_bin_read:{e}"))?;
+    if bin_bytes.len() != manifest.artifact.size || sha256_hex(&bin_bytes) != manifest.artifact.sha256 {
+        return Err("linux_legacy_worker_sha256_mismatch".to_string());
+    }
+    fs::create_dir_all(&dest_dir).map_err(|e| format!("linux_migrate_mkdir:{e}"))?;
+    if has_symlink_component_from(state_dir, &dest_dir) {
+        return Err("linux_worker_symlink_refused".to_string());
+    }
+    let dest_bin = dest_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+    let dest_manifest = dest_dir.join(&manifest_name);
+    if is_symlink_path(&dest_bin) || is_symlink_path(&dest_manifest) {
+        return Err("linux_worker_symlink_refused".to_string());
+    }
+    atomic_write_bytes(&dest_bin, &bin_bytes, true)?;
+    atomic_write_bytes(&dest_manifest, &m_bytes, false)?;
+    verify_linux_worker_dir_with(&dest_dir, expected_arch, lib_verifier)?;
+    Ok(true)
+}
+
+#[allow(dead_code)]
+pub fn migrate_legacy_linux_worker_if_present(state_dir: &Path) -> Result<bool, String> {
+    if runtime_os() != "linux" {
+        return Ok(false);
+    }
+    migrate_legacy_linux_worker_dir_with(
+        state_dir,
+        Path::new(LEGACY_LINUX_WORKER_DIR),
+        runtime_arch(),
+        &RealLinuxSharedLibVerifier,
+    )
 }
 
 pub fn discover_installed_worker_state(
@@ -958,7 +1144,17 @@ pub fn discover_installed_worker_state(
     feature_enabled: bool,
     override_exe: Option<&Path>,
 ) -> InstalledWorkerState {
-    discover_installed_worker_state_for_target(
+    let legacy_dir = {
+        #[cfg(target_os = "linux")]
+        {
+            Some(Path::new(LEGACY_LINUX_WORKER_DIR))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    };
+    discover_installed_worker_state_for_target_with_legacy(
         state_dir,
         feature_enabled,
         override_exe,
@@ -966,9 +1162,12 @@ pub fn discover_installed_worker_state(
         runtime_arch(),
         &RealMacosCodeSignVerifier,
         &RealWindowsAuthenticodeVerifier,
+        &RealLinuxSharedLibVerifier,
+        legacy_dir,
     )
 }
 
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn discover_installed_worker_state_for_target(
     state_dir: &Path,
     feature_enabled: bool,
@@ -977,6 +1176,32 @@ pub fn discover_installed_worker_state_for_target(
     arch: &str,
     macos_verifier: &dyn MacosCodeSignVerifier,
     win_verifier: &dyn WindowsAuthenticodeVerifier,
+    linux_verifier: &dyn LinuxSharedLibVerifier,
+) -> InstalledWorkerState {
+    discover_installed_worker_state_for_target_with_legacy(
+        state_dir,
+        feature_enabled,
+        override_exe,
+        os,
+        arch,
+        macos_verifier,
+        win_verifier,
+        linux_verifier,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn discover_installed_worker_state_for_target_with_legacy(
+    state_dir: &Path,
+    feature_enabled: bool,
+    override_exe: Option<&Path>,
+    os: &str,
+    arch: &str,
+    macos_verifier: &dyn MacosCodeSignVerifier,
+    win_verifier: &dyn WindowsAuthenticodeVerifier,
+    linux_verifier: &dyn LinuxSharedLibVerifier,
+    legacy_linux_dir: Option<&Path>,
 ) -> InstalledWorkerState {
     if !feature_enabled {
         return InstalledWorkerState {
@@ -1108,7 +1333,7 @@ pub fn discover_installed_worker_state_for_target(
                         == Some(REMOTE_DESKTOP_LINUX_WORKER_FILENAME)
                 {
                     if let Some(dir) = ov.parent() {
-                        if let Ok(m) = verify_linux_worker_dir(dir, arch) {
+                        if let Ok(m) = verify_linux_worker_dir_with(dir, arch, linux_verifier) {
                             return InstalledWorkerState {
                                 executable_path: Some(
                                     dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
@@ -1133,7 +1358,7 @@ pub fn discover_installed_worker_state_for_target(
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
             if !has_symlink_component_from(state_dir, &dir) {
-                if let Ok(m) = verify_linux_worker_dir(&dir, arch) {
+                if let Ok(m) = verify_linux_worker_dir_with(&dir, arch, linux_verifier) {
                     return InstalledWorkerState {
                         executable_path: Some(dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME)),
                         installed_version: Some(m.build.version),
@@ -1142,13 +1367,39 @@ pub fn discover_installed_worker_state_for_target(
                         installable: false,
                     };
                 }
+                if let Some(legacy) = legacy_linux_dir {
+                    if matches!(
+                        migrate_legacy_linux_worker_dir_with(
+                            state_dir,
+                            legacy,
+                            arch,
+                            linux_verifier,
+                        ),
+                        Ok(true)
+                    ) {
+                        if let Ok(m) = verify_linux_worker_dir_with(&dir, arch, linux_verifier) {
+                            return InstalledWorkerState {
+                                executable_path: Some(
+                                    dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+                                ),
+                                installed_version: Some(m.build.version),
+                                artifact_sha256: Some(m.artifact.sha256),
+                                capabilities: linux_verified_capabilities(),
+                                installable: false,
+                            };
+                        }
+                    }
+                }
             }
             InstalledWorkerState {
                 executable_path: None,
                 installed_version: None,
                 artifact_sha256: None,
-                capabilities: vec![CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string()],
-                installable: false,
+                capabilities: vec![
+                    REMOTE_DESKTOP_INSTALLABLE_CAPABILITY.to_string(),
+                    CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+                ],
+                installable: true,
             }
         }
         _ => InstalledWorkerState {
@@ -1182,6 +1433,7 @@ pub fn windows_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
     ]
 }
 
@@ -1198,6 +1450,7 @@ pub fn macos_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
     ]
 }
 
@@ -1211,6 +1464,7 @@ pub fn linux_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
         REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
+        REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
     ]
 }
 
@@ -1861,6 +2115,19 @@ mod tests {
         }
     }
 
+    struct MockLinuxSharedLibVerifier {
+        allow: bool,
+    }
+    impl LinuxSharedLibVerifier for MockLinuxSharedLibVerifier {
+        fn verify(&self, _bin_path: &Path) -> Result<(), String> {
+            if self.allow {
+                Ok(())
+            } else {
+                Err("linux_worker_missing_shared_libs".to_string())
+            }
+        }
+    }
+
     fn build_macos_component_set(team_id: &str) -> Vec<u8> {
         let w = b"worker-bin-bytes".to_vec();
         let la = b"agent-bin-bytes".to_vec();
@@ -2209,6 +2476,7 @@ mod tests {
             "arm64",
             &MockMacosVerifier { allow: true },
             &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
         );
         assert_eq!(
             mac_ok.executable_path,
@@ -2228,6 +2496,7 @@ mod tests {
             "arm64",
             &MockMacosVerifier { allow: false },
             &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
         );
         assert!(mac_bad_sig.executable_path.is_none());
         assert!(!mac_bad_sig
@@ -2245,6 +2514,7 @@ mod tests {
             "arm64",
             &MockMacosVerifier { allow: true },
             &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
         );
         assert!(mac_tampered.executable_path.is_none());
         assert!(!mac_tampered
@@ -2272,6 +2542,7 @@ mod tests {
                 arch,
                 &MockMacosVerifier { allow: true },
                 &MockWinVerifier { allow: true },
+                &MockLinuxSharedLibVerifier { allow: true },
             );
             assert!(st.executable_path.is_none(), "unverified {os} override must fail closed");
             assert!(st.capabilities.is_empty(), "unverified {os} override must advertise nothing");
@@ -2310,6 +2581,7 @@ mod tests {
             "x64",
             &MockMacosVerifier { allow: true },
             &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
         );
         assert_eq!(
             lin_ok.executable_path,
@@ -2320,6 +2592,23 @@ mod tests {
             .iter()
             .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
 
+        let lin_missing_libs = discover_installed_worker_state_for_target(
+            &dir,
+            true,
+            None,
+            "linux",
+            "x64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: false },
+        );
+        assert!(lin_missing_libs.executable_path.is_none());
+        assert!(lin_missing_libs.installable);
+        assert!(lin_missing_libs
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_INSTALLABLE_CAPABILITY));
+
         fs::write(linux_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME), b"tampered").unwrap();
         let lin_bad = discover_installed_worker_state_for_target(
             &dir,
@@ -2329,12 +2618,182 @@ mod tests {
             "x64",
             &MockMacosVerifier { allow: true },
             &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
         );
         assert!(lin_bad.executable_path.is_none());
+        assert!(lin_bad.installable);
+        assert!(lin_bad
+            .capabilities
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_INSTALLABLE_CAPABILITY));
         assert!(!lin_bad
             .capabilities
             .iter()
             .any(|c| c == REMOTE_DESKTOP_SESSION_CAPABILITY));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_capability_sets_match_shared_wire_protocol_and_relay_cap() {
+        for (platform, caps) in [
+            ("win", windows_verified_capabilities()),
+            ("mac", macos_verified_capabilities()),
+            ("linux", linux_verified_capabilities()),
+        ] {
+            assert!(
+                caps.contains(&REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string()),
+                "{platform} must advertise relay.bitrate-cap.v1"
+            );
+            assert!(
+                caps.contains(&REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string()),
+                "{platform} must advertise canonical local disclosure capability"
+            );
+            assert!(
+                caps.contains(&REMOTE_DESKTOP_ADAPTER_INPUT.to_string()),
+                "{platform} must advertise canonical input capability"
+            );
+            assert!(
+                !caps.iter().any(|c| matches!(
+                    c.as_str(),
+                    "local_consent"
+                        | "capture_privacy"
+                        | "input"
+                        | "lock_screen"
+                        | "canonical_branding"
+                        | "local_disclosure"
+                        | "signed_account_shell"
+                )),
+                "{platform} must never emit legacy short adapter names"
+            );
+            if platform != "win" {
+                assert!(
+                    !caps.contains(&REMOTE_DESKTOP_CAPABILITY.to_string()),
+                    "{platform} must never emit legacy windows capability"
+                );
+            }
+            assert!(caps.len() <= 24, "{platform} caps exceed bridge cap");
+        }
+    }
+
+    #[test]
+    fn legacy_linux_worker_migration_verifies_copies_and_refuses_symlinks_or_overwrite() {
+        let dir = std::env::temp_dir().join(format!("rd_lin_mig_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        let legacy_dir = dir
+            .join("legacy-root")
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let legacy_bytes = b"legacy-verified-linux-worker".to_vec();
+        let legacy_man = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": legacy_bytes.len(),
+                "sha256": sha256_hex(&legacy_bytes),
+            },
+            "build": { "source": "ci", "version": "0.1.150" },
+        });
+        fs::write(
+            legacy_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+            &legacy_bytes,
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join(format!(
+                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            )),
+            serde_json::to_vec(&legacy_man).unwrap(),
+        )
+        .unwrap();
+
+        // Missing shared libs must fail closed and migrate nothing
+        let discovered_missing_libs = discover_installed_worker_state_for_target_with_legacy(
+            &state_dir,
+            true,
+            None,
+            "linux",
+            "x64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: false },
+            Some(&legacy_dir),
+        );
+        assert!(discovered_missing_libs.executable_path.is_none());
+        assert!(discovered_missing_libs.installable);
+
+        // Verified legacy worker migrates cleanly into state_dir and preserves legacy files
+        let discovered = discover_installed_worker_state_for_target_with_legacy(
+            &state_dir,
+            true,
+            None,
+            "linux",
+            "x64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
+            Some(&legacy_dir),
+        );
+        let dest_bin = state_dir
+            .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+            .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR)
+            .join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+        assert_eq!(discovered.executable_path, Some(dest_bin.clone()));
+        assert_eq!(discovered.installed_version.as_deref(), Some("0.1.150"));
+        assert!(!discovered.installable);
+        assert!(legacy_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME).exists());
+
+        // Existing verified worker in state_dir is never overwritten by a newer/older legacy copy
+        let newer_bytes = b"existing-newer-worker".to_vec();
+        let newer_man = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": newer_bytes.len(),
+                "sha256": sha256_hex(&newer_bytes),
+            },
+            "build": { "source": "ci", "version": "0.1.250" },
+        });
+        fs::write(&dest_bin, &newer_bytes).unwrap();
+        fs::write(
+            dest_bin.parent().unwrap().join(format!(
+                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            )),
+            serde_json::to_vec(&newer_man).unwrap(),
+        )
+        .unwrap();
+        let migrated_again = migrate_legacy_linux_worker_dir_with(
+            &state_dir,
+            &legacy_dir,
+            "x64",
+            &MockLinuxSharedLibVerifier { allow: true },
+        )
+        .unwrap();
+        assert!(!migrated_again, "existing verified worker must not be overwritten");
+        assert_eq!(fs::read(&dest_bin).unwrap(), newer_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_state = dir.join("sym-state");
+            let sym_legacy = dir.join("sym-legacy");
+            fs::create_dir_all(&sym_state).unwrap();
+            symlink(&legacy_dir, &sym_legacy).unwrap();
+            assert!(migrate_legacy_linux_worker_dir_with(
+                &sym_state,
+                &sym_legacy,
+                "x64",
+                &MockLinuxSharedLibVerifier { allow: true },
+            )
+            .is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

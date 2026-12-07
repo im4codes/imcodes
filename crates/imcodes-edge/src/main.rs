@@ -408,6 +408,7 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        let _ = remote_desktop::artifact::migrate_legacy_linux_worker_if_present(&cfg.state_dir);
         match install_service_definition(
             &cfg,
             &target_bin,
