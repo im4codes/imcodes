@@ -94,6 +94,7 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
     for (const f of files.filter((name) => !name.startsWith('141_'))) {
       await fs.symlink(path.join(migrationsDir, f), path.join(pre141Dir, f));
     }
+    const sql141 = await fs.readFile(path.join(migrationsDir, '141_live_activity_tokens.sql'), 'utf8');
 
     const testUser = `mig-user-${randomHex(4)}`;
     const legacyDeviceToken = `legacy_apns_${randomHex(8)}`;
@@ -134,9 +135,8 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
       );
       expect(recoveredMig?.status).toBe('applied');
 
-      // Full idempotent re-run via migration runner (supports -- imcodes:no-transaction / CONCURRENTLY)
-      await isoDb.execute('DELETE FROM _migrations WHERE name = $1', ['141_live_activity_tokens.sql']);
-      await runMigrations(isoDb, { quiet: true });
+      // Full idempotent re-run
+      await isoDb.exec(sql141);
 
       const legacyRows = await isoDb.query<{ token: string }>(
         'SELECT token FROM push_tokens WHERE user_id = $1',
