@@ -517,6 +517,12 @@ describe('styles.css regression contracts', () => {
     expect(subcardRule![0]).toMatch(/overflow-y:\s*auto/);
   });
 
+  it('.chat-view locks touch-action to pan-y and disables horizontal overscroll bounce for iOS edge swipe', () => {
+    const chatViewRule = cssWithoutComments.match(/\.chat-view\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(chatViewRule).toMatch(/overscroll-behavior-x:\s*none/);
+    expect(chatViewRule).toMatch(/touch-action:\s*pan-y/);
+  });
+
   it('keeps collapsed tool hover peeks above sub-session windows without covering modal overlays', () => {
     const rule = cssWithoutComments.match(/\.chat-tool-peek\s*\{[^}]*\}/)?.[0];
     expect(rule).toBeTruthy();

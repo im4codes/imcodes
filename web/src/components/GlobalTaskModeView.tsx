@@ -63,6 +63,7 @@ import {
   type TaskPairContextMenuItem,
 } from './TaskPairActionMenus.js';
 import type { TaskPairCloseAction } from '@shared/task-pair-close.js';
+import { canReserveTaskModeSwipeStart } from '../task-mode-swipe-gesture.js';
 import { GlobalTaskBriefModal, type GlobalTaskBriefTab } from './GlobalTaskBriefModal.js';
 import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
 import { TaskModeQuickCiteBar, insertCitationIntoTextarea } from './TaskModeQuickCiteBar.js';
@@ -1446,6 +1447,19 @@ export function GlobalTaskModeView({
     if (source === 'pointer' && swipeDragRef.current?.source === 'touch') return;
     const el = eventTarget as Element | null;
     if (el?.closest?.('button, a, input, textarea, select')) return;
+    if (
+      canReserveTaskModeSwipeStart(
+        eventTarget,
+        [{ clientX, clientY, target: eventTarget }],
+        {
+          enabled: true,
+          inTaskMode: true,
+          document: el?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined),
+        },
+      )
+    ) {
+      return;
+    }
     swipeDragRef.current = {
       key,
       startX: clientX,
@@ -1721,6 +1735,7 @@ export function GlobalTaskModeView({
         key={key}
         class={`global-task-card is-${tone}${task.isTerminal ? ' is-terminal' : ''}${expanded ? ' is-expanded' : ''}${swipeOffset < 0 ? ' is-swiped' : ''}`}
         data-testid={`task-mode-card-${task.taskId}`}
+        data-task-card-swipeable={!task.isTerminal && canCloseTask ? 'true' : undefined}
         onClick={() => {
           if (suppressCardClickKeyRef.current === key) {
             suppressCardClickKeyRef.current = null;

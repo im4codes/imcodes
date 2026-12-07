@@ -8,9 +8,11 @@ import {
 } from './task-mode-pinch-gesture.js';
 import { triggerHaptic } from './util/haptics.js';
 
-export const SWIPE_LEFT_EDGE_ZONE_PX = 28;
-export const SWIPE_LOCK_DEADZONE_PX = 14;
-export const SWIPE_HORIZONTAL_INTENT_RATIO = 1.25;
+export const SWIPE_LEFT_EDGE_ZONE_PX = 44;
+export const SWIPE_RIGHT_EXIT_EDGE_ZONE_PX = 44;
+export const SWIPE_LOCK_DEADZONE_PX = 8;
+export const SWIPE_HORIZONTAL_INTENT_RATIO = 1.2;
+export const SWIPE_EARLY_PREVENT_DRIFT_PX = 4;
 export const SWIPE_DISARM_RATIO = 0.72;
 export const SWIPE_MIN_TRIGGER_DISTANCE_PX = 84;
 export const SWIPE_MAX_TRIGGER_DISTANCE_PX = 140;
@@ -86,16 +88,28 @@ function findTrackedTouch(
   return touches[0] ?? null;
 }
 
+function resolveSwipeViewportWidth(doc?: Document, explicitWidth?: number): number {
+  if (typeof explicitWidth === 'number' && Number.isFinite(explicitWidth) && explicitWidth > 0) {
+    return explicitWidth;
+  }
+  const winWidth = doc?.defaultView?.innerWidth ?? (typeof window !== 'undefined' ? window.innerWidth : undefined);
+  if (typeof winWidth === 'number' && Number.isFinite(winWidth) && winWidth > 0) {
+    return winWidth;
+  }
+  return 390;
+}
+
 export interface TaskModeSwipeReservationOptions {
   enabled: boolean;
   inTaskMode: boolean;
   document?: Document;
+  viewportWidth?: number;
 }
 
 /**
  * Shared arbitration predicate determining whether a 1-finger touchstart sequence should be
  * reserved exclusively for the Task Mode edge-swipe / overlay-exit recognizer instead of
- * mobile workspace tab/server navigation gestures.
+ * mobile workspace tab/server navigation or in-card cancel gestures.
  */
 export function canReserveTaskModeSwipeStart(
   target: EventTarget | null | undefined,
@@ -110,15 +124,14 @@ export function canReserveTaskModeSwipeStart(
   if (!touch) return false;
   const touchTarget = touch.target ?? target ?? null;
 
-  if (
-    !isPinchTaskModeEligibleTarget(target ?? null, { inTaskMode: options.inTaskMode })
-    || !isPinchTaskModeEligibleTarget(touchTarget, { inTaskMode: options.inTaskMode })
-  ) {
-    return false;
-  }
-
   if (!options.inTaskMode) {
     if (!Number.isFinite(touch.clientX) || touch.clientX < 0 || touch.clientX > SWIPE_LEFT_EDGE_ZONE_PX) {
+      return false;
+    }
+    if (
+      !isPinchTaskModeEligibleTarget(target ?? null, { inTaskMode: false, allowTerminal: true })
+      || !isPinchTaskModeEligibleTarget(touchTarget, { inTaskMode: false, allowTerminal: true })
+    ) {
       return false;
     }
     if (isSwipeBackEdgeTouch(touchTarget, touch.clientX) || isSwipeBackEdgeTouch(target, touch.clientX)) {
@@ -127,10 +140,26 @@ export function canReserveTaskModeSwipeStart(
     return true;
   }
 
+  if (
+    !isPinchTaskModeEligibleTarget(target ?? null, { inTaskMode: true })
+    || !isPinchTaskModeEligibleTarget(touchTarget, { inTaskMode: true })
+  ) {
+    return false;
+  }
+
   const el = resolveTouchElement(touchTarget) ?? resolveTouchElement(target);
   const overlayEl = el?.closest('.global-task-mode-overlay') ?? null;
   if (!overlayEl) return false;
   if (hasHorizontallyScrollableAncestor(touchTarget, overlayEl)) return false;
+
+  const viewportWidth = resolveSwipeViewportWidth(doc, options.viewportWidth);
+  const inRightExitEdge = Number.isFinite(touch.clientX)
+    && touch.clientX >= Math.max(0, viewportWidth - SWIPE_RIGHT_EXIT_EDGE_ZONE_PX);
+  const onSwipeableCard = Boolean(
+    resolveTouchElement(touchTarget)?.closest('[data-task-card-swipeable="true"]')
+    ?? resolveTouchElement(target)?.closest('[data-task-card-swipeable="true"]'),
+  );
+  if (onSwipeableCard && !inRightExitEdge) return false;
   return true;
 }
 
@@ -336,6 +365,14 @@ export function useTaskModeSwipeGesture({
           clearProgress();
           return;
         }
+        if (
+          gesture.direction === 'enter'
+          && signedDx >= SWIPE_EARLY_PREVENT_DRIFT_PX
+          && signedDx > absDy
+          && e.cancelable
+        ) {
+          e.preventDefault();
+        }
         if (signedDx > SWIPE_LOCK_DEADZONE_PX && signedDx > absDy * SWIPE_HORIZONTAL_INTENT_RATIO) {
           gesture.locked = true;
         } else {
@@ -367,17 +404,17 @@ export function useTaskModeSwipeGesture({
       });
     };
 
-    document.addEventListener('touchstart', handleTouchStart, { passive: true });
-    document.addEventListener('touchmove', handleTouchMove, { passive: false });
-    document.addEventListener('touchend', handleTouchEnd, { passive: true });
-    document.addEventListener('touchcancel', handleTouchCancel, { passive: true });
+    document.addEventListener('touchstart', handleTouchStart, { capture: true, passive: true });
+    document.addEventListener('touchmove', handleTouchMove, { capture: true, passive: false });
+    document.addEventListener('touchend', handleTouchEnd, { capture: true, passive: true });
+    document.addEventListener('touchcancel', handleTouchCancel, { capture: true, passive: true });
 
     return () => {
       resetSequence();
-      document.removeEventListener('touchstart', handleTouchStart);
-      document.removeEventListener('touchmove', handleTouchMove);
-      document.removeEventListener('touchend', handleTouchEnd);
-      document.removeEventListener('touchcancel', handleTouchCancel);
+      document.removeEventListener('touchstart', handleTouchStart, { capture: true });
+      document.removeEventListener('touchmove', handleTouchMove, { capture: true });
+      document.removeEventListener('touchend', handleTouchEnd, { capture: true });
+      document.removeEventListener('touchcancel', handleTouchCancel, { capture: true });
     };
   }, []);
 }

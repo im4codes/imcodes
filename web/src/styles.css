@@ -8763,7 +8763,7 @@ html.native-ios-mac .chat-dl-btn {
   --chat-machine-chip-border: rgba(148, 163, 184, 0.24);
   --chat-machine-chip-bg: rgba(71, 85, 105, 0.18);
   --chat-machine-chip-color: #94a3b8;
-  flex: 1; overflow-y: auto; overflow-x: hidden; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: #6366f1 #1e293b; overflow-anchor: none;
+  flex: 1; overflow-y: auto; overflow-x: hidden; overscroll-behavior-x: none; touch-action: pan-y; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: #6366f1 #1e293b; overflow-anchor: none;
 }
 /* In sub-session cards `.subcard-preview` (parent) owns the scrollbar. If
    `.chat-view` ALSO scrolls (default rule above), every new event triggers

@@ -21,7 +21,7 @@ export interface PinchGestureProgress {
   triggered: boolean;
 }
 
-const EXCLUDED_PINCH_SELECTORS = [
+const EXCLUDED_PINCH_CORE_SELECTORS = [
   '[data-pinch-zoom-surface]',
   '[data-shortcut-recording="true"]',
   '[aria-modal="true"]',
@@ -36,10 +36,8 @@ const EXCLUDED_PINCH_SELECTORS = [
   '.remote-desktop-surface',
   '.remote-desktop-canvas',
   '[data-remote-desktop-surface="true"]',
-  '.xterm',
-  '.xterm-helper-textarea',
   'input',
-  'textarea',
+  'textarea:not(.xterm-helper-textarea)',
   'select',
   '[contenteditable="true"]',
   '[contenteditable=""]',
@@ -53,6 +51,8 @@ const EXCLUDED_PINCH_SELECTORS = [
   '.global-task-brief-modal',
 ].join(', ');
 
+const EXCLUDED_TERMINAL_SELECTORS = '.xterm, .xterm-helper-textarea';
+
 const PINCH_BLOCKING_DOM_SELECTOR = [
   '.global-task-modal-backdrop',
   '.global-task-composer-dialog',
@@ -65,6 +65,7 @@ const PINCH_BLOCKING_DOM_SELECTOR = [
 
 export interface PinchTargetEligibilityOptions {
   inTaskMode: boolean;
+  allowTerminal?: boolean;
 }
 
 export function resolveTouchElement(value: EventTarget | null | undefined): Element | null {
@@ -102,11 +103,12 @@ export function hasPinchBlockingOverlay(
  */
 export function isPinchTaskModeEligibleTarget(
   target: EventTarget | null,
-  _options: PinchTargetEligibilityOptions = { inTaskMode: false },
+  options: PinchTargetEligibilityOptions = { inTaskMode: false },
 ): boolean {
   const el = resolveTouchElement(target);
   if (!el) return false;
-  if (el.closest(EXCLUDED_PINCH_SELECTORS)) return false;
+  if (el.closest(EXCLUDED_PINCH_CORE_SELECTORS)) return false;
+  if (!options.allowTerminal && el.closest(EXCLUDED_TERMINAL_SELECTORS)) return false;
   const doc = getTargetDocument(el);
   if (hasPinchBlockingOverlay(doc)) return false;
   return true;

@@ -1166,18 +1166,20 @@ describe('mobile-navigation-gestures', () => {
       getAvailableSteps: () => 2,
       shouldYieldTouchStart: (event) => {
         const first = event.touches[0];
-        return Boolean(first && first.clientX <= 28);
+        return Boolean(first && first.clientX <= 44);
       },
       onAction: (action, step) => actions.push({ action, step }),
       onProgress: (p) => progressLog.push(p),
     });
 
-    // Reserved left-edge drag in .chat-view must neither switch tabs nor emit HUD progress
-    dispatchTouch(msg, 'touchstart', [{ identifier: 1, clientX: 14, clientY: 260, target: msg }]);
-    vi.advanceTimersByTime(420);
-    const edgeMove = dispatchTouch(msg, 'touchmove', [{ identifier: 1, clientX: 160, clientY: 260, target: msg }]);
-    expect(edgeMove.defaultPrevented).toBe(false);
-    dispatchTouch(msg, 'touchend', []);
+    // Reserved 44pt left-edge drags (x = 14 and x = 38) in .chat-view must neither switch tabs nor emit HUD progress
+    for (const edgeX of [14, 38]) {
+      dispatchTouch(msg, 'touchstart', [{ identifier: edgeX, clientX: edgeX, clientY: 260, target: msg }]);
+      vi.advanceTimersByTime(420);
+      const edgeMove = dispatchTouch(msg, 'touchmove', [{ identifier: edgeX, clientX: 160, clientY: 260, target: msg }]);
+      expect(edgeMove.defaultPrevented).toBe(false);
+      dispatchTouch(msg, 'touchend', []);
+    }
     expect(actions).toEqual([]);
     expect(progressLog).toEqual([]);
 

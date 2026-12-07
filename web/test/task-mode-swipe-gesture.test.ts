@@ -17,6 +17,8 @@ import {
   canReserveTaskModeSwipeStart,
   computeSwipeTriggerDistance,
   hasHorizontallyScrollableAncestor,
+  SWIPE_EARLY_PREVENT_DRIFT_PX,
+  SWIPE_LEFT_EDGE_ZONE_PX,
   SWIPE_LOCK_DEADZONE_PX,
   SWIPE_MAX_TRIGGER_DISTANCE_PX,
   SWIPE_MIN_TRIGGER_DISTANCE_PX,
@@ -77,11 +79,16 @@ function SwipeHarness(props: {
   return h('div', { 'data-testid': 'root' }, [
     h('div', { 'data-testid': 'workspace-surface' }, 'workspace'),
     h('div', { 'data-testid': 'rd-surface', class: 'remote-desktop-surface' }, h('canvas')),
-    h('div', { 'data-testid': 'xterm-surface', class: 'xterm' }, h('textarea')),
+    h('div', { 'data-testid': 'xterm-surface', class: 'xterm' }, h('textarea', {
+      'data-testid': 'xterm-helper',
+      class: 'xterm-helper-textarea',
+    })),
     h('input', { 'data-testid': 'text-input', type: 'text' }),
+    h('textarea', { 'data-testid': 'plain-textarea' }),
     props.showTaskMode
       ? h('div', { class: 'global-task-mode-overlay', 'data-testid': 'task-mode-overlay' }, [
           h('div', { 'data-testid': 'task-mode-body' }, 'cards'),
+          h('div', { 'data-testid': 'task-mode-swipeable-card', 'data-task-card-swipeable': 'true' }, 'running card'),
           h(
             'div',
             {
@@ -126,7 +133,7 @@ describe('task-mode-swipe-gesture', () => {
     const view = render(h(SwipeHarness, { enabled: true, showTaskMode: false, onToggle, onSwipeProgress: onProgress }));
     const workspace = view.getByTestId('workspace-surface');
 
-    // Start at x = 60 (> 28px edge zone) -> ignored
+    // Start at x = 60 (> 44px edge zone) -> ignored
     act(() => {
       dispatchTouch(workspace, 'touchstart', [{ identifier: 1, clientX: 60, clientY: 220, target: workspace }]);
       const moveEvt = dispatchTouch(workspace, 'touchmove', [{ identifier: 1, clientX: 210, clientY: 222, target: workspace }]);
@@ -136,16 +143,21 @@ describe('task-mode-swipe-gesture', () => {
     expect(onToggle).not.toHaveBeenCalled();
     expect(onProgress).not.toHaveBeenCalled();
 
-    // Start at left edge x = 14 -> drag rightward past trigger (~109.2px)
+    // Start inside extended iPhone 44pt thumb edge zone (x = 38 <= 44px) -> early drift calls preventDefault() before WebKit scroll takeover, locks after > 8px
     act(() => {
-      dispatchTouch(workspace, 'touchstart', [{ identifier: 2, clientX: 14, clientY: 220, target: workspace }]);
-      const preLock = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 20, clientY: 221, target: workspace }]);
-      expect(preLock.defaultPrevented).toBe(false);
+      dispatchTouch(workspace, 'touchstart', [{ identifier: 2, clientX: 38, clientY: 220, target: workspace }]);
+      const tinyDrift = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 40, clientY: 220, target: workspace }]);
+      expect(tinyDrift.defaultPrevented).toBe(false);
 
-      const midMove = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 70, clientY: 222, target: workspace }]);
+      // Early horizontal drift (>= 4px, < 8px deadzone) calls preventDefault early without emitting progress yet
+      const earlyDrift = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 38 + SWIPE_EARLY_PREVENT_DRIFT_PX + 1, clientY: 221, target: workspace }]);
+      expect(earlyDrift.defaultPrevented).toBe(true);
+      expect(onProgress).not.toHaveBeenCalled();
+
+      const midMove = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 90, clientY: 222, target: workspace }]);
       expect(midMove.defaultPrevented).toBe(true);
 
-      const armedMove = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 140, clientY: 224, target: workspace }]);
+      const armedMove = dispatchTouch(workspace, 'touchmove', [{ identifier: 2, clientX: 164, clientY: 224, target: workspace }]);
       expect(armedMove.defaultPrevented).toBe(true);
     });
 
@@ -268,8 +280,8 @@ describe('task-mode-swipe-gesture', () => {
     expect(onProgress).toHaveBeenLastCalledWith(null);
     expect(onToggle).not.toHaveBeenCalled();
 
-    // Excluded surfaces
-    for (const testId of ['rd-surface', 'xterm-surface', 'text-input']) {
+    // Excluded surfaces (remote desktop, text input, plain textarea — while left-edge .xterm/.xterm-helper-textarea ARE allowed)
+    for (const testId of ['rd-surface', 'text-input', 'plain-textarea']) {
       const target = view.getByTestId(testId);
       act(() => {
         dispatchTouch(target, 'touchstart', [{ identifier: 4, clientX: 10, clientY: 200, target }]);
@@ -278,6 +290,28 @@ describe('task-mode-swipe-gesture', () => {
       });
     }
     expect(onToggle).not.toHaveBeenCalled();
+
+    // Left-edge swipe over .xterm and .xterm-helper-textarea (<= 44px) DOES open Task Mode cleanly, whereas > 44px over .xterm stays ignored
+    for (const testId of ['xterm-surface', 'xterm-helper']) {
+      const target = view.getByTestId(testId);
+      act(() => {
+        dispatchTouch(target, 'touchstart', [{ identifier: 40, clientX: 60, clientY: 200, target }]);
+        dispatchTouch(target, 'touchmove', [{ identifier: 40, clientX: 200, clientY: 200, target }]);
+        dispatchTouch(target, 'touchend', []);
+      });
+    }
+    expect(onToggle).not.toHaveBeenCalled();
+
+    for (const testId of ['xterm-surface', 'xterm-helper']) {
+      const target = view.getByTestId(testId);
+      act(() => {
+        dispatchTouch(target, 'touchstart', [{ identifier: 41, clientX: 18, clientY: 200, target }]);
+        dispatchTouch(target, 'touchmove', [{ identifier: 41, clientX: 155, clientY: 200, target }]);
+        dispatchTouch(target, 'touchend', []);
+      });
+    }
+    expect(onToggle).toHaveBeenCalledTimes(2);
+    onToggle.mockClear();
 
     // Open blocking modal prevents swipe
     view.rerender(h(SwipeHarness, { enabled: true, withOpenModal: true, onToggle, onSwipeProgress: onProgress }));
@@ -310,7 +344,7 @@ describe('task-mode-swipe-gesture', () => {
     expect(
       canReserveTaskModeSwipeStart(
         workspace,
-        [{ identifier: 1, clientX: 14, clientY: 200, target: workspace }],
+        [{ identifier: 1, clientX: SWIPE_LEFT_EDGE_ZONE_PX, clientY: 200, target: workspace }],
         { enabled: true, inTaskMode: false, document },
       ),
     ).toBe(true);
@@ -318,7 +352,7 @@ describe('task-mode-swipe-gesture', () => {
     expect(
       canReserveTaskModeSwipeStart(
         workspace,
-        [{ identifier: 1, clientX: 48, clientY: 200, target: workspace }],
+        [{ identifier: 1, clientX: SWIPE_LEFT_EDGE_ZONE_PX + 1, clientY: 200, target: workspace }],
         { enabled: true, inTaskMode: false, document },
       ),
     ).toBe(false);
@@ -340,6 +374,24 @@ describe('task-mode-swipe-gesture', () => {
       ),
     ).toBe(false);
     document.documentElement.classList.remove('mobile-nav-gesture-active');
+
+    // Inside Task Mode: middle of swipeable card yields to card cancel; right-edge zone (<= 44px from right edge) reserves Task Mode exit
+    view.rerender(h(SwipeHarness, { enabled: true, showTaskMode: true, onToggle: vi.fn() }));
+    const swipeableCard = view.getByTestId('task-mode-swipeable-card');
+    expect(
+      canReserveTaskModeSwipeStart(
+        swipeableCard,
+        [{ identifier: 1, clientX: 200, clientY: 200, target: swipeableCard }],
+        { enabled: true, inTaskMode: true, document, viewportWidth: 390 },
+      ),
+    ).toBe(false);
+    expect(
+      canReserveTaskModeSwipeStart(
+        swipeableCard,
+        [{ identifier: 1, clientX: 360, clientY: 200, target: swipeableCard }],
+        { enabled: true, inTaskMode: true, document, viewportWidth: 390 },
+      ),
+    ).toBe(true);
 
     swipeBackHost.remove();
   });

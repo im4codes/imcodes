@@ -21432,8 +21432,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.queryByTestId('task-mode-swipe-scrim')).toBeNull();
       expect(screen.queryByTestId('task-mode-swipe-preview')).toBeNull();
 
-      // Deliberate left-edge swipe from .chat-view (with adjacent tabs!) MUST open ONLY Task Mode and preserve active tab deck_beta_brain
-      await dispatchSingleSwipe(chatView, [{ x: 12, y: 200 }, { x: 150, y: 202 }], true);
+      // Deliberate extended 44pt left-edge swipe (x = 38 <= 44px) from .chat-view (with adjacent tabs!) MUST open ONLY Task Mode and preserve active tab deck_beta_brain
+      await dispatchSingleSwipe(chatView, [{ x: 38, y: 200 }, { x: 180, y: 202 }], true);
       const overlay = await screen.findByTestId('global-task-mode-overlay');
       expect(overlay.classList.contains('is-swipe-enter')).toBe(true);
       expect(isMobileNavigationGestureActive(document)).toBe(false);
@@ -21442,14 +21442,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.queryByTestId('task-mode-swipe-scrim')).toBeNull();
 
       // Leftward swipe inside Task Mode overlay shows exit scrim, then release runs smooth .is-swipe-exiting before unmount
-      await dispatchSingleSwipe(overlay, [{ x: 280, y: 200 }, { x: 200, y: 202 }], false);
+      await dispatchSingleSwipe(overlay, [{ x: 360, y: 200 }, { x: 260, y: 202 }], false);
       expect(layoutEl.classList.contains('is-swiping-task-mode-exit')).toBe(true);
       expect(overlay.classList.contains('is-transition-settled')).toBe(true);
       expect(screen.getByTestId('task-mode-swipe-scrim').classList.contains('is-exit')).toBe(true);
 
       await act(async () => {
         const moveOut = new Event('touchmove', { bubbles: true, cancelable: true });
-        Object.defineProperty(moveOut, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 120, clientY: 202, target: overlay }] });
+        Object.defineProperty(moveOut, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 160, clientY: 202, target: overlay }] });
         overlay.dispatchEvent(moveOut);
         const end = new Event('touchend', { bubbles: true, cancelable: true });
         Object.defineProperty(end, 'touches', { configurable: true, value: [] });
@@ -21460,6 +21460,17 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
       await waitFor(() => expect(layoutEl.classList.contains('is-swipe-returning-task-mode')).toBe(false));
       expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+
+      // Left-edge swipe starting over a terminal (.xterm) view (x = 20 <= 44px) also enters Task Mode cleanly
+      const xtermNode = document.createElement('div');
+      xtermNode.className = 'xterm';
+      betaPane.appendChild(xtermNode);
+      await dispatchSingleSwipe(xtermNode, [{ x: 20, y: 220 }, { x: 165, y: 222 }], true);
+      const xtermOverlay = await screen.findByTestId('global-task-mode-overlay');
+      expect(xtermOverlay.classList.contains('is-swipe-enter')).toBe(true);
+      await dispatchSingleSwipe(xtermOverlay, [{ x: 360, y: 220 }, { x: 160, y: 222 }], true);
+      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+      xtermNode.remove();
 
       // Non-edge direct swipe inside .chat-view still switches tabs normally after returning to workspace
       await dispatchSingleSwipe(chatView, [{ x: 240, y: 200 }, { x: 80, y: 202 }], true);

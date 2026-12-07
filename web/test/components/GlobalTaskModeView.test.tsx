@@ -2900,6 +2900,23 @@ describe('GlobalTaskModeView', () => {
 
     await mountWithSnapshot();
     const card = screen.getByTestId('task-mode-card-tsk_pair_1');
+    expect(card.getAttribute('data-task-card-swipeable')).toBe('true');
+
+    // Right-edge touches inside .global-task-mode-overlay yield to Task Mode exit instead of dragging card cancel
+    const overlayHost = card.parentElement!;
+    overlayHost.classList.add('global-task-mode-overlay');
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true, writable: true });
+    try {
+      fireEvent.touchStart(card, { touches: [{ clientX: 360, clientY: 200 }] });
+      fireEvent.touchMove(card, { touches: [{ clientX: 250, clientY: 202 }] });
+      fireEvent.touchEnd(card);
+      expect(screen.queryByTestId('task-mode-swipe-cancel-tsk_pair_1')).toBeNull();
+      expect(screen.queryByTestId('task-pair-close-confirm-dialog')).toBeNull();
+    } finally {
+      overlayHost.classList.remove('global-task-mode-overlay');
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true, writable: true });
+    }
 
     // 1. Vertical scroll gesture (dy > dx) must never trigger swipe cancel or modal
     fireEvent.touchStart(card, { touches: [{ clientX: 200, clientY: 200 }] });
