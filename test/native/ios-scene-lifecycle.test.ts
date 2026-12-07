@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import capacitorConfig from '../../web/capacitor.config.js';
 import { runNativeOrThrow } from '../spec/support/native-exec.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -174,6 +175,30 @@ describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
     expect(pbxproj).toContain('/* SceneDelegate.swift */');
     expect(pbxproj).toContain('/* SceneDelegate.swift in Sources */');
     expect(pbxproj.match(/MARKETING_VERSION = 1\.5;/g)).toHaveLength(10);
+  });
+
+  it('prevents Capacitor NotificationRouter from taking over UNUserNotificationCenterDelegate while preserving AppDelegate forwarding', () => {
+    expect(capacitorConfig.ios?.handleApplicationNotifications).toBe(false);
+
+    const syncedCapConfigPath = join(APP_DIR, 'capacitor.config.json');
+    if (existsSync(syncedCapConfigPath)) {
+      const synced = JSON.parse(readFileSync(syncedCapConfigPath, 'utf8')) as {
+        ios?: { handleApplicationNotifications?: boolean };
+      };
+      expect(synced.ios?.handleApplicationNotifications).toBe(false);
+    }
+
+    const appDelegate = readFileSync(join(APP_DIR, 'AppDelegate.swift'), 'utf8');
+    expect(appDelegate).toContain('UNUserNotificationCenter.current().delegate = self');
+    expect(appDelegate).toContain('private func ensureNotificationCenterDelegate()');
+    expect(appDelegate).toContain('private func currentCapacitorNotificationRouter() -> NotificationRouter?');
+    expect(appDelegate).toContain('private func forwardCapacitorWillPresent(_ notification: UNNotification)');
+    expect(appDelegate).toContain('private func forwardCapacitorDidReceive(_ response: UNNotificationResponse)');
+    expect(appDelegate).toContain('router.pushNotificationHandler?.willPresent(notification: notification)');
+    expect(appDelegate).toContain('router.localNotificationHandler?.willPresent(notification: notification)');
+    expect(appDelegate).toContain('router.pushNotificationHandler?.didReceive(response: response)');
+    expect(appDelegate).toContain('router.localNotificationHandler?.didReceive(response: response)');
+    expect(appDelegate).toContain('ProLiveActivityManager.shared.handleForegroundPushPresentation(');
   });
 
   it('typechecks SceneDelegate.swift + AppDelegate.swift together on macOS Catalyst SDK', async () => {

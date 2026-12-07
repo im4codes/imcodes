@@ -37,6 +37,7 @@ const config: CapacitorConfig = {
   ios: {
     contentInset: 'never',
     backgroundColor: '#0a0e1a',
+    handleApplicationNotifications: false,
   },
   android: {
     allowMixedContent: false,
