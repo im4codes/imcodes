@@ -5477,6 +5477,233 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await stop2P;
   });
 
+  it('recovers recorded PCM via Apple transcribeSystemPcm on iOS default across post-stop stopDrain timeout, released pre-ready/route failures, and mid-hold handoff with 0 Qwen calls, while failing closed on old shells', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const transcribePcm = vi.fn(async () => ({ text: 'SHOULD_NOT_CALL_QWEN' }));
+    const transcribeSystemPcm = vi.fn(async () => ({ text: '苹果默认兜底文本' }));
+    const platformListeners: Record<string, (ev: any) => void> = {};
+    const prevPlatformAddListener = platformBridge.addListener.getMockImplementation();
+    const prevStreamingAddListener = streamingBridge.addListener.getMockImplementation();
+    try {
+      const installDefaultIosShell = (withSystemPcm: boolean) => {
+        localStorage.clear(); // No stored voice engine preference -> iOS defaults to 'system'
+        vi.stubGlobal('Capacitor', {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [
+            {
+              name: 'StreamingSpeech',
+              methods: [
+                { name: 'available', rtype: 'promise' },
+                { name: 'checkPermissions', rtype: 'promise' },
+                { name: 'requestPermissions', rtype: 'promise' },
+                { name: 'start', rtype: 'promise' },
+                { name: 'stop', rtype: 'promise' },
+                { name: 'transcribePcm', rtype: 'promise' },
+                ...(withSystemPcm ? [{ name: 'transcribeSystemPcm', rtype: 'promise' }] : []),
+              ],
+            },
+          ],
+        });
+        platformBridge.available.mockResolvedValue({ available: true });
+        platformBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+        platformBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+        platformBridge.start.mockResolvedValue({});
+        platformBridge.stop.mockImplementation(async () => {
+          platformListeners.listeningState?.({ status: 'stopped' });
+        });
+        platformBridge.addListener.mockImplementation(async (eventName: string, cb: (ev: any) => void) => {
+          platformListeners[eventName] = cb;
+          return { remove: vi.fn() };
+        });
+        (streamingBridge as Record<string, unknown>).transcribePcm = transcribePcm;
+        if (withSystemPcm) {
+          (streamingBridge as Record<string, unknown>).transcribeSystemPcm = transcribeSystemPcm;
+        } else {
+          delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+        }
+      };
+
+      installDefaultIosShell(true);
+      expect(VoiceInput.getVoiceRecognitionEngine()).toBe('system');
+
+      // 1. Post-stop stopDrainMs timeout on unpersisted iOS -> transcribes buffered PCM via Apple transcribeSystemPcm, 0 Qwen calls
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: 0,
+      });
+      FakeWebSocket.instances.length = 0;
+      const drainResults: Array<{ text: string; isFinal: boolean }> = [];
+      const drainErrors: string[] = [];
+      const startDrainP = VoiceInput.startListening(
+        (t, f) => drainResults.push({ text: t, isFinal: f }),
+        undefined,
+        (e) => drainErrors.push(e),
+      );
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const wsDrain = FakeWebSocket.instances[0]!;
+      wsDrain.emitOpen();
+      const sDrain = JSON.parse(wsDrain.sent[0]!) as { sessionId: string };
+      wsDrain.emitMessage({ type: 'voice.session.ready', sessionId: sDrain.sessionId });
+      expect(await startDrainP).toBe(true);
+      audio.emitSamples(new Float32Array(1_600).fill(0.3));
+
+      let stopDrainDone = false;
+      const stopDrainP = VoiceInput.stopListening({ abort: false }).then(() => { stopDrainDone = true; });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(stopDrainDone).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_500);
+      await stopDrainP;
+      expect(stopDrainDone).toBe(true);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(drainResults).toContainEqual({ text: '苹果默认兜底文本', isFinal: true });
+      expect(drainErrors).toEqual([]);
+      expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(platformBridge.start).not.toHaveBeenCalled();
+
+      // 2. Released during pre-ready WS failure -> transcribes buffered PCM via Apple transcribeSystemPcm, 0 Qwen calls
+      transcribeSystemPcm.mockClear();
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      transcribeSystemPcm.mockResolvedValueOnce({ text: '松手预备阶段兜底' });
+      const preReadyResults: Array<{ text: string; isFinal: boolean }> = [];
+      const startPreP = VoiceInput.startListening((t, f) => preReadyResults.push({ text: t, isFinal: f }));
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const wsPre = FakeWebSocket.instances[0]!;
+      audio.emitSamples(new Float32Array(1_600).fill(0.3));
+      const stopPreP = VoiceInput.stopListening({ abort: false });
+      wsPre.emitOpen();
+      const sPre = JSON.parse(wsPre.sent[0]!) as { sessionId: string };
+      wsPre.emitMessage({ type: 'voice.session.error', sessionId: sPre.sessionId, code: 'provider_offline' });
+      await expect(startPreP).resolves.toBe(false);
+      await expect(stopPreP).resolves.toBeUndefined();
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(preReadyResults).toContainEqual({ text: '松手预备阶段兜底', isFinal: true });
+      expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 3. Released during route resolution falling back to local -> transcribes initialPcm via Apple transcribeSystemPcm
+      transcribeSystemPcm.mockClear();
+      transcribeSystemPcm.mockResolvedValueOnce({ text: '路由回退松手兜底' });
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: 0,
+      });
+      let resolveRoute!: () => void;
+      apiMocks.fetchRemoteVoiceProviders.mockImplementationOnce(() => new Promise((res) => {
+        resolveRoute = () => res({
+          primaryDeviceId: 'pc-1',
+          canManageServerSharing: false,
+          canShareOwnProviderToServer: false,
+          providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: false, busy: false, shareScope: 'account', isOwnDevice: true }],
+        });
+      }));
+      const routeReleaseResults: Array<{ text: string; isFinal: boolean }> = [];
+      const routeReleaseStartP = VoiceInput.startListening((t, f) => routeReleaseResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      audio.emitSamples(new Float32Array(800).fill(0.3));
+      const routeReleaseStopP = VoiceInput.stopListening({ abort: false });
+      resolveRoute();
+      await expect(routeReleaseStartP).resolves.toBe(false);
+      await expect(routeReleaseStopP).resolves.toBeUndefined();
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(routeReleaseResults).toContainEqual({ text: '路由回退松手兜底', isFinal: true });
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 4. Mid-hold handoff on unpersisted iOS: remote prefix + buffered pre-handoff PCM (via Apple transcribeSystemPcm) + live Apple SpeechRecognition merge cleanly
+      transcribeSystemPcm.mockClear();
+      platformBridge.start.mockClear();
+      FakeWebSocket.instances.length = 0;
+      let resolvePreRoll!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise<{ text: string }>((res) => {
+        resolvePreRoll = res;
+      }));
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-apple-mid' });
+      const midResults: Array<{ text: string; isFinal: boolean }> = [];
+      const midStartP = VoiceInput.startListening((t, f) => midResults.push({ text: t, isFinal: f }));
+      await vi.advanceTimersByTimeAsync(10);
+      const wsMid = FakeWebSocket.instances[0]!;
+      wsMid.emitOpen();
+      const sMid = JSON.parse(wsMid.sent[0]!) as { sessionId: string };
+      wsMid.emitMessage({ type: 'voice.session.ready', sessionId: sMid.sessionId });
+      expect(await midStartP).toBe(true);
+
+      wsMid.emitMessage({ type: 'voice.session.result', sessionId: sMid.sessionId, text: '第一句。', isFinal: true });
+      audio.emitSamples(new Float32Array(1_600).fill(0.25));
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(platformBridge.start).toHaveBeenCalledTimes(1);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      platformListeners.listeningState?.({ status: 'started' });
+      platformListeners.partialResults?.({ matches: ['第三句'], isFinal: false });
+      expect(midResults[midResults.length - 1]).toEqual({ text: '第一句。第三句', isFinal: false });
+
+      resolvePreRoll({ text: '第二句。' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(midResults[midResults.length - 1]).toEqual({ text: '第一句。第二句。第三句', isFinal: false });
+
+      const midStopP = VoiceInput.stopListening({ abort: false });
+      platformListeners.partialResults?.({ matches: ['第三句完成'], isFinal: true });
+      await midStopP;
+      expect(midResults[midResults.length - 1]).toEqual({ text: '第一句。第二句。第三句完成', isFinal: true });
+      expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 5. Old iOS shell missing transcribeSystemPcm on default iOS -> never silently calls Qwen transcribePcm
+      installDefaultIosShell(false);
+      transcribeSystemPcm.mockClear();
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-old-ios-sys' });
+      const oldSysStartP = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(10);
+      const wsOldSys = FakeWebSocket.instances[0]!;
+      wsOldSys.emitOpen();
+      const sOldSys = JSON.parse(wsOldSys.sent[0]!) as { sessionId: string };
+      wsOldSys.emitMessage({ type: 'voice.session.ready', sessionId: sOldSys.sessionId });
+      expect(await oldSysStartP).toBe(true);
+      audio.emitSamples(new Float32Array(800).fill(0.25));
+      const oldSysStopP = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(20);
+      wsOldSys.emitMessage({ type: 'voice.session.error', sessionId: sOldSys.sessionId, code: 'helper_error' });
+      await expect(oldSysStopP).resolves.toBeUndefined();
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).not.toHaveBeenCalled();
+    } finally {
+      delete (streamingBridge as Record<string, unknown>).transcribePcm;
+      delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+      if (prevPlatformAddListener) platformBridge.addListener.mockImplementation(prevPlatformAddListener);
+      if (prevStreamingAddListener) streamingBridge.addListener.mockImplementation(prevStreamingAddListener);
+      vi.useRealTimers();
+    }
+  });
+
   it('triggers local buffered fallback on stopDrainMs timeout without voice.session.end, preserves delivered transcript on timeout error, and stays silent on abort', async () => {
     vi.useFakeTimers();
     const audio = setupFakeWebAudio({ sampleRate: 16_000 });

@@ -115,6 +115,7 @@ export type NativeSpeechRecognition = Omit<
   }) => Promise<{ matches?: string[] } | void>;
   startWithoutPrompt?: NativeSpeechRecognition['start'];
   transcribePcm?: (options: { pcmBase64: string; language?: string; hotwords?: string[] }) => Promise<{ text?: string }>;
+  transcribeSystemPcm?: (options: { pcmBase64: string; language?: string }) => Promise<{ text?: string }>;
   prewarm?: () => Promise<void>;
   performHaptic?: (options?: { style?: HapticFeedbackStyle }) => Promise<void>;
   startRawPcmCapture?: () => Promise<void>;
@@ -326,15 +327,16 @@ export function isNativeOfflineModelShellOutdated(): boolean {
   return isIosNativePlatform() && isStreamingSpeechAvailable() && getNativeOfflineSpeechModelManager() === null;
 }
 
-/** True when built-in StreamingSpeech exposes `transcribePcm` (absent on old shells or `'system'` engine). */
+/** True when active native engine exposes offline PCM buffer finalization (`transcribeSystemPcm` for `'system'`, `transcribePcm` for `'builtin'`). */
 export function isNativeTranscribePcmSupported(): boolean {
-  if (!isStreamingSpeechAvailable() || getVoiceRecognitionEngine() === 'system') return false;
+  if (!isStreamingSpeechAvailable()) return false;
+  const methodName = getVoiceRecognitionEngine() === 'system' ? 'transcribeSystemPcm' : 'transcribePcm';
   const candidate = StreamingSpeech as unknown as Partial<NativeSpeechRecognition> & Record<string, unknown>;
-  return hasNativePluginMethods(STREAMING_SPEECH_PLUGIN_NAME, candidate, ['transcribePcm'])
-    && typeof candidate.transcribePcm === 'function';
+  return hasNativePluginMethods(STREAMING_SPEECH_PLUGIN_NAME, candidate, [methodName])
+    && typeof candidate[methodName] === 'function';
 }
 
-/** Transcribe a finalized 16kHz Int16 PCM buffer on the built-in native speech plugin without opening live mic capture. */
+/** Transcribe a finalized 16kHz Int16 PCM buffer via the active native engine without opening live mic capture. */
 export async function transcribeNativePcm(options: {
   pcmBase64: string;
   language?: string;
@@ -344,8 +346,14 @@ export async function transcribeNativePcm(options: {
     return { ok: false, unimplemented: true, error: 'transcribePcm not supported' };
   }
   const candidate = StreamingSpeech as unknown as Partial<NativeSpeechRecognition>;
+  const useSystem = getVoiceRecognitionEngine() === 'system';
   try {
-    const res = await candidate.transcribePcm!(options);
+    const res = useSystem
+      ? await candidate.transcribeSystemPcm!({
+          pcmBase64: options.pcmBase64,
+          ...(options.language ? { language: options.language } : {}),
+        })
+      : await candidate.transcribePcm!(options);
     return { ok: true, text: typeof res?.text === 'string' ? res.text : '' };
   } catch (err) {
     if (isCapacitorUnimplementedError(err)) {

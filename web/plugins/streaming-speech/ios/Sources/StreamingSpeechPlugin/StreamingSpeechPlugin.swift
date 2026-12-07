@@ -1,10 +1,58 @@
 import AVFoundation
 import Capacitor
 import Metal
+import Speech
 import AudioCommon
 import MLXCommon
 import Qwen3ASR
 import UIKit
+
+enum StreamingSpeechSystemPcmHelper {
+    static let targetSampleRate: Double = 16_000
+    static let maxDurationSeconds: Double = 60.0
+    static let recognitionTimeoutSeconds: TimeInterval = 12.0
+
+    static func resolveLocale(from rawLanguage: String?) -> Locale {
+        let trimmed = rawLanguage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? .current : Locale(identifier: trimmed)
+    }
+
+    static func makeFloatPcmBuffer(
+        from samples: [Float],
+        sampleRate: Double = targetSampleRate
+    ) -> AVAudioPCMBuffer? {
+        guard !samples.isEmpty else { return nil }
+        let maxFrames = Int(sampleRate * maxDurationSeconds)
+        let clampedCount = min(samples.count, maxFrames)
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            return nil
+        }
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(clampedCount)
+        ),
+        let channelData = buffer.floatChannelData?[0] else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(clampedCount)
+        samples.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            let offset = samples.count - clampedCount
+            channelData.update(from: base.advanced(by: offset), count: clampedCount)
+        }
+        return buffer
+    }
+
+    static func isEmptyNoSpeechError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "kAFAssistantErrorDomain" && nsError.code == 1110
+    }
+}
 
 // MARK: - Built-In Mic Route & Raw PCM Helpers
 
@@ -1227,6 +1275,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         CAPPluginMethod(name: "startWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "transcribePcm", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "transcribeSystemPcm", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "startRawPcmCapture", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "startRawPcmCaptureWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopRawPcmCapture", returnType: CAPPluginReturnPromise),
@@ -2022,6 +2071,178 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 }
             }
         }
+    }
+
+    /// Transcribe a bounded 16kHz Int16 PCM buffer using Apple `SFSpeechRecognizer` without touching Qwen3-ASR / MLX.
+    @objc public func transcribeSystemPcm(_ call: CAPPluginCall) {
+        let rawPcm = call.getString("pcmBase64")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if rawPcm.isEmpty {
+            call.resolve(["text": ""])
+            return
+        }
+        guard let samples = StreamingSpeechPcmCodec.decodePcm16Base64(rawPcm) else {
+            call.reject("Invalid pcmBase64")
+            return
+        }
+        if samples.isEmpty {
+            call.resolve(["text": ""])
+            return
+        }
+        guard let buffer = StreamingSpeechSystemPcmHelper.makeFloatPcmBuffer(from: samples) else {
+            call.reject("Failed to build audio buffer")
+            return
+        }
+        let locale = StreamingSpeechSystemPcmHelper.resolveLocale(from: call.getString("language"))
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject("Speech plugin unavailable")
+                return
+            }
+            guard UIApplication.shared.applicationState != .background else {
+                call.reject("Speech requires a foreground app")
+                return
+            }
+            switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized:
+                self.runSystemPcmRecognition(buffer: buffer, locale: locale, call: call)
+            case .notDetermined:
+                SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                    DispatchQueue.main.async {
+                        guard let self = self else {
+                            call.reject("Speech plugin unavailable")
+                            return
+                        }
+                        guard status == .authorized else {
+                            call.reject("Speech recognition permission denied")
+                            return
+                        }
+                        guard UIApplication.shared.applicationState != .background else {
+                            call.reject("Speech requires a foreground app")
+                            return
+                        }
+                        self.runSystemPcmRecognition(buffer: buffer, locale: locale, call: call)
+                    }
+                }
+            case .denied, .restricted:
+                call.reject("Speech recognition permission denied")
+            @unknown default:
+                call.reject("Speech recognition permission denied")
+            }
+        }
+    }
+
+    private func runSystemPcmRecognition(
+        buffer: AVAudioPCMBuffer,
+        locale: Locale,
+        call: CAPPluginCall
+    ) {
+        guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            call.reject("Speech recognition unavailable")
+            return
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = false
+        if #available(iOS 16.0, *) {
+            request.addsPunctuation = true
+        }
+
+        final class RecognitionSettleState: @unchecked Sendable {
+            let lock = NSLock()
+            var settled = false
+            var latestText = ""
+            var task: SFSpeechRecognitionTask?
+            var timeoutItem: DispatchWorkItem?
+        }
+        let state = RecognitionSettleState()
+
+        let settle: (Result<String, Error>) -> Void = { outcome in
+            state.lock.lock()
+            if state.settled {
+                state.lock.unlock()
+                return
+            }
+            state.settled = true
+            let task = state.task
+            state.task = nil
+            let timeout = state.timeoutItem
+            state.timeoutItem = nil
+            state.lock.unlock()
+
+            timeout?.cancel()
+            task?.cancel()
+            DispatchQueue.main.async {
+                switch outcome {
+                case .success(let text):
+                    call.resolve(["text": text])
+                case .failure(let error):
+                    call.reject(error.localizedDescription)
+                }
+            }
+        }
+
+        let timeoutItem = DispatchWorkItem {
+            state.lock.lock()
+            let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.lock.unlock()
+            if !partial.isEmpty {
+                settle(.success(partial))
+            } else {
+                settle(.failure(NSError(
+                    domain: "StreamingSpeechSystemPcm",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Speech recognition timed out"]
+                )))
+            }
+        }
+        state.lock.lock()
+        state.timeoutItem = timeoutItem
+        state.lock.unlock()
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + StreamingSpeechSystemPcmHelper.recognitionTimeoutSeconds,
+            execute: timeoutItem
+        )
+
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            if let result = result {
+                let text = result.bestTranscription.formattedString
+                state.lock.lock()
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    state.latestText = text
+                }
+                state.lock.unlock()
+                if result.isFinal {
+                    settle(.success(text))
+                    return
+                }
+            }
+            if let error = error {
+                state.lock.lock()
+                let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.lock.unlock()
+                if !partial.isEmpty {
+                    settle(.success(partial))
+                } else if StreamingSpeechSystemPcmHelper.isEmptyNoSpeechError(error) {
+                    settle(.success(""))
+                } else {
+                    settle(.failure(error))
+                }
+            }
+        }
+
+        state.lock.lock()
+        let alreadySettled = state.settled
+        if !alreadySettled {
+            state.task = task
+        }
+        state.lock.unlock()
+        if alreadySettled {
+            task.cancel()
+            return
+        }
+
+        request.append(buffer)
+        request.endAudio()
     }
 
     @objc public func startRawPcmCapture(_ call: CAPPluginCall) {

@@ -203,6 +203,52 @@ describe('shared native voice bridge', () => {
     }
   });
 
+  it('dispatches isNativeTranscribePcmSupported and transcribeNativePcm by engine and rejects old shells missing transcribeSystemPcm on iOS default', async () => {
+    const transcribePcm = vi.fn(async () => ({ text: 'qwen result' }));
+    const transcribeSystemPcm = vi.fn(async () => ({ text: 'apple result' }));
+    Object.assign(bridges.streaming, { transcribePcm, transcribeSystemPcm });
+    try {
+      // 1. iOS default ('system') on older shell exposing ONLY transcribePcm -> does NOT claim support or call Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }] }],
+      });
+      const oldIos = await import('../src/voice-recognition-backend.js');
+      expect(oldIos.getVoiceRecognitionEngine()).toBe('system');
+      expect(oldIos.isNativeTranscribePcmSupported()).toBe(false);
+      await expect(oldIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toMatchObject({ ok: false, unimplemented: true });
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).not.toHaveBeenCalled();
+
+      // 2. iOS default ('system') on updated shell exposing transcribeSystemPcm -> calls transcribeSystemPcm without hotwords or Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }, { name: 'transcribeSystemPcm' }] }],
+      });
+      const newIos = await import('../src/voice-recognition-backend.js');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'AAA=', language: 'zh-Hans' });
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 3. Explicit 'builtin' on iOS (and default Android) dispatches to transcribePcm with hotwords
+      newIos.setVoiceRecognitionEngine('builtin');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'qwen result' });
+      expect(transcribePcm).toHaveBeenCalledWith({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] });
+    } finally {
+      delete (bridges.streaming as Record<string, unknown>).transcribePcm;
+      delete (bridges.streaming as Record<string, unknown>).transcribeSystemPcm;
+    }
+  });
+
   it('exposes openNativeAppSettings when StreamingSpeech provides openAppSettings and declares MODIFY_AUDIO_SETTINGS in AndroidManifest', async () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
@@ -290,6 +336,52 @@ describe('shared native voice bridge', () => {
       expect(newShell.getNativeRawPcmCapture()).toBe(proxyPlugin);
     } finally {
       bridges.register.mockReturnValue(bridges.streaming);
+    }
+  });
+
+  it('dispatches isNativeTranscribePcmSupported and transcribeNativePcm by engine and rejects old shells missing transcribeSystemPcm on iOS default', async () => {
+    const transcribePcm = vi.fn(async () => ({ text: 'qwen result' }));
+    const transcribeSystemPcm = vi.fn(async () => ({ text: 'apple result' }));
+    Object.assign(bridges.streaming, { transcribePcm, transcribeSystemPcm });
+    try {
+      // 1. iOS default ('system') on older shell exposing ONLY transcribePcm -> does NOT claim support or call Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }] }],
+      });
+      const oldIos = await import('../src/voice-recognition-backend.js');
+      expect(oldIos.getVoiceRecognitionEngine()).toBe('system');
+      expect(oldIos.isNativeTranscribePcmSupported()).toBe(false);
+      await expect(oldIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toMatchObject({ ok: false, unimplemented: true });
+      expect(transcribePcm).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).not.toHaveBeenCalled();
+
+      // 2. iOS default ('system') on updated shell exposing transcribeSystemPcm -> calls transcribeSystemPcm without hotwords or Qwen
+      vi.resetModules();
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'transcribePcm' }, { name: 'transcribeSystemPcm' }] }],
+      });
+      const newIos = await import('../src/voice-recognition-backend.js');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'AAA=', language: 'zh-Hans', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'AAA=', language: 'zh-Hans' });
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // 3. Explicit 'builtin' on iOS (and default Android) dispatches to transcribePcm with hotwords
+      newIos.setVoiceRecognitionEngine('builtin');
+      expect(newIos.isNativeTranscribePcmSupported()).toBe(true);
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] }))
+        .resolves.toEqual({ ok: true, text: 'qwen result' });
+      expect(transcribePcm).toHaveBeenCalledWith({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] });
+    } finally {
+      delete (bridges.streaming as Record<string, unknown>).transcribePcm;
+      delete (bridges.streaming as Record<string, unknown>).transcribeSystemPcm;
     }
   });
 

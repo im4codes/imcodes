@@ -380,6 +380,11 @@ interface CaptureOwner {
   localResultReceived?: boolean;
   replacePreFallbackOnNonEmpty?: boolean;
   emittedPendingSingleHotword?: boolean;
+  rawLocalText?: string;
+  rawLocalIsFinal?: boolean;
+  initialPcmRecovered?: boolean;
+  finalResultEmitted?: boolean;
+  pendingInitialPcm?: { promise: Promise<void>; abort: () => void };
   notifiedListening?: boolean;
   normalStopRequested?: boolean;
   pendingFallback?: { promise: Promise<void>; abort: () => void };
@@ -1216,24 +1221,36 @@ function resolveOwnerMergedText(owner: CaptureOwner, text: string): string {
   return mergeVoiceFallbackTranscript(owner.preFallbackText, text);
 }
 
-function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: boolean): void {
+function emitOwnerResult(
+  owner: CaptureOwner | null,
+  text: string,
+  isFinal: boolean,
+  options?: { trackRawLocal?: boolean },
+): void {
   if (!isOwnerCurrent(owner)) return;
   const currentOwner = owner!;
+  if (options?.trackRawLocal !== false) {
+    currentOwner.rawLocalText = text;
+    currentOwner.rawLocalIsFinal = isFinal;
+  }
   if (!currentOwner.hotwords) {
     if (text.trim().length > 0) {
       const resolved = resolveOwnerMergedText(currentOwner, text);
       currentOwner.lastNonEmptyText = resolved;
       currentOwner.localResultReceived = true;
+      if (isFinal) currentOwner.finalResultEmitted = true;
       currentOwner.onResult?.(resolved, isFinal);
       return;
     }
     const preserved = currentOwner.lastNonEmptyText ?? currentOwner.preFallbackText;
     if (preserved) {
       if (isFinal) {
+        currentOwner.finalResultEmitted = true;
         currentOwner.onResult?.(preserved, true);
       }
       return;
     }
+    if (isFinal) currentOwner.finalResultEmitted = true;
     currentOwner.onResult?.(text, isFinal);
     return;
   }
@@ -1248,12 +1265,14 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     const preserved = currentOwner.lastTrustedRealText ?? currentOwner.preFallbackText;
     if (preserved) {
       if (isFinal) {
+        currentOwner.finalResultEmitted = true;
         currentOwner.onResult?.(preserved, true);
       }
       return;
     }
     if (currentOwner.emittedPendingSingleHotword) {
       currentOwner.emittedPendingSingleHotword = false;
+      if (isFinal) currentOwner.finalResultEmitted = true;
       currentOwner.onResult?.('', isFinal);
     }
     return;
@@ -1268,6 +1287,7 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     currentOwner.lastNonEmptyText = resolved;
     currentOwner.localResultReceived = true;
     currentOwner.emittedPendingSingleHotword = false;
+    if (isFinal) currentOwner.finalResultEmitted = true;
     currentOwner.onResult?.(resolved, isFinal);
     return;
   } else if (filtered.trim().length > 0 && !currentOwner.lastTrustedRealText && !currentOwner.preFallbackText) {
@@ -1276,6 +1296,7 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     const preserved = currentOwner.lastTrustedRealText ?? currentOwner.preFallbackText;
     if (preserved) {
       if (isFinal) {
+        currentOwner.finalResultEmitted = true;
         currentOwner.onResult?.(preserved, true);
       }
       return;
@@ -1289,6 +1310,7 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     currentOwner.lastNonEmptyText = resolved;
     currentOwner.localResultReceived = true;
   }
+  if (isFinal) currentOwner.finalResultEmitted = true;
   currentOwner.onResult?.(resolved, isFinal);
 }
 
@@ -1430,6 +1452,8 @@ function retireOwner(
     owner.onListeningChange?.(false);
   }
   owner.retired = true;
+  owner.pendingInitialPcm?.abort();
+  owner.pendingInitialPcm = undefined;
   owner.resolvePreReadyWait?.();
   owner.resolvePreReadyWait = undefined;
   owner.onResult = null;
@@ -4432,6 +4456,80 @@ export async function startListening(
   );
 }
 
+function startSystemInitialPcmPrefixTranscription(
+  owner: CaptureOwner,
+  initialPcm: Int16Array,
+  handoffSignal?: AbortSignal,
+): void {
+  const pcmBase64 = encodeInt16PcmToBase64(initialPcm);
+  const locale = pickRecognitionLocale();
+  const abortCtrl = new AbortController();
+  const abort = () => abortCtrl.abort();
+  const onHandoffAbort = () => abort();
+  handoffSignal?.addEventListener('abort', onHandoffAbort, { once: true });
+
+  const promise = (async () => {
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const abortPromise = new Promise<{ aborted: true }>((res) => {
+      if (abortCtrl.signal.aborted) {
+        res({ aborted: true });
+        return;
+      }
+      abortCtrl.signal.addEventListener('abort', () => res({ aborted: true }), { once: true });
+    });
+    try {
+      const raced = await Promise.race([
+        Promise.race([
+          transcribeNativePcm({
+            pcmBase64,
+            ...(locale ? { language: locale } : {}),
+          }),
+          new Promise<never>((_, reject) => {
+            timeoutTimer = setTimeout(() => {
+              timeoutTimer = null;
+              reject(new Error('System initial PCM transcription timed out'));
+            }, NATIVE_STOP_DRAIN_MS);
+          }),
+        ]),
+        abortPromise,
+      ]);
+      if ('aborted' in raced || abortCtrl.signal.aborted || !isOwnerCurrent(owner)) return;
+      if (!raced.ok) return;
+      const prefixText = raced.text.trim();
+      if (!prefixText) return;
+      owner.preFallbackText = owner.preFallbackText
+        ? mergeVoiceFallbackTranscript(owner.preFallbackText, prefixText)
+        : prefixText;
+      owner.initialPcmRecovered = true;
+      if (owner.rawLocalText && owner.rawLocalText.trim().length > 0) {
+        emitOwnerResult(owner, owner.rawLocalText, Boolean(owner.rawLocalIsFinal), { trackRawLocal: false });
+      } else {
+        const nextText = owner.preFallbackText;
+        owner.localResultReceived = true;
+        owner.lastNonEmptyText = nextText;
+        if (owner.hotwords) {
+          owner.lastTrustedRealText = nextText;
+        }
+        const shouldEmitFinal = Boolean(owner.rawLocalIsFinal);
+        if (shouldEmitFinal) {
+          owner.finalResultEmitted = true;
+        }
+        owner.onResult?.(nextText, shouldEmitFinal);
+      }
+    } catch {
+      // Live recognition continues even if pre-roll PCM prefix recovery times out or fails.
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      handoffSignal?.removeEventListener('abort', onHandoffAbort);
+      if (owner.pendingInitialPcm?.abort === abort) {
+        owner.pendingInitialPcm = undefined;
+      }
+    }
+  })();
+
+  owner.pendingInitialPcm = { promise, abort };
+}
+
 async function startLocalListening(
   onResult: (text: string, isFinal: boolean) => void,
   onListeningChange?: (listening: boolean) => void,
@@ -4709,6 +4807,16 @@ async function startLocalListening(
   setActiveVoiceService(buildLocalActiveService({ recognizer: recognition, isFallback }));
   const generation = ++_generation;
   const initialPcmBase64 = encodeInitialPcmForLocalStart(initialPcm);
+  if (
+    initialPcm
+    && initialPcm.length > 0
+    && !initialPcmBase64
+    && !isPcAppNativeSpeech()
+    && isCapacitorNative()
+    && isNativeTranscribePcmSupported()
+  ) {
+    startSystemInitialPcmPrefixTranscription(owner, initialPcm, handoffSignal);
+  }
   const session: NativeSession = {
     generation,
     owner,
@@ -4866,6 +4974,13 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     if (session) session.retired = true;
     await cleanupSessionListeners(session);
     if (_nativeSession === session) _nativeSession = null;
+    if (owner?.pendingInitialPcm) {
+      await owner.pendingInitialPcm.promise;
+    }
+    if (isOwnerCurrent(owner) && owner?.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
+      owner.finalResultEmitted = true;
+      owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+    }
     reportMissingFallbackContinuationIfNeeded(owner, null);
     retireOwner(owner);
     return;
@@ -4944,7 +5059,14 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     const stillCurrentOwner = !!owner
       && isOwnerCurrent(owner)
       && (!session || (!session.aborted && (_nativeSession === session || !hadCaptureStarted)));
+    if (stillCurrentOwner && owner?.pendingInitialPcm) {
+      await owner.pendingInitialPcm.promise;
+    }
     if (stillCurrentOwner) {
+      if (owner?.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
+        owner.finalResultEmitted = true;
+        owner.onResult?.((owner.lastNonEmptyText ?? owner.preFallbackText)!, true);
+      }
       reportMissingFallbackContinuationIfNeeded(owner, stopFailure);
     }
 
