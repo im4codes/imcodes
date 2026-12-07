@@ -852,6 +852,7 @@ describe('Live Activity remote push & registration', () => {
         project: 'Public Proj',
         agentType: 'claude-code-sdk',
         state: 'running',
+        startedAt: expect.any(Number),
       },
     ]);
     expect(WsBridge.hasActiveMobileSocketForUser('user-bridge')).toBe(false);
@@ -2645,37 +2646,56 @@ describe('Live Activity remote push & registration', () => {
         },
       }));
 
-      // Streaming chunk (transport-relay stableEventId) must not trigger premature APNs push or leak into Live Activity detail
+      // Short streaming chunk (< 12 chars) must not trigger premature APNs push or leak into Live Activity detail
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'transport:deck_det_brain:msg-short',
+          sessionId: 'deck_det_brain',
+          ts: Date.now(),
+          seq: 2,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Working...', streaming: true },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(relayedPayloads.length).toBe(beforeMsgCount);
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBeUndefined();
+
+      // Non-incognito, non-automation streaming chunk (>= 12 chars) immediately supersedes and schedules Live Activity update
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
           eventId: 'transport:deck_det_brain:msg-1',
           sessionId: 'deck_det_brain',
           ts: Date.now(),
-          seq: 2,
+          seq: 3,
           epoch: 1,
           type: 'assistant.text',
           payload: { text: '  Completed   API migration  \n  and tests  ', streaming: true },
         },
       }));
-      await new Promise((r) => setTimeout(r, 40));
-      expect(relayedPayloads.length).toBe(beforeMsgCount);
-      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBeUndefined();
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Completed API migration and tests',
+        detailKind: 'reply',
+      });
+      await vi.waitFor(() => expect(relayedPayloads.length).toBe(beforeMsgCount + 1));
       // Watch hot cache still tracks streaming row unchanged
       expect(bridge.getRecentText('deck_det_brain').at(-1)?.text).toBe('Completed API migration and tests');
 
-      // Finalized event with IDENTICAL stableEventId AND IDENTICAL text must still trigger one Live Activity update
-      const finalizedTs = Date.now();
+      // Finalized event updates cleanly and switches to finalized detailKind: 'reply'
+      const finalizedTs = Date.now() + 5;
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
           eventId: 'transport:deck_det_brain:msg-1',
           sessionId: 'deck_det_brain',
           ts: finalizedTs,
-          seq: 3,
+          seq: 4,
           epoch: 1,
           type: 'assistant.text',
-          payload: { text: '  Completed   API migration  \n  and tests  ', streaming: false },
+          payload: { text: '  Completed   API migration  \n  and tests verified  ', streaming: false },
         },
       }));
 
@@ -2687,19 +2707,21 @@ describe('Live Activity remote push & registration', () => {
           project: 'Alpha',
           agentType: 'claude-code-sdk',
           state: 'running',
-          detail: 'Completed API migration and tests',
+          detail: 'Completed API migration and tests verified',
+          detailKind: 'reply',
+          startedAt: expect.any(Number),
         },
       ]);
 
       await vi.waitFor(() => {
-        expect(relayedPayloads.length).toBe(beforeMsgCount + 1);
+        expect(relayedPayloads.length).toBe(beforeMsgCount + 2);
         const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
         expect(last.locale).toBe('zh-CN');
         expect(last.activeItems).toEqual([
           expect.objectContaining({
             label: 'Alpha',
             state: 'running',
-            detail: 'Completed API migration and tests',
+            detail: 'Completed API migration and tests verified',
             sessionName: 'deck_det_brain',
           }),
         ]);
@@ -2713,10 +2735,10 @@ describe('Live Activity remote push & registration', () => {
           eventId: 'transport:deck_det_brain:msg-1',
           sessionId: 'deck_det_brain',
           ts: finalizedTs,
-          seq: 4,
+          seq: 5,
           epoch: 1,
           type: 'assistant.text',
-          payload: { text: '  Completed   API migration  \n  and tests  ', streaming: false },
+          payload: { text: '  Completed   API migration  \n  and tests verified  ', streaming: false },
         },
       }));
       daemonWs.emit('message', JSON.stringify({
@@ -2725,7 +2747,7 @@ describe('Live Activity remote push & registration', () => {
           eventId: 'evt-historical-1',
           sessionId: 'deck_det_brain',
           ts: Date.now() - 10 * 60 * 1000,
-          seq: 5,
+          seq: 6,
           epoch: 1,
           type: 'assistant.text',
           payload: { text: 'Old replayed message', streaming: false },
@@ -2733,7 +2755,7 @@ describe('Live Activity remote push & registration', () => {
       }));
       await new Promise((r) => setTimeout(r, 40));
       expect(relayedPayloads.length).toBe(afterFinalCount);
-      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Completed API migration and tests');
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Completed API migration and tests verified');
     } finally {
       fetchSpy.mockRestore();
       resetLiveActivityPushForTesting();
@@ -3333,5 +3355,466 @@ describe('Live Activity remote push & registration', () => {
       transport,
     });
     expect(sentLocales).toEqual(['zh-CN', 'ja']);
+
+  it('tracks startedAt, active tool.call summary, >5m recentText fallback, and strictly excludes incognito/automation/streaming details', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const serverToken = 'tok-bridge-tools';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { liveActivityPayload?: Record<string, unknown> };
+      if (parsed.liveActivityPayload) relayedPayloads.push(parsed.liveActivityPayload);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-bridge-tools'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_token_notification_type_lists: [],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-bridge-tools',
+            user_id: 'user-bridge-tools',
+            name: 'Mac Studio',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get('srv-bridge-tools');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-bridge-tools' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-bridge-tools', name: 'Mac Studio', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-bridge-tools', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_tool_brain', projectName: 'Alpha', label: 'Alpha', state: 'running', agentType: 'codex-sdk' },
+      ],
+      servers: [{ id: 'srv-bridge-tools', name: 'Mac Studio', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-bridge-tools', token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 1) Initial session_list starts idle, then >5m historical prompt populates recentTextBySession fallback before turn resumes.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_tool_brain', project: 'Alpha', state: 'idle', agentType: 'codex-sdk' },
+          { name: 'deck_tool_incog', project: 'Hidden', state: 'running', agentType: 'claude-code-sdk', incognito: true },
+        ],
+      }));
+      const tenMinAgo = Date.now() - 10 * 60 * 1000;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-old-prompt',
+          sessionId: 'deck_tool_brain',
+          ts: tenMinAgo,
+          seq: 1,
+          epoch: 1,
+          type: 'user.message',
+          payload: { text: 'Investigate remote push regression' },
+        },
+      }));
+
+      // Idle session has no startedAt, but retains fallback detail + detailKind from >5m ago.
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        name: 'deck_tool_brain',
+        state: 'idle',
+        detail: 'Investigate remote push regression',
+        detailKind: 'user_prompt',
+      });
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.startedAt).toBeUndefined();
+
+      // 2) Transitioning to working sets startedAt and preserves it across permission sub-state.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_tool_brain', project: 'Alpha', state: 'running', agentType: 'codex-sdk' },
+          { name: 'deck_tool_incog', project: 'Hidden', state: 'running', agentType: 'claude-code-sdk', incognito: true },
+        ],
+      }));
+      const initialStartedAt = bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.startedAt;
+      expect(typeof initialStartedAt).toBe('number');
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-perm-1',
+          sessionId: 'deck_tool_brain',
+          ts: Date.now(),
+          seq: 2,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'permission' },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.startedAt).toBe(initialStartedAt);
+
+      // 3) Active tool.call overrides detail cleanly (scrubbing paths/oversized payloads <= 120 chars) and schedules push.
+      const beforeToolCount = relayedPayloads.length;
+      const tTool = Date.now();
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-tool-1',
+          sessionId: 'deck_tool_brain',
+          ts: tTool,
+          seq: 3,
+          epoch: 1,
+          type: 'tool.call',
+          payload: {
+            tool: 'Bash',
+            input: {
+              command: 'cd /home/k/.imcodes/worktrees/imcodes/repo && vitest run ' + 'x'.repeat(240),
+              description: 'Run live activity suite',
+            },
+          },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Bash: Run live activity suite');
+      await vi.waitFor(() => expect(relayedPayloads.length).toBeGreaterThan(beforeToolCount));
+
+      // Raw local path-only Read tool.call must strip path and keep <=120-char tool name (no /home/k/ leak).
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-tool-2',
+          sessionId: 'deck_tool_brain',
+          ts: tTool + 10,
+          seq: 4,
+          epoch: 1,
+          type: 'tool.call',
+          payload: {
+            tool: 'Read',
+            input: { file_path: '/home/k/.imcodes/worktrees/imcodes/repo/secret.ts' },
+          },
+        },
+      }));
+      const scrubbedToolDetail = bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail;
+      expect(scrubbedToolDetail).toBe('Read');
+      expect(scrubbedToolDetail).not.toContain('/home/k/');
+
+      // 4) Automation / streaming / incognito tool.call and messages must be ignored strictly.
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-tool-auto',
+          sessionId: 'deck_tool_brain',
+          ts: tTool + 20,
+          seq: 5,
+          epoch: 1,
+          type: 'tool.call',
+          payload: { tool: 'Bash', toolSummary: 'Automation cleanup', automation: true },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-incog-tool',
+          sessionId: 'deck_tool_incog',
+          ts: tTool + 30,
+          seq: 6,
+          epoch: 1,
+          type: 'tool.call',
+          payload: { tool: 'Bash', toolSummary: 'Incognito secret tool', incognito: true },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions.map((s) => s.name)).toEqual(['deck_tool_brain']);
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Read');
+
+      // 5) Newer non-streaming assistant.text supersedes and clears transient tool summary; idle clears startedAt.
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-reply-1',
+          sessionId: 'deck_tool_brain',
+          ts: tTool + 40,
+          seq: 7,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Live Activity push verification passed', streaming: false },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Live Activity push verification passed');
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-idle-1',
+          sessionId: 'deck_tool_brain',
+          ts: tTool + 50,
+          seq: 8,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'idle' },
+        },
+      }));
+      const idleMain = bridge.getLiveActivitySessionsSnapshot().mainSessions[0];
+      expect(idleMain?.startedAt).toBeUndefined();
+      expect(idleMain?.detail).toBe('Live Activity push verification passed');
+    } finally {
+      daemonWs.close();
+      fetchSpy.mockRestore();
+      resetLiveActivityPushForTesting();
+    }
+  });
+
+  it('tracks user_prompt -> streaming reply transitions immediately and excludes streaming fragments from post-idle recentText fallback', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const serverToken = 'tok-bridge-stream-user';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { liveActivityPayload?: Record<string, unknown> };
+      if (parsed.liveActivityPayload) relayedPayloads.push(parsed.liveActivityPayload);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-bridge-su'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_token_notification_type_lists: [],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'zh-CN',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-bridge-su',
+            user_id: 'user-bridge-su',
+            name: 'Mac Studio',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get('srv-bridge-su');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-bridge-su' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-bridge-su', name: 'Mac Studio', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-bridge-su', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_su_brain', projectName: 'Alpha', label: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      servers: [{ id: 'srv-bridge-su', name: 'Mac Studio', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-bridge-su', token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_su_brain', project: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+          { name: 'deck_su_incog', project: 'Hidden', state: 'running', agentType: 'codex-sdk', incognito: true },
+        ],
+      }));
+
+      // Step 1: user.message arrives first -> snapshot carries detailKind: 'user_prompt' and push formats 正在处理「...」
+      const t0 = Date.now();
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-su-prompt',
+          sessionId: 'deck_su_brain',
+          ts: t0,
+          seq: 1,
+          epoch: 1,
+          type: 'user.message',
+          payload: { text: '排查为什么灵动岛消息未更新' },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: '排查为什么灵动岛消息未更新',
+        detailKind: 'user_prompt',
+        startedAt: expect.any(Number),
+      });
+      await vi.waitFor(() => {
+        expect(relayedPayloads.length).toBeGreaterThan(0);
+        const last = (relayedPayloads.at(-1)?.aps as Record<string, any> | undefined)?.['content-state'];
+        expect(last?.activeItems?.[0]?.detail).toBeTruthy();
+      });
+      // Confirm buildLiveActivityProjection formats bridge's user_prompt snapshot entry cleanly
+      const { buildLiveActivityProjection } = await import('../../shared/live-activity.js');
+      const snapAtPrompt = bridge.getLiveActivitySessionsSnapshot();
+      const promptProjection = buildLiveActivityProjection({
+        visibleMainSessions: snapAtPrompt.mainSessions,
+        subSessions: snapAtPrompt.subSessions,
+        runningMain: snapAtPrompt.mainSessions,
+        runningSubs: [],
+        pendingQuestions: [],
+      }, { locale: 'zh-CN' });
+      expect(promptProjection.activeItems[0]?.detail).toBe('正在处理「排查为什么灵动岛消息未更新」');
+
+      // Step 2: automation & incognito streaming fragments remain strictly excluded
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-su-auto-stream',
+          sessionId: 'deck_su_brain',
+          ts: t0 + 5,
+          seq: 2,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Automation background fragment text', streaming: true, automation: true },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-su-incog-stream',
+          sessionId: 'deck_su_incog',
+          ts: t0 + 6,
+          seq: 3,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Private incognito streaming fragment text', streaming: true, incognito: true },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions).toHaveLength(1);
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detailKind).toBe('user_prompt');
+
+      // Step 3: first streaming chunk >= 12 chars immediately transitions detailKind -> 'reply' and pushes immediately;
+      // a rapid follow-up streaming chunk updates snapshot detail cleanly while respecting >=2500ms push throttle.
+      const beforeStreamPushCount = relayedPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-su-stream-1',
+          sessionId: 'deck_su_brain',
+          ts: t0 + 10,
+          seq: 4,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: '正在定位 bridge 状态同步问题', streaming: true },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: '正在定位 bridge 状态同步问题',
+        detailKind: 'reply',
+      });
+      await vi.waitFor(() => expect(relayedPayloads.length).toBe(beforeStreamPushCount + 1));
+      const lastStreamState = (relayedPayloads.at(-1)?.aps as Record<string, any>)['content-state'];
+      expect(lastStreamState.activeItems[0].detail).toBe('正在定位 bridge 状态同步问题');
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-su-stream-2',
+          sessionId: 'deck_su_brain',
+          ts: t0 + 20,
+          seq: 5,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: '正在定位 bridge 状态同步并补充测试验证', streaming: true },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 35));
+      expect(relayedPayloads.length).toBe(beforeStreamPushCount + 1);
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('正在定位 bridge 状态同步并补充测试验证');
+
+      // Step 4: on idle without a finalized assistant.text, streaming slot clears AND streaming chunk remains excluded from recentTextBySession fallback
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-su-idle',
+          sessionId: 'deck_su_brain',
+          ts: t0 + 30,
+          seq: 6,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'idle' },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        state: 'idle',
+        detail: '排查为什么灵动岛消息未更新',
+        detailKind: 'user_prompt',
+      });
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.startedAt).toBeUndefined();
+    } finally {
+      daemonWs.close();
+      fetchSpy.mockRestore();
+      resetLiveActivityPushForTesting();
+    }
   });
 });

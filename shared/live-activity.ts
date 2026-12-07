@@ -115,6 +115,8 @@ export interface LiveActivityContentState {
   updatedAt: number;
 }
 
+export type LiveActivityDetailKind = 'user_prompt' | 'reply' | 'tool';
+
 export interface LiveActivityActiveMainSessionLike {
   serverId?: string | null;
   name: string;
@@ -123,6 +125,7 @@ export interface LiveActivityActiveMainSessionLike {
   agentType?: string | null;
   state?: string | null;
   detail?: string | null;
+  detailKind?: LiveActivityDetailKind;
   startedAt?: number | null;
 }
 
@@ -207,6 +210,161 @@ export function cleanLiveActivityItemDetail(raw: unknown): string | undefined {
   const compact = (cleaned || raw.replace(/\s+/g, ' ').trim());
   if (!compact) return undefined;
   return compact.slice(0, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH);
+}
+
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+function truncateLiveActivityText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 1) return text.slice(0, Math.max(0, maxLength));
+  return `${text.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+function wrapUserPromptForLiveActivity(
+  detail: string,
+  locale?: string,
+  maxLength = MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH,
+): string {
+  if (
+    detail.startsWith('正在处理「')
+    || detail.startsWith('処理中「')
+    || detail.startsWith('Processing "')
+  ) {
+    return truncateLiveActivityText(detail, maxLength);
+  }
+  const normLocale = typeof locale === 'string' ? locale.trim().toLowerCase() : '';
+  let prefix = 'Processing "';
+  let suffix = '"';
+  if (normLocale.startsWith('ja')) {
+    prefix = '処理中「';
+    suffix = '」';
+  } else if (normLocale.startsWith('zh') || (!normLocale && CJK_CHAR_RE.test(detail))) {
+    prefix = '正在处理「';
+    suffix = '」';
+  }
+  const innerBudget = Math.max(1, maxLength - prefix.length - suffix.length);
+  const inner = truncateLiveActivityText(detail, innerBudget);
+  return `${prefix}${inner}${suffix}`.slice(0, maxLength);
+}
+
+function formatLiveActivityTaskProgress(
+  task: LiveActivityActiveTaskLike,
+  stage: LiveActivityStage,
+): string | undefined {
+  const title = cleanLiveActivityItemDetail(task.title?.trim() || task.projectName?.trim() || task.taskId?.trim());
+  const summary = cleanLiveActivityItemDetail(task.liveSummary) ?? cleanLiveActivityItemDetail(task.lastAudit?.summary);
+  if (title && summary) return `${title}: ${summary}`;
+  if (title) return `${title} (${stage})`;
+  return summary;
+}
+
+/**
+ * Format a main session's Live Activity `detail` with optional `user_prompt`
+ * localization and optional linked active-task progress, bounded to 120 chars.
+ */
+export function formatLiveActivityMainDetail(
+  rawDetail: unknown,
+  detailKind?: LiveActivityDetailKind,
+  mergedTaskProgress?: string,
+  locale?: string,
+): string | undefined {
+  const cleanedMain = cleanLiveActivityItemDetail(rawDetail);
+  const cleanedTask = cleanLiveActivityItemDetail(mergedTaskProgress);
+  if (!cleanedMain && !cleanedTask) return undefined;
+  if (!cleanedMain) return cleanedTask;
+  if (!cleanedTask) {
+    return detailKind === 'user_prompt'
+      ? cleanLiveActivityItemDetail(wrapUserPromptForLiveActivity(cleanedMain, locale, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH))
+      : cleanedMain;
+  }
+
+  const formattedMain = detailKind === 'user_prompt'
+    ? wrapUserPromptForLiveActivity(cleanedMain, locale, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH)
+    : cleanedMain;
+  if (formattedMain === cleanedTask) return formattedMain;
+
+  const separator = ' · ';
+  const combined = `${formattedMain}${separator}${cleanedTask}`;
+  if (combined.length <= MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH) {
+    return cleanLiveActivityItemDetail(combined);
+  }
+
+  const budget = MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH - separator.length;
+  const taskTarget = Math.min(cleanedTask.length, Math.max(40, Math.floor(budget * 0.45)));
+  const mainBudget = Math.max(24, budget - taskTarget);
+  const mainPart = detailKind === 'user_prompt'
+    ? wrapUserPromptForLiveActivity(cleanedMain, locale, mainBudget)
+    : truncateLiveActivityText(formattedMain, mainBudget);
+  const taskBudget = Math.max(20, budget - mainPart.length);
+  const taskPart = truncateLiveActivityText(cleanedTask, taskBudget);
+  return cleanLiveActivityItemDetail(`${mainPart}${separator}${taskPart}`);
+}
+
+const TOOL_SUMMARY_INPUT_KEYS = [
+  'toolSummary',
+  'description',
+  'command',
+  'query',
+  'pattern',
+  'title',
+  'subject',
+  'file_path',
+  'path',
+] as const;
+
+function readConciseToolText(raw: unknown, depth = 0): string | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (depth === 0 && trimmed.length <= 8192 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const fromJson = readConciseToolText(parsed, depth + 1);
+        if (fromJson) return fromJson;
+      } catch {
+        // Skip malformed large raw JSON strings instead of leaking JSON fragments.
+      }
+      return undefined;
+    }
+    return trimmed.slice(0, 512);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  for (const key of TOOL_SUMMARY_INPUT_KEYS) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim().slice(0, 512);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extract a concise, path/hash-scrubbed <=120-char activity summary from a `tool.call` payload.
+ */
+export function extractLiveActivityToolSummary(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  const record = payload as Record<string, unknown>;
+  const rawTool = typeof record.tool === 'string'
+    ? record.tool.trim()
+    : (typeof record.toolName === 'string' ? record.toolName.trim() : '');
+  const toolName = cleanLiveActivityItemDetail(rawTool) ?? '';
+
+  const rawCandidate =
+    readConciseToolText(record.toolSummary)
+    ?? readConciseToolText(record.description)
+    ?? readConciseToolText(record.input)
+    ?? readConciseToolText(record.detail);
+
+  if (rawCandidate) {
+    const combined = toolName
+      ? (rawCandidate.toLowerCase().startsWith(toolName.toLowerCase()) ? rawCandidate : `${toolName}: ${rawCandidate}`)
+      : rawCandidate;
+    const cleaned = cleanLiveActivityItemDetail(combined)?.replace(/[:：]\s*$/, '').trim();
+    if (cleaned) return cleaned.slice(0, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH);
+  }
+
+  return toolName || undefined;
 }
 
 export function cleanLiveActivityItemId(raw: unknown): string | undefined {
@@ -465,7 +623,7 @@ export function buildLiveActivityProjection(
     selectedServerId?: string | null;
     globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
   },
-  options?: { includeKey?: boolean; includeSubSessions?: boolean },
+  options?: { includeKey?: boolean; includeSubSessions?: boolean; locale?: string },
 ): LiveActivityProjectionResult {
   const includeKey = options?.includeKey === true;
   const includeSubSessions = options?.includeSubSessions === true;
@@ -542,6 +700,7 @@ export function buildLiveActivityProjection(
   const reworkTasks: NormalizedTaskEntry[] = [];
   const auditingTasks: NormalizedTaskEntry[] = [];
   const workingTasks: NormalizedTaskEntry[] = [];
+  const linkedTaskByBrainKey = new Map<string, { priority: 1 | 2 | 3 | 4; ts: number; progress: string }>();
   for (const task of params.activeTasks ?? []) {
     const entry = normalizeActiveTaskEntry(
       task,
@@ -556,6 +715,27 @@ export function buildLiveActivityProjection(
     else if (entry.priority === 2) reworkTasks.push(entry);
     else if (entry.priority === 3) auditingTasks.push(entry);
     else workingTasks.push(entry);
+
+    const brainSession = task.brainSession?.trim() || '';
+    if (brainSession) {
+      const progress = formatLiveActivityTaskProgress(task, entry.item.stage ?? LIVE_ACTIVITY_STAGE_WORKING);
+      if (progress) {
+        const taskServerId = cleanLiveActivityItemId(task.serverId) ?? cleanLiveActivityItemId(selectedServerId) ?? '';
+        const brainKey = buildServerScopedKey(taskServerId, brainSession);
+        const taskTs = normalizeLiveActivityEpochMs(task.updatedAt)
+          ?? normalizeLiveActivityEpochMs(task.startedAt)
+          ?? normalizeLiveActivityEpochMs(task.createdAt)
+          ?? 0;
+        const existing = linkedTaskByBrainKey.get(brainKey);
+        if (
+          !existing
+          || entry.priority < existing.priority
+          || (entry.priority === existing.priority && taskTs > existing.ts)
+        ) {
+          linkedTaskByBrainKey.set(brainKey, { priority: entry.priority, ts: taskTs, progress });
+        }
+      }
+    }
   }
   const hasTaskEnrichment =
     blockedTasks.length + reworkTasks.length + auditingTasks.length + workingTasks.length > 0;
@@ -625,7 +805,8 @@ export function buildLiveActivityProjection(
     seen.add(dedupKey);
     waitingSessionCount += 1;
     const label = session.label?.trim() || session.project?.trim() || session.name;
-    const detail = cleanLiveActivityItemDetail(session.detail);
+    const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
+    const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     fullItems.push(
       toLiveActivityItem(label, session.agentType, 'waiting', {
@@ -674,7 +855,8 @@ export function buildLiveActivityProjection(
     seen.add(dedupKey);
     nonWaitingRunningSessionCount += 1;
     const label = session.label?.trim() || session.project?.trim() || session.name;
-    const detail = cleanLiveActivityItemDetail(session.detail);
+    const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
+    const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     fullItems.push(
       toLiveActivityItem(label, session.agentType, 'running', {
@@ -765,7 +947,7 @@ export function buildLiveActivityActiveItems(
     selectedServerId?: string | null;
     globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
   },
-  options?: { includeKey?: boolean; includeSubSessions?: boolean },
+  options?: { includeKey?: boolean; includeSubSessions?: boolean; locale?: string },
 ): LiveActivityItem[] {
   return buildLiveActivityProjection(params, options).activeItems;
 }

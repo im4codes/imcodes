@@ -34,9 +34,23 @@ import {
   normalizeActivityGeneration,
   type ActivityGenerationLike,
 } from '../../shared/session-activity-types.js';
+import {
+  cleanLiveActivityItemDetail,
+  extractLiveActivityToolSummary,
+  type LiveActivityDetailKind,
+} from '@shared/live-activity.js';
+import { isAskQuestionToolName } from '@shared/ask-question-normalize.js';
+import { isIncognitoSession } from '@shared/session-incognito-types.js';
 
 export type WatchSnapshotStatus = 'fresh' | 'stale' | 'switching';
 export type WatchSessionState = 'working' | 'idle' | 'error' | 'stopped';
+
+export interface LiveActivityMainSessionHint {
+  detail?: string;
+  detailKind?: LiveActivityDetailKind;
+  startedAt?: number;
+  updatedAt?: number;
+}
 
 export interface WatchServerRow {
   id: string;
@@ -111,6 +125,7 @@ export interface WatchSessionInput {
   agentType?: string;
   sessionType?: string;
   state: string;
+  incognito?: boolean;
   label?: string | null;
   parentSession?: string | null;
   activeModel?: string | null;
@@ -430,6 +445,13 @@ export class WatchProjectionStore {
   private queueStateBySession = new Map<string, TransportQueueReducerState>();
   private queueWorkingBySession = new Set<string>();
   private commandReceiptsBySession = new Map<string, Map<string, WatchQueueReceipt>>();
+  private incognitoSessions = new Set<string>();
+  private liveActivityStartedAtBySession = new Map<string, number>();
+  private liveActivityDetailBySession = new Map<string, { detail: string; detailKind: 'user_prompt' | 'reply'; updatedAt: number }>();
+  private liveActivityToolSummaryBySession = new Map<string, { detail: string; updatedAt: number }>();
+  private liveActivityStreamingDetailBySession = new Map<string, { detail: string; updatedAt: number }>();
+  private liveActivityLastStreamingNotifyAtBySession = new Map<string, number>();
+  private liveActivityHintListeners = new Set<() => void>();
   private apiKeyOverride: string | null | undefined = undefined;
 
   private lastComparableSnapshot = '';
@@ -444,6 +466,99 @@ export class WatchProjectionStore {
     this.now = deps.now ?? Date.now;
     this.syncSnapshotFn = deps.syncSnapshot ?? syncSnapshotToWatch;
     this.pushDurableEventFn = deps.pushDurableEvent ?? pushDurableEventToWatch;
+  }
+
+  subscribeLiveActivityHints(listener: () => void): () => void {
+    this.liveActivityHintListeners.add(listener);
+    return () => {
+      this.liveActivityHintListeners.delete(listener);
+    };
+  }
+
+  private resolveLiveActivityMainDetailEntry(
+    sessionName: string,
+  ): { detail: string; detailKind: LiveActivityDetailKind; updatedAt: number } | undefined {
+    const completed = this.liveActivityDetailBySession.get(sessionName);
+    const stream = this.liveActivityStreamingDetailBySession.get(sessionName);
+    const tool = this.liveActivityToolSummaryBySession.get(sessionName);
+    if (tool && (!completed || tool.updatedAt >= completed.updatedAt) && (!stream || tool.updatedAt > stream.updatedAt)) {
+      return { detail: tool.detail, detailKind: 'tool', updatedAt: tool.updatedAt };
+    }
+    if (stream && (!completed || stream.updatedAt >= completed.updatedAt)) {
+      return { detail: stream.detail, detailKind: 'reply', updatedAt: stream.updatedAt };
+    }
+    if (completed) {
+      return { detail: completed.detail, detailKind: completed.detailKind, updatedAt: completed.updatedAt };
+    }
+    const preview = this.previewBySession.get(sessionName);
+    const cleanedPreview = cleanLiveActivityItemDetail(preview?.previewText);
+    if (cleanedPreview) {
+      return { detail: cleanedPreview, detailKind: 'reply', updatedAt: preview!.previewUpdatedAt };
+    }
+    return undefined;
+  }
+
+  getLiveActivityMainSessionHint(
+    sessionName: string,
+    expectedServerId?: string,
+  ): LiveActivityMainSessionHint | undefined {
+    if (!sessionName || this.incognitoSessions.has(sessionName)) return undefined;
+    if (expectedServerId && this.currentServerId && this.currentServerId !== expectedServerId) {
+      return undefined;
+    }
+    const entry = this.resolveLiveActivityMainDetailEntry(sessionName);
+    const startedAt = this.liveActivityStartedAtBySession.get(sessionName);
+    if (!entry && startedAt === undefined) return undefined;
+    return {
+      ...(entry ? { detail: entry.detail, detailKind: entry.detailKind, updatedAt: entry.updatedAt } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    };
+  }
+
+  private notifyLiveActivityHints(): void {
+    for (const listener of [...this.liveActivityHintListeners]) {
+      listener();
+    }
+  }
+
+  private isLiveActivityActiveState(state: string): boolean {
+    const lower = state.trim().toLowerCase();
+    return isWorkingSessionState(lower) || lower === 'permission' || lower === 'busy' || lower === 'queued';
+  }
+
+  private isLiveActivityTerminalState(state: string): boolean {
+    const lower = state.trim().toLowerCase();
+    return lower === 'idle' || lower === 'stopped' || lower === 'error' || lower === 'failed';
+  }
+
+  private syncLiveActivityStartedAt(sessionName: string, rawState: string, nowTs = this.now()): boolean {
+    if (this.incognitoSessions.has(sessionName)) {
+      return this.clearLiveActivityHintsForSession(sessionName);
+    }
+    if (this.isLiveActivityActiveState(rawState)) {
+      if (!this.liveActivityStartedAtBySession.has(sessionName)) {
+        this.liveActivityStartedAtBySession.set(sessionName, nowTs);
+        return true;
+      }
+      return false;
+    }
+    if (this.isLiveActivityTerminalState(rawState)) {
+      const deletedStart = this.liveActivityStartedAtBySession.delete(sessionName);
+      const deletedTool = this.liveActivityToolSummaryBySession.delete(sessionName);
+      const deletedStream = this.liveActivityStreamingDetailBySession.delete(sessionName);
+      this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
+      return deletedStart || deletedTool || deletedStream;
+    }
+    return false;
+  }
+
+  private clearLiveActivityHintsForSession(sessionName: string): boolean {
+    const a = this.liveActivityStartedAtBySession.delete(sessionName);
+    const b = this.liveActivityDetailBySession.delete(sessionName);
+    const c = this.liveActivityToolSummaryBySession.delete(sessionName);
+    const d = this.liveActivityStreamingDetailBySession.delete(sessionName);
+    this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
+    return a || b || c || d;
   }
 
   getSnapshot(): WatchApplicationContext {
@@ -494,7 +609,14 @@ export class WatchProjectionStore {
       this.queueStateBySession.clear();
       this.queueWorkingBySession.clear();
       this.commandReceiptsBySession.clear();
+      this.incognitoSessions.clear();
+      this.liveActivityStartedAtBySession.clear();
+      this.liveActivityDetailBySession.clear();
+      this.liveActivityToolSummaryBySession.clear();
+      this.liveActivityStreamingDetailBySession.clear();
+      this.liveActivityLastStreamingNotifyAtBySession.clear();
       this.generatedAt = 0;
+      this.notifyLiveActivityHints();
       this.maybePush(true);
       return;
     }
@@ -516,9 +638,12 @@ export class WatchProjectionStore {
 
     const nextSessions = new Map<string, WatchSessionRow>();
     const nextParents = new Map<string, string | null>();
+    let hintsChanged = false;
 
     // Main sessions from session_list
     for (const raw of sessions) {
+      if (isIncognitoSession(raw)) this.incognitoSessions.add(raw.name);
+      else this.incognitoSessions.delete(raw.name);
       this.applyQueueEventFromRecord(raw.name, raw as unknown as Record<string, unknown>, 'watch-session-list');
       const row = this.buildSessionRow(server.id, raw);
       nextParents.set(row.sessionName, raw.parentSession ?? null);
@@ -528,6 +653,7 @@ export class WatchProjectionStore {
         row.previewUpdatedAt = preview.previewUpdatedAt;
       }
       nextSessions.set(row.sessionName, row);
+      if (this.syncLiveActivityStartedAt(raw.name, raw.state)) hintsChanged = true;
     }
 
     // Sub-sessions from app state (daemon filters them from session_list)
@@ -546,12 +672,15 @@ export class WatchProjectionStore {
     this.sessionsByName = nextSessions;
     this.parentSessionByName = nextParents;
     this.resolveParentTitles();
-    this.pruneCaches(nextSessions);
+    if (this.pruneCaches(nextSessions)) hintsChanged = true;
     this.snapshotStatus = 'fresh';
+    if (hintsChanged) this.notifyLiveActivityHints();
     this.maybePush(this.generatedAt === 0);
   }
 
   updateSessionState(sessionName: string, state: string): boolean {
+    const hintsChanged = this.syncLiveActivityStartedAt(sessionName, state);
+    if (hintsChanged) this.notifyLiveActivityHints();
     const row = this.sessionsByName.get(sessionName);
     if (!row) return false;
     const baseState = normalizeState(state);
@@ -607,9 +736,28 @@ export class WatchProjectionStore {
   }
 
   onSessionIdle(sessionName: string, timestamp = this.now()): boolean {
+    this.openToolCountBySession.delete(sessionName);
+    const hasOpenToolKey = (this.openToolKeysBySession.get(sessionName)?.size ?? 0) > 0;
+    const clearedStart = !hasOpenToolKey && this.syncLiveActivityStartedAt(sessionName, 'idle', timestamp);
+    const cachedText = this.assistantTextBySession.get(sessionName);
+    const derivedPreview = cachedText ? extractPreviewText(cachedText) : null;
+    if (derivedPreview && !this.incognitoSessions.has(sessionName)) {
+      const cleaned = cleanLiveActivityItemDetail(derivedPreview);
+      if (cleaned) {
+        this.liveActivityDetailBySession.set(sessionName, {
+          detail: cleaned,
+          detailKind: 'reply',
+          updatedAt: timestamp,
+        });
+        this.liveActivityToolSummaryBySession.delete(sessionName);
+        this.liveActivityStreamingDetailBySession.delete(sessionName);
+        this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
+      }
+    }
+    if (clearedStart) this.notifyLiveActivityHints();
+
     const row = this.sessionsByName.get(sessionName);
     if (!row) return false;
-    this.openToolCountBySession.delete(sessionName);
     if ((this.openToolKeysBySession.get(sessionName)?.size ?? 0) > 0) {
       if (row.state !== 'working') {
         this.sessionsByName.set(sessionName, { ...row, state: 'working' });
@@ -619,8 +767,6 @@ export class WatchProjectionStore {
       return false;
     }
 
-    const cachedText = this.assistantTextBySession.get(sessionName);
-    const derivedPreview = cachedText ? extractPreviewText(cachedText) : null;
     const nextRow: WatchSessionRow = { ...row, state: 'idle' };
 
     if (derivedPreview) {
@@ -637,6 +783,16 @@ export class WatchProjectionStore {
 
   handleTimelineEvent(event: TimelineEvent): boolean {
     let changed = false;
+    let liveHintChanged = false;
+    const isPrivateEvent = isIncognitoSession(event.payload);
+    if (isPrivateEvent) {
+      this.incognitoSessions.add(event.sessionId);
+      if (this.clearLiveActivityHintsForSession(event.sessionId)) liveHintChanged = true;
+    }
+    const isPrivate = isPrivateEvent || this.incognitoSessions.has(event.sessionId);
+    const isAutomation = isRecord(event.payload) && event.payload.automation === true;
+    const isStreaming = isRecord(event.payload) && event.payload.streaming === true;
+    const eventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : this.now();
     const queueEvent = queueEventFromTimelineEvent(event);
     if (queueEvent) {
       changed = this.applyQueueEvent(queueEvent) || changed;
@@ -648,9 +804,35 @@ export class WatchProjectionStore {
     }
     if (event.type === 'user.message') {
       this.pendingUserCancelStopBySession.delete(event.sessionId);
+      if (!isPrivate && !isAutomation && !isStreaming) {
+        const detail = cleanLiveActivityItemDetail(event.payload?.text);
+        if (detail) {
+          const prev = this.liveActivityDetailBySession.get(event.sessionId);
+          if (!prev || eventTs >= prev.updatedAt) {
+            if (!prev || prev.detail !== detail || prev.detailKind !== 'user_prompt') {
+              liveHintChanged = true;
+            }
+            this.liveActivityDetailBySession.set(event.sessionId, {
+              detail,
+              detailKind: 'user_prompt',
+              updatedAt: eventTs,
+            });
+            if (this.liveActivityToolSummaryBySession.delete(event.sessionId)) {
+              liveHintChanged = true;
+            }
+            if (this.liveActivityStreamingDetailBySession.delete(event.sessionId)) {
+              liveHintChanged = true;
+            }
+            this.liveActivityLastStreamingNotifyAtBySession.delete(event.sessionId);
+          }
+        }
+      }
     }
     if (event.type === 'tool.call') {
-      if (isSdkSubagentTimelineEvent(event)) return changed;
+      if (isSdkSubagentTimelineEvent(event)) {
+        if (liveHintChanged) this.notifyLiveActivityHints();
+        return changed;
+      }
       const key = readToolActivityKey(event.payload);
       if (key) {
         const keys = this.openToolKeysBySession.get(event.sessionId) ?? new Set<string>();
@@ -659,8 +841,28 @@ export class WatchProjectionStore {
       } else {
         this.openToolCountBySession.set(event.sessionId, (this.openToolCountBySession.get(event.sessionId) ?? 0) + 1);
       }
+      if (!isPrivate && !isAutomation && !isStreaming && !isAskQuestionToolName(event.payload?.tool)) {
+        const summary = extractLiveActivityToolSummary(event.payload);
+        if (summary) {
+          const prevTool = this.liveActivityToolSummaryBySession.get(event.sessionId);
+          const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
+          if ((!prevTool || eventTs >= prevTool.updatedAt) && (!prevStream || eventTs >= prevStream.updatedAt)) {
+            if (!prevTool || prevTool.detail !== summary) {
+              liveHintChanged = true;
+            }
+            this.liveActivityToolSummaryBySession.set(event.sessionId, { detail: summary, updatedAt: eventTs });
+            if (prevStream) {
+              this.liveActivityStreamingDetailBySession.delete(event.sessionId);
+              liveHintChanged = true;
+            }
+          }
+        }
+      }
     } else if (event.type === 'tool.result') {
-      if (isSdkSubagentTimelineEvent(event)) return changed;
+      if (isSdkSubagentTimelineEvent(event)) {
+        if (liveHintChanged) this.notifyLiveActivityHints();
+        return changed;
+      }
       const key = readToolActivityKey(event.payload);
       if (key) {
         const keys = this.openToolKeysBySession.get(event.sessionId);
@@ -693,18 +895,79 @@ export class WatchProjectionStore {
         this.pendingUserCancelStopBySession.delete(event.sessionId);
       }
       if (state) {
+        if (this.syncLiveActivityStartedAt(event.sessionId, state, typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : this.now())) {
+          liveHintChanged = true;
+        }
         changed = this.updateSessionState(event.sessionId, state) || changed;
       }
     }
     if (isRunningTimelineEvent(event)) {
+      if (!isPrivate && this.syncLiveActivityStartedAt(event.sessionId, 'working', typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : this.now())) {
+        liveHintChanged = true;
+      }
       changed = this.updateSessionState(event.sessionId, 'working') || changed;
     }
-    if (event.type !== 'assistant.text') return changed;
-    const text = typeof event.payload.text === 'string' ? event.payload.text : '';
-    if (event.payload.streaming === true) {
-      if (text) this.assistantTextBySession.set(event.sessionId, text);
+    if (event.type !== 'assistant.text') {
+      if (liveHintChanged) this.notifyLiveActivityHints();
       return changed;
     }
+    const text = typeof event.payload.text === 'string' ? event.payload.text : '';
+    if (isStreaming) {
+      if (text) this.assistantTextBySession.set(event.sessionId, text);
+      if (!isPrivate && !isAutomation) {
+        const row = this.sessionsByName.get(event.sessionId);
+        const isActive = this.liveActivityStartedAtBySession.has(event.sessionId)
+          || (row ? this.isLiveActivityActiveState(row.state) : false);
+        const cleaned = cleanLiveActivityItemDetail(text);
+        if (isActive && cleaned && cleaned.length >= 12) {
+          const prevCompleted = this.liveActivityDetailBySession.get(event.sessionId);
+          const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
+          const blockedByCompleted = Boolean(
+            prevCompleted
+            && (eventTs < prevCompleted.updatedAt || (prevCompleted.detailKind === 'reply' && eventTs <= prevCompleted.updatedAt)),
+          );
+          const olderThanStream = Boolean(prevStream && eventTs < prevStream.updatedAt);
+          if (!blockedByCompleted && !olderThanStream && prevStream?.detail !== cleaned) {
+            const prevEntry = this.resolveLiveActivityMainDetailEntry(event.sessionId);
+            const isTransition = !prevEntry || prevEntry.detailKind !== 'reply';
+            this.liveActivityStreamingDetailBySession.set(event.sessionId, { detail: cleaned, updatedAt: eventTs });
+            this.liveActivityToolSummaryBySession.delete(event.sessionId);
+            const nowMs = this.now();
+            const lastNotifyAt = this.liveActivityLastStreamingNotifyAtBySession.get(event.sessionId) ?? 0;
+            if (isTransition || nowMs - lastNotifyAt >= 800) {
+              this.liveActivityLastStreamingNotifyAtBySession.set(event.sessionId, nowMs);
+              liveHintChanged = true;
+            }
+          }
+        }
+      }
+      if (liveHintChanged) this.notifyLiveActivityHints();
+      return changed;
+    }
+    if (!isPrivate && !isAutomation) {
+      const cleaned = cleanLiveActivityItemDetail(text);
+      if (cleaned) {
+        const prev = this.liveActivityDetailBySession.get(event.sessionId);
+        if (!prev || eventTs >= prev.updatedAt) {
+          if (!prev || prev.detail !== cleaned || prev.detailKind !== 'reply') {
+            liveHintChanged = true;
+          }
+          this.liveActivityDetailBySession.set(event.sessionId, {
+            detail: cleaned,
+            detailKind: 'reply',
+            updatedAt: eventTs,
+          });
+          if (this.liveActivityToolSummaryBySession.delete(event.sessionId)) {
+            liveHintChanged = true;
+          }
+          if (this.liveActivityStreamingDetailBySession.delete(event.sessionId)) {
+            liveHintChanged = true;
+          }
+          this.liveActivityLastStreamingNotifyAtBySession.delete(event.sessionId);
+        }
+      }
+    }
+    if (liveHintChanged) this.notifyLiveActivityHints();
     return this.trackAssistantText(event.sessionId, text) || changed;
   }
 
@@ -915,7 +1178,36 @@ export class WatchProjectionStore {
     });
   }
 
-  private pruneCaches(nextSessions: Map<string, WatchSessionRow>): void {
+  private pruneCaches(nextSessions: Map<string, WatchSessionRow>): boolean {
+    let hintsPruned = false;
+    for (const key of [...this.incognitoSessions]) {
+      if (!nextSessions.has(key)) this.incognitoSessions.delete(key);
+    }
+    for (const key of [...this.liveActivityStartedAtBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityStartedAtBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityDetailBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityDetailBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityToolSummaryBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityToolSummaryBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityStreamingDetailBySession.keys()]) {
+      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
+        this.liveActivityStreamingDetailBySession.delete(key);
+        this.liveActivityLastStreamingNotifyAtBySession.delete(key);
+        hintsPruned = true;
+      }
+    }
     for (const key of [...this.assistantTextBySession.keys()]) {
       if (!nextSessions.has(key)) this.assistantTextBySession.delete(key);
     }
@@ -940,6 +1232,7 @@ export class WatchProjectionStore {
     for (const key of [...this.commandReceiptsBySession.keys()]) {
       if (!nextSessions.has(key)) this.commandReceiptsBySession.delete(key);
     }
+    return hintsPruned;
   }
 
   private trackCommandReceipt(event: TimelineEvent): boolean {

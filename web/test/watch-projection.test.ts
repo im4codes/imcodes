@@ -1097,4 +1097,190 @@ describe('watch projection store', () => {
     const names = store.getSnapshot().sessions.map((s) => s.sessionName);
     expect(names).toEqual(['deck_m2_brain', 'deck_m6_brain', 'deck_sub_m2']);
   });
+
+  it('tracks live activity startedAt and scrubbed hints with incognito, streaming, automation, and server-switch guards', () => {
+    const { store, setNow } = makeSnapshotStore(10_000);
+    const server1 = { id: 'srv-1', name: 'Main', baseUrl: 'https://main.test' };
+    const listener = vi.fn();
+    const dispose = store.subscribeLiveActivityHints(listener);
+
+    store.updateFromSessionListWithSubs(
+      server1,
+      [
+        { name: 'deck_m1_brain', project: 'M1', role: 'brain', agentType: 'claude-code-sdk', state: 'running' },
+        { name: 'deck_m_incog', project: 'Secret', role: 'brain', agentType: 'codex-sdk', state: 'running', incognito: true },
+      ],
+      [],
+    );
+
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({ startedAt: 10_000 });
+    expect(store.getLiveActivityMainSessionHint('deck_m_incog', 'srv-1')).toBeUndefined();
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-2')).toBeUndefined();
+    expect(listener).toHaveBeenCalled();
+    const callsAfterList = listener.mock.calls.length;
+
+    // Preserves startedAt across permission sub-state
+    setNow(15_000);
+    store.updateSessionState('deck_m1_brain', 'permission');
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')?.startedAt).toBe(10_000);
+
+    // Real user prompt updates hint detail with detailKind: 'user_prompt' and updatedAt
+    store.handleTimelineEvent({
+      eventId: 'evt-user-1',
+      sessionId: 'deck_m1_brain',
+      ts: 15_500,
+      seq: 1,
+      epoch: 1,
+      type: 'user.message',
+      payload: { text: 'Fix failing iOS widget test' },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fix failing iOS widget test',
+      detailKind: 'user_prompt',
+      startedAt: 10_000,
+      updatedAt: 15_500,
+    });
+
+    // Short (< 12 chars), automation, and incognito streaming chunks must NOT replace user_prompt
+    const callsBeforeExcluded = listener.mock.calls.length;
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-short',
+      sessionId: 'deck_m1_brain',
+      ts: 16_000,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Draft...', streaming: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto',
+      sessionId: 'deck_m1_brain',
+      ts: 17_000,
+      seq: 3,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Automation sweep', automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-stream',
+      sessionId: 'deck_m1_brain',
+      ts: 17_500,
+      seq: 4,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Automation streaming text must never leak', streaming: true, automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-incog-tool',
+      sessionId: 'deck_m_incog',
+      ts: 18_000,
+      seq: 5,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Secret command', incognito: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded);
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fix failing iOS widget test',
+      detailKind: 'user_prompt',
+      startedAt: 10_000,
+      updatedAt: 15_500,
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m_incog', 'srv-1')).toBeUndefined();
+
+    // Non-incognito streaming assistant.text >= 12 chars immediately transitions from user_prompt -> reply,
+    // and rapid subsequent streaming chunks are throttled by >= 800ms before re-notifying listeners.
+    setNow(18_200);
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-long-1',
+      sessionId: 'deck_m1_brain',
+      ts: 18_200,
+      seq: 6,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming draft reply arriving now', streaming: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 1);
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Streaming draft reply arriving now',
+      detailKind: 'reply',
+      startedAt: 10_000,
+      updatedAt: 18_200,
+    });
+
+    setNow(18_500);
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-long-2',
+      sessionId: 'deck_m1_brain',
+      ts: 18_500,
+      seq: 7,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming draft reply keeps growing quietly', streaming: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 1);
+
+    setNow(19_100);
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-long-3',
+      sessionId: 'deck_m1_brain',
+      ts: 19_100,
+      seq: 8,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming draft reply after throttle window', streaming: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 2);
+
+    // Active tool.call scrubs paths and takes precedence while running
+    setNow(20_000);
+    store.handleTimelineEvent({
+      eventId: 'evt-tool-1',
+      sessionId: 'deck_m1_brain',
+      ts: 20_000,
+      seq: 9,
+      epoch: 1,
+      type: 'tool.call',
+      payload: {
+        tool: 'Edit',
+        input: { description: 'Patch /home/k/codedeck/repo/file.ts and verify' },
+      },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Edit: Patch and verify',
+      detailKind: 'tool',
+      startedAt: 10_000,
+      updatedAt: 20_000,
+    });
+
+    // Finalized assistant.text clears tool summary and short concise reply is kept
+    store.handleTimelineEvent({
+      eventId: 'evt-final-1',
+      sessionId: 'deck_m1_brain',
+      ts: 21_000,
+      seq: 10,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Fixed.', streaming: false },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fixed.',
+      detailKind: 'reply',
+      startedAt: 10_000,
+      updatedAt: 21_000,
+    });
+
+    // Idle clears startedAt cleanly
+    store.onSessionIdle('deck_m1_brain', 22_000);
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
+      detail: 'Fixed.',
+      detailKind: 'reply',
+      updatedAt: 21_000,
+    });
+
+    // Server switch clears all hints cleanly
+    store.beginServerSwitch('srv-2');
+    expect(store.getLiveActivityMainSessionHint('deck_m1_brain')).toBeUndefined();
+    dispose();
+  });
 });

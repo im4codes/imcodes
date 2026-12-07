@@ -7,7 +7,12 @@ import {
   scheduleLiveActivityStateUpdate,
   type BridgeLiveActivityServerSnapshot,
 } from '../services/live-activity-push.js';
-import { cleanLiveActivityItemDetail } from '../../../shared/live-activity.js';
+import {
+  cleanLiveActivityItemDetail,
+  extractLiveActivityToolSummary,
+  type LiveActivityDetailKind,
+} from '../../../shared/live-activity.js';
+import { isAskQuestionToolName } from '../../../shared/ask-question-normalize.js';
 import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
 import { R2_RELAY_MSG } from '../../../shared/r2-relay.js';
 import {
@@ -3224,7 +3229,17 @@ export class WsBridge {
   /** Lightweight per-session hot cache for Watch first-paint text. */
   private recentTextBySession = new Map<string, WatchRecentTextRow[]>();
   /** Latest completed (non-streaming) live main-session text for Live Activity detail. */
-  private liveActivityCompletedTextBySession = new Map<string, { eventId: string; text: string; ts: number }>();
+  private liveActivityCompletedTextBySession = new Map<string, { eventId: string; text: string; ts: number; detailKind: 'user_prompt' | 'reply' }>();
+  /** Latest active streaming assistant text per working main session (>= 12 chars). */
+  private liveActivityStreamingTextBySession = new Map<string, { eventId: string; text: string; ts: number }>();
+  /** Epoch ms of last Live Activity push triggered by a streaming reply chunk per main session. */
+  private liveActivityLastStreamingPushAtBySession = new Map<string, number>();
+  /** Latest active tool.call summary per non-incognito main session for Live Activity detail. */
+  private liveActivityToolSummaryBySession = new Map<string, { eventId: string; text: string; ts: number }>();
+  /** Start timestamp (epoch ms) per currently working/waiting non-incognito main session. */
+  private liveActivityStartedAtBySession = new Map<string, number>();
+  /** Streaming/automation eventIds stored in recentTextBySession that must never leak to Live Activity. */
+  private liveActivityExcludedRecentEventIds = new Map<string, Set<string>>();
   /** Content-bearing timeline events discarded because nobody was subscribed. */
   private timelineNoSubscriberDrops = 0;
   private lastTimelineNoSubscriberLogAt = 0;
@@ -6781,6 +6796,11 @@ export class WsBridge {
           : [...LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS];
         this.recentTextBySession.clear();
         this.liveActivityCompletedTextBySession.clear();
+        this.liveActivityStreamingTextBySession.clear();
+        this.liveActivityLastStreamingPushAtBySession.clear();
+        this.liveActivityToolSummaryBySession.clear();
+        this.liveActivityStartedAtBySession.clear();
+        this.liveActivityExcludedRecentEventIds.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -7667,6 +7687,11 @@ export class WsBridge {
         this.supportedSharedContextRuntimeBackends = null;
         this.recentTextBySession.clear();
         this.liveActivityCompletedTextBySession.clear();
+        this.liveActivityStreamingTextBySession.clear();
+        this.liveActivityLastStreamingPushAtBySession.clear();
+        this.liveActivityToolSummaryBySession.clear();
+        this.liveActivityStartedAtBySession.clear();
+        this.liveActivityExcludedRecentEventIds.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -10104,6 +10129,49 @@ export class WsBridge {
     scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId);
   }
 
+  private clearLiveActivitySessionTracking(sessionName: string, clearCompleted = false): void {
+    this.liveActivityStartedAtBySession.delete(sessionName);
+    this.liveActivityToolSummaryBySession.delete(sessionName);
+    this.liveActivityStreamingTextBySession.delete(sessionName);
+    this.liveActivityLastStreamingPushAtBySession.delete(sessionName);
+    if (clearCompleted) {
+      this.liveActivityCompletedTextBySession.delete(sessionName);
+      this.liveActivityExcludedRecentEventIds.delete(sessionName);
+    }
+  }
+
+  private resolveLiveActivityMainSessionDetail(
+    sessionName: string,
+  ): { detail: string; detailKind?: LiveActivityDetailKind } | undefined {
+    const completed = this.liveActivityCompletedTextBySession.get(sessionName);
+    const stream = this.liveActivityStreamingTextBySession.get(sessionName);
+    const tool = this.liveActivityToolSummaryBySession.get(sessionName);
+    if (tool && (!completed || tool.ts >= completed.ts) && (!stream || tool.ts > stream.ts)) {
+      return { detail: tool.text, detailKind: 'tool' };
+    }
+    if (stream && (!completed || stream.ts >= completed.ts)) {
+      return { detail: stream.text, detailKind: 'reply' };
+    }
+    if (completed) {
+      return { detail: completed.text, detailKind: completed.detailKind };
+    }
+    const rows = this.recentTextBySession.get(sessionName);
+    if (!rows || rows.length === 0) return undefined;
+    const excluded = this.liveActivityExcludedRecentEventIds.get(sessionName);
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!;
+      if (excluded?.has(row.eventId)) continue;
+      const cleaned = cleanLiveActivityItemDetail(row.text);
+      if (cleaned) {
+        return {
+          detail: cleaned,
+          detailKind: row.type === 'user.message' ? 'user_prompt' : 'reply',
+        };
+      }
+    }
+    return undefined;
+  }
+
   getLiveActivitySessionsSnapshot(): BridgeLiveActivityServerSnapshot {
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       return { serverId: this.serverId, mainSessions: [], subSessions: [] };
@@ -10111,14 +10179,16 @@ export class WsBridge {
     const mainSessions: BridgeLiveActivityServerSnapshot['mainSessions'] = [];
     for (const session of this.activeMainSessions.values()) {
       if (this.incognitoSessions.has(session.name)) continue;
-      const detail = this.liveActivityCompletedTextBySession.get(session.name)?.text;
+      const resolvedDetail = this.resolveLiveActivityMainSessionDetail(session.name);
+      const startedAt = this.liveActivityStartedAtBySession.get(session.name);
       mainSessions.push({
         name: session.name,
         label: session.label ?? null,
         project: session.project || null,
         agentType: session.agentType || null,
         state: session.state,
-        ...(detail ? { detail } : {}),
+        ...(resolvedDetail ? { detail: resolvedDetail.detail, ...(resolvedDetail.detailKind ? { detailKind: resolvedDetail.detailKind } : {}) } : {}),
+        ...(startedAt !== undefined ? { startedAt } : {}),
       });
     }
     const subSessions: BridgeLiveActivityServerSnapshot['subSessions'] = [];
@@ -10168,7 +10238,20 @@ export class WsBridge {
   private updateAuthoritativeSessionState(sessionName: string, state: string): void {
     const main = this.activeMainSessions.get(sessionName);
     const prevState = main?.state ?? this.activeSubSessions.get(sessionName)?.state;
-    if (main) this.activeMainSessions.set(sessionName, { ...main, state });
+    if (main) {
+      this.activeMainSessions.set(sessionName, { ...main, state });
+      if (!this.incognitoSessions.has(sessionName)) {
+        if (isWorkingSessionState(state) || state === 'permission') {
+          if (!this.liveActivityStartedAtBySession.has(sessionName)) {
+            this.liveActivityStartedAtBySession.set(sessionName, Date.now());
+          }
+        } else {
+          this.clearLiveActivitySessionTracking(sessionName);
+        }
+      } else {
+        this.clearLiveActivitySessionTracking(sessionName, true);
+      }
+    }
     const sub = this.activeSubSessions.get(sessionName);
     if (sub) this.activeSubSessions.set(sessionName, { ...sub, state });
     if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(sessionName);
@@ -11041,12 +11124,12 @@ export class WsBridge {
         const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(msg.session);
         if (msg.event === 'deleted' || msg.event === 'removed') {
           this.activeMainSessions.delete(msg.session);
-          this.liveActivityCompletedTextBySession.delete(msg.session);
+          this.clearLiveActivitySessionTracking(msg.session, true);
         }
         if (msg.event === 'stopped') {
           this.incognitoSessions.delete(msg.session);
           this.recentTextBySession.delete(msg.session);
-          this.liveActivityCompletedTextBySession.delete(msg.session);
+          this.clearLiveActivitySessionTracking(msg.session, true);
         }
         if (hadPendingQuestion) {
           this.maybeScheduleLiveActivityUpdate();
@@ -11097,7 +11180,7 @@ export class WsBridge {
       }
       if (isIncognitoSession(rawEvent.payload)) {
         this.incognitoSessions.add(sessionId);
-        this.liveActivityCompletedTextBySession.delete(sessionId);
+        this.clearLiveActivitySessionTracking(sessionId, true);
       }
       if (rawEvent.type !== 'session.state' || (rawEvent.payload as Record<string, unknown> | undefined)?.state !== 'error') {
         this.markIncognitoSubSessionStarted(sessionId);
@@ -11156,10 +11239,11 @@ export class WsBridge {
           }
         }
         this.ingestRecentTextFromTimelineEvent(rawEvent);
-        const completedTextUpdated = !isPrivate && this.ingestLiveActivityCompletedTextFromTimelineEvent(rawEvent);
+        this.trackLiveActivityExcludedRecentEvent(rawEvent, isPrivate);
+        const liveDetailUpdated = !isPrivate && this.ingestLiveActivityDetailFromTimelineEvent(rawEvent);
         const mainSession = this.activeMainSessions.get(sessionId);
         if (
-          completedTextUpdated
+          liveDetailUpdated
           && mainSession
           && (isWorkingSessionState(mainSession.state) || mainSession.state === 'permission')
         ) {
@@ -12034,10 +12118,15 @@ export class WsBridge {
     if (!Array.isArray(rawSessions)) {
       this.invalidateSessionOwnershipCache();
       this.syncCoveredProjectDirsAcrossShareSockets();
+      this.liveActivityStartedAtBySession.clear();
+      this.liveActivityToolSummaryBySession.clear();
+      this.liveActivityStreamingTextBySession.clear();
+      this.liveActivityLastStreamingPushAtBySession.clear();
       this.scheduleAutoUpgradeFlushAtIdleBoundary();
       if (prevDigest !== '') this.maybeScheduleLiveActivityUpdate();
       return;
     }
+    const nowMs = Date.now();
     for (const item of rawSessions) {
       if (!item || typeof item !== 'object') continue;
       const row = item as Record<string, unknown>;
@@ -12058,6 +12147,31 @@ export class WsBridge {
       this.sessionRuntimeTypes.set(name, this.normalizeRuntimeType(runtimeType));
       this.setCachedSessionAgentType(name, agentType || null);
       if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(name);
+      if (this.incognitoSessions.has(name)) {
+        this.clearLiveActivitySessionTracking(name, true);
+      } else if (isWorkingSessionState(state) || state === 'permission') {
+        if (!this.liveActivityStartedAtBySession.has(name)) {
+          this.liveActivityStartedAtBySession.set(name, nowMs);
+        }
+      } else {
+        this.clearLiveActivitySessionTracking(name);
+      }
+    }
+    for (const sessionName of [...this.liveActivityStartedAtBySession.keys()]) {
+      if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
+        this.liveActivityStartedAtBySession.delete(sessionName);
+      }
+    }
+    for (const sessionName of [...this.liveActivityToolSummaryBySession.keys()]) {
+      if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
+        this.liveActivityToolSummaryBySession.delete(sessionName);
+      }
+    }
+    for (const sessionName of [...this.liveActivityStreamingTextBySession.keys()]) {
+      if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
+        this.liveActivityStreamingTextBySession.delete(sessionName);
+        this.liveActivityLastStreamingPushAtBySession.delete(sessionName);
+      }
     }
     this.pruneSessionOwnershipCacheToActive(this.activeMainSessions);
     this.syncCoveredProjectDirsAcrossShareSockets();
@@ -12085,35 +12199,155 @@ export class WsBridge {
     for (const sessionName of this.liveActivityCompletedTextBySession.keys()) {
       if (!activeMainSessions.has(sessionName)) this.liveActivityCompletedTextBySession.delete(sessionName);
     }
+    for (const sessionName of this.liveActivityExcludedRecentEventIds.keys()) {
+      if (!activeMainSessions.has(sessionName)) this.liveActivityExcludedRecentEventIds.delete(sessionName);
+    }
   }
 
-  private ingestLiveActivityCompletedTextFromTimelineEvent(rawEvent: Record<string, unknown>): boolean {
+  private trackLiveActivityExcludedRecentEvent(rawEvent: Record<string, unknown>, isPrivate: boolean): void {
+    const sessionId = rawEvent.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.startsWith(SUBSESSION_NAME_PREFIX)) return;
+    if (isPrivate) {
+      this.liveActivityExcludedRecentEventIds.delete(sessionId);
+      return;
+    }
+    const eventType = rawEvent.type;
+    if (eventType !== 'user.message' && eventType !== 'assistant.text') return;
+    const eventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim() ? rawEvent.eventId.trim() : '';
+    if (!eventId) return;
+    const payload = rawEvent.payload as Record<string, unknown> | undefined;
+    if (payload?.streaming === true || payload?.automation === true) {
+      let excluded = this.liveActivityExcludedRecentEventIds.get(sessionId);
+      if (!excluded) {
+        excluded = new Set();
+        this.liveActivityExcludedRecentEventIds.set(sessionId, excluded);
+      }
+      excluded.add(eventId);
+      if (excluded.size > WATCH_RECENT_TEXT_CAP * 2) {
+        const oldest = excluded.values().next().value;
+        if (oldest !== undefined) excluded.delete(oldest);
+      }
+    } else {
+      this.liveActivityExcludedRecentEventIds.get(sessionId)?.delete(eventId);
+    }
+  }
+
+  private ingestLiveActivityDetailFromTimelineEvent(rawEvent: Record<string, unknown>): boolean {
     const sessionId = rawEvent.sessionId;
     const eventType = rawEvent.type;
     if (typeof sessionId !== 'string' || !sessionId || sessionId.startsWith(SUBSESSION_NAME_PREFIX)) return false;
-    if (eventType !== 'user.message' && eventType !== 'assistant.text') return false;
     if (isIncognitoSession(rawEvent.payload) || this.incognitoSessions.has(sessionId)) return false;
     const payload = rawEvent.payload as Record<string, unknown> | undefined;
-    if (payload?.streaming === true || payload?.automation === true) return false;
+    if (payload?.automation === true) return false;
+    const isStreaming = payload?.streaming === true;
     const rawTs = rawEvent.ts;
     if (typeof rawTs !== 'number' || !Number.isFinite(rawTs)) return false;
-    if (Date.now() - rawTs > 5 * 60 * 1000) return false;
-    const detail = cleanLiveActivityItemDetail(payload?.text);
-    if (!detail) return false;
+    const isWithinPushWindow = Date.now() - rawTs <= 5 * 60 * 1000;
     const rawEventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim()
       ? rawEvent.eventId.trim()
-      : `${eventType}:${rawTs}`;
-    const prev = this.liveActivityCompletedTextBySession.get(sessionId);
-    if (prev) {
-      if (prev.eventId === rawEventId && prev.text === detail) return false;
-      if (rawTs < prev.ts) return false;
+      : `${String(eventType)}:${rawTs}`;
+
+    if (eventType === 'assistant.text' && isStreaming) {
+      const mainSession = this.activeMainSessions.get(sessionId);
+      if (!mainSession || (!isWorkingSessionState(mainSession.state) && mainSession.state !== 'permission')) {
+        return false;
+      }
+      const detail = cleanLiveActivityItemDetail(payload?.text);
+      if (!detail || detail.length < 12) return false;
+      const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
+      if (prevCompleted) {
+        if (rawTs < prevCompleted.ts) return false;
+        if (prevCompleted.detailKind === 'reply' && rawTs <= prevCompleted.ts) return false;
+      }
+      const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
+      if (prevStream) {
+        if (prevStream.text === detail) return false;
+        if (rawTs < prevStream.ts) return false;
+      }
+      const prevResolved = this.resolveLiveActivityMainSessionDetail(sessionId);
+      const transitionedFromPromptOrTool = !prevResolved || prevResolved.detailKind !== 'reply';
+      this.liveActivityStreamingTextBySession.set(sessionId, {
+        eventId: rawEventId,
+        text: detail,
+        ts: rawTs,
+      });
+      const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
+      if (prevTool && prevTool.ts <= rawTs) {
+        this.liveActivityToolSummaryBySession.delete(sessionId);
+      }
+      if (!isWithinPushWindow) return false;
+      const nowMs = Date.now();
+      if (transitionedFromPromptOrTool) {
+        this.liveActivityLastStreamingPushAtBySession.set(sessionId, nowMs);
+        return true;
+      }
+      const lastPushAt = this.liveActivityLastStreamingPushAtBySession.get(sessionId) ?? 0;
+      if (nowMs - lastPushAt >= 2500) {
+        this.liveActivityLastStreamingPushAtBySession.set(sessionId, nowMs);
+        return true;
+      }
+      return false;
     }
-    this.liveActivityCompletedTextBySession.set(sessionId, {
-      eventId: rawEventId,
-      text: detail,
-      ts: rawTs,
-    });
-    return true;
+
+    if (isStreaming) return false;
+
+    if (eventType === 'user.message' || eventType === 'assistant.text') {
+      const detail = cleanLiveActivityItemDetail(payload?.text);
+      if (!detail) return false;
+      const detailKind: 'user_prompt' | 'reply' = eventType === 'user.message' ? 'user_prompt' : 'reply';
+      const prev = this.liveActivityCompletedTextBySession.get(sessionId);
+      if (prev) {
+        if (prev.eventId === rawEventId && prev.text === detail && prev.detailKind === detailKind) return false;
+        if (rawTs < prev.ts) return false;
+      }
+      this.liveActivityCompletedTextBySession.set(sessionId, {
+        eventId: rawEventId,
+        text: detail,
+        ts: rawTs,
+        detailKind,
+      });
+      if (detailKind === 'user_prompt') {
+        this.liveActivityStreamingTextBySession.delete(sessionId);
+        this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
+      } else {
+        const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
+        if (prevStream && prevStream.ts <= rawTs) {
+          this.liveActivityStreamingTextBySession.delete(sessionId);
+        }
+        this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
+      }
+      const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
+      if (prevTool && prevTool.ts <= rawTs) {
+        this.liveActivityToolSummaryBySession.delete(sessionId);
+      }
+      return isWithinPushWindow;
+    }
+
+    if (eventType === 'tool.call') {
+      if (isAskQuestionToolName(payload?.tool)) return false;
+      const summary = extractLiveActivityToolSummary(payload);
+      if (!summary) return false;
+      const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
+      if (prevTool) {
+        if (prevTool.eventId === rawEventId && prevTool.text === summary) return false;
+        if (rawTs < prevTool.ts) return false;
+      }
+      const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
+      if (prevCompleted && rawTs < prevCompleted.ts) return false;
+      const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
+      if (prevStream) {
+        if (rawTs < prevStream.ts) return false;
+        this.liveActivityStreamingTextBySession.delete(sessionId);
+      }
+      this.liveActivityToolSummaryBySession.set(sessionId, {
+        eventId: rawEventId,
+        text: summary,
+        ts: rawTs,
+      });
+      return isWithinPushWindow;
+    }
+
+    return false;
   }
 
   private ingestRecentTextFromTimelineEvent(rawEvent: Record<string, unknown>): void {
@@ -16957,7 +17191,11 @@ export class WsBridge {
       const rows = mergeRecentTextRows(
         events
           .filter((event): event is Record<string, unknown> => !!event && typeof event === 'object')
-          .map((event) => recentTextRowFromTimelineEvent(event))
+          .map((event) => {
+            if (isIncognitoSession(event.payload)) return null;
+            this.trackLiveActivityExcludedRecentEvent(event, false);
+            return recentTextRowFromTimelineEvent(event);
+          })
           .filter((row): row is WatchRecentTextRow => row !== null),
       );
       if (rows.length > 0) {

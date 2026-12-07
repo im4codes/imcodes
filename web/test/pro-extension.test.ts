@@ -1273,5 +1273,94 @@ describe('pro-extension thin Capacitor bridge', () => {
     // Once reverted and settled, calling ja again deduplicates cleanly.
     await syncNativeProPreferredLocale('ja');
     expect(setLocaleMock).toHaveBeenCalledTimes(3);
+
+  it('formats user_prompt across locales and merges linked activeTasks progress within 120 chars', async () => {
+    const { buildLiveActivityProjection } = await import('../../shared/live-activity.js');
+
+    // user_prompt: zh / omitted-CJK / ja / en + clean truncation keeping closing quotes within 120 chars
+    const zhProj = buildLiveActivityProjection({
+      visibleMainSessions: [
+        { name: 'deck_m1', project: 'Alpha', state: 'running', detail: '排查为什么灵动岛没有实时刷新', detailKind: 'user_prompt' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { name: 'deck_m1', project: 'Alpha', state: 'running', detail: '排查为什么灵动岛没有实时刷新', detailKind: 'user_prompt' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+    });
+    expect(zhProj.activeItems[0]?.detail).toBe('正在处理「排查为什么灵动岛没有实时刷新」');
+
+    const jaProj = buildLiveActivityProjection({
+      visibleMainSessions: [
+        { name: 'deck_m1', project: 'Alpha', state: 'running', detail: 'ログを確認する', detailKind: 'user_prompt' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { name: 'deck_m1', project: 'Alpha', state: 'running', detail: 'ログを確認する', detailKind: 'user_prompt' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+    }, { locale: 'ja-JP' });
+    expect(jaProj.activeItems[0]?.detail).toBe('処理中「ログを確認する」');
+
+    const longEnPrompt = 'Investigate push delay '.repeat(10).trim();
+    const enProj = buildLiveActivityProjection({
+      visibleMainSessions: [
+        { name: 'deck_m1', project: 'Alpha', state: 'running', detail: longEnPrompt, detailKind: 'user_prompt' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { name: 'deck_m1', project: 'Alpha', state: 'running', detail: longEnPrompt, detailKind: 'user_prompt' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+    }, { locale: 'en' });
+    const enDetail = enProj.activeItems[0]?.detail ?? '';
+    expect(enDetail.startsWith('Processing "')).toBe(true);
+    expect(enDetail.endsWith('"')).toBe(true);
+    expect(enDetail.length).toBeLessThanOrEqual(120);
+
+    // Linked activeTasks matching (serverId, session.name) via brainSession merges highest-priority non-terminal task progress within 120 chars
+    const mergedProj = buildLiveActivityProjection({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { serverId: 'srv-1', name: 'deck_m1', project: 'Alpha', state: 'running', detail: '修复灵动岛状态', detailKind: 'user_prompt' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { serverId: 'srv-1', name: 'deck_m1', project: 'Alpha', state: 'running', detail: '修复灵动岛状态', detailKind: 'user_prompt' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        { serverId: 'srv-1', taskId: 'tsk_done', title: 'Done task', status: 'done', liveSummary: 'Must not merge', brainSession: 'deck_m1' },
+        { serverId: 'srv-2', taskId: 'tsk_other', title: 'Other server task', status: 'working', liveSummary: 'Must not cross servers', brainSession: 'deck_m1' },
+        { serverId: 'srv-1', taskId: 'tsk_low', title: 'Low priority work', status: 'working', liveSummary: 'Background step', brainSession: 'deck_m1' },
+        { serverId: 'srv-1', taskId: 'tsk_high', title: 'Audit sync fix', status: 'in_audit', liveSummary: 'Checking bridge tests', brainSession: 'deck_m1' },
+      ],
+    }, { locale: 'zh-CN' });
+    const mergedMain = mergedProj.activeItems.find((item) => !item.taskId && item.sessionName === 'deck_m1');
+    expect(mergedMain?.detail).toBe('正在处理「修复灵动岛状态」 · Audit sync fix: Checking bridge tests');
+
+    // Very long main detail + long task progress remain readable for both parts and <= 120 chars
+    const boundedProj = buildLiveActivityProjection({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { serverId: 'srv-1', name: 'deck_m1', project: 'Alpha', state: 'running', detail: 'A'.repeat(100), detailKind: 'reply' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { serverId: 'srv-1', name: 'deck_m1', project: 'Alpha', state: 'running', detail: 'A'.repeat(100), detailKind: 'reply' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        { serverId: 'srv-1', taskId: 'tsk_stage_only', title: 'Very long task title '.repeat(6).trim(), status: 'rework', brainSession: 'deck_m1' },
+      ],
+    });
+    const boundedDetail = boundedProj.activeItems.find((item) => !item.taskId && item.sessionName === 'deck_m1')?.detail ?? '';
+    expect(boundedDetail).toContain(' · ');
+    expect(boundedDetail.length).toBeLessThanOrEqual(120);
   });
 });

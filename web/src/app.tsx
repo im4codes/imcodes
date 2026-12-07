@@ -15331,16 +15331,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subUsages.get(session.sessionName)?.model,
     ),
   })), [detectedModels, subSessions, subUsages]));
+  const [watchLiveActivityHintVersion, setWatchLiveActivityHintVersion] = useState(0);
+  useEffect(() => watchProjectionStore.subscribeLiveActivityHints?.(() => {
+    setWatchLiveActivityHintVersion((prev) => prev + 1);
+  }) ?? (() => {}), []);
   const lastNativeProLiveActivityKeyRef = useRef('');
   useEffect(() => {
     if (!hasNativeProPlugin()) return;
     const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     const sid = selectedServerId?.trim() || '';
+    const locale = resolveAppPreferredLiveActivityLocale({
+      i18nLocale: i18n?.resolvedLanguage || i18n?.language,
+    });
     const visibleMainSessionsWithDetail = visibleMainSessions
       .filter((session) => session.incognito !== true && !(sid && isIncognitoMainSessionName(sid, session.name)))
       .map((session) => {
-        const brainText = sid ? globalTaskSnapshot.latestBrainTexts[brainKey(sid, session.name)]?.text : undefined;
-        return brainText ? { ...session, detail: brainText } : session;
+        const brainEntry = sid ? globalTaskSnapshot.latestBrainTexts[brainKey(sid, session.name)] : undefined;
+        const brainText = brainEntry?.text;
+        const brainTs = typeof brainEntry?.ts === 'number' && Number.isFinite(brainEntry.ts) ? brainEntry.ts : 0;
+        const hint = watchProjectionStore.getLiveActivityMainSessionHint?.(session.name, sid || undefined);
+        const hintTs = typeof hint?.updatedAt === 'number' && Number.isFinite(hint.updatedAt) ? hint.updatedAt : 0;
+        const useHintDetail = Boolean(hint?.detail) && (!brainText || hintTs > brainTs);
+        const detail = useHintDetail ? hint!.detail : (brainText || hint?.detail);
+        const detailKind = useHintDetail ? hint?.detailKind : (brainText ? 'reply' : hint?.detailKind);
+        return {
+          ...session,
+          ...(detail ? { detail } : {}),
+          ...(detail && detailKind ? { detailKind } : {}),
+          ...(hint?.startedAt !== undefined ? { startedAt: hint.startedAt } : {}),
+        };
       });
     const runningMain = visibleMainSessionsWithDetail.filter((session) => isWorkingSessionState(session.state));
     const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
@@ -15355,14 +15374,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         selectedServerId,
         globalBrains: globalTaskSnapshot.brains,
       },
-      { includeSubSessions },
+      { includeSubSessions, ...(locale ? { locale } : {}) },
     );
     const runningCount = projection.runningCount;
     const totalCount = projection.totalCount;
     const waitingCount = projection.waitingCount;
-    const locale = resolveAppPreferredLiveActivityLocale({
-      i18nLocale: i18n?.resolvedLanguage || i18n?.language,
-    });
     const urgentPrompt = projection.attentionDetail || undefined;
     const activeInfo = (activeSession
       ? visibleMainSessionsWithDetail.find((session) => session.name === activeSession)
@@ -15390,7 +15406,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions]);
+  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
   const hasRunningTask = useMemo(() => (
     activeGlobalTasks.length > 0

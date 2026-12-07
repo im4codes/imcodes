@@ -527,6 +527,7 @@ vi.mock('../src/watch-projection.js', () => ({
   watchProjectionStore: {
     addSubSession: vi.fn(),
     beginServerSwitch: vi.fn(),
+    getLiveActivityMainSessionHint: vi.fn(() => null),
     getSnapshot: vi.fn(() => ({ sessions: [] })),
     handleTimelineEvent: vi.fn(),
     onSessionIdle: vi.fn(),
@@ -536,6 +537,7 @@ vi.mock('../src/watch-projection.js', () => ({
     setCurrentServerId: vi.fn(),
     setServers: vi.fn(),
     setSnapshotStatus: vi.fn(),
+    subscribeLiveActivityHints: vi.fn(() => vi.fn()),
     updateFromSessionListWithSubs: vi.fn(),
     updateSessionState: vi.fn(),
   },
@@ -22985,7 +22987,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             projectName: 'Alpha',
             eventId: 'evt-brain-2',
             text: 'All 18 tests passed, committing locally',
-            ts: Date.now(),
+            ts: Date.now() + 10,
           },
         });
       });
@@ -23006,6 +23008,234 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
     } finally {
       clearGlobalTaskModeSessionState();
+      view.unmount();
+      localStorage.removeItem('imcodes_lang');
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
+  it('prefers newer watchProjectionStore user_prompt/streaming hints over older latestBrainTexts and clears cleanly on unmount', async () => {
+    nativeState.value = true;
+    localStorage.setItem('imcodes_lang', 'zh-CN');
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    const nativeListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+
+    const { watchProjectionStore } = await import('../src/watch-projection.js');
+    let activeHint: { detail?: string; detailKind?: 'user_prompt' | 'reply' | 'tool'; startedAt?: number; updatedAt?: number } | undefined;
+    let notifyHint: (() => void) | null = null;
+    vi.mocked(watchProjectionStore.subscribeLiveActivityHints!).mockImplementation((cb) => {
+      notifyHint = cb;
+      return () => {
+        if (notifyHint === cb) notifyHint = null;
+      };
+    });
+    vi.mocked(watchProjectionStore.getLiveActivityMainSessionHint!).mockImplementation((sessionName, expectedServerId) => {
+      if (sessionName === 'deck_srv1_a' && (!expectedServerId || expectedServerId === 'srv-1')) {
+        return activeHint;
+      }
+      return undefined;
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (evt: string, cb: (payload: Record<string, unknown>) => void) => {
+            nativeListeners.set(evt, cb);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+          getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: true })),
+          setLiveActivityPreferences: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    const taskWsInstances: Array<{
+      open: () => void;
+      emitMessage: (data: unknown) => void;
+    }> = [];
+    class MockTaskWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = 0;
+      private listeners = new Map<string, Set<(ev: any) => void>>();
+      constructor(_url: string) {
+        const self = this;
+        taskWsInstances.push({
+          open: () => {
+            self.readyState = 1;
+            for (const fn of self.listeners.get('open') ?? []) fn({});
+          },
+          emitMessage: (payload: unknown) => {
+            const ev = { data: JSON.stringify(payload) };
+            for (const fn of self.listeners.get('message') ?? []) fn(ev);
+          },
+        });
+      }
+      addEventListener(type: string, fn: (ev: any) => void) {
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+      }
+      removeEventListener(type: string, fn: (ev: any) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      send(_data: string) {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal('WebSocket', MockTaskWebSocket as any);
+
+    const { clearGlobalTaskModeSessionState, globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    globalTaskModeStore.setAuthScope({ userId: 'user-1', baseUrl: 'http://localhost' });
+
+    useSubSessionsState.subSessions = [];
+    useSubSessionsState.visibleSubSessions = [];
+    useSubSessionsState.loadedServerId = 'srv-1';
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'running' },
+            { name: 'deck_srv1_incog', project_name: 'Secret', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'running', incognito: true },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path.startsWith('/api/global-tasks/ws-ticket')) return Promise.resolve({ ticket: 'gt-ticket-hint' });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(taskWsInstances.length).toBeGreaterThanOrEqual(1));
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      const taskWs = taskWsInstances[taskWsInstances.length - 1]!;
+      ws1.connected = true;
+      const baseTs = Date.now();
+      await act(async () => {
+        taskWs.open();
+        taskWs.emitMessage({
+          type: 'global_tasks.snapshot',
+          tasks: [],
+          brains: [
+            {
+              serverId: 'srv-1',
+              serverName: 'Server One',
+              serverOnline: true,
+              sessionName: 'deck_srv1_a',
+              projectName: 'Alpha',
+              label: 'Alpha',
+              state: 'running',
+              agentType: 'claude-code-sdk',
+            },
+          ],
+          servers: [{ id: 'srv-1', name: 'Server One', online: true }],
+          ts: baseTs,
+        });
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+            { name: 'deck_srv1_incog', project: 'Secret', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'running', incognito: true },
+          ],
+        });
+        taskWs.emitMessage({
+          type: 'global_tasks.brain_text',
+          event: {
+            serverId: 'srv-1',
+            serverName: 'Server One',
+            sessionName: 'deck_srv1_a',
+            projectName: 'Alpha',
+            eventId: 'evt-stale-brain',
+            text: 'Previous turn finished answer',
+            ts: baseTs,
+          },
+        });
+      });
+
+      // Active turn starts with a newer user_prompt hint -> must override stale latestBrainTexts and format 正在处理「...」
+      await act(async () => {
+        activeHint = {
+          detail: '检查灵动岛同步',
+          detailKind: 'user_prompt',
+          startedAt: baseTs + 1000,
+          updatedAt: baseTs + 1000,
+        };
+        notifyHint?.();
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.activeItems).toEqual([
+          {
+            label: 'Alpha',
+            badge: 'cc',
+            colorHex: '#7c3aed',
+            state: 'running',
+            startedAt: baseTs + 1000,
+            detail: '正在处理「检查灵动岛同步」',
+            serverId: 'srv-1',
+            sessionName: 'deck_srv1_a',
+          },
+        ]);
+      });
+
+      // Streaming reply chunk arrives -> hint switches immediately to reply detail
+      await act(async () => {
+        activeHint = {
+          detail: '正在核对 bridge 状态推送逻辑',
+          detailKind: 'reply',
+          startedAt: baseTs + 1000,
+          updatedAt: baseTs + 2000,
+        };
+        notifyHint?.();
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.activeItems).toEqual([
+          {
+            label: 'Alpha',
+            badge: 'cc',
+            colorHex: '#7c3aed',
+            state: 'running',
+            startedAt: baseTs + 1000,
+            detail: '正在核对 bridge 状态推送逻辑',
+            serverId: 'srv-1',
+            sessionName: 'deck_srv1_a',
+          },
+        ]);
+      });
+    } finally {
+      clearGlobalTaskModeSessionState();
+      vi.mocked(watchProjectionStore.subscribeLiveActivityHints!).mockImplementation(() => vi.fn());
+      vi.mocked(watchProjectionStore.getLiveActivityMainSessionHint!).mockImplementation(() => null as unknown as undefined);
       view.unmount();
       localStorage.removeItem('imcodes_lang');
       nativeState.value = false;
