@@ -490,23 +490,26 @@ async fn finalize_taken_worker_cleanup(
             return true;
         }
         // Keep `gen_id` inside `pending_cleanups` so upgrade fencing stays dirty until
-        // the stubborn worker actually closes, and reap asynchronously if it exits later.
+        // the stubborn worker actually confirms closed & exited; if senders drop unconfirmed,
+        // keep `pending_cleanups` dirty instead of assuming exit!
         let inner_wait = Arc::clone(inner);
         tokio::spawn(async move {
-            handle.wait_fully_closed_unbounded().await;
-            let mut state = inner_wait.fence.lock().unwrap();
-            state.pending_cleanups.remove(&gen_id);
-            notify_fence_if_idle(&inner_wait, &state);
+            if handle.wait_fully_closed_unbounded().await {
+                let mut state = inner_wait.fence.lock().unwrap();
+                state.pending_cleanups.remove(&gen_id);
+                notify_fence_if_idle(&inner_wait, &state);
+            }
         });
         return false;
     }
 
     let inner_wait = Arc::clone(inner);
     tokio::spawn(async move {
-        handle.wait_fully_closed_unbounded().await;
-        let mut state = inner_wait.fence.lock().unwrap();
-        state.pending_cleanups.remove(&gen_id);
-        notify_fence_if_idle(&inner_wait, &state);
+        if handle.wait_fully_closed_unbounded().await {
+            let mut state = inner_wait.fence.lock().unwrap();
+            state.pending_cleanups.remove(&gen_id);
+            notify_fence_if_idle(&inner_wait, &state);
+        }
     });
     true
 }
@@ -3281,6 +3284,60 @@ mod tests {
             .expect("delayed worker exit within escalation window should succeed");
         assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
         assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_keeps_pending_cleanup_dirty_when_exit_watch_drops_unconfirmed() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_drop_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(20), Duration::from_millis(30))
+            .await;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(true));
+        let (_closed_tx, closed_rx) = watch::channel(true);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        *bridge.inner.worker_handle.lock().await = Some(WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            99,
+            None,
+            Arc::clone(&closed),
+            closed_rx,
+            Some(exit_rx),
+        ));
+        assert!(bridge.try_begin_node_upgrade_commit());
+
+        // Drop exit_tx WITHOUT sending true (simulating child.wait() error or dropped waiter task)
+        drop(exit_tx);
+        let err = RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "rd_worker_shutdown_timeout");
+        assert!(!bridge.inner.shutting_down.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&99),
+            "unconfirmed dropped exit_tx must leave pending_cleanups dirty even after reaper settles"
+        );
+        assert!(bridge.is_upgrade_blocked());
 
         let _ = fs::remove_dir_all(&dir);
     }

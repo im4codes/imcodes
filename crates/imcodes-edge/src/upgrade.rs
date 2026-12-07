@@ -892,76 +892,79 @@ pub struct WindowsUpgradeContext {
 }
 
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn detect_windows_upgrade_context_with(
     binary_path_override: bool,
     current_exe: &Path,
     state_dir: &Path,
     credential_path: &Path,
+    zero_arg_default_state: &Path,
+    zero_arg_default_cred: &Path,
+    task_is_active: bool,
     query_task_xml: &dyn Fn(&str) -> Option<String>,
 ) -> WindowsUpgradeContext {
-    if binary_path_override {
-        return WindowsUpgradeContext {
-            use_scheduled_task: false,
-            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
-            watchdog_task_name: None,
-        };
+    let fail_closed = || WindowsUpgradeContext {
+        use_scheduled_task: false,
+        task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+        watchdog_task_name: None,
+    };
+
+    if binary_path_override || !task_is_active {
+        return fail_closed();
     }
 
     let Some(main_xml) = query_task_xml(crate::config::SERVICE_WINDOWS_TASK) else {
-        return WindowsUpgradeContext {
-            use_scheduled_task: false,
-            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
-            watchdog_task_name: None,
-        };
+        return fail_closed();
     };
 
     let expected_exe = normalize_windows_path_for_compare(&current_exe.to_string_lossy());
     let Some(task_cmd) = extract_xml_tag_text(&main_xml, "Command") else {
-        return WindowsUpgradeContext {
-            use_scheduled_task: false,
-            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
-            watchdog_task_name: None,
-        };
+        return fail_closed();
     };
     if normalize_windows_path_for_compare(&task_cmd) != expected_exe {
-        return WindowsUpgradeContext {
-            use_scheduled_task: false,
-            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
-            watchdog_task_name: None,
-        };
+        return fail_closed();
     }
 
     let expected_state = normalize_windows_path_for_compare(&state_dir.to_string_lossy());
     let expected_cred = normalize_windows_path_for_compare(&credential_path.to_string_lossy());
-    if let Some(args_raw) = extract_xml_tag_text(&main_xml, "Arguments") {
-        let tokens = split_windows_cmd_args(&args_raw);
-        for pair in tokens.windows(2) {
-            if pair[0] == "--state-dir"
-                && normalize_windows_path_for_compare(&pair[1]) != expected_state
-            {
-                return WindowsUpgradeContext {
-                    use_scheduled_task: false,
-                    task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
-                    watchdog_task_name: None,
-                };
-            }
-            if pair[0] == "--credential"
-                && normalize_windows_path_for_compare(&pair[1]) != expected_cred
-            {
-                return WindowsUpgradeContext {
-                    use_scheduled_task: false,
-                    task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
-                    watchdog_task_name: None,
-                };
-            }
+    let default_state = normalize_windows_path_for_compare(&zero_arg_default_state.to_string_lossy());
+    let default_cred = normalize_windows_path_for_compare(&zero_arg_default_cred.to_string_lossy());
+
+    let args_raw = extract_xml_tag_text(&main_xml, "Arguments").unwrap_or_default();
+    let tokens = split_windows_cmd_args(&args_raw);
+    let mut task_state_arg: Option<String> = None;
+    let mut task_cred_arg: Option<String> = None;
+    for pair in tokens.windows(2) {
+        if pair[0] == "--state-dir" && task_state_arg.is_none() {
+            task_state_arg = Some(normalize_windows_path_for_compare(&pair[1]));
+        } else if pair[0] == "--credential" && task_cred_arg.is_none() {
+            task_cred_arg = Some(normalize_windows_path_for_compare(&pair[1]));
         }
+    }
+
+    // Zero-arg scheduled tasks invoke `current_exe` with no flags, resolving to zero_arg_default_*.
+    // Ownership holds only when the task's effective (state_dir, credential_path) match THIS node.
+    let effective_task_state = task_state_arg.unwrap_or_else(|| {
+        if let Some(ref c) = task_cred_arg {
+            Path::new(c)
+                .parent()
+                .map(|p| normalize_windows_path_for_compare(&p.to_string_lossy()))
+                .unwrap_or(default_state)
+        } else {
+            default_state
+        }
+    });
+    let effective_task_cred = task_cred_arg.unwrap_or(default_cred);
+    if effective_task_state != expected_state || effective_task_cred != expected_cred {
+        return fail_closed();
     }
 
     let watchdog_task_name = query_task_xml(WINDOWS_WATCHDOG_TASK).and_then(|wd_xml| {
         let wd_args = extract_xml_tag_text(&wd_xml, "Arguments").unwrap_or_default();
         let wd_norm = wd_args.replace('/', "\\").to_ascii_lowercase();
-        let has_state = wd_norm.contains(&expected_state);
-        if has_state || !wd_norm.contains("imcodes-node") {
+        let references_our_state = !expected_state.is_empty() && wd_norm.contains(&expected_state);
+        let references_watchdog_script = wd_norm.contains("imcodes-node-health-watchdog.ps1");
+        if references_our_state && references_watchdog_script {
             Some(WINDOWS_WATCHDOG_TASK.to_string())
         } else {
             None
@@ -1298,6 +1301,19 @@ try {
         # Stopped old process before creating backup: untouched old binary must still be restarted
         Start-NodeProcess
       }
+    } elseif (Test-Path -LiteralPath $dst -PathType Leaf) {
+      # Preflight failed inside helper: if the parent node has already exited, restart untouched $dst
+      $live = Get-ExactExeProcesses $dst
+      $oldStillAlive = $false
+      if ($oldPid -gt 0) {
+        $op = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+        if ($op) {
+          try { if ($op.Path -and [string]::Equals($op.Path, $dst, [StringComparison]::OrdinalIgnoreCase)) { $oldStillAlive = $true } } catch { }
+        }
+      }
+      if (-not $oldStillAlive -and $live.Count -eq 0) {
+        Start-NodeProcess
+      }
     }
   } catch {
     $errMsg = "$errMsg; rollback: $($_.Exception.Message)"
@@ -1553,15 +1569,24 @@ imcodes_sha256() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
 imcodes_launchd_pid() {
   launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p' | head -n 1
 }
+imcodes_realpath() {
+  (
+    d=$(dirname "$1" 2>/dev/null) || exit 1
+    cd "$d" 2>/dev/null || exit 1
+    printf '%s/%s' "$(pwd -P)" "$(basename "$1")"
+  )
+}
 imcodes_pid_matches_target() {
-  # $1 pid: confirm either the launchd unit currently owns $1 OR ps command matches $IMCODES_DST
+  # $1 pid: confirm either the launchd unit currently owns $1 OR ps executable comm matches $IMCODES_DST
   case "$1" in ''|*[!0-9]*|0|1) return 1;; esac
   unit_pid=$(imcodes_launchd_pid)
   if [ "$unit_pid" = "$1" ]; then return 0; fi
-  cmd_line=$(ps -p "$1" -o args= 2>/dev/null || true)
-  case "$cmd_line" in
-    *"$IMCODES_DST"*) return 0;;
-  esac
+  comm_path=$(ps -p "$1" -o comm= 2>/dev/null || true)
+  [ -n "$comm_path" ] || return 1
+  if [ "$comm_path" = "$IMCODES_DST" ]; then return 0; fi
+  real_comm=$(imcodes_realpath "$comm_path")
+  real_dst=$(imcodes_realpath "$IMCODES_DST")
+  [ -n "$real_comm" ] && [ -n "$real_dst" ] && [ "$real_comm" = "$real_dst" ] && return 0
   return 1
 }
 imcodes_wait_unit_stopped_and_pid_exit() {
@@ -1644,7 +1669,14 @@ imcodes_cleanup() {
 imcodes_rollback() {
   # $1 reason
   rb_reason="$1"
-  imcodes_bootout_main || rb_reason="$rb_reason:stop_failed"
+  if ! imcodes_bootout_main; then
+    # Stop invariant violated: do NOT overwrite binary/manifest or launchctl start while old/new process
+    # may still be running; preserve backup on disk and surface failure cleanly.
+    fid="rb-$(date +%s)-$$"
+    imcodes_write_result false false "$rb_reason:stop_failed" "$fid" || true
+    imcodes_cleanup
+    return 1
+  fi
   rolled="false"
   should_start=0
   if [ "$IMCODES_BACKED_UP" = "1" ] && [ -f "$IMCODES_BACKUP" ]; then
@@ -1679,6 +1711,15 @@ preflight_err=$(imcodes_verify_staged)
 if [ $? -ne 0 ]; then
   fid="pf-$(date +%s)-$$"
   imcodes_write_result false false "$preflight_err" "$fid" || true
+  if [ -n "$IMCODES_OLD_PID" ] && imcodes_pid_matches_target "$IMCODES_OLD_PID" && kill -0 "$IMCODES_OLD_PID" 2>/dev/null; then
+    :
+  elif [ -z "$(imcodes_launchd_pid)" ] && [ -f "$IMCODES_DST" ]; then
+    if launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1; then
+      launchctl kickstart -k "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1 || imcodes_start_main || true
+    else
+      imcodes_start_main || true
+    fi
+  fi
   imcodes_cleanup
   exit 1
 fi
@@ -1804,6 +1845,9 @@ fn launch_windows_self_upgrade(
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    // Synchronous preflight BEFORE touching tasks or exiting the parent daemon.
+    probe_binary_version(staged_bin, target_version, DEFAULT_VERSION_PROBE_TIMEOUT_MS)?;
+
     let staged_manifest_path = staging_dir.join("manifest.json");
     atomic_write_json(&staged_manifest_path, manifest)?;
 
@@ -1815,11 +1859,32 @@ fn launch_windows_self_upgrade(
         .join("v1.0")
         .join("powershell.exe");
 
+    let (default_state_dir, default_cred_path) = crate::config::resolve_default_edge_paths(None, None);
+    let task_is_active = if cfg.binary_path.is_none() {
+        let task_escaped = ps_single_quote(crate::config::SERVICE_WINDOWS_TASK);
+        let ps_state_cmd = format!(
+            "$t = Get-ScheduledTask -TaskName {task_escaped} -ErrorAction SilentlyContinue; \
+             if ($t -and [int]$t.State -eq 4) {{ exit 0 }} else {{ exit 1 }}"
+        );
+        std::process::Command::new(&powershell_exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_state_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+
     let win_ctx = detect_windows_upgrade_context_with(
         cfg.binary_path.is_some(),
         current_exe,
         &cfg.state_dir,
         &cfg.credential_path,
+        &default_state_dir,
+        &default_cred_path,
+        task_is_active,
         &|task_name| {
             let out = std::process::Command::new(&schtasks_exe)
                 .args(["/Query", "/XML", "/TN", task_name])
@@ -1940,6 +2005,35 @@ pub fn launch_macos_launchd_upgrade_with(
     run_launchctl: &dyn Fn(&[&str]) -> Result<(), String>,
     spawn_detached: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    // Synchronous preflight BEFORE registering/starting launchd helper or exiting parent daemon
+    if staged_bin.is_file() {
+        probe_binary_version(staged_bin, target_version, DEFAULT_VERSION_PROBE_TIMEOUT_MS)?;
+        #[cfg(target_os = "macos")]
+        {
+            let file_out = std::process::Command::new("/usr/bin/file")
+                .args(["-b"])
+                .arg(staged_bin)
+                .output()
+                .ok();
+            if file_out
+                .as_ref()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("Mach-O"))
+            {
+                let cs_ok = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict"])
+                    .arg(staged_bin)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !cs_ok {
+                    return Err("codesign_verify_failed".to_string());
+                }
+            }
+        }
+    }
+
     let staged_manifest_path = staging_dir.join("manifest.json");
     atomic_write_json(&staged_manifest_path, manifest)?;
 
@@ -4281,12 +4375,18 @@ mod tests {
             r#"--headless --credential "C:\Program Files (x86)\IM's\credential.json" --state-dir "C:\Program Files (x86)\IM's""#
         );
 
-        // Task ownership checks executable path and --state-dir/--credential arguments
+        // Task ownership checks executable path, resolved state/credential, AND active task status
+        let zero_arg_default_state = PathBuf::from(r"C:\ProgramData\imcodes-node");
+        let zero_arg_default_cred = zero_arg_default_state.join("credential.json");
+
         let owned_ctx = detect_windows_upgrade_context_with(
             false,
             &target_exe,
             &state_dir,
             &credential_path,
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            true,
             &|tn| match tn {
                 "imcodes-node" => Some(format!(
                     r#"<Task><Actions><Exec><Command>"{}"</Command><Arguments>{}</Arguments></Exec></Actions></Task>"#,
@@ -4303,12 +4403,96 @@ mod tests {
         assert!(owned_ctx.use_scheduled_task);
         assert_eq!(owned_ctx.watchdog_task_name.as_deref(), Some("imcodes-node-watchdog"));
 
+        // Zero-arg scheduled task owns a node ONLY when node runs at zero-arg defaults (not custom --state-dir!)
+        let zero_arg_owned = detect_windows_upgrade_context_with(
+            false,
+            &target_exe,
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            true,
+            &|tn| match tn {
+                "imcodes-node" => Some(format!(
+                    r#"<Task><Actions><Exec><Command>"{}"</Command></Exec></Actions></Task>"#,
+                    target_exe.display(),
+                )),
+                _ => None,
+            },
+        );
+        assert!(zero_arg_owned.use_scheduled_task);
+
+        let zero_arg_different_state = detect_windows_upgrade_context_with(
+            false,
+            &target_exe,
+            Path::new(r"D:\CustomState"),
+            Path::new(r"D:\CustomState\credential.json"),
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            true,
+            &|tn| match tn {
+                "imcodes-node" => Some(format!(
+                    r#"<Task><Actions><Exec><Command>"{}"</Command></Exec></Actions></Task>"#,
+                    target_exe.display(),
+                )),
+                _ => None,
+            },
+        );
+        assert!(!zero_arg_different_state.use_scheduled_task, "zero-arg task must not claim node with custom --state-dir");
+
+        // Inactive scheduled task must never be controlled by a manually-launched standalone process
+        let inactive_task = detect_windows_upgrade_context_with(
+            false,
+            &target_exe,
+            &state_dir,
+            &credential_path,
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            false,
+            &|tn| match tn {
+                "imcodes-node" => Some(format!(
+                    r#"<Task><Actions><Exec><Command>"{}"</Command><Arguments>{}</Arguments></Exec></Actions></Task>"#,
+                    target_exe.display(),
+                    escape_xml_text(&standalone_args)
+                )),
+                _ => None,
+            },
+        );
+        assert!(!inactive_task.use_scheduled_task, "inactive task must fail closed");
+
+        // Unrecognized watchdog (missing both our state_dir and watchdog script) must NOT be paused
+        let unknown_wd = detect_windows_upgrade_context_with(
+            false,
+            &target_exe,
+            &state_dir,
+            &credential_path,
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            true,
+            &|tn| match tn {
+                "imcodes-node" => Some(format!(
+                    r#"<Task><Actions><Exec><Command>"{}"</Command><Arguments>{}</Arguments></Exec></Actions></Task>"#,
+                    target_exe.display(),
+                    escape_xml_text(&standalone_args)
+                )),
+                "imcodes-node-watchdog" => Some(
+                    r#"<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>-File "C:\OtherApp\custom.ps1"</Arguments></Exec></Actions></Task>"#.to_string(),
+                ),
+                _ => None,
+            },
+        );
+        assert!(unknown_wd.use_scheduled_task);
+        assert!(unknown_wd.watchdog_task_name.is_none());
+
         // Unrelated default task pointing to another binary must NOT be touched (stays standalone!)
         let unrelated_ctx = detect_windows_upgrade_context_with(
             false,
             Path::new(r"D:\Scoped Node\imcodes-edge.exe"),
             Path::new(r"D:\Scoped Node\state"),
             Path::new(r"D:\Scoped Node\state\credential.json"),
+            &zero_arg_default_state,
+            &zero_arg_default_cred,
+            true,
             &|tn| match tn {
                 "imcodes-node" => Some(
                     r#"<Task><Actions><Exec><Command>"C:\Other Install\imcodes-node.exe"</Command></Exec></Actions></Task>"#.to_string(),
@@ -4355,6 +4539,7 @@ mod tests {
         assert!(ps.contains("last-upgrade-result.json"));
         assert!(ps.contains("Move-Item -Force -LiteralPath $backupDst -Destination $dst"));
         assert!(ps.contains("Start-Process -FilePath $dst"));
+        assert!(ps.contains("-not $oldStillAlive -and $live.Count -eq 0"));
     }
 
     #[test]
@@ -4547,6 +4732,40 @@ mod tests {
         )
         .unwrap();
         assert!(fallback3.get());
+
+        // 4. Synchronous preflight failure BEFORE spawning helper keeps parent alive cleanly
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stage4 = dir.join("stage4");
+            fs::create_dir_all(&stage4).unwrap();
+            let bad_bin = stage4.join("staged");
+            fs::write(&bad_bin, b"#!/bin/sh\necho 0.0.0-bad\n").unwrap();
+            fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let launched = std::cell::Cell::new(false);
+            let err4 = launch_macos_launchd_upgrade_with(
+                &ctx,
+                &cfg,
+                &dir.join("imcodes-edge-macos"),
+                &bad_bin,
+                &stage4,
+                &dir.join("manifest.json"),
+                &manifest,
+                "0.2.0",
+                &"a".repeat(64),
+                &|_args| {
+                    launched.set(true);
+                    Ok(())
+                },
+                &|_p| {
+                    launched.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err4, "version_probe_failed");
+            assert!(!launched.get(), "bad staged binary must fail synchronous preflight before launching helper");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4852,6 +5071,150 @@ exit 0
         assert_eq!(res_d["rolledBack"], true);
         assert!(res_d["reason"].as_str().unwrap().contains("new_node_exited_during_stability_window"));
         assert_eq!(fs::read_to_string(app_d.join("imcodes-node-macos")).unwrap(), "#!/bin/sh\necho 0.1.0\n");
+
+        // Case E: Stop invariant in rollback — if imcodes_bootout_main fails inside rollback,
+        // script MUST NOT overwrite $IMCODES_DST or launchctl start over live process!
+        {
+            let sdir = base_dir.join("rollback_stop_fail");
+            let app_dir = sdir.join("Library With Spaces");
+            let stage_dir = sdir.join("staging");
+            let mock_bin = sdir.join("mock_bin");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::create_dir_all(&stage_dir).unwrap();
+            fs::create_dir_all(&mock_bin).unwrap();
+
+            let target_exe = app_dir.join("imcodes-node-macos");
+            let staged_bin = stage_dir.join("imcodes-edge-macos");
+            let manifest_path = app_dir.join("imcodes-edge.manifest.json");
+            let staged_manifest = stage_dir.join("manifest.json");
+            let health_lease = app_dir.join("health-lease.json");
+            let liveness_lease = app_dir.join("liveness-lease.json");
+            let result_path = app_dir.join("last-upgrade-result.json");
+            let launchctl_log = sdir.join("launchctl.log");
+
+            write_exec(&target_exe, "#!/bin/sh\necho 0.1.0\n");
+            write_exec(&staged_bin, "#!/bin/sh\necho 0.2.0\n");
+            fs::write(&manifest_path, r#"{"version":"0.1.0"}"#).unwrap();
+            fs::write(&staged_manifest, r#"{"version":"0.2.0"}"#).unwrap();
+
+            // After bootstrap, launchctl refuses bootout (always stays loaded, so rollback stop_failed fires!)
+            let mock_launchctl = format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+sub="$1"
+arg2="$2"
+if [ "$sub" = "print" ]; then
+  [ "$arg2" = "system/cc.imcodes.node" ] && [ -f "{sdir}/stubborn.loaded" ] && echo "" && exit 0
+  exit 113
+elif [ "$sub" = "bootstrap" ]; then
+  touch "{sdir}/stubborn.loaded"
+  exit 0
+elif [ "$sub" = "kickstart" ]; then
+  exit 1
+fi
+exit 0
+"#,
+                log = launchctl_log.display(),
+                sdir = sdir.display(),
+            );
+            write_exec(&mock_bin.join("launchctl"), &mock_launchctl);
+            write_exec(&mock_bin.join("codesign"), "#!/bin/sh\nexit 0\n");
+            write_exec(&mock_bin.join("file"), "#!/bin/sh\necho 'Mach-O 64-bit executable'\n");
+
+            let ctx = MacosLaunchdContext {
+                domain: "system".into(),
+                label: "cc.imcodes.node".into(),
+                plist_path: sdir.join("cc.imcodes.node.plist"),
+                watchdog_label: None,
+                watchdog_plist_path: None,
+                current_pid: 0,
+            };
+            fs::write(&ctx.plist_path, "plist").unwrap();
+            let expected_sha = sha256_hex(fs::read(&staged_bin).unwrap().as_slice());
+            let mut sh = render_macos_launchd_upgrade_script(&MacosLaunchdUpgradeScriptInput {
+                ctx: &ctx,
+                target_exe: &target_exe,
+                staged_bin: &staged_bin,
+                manifest_path: &manifest_path,
+                staged_manifest_path: &staged_manifest,
+                health_lease_path: &health_lease,
+                liveness_lease_path: &liveness_lease,
+                upgrade_result_path: &result_path,
+                staging_dir: &stage_dir,
+                helper_label: "",
+                helper_plist_path: None,
+                target_version: "0.2.0",
+                expected_sha256: &expected_sha,
+                health_timeout_ms: 500,
+            });
+            sh = sh
+                .replacen("sleep 1\n", "", 1)
+                .replace("while [ \"$tries\" -lt 20 ]; do", "while [ \"$tries\" -lt 2 ]; do")
+                .replace("sleep 0.5", "sleep 0.05");
+            let script_file = sdir.join("run.sh");
+            write_exec(&script_file, &sh);
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&script_file);
+            let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+            cmd.env("PATH", format!("{}:{sys_path}", mock_bin.display()));
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success());
+            let res_e: Value = serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+            assert_eq!(res_e["ok"], false);
+            assert_eq!(res_e["rolledBack"], false);
+            assert!(res_e["reason"].as_str().unwrap().contains("stop_failed"));
+            // Failed binary must NOT be overwritten and .upgrade-old backup must stay preserved!
+            assert_eq!(fs::read_to_string(&target_exe).unwrap(), "#!/bin/sh\necho 0.2.0\n");
+            assert!(app_dir.join("imcodes-node-macos.upgrade-old").exists());
+        }
+
+        // Case F: imcodes_pid_matches_target rejects unrelated process whose CLI args happen to contain $IMCODES_DST
+        {
+            let sdir = base_dir.join("pid_args_mismatch");
+            fs::create_dir_all(&sdir).unwrap();
+            let target_exe = sdir.join("imcodes-node-macos");
+            write_exec(&target_exe, "#!/bin/sh\nexit 0\n");
+
+            // Spawn `/bin/sh -c 'sleep 5' _ <target_exe>` -> `args` contains `target_exe`, `comm` is `/bin/sh`!
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 5")
+                .arg("_")
+                .arg(&target_exe)
+                .spawn()
+                .unwrap();
+            let cpid = child.id();
+
+            let snippet = format!(
+                r#"#!/bin/sh
+IMCODES_DST={dst}
+IMCODES_DOMAIN=system
+IMCODES_LABEL=nonexistent.test.unit
+imcodes_launchd_pid() {{ echo ""; }}
+imcodes_realpath() {{ ( d=$(dirname "$1" 2>/dev/null) || exit 1; cd "$d" 2>/dev/null || exit 1; printf '%s/%s' "$(pwd -P)" "$(basename "$1")" ); }}
+imcodes_pid_matches_target() {{
+  case "$1" in ''|*[!0-9]*|0|1) return 1;; esac
+  unit_pid=$(imcodes_launchd_pid)
+  if [ "$unit_pid" = "$1" ]; then return 0; fi
+  comm_path=$(ps -p "$1" -o comm= 2>/dev/null || true)
+  [ -n "$comm_path" ] || return 1
+  if [ "$comm_path" = "$IMCODES_DST" ]; then return 0; fi
+  real_comm=$(imcodes_realpath "$comm_path")
+  real_dst=$(imcodes_realpath "$IMCODES_DST")
+  [ -n "$real_comm" ] && [ -n "$real_dst" ] && [ "$real_comm" = "$real_dst" ] && return 0
+  return 1
+}}
+imcodes_pid_matches_target {cpid}
+"#,
+                dst = sh_single_quote(&target_exe.to_string_lossy()),
+            );
+            let check_sh = sdir.join("check_pid.sh");
+            write_exec(&check_sh, &snippet);
+            let out = std::process::Command::new("/bin/sh").arg(&check_sh).status().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(!out.success(), "process with target_exe only in args (comm=/bin/sleep) must NOT match");
+        }
 
         let _ = fs::remove_dir_all(&base_dir);
     }

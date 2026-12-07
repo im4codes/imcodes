@@ -669,28 +669,36 @@ impl WorkerSessionHandle {
             && self.exit_rx.as_ref().is_none_or(|rx| *rx.borrow())
     }
 
-    pub async fn wait_fully_closed_unbounded(&mut self) {
+    pub async fn wait_fully_closed_unbounded(&mut self) -> bool {
         while !*self.closed_rx.borrow() {
             if self.closed_rx.changed().await.is_err() {
+                if !*self.closed_rx.borrow() {
+                    return false;
+                }
                 break;
             }
         }
         if let Some(ref mut exit_rx) = self.exit_rx {
             while !*exit_rx.borrow() {
                 if exit_rx.changed().await.is_err() {
+                    if !*exit_rx.borrow() {
+                        return false;
+                    }
                     break;
                 }
             }
         }
+        self.is_fully_closed()
     }
 
     pub async fn wait_fully_closed(&mut self, timeout: Duration) -> bool {
         if self.is_fully_closed() {
             return true;
         }
-        tokio::time::timeout(timeout, self.wait_fully_closed_unbounded())
-            .await
-            .is_ok()
+        matches!(
+            tokio::time::timeout(timeout, self.wait_fully_closed_unbounded()).await,
+            Ok(true)
+        )
     }
 
     #[cfg(test)]
@@ -1551,8 +1559,9 @@ pub async fn spawn_linux_stdio_worker_with_env(
             }
         }
         let _ = child.kill().await;
-        let _ = child.wait().await;
-        let _ = exit_tx.send(true);
+        if child.wait().await.is_ok() {
+            let _ = exit_tx.send(true);
+        }
         let _ = closed_tx.send(true);
     });
 
@@ -1595,8 +1604,9 @@ pub async fn spawn_windows_named_pipe_worker(
     let child_pid = child.id();
     let (exit_tx, exit_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let _ = child.wait().await;
-        let _ = exit_tx.send(true);
+        if child.wait().await.is_ok() {
+            let _ = exit_tx.send(true);
+        }
     });
 
     tokio::time::timeout(connect_timeout, server.connect())
@@ -1772,8 +1782,9 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                         let (exit_tx, exit_rx) = watch::channel(false);
                         h.exit_rx = Some(exit_rx);
                         tokio::spawn(async move {
-                            let _ = child.wait().await;
-                            let _ = exit_tx.send(true);
+                            if child.wait().await.is_ok() {
+                                let _ = exit_tx.send(true);
+                            }
                         });
                         Ok((h, None))
                     }
@@ -2473,5 +2484,46 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_fully_closed_returns_false_when_watch_sender_drops_without_confirming() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(true));
+        let (_closed_tx, closed_rx) = watch::channel(true);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        let mut handle = WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            1,
+            None,
+            closed,
+            closed_rx,
+            Some(exit_rx),
+        );
+        drop(exit_tx);
+        assert!(
+            !handle.wait_fully_closed(Duration::from_millis(50)).await,
+            "dropped exit_tx with false must never report confirmed exit"
+        );
+        assert!(!handle.wait_fully_closed_unbounded().await);
+
+        let (cmd_tx2, _cmd_rx2) = mpsc::unbounded_channel();
+        let closed2 = Arc::new(StdMutex::new(false));
+        let (closed_tx2, closed_rx2) = watch::channel(false);
+        let (exit_tx2, exit_rx2) = watch::channel(true);
+        let mut handle2 = WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx2,
+            2,
+            None,
+            closed2,
+            closed_rx2,
+            Some(exit_rx2),
+        );
+        drop(closed_tx2);
+        let _ = exit_tx2;
+        assert!(
+            !handle2.wait_fully_closed(Duration::from_millis(50)).await,
+            "dropped closed_tx with false must never report confirmed close"
+        );
     }
 }
