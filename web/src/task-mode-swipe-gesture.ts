@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks';
+import { isMobileNavigationGestureActive, isSwipeBackEdgeTouch } from './mobile-navigation-gestures.js';
 import {
   collectTouchTargets,
   hasPinchBlockingOverlay,
@@ -68,7 +69,7 @@ interface TouchPointLike {
   identifier?: number;
   clientX: number;
   clientY: number;
-  target: EventTarget | null;
+  target?: EventTarget | null;
 }
 
 function findTrackedTouch(
@@ -83,6 +84,54 @@ function findTrackedTouch(
     }
   }
   return touches[0] ?? null;
+}
+
+export interface TaskModeSwipeReservationOptions {
+  enabled: boolean;
+  inTaskMode: boolean;
+  document?: Document;
+}
+
+/**
+ * Shared arbitration predicate determining whether a 1-finger touchstart sequence should be
+ * reserved exclusively for the Task Mode edge-swipe / overlay-exit recognizer instead of
+ * mobile workspace tab/server navigation gestures.
+ */
+export function canReserveTaskModeSwipeStart(
+  target: EventTarget | null | undefined,
+  touches: ArrayLike<TouchPointLike>,
+  options: TaskModeSwipeReservationOptions,
+): boolean {
+  if (!options.enabled || touches.length !== 1) return false;
+  const doc = options.document ?? (typeof document !== 'undefined' ? document : undefined);
+  if (hasPinchBlockingOverlay(doc) || isMobileNavigationGestureActive(doc)) return false;
+
+  const touch = touches[0];
+  if (!touch) return false;
+  const touchTarget = touch.target ?? target ?? null;
+
+  if (
+    !isPinchTaskModeEligibleTarget(target ?? null, { inTaskMode: options.inTaskMode })
+    || !isPinchTaskModeEligibleTarget(touchTarget, { inTaskMode: options.inTaskMode })
+  ) {
+    return false;
+  }
+
+  if (!options.inTaskMode) {
+    if (!Number.isFinite(touch.clientX) || touch.clientX < 0 || touch.clientX > SWIPE_LEFT_EDGE_ZONE_PX) {
+      return false;
+    }
+    if (isSwipeBackEdgeTouch(touchTarget, touch.clientX) || isSwipeBackEdgeTouch(target, touch.clientX)) {
+      return false;
+    }
+    return true;
+  }
+
+  const el = resolveTouchElement(touchTarget) ?? resolveTouchElement(target);
+  const overlayEl = el?.closest('.global-task-mode-overlay') ?? null;
+  if (!overlayEl) return false;
+  if (hasHorizontallyScrollableAncestor(touchTarget, overlayEl)) return false;
+  return true;
 }
 
 export interface UseTaskModeSwipeGestureOptions {
@@ -229,39 +278,22 @@ export function useTaskModeSwipeGesture({
         resetSequence();
       }
 
-      if (!enabledRef.current || hasPinchBlockingOverlay(document)) {
-        resetSequence();
-        return;
-      }
-
-      if (e.touches.length !== 1) {
-        // Multi-touch belongs to two-finger pinch or native zoom; abort any active swipe cleanly.
-        resetSequence();
+      if (
+        !canReserveTaskModeSwipeStart(e.target, e.touches, {
+          enabled: enabledRef.current,
+          inTaskMode: showTaskModeRef.current,
+          document,
+        })
+      ) {
+        if (!enabledRef.current || hasPinchBlockingOverlay(document) || e.touches.length !== 1) {
+          resetSequence();
+        }
         return;
       }
 
       const touch = e.touches[0];
       if (!touch) return;
       const inTaskMode = showTaskModeRef.current;
-      const touchTarget = touch.target ?? e.target;
-
-      if (
-        !isPinchTaskModeEligibleTarget(e.target, { inTaskMode })
-        || !isPinchTaskModeEligibleTarget(touchTarget, { inTaskMode })
-      ) {
-        return;
-      }
-
-      if (!inTaskMode) {
-        if (!Number.isFinite(touch.clientX) || touch.clientX < 0 || touch.clientX > SWIPE_LEFT_EDGE_ZONE_PX) {
-          return;
-        }
-      } else {
-        const el = resolveTouchElement(touchTarget) ?? resolveTouchElement(e.target);
-        const overlayEl = el?.closest('.global-task-mode-overlay') ?? null;
-        if (!overlayEl) return;
-        if (hasHorizontallyScrollableAncestor(touchTarget, overlayEl)) return;
-      }
 
       trackTargetReleases(e);
       gestureRef.current = {
@@ -280,7 +312,7 @@ export function useTaskModeSwipeGesture({
     const handleTouchMove = (e: TouchEvent) => {
       const gesture = gestureRef.current;
       if (!gesture || gesture.canceled || gesture.triggered) return;
-      if (!enabledRef.current || hasPinchBlockingOverlay(document) || e.touches.length !== 1) {
+      if (!enabledRef.current || hasPinchBlockingOverlay(document) || isMobileNavigationGestureActive(document) || e.touches.length !== 1) {
         resetSequence();
         return;
       }

@@ -491,7 +491,11 @@ import {
   type PinchGestureProgress,
   useTaskModePinchGesture,
 } from './task-mode-pinch-gesture.js';
-import { type SwipeGestureProgress, useTaskModeSwipeGesture } from './task-mode-swipe-gesture.js';
+import {
+  canReserveTaskModeSwipeStart,
+  type SwipeGestureProgress,
+  useTaskModeSwipeGesture,
+} from './task-mode-swipe-gesture.js';
 import {
   getAuthKey,
   clearAuthKey,
@@ -15038,11 +15042,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     },
   }), []);
 
+  const taskModeSwipeEnabledRef = useRef(false);
+
   useEffect(() => {
     mobileSwipeHudRef.current?.setProgress(null);
     return attachMobileNavigationGestures({
       isMobile,
       isBlocked: () => hasBlockingMobileGestureOverlayRef.current,
+      shouldYieldTouchStart: (event) => canReserveTaskModeSwipeStart(
+        event.target ?? null,
+        event.touches,
+        {
+          enabled: taskModeSwipeEnabledRef.current,
+          inTaskMode: showTaskModeRef.current,
+          document,
+        },
+      ),
       getAvailableSteps: (direction) => resolveMobileSwipeTargets({
         servers: unfoldedServersNavRef.current,
         currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current,
@@ -15425,10 +15440,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const layoutRef = useRef<HTMLDivElement | null>(null);
   const prevShowTaskModeRef = useRef(showTaskMode);
   const taskModeReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const swipeExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTaskModeTransitionRef = useRef<'pinch' | 'swipe'>('pinch');
   const [taskModeEntryKind, setTaskModeEntryKind] = useState<'pinch' | 'swipe'>('pinch');
+  const [taskModeTransitionSettled, setTaskModeTransitionSettled] = useState(false);
+  const [swipeExitClosing, setSwipeExitClosing] = useState(false);
   const [pinchProgressState, setPinchProgressState] = useState<PinchGestureProgress | null>(null);
   const [swipeProgressState, setSwipeProgressState] = useState<SwipeGestureProgress | null>(null);
+  taskModeSwipeEnabledRef.current = Boolean(auth) && !hasBlockingTaskModePinchOverlay && !mobileSidebarOpen;
+  const clearSwipeExitClosing = useCallback(() => {
+    if (swipeExitTimerRef.current) {
+      clearTimeout(swipeExitTimerRef.current);
+      swipeExitTimerRef.current = null;
+    }
+    setSwipeExitClosing(false);
+  }, []);
   const clearTaskModeReturnClasses = useCallback((el: HTMLDivElement) => {
     el.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
     if (taskModeReturnTimerRef.current) {
@@ -15447,6 +15473,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       el.style.removeProperty('--pinch-origin-y');
       return;
     }
+    clearSwipeExitClosing();
     const ox = `${state.centerXPercent.toFixed(2)}%`;
     const oy = `${state.centerYPercent.toFixed(2)}%`;
     el.style.setProperty('--pinch-origin-x', ox);
@@ -15456,14 +15483,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (state.triggered) {
       lastTaskModeTransitionRef.current = 'pinch';
       setTaskModeEntryKind('pinch');
+      if (!showTaskModeRef.current) {
+        setTaskModeTransitionSettled(false);
+      }
       el.classList.remove('is-pinching-task-mode');
       el.style.removeProperty('--pinch-task-progress');
       return;
     }
     clearTaskModeReturnClasses(el);
+    if (showTaskModeRef.current) {
+      setTaskModeTransitionSettled(true);
+    }
     el.classList.add('is-pinching-task-mode');
     el.style.setProperty('--pinch-task-progress', state.progress.toFixed(4));
-  }, [clearTaskModeReturnClasses]);
+  }, [clearSwipeExitClosing, clearTaskModeReturnClasses]);
 
   const handleTaskModeSwipeProgress = useCallback((state: SwipeGestureProgress | null) => {
     setSwipeProgressState(state && state.active ? state : null);
@@ -15476,17 +15509,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     if (state.triggered) {
       lastTaskModeTransitionRef.current = 'swipe';
-      if (state.direction === 'enter') setTaskModeEntryKind('swipe');
+      if (state.direction === 'enter') {
+        clearSwipeExitClosing();
+        setTaskModeEntryKind('swipe');
+        setTaskModeTransitionSettled(false);
+      } else {
+        const reducedMotion = typeof window !== 'undefined'
+          && typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (!reducedMotion) {
+          setSwipeExitClosing(true);
+          if (swipeExitTimerRef.current) clearTimeout(swipeExitTimerRef.current);
+          swipeExitTimerRef.current = setTimeout(() => {
+            swipeExitTimerRef.current = null;
+            setSwipeExitClosing(false);
+          }, 220);
+        } else {
+          clearSwipeExitClosing();
+        }
+      }
       el.classList.remove('is-swiping-task-mode', 'is-swiping-task-mode-enter', 'is-swiping-task-mode-exit');
       el.style.removeProperty('--swipe-task-progress');
       return;
     }
+    clearSwipeExitClosing();
     clearTaskModeReturnClasses(el);
+    if (state.direction === 'exit') {
+      setTaskModeTransitionSettled(true);
+    }
     el.classList.add('is-swiping-task-mode');
     el.classList.toggle('is-swiping-task-mode-enter', state.direction === 'enter');
     el.classList.toggle('is-swiping-task-mode-exit', state.direction === 'exit');
     el.style.setProperty('--swipe-task-progress', state.progress.toFixed(4));
-  }, [clearTaskModeReturnClasses]);
+  }, [clearSwipeExitClosing, clearTaskModeReturnClasses]);
 
   useEffect(() => {
     const prev = prevShowTaskModeRef.current;
@@ -15494,6 +15549,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const el = layoutRef.current;
     if (!el) return;
     if (showTaskMode) {
+      clearSwipeExitClosing();
       clearTaskModeReturnClasses(el);
       return;
     }
@@ -15511,6 +15567,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         : 'is-pinch-returning-task-mode';
       lastTaskModeTransitionRef.current = 'pinch';
       setTaskModeEntryKind('pinch');
+      setTaskModeTransitionSettled(false);
       el.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
       el.classList.add(returnClass);
       if (taskModeReturnTimerRef.current) clearTimeout(taskModeReturnTimerRef.current);
@@ -15519,12 +15576,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         layoutRef.current?.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
       }, 360);
     }
-  }, [showTaskMode, clearTaskModeReturnClasses]);
+  }, [showTaskMode, clearSwipeExitClosing, clearTaskModeReturnClasses]);
 
   useEffect(() => () => {
     if (taskModeReturnTimerRef.current) {
       clearTimeout(taskModeReturnTimerRef.current);
       taskModeReturnTimerRef.current = null;
+    }
+    if (swipeExitTimerRef.current) {
+      clearTimeout(swipeExitTimerRef.current);
+      swipeExitTimerRef.current = null;
     }
   }, []);
 
@@ -18186,13 +18247,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         );
       })()}
 
-      {showTaskMode && (
+      {(showTaskMode || swipeExitClosing) && (
         <div
-          class={`global-task-mode-overlay${taskModeEntryKind === 'swipe' ? ' is-swipe-enter' : ''}`}
+          class={`global-task-mode-overlay${taskModeEntryKind === 'swipe' ? ' is-swipe-enter' : ''}${taskModeTransitionSettled ? ' is-transition-settled' : ''}${!showTaskMode && swipeExitClosing ? ' is-swipe-exiting' : ''}`}
           data-testid="global-task-mode-overlay"
+          aria-hidden={!showTaskMode && swipeExitClosing ? 'true' : undefined}
+          onAnimationEnd={() => setTaskModeTransitionSettled(true)}
         >
           <GlobalTaskModeView
-            onExit={() => setShowTaskMode(false)}
+            onExit={() => {
+              clearSwipeExitClosing();
+              setShowTaskMode(false);
+            }}
             onJumpToSession={handleJumpToGlobalTaskSession}
             pinnedServerIds={pinnedServerIds}
             pinnedSessionNames={pinnedTabs}

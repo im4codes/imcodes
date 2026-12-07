@@ -2725,11 +2725,26 @@ describe('styles.css regression contracts', () => {
     expect(swipingMainRule).toMatch(/--swipe-task-progress/);
 
     const swipingExitOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay\s*/) ?? '';
-    expect(swipingExitOverlayRule).toMatch(/--swipe-task-progress/);
+    expect(swipingExitOverlayRule).toMatch(/animation:\s*none/);
+    expect(swipingExitOverlayRule).toMatch(/translate3d\(calc\(var\(--swipe-task-progress,\s*0\)\s*\*\s*-100%\)/);
+
+    const swipeExitingOverlayRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-swipe-exiting\s*/) ?? '';
+    expect(swipeExitingOverlayRule).toMatch(/animation:\s*none/);
+    expect(swipeExitingOverlayRule).toMatch(/pointer-events:\s*none/);
+    expect(swipeExitingOverlayRule).toMatch(/translate3d\(-100%,\s*0,\s*0\)/);
+    expect(swipeExitingOverlayRule).toMatch(/opacity:\s*0/);
+
+    const swipeSettledRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-transition-settled\s*/) ?? '';
+    expect(swipeSettledRule).toMatch(/animation:\s*none/);
 
     const swipeScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(swipeScrimRule).toMatch(/pointer-events:\s*none/);
+    expect(swipeScrimRule).toMatch(/z-index:\s*9988/);
     expect(swipeScrimRule).toMatch(/--swipe-task-progress/);
+
+    const swipeExitScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\.is-exit\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(swipeExitScrimRule).toMatch(/z-index:\s*9988/);
+    expect(swipeExitScrimRule).toMatch(/opacity:\s*calc\(\(1\s*-\s*var\(--swipe-task-progress,\s*0\)\)/);
 
     const swipePreviewRule = extractDirectStyleRule(topLevelCss, /\.task-mode-swipe-preview\s*/) ?? '';
     expect(swipePreviewRule).toMatch(/pointer-events:\s*none/);
@@ -2743,6 +2758,6 @@ describe('styles.css regression contracts', () => {
     expect(armedIndicatorRule).toMatch(/border-color:/);
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
-    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
+    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
   });
 });

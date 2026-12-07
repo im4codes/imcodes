@@ -1148,6 +1148,54 @@ describe('mobile-navigation-gestures', () => {
     expect(progressLog).toEqual([]);
     detach();
   });
+
+  it('yields left-edge chat touches reserved by shouldYieldTouchStart while keeping non-edge swipe and long-press active', () => {
+    vi.useFakeTimers();
+    const pane = document.createElement('div');
+    pane.className = 'chat-view';
+    const msg = document.createElement('div');
+    msg.className = 'chat-assistant';
+    pane.appendChild(msg);
+    document.body.appendChild(pane);
+
+    const actions: Array<{ action: MobileNavigationAction; step: number }> = [];
+    const progressLog: Array<MobileNavigationGestureProgress | null> = [];
+    const detach = attachMobileNavigationGestures({
+      isMobile: true,
+      viewportWidth: 390,
+      getAvailableSteps: () => 2,
+      shouldYieldTouchStart: (event) => {
+        const first = event.touches[0];
+        return Boolean(first && first.clientX <= 28);
+      },
+      onAction: (action, step) => actions.push({ action, step }),
+      onProgress: (p) => progressLog.push(p),
+    });
+
+    // Reserved left-edge drag in .chat-view must neither switch tabs nor emit HUD progress
+    dispatchTouch(msg, 'touchstart', [{ identifier: 1, clientX: 14, clientY: 260, target: msg }]);
+    vi.advanceTimersByTime(420);
+    const edgeMove = dispatchTouch(msg, 'touchmove', [{ identifier: 1, clientX: 160, clientY: 260, target: msg }]);
+    expect(edgeMove.defaultPrevented).toBe(false);
+    dispatchTouch(msg, 'touchend', []);
+    expect(actions).toEqual([]);
+    expect(progressLog).toEqual([]);
+
+    // Non-edge direct swipe inside .chat-view still switches tabs cleanly
+    dispatchTouch(msg, 'touchstart', [{ identifier: 2, clientX: 70, clientY: 260, target: msg }]);
+    vi.advanceTimersByTime(40);
+    dispatchTouch(msg, 'touchmove', [{ identifier: 2, clientX: 210, clientY: 260, target: msg }]);
+    dispatchTouch(msg, 'touchend', []);
+    expect(actions).toEqual([{ action: 'tabPrev', step: 1 }]);
+
+    // Overlay .global-task-mode-overlay blocks mobile navigation gestures
+    const overlay = document.createElement('div');
+    overlay.className = 'global-task-mode-overlay';
+    document.body.appendChild(overlay);
+    expect(canHandleMobileNavigationGesture(msg, { isMobile: true, document })).toBe(false);
+    overlay.remove();
+    detach();
+  });
 });
 
 function progressEventsArmed(log: Array<MobileNavigationGestureProgress | null>): boolean {

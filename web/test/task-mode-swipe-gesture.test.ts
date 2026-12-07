@@ -14,6 +14,7 @@ vi.mock('../src/util/haptics.js', () => ({
 }));
 
 import {
+  canReserveTaskModeSwipeStart,
   computeSwipeTriggerDistance,
   hasHorizontallyScrollableAncestor,
   SWIPE_LOCK_DEADZONE_PX,
@@ -295,5 +296,51 @@ describe('task-mode-swipe-gesture', () => {
     });
     view.rerender(h(SwipeHarness, { enabled: false, withOpenModal: false, onToggle, onSwipeProgress: onProgress }));
     expect(onProgress).toHaveBeenLastCalledWith(null);
+  });
+
+  it('arbitrates start reservation accurately across edge, swipe-back surfaces, overlays, and scrollers', () => {
+    const view = render(h(SwipeHarness, { enabled: true, showTaskMode: false, onToggle: vi.fn() }));
+    const workspace = view.getByTestId('workspace-surface');
+    const swipeBackHost = document.createElement('div');
+    swipeBackHost.setAttribute('data-swipe-back-surface', 'true');
+    const swipeBackChild = document.createElement('div');
+    swipeBackHost.appendChild(swipeBackChild);
+    document.body.appendChild(swipeBackHost);
+
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 14, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document },
+      ),
+    ).toBe(true);
+
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 48, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document },
+      ),
+    ).toBe(false);
+
+    expect(
+      canReserveTaskModeSwipeStart(
+        swipeBackChild,
+        [{ identifier: 1, clientX: 12, clientY: 200, target: swipeBackChild }],
+        { enabled: true, inTaskMode: false, document },
+      ),
+    ).toBe(false);
+
+    document.documentElement.classList.add('mobile-nav-gesture-active');
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 12, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document },
+      ),
+    ).toBe(false);
+    document.documentElement.classList.remove('mobile-nav-gesture-active');
+
+    swipeBackHost.remove();
   });
 });

@@ -193,6 +193,7 @@ const MOBILE_GESTURE_BLOCKING_DOM_SELECTOR = [
   '.session-usage-backdrop',
   '.modal-backdrop',
   '.daemon-details-backdrop',
+  '.global-task-mode-overlay',
 ].join(', ');
 
 const MOBILE_GESTURE_BOTTOM_CONTROL_SELECTOR = [
@@ -361,6 +362,7 @@ type TrackerPhase =
 export interface TwoFingerSwipeTrackerOptions {
   readonly document?: Document;
   readonly canTrack?: (target: EventTarget | null | undefined) => boolean;
+  readonly shouldYieldTouchStart?: (event: TouchEventLike) => boolean;
   readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
   readonly onActiveChange?: (active: boolean) => void;
   readonly longPressMs?: number;
@@ -417,6 +419,7 @@ export class TwoFingerSwipeTracker {
   private lastTrigger: MobileNavigationTrigger | null = null;
   private readonly doc?: Document;
   private readonly canTrack: (target: EventTarget | null | undefined) => boolean;
+  private readonly shouldYieldTouchStart?: (event: TouchEventLike) => boolean;
   private readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
   private readonly onActiveChange?: (active: boolean) => void;
   private readonly longPressMs: number;
@@ -434,6 +437,7 @@ export class TwoFingerSwipeTracker {
   constructor(options: TwoFingerSwipeTrackerOptions = {}) {
     this.doc = options.document;
     this.canTrack = options.canTrack ?? (() => true);
+    this.shouldYieldTouchStart = options.shouldYieldTouchStart;
     this.onProgress = options.onProgress;
     this.onActiveChange = options.onActiveChange;
     this.longPressMs = options.longPressMs ?? MOBILE_LONG_PRESS_MS;
@@ -897,7 +901,7 @@ export class TwoFingerSwipeTracker {
       }
       const first = event.touches[0];
       if (first) clearTouchHapticTriggered(this.doc, first.identifier);
-      if (!first || !this.canTrackEvent(event)) {
+      if (!first || !this.canTrackEvent(event) || this.shouldYieldTouchStart?.(event)) {
         this.enterStopPhase('locked_out', event);
         return;
       }
@@ -1128,6 +1132,7 @@ export interface AttachMobileNavigationGesturesOptions {
   readonly windowTarget?: Window;
   readonly document?: Document;
   readonly isBlocked?: () => boolean;
+  readonly shouldYieldTouchStart?: (event: TouchEventLike) => boolean;
   readonly onAction: (action: MobileNavigationAction, step: number) => void;
   readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
   readonly longPressMs?: number;
@@ -1158,6 +1163,7 @@ export function attachMobileNavigationGestures(options: AttachMobileNavigationGe
       hasBlockingOverlay: options.isBlocked?.() ?? false,
       document: doc,
     }),
+    shouldYieldTouchStart: options.shouldYieldTouchStart,
     onProgress: options.onProgress,
     onActiveChange: (active) => setMobileNavigationGestureActiveState(doc, active),
     longPressMs: options.longPressMs,

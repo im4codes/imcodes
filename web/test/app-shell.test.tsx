@@ -21356,20 +21356,29 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
   }, 20000);
 
-  it('toggles Task Mode via single-finger left-edge swipe in and leftward swipe out with scrim, preview, and transition classes', async () => {
+  it('toggles Task Mode via single-finger left-edge swipe in .chat-view without triggering mobile tab swipe, keeps non-edge swipe active, and exits smoothly', async () => {
     const origInnerWidth = window.innerWidth;
+    const origUserAgent = navigator.userAgent;
     Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true, writable: true });
+    Object.defineProperty(navigator, 'userAgent', { value: 'iPhone', configurable: true });
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
-    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('rcc_session', 'deck_beta_brain');
 
     const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { isMobileNavigationGestureActive } = await import('../src/mobile-navigation-gestures.js');
     const { App } = await importApp();
     const view = render(<App />);
 
     try {
-      await screen.findByTestId('session-pane-deck_alpha_brain');
-      const workspaceTarget = view.container.firstElementChild ?? view.container;
+      const betaPane = await screen.findByTestId('session-pane-deck_beta_brain');
+      expect(betaPane.getAttribute('data-is-active')).toBe('true');
+
+      // Attach a realistic .chat-view descendant inside the mocked SessionPane so both
+      // direct horizontal chat swipe (tabPrev/tabNext) and Task Mode swipe see .chat-view.
+      const chatView = document.createElement('div');
+      chatView.className = 'chat-view';
+      betaPane.appendChild(chatView);
       const layoutEl = view.container.querySelector('.layout') as HTMLElement;
       expect(layoutEl).toBeTruthy();
 
@@ -21400,10 +21409,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         });
       };
 
-      // Partial left-edge drag renders swipe scrim, preview, enter classes, and unarmed swipe HUD without opening Task Mode
-      await dispatchSingleSwipe(workspaceTarget, [{ x: 14, y: 200 }, { x: 60, y: 202 }], false);
+      // Partial left-edge drag inside .chat-view renders swipe scrim, preview, enter classes, and unarmed swipe HUD without mobile-nav takeover
+      await dispatchSingleSwipe(chatView, [{ x: 14, y: 200 }, { x: 60, y: 202 }], false);
       expect(layoutEl.classList.contains('is-swiping-task-mode')).toBe(true);
       expect(layoutEl.classList.contains('is-swiping-task-mode-enter')).toBe(true);
+      expect(isMobileNavigationGestureActive(document)).toBe(false);
+      expect(screen.queryByTestId('mobile-swipe-hud')).toBeNull();
       expect(Number(layoutEl.style.getPropertyValue('--swipe-task-progress'))).toBeGreaterThan(0);
       expect(screen.getByTestId('task-mode-swipe-scrim').classList.contains('is-enter')).toBe(true);
       expect(screen.getByTestId('task-mode-swipe-preview')).toBeTruthy();
@@ -21415,21 +21426,25 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         const end = new Event('touchend', { bubbles: true, cancelable: true });
         Object.defineProperty(end, 'touches', { configurable: true, value: [] });
-        workspaceTarget.dispatchEvent(end);
+        chatView.dispatchEvent(end);
       });
       expect(layoutEl.classList.contains('is-swiping-task-mode')).toBe(false);
       expect(screen.queryByTestId('task-mode-swipe-scrim')).toBeNull();
       expect(screen.queryByTestId('task-mode-swipe-preview')).toBeNull();
 
-      // Deliberate left-edge swipe arms and opens Task Mode with is-swipe-enter class
-      await dispatchSingleSwipe(workspaceTarget, [{ x: 12, y: 200 }, { x: 140, y: 202 }], true);
+      // Deliberate left-edge swipe from .chat-view (with adjacent tabs!) MUST open ONLY Task Mode and preserve active tab deck_beta_brain
+      await dispatchSingleSwipe(chatView, [{ x: 12, y: 200 }, { x: 150, y: 202 }], true);
       const overlay = await screen.findByTestId('global-task-mode-overlay');
       expect(overlay.classList.contains('is-swipe-enter')).toBe(true);
+      expect(isMobileNavigationGestureActive(document)).toBe(false);
+      expect(localStorage.getItem('rcc_session')).toBe('deck_beta_brain');
+      expect(screen.queryByTestId('server-switch-watermark')).toBeNull();
       expect(screen.queryByTestId('task-mode-swipe-scrim')).toBeNull();
 
-      // Leftward swipe inside Task Mode overlay shows exit scrim, then release returns with is-swipe-returning-task-mode
+      // Leftward swipe inside Task Mode overlay shows exit scrim, then release runs smooth .is-swipe-exiting before unmount
       await dispatchSingleSwipe(overlay, [{ x: 280, y: 200 }, { x: 200, y: 202 }], false);
       expect(layoutEl.classList.contains('is-swiping-task-mode-exit')).toBe(true);
+      expect(overlay.classList.contains('is-transition-settled')).toBe(true);
       expect(screen.getByTestId('task-mode-swipe-scrim').classList.contains('is-exit')).toBe(true);
 
       await act(async () => {
@@ -21440,13 +21455,21 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         Object.defineProperty(end, 'touches', { configurable: true, value: [] });
         overlay.dispatchEvent(end);
       });
+      // Immediately transitions to .is-swipe-exiting (aria-hidden=true) to finish sliding offscreen, then unmounts cleanly
+      expect(overlay.classList.contains('is-swipe-exiting')).toBe(true);
       await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
-      expect(layoutEl.classList.contains('is-swipe-returning-task-mode')).toBe(true);
       await waitFor(() => expect(layoutEl.classList.contains('is-swipe-returning-task-mode')).toBe(false));
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+
+      // Non-edge direct swipe inside .chat-view still switches tabs normally after returning to workspace
+      await dispatchSingleSwipe(chatView, [{ x: 240, y: 200 }, { x: 80, y: 202 }], true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
     } finally {
       view.unmount();
       globalTaskModeStore.clearSessionState();
       Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true, writable: true });
+      Object.defineProperty(navigator, 'userAgent', { value: origUserAgent, configurable: true });
     }
   }, 20000);
 
