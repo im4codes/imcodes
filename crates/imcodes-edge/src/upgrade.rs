@@ -1044,6 +1044,7 @@ pub struct WindowsUpgradeScriptInput<'a> {
     pub task_name: &'a str,
     pub watchdog_task_name: Option<&'a str>,
     pub transient_task_name: &'a str,
+    pub handoff_token: &'a str,
     pub health_timeout_ms: u64,
     pub old_pid: u32,
 }
@@ -1065,6 +1066,8 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
     let watchdog_task_name = input.watchdog_task_name.unwrap_or("");
     let helper_ready_path = input.staging_dir.join("helper.ready");
     let helper_failed_path = input.staging_dir.join("helper.failed");
+    let parent_confirm_path = input.staging_dir.join("parent.confirm");
+    let parent_abort_path = input.staging_dir.join("parent.abort");
     let lines = [
         "$ErrorActionPreference = 'Stop'".to_string(),
         "$utf8NoBom = [Text.UTF8Encoding]::new($false)".to_string(),
@@ -1083,6 +1086,9 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
         format!("$stagingDir = {}", ps_single_quote(&input.staging_dir.to_string_lossy())),
         format!("$helperReadyPath = {}", ps_single_quote(&helper_ready_path.to_string_lossy())),
         format!("$helperFailedPath = {}", ps_single_quote(&helper_failed_path.to_string_lossy())),
+        format!("$parentConfirmPath = {}", ps_single_quote(&parent_confirm_path.to_string_lossy())),
+        format!("$parentAbortPath = {}", ps_single_quote(&parent_abort_path.to_string_lossy())),
+        format!("$handoffToken = {}", ps_single_quote(input.handoff_token)),
         format!("$standaloneArgsLine = {}", ps_single_quote(&standalone_args_line)),
         format!("$targetVersion = {}", ps_single_quote(input.target_version)),
         format!("$expectedSha256 = {}", ps_single_quote(&input.expected_sha256.to_ascii_lowercase())),
@@ -1228,11 +1234,32 @@ try {
     throw "version_probe_failed:$probeOut"
   }
 
-  # Signal takeover ONLY after all Phase 1 preflight checks succeed, so parent does not
-  # start shutting down until the helper is verified ready to manage the handoff.
-  [IO.File]::WriteAllText($helperReadyPath, 'ready', $utf8NoBom)
-  $handoffCommitted = $true
-  Start-Sleep -Seconds 1
+  # Two-way handshake: signal scoped $handoffToken readiness, then wait for parent's
+  # matching $parentConfirmPath BEFORE committing takeover ($handoffCommitted = $true) or
+  # touching any running service/process. On abort/timeout/unconfirmed, exit cleanly.
+  $tmpReady = "$helperReadyPath.pending-$PID"
+  [IO.File]::WriteAllText($tmpReady, $handoffToken, $utf8NoBom)
+  Move-Item -Force -LiteralPath $tmpReady -Destination $helperReadyPath
+
+  $confirmDeadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 25000
+  while ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $confirmDeadline) {
+    if ((Test-Path -LiteralPath $parentAbortPath) -or -not (Test-Path -LiteralPath $stagingDir)) {
+      return
+    }
+    if (Test-Path -LiteralPath $parentConfirmPath -PathType Leaf) {
+      try {
+        $confirmVal = (Get-Content -LiteralPath $parentConfirmPath -Raw -Encoding UTF8).Trim()
+        if ($confirmVal -ceq $handoffToken) {
+          $handoffCommitted = $true
+          break
+        }
+      } catch { }
+    }
+    Start-Sleep -Milliseconds 25
+  }
+  if (-not $handoffCommitted) {
+    return
+  }
 
   # Phase 2: Stop old verified task/process
   if ($useTask) {
@@ -1855,6 +1882,7 @@ pub const WINDOWS_HELPER_HANDSHAKE_TIMEOUT_MS: u64 = 20_000;
 pub struct WindowsHelperLaunch<'a> {
     pub use_scheduled_task: bool,
     pub transient_task_name: &'a str,
+    pub handoff_token: &'a str,
     pub task_xml_path: &'a Path,
     pub script_path: &'a Path,
 }
@@ -1886,6 +1914,7 @@ pub fn launch_windows_self_upgrade_with(
 
     let short_id = Uuid::new_v4().simple().to_string();
     let transient_task_name = format!("imcodes-node-upgrader-{}", &short_id[..12]);
+    let handoff_token = Uuid::new_v4().simple().to_string();
     let script_path = staging_dir.join("upgrade.ps1");
     let task_xml_path = staging_dir.join("upgrade-task.xml");
     let health_lease_path = cfg.health_lease_path();
@@ -1909,6 +1938,7 @@ pub fn launch_windows_self_upgrade_with(
         task_name: &win_ctx.task_name,
         watchdog_task_name: win_ctx.watchdog_task_name.as_deref(),
         transient_task_name: &transient_task_name,
+        handoff_token: &handoff_token,
         health_timeout_ms: WINDOWS_HEALTH_VERIFY_TIMEOUT_MS,
         old_pid: std::process::id(),
     });
@@ -1924,17 +1954,24 @@ pub fn launch_windows_self_upgrade_with(
     start_helper(&WindowsHelperLaunch {
         use_scheduled_task: win_ctx.use_scheduled_task,
         transient_task_name: &transient_task_name,
+        handoff_token: &handoff_token,
         task_xml_path: &task_xml_path,
         script_path: &script_path,
     })?;
 
-    // Wait for helper to pass Phase 1 preflight (`helper.ready`) OR report `helper.failed`
-    // BEFORE allowing parent daemon to enter shutdown.
+    // True two-way handshake BEFORE allowing parent daemon to shut down:
+    // helper must write matching `helper.ready` before deadline AND parent confirms
+    // with atomic `parent.confirm`. Any failure or timeout writes `parent.abort`,
+    // never writes `parent.confirm`, and invokes `abort_helper`.
     let ready_path = staging_dir.join("helper.ready");
     let failed_path = staging_dir.join("helper.failed");
+    let confirm_path = staging_dir.join("parent.confirm");
+    let abort_path = staging_dir.join("parent.abort");
     let deadline = std::time::Instant::now() + handshake_timeout;
     loop {
         if let Ok(reason) = fs::read_to_string(&failed_path) {
+            let _ = atomic_write_bytes(&abort_path, handoff_token.as_bytes(), false);
+            abort_helper(&transient_task_name);
             let trimmed = reason.trim();
             return Err(if trimmed.is_empty() {
                 "windows_helper_preflight_failed".to_string()
@@ -1942,13 +1979,19 @@ pub fn launch_windows_self_upgrade_with(
                 trimmed.to_string()
             });
         }
-        if ready_path.is_file() {
-            return Ok(());
+        if let Ok(token) = fs::read_to_string(&ready_path) {
+            if token.trim() == handoff_token {
+                if let Err(e) = atomic_write_bytes(&confirm_path, handoff_token.as_bytes(), false) {
+                    let _ = atomic_write_bytes(&abort_path, handoff_token.as_bytes(), false);
+                    abort_helper(&transient_task_name);
+                    return Err(format!("windows_helper_confirm_write:{e}"));
+                }
+                return Ok(());
+            }
         }
         if std::time::Instant::now() >= deadline {
-            if win_ctx.use_scheduled_task {
-                abort_helper(&transient_task_name);
-            }
+            let _ = atomic_write_bytes(&abort_path, handoff_token.as_bytes(), false);
+            abort_helper(&transient_task_name);
             return Err("windows_helper_handshake_timeout".to_string());
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2021,6 +2064,7 @@ fn launch_windows_self_upgrade(
         },
     );
 
+    let standalone_child: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
     launch_windows_self_upgrade_with(
         cfg,
         current_exe,
@@ -2072,7 +2116,7 @@ fn launch_windows_self_upgrade(
                 }
                 Ok(())
             } else {
-                std::process::Command::new(&powershell_exe)
+                let child = std::process::Command::new(&powershell_exe)
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
@@ -2086,17 +2130,29 @@ fn launch_windows_self_upgrade(
                     .stderr(Stdio::null())
                     .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW)
                     .spawn()
-                    .map(|_| ())
-                    .map_err(|e| format!("windows_upgrader_spawn:{e}"))
+                    .map_err(|e| format!("windows_upgrader_spawn:{e}"))?;
+                *standalone_child.lock().unwrap() = Some(child);
+                Ok(())
             }
         },
         &|transient_task| {
-            let _ = std::process::Command::new(&schtasks_exe)
-                .args(["/Delete", "/TN", transient_task, "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if win_ctx.use_scheduled_task {
+                let _ = std::process::Command::new(&schtasks_exe)
+                    .args(["/End", "/TN", transient_task])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = std::process::Command::new(&schtasks_exe)
+                    .args(["/Delete", "/TN", transient_task, "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            } else if let Some(mut child) = standalone_child.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         },
     )
 }
@@ -4635,6 +4691,7 @@ mod tests {
             task_name: "imcodes-node",
             watchdog_task_name: None,
             transient_task_name: "imcodes-node-upgrade-test",
+            handoff_token: "tok_test_123",
             health_timeout_ms: 90_000,
             old_pid: 4242,
         });
@@ -4652,7 +4709,9 @@ mod tests {
         assert!(ps.contains("Start-Process -FilePath $dst"));
         assert!(ps.contains("$helperReadyPath"));
         assert!(ps.contains("$helperFailedPath"));
-        assert!(ps.contains("$handoffCommitted = $true"));
+        assert!(ps.contains("$parentConfirmPath"));
+        assert!(ps.contains("$parentAbortPath"));
+        assert!(ps.contains("$confirmVal -ceq $handoffToken"));
         assert!(ps.contains("if ($handoffCommitted -or $mainStopped"));
     }
 
@@ -5365,10 +5424,11 @@ imcodes_pid_matches_target {cpid}
             watchdog_task_name: None,
         };
 
-        // 1. Delayed preflight success (`helper.ready`): blocks until ready arrives, then Ok(())
+        // 1. Normal `ready` -> parent writes `parent.confirm` (matching token) -> helper proceeds
         let s1 = dir.join("s1");
         fs::create_dir_all(&s1).unwrap();
-        let s1_bg = s1.clone();
+        let (done_tx1, done_rx1) = std::sync::mpsc::channel();
+        let aborted1 = std::cell::Cell::new(false);
         launch_windows_self_upgrade_with(
             &cfg,
             &dir.join("imcodes-node.exe"),
@@ -5381,22 +5441,41 @@ imcodes_pid_matches_target {cpid}
             Some(&"b".repeat(64)),
             &win_ctx_standalone,
             Duration::from_secs(2),
-            &|_| {
-                let p = s1_bg.join("helper.ready");
+            &|launch| {
+                let sdir = s1.clone();
+                let tok = launch.handoff_token.to_string();
+                let tx = done_tx1.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(40));
-                    let _ = fs::write(p, "ready");
+                    let _ = fs::write(sdir.join("helper.ready"), &tok);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline {
+                        if sdir.join("parent.abort").is_file() {
+                            let _ = tx.send("aborted");
+                            return;
+                        }
+                        if let Ok(c) = fs::read_to_string(sdir.join("parent.confirm")) {
+                            if c.trim() == tok {
+                                let _ = tx.send("confirmed");
+                                return;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = tx.send("timeout");
                 });
                 Ok(())
             },
-            &|_| {},
+            &|_| aborted1.set(true),
         )
-        .expect("helper.ready after delay should complete handshake");
+        .expect("matching helper.ready should confirm takeover");
+        assert!(!aborted1.get());
+        assert_eq!(done_rx1.recv_timeout(Duration::from_secs(2)).unwrap(), "confirmed");
 
-        // 2. Helper secondary preflight fails (`helper.failed`): returns exact failure BEFORE shutdown
+        // 2. Helper secondary preflight fails (`helper.failed`): parent writes `parent.abort`,
+        // NEVER writes `parent.confirm`, invokes `abort_helper`, and stays alive cleanly
         let s2 = dir.join("s2");
         fs::create_dir_all(&s2).unwrap();
-        let s2_bg = s2.clone();
+        let aborted2 = std::cell::Cell::new(false);
         let err2 = launch_windows_self_upgrade_with(
             &cfg,
             &dir.join("imcodes-node.exe"),
@@ -5410,44 +5489,83 @@ imcodes_pid_matches_target {cpid}
             &win_ctx_standalone,
             Duration::from_secs(2),
             &|_| {
-                let p = s2_bg.join("helper.failed");
+                let p = s2.join("helper.failed");
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(30));
                     let _ = fs::write(p, "staged_signer_mismatch");
                 });
                 Ok(())
             },
-            &|_| {},
+            &|_| aborted2.set(true),
         )
         .unwrap_err();
         assert_eq!(err2, "staged_signer_mismatch");
+        assert!(aborted2.get(), "standalone abort_helper must run on failure too");
+        assert!(s2.join("parent.abort").is_file());
+        assert!(!s2.join("parent.confirm").exists());
 
-        // 3. Helper hangs without ready/failed within timeout: aborts transient task & returns timeout
-        let s3 = dir.join("s3");
-        fs::create_dir_all(&s3).unwrap();
-        let aborted = std::cell::Cell::new(false);
-        let err3 = launch_windows_self_upgrade_with(
-            &cfg,
-            &dir.join("imcodes-node.exe"),
-            &s3.join("missing_no_probe"),
-            &s3,
-            &dir.join("manifest.json"),
-            &manifest,
-            "0.2.0",
-            &"a".repeat(64),
-            Some(&"b".repeat(64)),
-            &win_ctx_task,
-            Duration::from_millis(80),
-            &|launch| {
-                assert!(launch.task_xml_path.is_file());
-                assert!(launch.script_path.is_file());
-                Ok(())
-            },
-            &|_| aborted.set(true),
-        )
-        .unwrap_err();
-        assert_eq!(err3, "windows_helper_handshake_timeout");
-        assert!(aborted.get(), "hung transient task must be cleaned up on handshake timeout");
+        // 3. Late-ready-after-timeout (both task & standalone): helper writes `helper.ready` AFTER
+        // parent's deadline expired; parent writes `parent.abort`, never writes `parent.confirm`,
+        // calls `abort_helper`, and late helper observes abort & exits without entering stop/swap!
+        for (idx, ctx_case) in [&win_ctx_task, &win_ctx_standalone].iter().enumerate() {
+            let s3 = dir.join(format!("s3_{idx}"));
+            fs::create_dir_all(&s3).unwrap();
+            let (abort_tx, abort_rx) = std::sync::mpsc::channel::<()>();
+            let (helper_res_tx, helper_res_rx) = std::sync::mpsc::channel::<&'static str>();
+            let abort_rx_cell = std::sync::Mutex::new(Some(abort_rx));
+            let err3 = launch_windows_self_upgrade_with(
+                &cfg,
+                &dir.join("imcodes-node.exe"),
+                &s3.join("missing_no_probe"),
+                &s3,
+                &dir.join("manifest.json"),
+                &manifest,
+                "0.2.0",
+                &"a".repeat(64),
+                Some(&"b".repeat(64)),
+                ctx_case,
+                Duration::from_millis(60),
+                &|launch| {
+                    assert!(launch.script_path.is_file());
+                    let sdir = s3.clone();
+                    let tok = launch.handoff_token.to_string();
+                    let rx = abort_rx_cell.lock().unwrap().take().unwrap();
+                    let tx = helper_res_tx.clone();
+                    std::thread::spawn(move || {
+                        // Simulate helper finishing preflight LATE (only after parent already timed out!)
+                        let _ = rx.recv_timeout(Duration::from_secs(2));
+                        let _ = fs::write(sdir.join("helper.ready"), &tok);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            if sdir.join("parent.abort").is_file() {
+                                let _ = tx.send("aborted_without_confirm");
+                                return;
+                            }
+                            if let Ok(c) = fs::read_to_string(sdir.join("parent.confirm")) {
+                                if c.trim() == tok {
+                                    let _ = tx.send("confirmed_unexpectedly");
+                                    return;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = tx.send("timeout");
+                    });
+                    Ok(())
+                },
+                &|_| {
+                    let _ = abort_tx.send(());
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err3, "windows_helper_handshake_timeout");
+            assert!(s3.join("parent.abort").is_file());
+            assert!(!s3.join("parent.confirm").exists());
+            assert_eq!(
+                helper_res_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                "aborted_without_confirm",
+                "late helper after timeout must NOT receive confirm or proceed into stop/swap"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
