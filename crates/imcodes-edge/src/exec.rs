@@ -21,22 +21,58 @@ pub const POST_KILL_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct MachineExecWorker {
     active: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pipe_drain_timeout: Duration,
+    #[cfg(test)]
+    pipe_drain_entered_tx: watch::Sender<usize>,
 }
 
 impl MachineExecWorker {
     pub fn new() -> Self {
+        #[cfg(test)]
+        let (pipe_drain_entered_tx, _) = watch::channel(0usize);
         Self {
             active: Arc::new(Mutex::new(HashMap::new())),
             pipe_drain_timeout: POST_KILL_PIPE_DRAIN_TIMEOUT,
+            #[cfg(test)]
+            pipe_drain_entered_tx,
         }
     }
 
     #[cfg(test)]
     fn with_pipe_drain_timeout_for_test(timeout: Duration) -> Self {
+        let (pipe_drain_entered_tx, _) = watch::channel(0usize);
         Self {
             active: Arc::new(Mutex::new(HashMap::new())),
             pipe_drain_timeout: timeout,
+            pipe_drain_entered_tx,
         }
+    }
+
+    #[cfg(test)]
+    async fn wait_for_pipe_drain_entered_for_test(&self) {
+        let mut rx = self.pipe_drain_entered_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if *rx.borrow_and_update() > 0 {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for exec task to enter post-exit pipe drain");
+    }
+
+    #[cfg(test)]
+    async fn wait_until_idle_for_test(&self) {
+        for _ in 0..50 {
+            if self.active_count().await == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.active_count().await, 0);
     }
 
     #[allow(dead_code)]
@@ -87,6 +123,8 @@ impl MachineExecWorker {
 
         let worker = self.clone();
         let pipe_drain_timeout = self.pipe_drain_timeout;
+        #[cfg(test)]
+        let pipe_drain_entered_tx = self.pipe_drain_entered_tx.clone();
         tokio::spawn(async move {
             let result = execute_single_with_pipe_drain(
                 &correlation_id,
@@ -95,6 +133,8 @@ impl MachineExecWorker {
                 cancel_rx,
                 &mut auth_rx,
                 pipe_drain_timeout,
+                #[cfg(test)]
+                Some(&pipe_drain_entered_tx),
             )
             .await;
             worker.active.lock().await.remove(&correlation_id);
@@ -486,6 +526,8 @@ async fn execute_single(
         cancel_rx,
         auth_rx,
         POST_KILL_PIPE_DRAIN_TIMEOUT,
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -497,6 +539,7 @@ async fn execute_single_with_pipe_drain(
     mut cancel_rx: watch::Receiver<bool>,
     auth_rx: &mut watch::Receiver<bool>,
     pipe_drain_timeout: Duration,
+    #[cfg(test)] pipe_drain_entered_tx: Option<&watch::Sender<usize>>,
 ) -> Value {
     if !*auth_rx.borrow() {
         return error_result(correlation_id, "cancelled", 0);
@@ -582,6 +625,10 @@ async fn execute_single_with_pipe_drain(
             await_stream_capture(stderr_task, Some(pipe_drain_timeout)),
         )
     } else {
+        #[cfg(test)]
+        if let Some(tx) = pipe_drain_entered_tx {
+            tx.send_modify(|n| *n += 1);
+        }
         let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
         let drain_deadline = tokio::time::Instant::now() + remaining.min(pipe_drain_timeout);
         let (mut stdout_task, mut stderr_task) = (stdout_task, stderr_task);
@@ -718,8 +765,7 @@ mod tests {
         assert!(res["stdout"].as_str().unwrap().contains("hello-edge-测试"));
         assert!(!chunks.is_empty());
         assert_eq!(chunks[0]["seq"], 0);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(worker.active_count().await, 0);
+        worker.wait_until_idle_for_test().await;
     }
 
     #[tokio::test]
@@ -929,13 +975,7 @@ mod tests {
         assert_eq!(res["timedOut"], false);
         assert_eq!(res["truncated"], true);
         assert!(chunks.contains("parent-done"));
-        for _ in 0..20 {
-            if worker.active_count().await == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(worker.active_count().await, 0);
+        worker.wait_until_idle_for_test().await;
     }
 
     #[cfg(unix)]
@@ -960,7 +1000,7 @@ mod tests {
             )
             .await;
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        worker_cancel.wait_for_pipe_drain_entered_for_test().await;
         worker_cancel.cancel_all().await;
         let msg = tokio::time::timeout(Duration::from_secs(1), rx1.recv())
             .await
@@ -970,13 +1010,7 @@ mod tests {
         assert_eq!(msg["ok"], false);
         assert_eq!(msg["error"], "cancelled");
         assert_eq!(msg["truncated"], true);
-        for _ in 0..20 {
-            if worker_cancel.active_count().await == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(worker_cancel.active_count().await, 0);
+        worker_cancel.wait_until_idle_for_test().await;
 
         // 2) Auth revocation during open-pipe drain suppresses final result and frees slot.
         let worker_auth =
@@ -996,15 +1030,9 @@ mod tests {
                 auth_rx2,
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        worker_auth.wait_for_pipe_drain_entered_for_test().await;
         let _ = auth_tx2.send(false);
-        for _ in 0..30 {
-            if worker_auth.active_count().await == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(worker_auth.active_count().await, 0);
+        worker_auth.wait_until_idle_for_test().await;
         assert!(rx2.try_recv().is_err());
     }
 
