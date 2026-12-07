@@ -8,10 +8,12 @@ import {
   bindProcessSharedMachineCommand,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
   clearProcessSharedMachineAuthoritiesForTests,
+  readActiveTreeAuthorityForSession,
   readProcessSharedMachineAuthority,
   refreshOwnerTurnAuthorityForSession,
   releaseProcessSharedMachineAuthority,
   resolveSessionEffectiveSharedMachineAuthority,
+  revalidateDeniedOwnerTurnAuthorityForSession,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, type SharedMachineActivity } from '../../shared/shared-machine-authority.js';
 
@@ -661,6 +663,52 @@ describe('process session: origin chain rows', () => {
       actorKind: 'owner',
       authority: 'trg_new_denial_race',
     });
+
+    // Pending/denied state survives real clearAllDaemonTurnAuthoritiesOnDisconnect (zero raw trg_ in RAM)
+    // and bounded revalidation only unblocks transient outages when Option 1 confirms, keeping explicit refusal locked.
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_dc_lifecycle' }, 8_000);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_dc_lifecycle',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+    clearAllDaemonTurnAuthoritiesOnDisconnect();
+    const afterDcTree = readActiveTreeAuthorityForSession(SESSION);
+    expect(afterDcTree).toMatchObject({ kind: 'owner', ownerRefreshState: 'denied', ownerRefreshReason: 'ws_unavailable' });
+    expect(JSON.stringify(afterDcTree)).not.toContain('trg_');
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_010, true)).toEqual(CLOSED);
+
+    // Bounded revalidation recovers cleanly across disconnect once control plane confirms absent_owner
+    await expect(revalidateDeniedOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_020, true)).toEqual(OPEN);
+
+    // Explicit refusal across disconnect remains locked and never auto-unblocks via revalidateDeniedOwnerTurnAuthorityForSession
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_dc_explicit_refusal' }, 8_100);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_dc_explicit_refusal',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: false, reason: 'shared_tree_turn_unverified' }),
+    })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+    clearAllDaemonTurnAuthoritiesOnDisconnect();
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_110, true)).toEqual(CLOSED);
+    await expect(revalidateDeniedOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 8_120, true)).toEqual(CLOSED);
     resetDaemonCliControlState();
   });
 });

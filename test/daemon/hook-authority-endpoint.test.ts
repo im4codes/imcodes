@@ -64,7 +64,9 @@ import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import {
   bindProcessSharedMachineActivity,
   bindProcessSharedMachineCommand,
+  clearAllDaemonTurnAuthoritiesOnDisconnect,
   clearProcessSharedMachineAuthoritiesForTests,
+  readActiveTreeAuthorityForSession,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
 import {
@@ -1000,7 +1002,43 @@ describe('hook endpoint authority against a real listener', () => {
       await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
 
       wsControlMode = 'confirm_absent';
+      // Explicit refusal (`shared_tree_turn_unverified`) does NOT auto-unblock on normal loadOwnerHook()
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      // Even across disconnect, explicit refusal remains locked on normal loadOwnerHook()
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+
+      // Explicit new refresh re-probing unshared server succeeds when permitted
       await expect(refreshOwner('trg_hook_pending_denied')).resolves.toEqual({ retry: true, authority: null });
+      await expect(loadOwnerHook()).resolves.toBeNull();
+
+      // Transient outage across disconnect/reconnect automatically recovers on the next normal loadOwnerHook() call
+      clearProcessSharedMachineAuthoritiesForTests();
+      bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
+        data: 'run\r',
+        ownerMachineAuthority: 'trg_hook_transient_dc',
+      }, Date.now());
+      let linkConnected = false;
+      let linkGen = 10;
+      setActiveServerLink({
+        isConnected: () => linkConnected,
+        getConnectionGeneration: () => linkGen,
+        requestOwnerTurnAuthorityRefresh: async () => (
+          linkConnected
+            ? { ok: true, mode: 'absent_owner' }
+            : { ok: false, reason: 'ws_unavailable' }
+        ),
+      });
+      await expect(refreshOwner('trg_hook_transient_dc')).resolves.toEqual({ retry: false, reason: 'ws_disconnected' });
+      // Real disconnect cleanup preserves pending/denied lock with zero raw trg_ tokens in RAM
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(JSON.stringify(readActiveTreeAuthorityForSession(ownerSession))).not.toContain('trg_');
+      // Still disconnected -> subsequent normal loadOwnerHook() call stays 403
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+
+      // Control plane reconnects -> next normal loadOwnerHook() call automatically revalidates Option 1 and recovers!
+      linkGen = 11;
+      linkConnected = true;
       await expect(loadOwnerHook()).resolves.toBeNull();
     } finally {
       setActiveServerLink(null);

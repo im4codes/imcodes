@@ -86,6 +86,7 @@ export interface TreeAuthorityState {
   pendingRevokeHashes: Map<string, number | undefined>;
   ownerRefreshState?: 'pending' | 'denied';
   ownerRefreshReason?: string | null;
+  ownerRefreshStaleHash?: string | null;
   updatedAt: number;
 }
 
@@ -787,6 +788,7 @@ export function bindTreeTurnAuthority(
         existing.linkGeneration = currentLinkGeneration;
         delete existing.ownerRefreshState;
         delete existing.ownerRefreshReason;
+        delete existing.ownerRefreshStaleHash;
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
           recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
         }
@@ -797,6 +799,7 @@ export function bindTreeTurnAuthority(
         existing.linkGeneration = currentLinkGeneration;
         delete existing.ownerRefreshState;
         delete existing.ownerRefreshReason;
+        delete existing.ownerRefreshStaleHash;
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
           recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
         }
@@ -980,6 +983,7 @@ export function readActiveTreeAuthorityForSession(
   pureExternalCli?: boolean;
   hasHumanParticipant?: boolean;
   ownerRefreshState?: 'pending' | 'denied';
+  ownerRefreshReason?: string | null;
   activeSessionCount: number;
 } | null {
   const rootSessionName = resolveDaemonRootSessionName(sessionName);
@@ -994,6 +998,7 @@ export function readActiveTreeAuthorityForSession(
     ...(entry.pureExternalCli ? { pureExternalCli: true } : {}),
     ...(entry.hasHumanParticipant !== undefined ? { hasHumanParticipant: entry.hasHumanParticipant } : {}),
     ...(entry.ownerRefreshState ? { ownerRefreshState: entry.ownerRefreshState } : {}),
+    ...(entry.ownerRefreshReason !== undefined ? { ownerRefreshReason: entry.ownerRefreshReason } : {}),
     activeSessionCount: entry.activeSessions.size,
   };
 }
@@ -1382,8 +1387,26 @@ export function clearAllDaemonTurnAuthoritiesOnDisconnect(hooks?: {
       }
     }
     entry.pendingRevokeHashes.clear();
-    if (entry.kind === 'owner' || !isAnyTreeSessionStillActive(rootSessionName, entry)) {
+    const preserveOwnerRefreshLock = Boolean(
+      entry.kind === 'owner'
+      && (entry.ownerRefreshState === 'pending' || entry.ownerRefreshState === 'denied')
+      && isAnyTreeSessionStillActive(rootSessionName, entry),
+    );
+    if ((entry.kind === 'owner' && !preserveOwnerRefreshLock) || !isAnyTreeSessionStillActive(rootSessionName, entry)) {
       treeAuthorities.delete(rootSessionName);
+      if (!preserveOwnerRefreshLock) {
+        purgeOwnerGrantLineageForTree(rootSessionName);
+      }
+    } else if (preserveOwnerRefreshLock) {
+      entry.authority = null;
+      entry.tokenHash = null;
+      entry.linkGeneration = undefined;
+      if (entry.ownerRefreshState === 'pending') {
+        entry.ownerRefreshState = 'denied';
+        entry.ownerRefreshReason = 'ws_disconnected';
+      }
+      entry.generation = ++globalTreeGeneration;
+      entry.updatedAt = Date.now();
     } else {
       entry.authority = null;
       entry.tokenHash = null;
@@ -1891,7 +1914,7 @@ export interface RefreshOwnerTurnAuthorityInput {
 
 function beginOwnerAuthorityRefreshIfMatches(
   rootSessionName: string,
-  usedAuthority: string,
+  usedAuthority: string | null,
   usedHash: string,
 ): number | null {
   const entry = treeAuthorities.get(rootSessionName);
@@ -1902,6 +1925,7 @@ function beginOwnerAuthorityRefreshIfMatches(
       entry.tokenHash = null;
       entry.ownerRefreshState = 'pending';
       entry.ownerRefreshReason = null;
+      entry.ownerRefreshStaleHash = usedHash;
       entry.generation = ++globalTreeGeneration;
       entry.updatedAt = Date.now();
     } else if (
@@ -1911,14 +1935,17 @@ function beginOwnerAuthorityRefreshIfMatches(
     ) {
       entry.ownerRefreshState = 'pending';
       entry.ownerRefreshReason = null;
+      entry.ownerRefreshStaleHash = usedHash;
       entry.generation = ++globalTreeGeneration;
       entry.updatedAt = Date.now();
     }
   }
-  for (const [windowSession, window] of windows.entries()) {
-    if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
-    if (window.participants.size === 0 && window.ownerAuthority === usedAuthority) {
-      window.ownerAuthority = null;
+  if (usedAuthority) {
+    for (const [windowSession, window] of windows.entries()) {
+      if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+      if (window.participants.size === 0 && window.ownerAuthority === usedAuthority) {
+        window.ownerAuthority = null;
+      }
     }
   }
   return entry?.generation ?? null;
@@ -1927,7 +1954,7 @@ function beginOwnerAuthorityRefreshIfMatches(
 function finalizeOwnerAuthorityRefreshIfMatches(
   rootSessionName: string,
   expectedEvictedGeneration: number | null,
-  usedAuthority: string,
+  usedAuthority: string | null,
   outcomeState: 'confirmed_absent' | 'denied',
   reason?: string,
 ): void {
@@ -1943,6 +1970,7 @@ function finalizeOwnerAuthorityRefreshIfMatches(
     if (outcomeState === 'confirmed_absent') {
       delete entry.ownerRefreshState;
       delete entry.ownerRefreshReason;
+      delete entry.ownerRefreshStaleHash;
       entry.generation = ++globalTreeGeneration;
       entry.updatedAt = Date.now();
     } else {
@@ -1951,7 +1979,7 @@ function finalizeOwnerAuthorityRefreshIfMatches(
       entry.updatedAt = Date.now();
     }
   }
-  if (outcomeState === 'confirmed_absent' && (!entry || canFinalize)) {
+  if (usedAuthority && outcomeState === 'confirmed_absent' && (!entry || canFinalize)) {
     for (const [windowSession, window] of windows.entries()) {
       if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
       if (window.participants.size === 0 && window.ownerAuthority === usedAuthority) {
@@ -2014,6 +2042,13 @@ function isNonHumanBypassCandidate(resolved: ReturnType<typeof resolveSessionEff
   );
 }
 
+const TRANSIENT_OWNER_REFRESH_DENIAL_REASONS = new Set([
+  'ws_unavailable',
+  'ws_timeout',
+  'ws_disconnected',
+  'unavailable',
+]);
+
 /**
  * Invalidate a server-rejected stale owner `trg_` token and recover owner access over the
  * authenticated daemon WS (`absent_owner` / `trg_`, coalesced across concurrent callers),
@@ -2029,7 +2064,42 @@ export async function refreshOwnerTurnAuthorityForSession(
   if (!normalizedUsed) {
     return { retry: false, reason: 'no_stale_authority' };
   }
-  const usedHash = sha256Hex(normalizedUsed);
+  return runOwnerTurnAuthorityRefresh(input, sha256Hex(normalizedUsed), normalizedUsed);
+}
+
+/**
+ * Bounded Option 1 revalidation entry point for subsequent normal calls on a same-owner tree whose
+ * prior refresh settled to a transient denial (`ws_unavailable` / `ws_timeout` / `ws_disconnected` / `unavailable`).
+ * Explicit refusal states (`shared_tree_turn_unverified`, `participant_turn_forbidden`, `permission_denied`,
+ * `session_not_found`) and unknown/pending states NEVER unblock or auto-retry here.
+ */
+export async function revalidateDeniedOwnerTurnAuthorityForSession(
+  input: Omit<RefreshOwnerTurnAuthorityInput, 'usedAuthority'>,
+): Promise<RefreshOwnerTurnAuthorityResult> {
+  const rootSessionName = resolveDaemonRootSessionName(input.sessionName);
+  const entry = treeAuthorities.get(rootSessionName);
+  if (!entry || entry.kind !== 'owner') {
+    return { retry: false, reason: 'no_stale_authority' };
+  }
+  if (entry.ownerRefreshState !== 'denied') {
+    return { retry: false, reason: entry.ownerRefreshReason ?? 'refresh_pending' };
+  }
+  const denialReason = entry.ownerRefreshReason ?? 'unknown';
+  if (!TRANSIENT_OWNER_REFRESH_DENIAL_REASONS.has(denialReason)) {
+    return { retry: false, reason: denialReason };
+  }
+  const staleHash = entry.ownerRefreshStaleHash?.trim() || null;
+  if (!staleHash) {
+    return { retry: false, reason: 'unverified_owner_origin' };
+  }
+  return runOwnerTurnAuthorityRefresh(input, staleHash, null);
+}
+
+async function runOwnerTurnAuthorityRefresh(
+  input: Omit<RefreshOwnerTurnAuthorityInput, 'usedAuthority'>,
+  usedHash: string,
+  normalizedUsed: string | null,
+): Promise<RefreshOwnerTurnAuthorityResult> {
 
   const preRuntime = input.verifyRuntimeIdentity
     ? input.verifyRuntimeIdentity()
@@ -2125,6 +2195,13 @@ export async function refreshOwnerTurnAuthorityForSession(
       }
 
       if (!sharedFence.isCurrent()) {
+        finalizeOwnerAuthorityRefreshIfMatches(
+          rootSessionName,
+          evictedGeneration,
+          normalizedUsed,
+          'denied',
+          'ws_disconnected',
+        );
         return {
           wsResult: { ok: false, reason: 'ws_disconnected' },
           disconnected: true,
@@ -2169,7 +2246,7 @@ export async function refreshOwnerTurnAuthorityForSession(
         );
         for (const [windowSession, window] of windows.entries()) {
           if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
-          if (window.participants.size === 0 && (window.ownerAuthority === null || window.ownerAuthority === normalizedUsed)) {
+          if (window.participants.size === 0 && (window.ownerAuthority === null || (normalizedUsed !== null && window.ownerAuthority === normalizedUsed))) {
             window.ownerAuthority = freshAuthority;
           }
         }
@@ -2197,6 +2274,13 @@ export async function refreshOwnerTurnAuthorityForSession(
 
   const outcome = await wsPromise;
   if (outcome.disconnected || !waiterFence.isCurrent()) {
+    finalizeOwnerAuthorityRefreshIfMatches(
+      rootSessionName,
+      outcome.evictedGeneration,
+      normalizedUsed,
+      'denied',
+      'ws_disconnected',
+    );
     return { retry: false, reason: 'ws_disconnected' };
   }
 
