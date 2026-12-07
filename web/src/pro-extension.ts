@@ -381,10 +381,10 @@ let liveActivityPrefSyncedPlugin: NativeProPluginContract | null = null;
 let liveActivityPrefScopeEpoch = 0;
 let liveActivityPrefSetterQueue: Promise<void> = Promise.resolve();
 let liveActivityPrefBoolSeq = 0;
+let liveActivityPrefNativeEventSeq = 0;
 let liveActivityPrefLocaleReqSeq = 0;
 let liveActivityPrefDesired: boolean | null = null;
 let liveActivityPrefConfirmed: boolean | null = null;
-let liveActivityPrefBoolNeedsReconcile = false;
 let liveActivityPrefDesiredLocale: string | null = null;
 let liveActivityPrefConfirmedLocale: string | null = null;
 let liveActivityPrefPendingCount = 0;
@@ -395,10 +395,10 @@ function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | nul
   liveActivityPrefSyncedPlugin = plugin;
   liveActivityPrefScopeEpoch += 1;
   liveActivityPrefBoolSeq += 1;
+  liveActivityPrefNativeEventSeq += 1;
   liveActivityPrefLocaleReqSeq += 1;
   liveActivityPrefDesired = null;
   liveActivityPrefConfirmed = null;
-  liveActivityPrefBoolNeedsReconcile = false;
   liveActivityPrefDesiredLocale = null;
   liveActivityPrefConfirmedLocale = null;
   liveActivityPrefPendingCount = 0;
@@ -410,10 +410,10 @@ export function resetNativeProLiveActivitySyncForTesting(): void {
   liveActivityPrefScopeEpoch += 1;
   liveActivityPrefSetterQueue = Promise.resolve();
   liveActivityPrefBoolSeq = 0;
+  liveActivityPrefNativeEventSeq = 0;
   liveActivityPrefLocaleReqSeq = 0;
   liveActivityPrefDesired = null;
   liveActivityPrefConfirmed = null;
-  liveActivityPrefBoolNeedsReconcile = false;
   liveActivityPrefDesiredLocale = null;
   liveActivityPrefConfirmedLocale = null;
   liveActivityPrefPendingCount = 0;
@@ -434,6 +434,7 @@ function enqueueLiveActivityPreferenceWrite(
 
   const run = liveActivityPrefSetterQueue.then(async () => {
     let myBoolSeq = -1;
+    let myNativeEventSeq = -1;
     let writeLocale: string | null = null;
     try {
       ensureLiveActivityPrefPluginScope(getNativeProPlugin());
@@ -441,7 +442,7 @@ function enqueueLiveActivityPreferenceWrite(
 
       const needBool =
         liveActivityPrefDesired !== null
-        && (liveActivityPrefDesired !== liveActivityPrefConfirmed || liveActivityPrefBoolNeedsReconcile);
+        && liveActivityPrefDesired !== liveActivityPrefConfirmed;
       const needLocale =
         liveActivityPrefDesiredLocale !== null
         && liveActivityPrefDesiredLocale !== liveActivityPrefConfirmedLocale;
@@ -453,7 +454,7 @@ function enqueueLiveActivityPreferenceWrite(
 
       writeLocale = needLocale ? liveActivityPrefDesiredLocale : null;
       myBoolSeq = liveActivityPrefBoolSeq;
-      liveActivityPrefBoolNeedsReconcile = false;
+      myNativeEventSeq = liveActivityPrefNativeEventSeq;
       liveActivityPrefActiveWrite = { bool: writeBool, locale: writeLocale, boolSeq: myBoolSeq, scopeEpoch };
 
       await plugin.setLiveActivityPreferences!({
@@ -462,15 +463,19 @@ function enqueueLiveActivityPreferenceWrite(
       });
 
       if (scopeEpoch !== liveActivityPrefScopeEpoch) return;
-      if (liveActivityPrefBoolSeq === myBoolSeq) {
-        liveActivityPrefConfirmed = writeBool;
-      }
-      if (writeLocale !== null && liveActivityPrefDesiredLocale === writeLocale) {
+      // Record what was actually persisted on native (even if desired moved back to an
+      // earlier value mid-flight), so subsequent queued flushes see the true native state.
+      liveActivityPrefConfirmed = writeBool;
+      if (writeLocale !== null) {
         liveActivityPrefConfirmedLocale = writeLocale;
       }
     } catch {
-      if (scopeEpoch === liveActivityPrefScopeEpoch) {
-        if (myBoolSeq !== -1 && liveActivityPrefBoolSeq === myBoolSeq) {
+      if (scopeEpoch === liveActivityPrefScopeEpoch && liveActivityPrefPendingCount <= 1) {
+        if (
+          myBoolSeq !== -1
+          && liveActivityPrefBoolSeq === myBoolSeq
+          && liveActivityPrefNativeEventSeq === myNativeEventSeq
+        ) {
           liveActivityPrefDesired = liveActivityPrefConfirmed;
         }
         if (writeLocale !== null && liveActivityPrefDesiredLocale === writeLocale) {
@@ -497,10 +502,12 @@ export function noteNativeProLiveActivityPreferenceConfirmed(mainSessionsOnly: b
   ensureLiveActivityPrefPluginScope(plugin);
   const scopeEpoch = liveActivityPrefScopeEpoch;
   liveActivityPrefBoolSeq += 1;
+  liveActivityPrefNativeEventSeq += 1;
   liveActivityPrefDesired = mainSessionsOnly;
   liveActivityPrefConfirmed = mainSessionsOnly;
   // Reconcile only when an incompatible boolean write is actively mid-flight;
-  // any pending unpersisted locale intent stays preserved for the next flush.
+  // when that active write resolves it updates confirmed to its written bool so
+  // this queued flush restores `mainSessionsOnly` (plus any unpersisted locale).
   if (
     plugin
     && typeof plugin.setLiveActivityPreferences === 'function'
@@ -508,7 +515,6 @@ export function noteNativeProLiveActivityPreferenceConfirmed(mainSessionsOnly: b
     && liveActivityPrefActiveWrite.scopeEpoch === scopeEpoch
     && liveActivityPrefActiveWrite.bool !== mainSessionsOnly
   ) {
-    liveActivityPrefBoolNeedsReconcile = true;
     void enqueueLiveActivityPreferenceWrite(plugin, scopeEpoch);
   }
 }
@@ -546,7 +552,6 @@ export async function setNativeProLiveActivityPreferences(
 
   const boolMatches =
     liveActivityPrefDesired === mainSessionsOnly
-    && !liveActivityPrefBoolNeedsReconcile
     && (liveActivityPrefPendingCount > 0 || liveActivityPrefConfirmed === mainSessionsOnly);
   const localeMatches =
     cleanLocale === undefined

@@ -1212,4 +1212,66 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(oldSetMock).not.toHaveBeenCalled();
     expect(newSetMock).not.toHaveBeenCalled();
   });
+
+  it('reverts native state cleanly when boolean or locale returns to a prior confirmed value while an opposite write is in flight', async () => {
+    // Case 1: single-arg boolean `false` (confirmed) -> `true` (in-flight) -> `false` (queued)
+    let resolveInFlightTrue: (() => void) | undefined;
+    const setBoolMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          setLiveActivityPreferences: setBoolMock,
+        },
+      },
+    });
+
+    await setNativeProLiveActivityPreferences(false);
+    setBoolMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveInFlightTrue = r; }));
+    const inFlightTrue = setNativeProLiveActivityPreferences(true);
+    await vi.waitFor(() => expect(resolveInFlightTrue).toBeTypeOf('function'));
+    const revertFalse = setNativeProLiveActivityPreferences(false);
+    resolveInFlightTrue!();
+    await Promise.all([inFlightTrue, revertFalse]);
+
+    expect(setBoolMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: false },
+      { mainSessionsOnly: true },
+      { mainSessionsOnly: false },
+    ]);
+    // Once reverted and settled, calling false again deduplicates cleanly.
+    await setNativeProLiveActivityPreferences(false);
+    expect(setBoolMock).toHaveBeenCalledTimes(3);
+
+    // Case 2: locale `ja` (confirmed) -> `ko` (in-flight) -> `ja` (queued)
+    resetNativeProLiveActivitySyncForTesting();
+    let resolveInFlightKo: (() => void) | undefined;
+    const setLocaleMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: false })),
+          setLiveActivityPreferences: setLocaleMock,
+        },
+      },
+    });
+
+    await syncNativeProPreferredLocale('ja');
+    setLocaleMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveInFlightKo = r; }));
+    const inFlightKo = syncNativeProPreferredLocale('ko');
+    await vi.waitFor(() => expect(resolveInFlightKo).toBeTypeOf('function'));
+    const revertJa = syncNativeProPreferredLocale('ja');
+    resolveInFlightKo!();
+    await Promise.all([inFlightKo, revertJa]);
+
+    expect(setLocaleMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: false, locale: 'ja' },
+      { mainSessionsOnly: false, locale: 'ko' },
+      { mainSessionsOnly: false, locale: 'ja' },
+    ]);
+    // Once reverted and settled, calling ja again deduplicates cleanly.
+    await syncNativeProPreferredLocale('ja');
+    expect(setLocaleMock).toHaveBeenCalledTimes(3);
+  });
 });
