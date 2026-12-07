@@ -6,6 +6,7 @@ import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -119,6 +120,32 @@ function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha25
   );
 }
 
+function signAndVerifyMacosExecutable(binPath, signingIdentity) {
+  if (process.platform !== 'darwin') {
+    throw new Error('macOS code signing requires a macOS host');
+  }
+  const identity = String(signingIdentity ?? '').trim();
+  if (!identity) {
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', binPath], { stdio: 'inherit' });
+  } else {
+    if (!/^[a-f0-9]{40}$/i.test(identity)) {
+      throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
+    }
+    runCodesignWithTimestampRetry('/usr/bin/codesign', [
+      '--force',
+      '--timestamp',
+      '--options',
+      'runtime',
+      '--sign',
+      identity,
+      binPath,
+    ]);
+  }
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', binPath], {
+    stdio: 'inherit',
+  });
+}
+
 export async function buildEdgeArtifact({
   targetKey = detectHostTargetKey(),
   outDir = join(REPO_ROOT, 'dist-node-exe'),
@@ -126,6 +153,7 @@ export async function buildEdgeArtifact({
   smoke = false,
   authenticodeSignerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256,
   windowsCertThumbprint = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT,
+  macosSigningIdentity = process.env.IMCODES_MACOS_SIGNING_IDENTITY,
 } = {}) {
   const spec = EDGE_TARGETS[targetKey];
   if (!spec) {
@@ -180,6 +208,7 @@ export async function buildEdgeArtifact({
     if (!archSet.has('arm64') || !archSet.has('x86_64')) {
       throw new Error(`macOS binary must be Universal 2 (arm64 + x86_64), got: ${archsOut}`);
     }
+    signAndVerifyMacosExecutable(destPath, macosSigningIdentity);
   } else {
     const triple = spec.rustTriples[0];
     runCargoBuild(triple, encodedRustflags, buildVersion);

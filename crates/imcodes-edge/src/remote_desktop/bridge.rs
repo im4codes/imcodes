@@ -430,6 +430,17 @@ async fn finalize_taken_worker_cleanup(
         let mut state = inner.fence.lock().unwrap();
         state.pending_cleanups.remove(&gen_id);
         notify_fence_if_idle(inner, &state);
+    } else if inner.shutting_down.load(Ordering::Acquire) {
+        #[cfg(unix)]
+        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = handle.wait_fully_closed(Duration::from_millis(500)).await;
+        let mut state = inner.fence.lock().unwrap();
+        state.pending_cleanups.remove(&gen_id);
+        notify_fence_if_idle(inner, &state);
     } else {
         let inner_wait = Arc::clone(inner);
         tokio::spawn(async move {
@@ -1365,6 +1376,12 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         tokio::spawn(async move {
             EdgeRemoteDesktopBridge::shutdown(&bridge).await;
         });
+    }
+
+    fn shutdown_for_upgrade(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            EdgeRemoteDesktopBridge::shutdown(self).await;
+        })
     }
 
     fn dispatch_command(
@@ -2968,6 +2985,79 @@ mod tests {
             .unwrap();
         assert_eq!(worker_msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
         assert_eq!(worker_msg["sessionId"], "sid_ice_live");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_closes_idle_worker_synchronously() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::clone(&recorded),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Start a session and then stop it so worker stays warm/idle in worker_handle
+        let cap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_idle_up"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_up",
+                "sessionId": "sid_idle_up",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Wait until worker_handle is present and session is no longer active (upgrade fence idle)
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(bridge.try_begin_node_upgrade_commit());
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+
+        // shutdown_for_upgrade must tear down the warm/idle worker synchronously before returning
+        RemoteDesktopBridge::shutdown_for_upgrade(&bridge).await;
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
+        assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&dir);
     }

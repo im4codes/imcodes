@@ -9,9 +9,7 @@ mod service;
 mod upgrade;
 mod ws_client;
 
-use crate::config::{
-    default_credential_path, default_state_dir, EdgeConfig, DAEMON_VERSION,
-};
+use crate::config::{resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION};
 use crate::enrollment::{
     extract_enrollment_from_executable, load_credential, persist_credential_and_identity,
     redeem_enrollment_v2, validate_enrollment_payload, EnrollmentPayload,
@@ -83,14 +81,7 @@ fn handle_port_forward_cli(args: &[String]) -> i32 {
         }
     }
 
-    let resolved_state = match (state_dir, cred_path) {
-        (Some(sd), _) => sd,
-        (None, Some(cp)) => cp
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(default_state_dir),
-        (None, None) => default_state_dir(),
-    };
+    let (resolved_state, _) = resolve_default_edge_paths(state_dir, cred_path);
     let trust_path = resolved_state.join(PORT_FORWARD_TRUSTED_PEERS_BASENAME);
 
     match positionals.first().map(|s| s.as_str()) {
@@ -296,7 +287,7 @@ async fn main() {
         }
     }
 
-    let resolved_state = state_dir.unwrap_or_else(default_state_dir);
+    let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, credential_path);
     if !trust_peers.is_empty() {
         let trust_path = resolved_state.join(PORT_FORWARD_TRUSTED_PEERS_BASENAME);
         for (id, key) in &trust_peers {
@@ -306,7 +297,6 @@ async fn main() {
             }
         }
     }
-    let resolved_cred = credential_path.unwrap_or_else(|| default_credential_path(&resolved_state));
     let cfg = EdgeConfig {
         credential_path: resolved_cred,
         state_dir: resolved_state,

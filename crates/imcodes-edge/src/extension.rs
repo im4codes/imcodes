@@ -1,3 +1,4 @@
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 
@@ -68,6 +69,11 @@ pub trait RemoteDesktopBridge: Send + Sync {
     }
 
     fn shutdown(&self) {}
+
+    fn shutdown_for_upgrade(&self) -> BoxFuture<'_, ()> {
+        self.shutdown();
+        Box::pin(async {})
+    }
 }
 
 /// Default headless implementation of `RemoteDesktopBridge`.

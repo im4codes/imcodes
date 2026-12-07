@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DAEMON_VERSION: &str = env!("IMCODES_EDGE_VERSION");
 pub const ABI_PROFILE_EDGE: &str = "edge";
@@ -78,8 +78,81 @@ pub fn default_state_dir() -> PathBuf {
     }
 }
 
-pub fn default_credential_path(state_dir: &std::path::Path) -> PathBuf {
+pub fn legacy_ts_state_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(program_data) = std::env::var("ProgramData") {
+            if !program_data.trim().is_empty() {
+                return PathBuf::from(program_data).join("imcodes-node");
+            }
+        }
+        return PathBuf::from(r"C:\ProgramData\imcodes-node");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/imcodes-node")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        PathBuf::from("/var/lib/imcodes-node")
+    }
+}
+
+pub fn default_credential_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CONTROLLED_NODE_CREDENTIAL_FILE)
+}
+
+/// Resolves `(state_dir, credential_path)` honoring:
+/// 1. Explicit `--state-dir` / `--credential` CLI flags (with `state_dir` derived
+///    from `credential_path.parent()` when only `--credential` is given).
+/// 2. Existing Rust `default_state_dir()/credential.json` when both flags are omitted.
+/// 3. Legacy TS state dir (`legacy_ts_state_dir()/credential.json`) when both flags are
+///    omitted and Rust default `credential.json` does not exist.
+/// 4. Rust `default_state_dir()` otherwise.
+pub fn resolve_default_edge_paths_with(
+    explicit_state: Option<PathBuf>,
+    explicit_cred: Option<PathBuf>,
+    rust_default_state: &Path,
+    legacy_ts_state: &Path,
+) -> (PathBuf, PathBuf) {
+    match (explicit_state, explicit_cred) {
+        (Some(state), Some(cred)) => (state, cred),
+        (Some(state), None) => {
+            let cred = default_credential_path(&state);
+            (state, cred)
+        }
+        (None, Some(cred)) => {
+            let state = cred
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| rust_default_state.to_path_buf());
+            (state, cred)
+        }
+        (None, None) => {
+            let rust_cred = default_credential_path(rust_default_state);
+            if rust_cred.is_file() {
+                return (rust_default_state.to_path_buf(), rust_cred);
+            }
+            let legacy_cred = default_credential_path(legacy_ts_state);
+            if legacy_cred.is_file() {
+                return (legacy_ts_state.to_path_buf(), legacy_cred);
+            }
+            (rust_default_state.to_path_buf(), rust_cred)
+        }
+    }
+}
+
+pub fn resolve_default_edge_paths(
+    explicit_state: Option<PathBuf>,
+    explicit_cred: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
+    resolve_default_edge_paths_with(
+        explicit_state,
+        explicit_cred,
+        &default_state_dir(),
+        &legacy_ts_state_dir(),
+    )
 }
 
 #[cfg(unix)]
@@ -160,4 +233,69 @@ pub fn now_epoch_ms() -> u64 {
 
 pub fn current_pid() -> u32 {
     std::process::id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn resolve_default_edge_paths_honors_explicit_flags_rust_default_and_legacy_ts_fallback() {
+        let base = std::env::temp_dir().join(format!("edge_cfg_paths_{}", Uuid::new_v4()));
+        let rust_def = base.join("rust-default");
+        let legacy_ts = base.join("legacy-ts");
+        let custom_dir = base.join("custom-dir");
+        fs::create_dir_all(&rust_def).unwrap();
+        fs::create_dir_all(&legacy_ts).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+
+        // 1. Neither credential exists -> falls back to rust_default
+        assert_eq!(
+            resolve_default_edge_paths_with(None, None, &rust_def, &legacy_ts),
+            (rust_def.clone(), rust_def.join("credential.json"))
+        );
+
+        // 2. Legacy TS credential exists while Rust default absent -> picks legacy TS dir
+        fs::write(legacy_ts.join("credential.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_default_edge_paths_with(None, None, &rust_def, &legacy_ts),
+            (legacy_ts.clone(), legacy_ts.join("credential.json"))
+        );
+
+        // 3. Explicit --credential derives state_dir from parent even when legacy exists
+        let custom_cred = custom_dir.join("my-cred.json");
+        assert_eq!(
+            resolve_default_edge_paths_with(None, Some(custom_cred.clone()), &rust_def, &legacy_ts),
+            (custom_dir.clone(), custom_cred.clone())
+        );
+
+        // 4. Explicit --state-dir uses <dir>/credential.json even when legacy exists
+        assert_eq!(
+            resolve_default_edge_paths_with(Some(custom_dir.clone()), None, &rust_def, &legacy_ts),
+            (custom_dir.clone(), custom_dir.join("credential.json"))
+        );
+
+        // 5. Both explicit flags kept verbatim
+        let custom_state2 = base.join("other-state");
+        assert_eq!(
+            resolve_default_edge_paths_with(
+                Some(custom_state2.clone()),
+                Some(custom_cred.clone()),
+                &rust_def,
+                &legacy_ts,
+            ),
+            (custom_state2, custom_cred)
+        );
+
+        // 6. Existing Rust default credential takes precedence over legacy TS credential
+        fs::write(rust_def.join("credential.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_default_edge_paths_with(None, None, &rust_def, &legacy_ts),
+            (rust_def.clone(), rust_def.join("credential.json"))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
