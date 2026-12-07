@@ -832,13 +832,52 @@ describe('WsBridge', () => {
         });
 
         it.each([
+          CONTROLLED_NODE_ABI_MODERN,
+          CONTROLLED_NODE_ABI_GLIBC217,
+          null,
+        ])('promotes %j DB abi_profile to edge when node authenticates as edge', async (stored) => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', stored);
+          const executeSpy = vi.spyOn(mockDb, 'execute');
+          bridge.handleDaemonConnection(
+            ws as never,
+            mockDb,
+            {} as never,
+          );
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(false);
+          expect(bridge.isDaemonConnected()).toBe(true);
+          expect(executeSpy).toHaveBeenCalledWith(
+            'UPDATE servers SET abi_profile = $2 WHERE id = $1',
+            [serverId, CONTROLLED_NODE_ABI_EDGE],
+          );
+          ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
+          await flushAsync();
+          const acks = ws.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+          expect(acks[acks.length - 1]).toMatchObject({
+            type: 'heartbeat_ack',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            nodeId: '9909368908',
+            serverId,
+          });
+        });
+
+        it.each([
           { stored: CONTROLLED_NODE_ABI_EDGE, advertised: undefined },
           { stored: CONTROLLED_NODE_ABI_EDGE, advertised: CONTROLLED_NODE_ABI_MODERN },
           { stored: CONTROLLED_NODE_ABI_EDGE, advertised: CONTROLLED_NODE_ABI_GLIBC217 },
           { stored: CONTROLLED_NODE_ABI_EDGE, advertised: 'unknown' },
-          { stored: CONTROLLED_NODE_ABI_MODERN, advertised: CONTROLLED_NODE_ABI_EDGE },
-          { stored: CONTROLLED_NODE_ABI_GLIBC217, advertised: CONTROLLED_NODE_ABI_EDGE },
-        ])('rejects mismatched ABI profile %j with 4002 abi_profile_mismatch', async ({ stored, advertised }) => {
+          { stored: CONTROLLED_NODE_ABI_MODERN, advertised: CONTROLLED_NODE_ABI_GLIBC217 },
+          { stored: CONTROLLED_NODE_ABI_GLIBC217, advertised: CONTROLLED_NODE_ABI_MODERN },
+        ])('rejects downgraded or incompatible ABI profile %j with 4002 abi_profile_mismatch', async ({ stored, advertised }) => {
           const bridge = WsBridge.get(serverId);
           const ws = new MockWs();
           bridge.handleDaemonConnection(

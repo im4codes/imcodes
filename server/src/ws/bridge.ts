@@ -25,6 +25,8 @@ import {
 import { withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { machineGroupInvalidationReady, machineGroupInvalidationRevision } from '../services/machine-group-invalidation.js';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_PROFILE_FIELD, normalizeControlledNodeAbiProfile, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
@@ -6686,14 +6688,30 @@ export class WsBridge {
         }
 
         if (server.node_role === NODE_ROLE.CONTROLLED) {
-          const storedProfile = normalizeControlledNodeAbiProfile(server.abi_profile);
+          const rawStoredProfile = server.abi_profile;
+          const storedProfile = rawStoredProfile === null || rawStoredProfile === undefined
+            ? CONTROLLED_NODE_ABI_MODERN
+            : normalizeControlledNodeAbiProfile(rawStoredProfile);
           const advertisedProfile = normalizeControlledNodeAbiProfile(msg[CONTROLLED_NODE_ABI_PROFILE_FIELD]);
-          if (!storedProfile || advertisedProfile !== storedProfile) {
+          if (!storedProfile || !advertisedProfile) {
             ws.close(4002, 'abi_profile_mismatch');
             finishLocalAuth();
             return;
           }
-          this.daemonControlledAbiProfile = storedProfile;
+          // Seamless TS -> Rust bridge: a controlled node previously recorded as
+          // modern, linux-glibc217, or legacy null promotes to edge on auth.
+          // Downgrades (edge -> modern/linux-glibc217/omitted) remain rejected.
+          if (advertisedProfile === CONTROLLED_NODE_ABI_EDGE && storedProfile !== CONTROLLED_NODE_ABI_EDGE) {
+            await db.execute('UPDATE servers SET abi_profile = $2 WHERE id = $1', [this.serverId, CONTROLLED_NODE_ABI_EDGE]);
+            server.abi_profile = CONTROLLED_NODE_ABI_EDGE;
+            this.daemonControlledAbiProfile = CONTROLLED_NODE_ABI_EDGE;
+          } else if (advertisedProfile !== storedProfile) {
+            ws.close(4002, 'abi_profile_mismatch');
+            finishLocalAuth();
+            return;
+          } else {
+            this.daemonControlledAbiProfile = storedProfile;
+          }
         } else {
           this.daemonControlledAbiProfile = CONTROLLED_NODE_ABI_MODERN;
         }

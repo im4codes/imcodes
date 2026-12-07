@@ -1,4 +1,5 @@
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_PROFILE_FIELD, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, normalizeControlledNodeAbiProfile,
   isControlledNodeAbiTarget, enrollmentAbiDigest, type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
@@ -76,6 +77,7 @@ import {
   CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
   CONTROLLED_NODE_TICKET_DELIVERY,
   CONTROLLED_NODE_TICKET_DELIVERY_VALUES,
+  controlledNodeArtifactFilename,
   controlledNodeComputerUseHelperFilename,
   controlledNodeTicketTtlMs,
   controlledNodeTicketMaxConsumes,
@@ -133,6 +135,7 @@ import {
   openDaemonRuntimeArtifact,
   openDesktopReleaseManifestArtifact,
   openRemoteDesktopWorkerArtifact,
+  resolveControlledNodeArtifactBridge,
   verifyDesktopReleaseManifestForNodeArtifact,
   type ArtifactCatalog,
   type ArtifactDescriptor,
@@ -372,7 +375,9 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const { os, arch, hostServerId, teamId } = parsed.data;
   const targetTeamId = teamId;
-  const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
+  const abiProfile = parsed.data.abiProfile === undefined
+    ? CONTROLLED_NODE_ABI_EDGE
+    : normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
   const delivery = parsed.data.delivery && isControlledNodeTicketDelivery(parsed.data.delivery)
     ? parsed.data.delivery
     : CONTROLLED_NODE_TICKET_DELIVERY.BROWSER;
@@ -414,7 +419,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     // Always record the selected ABI digest on stable remote links so conflict
     // reuse works in any artifact release order without overwriting primary abi_profile.
     abiVariants[abiProfile] = requestedDescriptor.sha256;
-    if (abiProfile !== CONTROLLED_NODE_ABI_MODERN && !(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
+    if (abiProfile === CONTROLLED_NODE_ABI_GLIBC217 && !(os === CONTROLLED_NODE_OS_LINUX && arch === 'arm64')) {
       const modernCandidate = await artifactCatalog.ensureVerified(dir, os, arch, CONTROLLED_NODE_ABI_MODERN);
       if (modernCandidate.ok) {
         ticketProfile = CONTROLLED_NODE_ABI_MODERN;
@@ -734,7 +739,9 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
     if (os !== undefined && !isControlledNodeOs(os)) return c.json({ error: 'invalid_body' }, 400);
     if (arch !== undefined && !isControlledNodeArtifactArch(arch)) return c.json({ error: 'invalid_body' }, 400);
     if (os !== undefined && arch !== undefined) {
-      const normalizedAbi = normalizeControlledNodeAbiProfile(abiProfile);
+      const normalizedAbi = abiProfile === undefined
+        ? CONTROLLED_NODE_ABI_EDGE
+        : normalizeControlledNodeAbiProfile(abiProfile);
       if (!isCanonicalControlledNodePair(os, arch, normalizedAbi)) {
         return c.json({ error: 'invalid_body' }, 400);
       }
@@ -767,10 +774,13 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
   const parsed = TICKET_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const { os, arch, hostServerId, teamId } = parsed.data;
+  const deleteAbiProfile = parsed.data.abiProfile === undefined
+    ? CONTROLLED_NODE_ABI_EDGE
+    : normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
   if (parsed.data.delivery !== CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     || !isControlledNodeOs(os)
     || !isControlledNodeArtifactArch(arch)
-    || !isCanonicalControlledNodePair(os, arch, normalizeControlledNodeAbiProfile(parsed.data.abiProfile))) {
+    || !isCanonicalControlledNodePair(os, arch, deleteAbiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
 
@@ -2051,8 +2061,9 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     && requestedMacosComponentArch === null) {
     return c.json({ error: 'invalid_query' }, 400);
   }
+  if ((c.req.queries(CONTROLLED_NODE_ABI_PROFILE_FIELD) ?? []).length > 1) return c.json({ error: 'invalid_query' }, 400);
   const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
-  if ((c.req.queries(CONTROLLED_NODE_ABI_PROFILE_FIELD) ?? []).length > 1 || !abiProfile) return c.json({ error: 'invalid_query' }, 400);
+  if (!abiProfile) return c.json({ error: 'invalid_query' }, 400);
   const releaseTarget =
     isDaemonRuntimeArtifactAsset(asset) || isDesktopReleaseManifestAsset(asset)
       ? controlledNodeDaemonRuntimeTarget(os, arch)
@@ -2539,9 +2550,24 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       : buildBareArtifactStream(openedWorker.handle!, openedWorker.sizeBytes, openedWorker.close);
     return c.body(stream as unknown as ReadableStream, 200);
   }
-  const v = await artifactCatalog.ensureVerified(dir, artifactTarget.os, artifactTarget.arch, abiProfile);
-  if (!v.ok) return c.json({ error: 'executable_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
-  if (artifactTarget.os === CONTROLLED_NODE_OS_WIN && artifactTarget.arch === 'x64' && abiProfile === CONTROLLED_NODE_ABI_MODERN) {
+  const bridge = await resolveControlledNodeArtifactBridge({
+    dir,
+    os: artifactTarget.os,
+    arch: artifactTarget.arch,
+    requestedAbiProfile: abiProfile,
+    artifactCatalog,
+  });
+  if (!bridge.ok) return c.json({ error: 'executable_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
+  const v = { ok: true as const, descriptor: bridge.descriptor };
+  const servedPair = bridge.servedPair;
+  const servedAbiProfile = bridge.servedAbiProfile;
+  const responseFilename = bridge.bridgedToEdge
+    ? controlledNodeArtifactFilename(artifactTarget.os, artifactTarget.arch, abiProfile)
+    : v.descriptor.filename;
+  if (!bridge.bridgedToEdge
+    && artifactTarget.os === CONTROLLED_NODE_OS_WIN
+    && artifactTarget.arch === 'x64'
+    && abiProfile === CONTROLLED_NODE_ABI_MODERN) {
     // Old deployed upgraders download the main executable first and used to
     // treat a missing worker as optional. Refuse to publish the executable
     // until the complete same-version Windows release unit is available, so
@@ -2561,10 +2587,10 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     }
   }
   await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
-  const isUniversalMacNode = artifactTarget.os === CONTROLLED_NODE_OS_MAC
-    && artifactTarget.arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL;
+  const isUniversalMacNode = servedPair.os === CONTROLLED_NODE_OS_MAC
+    && servedPair.arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL;
   let nodeReleaseManifestSha256: string | undefined;
-  if (abiProfile === CONTROLLED_NODE_ABI_MODERN) {
+  if (!bridge.bridgedToEdge && abiProfile === CONTROLLED_NODE_ABI_MODERN) {
     const runtimeArch = isUniversalMacNode
       ? resolveControlledNodeRuntimeArch(
           c.req.header(CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH),
@@ -2590,7 +2616,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
   }
   const opened = isHead ? null : await artifactCatalog.openPinned(dir, v.descriptor);
   if (!isHead && !opened) {
-    artifactCatalog.invalidate(dir, artifactTarget.os, artifactTarget.arch, abiProfile);
+    artifactCatalog.invalidate(dir, servedPair.os, servedPair.arch, servedAbiProfile);
     return c.json({ error: 'artifact_digest_mismatch' }, 503);
   }
   const nodeRedirect = await maybeExternalArtifactRedirect(
@@ -2600,16 +2626,16 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     opened ? opened.close : async () => {},
     {
       asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
-      os: artifactTarget.os,
-      arch: artifactTarget.arch,
-      abiProfile,
+      os: servedPair.os,
+      arch: servedPair.arch,
+      abiProfile: servedAbiProfile,
       sha256: v.descriptor.sha256,
       sizeBytes: v.descriptor.sizeBytes,
       version: v.descriptor.version,
       authenticodeSignerSha256: v.descriptor.authenticodeSignerSha256,
     },
     {
-      filename: v.descriptor.filename,
+      filename: responseFilename,
       sha256: v.descriptor.sha256,
       sizeBytes: v.descriptor.sizeBytes,
       version: v.descriptor.version,
@@ -2623,7 +2649,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
 
   c.header('Content-Length', String(v.descriptor.sizeBytes));
   c.header('Content-Type', 'application/octet-stream');
-  c.header('Content-Disposition', `attachment; filename="${v.descriptor.filename}"`);
+  c.header('Content-Disposition', `attachment; filename="${responseFilename}"`);
   c.header('Cache-Control', 'private, no-store');
   if (isUniversalMacNode) {
     c.header('Vary', CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH);
@@ -2633,7 +2659,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
   c.header('Accept-Ranges', 'none');
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256, v.descriptor.sha256);
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES, String(v.descriptor.sizeBytes));
-  c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME, v.descriptor.filename);
+  c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME, responseFilename);
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION, v.descriptor.version);
   c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE, abiProfile);
   if (nodeReleaseManifestSha256) {

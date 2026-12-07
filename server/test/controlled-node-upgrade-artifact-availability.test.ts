@@ -781,9 +781,24 @@ describe('controlled-node upgrade artifact availability', () => {
       os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, artifactDir: dir, artifactCatalog: catalog,
     })).toEqual({ configured: true, available: true });
 
+    // Legacy modern and glibc217 controlled nodes seamlessly bridge to published edge binaries
+    // without requiring TS Windows worker or desktop-release-manifest lockstep.
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_MAC, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: true });
+
     // linux:arm64 stays rejected for modern and glibc217.
     expect(await checkControlledNodeUpgradeArtifactAvailability({
       os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_MODERN, artifactDir: dir, artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
+    expect(await checkControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_LINUX, arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, artifactDir: dir, artifactCatalog: catalog,
     })).toEqual({ configured: true, available: false, reason: 'executable_not_built' });
   });
 });

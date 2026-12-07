@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PC_APP_LOCAL_NODE_CHANNELS,
   createPcAppLocalNodeController,
+  defaultPublicIdentityCandidatePaths,
+  resolvePcAppLocalNodeArtifactTarget,
   type PcAppLocalNodeControllerDeps,
 } from '../src/local-node-ipc.js';
 import { createPcAppShell } from '../src/shell.js';
@@ -124,6 +126,7 @@ describe('PC App local controlled-node IPC', () => {
           version: 2,
           os: 'linux',
           arch: 'x64',
+          abiProfile: 'edge',
           delivery: 'install_command',
           hostServerId: 'srv-local-host',
         });
@@ -524,5 +527,27 @@ describe('PC App local controlled-node IPC', () => {
         void probeStarted;
       }
     }
+  });
+
+  it('supports linux arm64 artifact targets and checks Rust edge identity paths before legacy TS paths', () => {
+    expect(resolvePcAppLocalNodeArtifactTarget('linux', 'arm64')).toEqual({ os: 'linux', arch: 'arm64' });
+    expect(resolvePcAppLocalNodeArtifactTarget('linux', 'x64')).toEqual({ os: 'linux', arch: 'x64' });
+    expect(resolvePcAppLocalNodeArtifactTarget('darwin', 'arm64')).toEqual({ os: 'mac', arch: 'universal' });
+    expect(resolvePcAppLocalNodeArtifactTarget('win32', 'x64')).toEqual({ os: 'win', arch: 'x64' });
+
+    expect(defaultPublicIdentityCandidatePaths('linux')).toEqual([
+      '/etc/imcodes/node/public-identity.json',
+      '/var/lib/imcodes-node/public-identity.json',
+    ]);
+    expect(defaultPublicIdentityCandidatePaths('darwin')).toEqual([
+      '/etc/imcodes/node/public-identity.json',
+      '/Library/Application Support/imcodes/public-identity.json',
+      '/Library/Application Support/imcodes-node/public-identity.json',
+    ]);
+    expect(defaultPublicIdentityCandidatePaths('win32', { ProgramData: 'D:\\ProgramData' })).toEqual([
+      'D:\\ProgramData\\IM.codes\\node\\public-identity.json',
+      'D:\\ProgramData\\imcodes\\public-identity.json',
+      'D:\\ProgramData\\imcodes-node\\public-identity.json',
+    ]);
   });
 });

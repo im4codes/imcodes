@@ -7694,54 +7694,6 @@ html.native-ios-mac .chat-dl-btn {
   grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
   gap: 10px;
 }
-.controlled-nodes-download-tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 4px;
-  margin-bottom: 12px;
-  max-width: 100%;
-  border: 1px solid rgba(125, 211, 252, 0.16);
-  border-radius: 10px;
-  background: rgba(8, 15, 28, 0.66);
-}
-.controlled-nodes-download-tab {
-  flex: 0 1 auto;
-  min-height: 32px;
-  padding: 6px 12px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: #94a3b8;
-  font: 600 12px/1.3 var(--imcodes-app-font-family);
-  cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
-}
-.controlled-nodes-download-tab:hover { color: #e0f2fe; background: rgba(14, 116, 144, 0.12); }
-.controlled-nodes-download-tab.is-active {
-  border-color: rgba(34, 211, 238, 0.34);
-  background: rgba(8, 145, 178, 0.2);
-  color: #cffafe;
-  box-shadow: inset 0 0 14px rgba(34, 211, 238, 0.06);
-}
-.controlled-nodes-download-tab.is-experimental.is-active {
-  border-color: rgba(251, 191, 36, 0.42);
-  background: rgba(180, 83, 9, 0.2);
-  color: #fef3c7;
-  box-shadow: inset 0 0 14px rgba(251, 191, 36, 0.08);
-}
-.controlled-nodes-download-tab:focus-visible { outline: 2px solid var(--chrome-accent); outline-offset: 2px; }
-.controlled-nodes-experimental-note {
-  margin: 0 0 12px;
-  padding: 9px 12px;
-  border: 1px solid rgba(251, 191, 36, 0.26);
-  border-radius: 9px;
-  background: rgba(180, 83, 9, 0.12);
-  color: #fde68a;
-  font-size: 12px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
 .controlled-nodes-auto-group {
   display: flex;
   flex-wrap: wrap;
@@ -8503,20 +8455,6 @@ html.native-ios-mac .chat-dl-btn {
   .controlled-nodes-exec-toggle { flex: 0 0 auto; justify-content: center; }
   .controlled-nodes-revoke { flex: 0 0 auto; }
   .controlled-nodes-downloads { grid-template-columns: minmax(0, 1fr); }
-  .controlled-nodes-download-tabs {
-    display: flex;
-    width: 100%;
-    gap: 4px;
-    padding: 3px;
-    margin-bottom: 10px;
-  }
-  .controlled-nodes-download-tab {
-    flex: 1 1 0;
-    min-height: 30px;
-    padding: 5px 8px;
-    font-size: 11.5px;
-    white-space: nowrap;
-  }
   .controlled-nodes-download-item { min-height: 134px; }
   .controlled-nodes-usage { grid-template-columns: minmax(0, 1fr); }
   /* No column template here. This line used to set 58px + 1fr, a leftover of

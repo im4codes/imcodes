@@ -17,20 +17,24 @@ vi.mock('../src/api.js', () => ({
   createControlledNodeInstallCommand: vi.fn(),
 }));
 
-const { setMachineExecEnabledMock, installMachineRemoteDesktopWorkerMock } = vi.hoisted(() => ({
+const { setMachineExecEnabledMock, installMachineRemoteDesktopWorkerMock, listAvailableExecutablesMock } = vi.hoisted(() => ({
   setMachineExecEnabledMock: vi.fn(async () => undefined),
   installMachineRemoteDesktopWorkerMock: vi.fn(async () => undefined),
+  listAvailableExecutablesMock: vi.fn(async () => ({ available: [], artifacts: [] })),
 }));
 
-vi.mock('../src/api/machines.js', () => ({
-  artifactSelectionKey: (t: { os: string; arch: string }) => `${t.os}:${t.arch}`,
-  buildControlledNodeDownloadTargets: () => [],
-  installMachineRemoteDesktopWorker: installMachineRemoteDesktopWorkerMock,
-  listAvailableExecutables: vi.fn(async () => ({ items: [] })),
-  requestMachineRemoteDesktopPermissions: vi.fn(async () => undefined),
-  setMachineExecEnabled: setMachineExecEnabledMock,
-  setMachineHostServer: vi.fn(async () => undefined),
-}));
+vi.mock('../src/api/machines.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/api/machines.js')>();
+  return {
+    artifactSelectionKey: actual.artifactSelectionKey,
+    buildControlledNodeDownloadTargets: actual.buildControlledNodeDownloadTargets,
+    installMachineRemoteDesktopWorker: installMachineRemoteDesktopWorkerMock,
+    listAvailableExecutables: listAvailableExecutablesMock,
+    requestMachineRemoteDesktopPermissions: vi.fn(async () => undefined),
+    setMachineExecEnabled: setMachineExecEnabledMock,
+    setMachineHostServer: vi.fn(async () => undefined),
+  };
+});
 
 import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import {
@@ -501,5 +505,69 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('prefers Rust edge download targets across all platforms and falls back to modern when edge is absent', async () => {
+    const validSha = 'a'.repeat(64);
+    listAvailableExecutablesMock.mockResolvedValueOnce({
+      available: ['win', 'mac', 'linux'],
+      artifacts: [
+        { os: 'win', arch: 'x64', filename: 'imcodes-node.exe', sizeBytes: 12, sha256: validSha },
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 10, sha256: validSha },
+        { os: 'linux', arch: 'x64', abiProfile: 'linux-glibc217', filename: 'imcodes-node-linux-glibc217', sizeBytes: 10, sha256: validSha },
+        { os: 'win', arch: 'x64', abiProfile: 'edge', filename: 'imcodes-edge.exe', sizeBytes: 5, sha256: validSha },
+        { os: 'mac', arch: 'universal', abiProfile: 'edge', filename: 'imcodes-edge-macos', sizeBytes: 4, sha256: validSha },
+        { os: 'linux', arch: 'x64', abiProfile: 'edge', filename: 'imcodes-edge-linux', sizeBytes: 4, sha256: validSha },
+        { os: 'linux', arch: 'arm64', abiProfile: 'edge', filename: 'imcodes-edge-linux-arm64', sizeBytes: 4, sha256: validSha },
+      ],
+    });
+    const firstView = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(4);
+    });
+    const { createControlledNodeInstallCommand } = await import('../src/api.js');
+    fireEvent.click(document.body.querySelectorAll('.daemon-rd-setup-target button')[3]!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'arm64', abiProfile: 'edge' },
+        'srv-1',
+      );
+    });
+    firstView.unmount();
+
+    listAvailableExecutablesMock.mockResolvedValueOnce({
+      available: ['win'],
+      artifacts: [
+        { os: 'win', arch: 'x64', filename: 'imcodes-node.exe', sizeBytes: 12, sha256: validSha },
+      ],
+    });
+    const secondView = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(1);
+    });
+    fireEvent.click(document.body.querySelector('.daemon-rd-setup-target button')!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
+        { os: 'win', arch: 'x64' },
+        'srv-1',
+      );
+    });
+    secondView.unmount();
   });
 });

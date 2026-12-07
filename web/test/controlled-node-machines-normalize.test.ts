@@ -314,7 +314,8 @@ describe('controlled-node ticket normalization', () => {
       ticketId: 'id',
       os: 'win',
       arch: 'x64',
-      filename: 'a.exe',
+      abiProfile: 'edge',
+      filename: 'imcodes-edge.exe',
       sizeBytes: 1,
       sha256: VALID_SHA256,
       expiresAt: Date.now() + 60_000,
@@ -324,6 +325,42 @@ describe('controlled-node ticket normalization', () => {
     expect(ticket.version).toBe(2);
     expect(ticket.ticketId).toBe('id');
     expect(ticket.ownerUserId).toBe('user-rock');
+    expect(ticket.abiProfile).toBe('edge');
+  });
+
+  it('defaults omitted selection abiProfile to edge including linux arm64 and supports explicit modern', async () => {
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-arm',
+      ticketId: 'id-arm',
+      os: 'linux',
+      arch: 'arm64',
+      abiProfile: 'edge',
+      filename: 'imcodes-edge-linux-arm64',
+      sizeBytes: 1,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    const armTicket = await mintControlledNodeExecutableTicket({ os: 'linux', arch: 'arm64' }, TEST_DESK_ID);
+    expect(armTicket.abiProfile).toBe('edge');
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-mod',
+      ticketId: 'id-mod',
+      os: 'win',
+      arch: 'x64',
+      filename: 'imcodes-node.exe',
+      sizeBytes: 1,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+    });
+    const modernTicket = await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64', abiProfile: 'modern' }, TEST_DESK_ID);
+    expect(modernTicket.abiProfile).toBeUndefined();
+    const lastCallBody = JSON.parse(String((apiFetch.mock.calls.at(-1)?.[1] as { body: string }).body));
+    expect(lastCallBody.abiProfile).toBe('modern');
   });
 
   it('rejects a ticket bound to a different owner than the rendered account', async () => {

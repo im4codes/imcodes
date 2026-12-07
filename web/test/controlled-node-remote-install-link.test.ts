@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.fn();
@@ -35,7 +35,8 @@ function ticketResponse(extra: Record<string, unknown> = {}) {
     ticketId: 'ticket-1',
     os: 'win',
     arch: 'x64',
-    filename: 'imcodes-node.exe',
+    abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    filename: 'imcodes-edge.exe',
     sizeBytes: 81_471_184,
     sha256: VALID_SHA256,
     expiresAt: NOW + CONTROLLED_NODE_TICKET_TTL_MS[CONTROLLED_NODE_TICKET_DELIVERY.BROWSER],
@@ -70,7 +71,7 @@ describe('controlled-node remote install link', () => {
     expect(sentBody().delivery).toBe(CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK);
     expect(link.ticketId).toBe('ticket-1');
     expect(link.expiresAt).toBeNull();
-    expect(link.url).toBe(buildControlledNodeBootstrapUrl('raw-ticket-value'));
+    expect(link.url).toBe(buildControlledNodeBootstrapUrl('raw-ticket-value', CONTROLLED_NODE_ABI_EDGE));
   });
 
   it('carries the secret in the fragment, never in the request line', async () => {
@@ -227,5 +228,22 @@ describe('ABI-scoped browser tickets', () => {
     apiFetch.mockResolvedValueOnce({ revoked: true });
     expect(await revokeControlledNodeRemoteInstallLink(edgeSelection)).toBe(true);
     expect(sentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+  });
+
+  it('defaults omitted abiProfile requests to edge and forwards explicit modern abiProfile', async () => {
+    apiFetch.mockResolvedValueOnce(ticketResponse());
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' }, TEST_DESK_ID);
+    expect(lastSentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
+
+    apiFetch.mockResolvedValueOnce(ticketResponse({
+      abiProfile: undefined,
+      filename: 'imcodes-node.exe',
+    }));
+    const modernTicket = await mintControlledNodeExecutableTicket(
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
+      TEST_DESK_ID,
+    );
+    expect(lastSentBody()[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_MODERN);
+    expect(modernTicket.abiProfile).toBeUndefined();
   });
 });

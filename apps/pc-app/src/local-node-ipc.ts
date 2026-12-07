@@ -17,6 +17,8 @@ const CONTROLLED_NODE_ID_RE = /^[1-9][0-9]{9}$/;
 const INSTALL_CODE_RE = /^[0-9A-HJKMNPQRSTVWXYZ]{12}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const EXPECTED_USER_ID_HEADER = 'X-IMCodes-Expected-User-Id';
+/** Matches shared/controlled-node-abi.ts CONTROLLED_NODE_ABI_EDGE without breaking pc-app's rootDir. */
+const CONTROLLED_NODE_ABI_EDGE = 'edge';
 const PUBLIC_IDENTITY_FILE = 'public-identity.json';
 const MAX_PUBLIC_IDENTITY_BYTES = 4096;
 const MAX_SCRIPT_BYTES = 256 * 1024;
@@ -60,7 +62,7 @@ export interface LocalNodePublicIdentity {
 
 export interface PcAppLocalNodeArtifactTarget {
   os: 'mac' | 'win' | 'linux';
-  arch: 'universal' | 'x64';
+  arch: 'universal' | 'x64' | 'arm64';
 }
 
 export type PcAppLocalNodeCommandRunner = (
@@ -128,6 +130,9 @@ export function resolvePcAppLocalNodeArtifactTarget(
   if (platform === 'linux' && arch === 'x64') {
     return { os: 'linux', arch: 'x64' };
   }
+  if (platform === 'linux' && arch === 'arm64') {
+    return { os: 'linux', arch: 'arm64' };
+  }
   return null;
 }
 
@@ -137,6 +142,7 @@ export function defaultPublicIdentityCandidatePaths(
 ): string[] {
   if (platform === 'darwin') {
     return [
+      `/etc/imcodes/node/${PUBLIC_IDENTITY_FILE}`,
       `/Library/Application Support/imcodes/${PUBLIC_IDENTITY_FILE}`,
       `/Library/Application Support/imcodes-node/${PUBLIC_IDENTITY_FILE}`,
     ];
@@ -144,11 +150,15 @@ export function defaultPublicIdentityCandidatePaths(
   if (platform === 'win32') {
     const programData = env.ProgramData && env.ProgramData.trim() ? env.ProgramData.trim() : 'C:\\ProgramData';
     return [
+      `${programData}\\IM.codes\\node\\${PUBLIC_IDENTITY_FILE}`,
       `${programData}\\imcodes\\${PUBLIC_IDENTITY_FILE}`,
       `${programData}\\imcodes-node\\${PUBLIC_IDENTITY_FILE}`,
     ];
   }
-  return [`/var/lib/imcodes-node/${PUBLIC_IDENTITY_FILE}`];
+  return [
+    `/etc/imcodes/node/${PUBLIC_IDENTITY_FILE}`,
+    `/var/lib/imcodes-node/${PUBLIC_IDENTITY_FILE}`,
+  ];
 }
 
 export function readLocalNodePublicIdentity(candidatePaths: readonly string[]): LocalNodePublicIdentity | null {
@@ -419,6 +429,7 @@ export function createPcAppLocalNodeController(
               version: 2,
               os: target.os,
               arch: target.arch,
+              abiProfile: CONTROLLED_NODE_ABI_EDGE,
               delivery: 'install_command',
               ...(hostServerId ? { hostServerId } : {}),
             }),

@@ -40,7 +40,7 @@ import {
   MACHINE_HOST_LINK_ROUTE,
   MACHINE_IDENTITY_UNAVAILABLE,
 } from '@shared/machine-reference.js';
-import { CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD, normalizeControlledNodeAbiProfile, type ControlledNodeAbiProfile } from '@shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD, normalizeControlledNodeAbiProfile, type ControlledNodeAbiProfile } from '@shared/controlled-node-abi.js';
 import { isControlledNodeId } from '@shared/controlled-node-identity.js';
 import { CONTROLLED_NODE_UPGRADE_STATUS, type ControlledNodeUpgradeStatus } from '@shared/daemon-upgrade.js';
 import type { DaemonUpgradeStatusSnapshot, DaemonUpgradeLifecycleStatus } from '@shared/daemon-upgrade.js';
@@ -725,14 +725,17 @@ export async function mintControlledNodeExecutableTicket(
   /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
   teamId?: string,
 ): Promise<ControlledNodeExecutableTicket> {
-  if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
-    throw new Error('controlled_node_non_canonical_pair');
-  }
   const expectedOwnerUserId = getExpectedUserId();
   if (!expectedOwnerUserId) {
     throw new Error(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_EXPECTATION_REQUIRED);
   }
   const trimmedTeamId = teamId?.trim() || undefined;
+  const requestedAbiProfile = selection.abiProfile === undefined
+    ? CONTROLLED_NODE_ABI_EDGE
+    : normalizeControlledNodeAbiProfile(selection.abiProfile);
+  if (!requestedAbiProfile || !isCanonicalControlledNodePair(selection.os, selection.arch, requestedAbiProfile)) {
+    throw new Error('controlled_node_non_canonical_pair');
+  }
   const res = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -740,8 +743,7 @@ export async function mintControlledNodeExecutableTicket(
       version: 2,
       os: selection.os,
       arch: selection.arch,
-      ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
-        ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
+      [CONTROLLED_NODE_ABI_PROFILE_FIELD]: requestedAbiProfile,
       ...(hostServerId ? { hostServerId } : {}),
       ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
       // Omitted for the default so an older server, which rejects unknown keys
@@ -750,7 +752,7 @@ export async function mintControlledNodeExecutableTicket(
     }),
   });
   const ticket = normalizeTicket(res, expectedOwnerUserId);
-  if (normalizeControlledNodeAbiProfile(ticket.abiProfile) !== normalizeControlledNodeAbiProfile(selection.abiProfile)) {
+  if (normalizeControlledNodeAbiProfile(ticket.abiProfile) !== requestedAbiProfile) {
     throw new Error('invalid_ticket_response');
   }
   return ticket;

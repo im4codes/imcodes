@@ -476,7 +476,6 @@ export function ControlledNodesPanel({
   // reach, the groups you share them through, and how to add a new one. Three
   // separate tasks, so three tabs.
   const [tab, setTab] = useState<ControlledNodesInitialTab>(() => initialTab ?? 'machines');
-  const [downloadChannel, setDownloadChannel] = useState<'standard' | 'experimental'>('standard');
   const [presenceNow, setPresenceNow] = useState(() => Date.now());
   const presenceDateFormatter = useMemo(() => {
     const options: Intl.DateTimeFormatOptions = { dateStyle: 'short', timeStyle: 'short' };
@@ -508,11 +507,7 @@ export function ControlledNodesPanel({
     if (prev.tab === initialTab && prev.nonce === initialTabNonce) return;
     initialTabSyncRef.current = { tab: initialTab, nonce: initialTabNonce };
     setTab(initialTab ?? 'machines');
-    setDownloadChannel('standard');
   }, [initialTab, initialTabNonce]);
-  useEffect(() => {
-    if (tab !== 'install') setDownloadChannel('standard');
-  }, [tab]);
   // Which slice of the machine list is on screen. Machines shared with you
   // individually and machines reached through a team are different things, so
   // they are not poured into one list you then have to read apart.
@@ -731,15 +726,15 @@ export function ControlledNodesPanel({
   }, [initialAction, initialNodeId, initialTab, initialTabNonce, loaded, machines]);
 
   const sortedTargets = useMemo(() => downloadTargets, [downloadTargets]);
-  const standardTargets = useMemo(
-    () => sortedTargets.filter((target) => target.abiProfile !== CONTROLLED_NODE_ABI_EDGE),
-    [sortedTargets],
-  );
-  const experimentalTargets = useMemo(
+  const edgeTargets = useMemo(
     () => sortedTargets.filter((target) => target.abiProfile === CONTROLLED_NODE_ABI_EDGE),
     [sortedTargets],
   );
-  const visibleTargets = downloadChannel === 'experimental' ? experimentalTargets : standardTargets;
+  const legacyTargets = useMemo(
+    () => sortedTargets.filter((target) => target.abiProfile !== CONTROLLED_NODE_ABI_EDGE),
+    [sortedTargets],
+  );
+  const visibleTargets = edgeTargets.length > 0 ? edgeTargets : legacyTargets;
   const visibleOses = useMemo(
     () => [...new Set(visibleTargets.map((d) => d.os))],
     [visibleTargets],
@@ -810,7 +805,6 @@ export function ControlledNodesPanel({
     setTargetGroupEnableError(null);
     setArtifacts([]);
     setDownloadTargets([]);
-    setDownloadChannel('standard');
     refreshAvailability();
   }), [refreshAvailability]);
 
@@ -2540,44 +2534,11 @@ export function ControlledNodesPanel({
             </div>
           </div>
         )}
-        <div
-          class="controlled-nodes-download-tabs"
-          role="tablist"
-          aria-label={t('controlled_nodes.download_tabs_label')}
-        >
-          {(['standard', 'experimental'] as const).map((channel) => (
-            <button
-              key={channel}
-              type="button"
-              role="tab"
-              aria-selected={downloadChannel === channel}
-              class={`controlled-nodes-download-tab${downloadChannel === channel ? ' is-active' : ''}${channel === 'experimental' ? ' is-experimental' : ''}`}
-              data-testid={`controlled-nodes-download-tab-${channel}`}
-              onClick={() => setDownloadChannel(channel)}
-            >{t(`controlled_nodes.download_tab_${channel}`)}</button>
-          ))}
-        </div>
-        {downloadChannel === 'experimental' && (
-          <p
-            class="controlled-nodes-experimental-note"
-            role="note"
-            data-testid="controlled-nodes-experimental-note"
-          >
-            {t('controlled_nodes.download_experimental_note')}
-          </p>
-        )}
         {availLoading && <p class="controlled-nodes-muted">{t('controlled_nodes.loading_availability')}</p>}
         {availError && <p class="controlled-nodes-error" role="alert">{availError}</p>}
         {showEmptyCatalog && (
-          <p
-            class="controlled-nodes-muted"
-            data-testid={downloadChannel === 'experimental'
-              ? 'controlled-nodes-experimental-empty'
-              : 'controlled-nodes-standard-empty'}
-          >
-            {t(downloadChannel === 'experimental'
-              ? 'controlled_nodes.experimental_no_executables'
-              : 'controlled_nodes.no_executables')}
+          <p class="controlled-nodes-muted">
+            {t('controlled_nodes.no_executables')}
           </p>
         )}
         <div class="controlled-nodes-downloads">

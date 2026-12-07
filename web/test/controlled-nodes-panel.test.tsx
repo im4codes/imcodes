@@ -2364,7 +2364,7 @@ it('renders distinct Linux modern and glibc217 compat cards with separate sizes 
   expect(daemonTargets).toEqual([{ os: 'linux', arch: 'x64' }]);
 });
 
-it('hides edge cards on Standard by default, shows Rust Edge cards in Experimental tab with working actions, and keeps DaemonRemoteDesktopSetup modern-only', async () => {
+it('promotes Rust Edge targets across Linux x64/arm64, macOS universal, and Windows x64 directly on the install tab without an experimental toggle', async () => {
   const clipboard = installClipboardStub();
   const confirmMock = vi.fn(() => true);
   vi.stubGlobal('confirm', confirmMock);
@@ -2372,9 +2372,14 @@ it('hides edge cards on Standard by default, shows Rust Edge cards in Experiment
   const availability: ControlledNodeAvailability = {
     available: ['win', 'mac', 'linux'],
     artifacts: [
-      { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 10 * 1024 * 1024, sha256: '1'.repeat(64) },
-      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4 * 1024 * 1024, sha256: '3'.repeat(64) },
-      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4 * 1024 * 1024, sha256: '4'.repeat(64) },
+      { os: 'win', arch: 'x64', filename: 'imcodes-node.exe', sizeBytes: 12 * 1024 * 1024, sha256: '0'.repeat(64) },
+      { os: 'mac', arch: 'universal', filename: 'imcodes-node-macos', sizeBytes: 11 * 1024 * 1024, sha256: '1'.repeat(64) },
+      { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 10 * 1024 * 1024, sha256: '2'.repeat(64) },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 22 * 1024 * 1024, sha256: '3'.repeat(64) },
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 5 * 1024 * 1024, sha256: '4'.repeat(64) },
+      { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 4 * 1024 * 1024, sha256: '5'.repeat(64) },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4 * 1024 * 1024, sha256: '6'.repeat(64) },
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4 * 1024 * 1024, sha256: '7'.repeat(64) },
     ],
   };
   listAvailableExecutables.mockResolvedValueOnce(availability);
@@ -2382,31 +2387,29 @@ it('hides edge cards on Standard by default, shows Rust Edge cards in Experiment
   const view = renderInstallTab();
   const { container } = view;
   await waitFor(() => {
-    expect(container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
+    expect(container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(4);
   });
 
-  // Default Standard tab hides edge cards
-  expect(view.getByTestId('controlled-nodes-download-tab-standard').getAttribute('aria-selected')).toBe('true');
-  expect(view.getByTestId('controlled-nodes-download-tab-experimental').getAttribute('aria-selected')).toBe('false');
+  // Experimental toggle and note are removed when edge is primary/default
+  expect(view.queryByTestId('controlled-nodes-download-tab-standard')).toBeNull();
+  expect(view.queryByTestId('controlled-nodes-download-tab-experimental')).toBeNull();
   expect(view.queryByTestId('controlled-nodes-experimental-note')).toBeNull();
-  const standardTitles = Array.from(container.querySelectorAll('.controlled-nodes-download-item.is-linux .controlled-nodes-platform-copy strong'))
-    .map((el) => el.textContent);
-  expect(standardTitles).toEqual(['Linux']);
+  expect(container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(2);
+  expect(container.querySelectorAll('.controlled-nodes-download-item.is-win')).toHaveLength(1);
+  expect(container.querySelectorAll('.controlled-nodes-download-item.is-mac')).toHaveLength(1);
+  expect(view.queryByTestId('controlled-nodes-win-security-notice')).not.toBeNull();
 
-  // Clicking Experimental shows only Rust Edge cards and wires all 4 actions
-  fireEvent.click(view.getByTestId('controlled-nodes-download-tab-experimental'));
-  await waitFor(() => {
-    expect(container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(2);
-  });
-  expect(view.getByTestId('controlled-nodes-download-tab-standard').getAttribute('aria-selected')).toBe('false');
-  expect(view.getByTestId('controlled-nodes-download-tab-experimental').getAttribute('aria-selected')).toBe('true');
-  expect(view.getByTestId('controlled-nodes-experimental-note').textContent).toContain('controlled_nodes.download_experimental_note');
-  const expTitles = Array.from(container.querySelectorAll('.controlled-nodes-download-item.is-linux .controlled-nodes-platform-copy strong'))
+  const edgeTitles = Array.from(container.querySelectorAll('.controlled-nodes-download-item .controlled-nodes-platform-copy strong'))
     .map((el) => el.textContent);
-  expect(expTitles).toEqual(['controlled_nodes.edge_target', 'controlled_nodes.edge_target']);
+  expect(edgeTitles).toEqual([
+    'controlled_nodes.edge_target',
+    'controlled_nodes.edge_target',
+    'controlled_nodes.edge_target',
+    'controlled_nodes.edge_target',
+  ]);
 
-  const firstEdgeCard = container.querySelector('.controlled-nodes-download-item.is-linux')!;
-  fireEvent.click(firstEdgeCard.querySelector('.controlled-nodes-download-btn')!);
+  const firstLinuxEdgeCard = container.querySelector('.controlled-nodes-download-item.is-linux')!;
+  fireEvent.click(firstLinuxEdgeCard.querySelector('.controlled-nodes-download-btn')!);
   await waitFor(() => {
     expect(downloadControlledNodeExecutable).toHaveBeenCalledWith(
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
@@ -2415,14 +2418,14 @@ it('hides edge cards on Standard by default, shows Rust Edge cards in Experiment
     );
   });
 
-  fireEvent.click(firstEdgeCard.querySelector('.controlled-nodes-copy-link-btn')!);
+  fireEvent.click(firstLinuxEdgeCard.querySelector('.controlled-nodes-copy-link-btn')!);
   await waitFor(() => {
     expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     );
   });
 
-  fireEvent.click(firstEdgeCard.querySelector('.controlled-nodes-copy-command-btn')!);
+  fireEvent.click(firstLinuxEdgeCard.querySelector('.controlled-nodes-copy-command-btn')!);
   await waitFor(() => {
     expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
@@ -2430,21 +2433,17 @@ it('hides edge cards on Standard by default, shows Rust Edge cards in Experiment
     expect(clipboard.written.some((entry) => entry.includes('https://im.example.test'))).toBe(true);
   });
 
-  fireEvent.click(firstEdgeCard.querySelector('.controlled-nodes-revoke-link-btn')!);
+  fireEvent.click(firstLinuxEdgeCard.querySelector('.controlled-nodes-revoke-link-btn')!);
   await waitFor(() => {
     expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     );
   });
-
-  const daemonTargets = buildControlledNodeDownloadTargets(availability)
-    .filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
-  expect(daemonTargets).toEqual([{ os: 'linux', arch: 'x64' }]);
 });
 
-it('shows experimental empty state cleanly and resets experimental channel on auth change or reopen', async () => {
+it('falls back to legacy targets when no edge binaries exist and hides Windows security notice when only Linux Edge exists', async () => {
   const firstAvailability: ControlledNodeAvailability = {
-    available: ['win', 'linux'],
+    available: ['linux'],
     artifacts: [
       { os: 'win', arch: 'x64', filename: 'imcodes-node.exe', sizeBytes: 12 * 1024 * 1024, sha256: '1'.repeat(64) },
       { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4 * 1024 * 1024, sha256: '2'.repeat(64) },
@@ -2461,43 +2460,20 @@ it('shows experimental empty state cleanly and resets experimental channel on au
   configureExpectedUserId('user-edge-1');
   const view = render(<ControlledNodesPanel initialTab="install" initialTabNonce={1} />);
   await waitFor(() => {
-    expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(1);
-  });
-  // Standard has Windows installer -> Win notice shown
-  expect(view.queryByTestId('controlled-nodes-win-security-notice')).not.toBeNull();
-
-  // Switch to Experimental -> Win notice hidden since only Linux Edge exists
-  fireEvent.click(view.getByTestId('controlled-nodes-download-tab-experimental'));
-  await waitFor(() => {
     expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
   });
+  // Only Linux Edge target shown -> Win security notice omitted
   expect(view.queryByTestId('controlled-nodes-win-security-notice')).toBeNull();
 
-  // Re-opening install tab via nonce resets back to Standard
-  view.rerender(<ControlledNodesPanel initialTab="install" initialTabNonce={2} />);
-  await waitFor(() => {
-    expect(view.getByTestId('controlled-nodes-download-tab-standard').getAttribute('aria-selected')).toBe('true');
-  });
-
-  // Switch to Experimental again, then switch account -> resets to Standard & drops old Edge targets
-  fireEvent.click(view.getByTestId('controlled-nodes-download-tab-experimental'));
-  expect(view.getByTestId('controlled-nodes-download-tab-experimental').getAttribute('aria-selected')).toBe('true');
-
+  // Switch account where server has only legacy targets -> falls back cleanly
   listAvailableExecutables.mockResolvedValueOnce(secondAvailability);
   await act(async () => {
     configureExpectedUserId('user-edge-2');
   });
   await waitFor(() => {
-    expect(view.getByTestId('controlled-nodes-download-tab-standard').getAttribute('aria-selected')).toBe('true');
     expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
+    expect(view.container.querySelector('.controlled-nodes-platform-copy strong')?.textContent).toBe('Linux');
   });
-
-  // Clicking Experimental when new server lists no edge binaries shows informative empty state
-  fireEvent.click(view.getByTestId('controlled-nodes-download-tab-experimental'));
-  await waitFor(() => {
-    expect(view.getByTestId('controlled-nodes-experimental-empty').textContent).toContain('controlled_nodes.experimental_no_executables');
-  });
-  expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(0);
 });
 
 it('respects initialTab on mount and switches tabs when initialTab or initialTabNonce updates', async () => {

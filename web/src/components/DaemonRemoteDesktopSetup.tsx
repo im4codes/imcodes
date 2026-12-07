@@ -1,4 +1,4 @@
-import { CONTROLLED_NODE_ABI_MODERN, normalizeControlledNodeAbiProfile } from '@shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_MODERN, normalizeControlledNodeAbiProfile } from '@shared/controlled-node-abi.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -153,7 +153,11 @@ export function DaemonRemoteDesktopSetup({
     setTargetsFailed(false);
     listAvailableExecutables()
       .then((availability) => {
-        if (!cancelled) setTargets(buildControlledNodeDownloadTargets(availability).filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN));
+        if (cancelled) return;
+        const allTargets = buildControlledNodeDownloadTargets(availability);
+        const edgeTargets = allTargets.filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_EDGE);
+        const modernTargets = allTargets.filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
+        setTargets(edgeTargets.length > 0 ? edgeTargets : modernTargets);
       })
       .catch(() => { if (!cancelled) setTargetsFailed(true); })
       .finally(() => { if (!cancelled) setTargetsLoading(false); });

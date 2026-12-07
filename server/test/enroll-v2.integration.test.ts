@@ -435,7 +435,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const missing = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${o.accountToken}` },
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(missing.status).toBe(428);
     expect(await missing.json()).toEqual({ error: AUTH_IDENTITY_ERRORS.EXPECTATION_REQUIRED });
@@ -447,7 +447,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
         authorization: `Bearer ${o.accountToken}`,
         [EXPECTED_USER_ID_HEADER]: 'different-user',
       },
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(changed.status).toBe(409);
     expect(await changed.json()).toEqual({ error: AUTH_IDENTITY_ERRORS.CHANGED });
@@ -466,7 +466,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
       const response = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
           version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
           delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
         }),
@@ -523,7 +523,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const mint = async (hostServerId?: string) => {
       const response = await app.request('/api/enroll/v2/ticket', {
         method: 'POST', headers: ticketHeaders(userId, authHost),
-        body: JSON.stringify({
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
           version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
           delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
           ...(hostServerId ? { hostServerId } : {}),
@@ -554,7 +554,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const minted = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
         delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
       }),
@@ -653,7 +653,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const minted = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
         delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
       }),
@@ -723,7 +723,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const mintRemote = async (): Promise<{ ticket: string; ticketId: string }> => {
       const response = await app.request('/api/enroll/v2/ticket', {
         method: 'POST', headers: ticketHeaders(userId, o),
-        body: JSON.stringify({
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
           version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
           delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
         }),
@@ -790,7 +790,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
 
     const browser = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const browserTicket = (await browser.json() as { ticket: string }).ticket;
     for (let index = 0; index < 3; index += 1) {
@@ -806,7 +806,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
 
     const command = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
         delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
       }),
@@ -849,7 +849,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const minted = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64',
         delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
       }),
@@ -931,7 +931,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const omitted = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(omitted.status).toBe(200);
     const omittedBody = await omitted.json() as { ticketId: string; delivery: string };
@@ -947,7 +947,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const bogus = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64', delivery: 'forever' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64', delivery: 'forever' }),
     });
     expect(bogus.status).toBe(400);
     expect(await bogus.json()).toEqual({ error: 'invalid_body' });
@@ -967,7 +967,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const forbidden = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'win', arch: 'x64', hostServerId: stranger.serverId }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'win', arch: 'x64', hostServerId: stranger.serverId }),
     });
     expect(forbidden.status).toBe(403);
     expect(await forbidden.json()).toEqual({ error: 'invalid_host_server' });
@@ -975,7 +975,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const minted = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'win', arch: 'x64', hostServerId: o.serverId }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'win', arch: 'x64', hostServerId: o.serverId }),
     });
     expect(minted.status).toBe(200);
     const { ticketId } = await minted.json() as { ticketId: string };
@@ -994,7 +994,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(200);
     const { ticketId } = await r.json() as { ticketId: string };
@@ -1014,7 +1014,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(200);
     const body = await r.json() as { version: number; ticketId: string; ticket: string; os: string; arch: string; filename: string; sizeBytes: number; sha256: string; maxConsumes: number; expiresAt: number; ownerUserId: string };
@@ -1069,7 +1069,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
 
     const r2 = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux' }),
     });
     expect(r2.status).toBe(400);
   });
@@ -1081,7 +1081,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(200);
     const body = await r.json() as { sha256: string };
@@ -1100,7 +1100,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(503);
   });
@@ -1123,7 +1123,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(503);
   });
@@ -1140,7 +1140,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
       const o = await owner(userId);
       const r = await app.request('/api/enroll/v2/ticket', {
         method: 'POST', headers: ticketHeaders(userId, o),
-        body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
       });
       expect(r.status).toBe(503);
     } finally {
@@ -1162,7 +1162,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
       const o = await owner(userId);
       const r = await app.request('/api/enroll/v2/ticket', {
         method: 'POST', headers: ticketHeaders(userId, o),
-        body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
       });
       expect(r.status).toBe(503);
     } finally {
@@ -1179,7 +1179,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(503);
     await writeFile(join(exeDir, 'imcodes-node-linux'), FAKE_BINARY);
@@ -1195,7 +1195,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     try {
       const r = await app.request('/api/enroll/v2/ticket', {
         method: 'POST', headers: ticketHeaders(userId, o),
-        body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
       });
       expect(r.status).toBe(503);
     } finally {
@@ -1211,7 +1211,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const o = await owner(userId);
     const r = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(r.status).toBe(403);
   });
@@ -1225,7 +1225,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const response = await app.request('https://request-host.example/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(response.status).toBe(403);
   });
@@ -1240,7 +1240,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -1268,7 +1268,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -1297,7 +1297,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'win', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'win', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -1331,7 +1331,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
 
@@ -1366,7 +1366,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     const response = await app.request('/api/enroll/v2/download', {
@@ -1395,7 +1395,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     const verified = await artifactCatalog.ensureVerified(exeDir, 'linux', 'x64');
@@ -1437,7 +1437,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     await db.exec(`
@@ -1482,7 +1482,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
 
@@ -1520,7 +1520,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     for (let i = 0; i < 3; i++) {
@@ -1539,7 +1539,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     const r = await app.request('/api/enroll/v2/download', {
@@ -1574,7 +1574,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     await db.execute('UPDATE controlled_node_enrollments_v2 SET ticket_expires_at = $1', [Date.now() - 1]);
@@ -1589,7 +1589,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     await writeFile(join(exeDir, 'imcodes-node-linux'), Buffer.from('tampered-after-mint'));
@@ -1608,7 +1608,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket } = await mint.json() as { ticket: string };
     const response = await app.request('/api/enroll/v2/download', {
@@ -1638,7 +1638,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const mint = await app.request('https://mint-host.invalid/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -1669,7 +1669,7 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os, arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os, arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -1770,7 +1770,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { ticket: _t } = await mint.json() as { ticket: string };
 
@@ -1832,7 +1832,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -1914,7 +1914,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const enrollment = await db.queryOne<{ encrypted_code: string }>(
@@ -1965,7 +1965,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await normalApp.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const enrollment = await db.queryOne<{
@@ -2041,7 +2041,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -2079,7 +2079,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -2108,7 +2108,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -2147,7 +2147,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -2173,7 +2173,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string; reusable: boolean; expires_at: string | null }>(
@@ -2209,7 +2209,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ id: string; encrypted_code: string }>(
@@ -2243,7 +2243,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -2285,7 +2285,7 @@ describe('POST /api/enroll/v2/redeem (atomic claim + idempotent + mismatch → 4
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ encrypted_code: string }>('SELECT encrypted_code FROM controlled_node_enrollments_v2 LIMIT 1');
@@ -2406,7 +2406,7 @@ describe('GET /api/enroll/v2/availability + retention', () => {
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'mac', arch: 'universal' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'mac', arch: 'universal' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -2512,7 +2512,7 @@ describe('GET /api/enroll/v2/availability + retention', () => {
     const o = await owner(userId);
     await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     const { decryptBotConfig } = await import('../src/security/crypto.js');
     const row = await db.queryOne<{ id: string; encrypted_code: string }>(
@@ -3139,7 +3139,7 @@ describe('controlled-node Desk scope at enrollment', () => {
 
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -3187,7 +3187,7 @@ describe('controlled-node Desk scope at enrollment', () => {
 
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
@@ -3203,7 +3203,7 @@ describe('controlled-node Desk scope at enrollment', () => {
     await db.execute('UPDATE users SET display_name = $2 WHERE id = $1', [userId, 'D'.repeat(400)]);
     const longMint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64' }),
     });
     expect(longMint.status).toBe(200);
     const longDownload = await app.request('/api/enroll/v2/download', {
@@ -3230,7 +3230,7 @@ describe('controlled-node Desk scope at enrollment', () => {
 
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
     });
     expect(mint.status).toBe(200);
     expect(await db.queryOne<{ desk_team_id: string | null }>(
@@ -3256,7 +3256,7 @@ async function writeCompatRelease(): Promise<Buffer> {
   }));
   return bytes;
 }
-async function abiTicketFixture(delivery: string, abiProfile?: string) {
+async function abiTicketFixture(delivery: string, abiProfile: string = CONTROLLED_NODE_ABI_MODERN) {
   const bytes = await writeCompatRelease();
   const userId = `u_${hex(4)}`;
   await createUser(db, userId);
@@ -3283,7 +3283,7 @@ describe('ABI enrollment, download and old-peer fences (real PostgreSQL)', () =>
     expect(decodeEnrollmentTrailer(downloaded)).toMatchObject({ abiProfile: CONTROLLED_NODE_ABI_GLIBC217 });
   });
   it('auto-detected install tickets authorize verified variants, keep credential identity immutable and fence upgrades', async () => {
-    const { app, ticket } = await abiTicketFixture(CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND);
+    const { app, ticket } = await abiTicketFixture(CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND, CONTROLLED_NODE_ABI_MODERN);
     const binding = await db.queryOne<{ abi_profile: string; abi_variants: Record<string, string> }>('SELECT abi_profile, abi_variants FROM controlled_node_enrollments_v2 WHERE id=$1', [ticket.ticketId]);
     expect(binding?.abi_profile).toBe(CONTROLLED_NODE_ABI_MODERN);
     expect(binding?.abi_variants[CONTROLLED_NODE_ABI_GLIBC217]).toBe(sha256(Buffer.from('IMCODES_TEST_COMPAT_ARTIFACT')));
@@ -3313,7 +3313,7 @@ describe('ABI enrollment, download and old-peer fences (real PostgreSQL)', () =>
     const { app, ticket, userId, auth } = await abiTicketFixture(CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK);
     const responses = await Promise.all(Array.from({ length: 6 }, (_, index) => app.request('/api/enroll/v2/ticket', { method: 'POST', headers: ticketHeaders(userId, auth),
       body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
-        ...(index % 2 ? { abiProfile: CONTROLLED_NODE_ABI_GLIBC217 } : {}) }) })));
+        abiProfile: index % 2 ? CONTROLLED_NODE_ABI_GLIBC217 : CONTROLLED_NODE_ABI_MODERN }) })));
     for (const response of responses) {
       expect(response.status).toBe(200);
       const body = await response.json() as { ticketId: string; ticket: string };
@@ -3415,18 +3415,27 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
     const auth = await owner(userId);
     const app = buildApp();
 
-    // 1. linux:arm64 stays rejected for modern and linux-glibc217 at mint and redeem.
-    for (const badAbi of [undefined, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, 'unknown']) {
+    // 1. linux:arm64 stays rejected for modern, linux-glibc217, and unknown at mint; omitted defaults to edge (200).
+    for (const badAbi of [CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_GLIBC217, 'unknown']) {
       const badMint = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, auth),
         body: JSON.stringify({
-          version: 2, os: 'linux', arch: 'arm64',
-          ...(badAbi !== undefined ? { abiProfile: badAbi } : {}),
+          version: 2, os: 'linux', arch: 'arm64', abiProfile: badAbi,
         }),
       });
       expect(badMint.status).toBe(400);
     }
+    const defaultArmMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, auth),
+      body: JSON.stringify({ version: 2, os: 'linux', arch: 'arm64' }),
+    });
+    expect(defaultArmMint.status).toBe(200);
+    expect(await defaultArmMint.json()).toMatchObject({
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-arm64',
+    });
 
     // 2. Availability lists all 4 edge artifacts in controlled_node_artifact_variants without colliding with modern.
     const availRes = await app.request('/api/enroll/v2/availability', {
@@ -3709,7 +3718,7 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
     await createUser(db, u1);
     const a1 = await owner(u1);
     let app = buildApp();
-    const u1Modern = await mintRemote(app, u1, a1);
+    const u1Modern = await mintRemote(app, u1, a1, CONTROLLED_NODE_ABI_MODERN);
     expect(u1Modern.filename).toBe('imcodes-node-linux');
 
     await writeEdgeReleases();
@@ -3764,7 +3773,7 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
       headers: { authorization: `Bearer ${u2Edge.ticket}` },
     })).status).toBe(409);
 
-    const u2Modern = await mintRemote(app, u2, a2);
+    const u2Modern = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_MODERN);
     expect(u2Modern.ticketId).toBe(u2Edge.ticketId);
     expect(u2Modern.ticket).toBe(u2Edge.ticket);
     expect('abiProfile' in u2Modern).toBe(false);
@@ -3794,7 +3803,7 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
       `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
       [teamId, u2, now],
     );
-    const gModern = await mintRemote(app, u2, a2, undefined, teamId);
+    const gModern = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_MODERN, teamId);
     const gEdge = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_EDGE, teamId);
     const gModernAgain = await mintRemote(app, u2, a2, CONTROLLED_NODE_ABI_MODERN, teamId);
     expect(gEdge.ticketId).toBe(gModern.ticketId);
@@ -3806,6 +3815,233 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
     expect((await app.request(`/api/enroll/v2/download?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_GLIBC217}`, {
       headers: { authorization: `Bearer ${gEdge.ticket}` },
     })).status).toBe(409);
+  });
+
+  it('defaults omitted abiProfile on POST /api/enroll/v2/ticket to edge across win, mac, linux x64, and linux arm64', async () => {
+    await writeEdgeReleases();
+    artifactCatalog = createArtifactCatalog();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const auth = await owner(userId);
+    const app = buildApp();
+
+    for (const [os, arch, expectedFile] of [
+      ['win', 'x64', 'imcodes-edge.exe'],
+      ['mac', 'universal', 'imcodes-edge-macos'],
+      ['linux', 'x64', 'imcodes-edge-linux'],
+      ['linux', 'arm64', 'imcodes-edge-linux-arm64'],
+    ] as const) {
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, auth),
+        body: JSON.stringify({ version: 2, os, arch }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        os,
+        arch,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        filename: expectedFile,
+      });
+    }
+  });
+
+  it('bridges legacy modern and linux-glibc217 node-artifact upgrades (streaming and external redirect) to published edge binaries with legacy headers', async () => {
+    await writeEdgeReleases();
+    // Deliberately omit desktop-release-* and remote-desktop-worker to prove TS->Rust bridge does not couple to TS desktop release manifests.
+    const pin = CONTROLLED_NODE_ABI_PROFILES.GLIBC217;
+    const compatBytes = Buffer.from('IMCODES_LEGACY_COMPAT_BINARY');
+    await writeFile(join(exeDir, pin.fileName), compatBytes);
+    await writeFile(join(exeDir, `${pin.fileName}.manifest.json`), JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        fileName: pin.fileName,
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_GLIBC217,
+        size: compatBytes.length,
+        sha256: sha256(compatBytes),
+      },
+      toolchain: {
+        nodeProvider: pin.provider,
+        nodeVersion: pin.nodeVersion,
+        nodeArchive: pin.nodeArchive,
+        nodeArchiveSha256: pin.nodeArchiveSha256,
+        nodeBinarySha256: pin.nodeBinarySha256,
+        seaBlobSha256: 'e'.repeat(64),
+      },
+      build: { version: '2026.7.1234-dev.5' },
+    }));
+    await rm(join(exeDir, 'imcodes-node-macos'), { recursive: true, force: true });
+    await writeFile(join(exeDir, 'imcodes-node-macos'), FAKE_BINARY);
+    await writeManifest('imcodes-node-macos', 'darwin', 'universal', FAKE_BINARY);
+
+    artifactCatalog = createArtifactCatalog();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const auth = await owner(userId);
+    const app = buildApp();
+
+    async function enrollLegacyNode(opts: {
+      os: 'win' | 'mac' | 'linux';
+      arch: 'x64' | 'universal' | 'arm64';
+      abiProfile: typeof CONTROLLED_NODE_ABI_MODERN | typeof CONTROLLED_NODE_ABI_GLIBC217;
+    }) {
+      const ticketArch = opts.os === 'mac' ? 'universal' : 'x64';
+      const mint = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, auth),
+        body: JSON.stringify({
+          version: 2,
+          os: opts.os,
+          arch: ticketArch,
+          abiProfile: opts.abiProfile,
+        }),
+      });
+      expect(mint.status).toBe(200);
+      const minted = await mint.json() as { ticket: string };
+      const dl = await app.request(`/api/enroll/v2/download?${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${opts.abiProfile}`, {
+        headers: { authorization: `Bearer ${minted.ticket}` },
+      });
+      expect(dl.status).toBe(200);
+      const dlBytes = Buffer.from(await dl.arrayBuffer());
+      const blob = opts.os === 'win'
+        ? decodeEnrollmentTrailerWithRange(dlBytes)!.blob
+        : decodeEnrollmentTrailer(dlBytes)!;
+      const nodeToken = hex(32);
+      const redeem = await app.request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: 2,
+          installId: `bridge-${hex(8)}`,
+          nodeTokenHash: sha256(nodeToken),
+          hostname: `bridge-${opts.os}`,
+          os: opts.os,
+          arch: opts.arch,
+          enrollToken: blob.enrollToken,
+          ...(opts.abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile: opts.abiProfile } : {}),
+        }),
+      });
+      expect(redeem.status).toBe(200);
+      const redeemed = await redeem.json() as { serverId: string };
+      return { serverId: redeemed.serverId, nodeToken };
+    }
+
+    const legacyWin = await enrollLegacyNode({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+    const legacyMac = await enrollLegacyNode({ os: 'mac', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+    const legacyLinux = await enrollLegacyNode({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+    const legacyCompat = await enrollLegacyNode({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217 });
+
+    for (const check of [
+      {
+        node: legacyWin,
+        query: `os=win&arch=x64`,
+        expectedAbi: CONTROLLED_NODE_ABI_MODERN,
+        expectedFilename: 'imcodes-node.exe',
+        expectedBytes: FAKE_WINDOWS_SIGNED_PE,
+        expectedSigner: EDGE_SIGNER,
+      },
+      {
+        node: legacyMac,
+        query: `os=mac&arch=universal`,
+        expectedAbi: CONTROLLED_NODE_ABI_MODERN,
+        expectedFilename: 'imcodes-node-macos',
+        expectedBytes: EDGE_MAC_UNIVERSAL,
+      },
+      {
+        node: legacyLinux,
+        query: `os=linux&arch=x64`,
+        expectedAbi: CONTROLLED_NODE_ABI_MODERN,
+        expectedFilename: 'imcodes-node-linux',
+        expectedBytes: EDGE_LINUX_X64,
+      },
+      {
+        node: legacyCompat,
+        query: `os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_GLIBC217}`,
+        expectedAbi: CONTROLLED_NODE_ABI_GLIBC217,
+        expectedFilename: pin.fileName,
+        expectedBytes: EDGE_LINUX_X64,
+      },
+    ]) {
+      const res = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${check.node.serverId}&${check.query}`,
+        { headers: { authorization: `Bearer ${check.node.nodeToken}`, 'X-Server-Id': check.node.serverId } },
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE)).toBe(check.expectedAbi);
+      expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME)).toBe(check.expectedFilename);
+      expect(res.headers.get('Content-Disposition')).toBe(`attachment; filename="${check.expectedFilename}"`);
+      expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('2026.12.1-edge.1');
+      expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(check.expectedBytes));
+      expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES)).toBe(String(check.expectedBytes.length));
+      expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256)).toBeNull();
+      if (check.expectedSigner) {
+        expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_SHA256)).toBe(check.expectedSigner);
+      }
+      expect(Buffer.from(await res.arrayBuffer())).toEqual(check.expectedBytes);
+    }
+
+    // Verify external redirect resolves the edge artifact URL while carrying legacy filename/abi headers and omitting release manifest sha256.
+    await writeFile(join(exeDir, CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME), JSON.stringify({
+      schemaVersion: CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+      version: '2026.12.1-edge.1',
+      generatedAt: new Date().toISOString(),
+      artifacts: {
+        'node:linux:x64:edge': {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          assetFilename: 'imcodes-edge-linux',
+          relativePath: 'imcodes-edge-linux',
+          sha256: sha256(EDGE_LINUX_X64),
+          sizeBytes: EDGE_LINUX_X64.length,
+          version: '2026.12.1-edge.1',
+        },
+        'node:linux:x64': {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          assetFilename: 'imcodes-node-linux',
+          relativePath: 'imcodes-node-linux',
+          sha256: sha256(FAKE_BINARY),
+          sizeBytes: FAKE_BINARY.length,
+          version: '2026.7.1234-dev.5',
+        },
+      },
+    }));
+    const redirectApp = new Hono();
+    redirectApp.use('*', async (c, next) => {
+      (c as unknown as { env: Record<string, unknown> }).env = {
+        DB: db,
+        BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+        JWT_SIGNING_KEY: 'unused',
+        SERVER_URL: 'http://localhost',
+        CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: 'im4codes/imcodes',
+      };
+      await next();
+    });
+    redirectApp.route('/api/enroll', createEnrollRoutes(artifactCatalog));
+    const redirectRes = await redirectApp.request(
+      `/api/enroll/v2/node-artifact?serverId=${legacyCompat.serverId}&os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_GLIBC217}`,
+      {
+        headers: {
+          authorization: `Bearer ${legacyCompat.nodeToken}`,
+          'X-Server-Id': legacyCompat.serverId,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+        },
+      },
+    );
+    expect(redirectRes.status).toBe(302);
+    expect(redirectRes.headers.get('Location')).toContain('imcodes-edge-linux');
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE)).toBe(CONTROLLED_NODE_ABI_GLIBC217);
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME)).toBe(pin.fileName);
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(EDGE_LINUX_X64));
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES)).toBe(String(EDGE_LINUX_X64.length));
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('2026.12.1-edge.1');
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256)).toBeNull();
   });
 });
 
@@ -3975,7 +4211,7 @@ describe('command-based install-payload + static install-executable routes (real
       app.request('http://backend.example.com/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64', delivery }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64', delivery }),
       });
     const exchange = (app: ReturnType<typeof buildApp>, ticket: string) =>
       app.request(CONTROLLED_NODE_INSTALL_PAYLOAD_PATH, {
@@ -4116,7 +4352,7 @@ describe('command-based install-payload + static install-executable routes (real
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         os: 'win',
         arch: 'x64',
@@ -4225,7 +4461,7 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
     const mintEnroll = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         os: 'linux',
         arch: 'x64',
@@ -4323,7 +4559,7 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
         const mintDrift = await app.request('/api/enroll/v2/ticket', {
           method: 'POST',
           headers: ticketHeaders(userId, o),
-          body: JSON.stringify({
+          body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
             version: 2,
             os: 'linux',
             arch: 'x64',
@@ -4353,7 +4589,7 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
         const mint = await app.request('/api/enroll/v2/ticket', {
           method: 'POST',
           headers: ticketHeaders(userId, o),
-          body: JSON.stringify({
+          body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
             version: 2,
             os: 'linux',
             arch: 'x64',
@@ -4435,7 +4671,7 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
         const mint = await app.request('/api/enroll/v2/ticket', {
           method: 'POST',
           headers: ticketHeaders(userId, o),
-          body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64' }),
+          body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64' }),
         });
         expect(mint.status).toBe(200);
         const single = await mint.json() as { ticket: string; ticketId: string };
@@ -4628,7 +4864,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const missingTeam = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(ownerUser, ownerAuth),
-      body: JSON.stringify({ version: 2, teamId: `missing_${hex(4)}`, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: `missing_${hex(4)}`, os: 'linux', arch: 'x64' }),
     });
     expect(missingTeam.status).toBe(403);
 
@@ -4636,7 +4872,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const forbiddenMember = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(memberUser, memberAuth),
-      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64' }),
     });
     expect(forbiddenMember.status).toBe(403);
 
@@ -4651,7 +4887,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mint = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(item.userId, item.auth),
-        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64', delivery: item.delivery }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64', delivery: item.delivery }),
       });
       expect(mint.status).toBe(200);
       const minted = await mint.json() as { ticket: string; ticketId: string; targetTeamId: string | null };
@@ -4705,7 +4941,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const ungroupedMint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(ownerUser, ownerAuth),
-      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64' }),
     });
     expect(ungroupedMint.status).toBe(200);
     const ungrouped = await ungroupedMint.json() as { ticket: string; targetTeamId: string | null };
@@ -4747,7 +4983,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const mintA = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(actorUser, actorAuth),
-      body: JSON.stringify({ version: 2, teamId: teamDemoted, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: teamDemoted, os: 'linux', arch: 'x64' }),
     });
     expect(mintA.status).toBe(200);
     const dlA = await app.request('/api/enroll/v2/download', {
@@ -4784,7 +5020,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mintB = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(actorUser, actorAuth),
-        body: JSON.stringify({ version: 2, teamId: teamEnterprise, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: teamEnterprise, os: 'linux', arch: 'x64' }),
       });
       expect(mintB.status).toBe(200);
       const dlB = await app.request('/api/enroll/v2/download', {
@@ -4797,7 +5033,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mintC = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(actorUser, actorAuth),
-        body: JSON.stringify({ version: 2, teamId: teamEnterprise, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: teamEnterprise, os: 'linux', arch: 'x64' }),
       });
       expect(mintC.status).toBe(200);
       const dlC = await app.request('/api/enroll/v2/download', {
@@ -4875,7 +5111,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const res = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
           version: 2,
           os: 'linux',
           arch: 'x64',
@@ -5014,7 +5250,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const res = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
           version: 2,
           teamId,
           os: 'linux',
@@ -5067,7 +5303,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const newUngrouped = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         os: 'linux',
         arch: 'x64',
@@ -5097,7 +5333,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
         const res = await app.request('/api/enroll/v2/ticket', {
           method: 'POST',
           headers: ticketHeaders(userId, o),
-          body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery, teamId: emptyValue }),
+          body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64', delivery, teamId: emptyValue }),
         });
         expect(res.status).toBe(200);
         const body = await res.json() as { targetTeamId: string | null };
@@ -5139,7 +5375,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
         const denied = await app.request('/api/enroll/v2/ticket', {
           method: 'POST',
           headers: ticketHeaders(userId, o),
-          body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64', delivery }),
+          body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64', delivery }),
         });
         expect(denied.status).toBe(403);
         expect(await denied.json()).toEqual({ error: 'enterprise_cross_tenant_binding_forbidden' });
@@ -5168,7 +5404,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mint = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(ownerUser, ownerAuth),
-        body: JSON.stringify({ version: 2, teamId: deletedTeam, os: 'linux', arch: 'x64', delivery }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: deletedTeam, os: 'linux', arch: 'x64', delivery }),
       });
       expect(mint.status).toBe(200);
       const { ticket } = await mint.json() as { ticket: string };
@@ -5272,7 +5508,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const raceDelMint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(ownerUser, ownerAuth),
-      body: JSON.stringify({ version: 2, teamId: raceDelTeam, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: raceDelTeam, os: 'linux', arch: 'x64' }),
     });
     const raceDelDl = await app.request('/api/enroll/v2/download', {
       headers: { authorization: `Bearer ${(await raceDelMint.json() as { ticket: string }).ticket}` },
@@ -5320,7 +5556,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const raceDemoteMint = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(adminUser, adminAuth),
-        body: JSON.stringify({ version: 2, teamId: raceDemoteTeam, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: raceDemoteTeam, os: 'linux', arch: 'x64' }),
       });
       const raceDemoteDl = await app.request('/api/enroll/v2/download', {
         headers: { authorization: `Bearer ${(await raceDemoteMint.json() as { ticket: string }).ticket}` },
@@ -5387,7 +5623,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const res = await app.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
           version: 2,
           os: 'linux',
           arch: 'x64',
@@ -5516,7 +5752,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     const mintRes = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64' }),
     });
     expect(mintRes.status).toBe(200);
     const { ticket, ticketId } = await mintRes.json() as { ticket: string; ticketId: string };
@@ -5656,7 +5892,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mintPromise1 = buildAppWith(delBarrier.db).request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(ownerUser, ownerAuth),
-        body: JSON.stringify({ version: 2, teamId: raceDelTeam, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: raceDelTeam, os: 'linux', arch: 'x64' }),
       });
       // Actually block DELETE right after locking teams FOR UPDATE BEFORE releasing mint to run its TX!
       await delBarrier.reached;
@@ -5676,7 +5912,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mintRace = buildAppWith(conn2).request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(ownerUser, ownerAuth),
-        body: JSON.stringify({ version: 2, teamId: raceDelTeam2, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: raceDelTeam2, os: 'linux', arch: 'x64' }),
       });
       await new Promise((r) => setTimeout(r, 80));
       delFirstBarrier.release();
@@ -5698,7 +5934,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const mintDemRace = buildAppWith(conn2).request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(adminUser, adminAuth),
-        body: JSON.stringify({ version: 2, teamId: raceDemTeam, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: raceDemTeam, os: 'linux', arch: 'x64' }),
       });
       await new Promise((r) => setTimeout(r, 80));
       demoteBarrier.release();
@@ -5900,7 +6136,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const blockedNew = await stageAReplicaA.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64' }),
     });
     expect(blockedNew.status).toBe(503);
     expect(await blockedNew.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
@@ -5908,7 +6144,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const blockedOld = await oldReplica.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64' }),
     });
     expect(blockedOld.status).toBe(400);
     expect(await db.queryOne('SELECT id FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1 AND target_team_id IS NOT NULL', [userId])).toBeNull();
@@ -5918,7 +6154,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const oldCmdMint = await oldReplica.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND }),
     });
     expect(oldCmdMint.status).toBe(200);
     const { ticket: cmdTicket, ticketId: cmdTicketId } = await oldCmdMint.json() as { ticket: string; ticketId: string };
@@ -5973,7 +6209,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const singleMint = await defaultSingleReplicaApp.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
     });
     expect(singleMint.status).toBe(200);
     // Clean up single-replica test row before Stage B promotion test begins.
@@ -6011,7 +6247,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const groupedMint = await singleEntryFetch('https://enroll.example.test/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         teamId,
         os: 'linux',
@@ -6051,7 +6287,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       const killMint = await killSwitchApp.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64' }),
       });
       expect(killMint.status).toBe(503);
       expect(await killMint.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
@@ -6079,7 +6315,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       const postRollbackMint = await appAfterRollback.request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(userId, o),
-        body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
       });
       expect(postRollbackMint.status).toBe(503);
     }
@@ -6215,7 +6451,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const brokenMint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         teamId,
         os: 'linux',
@@ -6272,7 +6508,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const mint1 = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         teamId,
         os: 'linux',
@@ -6286,7 +6522,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const mint2 = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
-      body: JSON.stringify({
+      body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN,
         version: 2,
         teamId,
         os: 'linux',
@@ -6405,7 +6641,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       const ungroupedMint = await appWithDb(conn1).request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(ownerUser, ownerAuth),
-        body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK }),
       });
       expect(ungroupedMint.status).toBe(200);
       const { ticketId: ungroupedId, ticket: ungroupedTicket } = await ungroupedMint.json() as { ticketId: string; ticket: string };
@@ -6416,7 +6652,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       const inflightMintPromise = appWithDb(mintBarrier.db).request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(ownerUser, ownerAuth),
-        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND }),
       });
       await mintBarrier.reached;
 
@@ -6468,7 +6704,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       const blockedMintPromise = appWithDb(conn2).request('/api/enroll/v2/ticket', {
         method: 'POST',
         headers: ticketHeaders(ownerUser, ownerAuth),
-        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+        body: JSON.stringify({ abiProfile: CONTROLLED_NODE_ABI_MODERN, version: 2, teamId, os: 'linux', arch: 'x64' }),
       });
       await new Promise((r) => setTimeout(r, 80));
       rollbackBarrier.release();

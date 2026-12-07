@@ -29,6 +29,7 @@ import {
   resolveControlledNodeRuntimeArch,
   type ControlledNodeArch,
   type ControlledNodeArtifactArch,
+  type ControlledNodeArtifactPair,
   type ControlledNodeOs,
 } from '../../../shared/controlled-node-artifacts.js';
 import { loadReleaseArtifactsManifest } from './controlled-node-artifact-distribution.js';
@@ -53,6 +54,7 @@ import {
 } from '../../../shared/desktop-release-manifest.js';
 import { DAEMON_UPGRADE_TARGET_LATEST, normalizeDaemonUpgradeTargetVersion } from '../../../shared/daemon-upgrade.js';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_MODERN,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_PROFILES,
@@ -1035,6 +1037,70 @@ export async function verifyDesktopReleaseManifestForNodeArtifact(
   return { ok: true, ...(releaseManifestSha256 ? { releaseManifestSha256 } : {}) };
 }
 
+export interface ControlledNodeArtifactBridgeResolution {
+  ok: true;
+  bridgedToEdge: boolean;
+  servedPair: ControlledNodeArtifactPair;
+  servedAbiProfile: ControlledNodeAbiProfile;
+  descriptor: ArtifactDescriptor;
+}
+
+/**
+ * Resolves the verified executable for a controlled-node download or upgrade.
+ * Legacy TS profiles (`modern`, `linux-glibc217`) seamlessly bridge to a
+ * verified Rust `edge` artifact whenever published, falling back to the
+ * requested legacy profile only when `edge` is absent.
+ */
+export async function resolveControlledNodeArtifactBridge(input: {
+  dir: string;
+  os: SupportedOs;
+  arch: SupportedArch;
+  requestedAbiProfile: ControlledNodeAbiProfile;
+  artifactCatalog?: ArtifactCatalog;
+}): Promise<
+  | ControlledNodeArtifactBridgeResolution
+  | { ok: false; target: ControlledNodeArtifactPair | null }
+> {
+  const catalog = input.artifactCatalog ?? defaultArtifactCatalog;
+  const artifactTarget = normalizeControlledNodeArtifactPair(input.os, input.arch, input.requestedAbiProfile);
+  if (!artifactTarget) {
+    return { ok: false, target: null };
+  }
+  if (input.requestedAbiProfile === CONTROLLED_NODE_ABI_MODERN
+    || input.requestedAbiProfile === CONTROLLED_NODE_ABI_GLIBC217) {
+    const edgeTarget = normalizeControlledNodeArtifactPair(input.os, input.arch, CONTROLLED_NODE_ABI_EDGE);
+    if (edgeTarget) {
+      const edgeVerified = await catalog.ensureVerified(
+        input.dir,
+        edgeTarget.os,
+        edgeTarget.arch,
+        CONTROLLED_NODE_ABI_EDGE,
+      );
+      if (edgeVerified.ok) {
+        return {
+          ok: true,
+          bridgedToEdge: true,
+          servedPair: edgeTarget,
+          servedAbiProfile: CONTROLLED_NODE_ABI_EDGE,
+          descriptor: edgeVerified.descriptor,
+        };
+      }
+    }
+  }
+  const targetAbi = artifactTarget.abiProfile ?? input.requestedAbiProfile;
+  const v = await catalog.ensureVerified(input.dir, artifactTarget.os, artifactTarget.arch, targetAbi);
+  if (!v.ok) {
+    return { ok: false, target: artifactTarget };
+  }
+  return {
+    ok: true,
+    bridgedToEdge: false,
+    servedPair: artifactTarget,
+    servedAbiProfile: targetAbi,
+    descriptor: v.descriptor,
+  };
+}
+
 export async function checkControlledNodeUpgradeArtifactAvailability(input: {
   os?: string | null;
   arch?: string | null;
@@ -1069,18 +1135,21 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
   if (!profile) {
     return { configured: true, available: false, reason: 'executable_not_built' };
   }
-  const artifactTarget = normalizeControlledNodeArtifactPair(os, resolvedArtifactArch, profile);
-  if (!artifactTarget) {
-    return { configured: true, available: false, reason: 'executable_not_built' };
-  }
-  const targetAbi = artifactTarget.abiProfile ?? profile;
   const catalog = input.artifactCatalog ?? defaultArtifactCatalog;
-  const v = await catalog.ensureVerified(dir, artifactTarget.os, artifactTarget.arch, targetAbi);
-  if (!v.ok) {
+  const resolved = await resolveControlledNodeArtifactBridge({
+    dir,
+    os,
+    arch: resolvedArtifactArch,
+    requestedAbiProfile: profile,
+    artifactCatalog: catalog,
+  });
+  if (!resolved.ok) {
     return { configured: true, available: false, reason: 'executable_not_built' };
   }
+  const { servedPair: artifactTarget, servedAbiProfile: targetAbi, descriptor } = resolved;
 
-  if (targetAbi === CONTROLLED_NODE_ABI_MODERN
+  if (!resolved.bridgedToEdge
+    && targetAbi === CONTROLLED_NODE_ABI_MODERN
     && artifactTarget.os === CONTROLLED_NODE_OS_WIN
     && artifactTarget.arch === CONTROLLED_NODE_ARCH_X64) {
     const workerRelease = await openRemoteDesktopWorkerArtifact(
@@ -1090,19 +1159,19 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
     if (!workerRelease) {
       return { configured: true, available: false, reason: 'remote_desktop_worker_not_built' };
     }
-    const workerVersionMatches = workerRelease.version === v.descriptor.version;
+    const workerVersionMatches = workerRelease.version === descriptor.version;
     await workerRelease.close();
     if (!workerVersionMatches) {
       return { configured: true, available: false, reason: 'windows_release_version_mismatch' };
     }
   }
 
-  if (targetAbi === CONTROLLED_NODE_ABI_MODERN) {
+  if (!resolved.bridgedToEdge && targetAbi === CONTROLLED_NODE_ABI_MODERN) {
     const manifestCheck = await verifyDesktopReleaseManifestForNodeArtifact(
       dir,
       artifactTarget.os,
       artifactTarget.arch,
-      v.descriptor,
+      descriptor,
       resolveControlledNodeRuntimeArch(rawArch),
     );
     if (!manifestCheck.ok) {
