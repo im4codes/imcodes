@@ -224,6 +224,66 @@ pub fn format_iso8601_utc(epoch_ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
+#[cfg(unix)]
+fn passwd_home_dir_for_uid_with_initial(uid: libc::uid_t, initial_buf_size: usize) -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_BUF_SIZE: usize = 1024 * 1024;
+    let mut buf_size = initial_buf_size.clamp(1, MAX_BUF_SIZE);
+
+    loop {
+        let mut buf = vec![0u8; buf_size];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(OsStr::from_bytes(bytes)));
+        }
+        if rc == libc::ERANGE && buf_size < MAX_BUF_SIZE {
+            buf_size = buf_size.saturating_mul(2).min(MAX_BUF_SIZE);
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn passwd_home_dir_for_uid(uid: libc::uid_t) -> Option<PathBuf> {
+    const DEFAULT_BUF_SIZE: usize = 1024;
+    let init_size = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => (n as usize).max(DEFAULT_BUF_SIZE),
+        _ => DEFAULT_BUF_SIZE,
+    };
+    passwd_home_dir_for_uid_with_initial(uid, init_size)
+}
+
+#[cfg(not(windows))]
+fn home_dir_from_env_and_fallback(
+    env_home: Option<std::ffi::OsString>,
+    passwd_fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = env_home.filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    passwd_fallback()
+}
+
 fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -234,9 +294,16 @@ fn home_dir() -> Option<PathBuf> {
                 _ => None,
             })
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        std::env::var_os("HOME").map(PathBuf::from)
+        home_dir_from_env_and_fallback(std::env::var_os("HOME"), || {
+            let uid = unsafe { libc::geteuid() };
+            passwd_home_dir_for_uid(uid)
+        })
+    }
+    #[cfg(all(not(windows), not(unix)))]
+    {
+        home_dir_from_env_and_fallback(std::env::var_os("HOME"), || None)
     }
 }
 
@@ -1670,19 +1737,26 @@ async fn handle_delete_attachment(
     );
 }
 
+fn resolve_sentinel_path_with(
+    path_str: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<PathBuf>, &'static str> {
+    let subdir = match path_str {
+        ":home:" => None,
+        ":desktop:" => Some("Desktop"),
+        ":downloads:" => Some("Downloads"),
+        ":documents:" => Some("Documents"),
+        _ => return Ok(None),
+    };
+    let home = resolve_home().ok_or("not_found")?;
+    Ok(Some(match subdir {
+        Some(sub) => home.join(sub),
+        None => home,
+    }))
+}
+
 fn resolve_sentinel_path(path_str: &str) -> Result<Option<PathBuf>, &'static str> {
-    let home = match home_dir() {
-        Some(h) => h,
-        None => return Err("not_found"),
-    };
-    let resolved = match path_str {
-        ":home:" => Some(home),
-        ":desktop:" => Some(home.join("Desktop")),
-        ":downloads:" => Some(home.join("Downloads")),
-        ":documents:" => Some(home.join("Documents")),
-        _ => None,
-    };
-    Ok(resolved)
+    resolve_sentinel_path_with(path_str, home_dir)
 }
 
 #[derive(Debug, Clone)]
@@ -2587,8 +2661,37 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(windows))]
+    struct HomeEnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(not(windows))]
+    impl HomeEnvGuard {
+        fn capture() -> Self {
+            Self {
+                prev: std::env::var_os("HOME"),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
     #[test]
     fn rejects_traversal_filenames_and_sensitive_home_dirs() {
+        #[cfg(not(windows))]
+        let _env_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(sanitize_upload_filename("../etc/passwd").is_err());
         assert!(sanitize_upload_filename("sub/file.txt").is_err());
         assert!(sanitize_upload_filename("hello.txt").is_ok());
@@ -3267,6 +3370,161 @@ mod tests {
         assert!(attachments.contains_key(att_ref["id"].as_str().unwrap()));
         assert!(!attachments.contains_key("old_0"));
         drop(attachments);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_sentinel_path_skips_home_lookup_for_non_sentinels() {
+        assert_eq!(
+            resolve_sentinel_path_with("/tmp", || panic!("home_dir must not be called")),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_sentinel_path_with("/var/log/syslog", || panic!("home_dir must not be called")),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_sentinel_path_with(":drives:", || panic!("home_dir must not be called")),
+            Ok(None)
+        );
+        assert_eq!(resolve_sentinel_path_with(":home:", || None), Err("not_found"));
+        assert_eq!(
+            resolve_sentinel_path_with(":desktop:", || Some(PathBuf::from("/srv/home"))),
+            Ok(Some(PathBuf::from("/srv/home/Desktop")))
+        );
+        assert_eq!(
+            resolve_sentinel_path_with(":downloads:", || Some(PathBuf::from("/srv/home"))),
+            Ok(Some(PathBuf::from("/srv/home/Downloads")))
+        );
+        assert_eq!(
+            resolve_sentinel_path_with(":documents:", || Some(PathBuf::from("/srv/home"))),
+            Ok(Some(PathBuf::from("/srv/home/Documents")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_dir_ignores_empty_env_and_resolves_passwd_uid_with_erange_resize() {
+        use std::ffi::OsString;
+
+        let uid = unsafe { libc::geteuid() };
+        let pw_home = passwd_home_dir_for_uid(uid).expect("effective uid has passwd entry");
+        assert!(!pw_home.as_os_str().is_empty());
+        assert!(pw_home.is_absolute());
+
+        // Force tiny initial buffer (1 byte) to exercise real ERANGE buffer doubling.
+        let pw_home_erange = passwd_home_dir_for_uid_with_initial(uid, 1)
+            .expect("ERANGE resize recovers passwd home");
+        assert_eq!(pw_home_erange, pw_home);
+
+        // Unset and empty HOME both fall back instead of returning PathBuf::from("").
+        assert_eq!(
+            home_dir_from_env_and_fallback(None, || Some(pw_home.clone())),
+            Some(pw_home.clone())
+        );
+        assert_eq!(
+            home_dir_from_env_and_fallback(Some(OsString::from("")), || Some(pw_home.clone())),
+            Some(pw_home.clone())
+        );
+        assert_eq!(
+            home_dir_from_env_and_fallback(
+                Some(OsString::from("/custom/env-home")),
+                || panic!("fallback must not run when HOME is non-empty"),
+            ),
+            Some(PathBuf::from("/custom/env-home"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_list_and_denied_home_dirs_work_when_home_unset_or_empty() {
+        let _env_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore_home = HomeEnvGuard::capture();
+
+        let dir = std::env::temp_dir().join(format!("imcodes_no_home_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probe.txt"), b"ok").unwrap();
+
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let pw_home = passwd_home_dir_for_uid(uid).expect("effective uid has passwd entry");
+
+        // 1) HOME completely unset (systemd Environment missing HOME).
+        std::env::remove_var("HOME");
+        assert_eq!(resolve_sentinel_path("/tmp"), Ok(None));
+        assert_eq!(home_dir().as_ref(), Some(&pw_home));
+        assert!(!is_canonical_path_allowed(&pw_home.join(".ssh").join("id_ed25519")));
+        assert!(!is_canonical_path_allowed(&pw_home.join(".gnupg")));
+        assert!(!is_canonical_path_allowed(&pw_home.join(".pki").join("nssdb")));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        rt.block_on(handle_directory_list(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "req-unset-explicit",
+                "path": dir.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+        ));
+        let explicit_reply = rt.block_on(rx.recv()).unwrap();
+        assert_eq!(explicit_reply["type"], "file.directory_list_done");
+
+        rt.block_on(handle_directory_list(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "req-unset-home",
+                "path": ":home:",
+            }),
+            &tx,
+            &auth_rx,
+        ));
+        let home_reply = rt.block_on(rx.recv()).unwrap();
+        assert_ne!(
+            home_reply.get("error").and_then(|v| v.as_str()),
+            Some("not_found"),
+            "unset HOME must not cause :home: to fail with not_found: {home_reply:?}"
+        );
+
+        // 2) HOME="" (empty env var must be treated as unset, never relative PathBuf::from("")).
+        std::env::set_var("HOME", "");
+        assert_eq!(home_dir().as_ref(), Some(&pw_home));
+        assert_eq!(
+            resolve_sentinel_path(":desktop:"),
+            Ok(Some(pw_home.join("Desktop")))
+        );
+        assert!(!is_canonical_path_allowed(&pw_home.join(".ssh").join("id_ed25519")));
+
+        rt.block_on(handle_directory_list(
+            &state,
+            &json!({
+                "type": "file.directory_list",
+                "requestId": "req-empty-explicit",
+                "path": dir.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+        ));
+        let empty_explicit_reply = rt.block_on(rx.recv()).unwrap();
+        assert_eq!(empty_explicit_reply["type"], "file.directory_list_done");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
