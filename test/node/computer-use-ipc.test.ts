@@ -17,6 +17,8 @@ import {
   windowsComputerUseHelperLaunchSpecForTest,
   windowsPipeClientAclCommand,
 } from '../../src/node/computer-use-ipc.js';
+import { COMPUTER_USE_SHELL_CONCURRENCY_LIMIT } from '../../shared/computer-use.js';
+import { ComputerUseWorker } from '../../src/node/computer-use-worker.js';
 import { allowWindowsNamedPipeClients } from '../../src/node/windows-user-session.js';
 import type { MacosComputerUseRuntime, MacosConsoleUser } from '../../src/node/macos-computer-use.js';
 import { downloadControlledNodeComputerUseHelper } from '../../src/node/self-upgrade.js';
@@ -94,8 +96,10 @@ describe('computer use IPC Windows pipe ACL', () => {
 });
 
 describe('computer use IPC deadline', () => {
-  it('keeps the full 900 second shell timeout plus transport cleanup buffer', () => {
-    expect(computerUseIpcDeadlineMs({ tool: 'shell_session1', timeoutMs: 900_000 })).toBe(905_000);
+  it('uses 1800s default and 3600s max for shell_session1 while keeping 30s/120s for GUI tools', () => {
+    expect(computerUseIpcDeadlineMs({ tool: 'shell_session1' })).toBe(1_805_000);
+    expect(computerUseIpcDeadlineMs({ tool: 'shell_session1', timeoutMs: 3_600_000 })).toBe(3_605_000);
+    expect(computerUseIpcDeadlineMs({ tool: 'list_apps' })).toBe(35_000);
     expect(computerUseIpcDeadlineMs({ tool: 'list_apps', timeoutMs: 120_000 })).toBe(125_000);
   });
 });
@@ -877,5 +881,121 @@ describe('computer use IPC macOS GUI-session boundary', () => {
     } finally {
       host.close();
     }
+  });
+
+  it('executes concurrent shell_session1 commands through ComputerUseWorker + ComputerUseIpcHost + runComputerUseIpcHelper without busy errors or head-of-line blocking', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-ipc-concurrent-shell-'));
+    dirs.push(dir);
+    let helperPromise: Promise<void> | undefined;
+    const closeRuntime = vi.fn(async () => {});
+    const sweepOrphans = vi.fn(async () => ({}));
+
+    const host = new ComputerUseIpcHost({
+      platform: 'linux',
+      arch: 'x64',
+      execPath: process.execPath,
+      resolveLinuxSessionUser: async () => null,
+      allowLinuxHelperFiles: async () => {},
+      authorizeLinuxComputerUseSocket: async () => {},
+      launchLinuxUserSessionHelper: (_exe, pipe) => {
+        helperPromise = runComputerUseIpcHelper(pipe, closeRuntime, sweepOrphans);
+      },
+    });
+    const worker = new ComputerUseWorker(undefined, host);
+
+    try {
+      const order: string[] = [];
+      const slow = worker.handle({
+        type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+        correlationId: 'corr-shell-slow-1',
+        tool: 'shell_session1',
+        arguments: { command: 'sleep 0.35; echo slow-done', shell: 'sh' },
+        timeoutMs: 10_000,
+      }).then((res) => {
+        order.push('slow');
+        return res;
+      });
+      const fast = worker.handle({
+        type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+        correlationId: 'corr-shell-fast-2',
+        tool: 'shell_session1',
+        arguments: { command: 'echo fast-done', shell: 'sh' },
+        timeoutMs: 10_000,
+      }).then((res) => {
+        order.push('fast');
+        return res;
+      });
+
+      const [slowRes, fastRes] = await Promise.all([slow, fast]);
+      expect(fastRes?.ok).toBe(true);
+      expect(slowRes?.ok).toBe(true);
+      expect(JSON.parse(fastRes!.content[0]!.text!).stdout).toContain('fast-done');
+      expect(JSON.parse(slowRes!.content[0]!.text!).stdout).toContain('slow-done');
+      expect(order).toEqual(['fast', 'slow']);
+    } finally {
+      worker.abortAll();
+      await helperPromise?.catch(() => {});
+    }
+  });
+
+  it('bounds concurrent shell_session1 calls at the cap while allowing concurrent GUI reads and keeping acting GUI calls exclusive', async () => {
+    const waiters: Array<() => void> = [];
+    const fakeHost = {
+      call: vi.fn((frame: { correlationId: string; tool: string }) => new Promise<any>((resolve) => {
+        waiters.push(() => resolve({
+          type: DAEMON_MSG.COMPUTER_USE_RESULT,
+          correlationId: frame.correlationId,
+          ok: true,
+          tool: frame.tool,
+          content: [{ type: 'text', text: 'ok' }],
+          durationMs: 1,
+        }));
+      })),
+      close: vi.fn(),
+    };
+    const worker = new ComputerUseWorker(undefined, fakeHost);
+
+    const shells = Array.from({ length: COMPUTER_USE_SHELL_CONCURRENCY_LIMIT }, (_, i) => worker.handle({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: `corr-shell-cap-${i}`,
+      tool: 'shell_session1',
+      arguments: { command: 'pwd' },
+    }));
+    await Promise.resolve();
+
+    const overCap = await worker.handle({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr-shell-over-cap',
+      tool: 'shell_session1',
+      arguments: { command: 'pwd' },
+    });
+    expect(overCap).toMatchObject({ ok: false, error: 'computer_use_busy' });
+
+    // Read-only GUI query and acting GUI click still proceed while shell_session1 runs
+    const readGui = worker.handle({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr-gui-read-1',
+      tool: 'list_apps',
+    });
+    const click1 = worker.handle({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr-gui-click-1',
+      tool: 'click',
+      arguments: { x: 1, y: 1 },
+    });
+    await Promise.resolve();
+
+    // Concurrent second acting GUI call must still be rejected as busy
+    const click2 = await worker.handle({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr-gui-click-2',
+      tool: 'click',
+      arguments: { x: 2, y: 2 },
+    });
+    expect(click2).toMatchObject({ ok: false, error: 'computer_use_busy' });
+
+    while (waiters.length > 0) waiters.shift()!();
+    const settled = await Promise.all([...shells, readGui, click1]);
+    expect(settled.every((r) => r?.ok === true)).toBe(true);
   });
 });

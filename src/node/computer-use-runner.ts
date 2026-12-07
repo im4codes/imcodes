@@ -16,6 +16,7 @@ import {
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+  computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   type ComputerUseContentItem,
   type ComputerUseRequest,
@@ -2519,7 +2520,7 @@ async function runBrowserUseTool(request: ComputerUseRequest, timeoutMs: number,
 export async function runComputerUseTool(request: ComputerUseRequest): Promise<ComputerUseResult> {
   const started = Date.now();
   const timeoutMs = Math.min(
-    Math.max(request.timeoutMs ?? COMPUTER_USE_DEFAULT_TIMEOUT_MS, COMPUTER_USE_MIN_TIMEOUT_MS),
+    Math.max(request.timeoutMs ?? computerUseDefaultTimeoutMs(request.tool), COMPUTER_USE_MIN_TIMEOUT_MS),
     computerUseMaxTimeoutMs(request.tool),
   );
   const argsObject = request.arguments ?? {};

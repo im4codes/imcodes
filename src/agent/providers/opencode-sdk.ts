@@ -42,6 +42,7 @@ import {
 import { composeProviderSystemText } from '../provider-context-routing.js';
 import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
+import { mcpClientCallOptions } from '../../../shared/mcp-tool-discovery.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
 import {
@@ -453,10 +454,11 @@ export class SharedOpenCodeHostMcpCoordinator {
               if (!bound) {
                 throw new Error(`MCP server "${tool.serverName}" tool "${tool.toolName}" is not bound to session ${toolContext.sessionID}`);
               }
+              const toolArgs = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
               const result = await bound.client.callTool(
-                { name: tool.toolName, arguments: (input && typeof input === 'object' ? input : {}) as Record<string, unknown> },
+                { name: tool.toolName, arguments: toolArgs },
                 undefined,
-                toolContext.signal ? { signal: toolContext.signal } : undefined,
+                mcpClientCallOptions(tool.toolName, toolContext.signal, toolArgs),
               );
               return formatMcpToolResult(result);
             },

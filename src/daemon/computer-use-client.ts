@@ -1,5 +1,8 @@
 import {
   COMPUTER_USE_HTTP_RESPONSE_MAX_BYTES,
+  COMPUTER_USE_MIN_TIMEOUT_MS,
+  computerUseDefaultTimeoutMs,
+  computerUseMaxTimeoutMs,
   decodeComputerUseHttpEnvelope,
   type ComputerUseHttpReason,
   type ComputerUseOutcome,
@@ -12,7 +15,13 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../shared/shared-machine-authority.js';
-import { buildNonEnvelopeHttpDiagnostic, buildTransportDiagnostic } from './machine-exec-client.js';
+import {
+  buildNonEnvelopeHttpDiagnostic,
+  buildTransportDiagnostic,
+  MACHINE_HTTP_CLIENT_BUFFER_MS,
+  MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
+  withLongMachineHttpDeadline,
+} from './machine-exec-client.js';
 
 export interface ComputerUseRemoteOptions {
   serverUrl: string;
@@ -71,46 +80,55 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string 
 
 export async function computerUseCall(opts: ComputerUseRemoteOptions): Promise<ComputerUseRemoteResult> {
   const doFetch = opts.fetchImpl ?? fetch;
+  const useDispatcher = opts.fetchImpl === undefined;
   const base = opts.serverUrl.replace(/\/+$/, '');
-  let res: Response;
-  try {
-    res = await doFetch(`${base}/api/machine/computer-use?serverId=${encodeURIComponent(opts.targetServerId)}`, {
-      method: 'POST',
-      headers: { ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority), 'content-type': 'application/json' },
-      body: JSON.stringify({
-        tool: opts.tool,
-        ...(opts.arguments ? { arguments: opts.arguments } : {}),
-        ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
-        ...(opts.resourceOwner ? { resourceOwner: opts.resourceOwner } : {}),
-      }),
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
-  } catch (err) {
-    return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
-  }
-  const indeterminateFromHttp = (parsedBody?: unknown): ComputerUseRemoteResult => {
-    const diagnostic = buildNonEnvelopeHttpDiagnostic(res, parsedBody);
-    return diagnostic
-      ? { outcome: 'dispatched_no_result', diagnostic }
-      : { outcome: 'dispatched_no_result' };
-  };
-  const text = await readBoundedText(res, COMPUTER_USE_HTTP_RESPONSE_MAX_BYTES);
-  if (text === null) return indeterminateFromHttp();
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
-  const decoded = decodeComputerUseHttpEnvelope(parsed);
-  if (!decoded.ok) return indeterminateFromHttp(parsed);
-  const outcome = decoded.value.outcome;
-  const httpStatus = outcome === 'not_dispatched' && typeof res.status === 'number' ? res.status : undefined;
-  const authorityInvalidated =
-    outcome === 'not_dispatched'
-    && res.status === 403
-    && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
-  return {
-    outcome,
-    ...(httpStatus !== undefined ? { httpStatus } : {}),
-    ...(decoded.value.result ? { result: decoded.value.result } : {}),
-    ...(decoded.value.reason ? { reason: decoded.value.reason } : {}),
-    ...(authorityInvalidated ? { authorityInvalidated: true } : {}),
-  };
+  const effectiveTimeoutMs = Math.min(
+    Math.max(opts.timeoutMs ?? computerUseDefaultTimeoutMs(opts.tool), COMPUTER_USE_MIN_TIMEOUT_MS),
+    computerUseMaxTimeoutMs(opts.tool),
+  );
+  const clientDeadlineMs = Math.min(effectiveTimeoutMs + MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS);
+
+  return await withLongMachineHttpDeadline(clientDeadlineMs, opts.signal, useDispatcher, async (extraInit) => {
+    let res: Response;
+    try {
+      res = await doFetch(`${base}/api/machine/computer-use?serverId=${encodeURIComponent(opts.targetServerId)}`, {
+        ...extraInit,
+        method: 'POST',
+        headers: { ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority), 'content-type': 'application/json' },
+        body: JSON.stringify({
+          tool: opts.tool,
+          ...(opts.arguments ? { arguments: opts.arguments } : {}),
+          ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+          ...(opts.resourceOwner ? { resourceOwner: opts.resourceOwner } : {}),
+        }),
+      });
+    } catch (err) {
+      return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
+    }
+    const indeterminateFromHttp = (parsedBody?: unknown): ComputerUseRemoteResult => {
+      const diagnostic = buildNonEnvelopeHttpDiagnostic(res, parsedBody);
+      return diagnostic
+        ? { outcome: 'dispatched_no_result', diagnostic }
+        : { outcome: 'dispatched_no_result' };
+    };
+    const text = await readBoundedText(res, COMPUTER_USE_HTTP_RESPONSE_MAX_BYTES);
+    if (text === null) return indeterminateFromHttp();
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
+    const decoded = decodeComputerUseHttpEnvelope(parsed);
+    if (!decoded.ok) return indeterminateFromHttp(parsed);
+    const outcome = decoded.value.outcome;
+    const httpStatus = outcome === 'not_dispatched' && typeof res.status === 'number' ? res.status : undefined;
+    const authorityInvalidated =
+      outcome === 'not_dispatched'
+      && res.status === 403
+      && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+    return {
+      outcome,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(decoded.value.result ? { result: decoded.value.result } : {}),
+      ...(decoded.value.reason ? { reason: decoded.value.reason } : {}),
+      ...(authorityInvalidated ? { authorityInvalidated: true } : {}),
+    };
+  });
 }

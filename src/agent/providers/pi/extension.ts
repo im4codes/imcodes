@@ -18,6 +18,7 @@ import {
   type PiLlmConfig,
 } from '../../../../shared/pi-agent.js';
 import { McpToolCatalog, type McpToolCatalogSnapshot } from '../../mcp-tool-catalog.js';
+import { mcpClientCallOptions } from '../../../../shared/mcp-tool-discovery.js';
 
 interface PiExtensionApi {
   registerProvider(name: string, config: Record<string, unknown>): void;
@@ -101,7 +102,7 @@ function registerPublishedTools(
         const response = await activeClient.callTool(
           { name: tool.name, arguments: params },
           undefined,
-          signal ? { signal } : undefined,
+          mcpClientCallOptions(tool.name, signal, params),
         );
         const blocks = normalizeMcpContent(response.content);
         if (response.isError) {

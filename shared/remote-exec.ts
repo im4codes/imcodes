@@ -50,8 +50,8 @@ export type NodeRoleRefusal = (typeof NODE_ROLE_REFUSAL)[keyof typeof NODE_ROLE_
 export const REMOTE_EXEC_SHELLS = ['powershell', 'cmd', 'bash', 'sh'] as const;
 export type RemoteExecShell = (typeof REMOTE_EXEC_SHELLS)[number];
 
-/** Default one-shot command timeout: 15 minutes. */
-export const REMOTE_EXEC_DEFAULT_TIMEOUT_MS = 900_000;
+/** Default one-shot command timeout: 30 minutes. */
+export const REMOTE_EXEC_DEFAULT_TIMEOUT_MS = 1_800_000;
 export const REMOTE_EXEC_MIN_TIMEOUT_MS = 1_000;
 /** Hard ceiling accepted by every remote-exec boundary: 1 hour. */
 export const REMOTE_EXEC_MAX_TIMEOUT_MS = 3_600_000;

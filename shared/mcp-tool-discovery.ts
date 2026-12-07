@@ -1,8 +1,10 @@
 import { ALIAS_MCP_TOOLS } from './alias-types.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from './capability-management.js';
+import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from './computer-use.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
+import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
@@ -269,3 +271,40 @@ export const MCP_TOOL_DISCOVERY_STATUS = Object.freeze({
 export const MCP_TOOL_DISCOVERY_REASON = Object.freeze({
   VALIDATION_FAILED: 'validation_failed',
 });
+
+export const LONG_RUNNING_MACHINE_MCP_TOOLS: ReadonlySet<string> = new Set([
+  MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+  MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+  MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE,
+  MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
+]);
+
+export const LONG_RUNNING_MACHINE_MCP_CALL_TIMEOUT_MS =
+  Math.max(REMOTE_EXEC_MAX_TIMEOUT_MS, COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS) + 75_000;
+
+/**
+ * Build `@modelcontextprotocol/sdk` `Client.callTool` options: SDK defaults
+ * `timeout` to 60s when omitted, so attach full machine headroom for long
+ * machine execution/transfer tools (including `mcp_tool_search` fallbackCall),
+ * while leaving ordinary calls unchanged (`undefined` when no `signal`).
+ */
+export function mcpClientCallOptions(
+  toolName: string,
+  signal?: AbortSignal,
+  args?: unknown,
+): { signal?: AbortSignal; timeout?: number } | undefined {
+  let effectiveName = toolName;
+  if (toolName === MCP_TOOL_DISCOVERY_NAME && args && typeof args === 'object' && !Array.isArray(args)) {
+    const fallbackCall = (args as { fallbackCall?: unknown }).fallbackCall;
+    if (fallbackCall && typeof fallbackCall === 'object' && !Array.isArray(fallbackCall)) {
+      const targetName = (fallbackCall as { name?: unknown }).name;
+      if (typeof targetName === 'string') effectiveName = targetName;
+    }
+  }
+  const needsLongTimeout = LONG_RUNNING_MACHINE_MCP_TOOLS.has(effectiveName);
+  if (!signal && !needsLongTimeout) return undefined;
+  return {
+    ...(signal ? { signal } : {}),
+    ...(needsLongTimeout ? { timeout: LONG_RUNNING_MACHINE_MCP_CALL_TIMEOUT_MS } : {}),
+  };
+}

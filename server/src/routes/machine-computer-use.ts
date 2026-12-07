@@ -8,8 +8,8 @@ import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
-  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_HTTP_REASON,
+  computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
   validateComputerUseFrame,
@@ -80,7 +80,7 @@ function outcomeFor(dispatch: { online: boolean; result?: ComputerUseResult }): 
 
 export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' | 'timeoutMs'>): number {
   const nodeTimeout = Math.min(
-    frame.timeoutMs ?? COMPUTER_USE_DEFAULT_TIMEOUT_MS,
+    frame.timeoutMs ?? computerUseDefaultTimeoutMs(frame.tool),
     computerUseMaxTimeoutMs(frame.tool),
   );
   return nodeTimeout + DEFAULT_RELAY_DEADLINE_BUFFER_MS;

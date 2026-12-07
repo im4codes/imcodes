@@ -115,6 +115,17 @@ import { P2P_DAEMON_RPC_PATH, type P2pMcpToolName } from '../../shared/p2p-mcp-t
 import { probeExecutionPoolSdks, type ExecutionPoolSdkProbeResult } from './sdk-execution-pool-probe.js';
 import { getCachedSupervisorDefaults, refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { fileTransferMcpTimeoutMs } from '../../shared/transport/file-transfer.js';
+import {
+  COMPUTER_USE_MIN_TIMEOUT_MS,
+  computerUseDefaultTimeoutMs,
+  computerUseMaxTimeoutMs,
+  isComputerUseTool,
+} from '../../shared/computer-use.js';
+import {
+  REMOTE_EXEC_DEFAULT_TIMEOUT_MS,
+  REMOTE_EXEC_MAX_TIMEOUT_MS,
+  REMOTE_EXEC_MIN_TIMEOUT_MS,
+} from '../../shared/remote-exec.js';
 import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
 import {
   PARTICIPANT_TURN_TOOL_REFUSAL,
@@ -169,6 +180,56 @@ const MEMORY_MCP_NON_MODEL_RSS_HEADROOM_BYTES = 512 * 1024 * 1024;
 const MEMORY_MCP_DEFAULT_RSS_HEADROOM_BYTES =
   EMBEDDING_MODEL_RSS_BUDGET_BYTES + MEMORY_MCP_NON_MODEL_RSS_HEADROOM_BYTES;
 const MEMORY_MCP_DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const MACHINE_MCP_TIMEOUT_HEADROOM_MS = 60_000;
+
+/**
+ * Compute per-invocation resource-guard timeout override for long-running
+ * machine operations (`send_file_to_machine`, `fetch_file_from_machine`,
+ * `exec_remote`, `computer_use_call`) so they are not cut off at the ordinary
+ * 120s MCP guard timeout.
+ */
+export async function resolveOperationGuardTimeoutMs(
+  name: string,
+  args: unknown[],
+  defaultRequestTimeoutMs = MEMORY_MCP_DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<number | undefined> {
+  const input = args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
+    ? (args[0] as Record<string, unknown>)
+    : undefined;
+  if (name === MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE
+    || name === MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE) {
+    const sourcePath = input?.sourcePath;
+    if (name === MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE && typeof sourcePath === 'string') {
+      const size = await stat(sourcePath).then((value) => value.size).catch(() => undefined);
+      return fileTransferMcpTimeoutMs(size);
+    }
+    return fileTransferMcpTimeoutMs();
+  }
+  if (name === MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE) {
+    const rawTimeout = typeof input?.timeoutMs === 'number' && Number.isInteger(input.timeoutMs)
+      ? input.timeoutMs
+      : REMOTE_EXEC_DEFAULT_TIMEOUT_MS;
+    const effective = Math.min(Math.max(rawTimeout, REMOTE_EXEC_MIN_TIMEOUT_MS), REMOTE_EXEC_MAX_TIMEOUT_MS);
+    return Math.min(
+      Math.max(effective + MACHINE_MCP_TIMEOUT_HEADROOM_MS, defaultRequestTimeoutMs),
+      REMOTE_EXEC_MAX_TIMEOUT_MS + MACHINE_MCP_TIMEOUT_HEADROOM_MS,
+    );
+  }
+  if (name === MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL) {
+    const tool = input?.tool;
+    if (!isComputerUseTool(tool)) return undefined;
+    const rawTimeout = typeof input?.timeoutMs === 'number' && Number.isInteger(input.timeoutMs)
+      ? input.timeoutMs
+      : computerUseDefaultTimeoutMs(tool);
+    const maxForTool = computerUseMaxTimeoutMs(tool);
+    const effective = Math.min(Math.max(rawTimeout, COMPUTER_USE_MIN_TIMEOUT_MS), maxForTool);
+    return Math.min(
+      Math.max(effective + MACHINE_MCP_TIMEOUT_HEADROOM_MS, defaultRequestTimeoutMs),
+      maxForTool + MACHINE_MCP_TIMEOUT_HEADROOM_MS,
+    );
+  }
+  return undefined;
+}
 
 function positiveEnvNumber(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
@@ -352,22 +413,6 @@ function installMemoryMcpResourceGuard(
   daemonAdmissionEnabled: boolean,
   daemonAdmissionOwner: SessionResourceOwner | null,
 ): void {
-  const transferTimeout = async (name: string, args: unknown[]): Promise<number | undefined> => {
-    if (name !== MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE
-      && name !== MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE) return undefined;
-    const input = args[0];
-    const sourcePath = input && typeof input === 'object' && !Array.isArray(input)
-      ? (input as { sourcePath?: unknown }).sourcePath
-      : undefined;
-    if (name === MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE && typeof sourcePath === 'string') {
-      const size = await stat(sourcePath).then((value) => value.size).catch(() => undefined);
-      return fileTransferMcpTimeoutMs(size);
-    }
-    // A remote fetch has no local size metadata before its path handle is
-    // opened. Use the transfer floor; the direct/relay attempts each have
-    // their own bounded timers and the MCP operation can still be retried.
-    return fileTransferMcpTimeoutMs();
-  };
   const original = server.registerTool.bind(server);
   server.registerTool = ((name: string, config: unknown, callback: (...args: unknown[]) => unknown) => {
     const guarded = async (...args: unknown[]) => guard.run(name, async () => {
@@ -380,7 +425,7 @@ function installMemoryMcpResourceGuard(
       } finally {
         await releaseDaemonTaskAdmission(caller, daemonAdmissionOwner, lease);
       }
-    }, await transferTimeout(name, args));
+    }, await resolveOperationGuardTimeoutMs(name, args, guard.requestTimeoutMs));
     return original(
       name,
       config as Parameters<typeof original>[1],

@@ -170,9 +170,9 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
     expect(await handlers[computerUseCall]({ machine: 'm', tool: 'list_apps', timeoutMs: 120_001 })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
     expect(computerUse).not.toHaveBeenCalled();
 
-    expect(await handlers[computerUseCall]({ machine: '^^(m)', tool: 'shell_session1', timeoutMs: 900_000 })).toMatchObject({ status: 'ok', outcome: 'completed' });
-    expect(computerUse).toHaveBeenCalledWith(expect.objectContaining({ machine: 'm', tool: 'shell_session1', timeoutMs: 900_000 }));
-    expect(await handlers[computerUseCall]({ machine: 'm', tool: 'shell_session1', timeoutMs: 900_001 })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+    expect(await handlers[computerUseCall]({ machine: '^^(m)', tool: 'shell_session1', timeoutMs: 3_600_000 })).toMatchObject({ status: 'ok', outcome: 'completed' });
+    expect(computerUse).toHaveBeenCalledWith(expect.objectContaining({ machine: 'm', tool: 'shell_session1', timeoutMs: 3_600_000 }));
+    expect(await handlers[computerUseCall]({ machine: 'm', tool: 'shell_session1', timeoutMs: 3_600_001 })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
     expect(computerUse).toHaveBeenCalledTimes(1);
   });
 

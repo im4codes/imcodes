@@ -69,8 +69,12 @@ export const COMPUTER_USE_DEFAULT_TIMEOUT_MS = 30_000;
 export const COMPUTER_USE_MIN_TIMEOUT_MS = 1_000;
 /** Maximum for GUI and browser Computer Use methods. */
 export const COMPUTER_USE_MAX_TIMEOUT_MS = 120_000;
-/** Maximum for the active-user shell; intentionally longer than GUI actions. */
-export const COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS = 900_000;
+/** Default for the active-user shell when timeoutMs is omitted: 30 minutes. */
+export const COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS = 1_800_000;
+/** Maximum for the active-user shell; intentionally longer than GUI actions: 1 hour. */
+export const COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS = 3_600_000;
+/** Maximum concurrent shell_session1 executions per controlled node. */
+export const COMPUTER_USE_SHELL_CONCURRENCY_LIMIT = 8;
 export const COMPUTER_USE_MAX_ARGUMENT_BYTES = 64 * 1024;
 export const COMPUTER_USE_MAX_TEXT_BYTES = 256 * 1024;
 export const COMPUTER_USE_MAX_IMAGE_BASE64_BYTES = 2 * 1024 * 1024;
@@ -153,6 +157,12 @@ export function utf8ByteLength(value: string): number {
   return Buffer.byteLength(value, 'utf8');
 }
 
+export function computerUseDefaultTimeoutMs(tool: ComputerUseToolName): number {
+  return tool === 'shell_session1'
+    ? COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS
+    : COMPUTER_USE_DEFAULT_TIMEOUT_MS;
+}
+
 export function computerUseMaxTimeoutMs(tool: ComputerUseToolName): number {
   return tool === 'shell_session1'
     ? COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS
@@ -163,7 +173,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isToolName(value: unknown): value is ComputerUseToolName {
+export function isComputerUseTool(value: unknown): value is ComputerUseToolName {
   return typeof value === 'string' && (COMPUTER_USE_TOOLS as readonly string[]).includes(value);
 }
 
@@ -193,7 +203,7 @@ export function validateComputerUseFrame(raw: unknown): ValidationResult<Compute
   for (const key of Object.keys(raw)) if (!COMPUTER_USE_REQUEST_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
   if (raw.type !== DAEMON_COMMAND_TYPES.COMPUTER_USE) return { ok: false, error: 'invalid_type' };
   if (typeof raw.correlationId !== 'string' || raw.correlationId.length < 8 || raw.correlationId.length > 128) return { ok: false, error: 'invalid_correlationId' };
-  if (!isToolName(raw.tool)) return { ok: false, error: 'invalid_tool' };
+  if (!isComputerUseTool(raw.tool)) return { ok: false, error: 'invalid_tool' };
   if (raw.arguments !== undefined && !isRecord(raw.arguments)) return { ok: false, error: 'invalid_arguments' };
   if (raw.arguments !== undefined && utf8ByteLength(JSON.stringify(raw.arguments)) > COMPUTER_USE_MAX_ARGUMENT_BYTES) return { ok: false, error: 'arguments_too_large' };
   const timeoutMs = raw.timeoutMs;
@@ -224,7 +234,7 @@ export function validateComputerUseResultFrame(raw: unknown): ValidationResult<C
   for (const key of Object.keys(raw)) if (!COMPUTER_USE_RESULT_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
   if (raw.type !== DAEMON_MSG.COMPUTER_USE_RESULT) return { ok: false, error: 'invalid_type' };
   if (typeof raw.correlationId !== 'string' || raw.correlationId.length < 8 || raw.correlationId.length > 128) return { ok: false, error: 'invalid_correlationId' };
-  if (!isToolName(raw.tool)) return { ok: false, error: 'invalid_tool' };
+  if (!isComputerUseTool(raw.tool)) return { ok: false, error: 'invalid_tool' };
   if (typeof raw.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
   if (!Array.isArray(raw.content) || !raw.content.every(isContentItem)) return { ok: false, error: 'invalid_content' };
   const durationMs = raw.durationMs;
@@ -321,7 +331,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
     case 'tools':
       return [
         `Available tools: ${COMPUTER_USE_TOOLS.join(', ')}.`,
-        'shell_session1: run a bounded shell command in the active logged-in user session through the IPC helper; its requested timeout may be 1,000..900,000 ms. For SYSTEM/session-0 shell use exec_remote instead.',
+        `shell_session1: run a bounded shell command in the active logged-in user session through the IPC helper; its requested timeout may be ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms). For SYSTEM/session-0 shell use exec_remote instead.`,
         'list_apps: enumerate controllable GUI apps.',
         'get_app_state: inspect one app/window accessibility tree. Output shows at most 200 nodes by default; pass maxNodes=1..1500 to bound returned nodes and maxDepth=1..80 to limit collected depth. When bounded, the text ends with "truncated: N nodes omitted".',
         'accessibility_tree: read-only semantic UI observation through the signed helper accessibility tree (AX on macOS, UI Automation on Windows, AT-SPI when available). It is an explicit alias of get_app_state; permissions or unsupported platforms return an actionable error and do not affect screenshot/input tools.',
@@ -329,7 +339,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'type_text, press_key, set_value: keyboard/value actions.',
         'Arguments are open-computer-use-compatible. Call accessibility_tree or get_app_state first to find app ids and element indexes; only displayed element indexes are safe to reuse. If a target was omitted, narrow the app/window or increase maxNodes and refresh state. Pure coordinate click may skip state and uses a Windows fast path when possible.',
         'Action results omit screenshots and full UI state by default for low-latency control. Pass arguments.includeState=true to return state text, or includeImage=true to request a compressed image; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840.',
-        'GUI and browser methods keep the 1,000..120,000 ms timeout range; only shell_session1 permits up to 900,000 ms.',
+        `GUI and browser methods keep the ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms timeout range; only shell_session1 permits up to ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms).`,
         `exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects the unknown timeout field. Also self-limit the command inside command with the target shell/platform timeout facility (for example GNU timeout 30s command).`,
       ].join('\n');
     case 'browser':

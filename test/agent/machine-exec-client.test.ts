@@ -501,4 +501,47 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
     expect(listTransport.message).toContain('wait briefly and retry');
     expect(listTransport.message).not.toContain('secret-bearer-123');
   });
+
+  it('wires long HTTP deadlines and server relay/HTTP timeout caps for 1800s–3600s execution', async () => {
+    const {
+      MACHINE_HTTP_CLIENT_BUFFER_MS,
+      MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
+      withLongMachineHttpDeadline,
+    } = await import('../../src/daemon/machine-exec-client.js');
+    const { computerUseCall } = await import('../../src/daemon/computer-use-client.js');
+    const { encodeComputerUseHttpEnvelope } = await import('../../shared/computer-use.js');
+
+    expect(MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS).toBe(3_660_000);
+    expect(MACHINE_HTTP_CLIENT_BUFFER_MS).toBe(45_000);
+
+    let capturedSignal: AbortSignal | undefined;
+    const cuRes = await computerUseCall({
+      serverUrl: 'http://127.0.0.1:19100',
+      sourceServerId: 'src-1',
+      sourceToken: 'tok-1',
+      targetServerId: 'tgt-1',
+      tool: 'shell_session1',
+      timeoutMs: 3_600_000,
+      fetchImpl: (async (_u, init) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Response(JSON.stringify(encodeComputerUseHttpEnvelope('completed', {
+          correlationId: 'cu-12345678',
+          ok: true,
+          tool: 'shell_session1',
+          content: [{ type: 'text', text: 'ok' }],
+          durationMs: 10,
+        })), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    expect(cuRes.outcome).toBe('completed');
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Ensure withLongMachineHttpDeadline attaches a long-timeout undici dispatcher when real fetch is selected
+    await withLongMachineHttpDeadline(10_000, undefined, true, async (init) => {
+      const dispatcher = (init as unknown as { dispatcher?: unknown }).dispatcher;
+      expect(dispatcher).toBeDefined();
+      return null;
+    });
+  });
 });

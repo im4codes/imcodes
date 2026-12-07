@@ -17,6 +17,7 @@
 //   * `listMachines` throws a typed `MachineControlPlaneError` (kind `unbound` /
 //     `transport` / `http_status` / `malformed`) on any failure — only a valid,
 //     bounded `{machines:[...]}` with canonical items is a real account list.
+import { Agent as UndiciAgent } from 'undici';
 import {
   canonicalMachineOs,
   decodeMachineExecHttpEnvelope,
@@ -26,6 +27,9 @@ import {
   MACHINE_EXEC_HTTP_STREAM_MAX_BYTES,
   MACHINE_LIST_MAX_ITEMS,
   NODE_ROLE,
+  REMOTE_EXEC_DEFAULT_TIMEOUT_MS,
+  REMOTE_EXEC_MAX_TIMEOUT_MS,
+  REMOTE_EXEC_MIN_TIMEOUT_MS,
   isMachineAccessRole,
   type RemoteExecOutcome,
   type RemoteExecOutputChunk,
@@ -105,6 +109,57 @@ export class MachineControlPlaneError extends Error {
 
 const MAX_ERROR_BODY_BYTES = 16_384;
 const SAFE_DIAGNOSTIC_TEXT_MAX_CHARS = 160;
+export const MACHINE_HTTP_CLIENT_BUFFER_MS = 45_000;
+export const MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS = REMOTE_EXEC_MAX_TIMEOUT_MS + 60_000;
+
+let longMachineHttpDispatcher: UndiciAgent | null = null;
+
+function getLongMachineHttpDispatcher(): UndiciAgent {
+  if (!longMachineHttpDispatcher) {
+    longMachineHttpDispatcher = new UndiciAgent({
+      headersTimeout: MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
+      bodyTimeout: MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
+    });
+  }
+  return longMachineHttpDispatcher;
+}
+
+/**
+ * Run an HTTP machine-relay fetch + body read under an explicit long deadline
+ * and an undici dispatcher whose headersTimeout/bodyTimeout outlast 300s Node
+ * defaults (up to 3,660,000ms). Skips attaching a custom undici dispatcher when
+ * a caller/test injects `fetchImpl`.
+ */
+export async function withLongMachineHttpDeadline<T>(
+  deadlineMs: number,
+  parentSignal: AbortSignal | undefined,
+  useDispatcher: boolean,
+  run: (extraInit: RequestInit) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out', 'TimeoutError'));
+  }, deadlineMs);
+  timer.unref?.();
+  const extraInit: RequestInit = {
+    signal: controller.signal,
+    ...(useDispatcher ? ({ dispatcher: getLongMachineHttpDispatcher() } as unknown as RequestInit) : {}),
+  };
+  try {
+    return await run(extraInit);
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
+}
 
 const SAFE_CONTROL_PLANE_CODE_SET: ReadonlySet<string> = new Set([
   ...Object.values(MACHINE_DENIAL_REASON),
@@ -582,53 +637,62 @@ async function readExecStream(
 /** Run a one-shot command on a controlled target via the relay. Never throws; ambiguity → indeterminate. */
 export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteResult> {
   const doFetch = opts.fetchImpl ?? fetch;
+  const useDispatcher = opts.fetchImpl === undefined;
   const base = opts.serverUrl.replace(/\/+$/, '');
   const url = `${base}/api/machine/exec?serverId=${encodeURIComponent(opts.targetServerId)}`;
-  let res: Response;
-  try {
-    res = await doFetch(url, {
-      method: 'POST',
-      headers: {
-        ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
-        'content-type': 'application/json',
-        ...(opts.onOutput ? { accept: MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE } : {}),
-      },
-      body: JSON.stringify({
-        command: opts.command,
-        ...(opts.shell ? { shell: opts.shell } : {}),
-        ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
-      }),
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
-  } catch (err) {
-    // Transport failed AFTER the request may have been sent → indeterminate.
-    return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
-  }
-  const indeterminateFromHttp = (parsedBody?: unknown): ExecRemoteResult => {
-    const diagnostic = buildNonEnvelopeHttpDiagnostic(res, parsedBody);
-    return diagnostic
-      ? { outcome: 'dispatched_no_result', diagnostic }
-      : { outcome: 'dispatched_no_result' };
-  };
-  const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
-  if (contentType.includes(MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE)) {
-    return await readExecStream(res, opts.onOutput) ?? indeterminateFromHttp();
-  }
-  const text = await readBoundedText(res, MACHINE_EXEC_HTTP_RESPONSE_MAX_BYTES);
-  if (text === null) return indeterminateFromHttp();
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
-  const decoded = decodeMachineExecHttpEnvelope(parsed);
-  if (!decoded.ok) return indeterminateFromHttp(parsed);
-  const result = resultFromEnvelope(decoded.value, res.status);
-  if (
-    result.outcome === 'not_dispatched'
-    && res.status === 403
-    && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON
-  ) {
-    result.authorityInvalidated = true;
-  }
-  return result;
+  const effectiveTimeoutMs = Math.min(
+    Math.max(opts.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT_MS, REMOTE_EXEC_MIN_TIMEOUT_MS),
+    REMOTE_EXEC_MAX_TIMEOUT_MS,
+  );
+  const clientDeadlineMs = Math.min(effectiveTimeoutMs + MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS);
+
+  return await withLongMachineHttpDeadline(clientDeadlineMs, opts.signal, useDispatcher, async (extraInit) => {
+    let res: Response;
+    try {
+      res = await doFetch(url, {
+        ...extraInit,
+        method: 'POST',
+        headers: {
+          ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
+          'content-type': 'application/json',
+          ...(opts.onOutput ? { accept: MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE } : {}),
+        },
+        body: JSON.stringify({
+          command: opts.command,
+          ...(opts.shell ? { shell: opts.shell } : {}),
+          ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+        }),
+      });
+    } catch (err) {
+      // Transport failed AFTER the request may have been sent → indeterminate.
+      return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
+    }
+    const indeterminateFromHttp = (parsedBody?: unknown): ExecRemoteResult => {
+      const diagnostic = buildNonEnvelopeHttpDiagnostic(res, parsedBody);
+      return diagnostic
+        ? { outcome: 'dispatched_no_result', diagnostic }
+        : { outcome: 'dispatched_no_result' };
+    };
+    const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
+    if (contentType.includes(MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE)) {
+      return await readExecStream(res, opts.onOutput) ?? indeterminateFromHttp();
+    }
+    const text = await readBoundedText(res, MACHINE_EXEC_HTTP_RESPONSE_MAX_BYTES);
+    if (text === null) return indeterminateFromHttp();
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch { return indeterminateFromHttp(); }
+    const decoded = decodeMachineExecHttpEnvelope(parsed);
+    if (!decoded.ok) return indeterminateFromHttp(parsed);
+    const result = resultFromEnvelope(decoded.value, res.status);
+    if (
+      result.outcome === 'not_dispatched'
+      && res.status === 403
+      && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON
+    ) {
+      result.authorityInvalidated = true;
+    }
+    return result;
+  });
 }
 
 export type MachineListItem = MachineSummary & { nodeId: string; refName: string; displayName: string; execEnabled: boolean };

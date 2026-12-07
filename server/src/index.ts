@@ -96,6 +96,8 @@ import { downloadsRoutes } from './routes/downloads.js';
 import { enrollRoutes, runEnrollmentRetention } from './routes/enroll.js';
 import { controlledNodeInstallCommandRoutes } from './routes/controlled-node-install.js';
 import { CONTROLLED_NODE_INSTALL_COMMAND_PATH } from './services/controlled-node-install-command.js';
+import { REMOTE_EXEC_MAX_TIMEOUT_MS } from '../../shared/remote-exec.js';
+import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from '../../shared/computer-use.js';
 import { machinesRoutes } from './routes/machines.js';
 import { machineExecRoutes } from './routes/machine-exec.js';
 import { machineComputerUseRoutes } from './routes/machine-computer-use.js';
@@ -2048,6 +2050,13 @@ type DrainableHttpServer = {
  * Terminate upgraded WebSocket clients and drain HTTP servers within a bounded grace window
  * so active daemon/browser sockets never hang shutdown before `db.close()` and `process.exit(0)`.
  */
+export const SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS =
+  Math.max(REMOTE_EXEC_MAX_TIMEOUT_MS, COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS) + 60_000;
+
+export function configureServerHttpTimeouts(server: { requestTimeout?: number }): void {
+  server.requestTimeout = SERVER_MACHINE_HTTP_REQUEST_TIMEOUT_MS;
+}
+
 export async function closeHttpServersWithBoundedDrain(params: {
   httpServer: DrainableHttpServer;
   wopiHttpServer?: DrainableHttpServer | null;
@@ -2230,6 +2239,7 @@ async function main() {
     logger.info({ port: info.port, host: bindHost }, 'IM.codes server started');
     scheduleCrons(env);
   });
+  configureServerHttpTimeouts(httpServer as unknown as { requestTimeout?: number });
 
   // Start private internal WOPI listener when Collabora is enabled so allowDownload=false
   // backend GetFile traffic arrives on a non-public ingress never routed by Caddy.

@@ -35,11 +35,11 @@ describe('machine MCP tools join the contract surface (10.12)', () => {
     const c = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE];
     const shell = c.inputSchema.properties?.shell;
     const timeout = c.inputSchema.properties?.timeoutMs;
-    expect(REMOTE_EXEC_DEFAULT_TIMEOUT_MS).toBe(900_000);
+    expect(REMOTE_EXEC_DEFAULT_TIMEOUT_MS).toBe(1_800_000);
     expect(REMOTE_EXEC_MAX_TIMEOUT_MS).toBe(3_600_000);
     expect(shell?.enum).toEqual([...REMOTE_EXEC_SHELLS]);
     expect(timeout?.maximum).toBe(REMOTE_EXEC_MAX_TIMEOUT_MS);
-    expect(timeout?.description).toContain('defaults to 900000');
+    expect(timeout?.description).toContain('defaults to 1800000');
     expect(timeout?.description).toContain('3600000');
   });
 

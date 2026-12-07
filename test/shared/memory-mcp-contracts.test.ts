@@ -213,14 +213,16 @@ describe('memory MCP shared contracts', () => {
     expect(deliveryMode?.description).toContain('never inserts into the active turn');
   });
 
-  it('advertises the active-user shell 900 second timeout without widening GUI methods', () => {
+  it('advertises the active-user shell 3600 second max timeout and 1800 second default without widening GUI methods', () => {
     const call = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL];
     const timeout = call.inputSchema.properties?.timeoutMs as { minimum?: number; maximum?: number; description?: string } | undefined;
-    expect(timeout).toMatchObject({ minimum: 1_000, maximum: 900_000 });
+    expect(timeout).toMatchObject({ minimum: 1_000, maximum: 3_600_000 });
     expect(timeout?.description).toContain('GUI/browser');
     expect(timeout?.description).toContain('120000');
+    expect(timeout?.description).toContain('default 30000');
     expect(timeout?.description).toContain('shell_session1');
-    expect(timeout?.description).toContain('900000');
+    expect(timeout?.description).toContain('3600000');
+    expect(timeout?.description).toContain('default 1800000');
   });
 
   it('directs shell and executable intent to exec_remote instead of GUI OCU', () => {
@@ -518,6 +520,19 @@ describe('memory MCP shared contracts', () => {
       sourceServerId: 'attacker-2',
     });
     expect(stripped).toEqual({ projectionId: 'p1' });
+  });
+
+  it('attaches full machine timeout options only for long-running machine tools and fallbackCall targets', async () => {
+    const {
+      LONG_RUNNING_MACHINE_MCP_CALL_TIMEOUT_MS,
+      mcpClientCallOptions,
+    } = await import('../../shared/mcp-tool-discovery.js');
+    expect(LONG_RUNNING_MACHINE_MCP_CALL_TIMEOUT_MS).toBe(3_675_000);
+    expect(mcpClientCallOptions('send_message')).toBeUndefined();
+    expect(mcpClientCallOptions('exec_remote')).toEqual({ timeout: 3_675_000 });
+    expect(mcpClientCallOptions('computer_use_call')).toEqual({ timeout: 3_675_000 });
+    expect(mcpClientCallOptions('mcp_tool_search', undefined, { fallbackCall: { name: 'computer_use_call', arguments: {} } })).toEqual({ timeout: 3_675_000 });
+    expect(mcpClientCallOptions('mcp_tool_search', undefined, { query: 'ocu' })).toBeUndefined();
   });
 });
     const preflight = MEMORY_MCP_TOOL_CONTRACTS[

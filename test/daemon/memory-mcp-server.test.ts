@@ -41,6 +41,7 @@ import {
   createResourceOwnerHookWithEpochRefresh,
   mergeDefaultToolDeps,
   postHookSend,
+  resolveOperationGuardTimeoutMs,
 } from '../../src/daemon/memory-mcp-server.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { MemoryMcpResourceGuard } from '../../src/daemon/memory-mcp-resource-guard.js';
@@ -389,6 +390,79 @@ describe('memory MCP stdio server', () => {
       await client.close();
       await server.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives shell_session1 and exec_remote 1800s default / 3600s max guard headroom past 120s without aborting', async () => {
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, [{}], 120_000)).toBe(1_860_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, [{ timeoutMs: 3_600_000 }], 120_000)).toBe(3_660_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'shell_session1' }], 120_000)).toBe(1_860_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'shell_session1', timeoutMs: 3_600_000 }], 120_000)).toBe(3_660_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'click' }], 120_000)).toBe(120_000);
+    expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY, [{}], 120_000)).toBeUndefined();
+
+    vi.useFakeTimers();
+    try {
+      const guard = new MemoryMcpResourceGuard({
+        maxConcurrent: 4,
+        maxRssBytes: Number.MAX_SAFE_INTEGER,
+        requestTimeoutMs: 120_000,
+        memoryUsage: () => ({ rss: 1 }),
+      });
+      const caller: McpRuntimeCaller = {
+        transport: 'stdio', userId: 'user-1', namespace, sessionName: 'deck_proj_brain',
+        projectName: 'proj', projectRoot: '/tmp/proj', serverId: 'srv-1', providerId: 'codex-sdk',
+      };
+      let resolveShell!: () => void;
+      let resolveExec!: () => void;
+      const computerUseCall = vi.fn(() => new Promise<{ outcome: 'completed'; result: { correlationId: string; ok: boolean; tool: 'shell_session1'; content: Array<{ type: 'text'; text: string }>; durationMs: number } }>((resolve) => {
+        resolveShell = () => resolve({
+          outcome: 'completed',
+          result: { correlationId: 'corr-1234', ok: true, tool: 'shell_session1', content: [{ type: 'text', text: 'built' }], durationMs: 200_000 },
+        });
+      }));
+      const execRemote = vi.fn(() => new Promise<{ outcome: 'completed'; ok: boolean; exitCode: number; stdout: string; stderr: string; timedOut: boolean; truncated: boolean; durationMs: number }>((resolve) => {
+        resolveExec = () => resolve({ outcome: 'completed', ok: true, exitCode: 0, stdout: 'done', stderr: '', timedOut: false, truncated: false, durationMs: 200_000 });
+      }));
+      const server = createMemoryMcpServer(caller, {
+        machineDeps: {
+          listMachines: async () => [],
+          execRemote,
+          computerUseCall,
+        },
+      }, {}, {}, { resourceGuard: guard, toolCatalogMode: 'static_full' });
+      const client = new Client({ name: 'memory-mcp-long-exec-timeout-test', version: '0.1.0' }, {});
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+        const shellCall = client.callTool(
+          {
+            name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+            arguments: { machine: '1472527657', tool: 'shell_session1', arguments: { command: 'xcodebuild' } },
+          },
+          undefined,
+          { timeout: 300_000 },
+        );
+        const remoteCall = client.callTool(
+          {
+            name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
+            arguments: { machine: '1472527657', command: 'make build' },
+          },
+          undefined,
+          { timeout: 300_000 },
+        );
+        // Advance past the old 120s guard default: neither call may be aborted
+        await vi.advanceTimersByTimeAsync(200_000);
+        resolveShell();
+        resolveExec();
+        await expect(shellCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed' } });
+        await expect(remoteCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed', exitCode: 0 } });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 

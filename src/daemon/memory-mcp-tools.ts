@@ -107,6 +107,7 @@ import {
   COMPUTER_USE_TOOLS,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
+  COMPUTER_USE_MAX_TIMEOUT_MS,
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MAX_TEXT_BYTES,
@@ -6823,7 +6824,7 @@ const schemas = {
     machine: machineTargetRuntimeSchema,
     tool: z.enum(COMPUTER_USE_TOOLS),
     arguments: z.record(z.string(), z.unknown()).optional().describe(`Drag duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}.`),
-    timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe('GUI<=120000, shell_session1<=900000.'),
+    timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe(`GUI<=${COMPUTER_USE_MAX_TIMEOUT_MS}, shell_session1<=${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}.`),
   }).superRefine((value, ctx) => {
     if (value.timeoutMs !== undefined && value.timeoutMs > computerUseMaxTimeoutMs(value.tool)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['timeoutMs'], message: `timeoutMs exceeds the maximum for ${value.tool}` });

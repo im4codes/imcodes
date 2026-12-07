@@ -21,12 +21,14 @@ import {
   MACHINE_LIST_MAX_ITEMS,
 } from './remote-exec.js';
 import {
+  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MAX_TIMEOUT_MS,
   COMPUTER_USE_MIN_TIMEOUT_MS,
+  COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_TOOLS,
@@ -1569,7 +1571,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       machine: stringSchema('Canonical nodeId, complete ^^(nodeId) marker, legacy ref_name, or local/localhost/self/this.', { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       tool: stringSchema(`Method (${COMPUTER_USE_TOOLS.join(', ')}).`, { enum: [...COMPUTER_USE_TOOLS] }),
       arguments: { type: 'object', description: `Arguments JSON (<= ${COMPUTER_USE_MAX_ARGUMENT_BYTES} bytes; drag accepts duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}).`, additionalProperties: true },
-      timeoutMs: numberSchema(`Timeout ms: GUI/browser [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${COMPUTER_USE_MAX_TIMEOUT_MS}], shell_session1 [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}].`, { minimum: COMPUTER_USE_MIN_TIMEOUT_MS, maximum: COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS }),
+      timeoutMs: numberSchema(`Timeout ms: GUI/browser [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${COMPUTER_USE_MAX_TIMEOUT_MS}] (default ${COMPUTER_USE_DEFAULT_TIMEOUT_MS}), shell_session1 [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}] (default ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS}).`, { minimum: COMPUTER_USE_MIN_TIMEOUT_MS, maximum: COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS }),
     }, ['machine', 'tool']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
