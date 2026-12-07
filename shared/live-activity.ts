@@ -174,9 +174,37 @@ export function cleanLiveActivityItemLabel(raw: string): string {
   return trimmed.slice(0, MAX_LIVE_ACTIVITY_ITEM_LABEL_LENGTH);
 }
 
+function stripLiveActivityNoise(input: string): string {
+  let text = input
+    // Unwrap IM.codes resource tokens and markdown links cleanly without keeping internal IDs or raw URLs.
+    .replace(/\[(?:RemoteDesktop|CloudDoc):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/gi, '$1')
+    .replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/gi, '$1')
+    // Strip worktree / local filesystem / temp paths and internal IDs / UUIDs.
+    .replace(/(?:file:\/\/)?(?:\/Users|\/home|\/tmp|\/var\/root|\/private)\/[^\s,;，。)\]）"']+/g, ' ')
+    .replace(/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){2,}\b/g, ' ')
+    .replace(/\b(?:tsk|deck_sub|msg|call)_[A-Za-z0-9_-]+\b/g, ' ')
+    // Strip explicit git hash references (HEAD/base/commit/复审) and mixed hex SHA tokens (>=10 chars).
+    .replace(/(?:核对\s*)?(?:Round\s*\d+\s*)?(?:固定\s*HEAD|fixed\s+HEAD|HEAD|base|commit|复审)\s*[:：]?\s*[0-9a-fA-F]{7,64}\b/gi, ' ')
+    .replace(/\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{10,64}\b/g, ' ')
+    // Strip markdown decoration and boilerplate preambles.
+    .replace(/(?:^|\s)#{1,6}\s+/g, ' ')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/(?:核对固定\s*HEAD|固定\s*HEAD|fixed\s+HEAD|Round\s*\d+\s*(?:复审|固定\s*HEAD)|Exact-HEAD[^:：]*[:：]?)\s*[,，。:：]*/gi, ' ')
+    .replace(/(?:工作树干净|Working tree(?:\s+is)?\s+clean|clean\/diff\s*--check\s*正常|git\s+status\s+--short\s+empty)[,，。.;；\s]*/gi, ' ');
+
+  text = text
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([,，。.;；:：!！?？])\s*(?:\1\s*)+/g, '$1 ')
+    .replace(/^[\s,，。.;；:：\-*•]+/, '')
+    .trim();
+
+  return text;
+}
+
 export function cleanLiveActivityItemDetail(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const compact = raw.replace(/\s+/g, ' ').trim();
+  const cleaned = stripLiveActivityNoise(raw);
+  const compact = (cleaned || raw.replace(/\s+/g, ' ').trim());
   if (!compact) return undefined;
   return compact.slice(0, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH);
 }

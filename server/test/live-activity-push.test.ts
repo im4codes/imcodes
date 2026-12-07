@@ -2736,4 +2736,22 @@ describe('Live Activity remote push & registration', () => {
       resetLiveActivityPushForTesting();
     }
   });
+
+  it('strips commit SHA hashes, worktree paths, internal IDs, and audit boilerplate from Live Activity detail', async () => {
+    const { cleanLiveActivityItemDetail } = await import('../../shared/live-activity.js');
+    const rawAudit = '复审 960cdeafdf61f4c67d87b34b6c8fbca533166b62，工作树干净。真实 systemd --user MainPID 成功/回滚已收敛，仅剩 2 项边界测试待补。';
+    const cleanedAudit = cleanLiveActivityItemDetail(rawAudit)!;
+    expect(cleanedAudit).not.toContain('960cdeaf');
+    expect(cleanedAudit).not.toContain('工作树干净');
+    expect(cleanedAudit).toContain('真实 systemd --user MainPID 成功/回滚已收敛');
+
+    const rawChat = '已经安装到 **iPhone 16**！ ### 真机结果（[RemoteDesktop: m3 | id=4668926325]）路径 /home/k/.imcodes/worktrees/imcodes/repo 完成 UDID 00008140-001148123CC0801C 验证';
+    const cleanedChat = cleanLiveActivityItemDetail(rawChat)!;
+    expect(cleanedChat).not.toContain('**');
+    expect(cleanedChat).not.toContain('###');
+    expect(cleanedChat).not.toContain('id=4668926325');
+    expect(cleanedChat).not.toContain('/home/k/');
+    expect(cleanedChat).not.toContain('00008140-001148123CC0801C');
+    expect(cleanedChat).toContain('m3');
+  });
 });
