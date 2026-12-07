@@ -44,6 +44,93 @@ pub const MACOS_IPC_MSG_PRIVACY_REQUEST: &str = "remote_desktop.macos_ipc.privac
 pub const MACOS_IPC_MSG_PRIVACY_REPLY: &str = "remote_desktop.macos_ipc.privacy_reply";
 
 #[allow(dead_code)]
+pub const MACOS_RD_LAUNCH_AGENT_ARG: &str = "--macos-remote-desktop-launch-agent";
+#[allow(dead_code)]
+pub const MACOS_RD_ENV_SOCKET: &str = "IMCODES_REMOTE_DESKTOP_SOCKET";
+#[allow(dead_code)]
+pub const MACOS_RD_ENV_LAUNCH_CHALLENGE: &str = "IMCODES_REMOTE_DESKTOP_LAUNCH_CHALLENGE";
+#[allow(dead_code)]
+pub const MACOS_RD_ENV_WORKER_GENERATION: &str = "IMCODES_REMOTE_DESKTOP_WORKER_GENERATION";
+#[allow(dead_code)]
+pub const MACOS_RD_ENV_SESSION_TYPE: &str = "IMCODES_REMOTE_DESKTOP_SESSION_TYPE";
+#[allow(dead_code)]
+pub const MACOS_RD_ENV_AUDIT_SESSION_ID: &str = "IMCODES_REMOTE_DESKTOP_AUDIT_SESSION_ID";
+#[allow(dead_code)]
+pub const MACOS_RD_SESSION_TYPE_AQUA: &str = "Aqua";
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacosAuditTidAddr {
+    at_port: i32,
+    at_type: u32,
+    at_addr: [u32; 4],
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacosAuditInfoAddr {
+    ai_auid: u32,
+    ai_mask: [u32; 2],
+    ai_termid: MacosAuditTidAddr,
+    ai_asid: i32,
+    ai_flags: u64,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<MacosAuditInfoAddr>() == 48);
+    assert!(std::mem::offset_of!(MacosAuditInfoAddr, ai_asid) == 36);
+};
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn getaudit_addr(auditinfo_addr: *mut MacosAuditInfoAddr, length: libc::c_int) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_audit_session_context(
+    uid: u32,
+    getaudit_rc: libc::c_int,
+    ai_asid: i32,
+    os_err: Option<&str>,
+) -> Result<u32, String> {
+    if uid == 0 {
+        return Err("macos_worker_refuses_root_uid".to_string());
+    }
+    if getaudit_rc != 0 {
+        let msg = os_err.unwrap_or("unknown");
+        return Err(format!("macos_getaudit_addr_failed:{msg}"));
+    }
+    if ai_asid <= 0 {
+        return Err(format!("macos_invalid_audit_session_id:{ai_asid}"));
+    }
+    Ok(ai_asid as u32)
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_macos_audit_session_id() -> Result<u32, String> {
+    let uid = unsafe { libc::geteuid() };
+    let mut info = std::mem::MaybeUninit::<MacosAuditInfoAddr>::zeroed();
+    let rc = unsafe {
+        getaudit_addr(
+            info.as_mut_ptr(),
+            std::mem::size_of::<MacosAuditInfoAddr>() as libc::c_int,
+        )
+    };
+    let err_str = if rc != 0 {
+        Some(std::io::Error::last_os_error().to_string())
+    } else {
+        None
+    };
+    let ai_asid = if rc == 0 {
+        unsafe { info.assume_init() }.ai_asid
+    } else {
+        0
+    };
+    validate_macos_audit_session_context(uid, rc, ai_asid, err_str.as_deref())
+}
+
+#[allow(dead_code)]
 pub fn generate_nonce_b64url() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -631,6 +718,8 @@ pub enum IpcMode {
     MacosEnvelope {
         uid: u32,
         expected_generation: Option<u64>,
+        expected_challenge: Option<String>,
+        send_authenticated: bool,
     },
 }
 
@@ -768,6 +857,8 @@ async fn pump_framed_stream<R, W>(
         IpcMode::MacosEnvelope {
             uid,
             expected_generation,
+            ref expected_challenge,
+            send_authenticated,
         } => {
             match tokio::time::timeout(
                 hello_timeout,
@@ -793,29 +884,38 @@ async fn pump_framed_stream<R, W>(
                                 .filter(|c| !c.is_empty() && c.len() <= 128);
                             match (worker_gen, challenge) {
                                 (Some(gen_id), Some(chal))
-                                    if expected_generation.is_none_or(|exp| exp == gen_id) =>
+                                    if expected_generation.is_none_or(|exp| exp == gen_id)
+                                        && expected_challenge
+                                            .as_deref()
+                                            .is_none_or(|exp| {
+                                                constant_time_eq(exp.as_bytes(), chal.as_bytes())
+                                            }) =>
                                 {
-                                    let auth = json!({
-                                        "type": MACOS_IPC_MSG_AUTHENTICATED,
-                                        "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                        "workerGeneration": gen_id,
-                                        "uid": uid,
-                                        "auditSessionId": 1,
-                                        "pidVersion": 1,
-                                        "sessionType": "Aqua",
-                                        "launchChallenge": chal,
-                                    });
-                                    match frame_jsonl(&auth, max_frame_bytes) {
-                                        Ok(bytes) => {
-                                            if writer.write_all(&bytes).await.is_err()
-                                                || writer.flush().await.is_err()
-                                            {
-                                                Err("macos_auth_write_failed".to_string())
-                                            } else {
-                                                Ok((None, gen_id))
+                                    if !send_authenticated {
+                                        Ok((None, gen_id))
+                                    } else {
+                                        let auth = json!({
+                                            "type": MACOS_IPC_MSG_AUTHENTICATED,
+                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            "workerGeneration": gen_id,
+                                            "uid": uid,
+                                            "auditSessionId": 1,
+                                            "pidVersion": 1,
+                                            "sessionType": "Aqua",
+                                            "launchChallenge": chal,
+                                        });
+                                        match frame_jsonl(&auth, max_frame_bytes) {
+                                            Ok(bytes) => {
+                                                if writer.write_all(&bytes).await.is_err()
+                                                    || writer.flush().await.is_err()
+                                                {
+                                                    Err("macos_auth_write_failed".to_string())
+                                                } else {
+                                                    Ok((None, gen_id))
+                                                }
                                             }
+                                            Err(e) => Err(e),
                                         }
-                                        Err(e) => Err(e),
                                     }
                                 }
                                 _ => Err("macos_hello_invalid_fields".to_string()),
@@ -1743,8 +1843,11 @@ impl WorkerLauncher for PlatformWorkerLauncher {
 
             #[cfg(target_os = "macos")]
             {
+                let audit_session_id = current_macos_audit_session_id()?;
+                let worker_generation = connection_generation.max(1);
+                let challenge = generate_nonce_b64url();
                 let preferred_dir = self.state_dir.join("rd-run");
-                let sock_name = format!("rd-{connection_generation}.sock");
+                let sock_name = format!("rd-{worker_generation}.sock");
                 let runtime_dir = if preferred_dir.join(&sock_name).to_string_lossy().len()
                     <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES
                 {
@@ -1752,23 +1855,32 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                 } else {
                     std::env::temp_dir().join(format!("imcodes-rd-{}", std::process::id()))
                 };
-                let (_sock_path, listener) = create_secure_uds_listener(&runtime_dir, &sock_name)?;
+                let (sock_path, listener) = create_secure_uds_listener(&runtime_dir, &sock_name)?;
                 let mut child = tokio::process::Command::new(&exe)
-                    .arg("--ipc-socket")
-                    .arg(runtime_dir.join(&sock_name))
+                    .arg(MACOS_RD_LAUNCH_AGENT_ARG)
+                    .env(MACOS_RD_ENV_SOCKET, &sock_path)
+                    .env(MACOS_RD_ENV_LAUNCH_CHALLENGE, &challenge)
+                    .env(MACOS_RD_ENV_WORKER_GENERATION, worker_generation.to_string())
+                    .env(MACOS_RD_ENV_SESSION_TYPE, MACOS_RD_SESSION_TYPE_AQUA)
+                    .env(MACOS_RD_ENV_AUDIT_SESSION_ID, audit_session_id.to_string())
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::inherit())
                     .kill_on_drop(true)
                     .spawn()
-                    .map_err(|e| format!("macos_worker_spawn:{e}"))?;
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&sock_path);
+                        format!("macos_worker_spawn:{e}")
+                    })?;
                 let pid = child.id();
                 let uid = unsafe { libc::geteuid() };
                 let handle = accept_uds_worker(
                     listener,
                     IpcMode::MacosEnvelope {
                         uid,
-                        expected_generation: None,
+                        expected_generation: Some(worker_generation),
+                        expected_challenge: Some(challenge),
+                        send_authenticated: false,
                     },
                     connection_generation,
                     Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
@@ -1785,11 +1897,14 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                             if child.wait().await.is_ok() {
                                 let _ = exit_tx.send(true);
                             }
+                            let _ = std::fs::remove_file(&sock_path);
                         });
                         Ok((h, None))
                     }
                     Err(e) => {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        let _ = std::fs::remove_file(&sock_path);
                         Err(e)
                     }
                 }
@@ -2031,12 +2146,17 @@ mod tests {
         let (mac_sock, mac_listener) = create_secure_uds_listener(&mac_dir, "mac.sock").unwrap();
         let uid = unsafe { libc::geteuid() };
         let (mac_ev_tx, mut mac_ev_rx) = mpsc::unbounded_channel();
+        let chal = generate_nonce_b64url();
+        assert_eq!(chal.len(), 43);
+        let mac_ev_tx_chal = chal.clone();
         let mac_srv = tokio::spawn(async move {
             accept_uds_worker(
                 mac_listener,
                 IpcMode::MacosEnvelope {
                     uid,
                     expected_generation: Some(7),
+                    expected_challenge: Some(mac_ev_tx_chal),
+                    send_authenticated: true,
                 },
                 2,
                 Duration::from_secs(2),
@@ -2049,7 +2169,6 @@ mod tests {
         let mclient = tokio::net::UnixStream::connect(&mac_sock).await.unwrap();
         let (mread, mut mwrite) = mclient.into_split();
         let mut mreader = BufReader::new(mread);
-        let chal = generate_nonce_b64url();
         mwrite
             .write_all(
                 &frame_jsonl(
@@ -2525,5 +2644,284 @@ mod tests {
             !handle2.wait_fully_closed(Duration::from_millis(50)).await,
             "dropped closed_tx with false must never report confirmed close"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_audit_session_helper_returns_positive_asid_and_rejects_root_or_invalid_asid() {
+        let asid = current_macos_audit_session_id().expect("live macOS session must have positive audit session id");
+        assert!(asid > 0);
+        assert_eq!(
+            validate_macos_audit_session_context(0, 0, asid as i32, None).unwrap_err(),
+            "macos_worker_refuses_root_uid"
+        );
+        assert_eq!(
+            validate_macos_audit_session_context(501, -1, 0, Some("eperm")).unwrap_err(),
+            "macos_getaudit_addr_failed:eperm"
+        );
+        assert_eq!(
+            validate_macos_audit_session_context(501, 0, 0, None).unwrap_err(),
+            "macos_invalid_audit_session_id:0"
+        );
+        assert_eq!(
+            validate_macos_audit_session_context(501, 0, -5, None).unwrap_err(),
+            "macos_invalid_audit_session_id:-5"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_non_bootstrap_envelope_validates_challenge_and_omits_authenticated_frame() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let short_base = std::env::temp_dir().join(format!("rd_nb_{short_id}"));
+        fs::create_dir_all(&short_base).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let expected_chal = generate_nonce_b64url();
+        assert_eq!(expected_chal.len(), 43);
+        assert!(expected_chal
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')));
+
+        // 1. Valid HELLO without bootstrap: accepts directly and sends HOST_COMMAND without AUTHENTICATED
+        let (sock1, listener1) = create_secure_uds_listener(&short_base, "ok.sock").unwrap();
+        let (ev_tx1, mut ev_rx1) = mpsc::unbounded_channel();
+        let chal1 = expected_chal.clone();
+        let srv1 = tokio::spawn(async move {
+            accept_uds_worker(
+                listener1,
+                IpcMode::MacosEnvelope {
+                    uid,
+                    expected_generation: Some(1),
+                    expected_challenge: Some(chal1),
+                    send_authenticated: false,
+                },
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                ev_tx1,
+            )
+            .await
+        });
+
+        let c1 = tokio::net::UnixStream::connect(&sock1).await.unwrap();
+        let (r1, mut w1) = c1.into_split();
+        let mut reader1 = BufReader::new(r1);
+        w1.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_HELLO,
+                    "ipcVersion": 1,
+                    "workerGeneration": 1,
+                    "challenge": expected_chal,
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle1 = srv1.await.unwrap().unwrap();
+        handle1.send(sample_prepare("s_nb", "view", 0)).unwrap();
+
+        let first_frame = read_bounded_jsonl_line(&mut reader1, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_val: Value = serde_json::from_str(&first_frame).unwrap();
+        assert_ne!(first_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
+        assert_eq!(first_val["type"], MACOS_IPC_MSG_HOST_COMMAND);
+        assert_eq!(first_val["workerGeneration"], 1);
+        assert_eq!(first_val["command"]["sessionId"], "s_nb");
+
+        drop(w1);
+        let _ = ev_rx1.recv().await;
+
+        // 2. Wrong challenge in HELLO must fail closed with macos_hello_invalid_fields
+        let (sock2, listener2) = create_secure_uds_listener(&short_base, "bad_chal.sock").unwrap();
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let chal2 = expected_chal.clone();
+        let srv2 = tokio::spawn(async move {
+            accept_uds_worker(
+                listener2,
+                IpcMode::MacosEnvelope {
+                    uid,
+                    expected_generation: Some(1),
+                    expected_challenge: Some(chal2),
+                    send_authenticated: false,
+                },
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                ev_tx2,
+            )
+            .await
+        });
+        let c2 = tokio::net::UnixStream::connect(&sock2).await.unwrap();
+        let (_r2, mut w2) = c2.into_split();
+        w2.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_HELLO,
+                    "ipcVersion": 1,
+                    "workerGeneration": 1,
+                    "challenge": generate_nonce_b64url(),
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(srv2.await.unwrap().unwrap_err(), "macos_hello_invalid_fields");
+
+        // 3. Stale workerGeneration must fail closed with macos_hello_invalid_fields
+        let (sock3, listener3) = create_secure_uds_listener(&short_base, "bad_gen.sock").unwrap();
+        let (ev_tx3, _ev_rx3) = mpsc::unbounded_channel();
+        let chal3 = expected_chal.clone();
+        let srv3 = tokio::spawn(async move {
+            accept_uds_worker(
+                listener3,
+                IpcMode::MacosEnvelope {
+                    uid,
+                    expected_generation: Some(3),
+                    expected_challenge: Some(chal3),
+                    send_authenticated: false,
+                },
+                3,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                ev_tx3,
+            )
+            .await
+        });
+        let c3 = tokio::net::UnixStream::connect(&sock3).await.unwrap();
+        let (_r3, mut w3) = c3.into_split();
+        w3.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_HELLO,
+                    "ipcVersion": 1,
+                    "workerGeneration": 2,
+                    "challenge": expected_chal,
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(srv3.await.unwrap().unwrap_err(), "macos_hello_invalid_fields");
+
+        let _ = fs::remove_dir_all(&short_base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_platform_launcher_spawns_launch_agent_with_required_env_and_fallback_socket_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Long state_dir exceeding MACOS_UNIX_SOCKET_PATH_MAX_BYTES to also exercise temp_dir fallback
+        let base = std::env::temp_dir().join(format!(
+            "imcodes_macos_launcher_{}_{}",
+            "x".repeat(80),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let worker_script = base.join("mock-macos-worker.py");
+        let captured_json = base.join("captured_launch.json");
+        let script_body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+info = {{
+    "argv": sys.argv[1:],
+    "socket": os.environ.get("IMCODES_REMOTE_DESKTOP_SOCKET", ""),
+    "challenge": os.environ.get("IMCODES_REMOTE_DESKTOP_LAUNCH_CHALLENGE", ""),
+    "generation": os.environ.get("IMCODES_REMOTE_DESKTOP_WORKER_GENERATION", ""),
+    "sessionType": os.environ.get("IMCODES_REMOTE_DESKTOP_SESSION_TYPE", ""),
+    "auditSessionId": os.environ.get("IMCODES_REMOTE_DESKTOP_AUDIT_SESSION_ID", ""),
+}}
+with open({captured:?}, "w") as f:
+    json.dump(info, f)
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(info["socket"])
+hello = {{
+    "type": "remote_desktop.macos_ipc.hello",
+    "ipcVersion": 1,
+    "workerGeneration": int(info["generation"]),
+    "challenge": info["challenge"],
+}}
+sock.sendall((json.dumps(hello) + "\n").encode())
+buf = b""
+while b"\n" not in buf:
+    chunk = sock.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+line = buf.split(b"\n", 1)[0].decode()
+frame = json.loads(line)
+assert frame["type"] == "remote_desktop.macos_ipc.host_command", f"unexpected first frame: {{frame}}"
+reply = {{
+    "type": "remote_desktop.macos_ipc.worker_message",
+    "ipcVersion": 1,
+    "workerGeneration": int(info["generation"]),
+    "message": {{
+        "type": "remote_desktop.answer",
+        "requestId": "req_1",
+        "sessionId": frame["command"]["sessionId"],
+        "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sdp": "v=0",
+    }},
+}}
+sock.sendall((json.dumps(reply) + "\n").encode())
+"#,
+            captured = captured_json.to_string_lossy().into_owned(),
+        );
+        fs::write(&worker_script, script_body).unwrap();
+        fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let worker_path_for_verifier = worker_script.clone();
+        let launcher = PlatformWorkerLauncher::new(
+            base.clone(),
+            Arc::new(move || Ok(worker_path_for_verifier.clone())),
+            Arc::new(Vec::new),
+        );
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        // Pass connection_generation = 0 to prove IMCODES_REMOTE_DESKTOP_WORKER_GENERATION never becomes "0"
+        let (handle, nonce) = launcher.start_worker(0, ev_tx).await.unwrap();
+        assert!(nonce.is_none());
+        handle.send(sample_prepare("sess_mac_launch", "view", 0)).unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            WorkerEvent::Line(txt) => {
+                let msg: Value = serde_json::from_str(&txt).unwrap();
+                assert_eq!(msg["type"], "remote_desktop.answer");
+                assert_eq!(msg["sessionId"], "sess_mac_launch");
+            }
+            WorkerEvent::Disconnected(e) => panic!("unexpected worker disconnect: {e}"),
+        }
+
+        let captured: Value = serde_json::from_str(&fs::read_to_string(&captured_json).unwrap()).unwrap();
+        assert_eq!(captured["argv"], json!(["--macos-remote-desktop-launch-agent"]));
+        let sock_env = captured["socket"].as_str().unwrap();
+        assert!(sock_env.starts_with('/'));
+        assert!(sock_env.len() <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES);
+        let chal_env = captured["challenge"].as_str().unwrap();
+        assert_eq!(chal_env.len(), 43);
+        assert!(chal_env
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')));
+        assert_eq!(captured["generation"], "1");
+        assert_eq!(captured["sessionType"], "Aqua");
+        let expected_asid = current_macos_audit_session_id().unwrap().to_string();
+        assert_eq!(captured["auditSessionId"], expected_asid);
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&base);
     }
 }
