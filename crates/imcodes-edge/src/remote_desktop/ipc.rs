@@ -9,6 +9,7 @@ use crate::remote_desktop::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -142,9 +143,14 @@ pub fn windows_pipe_path(suffix: &str) -> String {
     format!(r"\\.\pipe\imcodes-remote-desktop-{suffix}")
 }
 
-/// Frames one JSON value as a single bounded `\n`-delimited JSONL frame.
+/// Frames one serializable JSON value as a single bounded `\n`-delimited JSONL frame.
 /// Rejects embedded `\n`, `\r`, `\0`, or lines exceeding `max_bytes`.
-pub fn frame_jsonl(value: &Value, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Note: typed `Serialize` structs preserve exact field declaration order under
+/// `serde_json` (unlike `serde_json::Value` without `preserve_order`).
+pub fn frame_jsonl_serializable<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let serialized = serde_json::to_string(value).map_err(|e| format!("json_encode:{e}"))?;
     let bytes = serialized.as_bytes();
     if bytes.iter().any(|&b| b == b'\n' || b == b'\r' || b == b'\0') {
@@ -157,6 +163,12 @@ pub fn frame_jsonl(value: &Value, max_bytes: usize) -> Result<Vec<u8>, String> {
     out.extend_from_slice(bytes);
     out.push(b'\n');
     Ok(out)
+}
+
+/// Frames one JSON value as a single bounded `\n`-delimited JSONL frame.
+/// Rejects embedded `\n`, `\r`, `\0`, or lines exceeding `max_bytes`.
+pub fn frame_jsonl(value: &Value, max_bytes: usize) -> Result<Vec<u8>, String> {
+    frame_jsonl_serializable(value, max_bytes)
 }
 
 /// Reads a single `\n`-delimited line from an async buffered reader without unbounded allocation.
@@ -815,6 +827,76 @@ pub enum WorkerEvent {
     Disconnected(String),
 }
 
+// Typed wire envelopes for `IpcMode::MacosEnvelope`.
+// The native macOS worker parses host envelopes sequentially via literal key-order
+// expectations (`ParseHostCommandFrame`, `ParseVirtualDisplayReplyFrame`,
+// `ParseUnlockReplyFrame`), so declaration order here is part of the wire contract.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosAuthenticatedEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    ipc_version: u64,
+    worker_generation: u64,
+    uid: u32,
+    audit_session_id: u32,
+    pid_version: u32,
+    session_type: &'static str,
+    launch_challenge: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosHostCommandEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    ipc_version: u64,
+    worker_generation: u64,
+    command: &'a Value,
+}
+
+#[derive(Serialize)]
+struct MacosVirtualDisplayErrorReply {
+    ok: bool,
+    error: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosVirtualDisplayReplyEnvelope {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    ipc_version: u64,
+    worker_generation: u64,
+    request_id: u64,
+    reply: MacosVirtualDisplayErrorReply,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosUnlockReplyEnvelope {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    ipc_version: u64,
+    worker_generation: u64,
+    request_id: u64,
+    configured: bool,
+    secret: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosPrivacyReplyEnvelope {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    ipc_version: u64,
+    worker_generation: u64,
+    request_id: u64,
+    shielded: bool,
+    input_released: bool,
+    real_frame_generation: u64,
+}
+
 async fn pump_framed_stream<R, W>(
     reader: R,
     mut writer: W,
@@ -894,17 +976,17 @@ async fn pump_framed_stream<R, W>(
                                     if !send_authenticated {
                                         Ok((None, gen_id))
                                     } else {
-                                        let auth = json!({
-                                            "type": MACOS_IPC_MSG_AUTHENTICATED,
-                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                            "workerGeneration": gen_id,
-                                            "uid": uid,
-                                            "auditSessionId": 1,
-                                            "pidVersion": 1,
-                                            "sessionType": "Aqua",
-                                            "launchChallenge": chal,
-                                        });
-                                        match frame_jsonl(&auth, max_frame_bytes) {
+                                        let auth = MacosAuthenticatedEnvelope {
+                                            msg_type: MACOS_IPC_MSG_AUTHENTICATED,
+                                            ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            worker_generation: gen_id,
+                                            uid: *uid,
+                                            audit_session_id: 1,
+                                            pid_version: 1,
+                                            session_type: MACOS_RD_SESSION_TYPE_AQUA,
+                                            launch_challenge: chal,
+                                        };
+                                        match frame_jsonl_serializable(&auth, max_frame_bytes) {
                                             Ok(bytes) => {
                                                 if writer.write_all(&bytes).await.is_err()
                                                     || writer.flush().await.is_err()
@@ -950,16 +1032,19 @@ async fn pump_framed_stream<R, W>(
             outbound = outbound_rx.recv() => {
                 match outbound {
                     Some(cmd) => {
-                        let wire_val = match mode {
-                            IpcMode::RawWorkerJsonl { .. } => cmd,
-                            IpcMode::MacosEnvelope { .. } => json!({
-                                "type": MACOS_IPC_MSG_HOST_COMMAND,
-                                "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                "workerGeneration": macos_gen,
-                                "command": cmd,
-                            }),
+                        let framed = match mode {
+                            IpcMode::RawWorkerJsonl { .. } => frame_jsonl(&cmd, max_frame_bytes),
+                            IpcMode::MacosEnvelope { .. } => {
+                                let env = MacosHostCommandEnvelope {
+                                    msg_type: MACOS_IPC_MSG_HOST_COMMAND,
+                                    ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                    worker_generation: macos_gen,
+                                    command: &cmd,
+                                };
+                                frame_jsonl_serializable(&env, max_frame_bytes)
+                            }
                         };
-                        match frame_jsonl(&wire_val, max_frame_bytes) {
+                        match framed {
                             Ok(bytes) => {
                                 if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
                                     *closed_flag.lock().unwrap() = true;
@@ -1005,29 +1090,32 @@ async fn pump_framed_stream<R, W>(
                                     }
                                     MACOS_IPC_MSG_VIRTUAL_DISPLAY_REQUEST => {
                                         let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let reply = json!({
-                                            "type": MACOS_IPC_MSG_VIRTUAL_DISPLAY_REPLY,
-                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                            "workerGeneration": macos_gen,
-                                            "requestId": rid,
-                                            "reply": { "ok": false, "error": "unsupported" }
-                                        });
-                                        if let Ok(bytes) = frame_jsonl(&reply, max_frame_bytes) {
+                                        let reply = MacosVirtualDisplayReplyEnvelope {
+                                            msg_type: MACOS_IPC_MSG_VIRTUAL_DISPLAY_REPLY,
+                                            ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            worker_generation: macos_gen,
+                                            request_id: rid,
+                                            reply: MacosVirtualDisplayErrorReply {
+                                                ok: false,
+                                                error: "unsupported",
+                                            },
+                                        };
+                                        if let Ok(bytes) = frame_jsonl_serializable(&reply, max_frame_bytes) {
                                             let _ = writer.write_all(&bytes).await;
                                             let _ = writer.flush().await;
                                         }
                                     }
                                     MACOS_IPC_MSG_UNLOCK_REQUEST => {
                                         let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let reply = json!({
-                                            "type": MACOS_IPC_MSG_UNLOCK_REPLY,
-                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                            "workerGeneration": macos_gen,
-                                            "requestId": rid,
-                                            "configured": false,
-                                            "secret": ""
-                                        });
-                                        if let Ok(bytes) = frame_jsonl(&reply, max_frame_bytes) {
+                                        let reply = MacosUnlockReplyEnvelope {
+                                            msg_type: MACOS_IPC_MSG_UNLOCK_REPLY,
+                                            ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            worker_generation: macos_gen,
+                                            request_id: rid,
+                                            configured: false,
+                                            secret: "",
+                                        };
+                                        if let Ok(bytes) = frame_jsonl_serializable(&reply, max_frame_bytes) {
                                             let _ = writer.write_all(&bytes).await;
                                             let _ = writer.flush().await;
                                         }
@@ -1035,16 +1123,16 @@ async fn pump_framed_stream<R, W>(
                                     MACOS_IPC_MSG_PRIVACY_REQUEST => {
                                         let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
                                         let shield = env.get("shield").and_then(|v| v.as_bool()).unwrap_or(false);
-                                        let reply = json!({
-                                            "type": MACOS_IPC_MSG_PRIVACY_REPLY,
-                                            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                            "workerGeneration": macos_gen,
-                                            "requestId": rid,
-                                            "shielded": shield,
-                                            "inputReleased": true,
-                                            "realFrameGeneration": 0
-                                        });
-                                        if let Ok(bytes) = frame_jsonl(&reply, max_frame_bytes) {
+                                        let reply = MacosPrivacyReplyEnvelope {
+                                            msg_type: MACOS_IPC_MSG_PRIVACY_REPLY,
+                                            ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                            worker_generation: macos_gen,
+                                            request_id: rid,
+                                            shielded: shield,
+                                            input_released: true,
+                                            real_frame_generation: 0,
+                                        };
+                                        if let Ok(bytes) = frame_jsonl_serializable(&reply, max_frame_bytes) {
                                             let _ = writer.write_all(&bytes).await;
                                             let _ = writer.flush().await;
                                         }
@@ -2191,6 +2279,11 @@ mod tests {
         let auth_val: Value = serde_json::from_str(&auth_line).unwrap();
         assert_eq!(auth_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
         assert_eq!(auth_val["launchChallenge"], chal);
+        let expected_auth_prefix = format!(
+            "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":7,\"uid\":{uid},\"auditSessionId\":1,\"pidVersion\":1,\"sessionType\":\"Aqua\",\"launchChallenge\":\"{chal}\"}}",
+            MACOS_IPC_MSG_AUTHENTICATED
+        );
+        assert_eq!(auth_line, expected_auth_prefix);
 
         let mac_handle = mac_srv.await.unwrap().unwrap();
         mac_handle.send(sample_prepare("s_mac", "view", 0)).unwrap();
@@ -2199,6 +2292,14 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        let expected_host_prefix = format!(
+            "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":7,\"command\":{{",
+            MACOS_IPC_MSG_HOST_COMMAND
+        );
+        assert!(
+            host_cmd_line.starts_with(&expected_host_prefix) && host_cmd_line.ends_with("}}"),
+            "host_command wire key order mismatch: {host_cmd_line}"
+        );
         let host_cmd_val: Value = serde_json::from_str(&host_cmd_line).unwrap();
         assert_eq!(host_cmd_val["type"], MACOS_IPC_MSG_HOST_COMMAND);
         assert_eq!(host_cmd_val["workerGeneration"], 7);
@@ -2226,6 +2327,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        assert_eq!(
+            priv_line,
+            format!(
+                "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":7,\"requestId\":11,\"shielded\":true,\"inputReleased\":true,\"realFrameGeneration\":0}}",
+                MACOS_IPC_MSG_PRIVACY_REPLY
+            )
+        );
         let priv_val: Value = serde_json::from_str(&priv_line).unwrap();
         assert_eq!(priv_val["type"], MACOS_IPC_MSG_PRIVACY_REPLY);
         assert_eq!(priv_val["shielded"], true);
@@ -2727,11 +2835,117 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let expected_host_prefix = format!(
+            "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":1,\"command\":{{",
+            MACOS_IPC_MSG_HOST_COMMAND
+        );
+        assert!(
+            first_frame.starts_with(&expected_host_prefix) && first_frame.ends_with("}}"),
+            "non-bootstrap host_command wire key order mismatch: {first_frame}"
+        );
+        // Counterexample proof: building the same envelope with serde_json::json! (BTreeMap-backed
+        // without preserve_order) emits `"command":` first, which native `ClassifyHostFrame` /
+        // `ParseHostCommandFrame` rejects with EX_PROTOCOL.
+        let unordered_counterexample = serde_json::to_string(&json!({
+            "type": MACOS_IPC_MSG_HOST_COMMAND,
+            "ipcVersion": REMOTE_DESKTOP_WORKER_IPC_VERSION,
+            "workerGeneration": 1,
+            "command": sample_prepare("s_nb", "view", 0),
+        }))
+        .unwrap();
+        assert!(unordered_counterexample.starts_with("{\"command\":"));
+        assert!(!unordered_counterexample.starts_with("{\"type\":"));
+
         let first_val: Value = serde_json::from_str(&first_frame).unwrap();
         assert_ne!(first_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
         assert_eq!(first_val["type"], MACOS_IPC_MSG_HOST_COMMAND);
         assert_eq!(first_val["workerGeneration"], 1);
         assert_eq!(first_val["command"]["sessionId"], "s_nb");
+
+        // Verify reply writer family preserves exact sequential key order expected by native worker parsers
+        w1.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_VIRTUAL_DISPLAY_REQUEST,
+                    "ipcVersion": 1,
+                    "workerGeneration": 1,
+                    "requestId": 3,
+                    "request": { "action": "readiness" }
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let vd_reply =
+            read_bounded_jsonl_line(&mut reader1, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            vd_reply,
+            format!(
+                "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":1,\"requestId\":3,\"reply\":{{\"ok\":false,\"error\":\"unsupported\"}}}}",
+                MACOS_IPC_MSG_VIRTUAL_DISPLAY_REPLY
+            )
+        );
+
+        w1.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_UNLOCK_REQUEST,
+                    "ipcVersion": 1,
+                    "workerGeneration": 1,
+                    "requestId": 4,
+                    "reveal": false
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let unlock_reply =
+            read_bounded_jsonl_line(&mut reader1, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            unlock_reply,
+            format!(
+                "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":1,\"requestId\":4,\"configured\":false,\"secret\":\"\"}}",
+                MACOS_IPC_MSG_UNLOCK_REPLY
+            )
+        );
+
+        w1.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_PRIVACY_REQUEST,
+                    "ipcVersion": 1,
+                    "workerGeneration": 1,
+                    "requestId": 5,
+                    "shield": false
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let priv_reply =
+            read_bounded_jsonl_line(&mut reader1, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            priv_reply,
+            format!(
+                "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":1,\"requestId\":5,\"shielded\":false,\"inputReleased\":true,\"realFrameGeneration\":0}}",
+                MACOS_IPC_MSG_PRIVACY_REPLY
+            )
+        );
 
         drop(w1);
         let _ = ev_rx1.recv().await;
@@ -2860,6 +3074,8 @@ while b"\n" not in buf:
         break
     buf += chunk
 line = buf.split(b"\n", 1)[0].decode()
+expected_prefix = '{{"type":"remote_desktop.macos_ipc.host_command","ipcVersion":1,"workerGeneration":' + info["generation"] + ',"command":{{'
+assert line.startswith(expected_prefix) and line.endswith("}}}}"), f"host_command raw key order mismatch: {{line}}"
 frame = json.loads(line)
 assert frame["type"] == "remote_desktop.macos_ipc.host_command", f"unexpected first frame: {{frame}}"
 reply = {{
