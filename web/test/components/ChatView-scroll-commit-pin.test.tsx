@@ -2205,4 +2205,177 @@ describe('ChatView — scroll ownership across commits', () => {
       root.remove();
     }
   });
+
+  it('renders the visible top slice synchronously without invoking onMeasuredLayout on a no-scroll-event DOM reset when canPassivePin is false and items/measurements are unchanged', () => {
+    expect(__VirtualizedViewItemsForTests).toBeTypeOf('function');
+    let following = true;
+    let canPin = true;
+    const onMeasuredLayout = vi.fn();
+    const root = document.createElement('div');
+    root.className = 'chat-view';
+    const content = document.createElement('div');
+    root.appendChild(content);
+    document.body.appendChild(root);
+    const scrollRef = { current: root };
+    const stableItems = Array.from({ length: 40 }, (_, i) => ({
+      key: `evt-${i}`,
+      type: 'event' as const,
+      event: events(40)[i],
+    }));
+
+    try {
+      geometry.clientHeight = 200;
+      geometry.scrollHeight = 2880;
+      geometry.scrollTop = 2680;
+      const view = render(
+        <__VirtualizedViewItemsForTests
+          items={stableItems as never}
+          scrollRef={scrollRef}
+          enabled={true}
+          onMeasuredLayout={onMeasuredLayout}
+          resetKey={SESSION}
+          isFollowing={() => following}
+          canPassivePin={() => canPin}
+          renderItem={(item) => <div data-event-id={item.key}>{item.key}</div>}
+        />,
+        { container: content },
+      );
+      flushFrames();
+      expect(content.querySelector('[data-event-id="evt-39"]')).not.toBeNull();
+      onMeasuredLayout.mockClear();
+
+      // DOM scrollTop drops from 2680 -> 0 WITHOUT an onScroll event while passive pin is blocked,
+      // and parent re-renders with identical items reference and unchanged row measurements.
+      canPin = false;
+      geometry.scrollTop = 0;
+      act(() => {
+        view.rerender(
+          <__VirtualizedViewItemsForTests
+            items={stableItems as never}
+            scrollRef={scrollRef}
+            enabled={true}
+            onMeasuredLayout={onMeasuredLayout}
+            resetKey={SESSION}
+            isFollowing={() => following}
+            canPassivePin={() => canPin}
+            renderItem={(item) => <div data-event-id={item.key}>{item.key}</div>}
+          />,
+        );
+      });
+
+      const topSpacer = content.querySelector(':scope > [data-virtual-spacer="true"]') as HTMLElement | null;
+      const topSpacerHeight = topSpacer ? (parseFloat(topSpacer.style.height) || 0) : 0;
+      expect(topSpacerHeight).toBe(0);
+      expect(geometry.scrollTop).toBe(0);
+      expect(content.querySelector('[data-event-id="evt-0"]')).not.toBeNull();
+      expect(onMeasuredLayout).not.toHaveBeenCalled();
+
+      // Opposite case in reader mode: DOM jumps to a non-zero offset near the top (50px) without a scroll event.
+      following = false;
+      canPin = true;
+      geometry.scrollTop = 2000;
+      fireEvent.scroll(root);
+      flushFrames();
+      onMeasuredLayout.mockClear();
+
+      geometry.scrollTop = 50;
+      act(() => {
+        view.rerender(
+          <__VirtualizedViewItemsForTests
+            items={stableItems as never}
+            scrollRef={scrollRef}
+            enabled={true}
+            onMeasuredLayout={onMeasuredLayout}
+            resetKey={SESSION}
+            isFollowing={() => following}
+            canPassivePin={() => canPin}
+            renderItem={(item) => <div data-event-id={item.key}>{item.key}</div>}
+          />,
+        );
+      });
+      const readerSpacer = content.querySelector(':scope > [data-virtual-spacer="true"]') as HTMLElement | null;
+      const readerSpacerHeight = readerSpacer ? (parseFloat(readerSpacer.style.height) || 0) : 0;
+      expect(readerSpacerHeight).toBeLessThanOrEqual(geometry.scrollTop);
+      expect(content.querySelector('[data-event-id="evt-0"]')).not.toBeNull();
+      expect(geometry.scrollTop).toBe(50);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('restores CSS-only root collapse/reveal via ResizeObserver even after prior observer pass budget exhaustion', async () => {
+    geometry.scrollHeight = 2880;
+    const view = render(
+      <ChatView
+        events={events(40) as never}
+        loading={false}
+        hasOlderHistory={true}
+        onLoadOlder={() => {}}
+        sessionId={SESSION}
+        visible={true}
+      />,
+    );
+    const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    flushFrames();
+    geometry.scrollTop = 2680;
+    fireEvent.scroll(scrollEl);
+    flushFrames();
+
+    // Exhaust the 6-pass row-measurement ResizeObserver budget while clientHeight stays at 200.
+    const rowEl = scrollEl.querySelector('[data-virtual-key="evt-39"]') as HTMLElement;
+    expect(rowEl).not.toBeNull();
+    const rowHeightSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.virtualKey === 'evt-39') {
+        const dynamicHeight = (Number((this as HTMLElement & { __tick?: number }).__tick ?? 0) % 2 === 0) ? 72 : 96;
+        return { top: 0, bottom: dynamicHeight, height: dynamicHeight, left: 0, right: 400, width: 400, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.hasAttribute?.('data-virtual-key')) {
+        return { top: 0, bottom: 72, height: 72, left: 0, right: 400, width: 400, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return { top: 0, bottom: geometry.clientHeight, height: geometry.clientHeight, left: 0, right: 400, width: 400, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      for (let i = 0; i < 10; i += 1) {
+        (rowEl as HTMLElement & { __tick?: number }).__tick = i;
+        deliverResize([rowEl]);
+      }
+      flushFrames();
+
+      // Now perform a CSS-only root collapse (clientHeight -> 0) and reveal (0 -> 200) via ResizeObserver alone.
+      geometry.clientHeight = 0;
+      geometry.scrollTop = 0;
+      deliverResize([scrollEl]);
+      flushFrames();
+
+      geometry.clientHeight = 200;
+      deliverResize([scrollEl]);
+      flushFrames();
+
+      const spacerAfterRestore = scrollEl.querySelector(':scope > [data-virtual-spacer="true"]') as HTMLElement | null;
+      const spacerHeight = spacerAfterRestore ? (parseFloat(spacerAfterRestore.style.height) || 0) : 0;
+      expect(spacerHeight > 0 && geometry.scrollTop === 0).toBe(false);
+      expect(geometry.scrollTop).toBeGreaterThanOrEqual(2880 - geometry.clientHeight);
+      expect(scrollEl.querySelector('[data-event-id="evt-39"]')).not.toBeNull();
+
+      // When passive pinning is blocked during CSS-only reveal (active touch), render top slice at 0 without snapping down.
+      fireEvent.touchStart(scrollEl, { touches: [{ clientX: 100, clientY: 100 }] });
+      geometry.clientHeight = 0;
+      geometry.scrollTop = 0;
+      deliverResize([scrollEl]);
+      flushFrames();
+      geometry.clientHeight = 200;
+      deliverResize([scrollEl]);
+      flushFrames();
+      const blockedSpacer = scrollEl.querySelector(':scope > [data-virtual-spacer="true"]') as HTMLElement | null;
+      const blockedHeight = blockedSpacer ? (parseFloat(blockedSpacer.style.height) || 0) : 0;
+      expect(blockedHeight).toBe(0);
+      expect(geometry.scrollTop).toBe(0);
+      expect(scrollEl.querySelector('[data-event-id="evt-0"]')).not.toBeNull();
+      fireEvent.touchEnd(scrollEl, { touches: [] });
+    } finally {
+      rowHeightSpy.mockRestore();
+    }
+  });
 });
