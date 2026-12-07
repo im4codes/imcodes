@@ -82,6 +82,7 @@ const {
   REMOTE_DESKTOP_SESSION_CAPABILITY,
 } = await import('@shared/remote-desktop-platform.js');
 const { REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } = await import('@shared/remote-desktop-access.js');
+const { CONTROLLED_NODE_ABI_EDGE } = await import('@shared/controlled-node-abi.js');
 const { DaemonRemoteDesktopControl, RemoteDesktopGlyphIcon } = await import('../../src/components/DaemonRemoteDesktopControl.js');
 const {
   clearCachedDaemonCapabilities,
@@ -279,12 +280,12 @@ describe('DaemonRemoteDesktopControl', () => {
     it('mints the install command for this daemon, so the new node links itself', async () => {
       listAvailable.mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node', sizeBytes: 1, sha256: 'a'.repeat(64) }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1, sha256: 'a'.repeat(64) }],
       });
       const { view } = mount([]);
       fireEvent.click(view.container.querySelector('button')!);
       fireEvent.click(await screen.findByText('controlled_nodes.copy_install_command'));
-      await waitFor(() => expect(createInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64', abiProfile: 'modern' }, 'server_1'));
+      await waitFor(() => expect(createInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }, 'server_1'));
       // Then says how to run it on that system.
       await screen.findByText('controlled_nodes.usage_linux_command');
     });
