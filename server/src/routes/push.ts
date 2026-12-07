@@ -64,6 +64,7 @@ import {
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
+  normalizeLiveActivityCount,
   sanitizeLiveActivityItem,
   type LiveActivityContentState,
 } from '../../../shared/live-activity.js';
@@ -1707,6 +1708,7 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
   const runningCount = Math.max(0, Math.floor(Number(state.runningCount) || 0));
   const waitingCount = Math.max(0, Math.floor(Number(state.waitingCount) || 0));
   const rawTotal = state.totalCount !== undefined ? Math.max(0, Math.floor(Number(state.totalCount) || 0)) : undefined;
+  const completedCount = normalizeLiveActivityCount(state.completedCount);
   const activeLabel = typeof state.activeLabel === 'string' && state.activeLabel.trim()
     ? state.activeLabel.trim().slice(0, MAX_LIVE_ACTIVITY_LABEL_LENGTH)
     : undefined;
@@ -1735,6 +1737,7 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
     runningCount,
     ...(rawTotal !== undefined ? { totalCount: Math.max(rawTotal, runningCount) } : {}),
     waitingCount,
+    ...(completedCount !== undefined ? { completedCount } : {}),
     ...(activeLabel ? { activeLabel } : {}),
     ...(urgentPrompt ? { urgentPrompt } : {}),
     ...(locale ? { locale } : {}),
@@ -1911,6 +1914,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     runningCount: workingState.runningCount,
     waitingCount: workingState.waitingCount,
     ...(workingState.totalCount !== undefined ? { totalCount: workingState.totalCount } : {}),
+    ...(workingState.completedCount !== undefined ? { completedCount: workingState.completedCount } : {}),
     updatedAt: workingState.updatedAt,
   };
   const minimalWithAlert = assemble(minimalState, workingAlert, true);

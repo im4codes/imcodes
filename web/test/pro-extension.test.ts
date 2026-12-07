@@ -460,6 +460,7 @@ describe('pro-extension thin Capacitor bridge', () => {
       runningCount: 3,
       totalCount: 4,
       waitingCount: 1,
+      completedCount: 5.7,
       activeItems: [
         {
           label: '  Long task title  ',
@@ -488,8 +489,10 @@ describe('pro-extension thin Capacitor bridge', () => {
     });
 
     const sent = updateLiveActivity.mock.calls[0]![0] as {
+      completedCount?: number;
       activeItems: Array<Record<string, unknown>>;
     };
+    expect(sent.completedCount).toBe(5);
     expect(sent.activeItems).toEqual([
       {
         label: 'Long task title',
@@ -510,6 +513,23 @@ describe('pro-extension thin Capacitor bridge', () => {
       },
     ]);
     expect((sent.activeItems[0]!.detail as string).length).toBeLessThanOrEqual(120);
+
+    // Negative / NaN / Infinity completedCount inputs are stripped safely rather than coerced to 0
+    await updateNativeProLiveActivity({
+      runningCount: 1,
+      waitingCount: 0,
+      completedCount: -2,
+      updatedAt: 1000,
+    });
+    expect('completedCount' in (updateLiveActivity.mock.calls[1]![0] as Record<string, unknown>)).toBe(false);
+
+    await updateNativeProLiveActivity({
+      runningCount: 1,
+      waitingCount: 0,
+      completedCount: Number.NaN,
+      updatedAt: 1001,
+    });
+    expect('completedCount' in (updateLiveActivity.mock.calls[2]![0] as Record<string, unknown>)).toBe(false);
   });
 
   it('escalates blocked/needs_input flagged rework to priority 1, marks mixed pending questions abnormal, and scopes tasks/badges by serverId', () => {

@@ -113,7 +113,12 @@ import {
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
 } from './global-task-mode-store.js';
-import type { GlobalTaskBrainSummary, GlobalTaskBrainTextEvent, GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import type {
+  GlobalTaskBrainSummary,
+  GlobalTaskBrainTextEvent,
+  GlobalTaskCompletionStats,
+  GlobalTaskSummaryRow,
+} from '@shared/global-task-mode.js';
 import type { PendingTaskQuotePayload } from './hooks/usePendingTaskQuote.js';
 import type { CloudDocsMainChatContext } from './components/CloudDocsMainChatFloat.js';
 import {
@@ -570,7 +575,7 @@ import {
   type PendingSharedSessionUpload,
   type SharedPayload,
 } from './services/share-receiver.js';
-import { buildLiveActivityProjection } from '@shared/live-activity.js';
+import { buildLiveActivityProjection, normalizeLiveActivityCount } from '@shared/live-activity.js';
 import {
   getNativeProLiveActivityPreferences,
   hasNativeProPlugin,
@@ -1863,30 +1868,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     activeTasks: GlobalTaskSummaryRow[];
     brains: GlobalTaskBrainSummary[];
     latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
+    stats: GlobalTaskCompletionStats | null;
   }>(() => {
     const initial = globalTaskModeStore.getState();
     return {
       activeTasks: initial.tasks.filter((t) => !t.isTerminal),
       brains: initial.brains,
       latestBrainTexts: initial.latestBrainTexts,
+      stats: initial.stats,
     };
   });
   useEffect(() => {
     let prevTasks = globalTaskModeStore.getState().tasks;
     let prevBrains = globalTaskModeStore.getState().brains;
     let prevLatestBrainTexts = globalTaskModeStore.getState().latestBrainTexts;
+    let prevStats = globalTaskModeStore.getState().stats;
     const syncSnapshot = (state: {
       tasks: GlobalTaskSummaryRow[];
       brains: GlobalTaskBrainSummary[];
       latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
+      stats: GlobalTaskCompletionStats | null;
     }) => {
       prevTasks = state.tasks;
       prevBrains = state.brains;
       prevLatestBrainTexts = state.latestBrainTexts;
+      prevStats = state.stats;
       setGlobalTaskSnapshot({
         activeTasks: state.tasks.filter((t) => !t.isTerminal),
         brains: state.brains,
         latestBrainTexts: state.latestBrainTexts,
+        stats: state.stats,
       });
     };
     const unsubscribe = globalTaskModeStore.subscribe((next) => {
@@ -1894,6 +1905,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         next.tasks === prevTasks
         && next.brains === prevBrains
         && next.latestBrainTexts === prevLatestBrainTexts
+        && next.stats === prevStats
       ) return;
       syncSnapshot(next);
     });
@@ -1902,6 +1914,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       current.tasks !== prevTasks
       || current.brains !== prevBrains
       || current.latestBrainTexts !== prevLatestBrainTexts
+      || current.stats !== prevStats
     ) {
       syncSnapshot(current);
     }
@@ -15395,6 +15408,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const runningCount = projection.runningCount;
     const totalCount = projection.totalCount;
     const waitingCount = projection.waitingCount;
+    const completedCount = normalizeLiveActivityCount(globalTaskSnapshot.stats?.h24?.completedCount);
     const urgentPrompt = projection.attentionDetail || undefined;
     const activeInfo = (activeSession
       ? visibleMainSessionsWithDetail.find((session) => session.name === activeSession)
@@ -15406,7 +15420,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || projection.activeItems[0]?.label
       || undefined;
     const activeItems = projection.activeItems;
-    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
+    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
     const timer = setTimeout(() => {
       lastNativeProLiveActivityKeyRef.current = snapshotKey;
@@ -15414,6 +15428,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         runningCount,
         totalCount,
         waitingCount,
+        ...(completedCount !== undefined ? { completedCount } : {}),
         ...(activeLabel ? { activeLabel } : {}),
         ...(urgentPrompt ? { urgentPrompt } : {}),
         ...(locale ? { locale } : {}),
@@ -15667,6 +15682,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       activeTasks: current.tasks.filter((t) => !t.isTerminal),
       brains: current.brains,
       latestBrainTexts: current.latestBrainTexts,
+      stats: current.stats,
     });
     return () => {
       releaseStream();

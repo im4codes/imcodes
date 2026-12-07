@@ -2,6 +2,7 @@ import {
   buildLiveActivityProjection,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
+  normalizeLiveActivityCount,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
   type LiveActivityActiveTaskLike,
@@ -769,6 +770,7 @@ async function buildContentStateForUser(
       ? Math.max(1, projection.waitingCount)
       : projection.waitingCount;
   const totalCount = Math.max(runningCount + waitingCount, projection.totalCount);
+  const completedCount = normalizeLiveActivityCount(snapshot?.stats?.h24?.completedCount);
 
   const activeLabel = cleanLabel(projection.attentionItem?.label)
     ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
@@ -858,6 +860,7 @@ async function buildContentStateForUser(
       runningCount,
       totalCount,
       waitingCount,
+      ...(completedCount !== undefined ? { completedCount } : {}),
       ...(activeLabel ? { activeLabel } : {}),
       ...(urgentPrompt ? { urgentPrompt } : {}),
       ...(locale ? { locale } : {}),

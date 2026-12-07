@@ -5282,4 +5282,105 @@ describe('Live Activity remote push & registration', () => {
 
     await vi.waitFor(() => expect(sentEvents).toEqual(['start']), { timeout: 1000 });
   });
+
+  it('forwards and sanitizes completedCount in APNs Live Activity contentState without fabricating 0 when unavailable', async () => {
+    // 1. Direct APNs payload sanitization: preserves 0 and floors valid floats; drops negative/NaN/Infinity/undefined
+    expect((buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': { runningCount: 1, waitingCount: 0, completedCount: 0, updatedAt: 1_700_000_000_000 },
+      },
+    }).aps['content-state'] as Record<string, unknown>).completedCount).toBe(0);
+
+    expect((buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': { runningCount: 1, waitingCount: 0, completedCount: 7.9, updatedAt: 1_700_000_000_000 },
+      },
+    }).aps['content-state'] as Record<string, unknown>).completedCount).toBe(7);
+
+    for (const invalidCount of [-3, Number.NaN, Number.POSITIVE_INFINITY, undefined]) {
+      const state = buildLiveActivityApnsPayload({
+        aps: {
+          timestamp: 1_700_000_000,
+          event: 'update',
+          'content-state': { runningCount: 1, waitingCount: 0, completedCount: invalidCount, updatedAt: 1_700_000_000_000 },
+        },
+      }).aps['content-state'] as Record<string, unknown>;
+      expect('completedCount' in state).toBe(false);
+    }
+
+    // 2. End-to-end buildContentStateForUser -> APNs payload via scheduleLiveActivityStateUpdate
+    setLiveActivityDebounceMsForTesting(15);
+    const sentStates: Array<Record<string, unknown>> = [];
+    const transport = {
+      sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+        const aps = payload.aps as Record<string, unknown>;
+        sentStates.push(aps['content-state'] as Record<string, unknown>);
+      }),
+    };
+    const apnsEnv = {
+      DB: mockDb as unknown as Database,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    };
+    const userId = 'user-completed-count';
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_c1', label: 'C1', agentType: 'claude-code-sdk', state: 'running' }],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [{
+          id: 'lat-cc-upd',
+          user_id: userId,
+          token: '88888888'.repeat(8),
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          activity_id: 'act-cc-upd',
+        }];
+      }
+      return [];
+    });
+    mockDb.execute.mockResolvedValue({ changes: 1 });
+
+    // (a) Snapshot provides stats.h24.completedCount = 9
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      servers: [{ id: 'srv-1', name: 'Server One', online: true }],
+      brains: [],
+      tasks: [],
+      stats: { h24: { completedCount: 9, avgDurationMs: 5000 } },
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { transport });
+    await vi.waitFor(() => expect(sentStates).toHaveLength(1), { timeout: 1000 });
+    expect(sentStates[0]!.completedCount).toBe(9);
+
+    // (b) Snapshot lookup fails (null) -> omits completedCount rather than fabricating 0
+    listGlobalTaskSnapshotForUserMock.mockRejectedValueOnce(new Error('snapshot unavailable'));
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_c1', label: 'C1', agentType: 'claude-code-sdk', state: 'permission' }],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { transport });
+    await vi.waitFor(() => expect(sentStates).toHaveLength(2), { timeout: 1000 });
+    expect('completedCount' in sentStates[1]!).toBe(false);
+  });
 });

@@ -108,12 +108,22 @@ export interface LiveActivityContentState {
   runningCount: number;
   totalCount?: number;
   waitingCount: number;
+  completedCount?: number;
   activeLabel?: string;
   urgentPrompt?: string;
   locale?: string;
   featuredIndex?: number;
   activeItems?: LiveActivityItem[];
   updatedAt: number;
+}
+
+/**
+ * Normalize an optional non-negative Live Activity counter (for example 24h `completedCount`),
+ * dropping non-numeric, negative, NaN, or non-finite values cleanly instead of coercing to 0.
+ */
+export function normalizeLiveActivityCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.floor(value);
 }
 
 export type LiveActivityDetailKind = 'user_prompt' | 'reply' | 'tool';

@@ -2,6 +2,7 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import {
   buildLiveActivityActiveItems,
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
+  normalizeLiveActivityCount,
   sanitizeLiveActivityItem,
   type LiveActivityActiveBrainLike,
   type LiveActivityActiveMainSessionLike,
@@ -236,14 +237,22 @@ export async function updateNativeProLiveActivity(
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.updateLiveActivity !== 'function') return;
   try {
-    const normalizedSnapshot: NativeProLiveActivitySnapshot = Array.isArray(snapshot.activeItems)
-      ? {
-          ...snapshot,
-          activeItems: snapshot.activeItems
-            .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS)
-            .map(sanitizeLiveActivityItem),
-        }
-      : snapshot;
+    const completedCount = normalizeLiveActivityCount(snapshot.completedCount);
+    const normalizedSnapshot: NativeProLiveActivitySnapshot = {
+      ...snapshot,
+      ...(Array.isArray(snapshot.activeItems)
+        ? {
+            activeItems: snapshot.activeItems
+              .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS)
+              .map(sanitizeLiveActivityItem),
+          }
+        : {}),
+    };
+    if (completedCount !== undefined) {
+      normalizedSnapshot.completedCount = completedCount;
+    } else {
+      delete normalizedSnapshot.completedCount;
+    }
     await plugin.updateLiveActivity(normalizedSnapshot);
   } catch {
     // Optional extension bridge must fail open.

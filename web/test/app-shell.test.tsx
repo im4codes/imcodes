@@ -21032,6 +21032,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
               needsAttention: true,
             },
           ],
+          stats: { h24: { completedCount: 7, avgDurationMs: 12_000 } },
           servers: [{ id: 'srv-1', name: 'Server One', online: true }],
           ts: Date.now(),
         });
@@ -21042,6 +21043,42 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(lastCall?.runningCount).toBe(1); // Custom Worker sub opted in
         expect(lastCall?.waitingCount).toBe(2); // Blocked Task + Alpha main permission
         expect(lastCall?.totalCount).toBe(3);
+        expect(lastCall?.completedCount).toBe(7);
+      });
+
+      // Updating only h24.completedCount updates snapshotKey and pushes the new completedCount
+      const callsBeforeCompletedDelta = updateLiveActivityMock.mock.calls.length;
+      await act(async () => {
+        taskWs.emitMessage({
+          type: 'global_tasks.snapshot',
+          tasks: [
+            {
+              serverId: 'srv-1',
+              serverName: 'Server One',
+              serverOnline: true,
+              projectName: 'Alpha',
+              brainSession: 'deck_srv1_a',
+              taskId: 'tsk_blk_1',
+              title: 'Blocked Task',
+              status: 'blocked',
+              round: 1,
+              checklist: { total: 1, implemented: 0, audited: 0 },
+              executorLabel: 'custom_worker_sub',
+              createdAt: 1_700_000_000_000,
+              updatedAt: 1_700_000_000_000,
+              isTerminal: false,
+              needsAttention: true,
+            },
+          ],
+          stats: { h24: { completedCount: 8, avgDurationMs: 11_000 } },
+          servers: [{ id: 'srv-1', name: 'Server One', online: true }],
+          ts: Date.now(),
+        });
+      });
+      await waitFor(() => {
+        expect(updateLiveActivityMock.mock.calls.length).toBeGreaterThan(callsBeforeCompletedDelta);
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.completedCount).toBe(8);
       });
     } finally {
       view.unmount();
