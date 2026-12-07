@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import {
+  APNS_CATEGORY_ASK_QUESTION,
   APNS_MAX_PAYLOAD_BYTES,
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
@@ -5596,5 +5597,114 @@ describe('Live Activity remote push & registration', () => {
       serverName: 'Mac Studio',
     });
     expect('extraBlob' in fallbackPush).toBe(false);
+  });
+
+  it('respects preserveIosTokenPushOnMobileForeground in dispatchPush when Live Activity delivers an alert', async () => {
+    const env = {
+      DB: mockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      JWT_SIGNING_KEY: 'test-jwt-secret-key',
+      SERVER_URL: 'https://app.im.codes',
+    } as any;
+
+    const http2Calls = makeFakeHttp2Client([
+      { status: 200 }, // 1a. LA update w/ alert (preserve=true)
+      { status: 200 }, // 1b. Regular iOS APNs kept (preserve=true)
+      { status: 200 }, // 2.  LA update w/ alert (preserve=false -> regular iOS suppressed)
+    ]);
+
+    const { globalTaskHub } = await import('../src/services/global-task-hub.js');
+    const desktopSpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
+
+    try {
+      // 1. preserveIosTokenPushOnMobileForeground: true -> keeps regular iOS sendApns alongside LA alert
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: '9'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }])
+        .mockResolvedValueOnce([{ badge_count: 1 }]);
+
+      await dispatchPush({
+        userId: 'user-fg-preserve',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Approve deploy?\n推荐: Yes',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        preserveIosTokenPushOnMobileForeground: true,
+        suppressDesktopPush: true,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: 'ask.question',
+          interactive: '1',
+          toolUseId: 'toolu_fg_1',
+          recommendedAnswer: 'Yes',
+          recommendedLabel: 'Yes',
+        },
+      }, env);
+
+      expect(http2Calls).toHaveLength(2);
+      expect(http2Calls[0]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+      expect(http2Calls[1]!.headers['apns-push-type']).toBe('alert');
+      expect((http2Calls[1]!.body.aps as Record<string, unknown>).category).toBe(APNS_CATEGORY_ASK_QUESTION);
+      expect(desktopSpy).not.toHaveBeenCalled();
+
+      // 2. preserveIosTokenPushOnMobileForeground: false -> suppresses regular iOS sendApns when LA alert delivers
+      mockDb.query
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          has_live_activity_tokens: true,
+          token: 'a'.repeat(64),
+          platform: PUSH_PLATFORM_IOS,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }])
+        .mockResolvedValueOnce([{
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        }]);
+
+      await dispatchPush({
+        userId: 'user-bg-suppress',
+        serverId: 'srv-1',
+        title: 'Mac Studio · Brain',
+        body: 'Approve deploy?',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        preserveIosTokenPushOnMobileForeground: false,
+        data: {
+          serverId: 'srv-1',
+          session: 'deck_proj_brain',
+          type: 'ask.question',
+        },
+      }, env);
+
+      expect(http2Calls).toHaveLength(3);
+      expect(http2Calls[2]!.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_LIVE_ACTIVITY);
+    } finally {
+      desktopSpy.mockRestore();
+    }
   });
 });

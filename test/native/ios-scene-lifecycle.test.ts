@@ -199,6 +199,7 @@ describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
     expect(appDelegate).toContain('router.pushNotificationHandler?.didReceive(response: response)');
     expect(appDelegate).toContain('router.localNotificationHandler?.didReceive(response: response)');
     expect(appDelegate).toContain('ProLiveActivityManager.shared.handleForegroundPushPresentation(');
+    expect(appDelegate).toContain('categoryIdentifier: content.categoryIdentifier');
     expect(appDelegate).toContain('static let voiceReplyActionId = "IMCODES_VOICE_REPLY"');
     expect(appDelegate).toContain('actions: [approveAction, voiceReplyAction, replyAction]');
     expect(appDelegate).toContain('actions: [voiceReplyAction, replyAction]');

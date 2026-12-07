@@ -8641,6 +8641,111 @@ describe('WsBridge', () => {
 
       expect(dispatchPush).toHaveBeenCalled();
     });
+
+    it('delivers ask.question when mobile socket is connected without suppressTokenPush and with preserveIosTokenPushOnMobileForeground', async () => {
+      const { dispatchPush } = await import('../src/routes/push.js');
+      const { bridge, daemonWs } = await setupPushBridge();
+
+      // 1. Mobile WS only (no desktop, no SSE, no PG) -> ask.question MUST still dispatch without suppressTokenPush
+      const mobileWs = new MockWs();
+      bridge.handleBrowserConnection(mobileWs as never, 'user-1', makePushDb('valid-hash'), true);
+
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-ask-mobile-fg-1',
+          ts: Date.now(),
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'toolu_mob_1',
+            questions: [{ question: 'Approve staging deploy?' }],
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).toHaveBeenCalledTimes(1);
+      const mobOnlyPayload = vi.mocked(dispatchPush).mock.calls[0]![0];
+      expect(mobOnlyPayload).toMatchObject({
+        userId: 'user-1',
+        suppressDesktopPush: true,
+        suppressStreamPush: false,
+        preserveIosTokenPushOnMobileForeground: true,
+      });
+      expect(mobOnlyPayload.suppressTokenPush).toBeUndefined();
+
+      // 2. Mobile WS + desktop WS (and SSE/PG) -> still omits suppressTokenPush and keeps preserveIosTokenPushOnMobileForeground: true
+      const desktopWs = new MockWs();
+      bridge.handleBrowserConnection(desktopWs as never, 'user-1', makePushDb('valid-hash'), false);
+      const unsubscribe = pushStreamHub.subscribe('user-1', { send: () => true, close: () => {} });
+      const pgSpy = vi.spyOn(globalTaskHub, 'isPgListening').mockReturnValue(true);
+      try {
+        daemonWs.emit('message', JSON.stringify({
+          type: 'timeline.event',
+          event: {
+            sessionId: 'deck_cd_brain',
+            eventId: 'evt-ask-mobile-fg-2',
+            ts: Date.now() + 1,
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'toolu_mob_2',
+              questions: [{ question: 'Approve production deploy?' }],
+            },
+          },
+        }));
+        await flushAsync();
+
+        expect(dispatchPush).toHaveBeenCalledTimes(2);
+        const mobAndDeskPayload = vi.mocked(dispatchPush).mock.calls[1]![0];
+        expect(mobAndDeskPayload.suppressTokenPush).toBeUndefined();
+        expect(mobAndDeskPayload.suppressDesktopPush).toBeUndefined();
+        expect(mobAndDeskPayload.preserveIosTokenPushOnMobileForeground).toBe(true);
+
+        // 3. Auto-created sub-session ask.question is STILL suppressed even with mobile WS connected
+        daemonWs.emit('message', JSON.stringify({
+          type: 'timeline.event',
+          event: {
+            sessionId: 'deck_sub_pair_auto_1',
+            eventId: 'evt-ask-auto-suppressed',
+            ts: Date.now() + 2,
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'toolu_auto_sub',
+              questions: [{ question: 'Should stay suppressed' }],
+            },
+          },
+        }));
+        await flushAsync();
+        expect(dispatchPush).toHaveBeenCalledTimes(2);
+      } finally {
+        pgSpy.mockRestore();
+        unsubscribe();
+      }
+
+      // 4. Desktop-only (no mobile WS) -> ask.question omits preserveIosTokenPushOnMobileForeground
+      mobileWs.emit('close');
+      await flushAsync();
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-ask-desktop-only',
+          ts: Date.now() + 3,
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'toolu_desk_1',
+            questions: [{ question: 'Approve desktop prompt?' }],
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).toHaveBeenCalledTimes(3);
+      const desktopOnlyPayload = vi.mocked(dispatchPush).mock.calls[2]![0];
+      expect(desktopOnlyPayload.suppressTokenPush).toBeUndefined();
+      expect(desktopOnlyPayload.preserveIosTokenPushOnMobileForeground).toBeUndefined();
+    });
   });
 
   describe('transport provider relay', () => {

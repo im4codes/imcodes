@@ -150,6 +150,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             title: content.title,
             subtitle: content.subtitle,
             body: content.body,
+            categoryIdentifier: content.categoryIdentifier,
             userInfo: content.userInfo
         )
         #endif

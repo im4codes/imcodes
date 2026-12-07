@@ -19675,14 +19675,18 @@ export class WsBridge {
   private buildSocketPushSuppressionFlags(
     userId: string,
     presence?: { hasMobileSocket: boolean; hasDesktopSocket: boolean },
+    eventType?: string,
   ): {
     suppressTokenPush?: boolean;
     suppressDesktopPush?: boolean;
     suppressStreamPush: false;
   } {
     const { hasMobileSocket, hasDesktopSocket } = presence ?? this.getUserPushSocketPresence(userId);
+    // Critical ask.question prompts must still reach APNs even while a mobile WS
+    // is connected (in-app foreground HUD or lingering socket during screen lock).
+    const allowMobileTokenPush = eventType === 'ask.question';
     return {
-      ...(hasMobileSocket ? { suppressTokenPush: true } : {}),
+      ...(hasMobileSocket && !allowMobileTokenPush ? { suppressTokenPush: true } : {}),
       ...(hasMobileSocket && !hasDesktopSocket ? { suppressDesktopPush: true } : {}),
       suppressStreamPush: false,
     };
@@ -19694,12 +19698,24 @@ export class WsBridge {
       : await db.queryOne<{ user_id: string; name: string }>('SELECT user_id, name FROM servers WHERE id = $1', [this.serverId]);
     if (!server) return;
 
+    const sessionName = String(msg.session ?? msg.sessionId ?? '');
+    const eventType = String(msg.type ?? '');
     const { hasMobileSocket, hasDesktopSocket } = this.getUserPushSocketPresence(server.user_id);
-    if (hasMobileSocket && !hasDesktopSocket && !pushStreamHub.hasSubscribers(server.user_id) && !globalTaskHub.isPgListening()) {
+    if (
+      eventType !== 'ask.question'
+      && hasMobileSocket
+      && !hasDesktopSocket
+      && !pushStreamHub.hasSubscribers(server.user_id)
+      && !globalTaskHub.isPgListening()
+    ) {
       return;
     }
 
-    const suppressionFlags = this.buildSocketPushSuppressionFlags(server.user_id, { hasMobileSocket, hasDesktopSocket });
+    const suppressionFlags = this.buildSocketPushSuppressionFlags(
+      server.user_id,
+      { hasMobileSocket, hasDesktopSocket },
+      eventType,
+    );
 
     const { dispatchPush } = await import('../routes/push.js').catch((err) => {
       logger.error({ err }, 'Failed to import push module — push notifications disabled');
@@ -19707,8 +19723,6 @@ export class WsBridge {
     });
     if (!dispatchPush) return;
 
-    const sessionName = String(msg.session ?? msg.sessionId ?? '');
-    const eventType = String(msg.type ?? '');
     if (this.isSuppressedIdlePushSession(sessionName)) return;
     if (sessionName.startsWith(SUBSESSION_NAME_PREFIX)) {
       const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
@@ -19803,6 +19817,7 @@ export class WsBridge {
         type: pushType,
         eventId: pushKey,
         ...suppressionFlags,
+        ...(eventType === 'ask.question' && hasMobileSocket ? { preserveIosTokenPushOnMobileForeground: true } : {}),
         data: {
           serverId: this.serverId,
           ...(boundedServerName ? { serverName: boundedServerName } : {}),

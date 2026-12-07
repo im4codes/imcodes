@@ -1104,6 +1104,7 @@ export interface PushPayload {
   suppressTokenPush?: boolean;
   suppressStreamPush?: boolean;
   suppressDesktopPush?: boolean;
+  preserveIosTokenPushOnMobileForeground?: boolean;
 }
 
 export async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
@@ -1364,8 +1365,12 @@ export async function dispatchPush(
     });
     // Synthetic ActivityKit `start` alerts sent when attachAlert=false do not deliver the
     // original event alert, so regular iOS APNs fallback must only be suppressed when an
-    // attention alert was actually requested and delivered.
-    suppressIosTokenPush = laAttachAlert && laResult?.alertDelivered === true;
+    // attention alert was actually requested and delivered (unless foreground mobile needs
+    // the full APNs payload + categoryIdentifier for the Dynamic Island HUD).
+    suppressIosTokenPush =
+      laAttachAlert
+      && laResult?.alertDelivered === true
+      && !payload.preserveIosTokenPushOnMobileForeground;
   }
 
   const tokensToDispatch = suppressIosTokenPush
