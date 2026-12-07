@@ -11,12 +11,17 @@ const isNative = (): boolean => typeof (globalThis as any).Capacitor?.isNativePl
 const getPlatform = (): string => (globalThis as any).Capacitor?.getPlatform?.() ?? 'unknown';
 
 import {
+  LIVE_ACTIVITY_REGISTER_PATH,
+  LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
+  LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   DEFAULT_PUSH_ENABLED_SERVER_IDS,
   isPushNotificationType,
+  isValidLiveActivityToken,
   sanitizePushEnabledServerIds,
+  type LiveActivityTokenKind,
   type PushPlatform,
   type PushNotificationType,
 } from '@shared/push-notifications.js';
@@ -105,6 +110,7 @@ let activeAndroidBgAuth: { apiKey: string; serverUrl: string } | null = null;
 let androidBgAuthGeneration = 0;
 let nativePushGeneration = 0;
 let apnsFcmListenerHandles: Array<{ remove?: () => Promise<void> }> = [];
+let liveActivityTokenDispose: (() => void) | null = null;
 let androidBgLifecycleQueue: Promise<void> = Promise.resolve();
 let androidBgListenersMounted = false;
 let lastAndroidBgStatus: AndroidBackgroundPushStatus | null = null;
@@ -116,13 +122,21 @@ import { apiFetch } from './api.js';
 import { getActiveAccountId } from './biometric-auth-v3.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
 import {
+  clearRegisteredLiveActivityTarget,
   clearRegisteredPushTarget,
   getRegisteredPushTargets,
+  recordRegisteredLiveActivityTarget,
   recordRegisteredPushTarget,
   resetPushTokenRegistryForTests,
   trackInFlightPushRegistration,
   waitForInFlightPushRegistrations,
 } from './push-token-registry.js';
+import {
+  getNativeProLiveActivityPushTokens,
+  hasNativeProPlugin,
+  subscribeNativeProLiveActivityToken,
+  type NormalizedNativeProLiveActivityTokens,
+} from './pro-extension.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (window as any).__imcodesResetBadge = () => {
   void resetPushBadge(true);
@@ -484,6 +498,13 @@ export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
 }
 
 async function removeApnsFcmListeners(): Promise<void> {
+  const disposeLiveActivity = liveActivityTokenDispose;
+  liveActivityTokenDispose = null;
+  try {
+    disposeLiveActivity?.();
+  } catch {
+    // Ignore cleanup errors
+  }
   const handles = apnsFcmListenerHandles;
   apnsFcmListenerHandles = [];
   await Promise.allSettled(handles.map((h) => h.remove?.().catch(() => {})));
@@ -508,6 +529,7 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
   androidBgAuthGeneration = 0;
   nativePushGeneration = 0;
   apnsFcmListenerHandles = [];
+  liveActivityTokenDispose = null;
   resetPushTokenRegistryForTests();
   androidBgLifecycleQueue = Promise.resolve();
   androidBgListenersMounted = false;
@@ -533,6 +555,9 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string): Promise<void>
   }
 
   await removeApnsFcmListeners();
+  if (myGen !== nativePushGeneration) return;
+
+  await initNativeProLiveActivityTokenSync(apiKey, cfWorkerUrl, myGen);
   if (myGen !== nativePushGeneration) return;
 
   pushSupported = true;
@@ -1045,6 +1070,115 @@ async function registerDeviceToken(
     }
   };
   return trackInFlightPushRegistration(run());
+}
+
+async function registerSingleLiveActivityToken(
+  token: string,
+  tokenKind: LiveActivityTokenKind,
+  bundleId: string | undefined,
+  locale: string | undefined,
+  apiKey: string,
+  serverUrl: string,
+  generation: number,
+): Promise<void> {
+  if (!isValidLiveActivityToken(token)) return;
+  const run = async (): Promise<void> => {
+    try {
+      if (generation !== nativePushGeneration) return;
+      const normalizedUrl = serverUrl.replace(/\/+$/, '');
+      const activeUserId = await getActiveAccountId(normalizedUrl).catch(() => null);
+      if (generation !== nativePushGeneration) return;
+      await recordRegisteredLiveActivityTarget({
+        token,
+        tokenKind,
+        bundleId: bundleId ?? null,
+        apiKey,
+        serverUrl: normalizedUrl,
+        userId: activeUserId,
+        generation,
+      });
+      const res = await fetch(`${normalizedUrl}${LIVE_ACTIVITY_REGISTER_PATH}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          token,
+          tokenKind,
+          ...(bundleId ? { bundleId } : {}),
+          ...(locale ? { locale } : {}),
+        }),
+      });
+      if (!res?.ok && res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
+      }
+    } catch {
+      // Optional Live Activity push sync must fail silently for older servers/offline states.
+    }
+  };
+  return trackInFlightPushRegistration(run());
+}
+
+async function syncNativeProLiveActivityTokenPayload(
+  tokens: NormalizedNativeProLiveActivityTokens | null,
+  apiKey: string,
+  serverUrl: string,
+  generation: number,
+): Promise<void> {
+  if (!tokens || generation !== nativePushGeneration) return;
+  const resolvedLocale = tokens.locale
+    ?? (typeof navigator !== 'undefined' && typeof navigator.language === 'string' && navigator.language.trim()
+      ? navigator.language.trim()
+      : undefined);
+  const dispatches: Promise<void>[] = [];
+  if (tokens.updateToken) {
+    dispatches.push(
+      registerSingleLiveActivityToken(
+        tokens.updateToken,
+        LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+        tokens.bundleId,
+        resolvedLocale,
+        apiKey,
+        serverUrl,
+        generation,
+      ),
+    );
+  }
+  if (tokens.pushToStartToken) {
+    dispatches.push(
+      registerSingleLiveActivityToken(
+        tokens.pushToStartToken,
+        LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
+        tokens.bundleId,
+        resolvedLocale,
+        apiKey,
+        serverUrl,
+        generation,
+      ),
+    );
+  }
+  await Promise.allSettled(dispatches);
+}
+
+async function initNativeProLiveActivityTokenSync(
+  apiKey: string,
+  serverUrl: string,
+  generation: number,
+): Promise<void> {
+  if (getPlatform() !== 'ios' || !hasNativeProPlugin()) return;
+  const dispose = subscribeNativeProLiveActivityToken((tokens) => {
+    if (generation !== nativePushGeneration) return;
+    void syncNativeProLiveActivityTokenPayload(tokens, apiKey, serverUrl, generation);
+  });
+  if (generation !== nativePushGeneration) {
+    dispose();
+    return;
+  }
+  liveActivityTokenDispose = dispose;
+  const initialTokens = await getNativeProLiveActivityPushTokens();
+  if (generation !== nativePushGeneration) return;
+  await syncNativeProLiveActivityTokenPayload(initialTokens, apiKey, serverUrl, generation);
 }
 
 export function isPushSupported(): boolean {

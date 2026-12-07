@@ -1,3 +1,9 @@
+import {
+  cancelPendingLiveActivityTimers,
+  registerLiveActivityBridgeProvider,
+  scheduleLiveActivityStateUpdate,
+  type BridgeLiveActivityServerSnapshot,
+} from '../services/live-activity-push.js';
 import { R2_RELAY_MSG } from '../../../shared/r2-relay.js';
 import {
   isIncognitoSession,
@@ -3534,6 +3540,33 @@ export class WsBridge {
       }
     }
     return earliest;
+  }
+
+  private static liveActivityProviderRegistered = false;
+
+  static ensureLiveActivityBridgeProvider(): void {
+    if (WsBridge.liveActivityProviderRegistered) return;
+    WsBridge.liveActivityProviderRegistered = true;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (_userId, allowedServerIds) => {
+        const snapshots: BridgeLiveActivityServerSnapshot[] = [];
+        for (const bridge of WsBridge.getAll().values()) {
+          if (!bridge.isAuthenticated) continue;
+          const snap = bridge.getLiveActivitySessionsSnapshot();
+          if (!allowedServerIds.has(snap.serverId)) continue;
+          snapshots.push(snap);
+        }
+        return snapshots;
+      },
+      hasActiveMobileSocketForUser: (userId) => WsBridge.hasActiveMobileSocketForUser(userId),
+    });
+  }
+
+  static hasActiveMobileSocketForUser(userId: string): boolean {
+    for (const bridge of WsBridge.getAll().values()) {
+      if (bridge.getUserPushSocketPresence(userId).hasMobileSocket) return true;
+    }
+    return false;
   }
 
   timelineQueueStatsForTests(ws: WebSocket): { bytes: number; pending: number; pendingGaps: number } {
@@ -9952,13 +9985,60 @@ export class WsBridge {
     }
   }
 
+  private maybeScheduleLiveActivityUpdate(): void {
+    WsBridge.ensureLiveActivityBridgeProvider();
+    if (this.disposed || !this.authenticated || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
+    if (!this.db || !this.pushEnv || !this.daemonOwnerUserId) return;
+    if (this.getUserPushSocketPresence(this.daemonOwnerUserId).hasMobileSocket) return;
+    scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId);
+  }
+
+  getLiveActivitySessionsSnapshot(): BridgeLiveActivityServerSnapshot {
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      return { serverId: this.serverId, mainSessions: [], subSessions: [] };
+    }
+    const mainSessions: BridgeLiveActivityServerSnapshot['mainSessions'] = [];
+    for (const session of this.activeMainSessions.values()) {
+      if (this.incognitoSessions.has(session.name)) continue;
+      mainSessions.push({
+        name: session.name,
+        label: session.label ?? null,
+        project: session.project || null,
+        agentType: session.agentType || null,
+        state: session.state,
+      });
+    }
+    const subSessions: BridgeLiveActivityServerSnapshot['subSessions'] = [];
+    for (const sub of this.activeSubSessions.values()) {
+      if (sub.isExecutionClone) continue;
+      if (this.incognitoSessions.has(sub.name) || (sub.parentSession && this.incognitoSessions.has(sub.parentSession))) {
+        continue;
+      }
+      subSessions.push({
+        sessionName: sub.name,
+        label: sub.label ?? null,
+        type: sub.agentType ?? null,
+        state: sub.state,
+      });
+    }
+    return {
+      serverId: this.serverId,
+      mainSessions,
+      subSessions,
+    };
+  }
+
   private updateAuthoritativeSessionState(sessionName: string, state: string): void {
     const main = this.activeMainSessions.get(sessionName);
+    const prevState = main?.state ?? this.activeSubSessions.get(sessionName)?.state;
     if (main) this.activeMainSessions.set(sessionName, { ...main, state });
     const sub = this.activeSubSessions.get(sessionName);
     if (sub) this.activeSubSessions.set(sessionName, { ...sub, state });
     if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(sessionName);
     this.scheduleAutoUpgradeFlushAtIdleBoundary();
+    if (prevState !== state && !this.incognitoSessions.has(sessionName)) {
+      this.maybeScheduleLiveActivityUpdate();
+    }
   }
 
   private hasAuthoritativeBusySession(): boolean {
@@ -11742,6 +11822,11 @@ export class WsBridge {
   }
 
   private replaceActiveMainSessions(rawSessions: unknown): void {
+    const prevDigest = [...this.activeMainSessions.values()]
+      .filter((s) => !this.incognitoSessions.has(s.name))
+      .map((s) => `${s.name}:${s.state}`)
+      .sort()
+      .join('|');
     this.activeMainSessions.clear();
     this.mainIdentityProjectKeys.clear();
     this.hasActiveMainSessionSnapshot = true;
@@ -11749,6 +11834,7 @@ export class WsBridge {
       this.invalidateSessionOwnershipCache();
       this.syncCoveredProjectDirsAcrossShareSockets();
       this.scheduleAutoUpgradeFlushAtIdleBoundary();
+      if (prevDigest !== '') this.maybeScheduleLiveActivityUpdate();
       return;
     }
     for (const item of rawSessions) {
@@ -11775,6 +11861,12 @@ export class WsBridge {
     this.pruneSessionOwnershipCacheToActive(this.activeMainSessions);
     this.syncCoveredProjectDirsAcrossShareSockets();
     this.scheduleAutoUpgradeFlushAtIdleBoundary();
+    const nextDigest = [...this.activeMainSessions.values()]
+      .filter((s) => !this.incognitoSessions.has(s.name))
+      .map((s) => `${s.name}:${s.state}`)
+      .sort()
+      .join('|');
+    if (prevDigest !== nextDigest) this.maybeScheduleLiveActivityUpdate();
   }
 
   private pruneMainSessionRecentText(rawSessions: unknown): void {
@@ -19401,9 +19493,12 @@ export class WsBridge {
     WsBridge.instances.delete(this.serverId);
     WsBridge.shareSweepBridges.delete(this);
     WsBridge.syncShareExpirySweepTimer();
-    if (WsBridge.instances.size === 0 && cleanupSweepHandle) {
-      clearInterval(cleanupSweepHandle);
-      cleanupSweepHandle = null;
+    if (WsBridge.instances.size === 0) {
+      cancelPendingLiveActivityTimers();
+      if (cleanupSweepHandle) {
+        clearInterval(cleanupSweepHandle);
+        cleanupSweepHandle = null;
+      }
     }
   }
 
@@ -19414,6 +19509,7 @@ export class WsBridge {
     WsBridge.instances.clear();
     WsBridge.shareSweepBridges.clear();
     WsBridge.stopShareExpirySweepTimer();
+    cancelPendingLiveActivityTimers();
     if (cleanupSweepHandle) {
       clearInterval(cleanupSweepHandle);
       cleanupSweepHandle = null;
@@ -19735,6 +19831,9 @@ export class WsBridge {
         );
       }
     }
+    if (rows.length > 0) {
+      this.maybeScheduleLiveActivityUpdate();
+    }
   }
 
   private async ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void> {
@@ -19947,6 +20046,7 @@ export class WsBridge {
         });
         if (saved && changed) {
           await globalTaskHub.notifyTaskUpdated(db, this.serverId, saved.taskId, saved);
+          this.maybeScheduleLiveActivityUpdate();
         }
         if (saved && getLoadedEnterpriseServerPlugin()?.onTaskPairSummaryUpdated) {
           const isAppliedVerdictEvent = isVerdictVerb

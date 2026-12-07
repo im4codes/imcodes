@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildNativeProActiveItems,
   checkCanAddCustomServer,
+  getNativeProLiveActivityPushTokens,
   hasNativeProPlugin,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
   openNativeProPaywall,
@@ -13,6 +14,7 @@ import {
   readSyncedCustomServersFromNativePro,
   resolveProSessionLabelTarget,
   subscribeNativeProEvents,
+  subscribeNativeProLiveActivityToken,
   syncCustomServersToNativePro,
   triggerNativeProHapticSignature,
   updateNativeProLiveActivity,
@@ -36,6 +38,9 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(await openNativeProSettings()).toBe(false);
     expect(await readSyncedCustomServersFromNativePro()).toEqual([]);
     expect(await polishTranscriptViaNativePro('raw voice input')).toBe('raw voice input');
+    expect(await getNativeProLiveActivityPushTokens()).toBeNull();
+    const disposeLa = subscribeNativeProLiveActivityToken(vi.fn());
+    expect(() => disposeLa()).not.toThrow();
     await expect(syncCustomServersToNativePro(['https://s1.example.com'])).resolves.toBeUndefined();
     await expect(updateNativeProLiveActivity({ runningCount: 1, waitingCount: 0, updatedAt: 1 })).resolves.toBeUndefined();
     await expect(triggerNativeProHapticSignature('success')).resolves.toBeUndefined();
@@ -90,6 +95,11 @@ describe('pro-extension thin Capacitor bridge', () => {
       })),
       polishTranscript: vi.fn(async ({ text }) => ({ text: `${text} (polished)`, polished: true })),
       updateLiveActivity: vi.fn(async () => undefined),
+      getLiveActivityPushTokens: vi.fn(async () => ({
+        updateToken: '  abcd'.padEnd(66, '0'),
+        pushToStartToken: '1234'.padEnd(64, 'f'),
+        bundleId: 'com.im.codes',
+      })),
       triggerHapticSignature: vi.fn(async () => undefined),
       addListener: vi.fn(async (eventName, fn) => {
         handlers.set(eventName, fn);
@@ -680,5 +690,50 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(resolveProSessionLabelTarget('Mac Studio', ctx)).toEqual({ serverId: 'srv-1', sessionName: null });
     expect(resolveProSessionLabelTarget('unknown-label', ctx)).toBeNull();
     expect(resolveProSessionLabelTarget('   ', ctx)).toBeNull();
+  });
+
+  it('reads and subscribes to ActivityKit Live Activity push tokens fail-open', async () => {
+    const laListeners: Array<(payload: Record<string, unknown>) => void> = [];
+    const removeMock = vi.fn(async () => undefined);
+    const getTokensMock = vi.fn(async () => ({
+      updateToken: ` ${'a'.repeat(64)} `,
+      pushToStartToken: '  ',
+      bundleId: 'com.im.codes',
+      locale: 'zh-CN',
+    }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: getTokensMock,
+          addListener: vi.fn(async (_evt: string, fn: (payload: Record<string, unknown>) => void) => {
+            laListeners.push(fn);
+            return { remove: removeMock };
+          }),
+        },
+      },
+    });
+
+    expect(await getNativeProLiveActivityPushTokens()).toEqual({
+      updateToken: 'a'.repeat(64),
+      bundleId: 'com.im.codes',
+      locale: 'zh-CN',
+    });
+
+    const events: unknown[] = [];
+    const dispose = subscribeNativeProLiveActivityToken((tokens) => events.push(tokens));
+    await Promise.resolve();
+    expect(laListeners).toHaveLength(1);
+    laListeners[0]?.({ pushToStartToken: 'b'.repeat(64), bundleId: 'app.imcodes' });
+    laListeners[0]?.({ updateToken: '', pushToStartToken: null });
+    expect(events).toEqual([{ pushToStartToken: 'b'.repeat(64), bundleId: 'app.imcodes' }]);
+
+    dispose();
+    await Promise.resolve();
+    expect(removeMock).toHaveBeenCalledTimes(1);
+
+    getTokensMock.mockRejectedValueOnce(new Error('native error'));
+    expect(await getNativeProLiveActivityPushTokens()).toBeNull();
   });
 });

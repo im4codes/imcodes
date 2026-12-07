@@ -1,5 +1,88 @@
+import type { LiveActivityContentState } from './live-activity.js';
+
 export const TIMELINE_SUPPRESS_PUSH_FIELD = 'suppressPush';
 export const PUSH_TIMELINE_EVENT_MAX_AGE_MS = 2 * 60 * 1000;
+
+export const LIVE_ACTIVITY_TOKEN_KIND_UPDATE = 'update' as const;
+export const LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START = 'push_to_start' as const;
+export const LIVE_ACTIVITY_TOKEN_KINDS = [
+  LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
+] as const;
+export type LiveActivityTokenKind = (typeof LIVE_ACTIVITY_TOKEN_KINDS)[number];
+
+export function isLiveActivityTokenKind(value: unknown): value is LiveActivityTokenKind {
+  return typeof value === 'string' && (LIVE_ACTIVITY_TOKEN_KINDS as readonly string[]).includes(value);
+}
+
+export const LIVE_ACTIVITY_TOKEN_RE = /^[0-9a-f]{64,512}$/i;
+
+export function isValidLiveActivityToken(token: unknown): token is string {
+  return typeof token === 'string' && LIVE_ACTIVITY_TOKEN_RE.test(token);
+}
+
+export const DEFAULT_LIVE_ACTIVITY_BUNDLE_ID = 'com.im.codes' as const;
+export const ALLOWED_APNS_BUNDLE_IDS = ['com.im.codes', 'app.imcodes'] as const;
+export const APNS_BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,200}$/;
+export const LIVE_ACTIVITY_APNS_TOPIC_SUFFIX = '.push-type.liveactivity' as const;
+export const APNS_PUSH_TYPE_ALERT = 'alert' as const;
+export const APNS_PUSH_TYPE_LIVE_ACTIVITY = 'liveactivity' as const;
+export const PUSH_RELAY_KIND_LIVE_ACTIVITY = 'liveactivity' as const;
+export const LIVE_ACTIVITY_ATTRIBUTES_TYPE = 'IMCodesProLiveAttributes' as const;
+export const LIVE_ACTIVITY_STALE_SECONDS = 3600 as const;
+export const LIVE_ACTIVITY_END_DISMISSAL_SECONDS = 120 as const;
+export const LIVE_ACTIVITY_REGISTER_PATH = '/api/push/live-activity/register' as const;
+export const LIVE_ACTIVITY_UNREGISTER_PATH = '/api/push/live-activity/unregister' as const;
+export const PUSH_RELAY_PATH = '/api/push/relay' as const;
+
+export function resolveAllowedApnsBundleIds(configuredBundleId?: string | null): string[] {
+  const allowed = new Set<string>(ALLOWED_APNS_BUNDLE_IDS);
+  const trimmed = typeof configuredBundleId === 'string' ? configuredBundleId.trim() : '';
+  if (trimmed && APNS_BUNDLE_ID_RE.test(trimmed)) {
+    allowed.add(trimmed);
+  }
+  return [...allowed];
+}
+
+export function resolveDefaultLiveActivityBundleId(configuredBundleId?: string | null): string {
+  const trimmed = typeof configuredBundleId === 'string' ? configuredBundleId.trim() : '';
+  if (trimmed && APNS_BUNDLE_ID_RE.test(trimmed)) return trimmed;
+  return DEFAULT_LIVE_ACTIVITY_BUNDLE_ID;
+}
+
+export function normalizeAndValidateLiveActivityBundleId(
+  rawBundleId: unknown,
+  configuredBundleId?: string | null,
+): string | null {
+  if (rawBundleId === undefined || rawBundleId === null) {
+    return resolveDefaultLiveActivityBundleId(configuredBundleId);
+  }
+  if (typeof rawBundleId !== 'string') return null;
+  const trimmed = rawBundleId.trim();
+  if (!trimmed) return resolveDefaultLiveActivityBundleId(configuredBundleId);
+  return resolveAllowedApnsBundleIds(configuredBundleId).includes(trimmed) ? trimmed : null;
+}
+
+export interface LiveActivityApnsAlert {
+  title: string;
+  body: string;
+  sound?: string;
+}
+
+export interface LiveActivityApnsAps {
+  timestamp: number;
+  event: 'start' | 'update' | 'end';
+  'content-state': LiveActivityContentState;
+  'stale-date'?: number;
+  'dismissal-date'?: number;
+  'attributes-type'?: string;
+  attributes?: Record<string, unknown>;
+  alert?: LiveActivityApnsAlert;
+}
+
+export interface LiveActivityApnsPayload {
+  aps: LiveActivityApnsAps;
+}
 
 // ── Device platform values stored in push_tokens.platform ──────────────────
 // Each value identifies BOTH the device OS and the push transport channel,

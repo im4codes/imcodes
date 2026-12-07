@@ -1,4 +1,4 @@
-import type { PushPlatform } from '@shared/push-notifications.js';
+import type { LiveActivityTokenKind, PushPlatform } from '@shared/push-notifications.js';
 import {
   normalizeCredentialServerUrl,
   readStoredValue,
@@ -45,12 +45,24 @@ interface PersistedPushTarget {
   unregisterToken?: string | null;
 }
 
+export interface RegisteredLiveActivityTarget {
+  token: string;
+  tokenKind: LiveActivityTokenKind;
+  bundleId?: string | null;
+  apiKey?: string | null;
+  serverUrl: string;
+  userId?: string | null;
+  generation: number;
+}
+
 const PUSH_TARGET_STORAGE_PREFIX = 'deck_push_target_v1:';
+const LIVE_ACTIVITY_TARGET_STORAGE_PREFIX = 'deck_live_activity_target_v1:';
 const PUSH_USERS_INDEX_PREFIX = 'deck_push_users_v1:';
 const PENDING_PUSH_UNREGISTER_PREFIX = 'deck_push_pending_unregister_v1:';
 const UNKNOWN_USER_BUCKET = '__active__';
 
 const inMemoryTargets = new Map<string, RegisteredPushTarget>();
+const inMemoryLiveActivityTargets = new Map<string, RegisteredLiveActivityTarget>();
 const inMemoryPendingUnregisters = new Map<string, PendingPushUnregister[]>();
 const inFlightPushRegisters = new Set<Promise<void>>();
 
@@ -518,7 +530,153 @@ export async function clearRegisteredPushTarget(
   await clearPendingPushUnregister(normalized, cleanUserId, token);
 }
 
+function liveActivityBucketKey(serverUrl: string, userId?: string | null): string | null {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return null;
+  const bucketUser = typeof userId === 'string' && userId.trim() ? userId.trim() : UNKNOWN_USER_BUCKET;
+  return scopedAccountCredentialKey(LIVE_ACTIVITY_TARGET_STORAGE_PREFIX, normalized, bucketUser);
+}
+
+export async function recordRegisteredLiveActivityTarget(target: RegisteredLiveActivityTarget): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(target.serverUrl) ?? target.serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
+  const memKey = `${normalized}|${cleanUserId ?? ''}|${target.token}`;
+  inMemoryLiveActivityTargets.set(memKey, { ...target, serverUrl: normalized, userId: cleanUserId });
+  await addKnownPushUser(normalized, cleanUserId);
+  const storageKey = liveActivityBucketKey(normalized, cleanUserId);
+  if (!storageKey) return;
+  try {
+    const existingRaw = await readStoredValue(storageKey);
+    const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
+    const list = Array.isArray(parsed)
+      ? parsed.filter((item): item is RegisteredLiveActivityTarget => Boolean(item && typeof item === 'object' && (item as RegisteredLiveActivityTarget).token !== target.token))
+      : [];
+    list.push({
+      token: target.token,
+      tokenKind: target.tokenKind,
+      bundleId: target.bundleId ?? null,
+      serverUrl: normalized,
+      userId: cleanUserId,
+      generation: target.generation,
+    });
+    await writeStoredValue(storageKey, JSON.stringify(list));
+  } catch {
+    // Best-effort durable persistence
+  }
+}
+
+export async function getRegisteredLiveActivityTargets(
+  serverUrl?: string | null,
+  userId?: string | null,
+): Promise<RegisteredLiveActivityTarget[]> {
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  const normalizedFilter = serverUrl ? (normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '')) : null;
+  const results = new Map<string, RegisteredLiveActivityTarget>();
+  const serversToCheck = new Set<string>();
+  if (normalizedFilter) serversToCheck.add(normalizedFilter);
+
+  for (const item of inMemoryLiveActivityTargets.values()) {
+    serversToCheck.add(item.serverUrl);
+    if (normalizedFilter && item.serverUrl !== normalizedFilter) continue;
+    if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
+    results.set(`${item.serverUrl}|${item.userId ?? ''}|${item.token}`, item);
+  }
+
+  for (const srv of serversToCheck) {
+    const candidateKeys = new Set<string>();
+    if (cleanUserId) {
+      const k = liveActivityBucketKey(srv, cleanUserId);
+      if (k) candidateKeys.add(k);
+    } else {
+      for (const uid of await readKnownPushUsers(srv)) {
+        const k = liveActivityBucketKey(srv, uid);
+        if (k) candidateKeys.add(k);
+      }
+    }
+    const fallbackKey = liveActivityBucketKey(srv, UNKNOWN_USER_BUCKET);
+    if (fallbackKey) candidateKeys.add(fallbackKey);
+
+    for (const storageKey of candidateKeys) {
+      try {
+        const raw = await readStoredValue(storageKey);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) continue;
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Partial<RegisteredLiveActivityTarget>;
+          if (typeof rec.token !== 'string' || !rec.token || (rec.tokenKind !== 'update' && rec.tokenKind !== 'push_to_start')) continue;
+          const entryUserId = typeof rec.userId === 'string' ? rec.userId : null;
+          if (cleanUserId && entryUserId && entryUserId !== cleanUserId) continue;
+          const dedup = `${srv}|${entryUserId ?? ''}|${rec.token}`;
+          if (!results.has(dedup)) {
+            results.set(dedup, {
+              token: rec.token,
+              tokenKind: rec.tokenKind,
+              bundleId: typeof rec.bundleId === 'string' ? rec.bundleId : null,
+              serverUrl: srv,
+              userId: entryUserId,
+              generation: 0,
+            });
+          }
+        }
+      } catch {
+        // Ignore malformed storage
+      }
+    }
+  }
+
+  return [...results.values()];
+}
+
+export async function clearRegisteredLiveActivityTarget(
+  serverUrl: string,
+  userId?: string | null,
+  token?: string,
+): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  for (const [key, item] of [...inMemoryLiveActivityTargets.entries()]) {
+    if (item.serverUrl !== normalized) continue;
+    if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
+    if (token && item.token !== token) continue;
+    inMemoryLiveActivityTargets.delete(key);
+  }
+
+  const keysToCheck = [
+    liveActivityBucketKey(normalized, cleanUserId),
+    liveActivityBucketKey(normalized, UNKNOWN_USER_BUCKET),
+  ].filter((k): k is string => Boolean(k));
+  for (const storageKey of keysToCheck) {
+    try {
+      const raw = await readStoredValue(storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) {
+        await removeStoredValue(storageKey);
+        continue;
+      }
+      const remaining = token
+        ? parsed.filter((item) => {
+            if (!item || typeof item !== 'object') return false;
+            const rec = item as Partial<RegisteredLiveActivityTarget>;
+            const matchesUser = !cleanUserId || !rec.userId || rec.userId === cleanUserId;
+            return !(matchesUser && rec.token === token);
+          })
+        : [];
+      if (remaining.length === 0) {
+        await removeStoredValue(storageKey);
+      } else {
+        await writeStoredValue(storageKey, JSON.stringify(remaining));
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }
+}
+
 export function resetPushTokenRegistryForTests(): void {
   inMemoryTargets.clear();
+  inMemoryLiveActivityTargets.clear();
   inMemoryPendingUnregisters.clear();
 }

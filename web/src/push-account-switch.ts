@@ -1,7 +1,10 @@
+import { LIVE_ACTIVITY_UNREGISTER_PATH } from '@shared/push-notifications.js';
 import { getAuthKey } from './biometric-auth.js';
 import { getSavedAccountCredentials } from './biometric-auth-v3.js';
 import { clearNativePushReplyAuth, stopAndroidBackgroundPushOnLogout } from './push-notifications.js';
 import {
+  clearRegisteredLiveActivityTarget,
+  getRegisteredLiveActivityTargets,
   getRegisteredPushTargets,
   markPendingKeyRevoked,
   markPendingPushUnregistered,
@@ -38,6 +41,52 @@ export async function preparePushNotificationsForAccountSwitch(
     clearNativePushReplyAuth(),
   ]);
   await waitForInFlightPushRegistrations();
+
+  const liveActivityTargets = await getRegisteredLiveActivityTargets(options?.serverUrl, options?.fromUserId);
+  for (const laTarget of liveActivityTargets) {
+    const saved = laTarget.userId
+      ? await getSavedAccountCredentials(laTarget.serverUrl, laTarget.userId).catch(() => null)
+      : null;
+    const sameUserFromKey = (!laTarget.userId || laTarget.userId === options?.fromUserId)
+      ? options?.fromApiKey?.trim()
+      : null;
+    const bearerKey = sameUserFromKey
+      || laTarget.apiKey?.trim()
+      || saved?.apiKey?.trim()
+      || (!laTarget.userId ? (await getAuthKey(laTarget.serverUrl).catch(() => null))?.trim() : null)
+      || null;
+    if (!bearerKey) continue;
+    let res: Response | null = null;
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      try {
+        res = await fetch(`${laTarget.serverUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${bearerKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            token: laTarget.token,
+            tokenKind: laTarget.tokenKind,
+          }),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    } catch {
+      res = null;
+    }
+    if (res && (res.ok || res.status === 404)) {
+      await clearRegisteredLiveActivityTarget(
+        laTarget.serverUrl,
+        laTarget.userId ?? options?.fromUserId ?? null,
+        laTarget.token,
+      );
+    }
+  }
 
   const targets = await getRegisteredPushTargets(options?.serverUrl, options?.fromUserId);
   if (targets.length === 0) {

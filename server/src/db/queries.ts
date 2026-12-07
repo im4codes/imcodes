@@ -586,6 +586,7 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
     await tx.execute('DELETE FROM passkey_challenges WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM email_verification_codes WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM push_tokens WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM live_activity_tokens WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM push_subscriptions WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM user_preferences WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM user_quick_data WHERE user_id = $1', [userId]);

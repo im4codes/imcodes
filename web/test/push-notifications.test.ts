@@ -785,4 +785,108 @@ describe('push device token registration', () => {
     await stopAndroidBackgroundPushOnLogout();
     expect(clearAuth).toHaveBeenCalledTimes(2);
   });
+
+  it('registers ActivityKit Live Activity tokens via ImcodesPro on iOS and unregisters them on account switch', async () => {
+    const updateTok = 'a'.repeat(64);
+    const ptsTok = 'b'.repeat(128);
+    const newUpdateTok = 'c'.repeat(64);
+    let tokenListener: ((payload: Record<string, unknown>) => void) | null = null;
+    const removeListenerSpy = vi.fn(async () => undefined);
+
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(async () => ({
+            updateToken: updateTok,
+            pushToStartToken: ptsTok,
+            bundleId: 'com.im.codes',
+            locale: 'zh-CN',
+          })),
+          addListener: vi.fn(async (eventName: string, cb: (payload: Record<string, unknown>) => void) => {
+            if (eventName === 'liveActivityToken') tokenListener = cb;
+            return { remove: removeListenerSpy };
+          }),
+        },
+      },
+    };
+
+    try {
+      const { initPushNotifications, preparePushNotificationsForAccountSwitch } = await import('../src/push-notifications.js');
+      await initPushNotifications('key-user-a', 'https://app.im.codes/', 'user-a');
+
+      const registerCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+      expect(registerCalls).toHaveLength(2);
+      expect(JSON.parse(String((registerCalls[0]?.[1] as RequestInit).body))).toEqual({
+        token: updateTok,
+        tokenKind: 'update',
+        bundleId: 'com.im.codes',
+        locale: 'zh-CN',
+      });
+      expect(JSON.parse(String((registerCalls[1]?.[1] as RequestInit).body))).toEqual({
+        token: ptsTok,
+        tokenKind: 'push_to_start',
+        bundleId: 'com.im.codes',
+        locale: 'zh-CN',
+      });
+
+      // Live listener registers newly rotated update token while same account is active
+      tokenListener?.({ updateToken: newUpdateTok, bundleId: 'com.im.codes', locale: 'en-US' });
+      await vi.waitFor(() => {
+        expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'))).toHaveLength(3);
+      });
+
+      // Account switch unregisters departing user's tokens cleanly
+      fetchSpy.mockClear();
+      const result = await preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://app.im.codes',
+        fromUserId: 'user-a',
+        fromApiKey: 'key-user-a',
+      });
+      expect(result).toEqual({ ok: true });
+      const unregisterCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/unregister'));
+      expect(unregisterCalls).toHaveLength(3);
+      expect(removeListenerSpy).toHaveBeenCalledTimes(1);
+
+      // Late native event after account switch teardown is ignored
+      fetchSpy.mockClear();
+      tokenListener?.({ updateToken: 'd'.repeat(64) });
+      await Promise.resolve();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('silently tolerates 404 from older servers lacking live-activity endpoints', async () => {
+    const fetchSpy = vi.fn(async () => new Response('Not Found', { status: 404 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(async () => ({
+            updateToken: 'e'.repeat(64),
+          })),
+        },
+      },
+    };
+
+    try {
+      const { initPushNotifications, preparePushNotificationsForAccountSwitch } = await import('../src/push-notifications.js');
+      await expect(initPushNotifications('key-old', 'https://legacy.im.codes/', 'user-old')).resolves.toBeUndefined();
+      await expect(preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://legacy.im.codes',
+        fromUserId: 'user-old',
+        fromApiKey: 'key-old',
+        requireConfirmed: true,
+      })).resolves.toEqual({ ok: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
