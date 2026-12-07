@@ -96,6 +96,8 @@ struct BridgeInner {
     conn_gen_seq: AtomicU64,
     auth_epoch: AtomicU64,
     shutting_down: AtomicBool,
+    upgrade_grace_timeout: Duration,
+    upgrade_force_timeout: Duration,
     fence: StdMutex<FenceState>,
     install_in_flight: AtomicBool,
     session_queues: StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedSessionItem>>>,
@@ -225,6 +227,8 @@ impl EdgeRemoteDesktopBridge {
                 conn_gen_seq: AtomicU64::new(0),
                 auth_epoch: AtomicU64::new(0),
                 shutting_down: AtomicBool::new(false),
+                upgrade_grace_timeout: Duration::from_millis(250),
+                upgrade_force_timeout: Duration::from_millis(1500),
                 fence: StdMutex::new(FenceState::default()),
                 install_in_flight: AtomicBool::new(false),
                 session_queues: StdMutex::new(HashMap::new()),
@@ -325,6 +329,42 @@ impl EdgeRemoteDesktopBridge {
         self.terminate_all_sessions(REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED)
             .await;
     }
+
+    pub async fn shutdown_for_upgrade_checked(&self) -> Result<(), String> {
+        let _start_guard = self.inner.start_lock.lock().await;
+        self.inner.session_queues.lock().unwrap().clear();
+        let cleaned = cleanup_worker_generation_and_fail_sessions_checked(
+            &self.inner,
+            None,
+            REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED,
+            true,
+        )
+        .await;
+        let pending_left = !self.inner.fence.lock().unwrap().pending_cleanups.is_empty();
+        if !cleaned || pending_left {
+            return Err("rd_worker_shutdown_timeout".to_string());
+        }
+        self.inner.shutting_down.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn cancel_upgrade_shutdown_impl(&self) {
+        if self.inner.shutting_down.swap(false, Ordering::AcqRel) {
+            self.spawn_watchdog_loop();
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn set_upgrade_shutdown_timeouts_for_test(
+        &mut self,
+        grace: Duration,
+        force: Duration,
+    ) {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.upgrade_grace_timeout = grace;
+            inner.upgrade_force_timeout = force;
+        }
+    }
 }
 
 fn is_origin_active(
@@ -420,28 +460,37 @@ fn sync_fence_active_sessions(inner: &BridgeInner, core: &RemoteDesktopWorkerCor
 async fn finalize_taken_worker_cleanup(
     inner: &Arc<BridgeInner>,
     mut handle: WorkerSessionHandle,
-) {
+    upgrade_teardown: bool,
+) -> bool {
     let gen_id = handle.connection_generation;
     handle.close_outbound();
     if let Some(pid) = handle.worker_pid {
         terminate_pid(pid);
     }
-    if handle.wait_fully_closed(Duration::from_millis(250)).await {
-        let mut state = inner.fence.lock().unwrap();
-        state.pending_cleanups.remove(&gen_id);
-        notify_fence_if_idle(inner, &state);
-    } else if inner.shutting_down.load(Ordering::Acquire) {
-        #[cfg(unix)]
-        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
-        let _ = handle.wait_fully_closed(Duration::from_millis(500)).await;
-        let mut state = inner.fence.lock().unwrap();
-        state.pending_cleanups.remove(&gen_id);
-        notify_fence_if_idle(inner, &state);
+    let grace = if upgrade_teardown {
+        inner.upgrade_grace_timeout
     } else {
+        Duration::from_millis(250)
+    };
+    if handle.wait_fully_closed(grace).await {
+        let mut state = inner.fence.lock().unwrap();
+        state.pending_cleanups.remove(&gen_id);
+        notify_fence_if_idle(inner, &state);
+        return true;
+    }
+
+    if upgrade_teardown || inner.shutting_down.load(Ordering::Acquire) {
+        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+            force_terminate_pid(pid);
+        }
+        if handle.wait_fully_closed(inner.upgrade_force_timeout).await {
+            let mut state = inner.fence.lock().unwrap();
+            state.pending_cleanups.remove(&gen_id);
+            notify_fence_if_idle(inner, &state);
+            return true;
+        }
+        // Keep `gen_id` inside `pending_cleanups` so upgrade fencing stays dirty until
+        // the stubborn worker actually closes, and reap asynchronously if it exits later.
         let inner_wait = Arc::clone(inner);
         tokio::spawn(async move {
             handle.wait_fully_closed_unbounded().await;
@@ -449,7 +498,17 @@ async fn finalize_taken_worker_cleanup(
             state.pending_cleanups.remove(&gen_id);
             notify_fence_if_idle(&inner_wait, &state);
         });
+        return false;
     }
+
+    let inner_wait = Arc::clone(inner);
+    tokio::spawn(async move {
+        handle.wait_fully_closed_unbounded().await;
+        let mut state = inner_wait.fence.lock().unwrap();
+        state.pending_cleanups.remove(&gen_id);
+        notify_fence_if_idle(&inner_wait, &state);
+    });
+    true
 }
 
 async fn cleanup_worker_generation_and_fail_sessions(
@@ -457,6 +516,16 @@ async fn cleanup_worker_generation_and_fail_sessions(
     expected_gen: Option<u64>,
     reason: &str,
 ) {
+    let _ = cleanup_worker_generation_and_fail_sessions_checked(inner, expected_gen, reason, false)
+        .await;
+}
+
+async fn cleanup_worker_generation_and_fail_sessions_checked(
+    inner: &Arc<BridgeInner>,
+    expected_gen: Option<u64>,
+    reason: &str,
+    upgrade_teardown: bool,
+) -> bool {
     let taken_handle = {
         let mut wh = inner.worker_handle.lock().await;
         let handle = match expected_gen {
@@ -495,7 +564,9 @@ async fn cleanup_worker_generation_and_fail_sessions(
     }
 
     if let Some(handle) = taken_handle {
-        finalize_taken_worker_cleanup(inner, handle).await;
+        finalize_taken_worker_cleanup(inner, handle, upgrade_teardown).await
+    } else {
+        true
     }
 }
 
@@ -606,6 +677,24 @@ fn terminate_pid(pid: u32) {
     #[cfg(unix)]
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn force_terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
     #[cfg(windows)]
     {
@@ -1204,12 +1293,20 @@ async fn run_install_or_refresh_locked(
     }
 
     // Stop idle worker cleanly before swapping binaries on disk
-    if let Some(mut handle) = inner.worker_handle.lock().await.take() {
-        handle.close_outbound();
-        if let Some(pid) = handle.worker_pid {
-            terminate_pid(pid);
+    if let Some(handle) = inner.worker_handle.lock().await.take() {
+        let gen_id = handle.connection_generation;
+        inner.fence.lock().unwrap().pending_cleanups.insert(gen_id);
+        if !finalize_taken_worker_cleanup(inner, handle, true).await {
+            release_sidecar_commit(inner);
+            return WorkerInstallOutcome {
+                updated: false,
+                installed_version: current_ver,
+                target_version: None,
+                artifact_sha256: None,
+                reason: "worker_shutdown_timeout".to_string(),
+                install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+            };
         }
-        let _ = handle.wait_fully_closed(Duration::from_millis(250)).await;
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1378,10 +1475,14 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         });
     }
 
-    fn shutdown_for_upgrade(&self) -> futures_util::future::BoxFuture<'_, ()> {
+    fn shutdown_for_upgrade(&self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            EdgeRemoteDesktopBridge::shutdown(self).await;
+            self.shutdown_for_upgrade_checked().await
         })
+    }
+
+    fn cancel_upgrade_shutdown(&self) {
+        self.cancel_upgrade_shutdown_impl();
     }
 
     fn dispatch_command(
@@ -3055,8 +3156,130 @@ mod tests {
         assert!(bridge.inner.worker_handle.lock().await.is_some());
 
         // shutdown_for_upgrade must tear down the warm/idle worker synchronously before returning
-        RemoteDesktopBridge::shutdown_for_upgrade(&bridge).await;
+        RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .expect("idle worker should shut down cleanly");
         assert!(bridge.inner.worker_handle.lock().await.is_none());
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
+        assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_blocks_handoff_when_worker_refuses_to_exit_and_preserves_pending_cleanup() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_hang_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(20), Duration::from_millis(30))
+            .await;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (_exit_tx, exit_rx) = watch::channel(false);
+        *bridge.inner.worker_handle.lock().await = Some(WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            77,
+            None,
+            Arc::clone(&closed),
+            closed_rx,
+            Some(exit_rx),
+        ));
+        assert!(bridge.try_begin_node_upgrade_commit());
+
+        let err = RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "rd_worker_shutdown_timeout");
+        assert!(!bridge.inner.shutting_down.load(Ordering::Acquire));
+        assert!(
+            bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&77),
+            "timed-out worker must stay tracked in pending_cleanups"
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        // When the worker finally closes and exits, the background reaper clears pending_cleanups
+        *closed.lock().unwrap() = true;
+        let _ = closed_tx.send(true);
+        let _ = _exit_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pending cleanup should clear after late exit");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_upgrade_succeeds_after_delayed_worker_exit_escalation() {
+        let dir = std::env::temp_dir().join(format!("rd_br_up_delay_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(Duration::from_millis(20), Duration::from_millis(300))
+            .await;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        *bridge.inner.worker_handle.lock().await = Some(WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            88,
+            None,
+            Arc::clone(&closed),
+            closed_rx,
+            Some(exit_rx),
+        ));
+        assert!(bridge.try_begin_node_upgrade_commit());
+
+        // Simulate worker closing only after grace period expires (inside escalation wait)
+        let closed_bg = Arc::clone(&closed);
+        tokio::spawn(async move {
+            let _ = cmd_rx.recv().await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            *closed_bg.lock().unwrap() = true;
+            let _ = closed_tx.send(true);
+            let _ = exit_tx.send(true);
+        });
+
+        RemoteDesktopBridge::shutdown_for_upgrade(&bridge)
+            .await
+            .expect("delayed worker exit within escalation window should succeed");
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
         assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&dir);

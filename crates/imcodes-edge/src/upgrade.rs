@@ -690,12 +690,18 @@ fn replace_relaunch_and_verify_health_with_mode(
         .as_ref()
         .and_then(|(path, _)| fs::read(path).ok());
     if let Some((manifest_path, manifest)) = manifest_to_write {
-        let _ = atomic_write_json(manifest_path, manifest);
+        if let Err(e) = atomic_write_json(manifest_path, manifest) {
+            if !systemd_exec_handoff {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(rollback(&format!("manifest_commit_failed:{e}")));
+        }
     }
 
-    {
+    let result_write_res = {
         let _guard = result_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = atomic_write_json(
+        atomic_write_json(
             upgrade_result_path,
             &UpgradeResultRecord {
                 version: expected_version.to_string(),
@@ -706,7 +712,17 @@ fn replace_relaunch_and_verify_health_with_mode(
                 reason: None,
                 updated_at: now_epoch_ms(),
             },
-        );
+        )
+    };
+    if let Err(e) = result_write_res {
+        if !systemd_exec_handoff {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some((manifest_path, _)) = manifest_to_write {
+            restore_manifest_snapshot(manifest_path, previous_manifest.as_deref());
+        }
+        return Err(rollback(&format!("result_commit_failed:{e}")));
     }
 
     if systemd_exec_handoff {
@@ -720,6 +736,7 @@ fn replace_relaunch_and_verify_health_with_mode(
         return Err(rollback(&exec_err));
     }
 
+    let _ = fs::remove_file(&backup_path);
     Ok(())
 }
 
@@ -751,6 +768,230 @@ pub fn encode_utf16_le_bom(text: &str) -> Vec<u8> {
         out.extend_from_slice(&unit.to_le_bytes());
     }
     out
+}
+
+#[allow(dead_code)]
+pub fn quote_windows_command_line_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[allow(dead_code)]
+pub fn render_windows_standalone_args(credential_path: &Path, state_dir: &Path) -> String {
+    [
+        "--headless",
+        "--credential",
+        &credential_path.to_string_lossy(),
+        "--state-dir",
+        &state_dir.to_string_lossy(),
+    ]
+    .iter()
+    .map(|arg| quote_windows_command_line_arg(arg))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+#[allow(dead_code)]
+fn unescape_xml_entities(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+#[allow(dead_code)]
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(unescape_xml_entities(rest[..end].trim()))
+}
+
+#[allow(dead_code)]
+fn normalize_windows_path_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+#[allow(dead_code)]
+fn split_windows_cmd_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+    let mut has_token = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            '\\' if matches!(chars.peek(), Some('"')) => {
+                cur.push('"');
+                chars.next();
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsUpgradeContext {
+    pub use_scheduled_task: bool,
+    pub task_name: String,
+    pub watchdog_task_name: Option<String>,
+}
+
+#[allow(dead_code)]
+pub fn detect_windows_upgrade_context_with(
+    binary_path_override: bool,
+    current_exe: &Path,
+    state_dir: &Path,
+    credential_path: &Path,
+    query_task_xml: &dyn Fn(&str) -> Option<String>,
+) -> WindowsUpgradeContext {
+    if binary_path_override {
+        return WindowsUpgradeContext {
+            use_scheduled_task: false,
+            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+            watchdog_task_name: None,
+        };
+    }
+
+    let Some(main_xml) = query_task_xml(crate::config::SERVICE_WINDOWS_TASK) else {
+        return WindowsUpgradeContext {
+            use_scheduled_task: false,
+            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+            watchdog_task_name: None,
+        };
+    };
+
+    let expected_exe = normalize_windows_path_for_compare(&current_exe.to_string_lossy());
+    let Some(task_cmd) = extract_xml_tag_text(&main_xml, "Command") else {
+        return WindowsUpgradeContext {
+            use_scheduled_task: false,
+            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+            watchdog_task_name: None,
+        };
+    };
+    if normalize_windows_path_for_compare(&task_cmd) != expected_exe {
+        return WindowsUpgradeContext {
+            use_scheduled_task: false,
+            task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+            watchdog_task_name: None,
+        };
+    }
+
+    let expected_state = normalize_windows_path_for_compare(&state_dir.to_string_lossy());
+    let expected_cred = normalize_windows_path_for_compare(&credential_path.to_string_lossy());
+    if let Some(args_raw) = extract_xml_tag_text(&main_xml, "Arguments") {
+        let tokens = split_windows_cmd_args(&args_raw);
+        for pair in tokens.windows(2) {
+            if pair[0] == "--state-dir"
+                && normalize_windows_path_for_compare(&pair[1]) != expected_state
+            {
+                return WindowsUpgradeContext {
+                    use_scheduled_task: false,
+                    task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+                    watchdog_task_name: None,
+                };
+            }
+            if pair[0] == "--credential"
+                && normalize_windows_path_for_compare(&pair[1]) != expected_cred
+            {
+                return WindowsUpgradeContext {
+                    use_scheduled_task: false,
+                    task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+                    watchdog_task_name: None,
+                };
+            }
+        }
+    }
+
+    let watchdog_task_name = query_task_xml(WINDOWS_WATCHDOG_TASK).and_then(|wd_xml| {
+        let wd_args = extract_xml_tag_text(&wd_xml, "Arguments").unwrap_or_default();
+        let wd_norm = wd_args.replace('/', "\\").to_ascii_lowercase();
+        let has_state = wd_norm.contains(&expected_state);
+        if has_state || !wd_norm.contains("imcodes-node") {
+            Some(WINDOWS_WATCHDOG_TASK.to_string())
+        } else {
+            None
+        }
+    });
+
+    WindowsUpgradeContext {
+        use_scheduled_task: true,
+        task_name: crate::config::SERVICE_WINDOWS_TASK.to_string(),
+        watchdog_task_name,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn decode_schtasks_xml_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 #[allow(dead_code)]
@@ -796,8 +1037,9 @@ pub struct WindowsUpgradeScriptInput<'a> {
     pub target_version: &'a str,
     pub expected_sha256: &'a str,
     pub expected_signer_sha256: Option<&'a str>,
+    pub use_scheduled_task: bool,
     pub task_name: &'a str,
-    pub watchdog_task_name: &'a str,
+    pub watchdog_task_name: Option<&'a str>,
     pub transient_task_name: &'a str,
     pub health_timeout_ms: u64,
     pub old_pid: u32,
@@ -810,7 +1052,14 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
         input.target_exe.display(),
         CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
     );
+    let backup_manifest = format!(
+        "{}{}",
+        input.manifest_path.display(),
+        CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
+    );
     let expected_signer = input.expected_signer_sha256.unwrap_or("");
+    let standalone_args_line = render_windows_standalone_args(input.credential_path, input.state_dir);
+    let watchdog_task_name = input.watchdog_task_name.unwrap_or("");
     let lines = [
         "$ErrorActionPreference = 'Stop'".to_string(),
         "$utf8NoBom = [Text.UTF8Encoding]::new($false)".to_string(),
@@ -822,26 +1071,29 @@ pub fn render_windows_upgrade_script(input: &WindowsUpgradeScriptInput<'_>) -> S
         format!("$src = {}", ps_single_quote(&input.staged_bin.to_string_lossy())),
         format!("$backupDst = {}", ps_single_quote(&backup_exe)),
         format!("$dstManifest = {}", ps_single_quote(&input.manifest_path.to_string_lossy())),
+        format!("$backupManifest = {}", ps_single_quote(&backup_manifest)),
         format!("$srcManifest = {}", ps_single_quote(&input.staged_manifest_path.to_string_lossy())),
         format!("$healthLease = {}", ps_single_quote(&input.health_lease_path.to_string_lossy())),
         format!("$livenessLease = {}", ps_single_quote(&input.liveness_lease_path.to_string_lossy())),
         format!("$upgradeResult = {}", ps_single_quote(&input.upgrade_result_path.to_string_lossy())),
         format!("$stagingDir = {}", ps_single_quote(&input.staging_dir.to_string_lossy())),
-        format!("$credPath = {}", ps_single_quote(&input.credential_path.to_string_lossy())),
-        format!("$stateDir = {}", ps_single_quote(&input.state_dir.to_string_lossy())),
+        format!("$standaloneArgsLine = {}", ps_single_quote(&standalone_args_line)),
         format!("$targetVersion = {}", ps_single_quote(input.target_version)),
         format!("$expectedSha256 = {}", ps_single_quote(&input.expected_sha256.to_ascii_lowercase())),
         format!("$expectedSigner = {}", ps_single_quote(&expected_signer.to_ascii_lowercase())),
         format!("$taskName = {}", ps_single_quote(input.task_name)),
-        format!("$watchdogTaskName = {}", ps_single_quote(input.watchdog_task_name)),
+        format!("$watchdogTaskName = {}", ps_single_quote(watchdog_task_name)),
         format!("$transientTaskName = {}", ps_single_quote(input.transient_task_name)),
         format!("$healthTimeoutMs = [int64]{}", input.health_timeout_ms),
         format!("$oldPid = [int]{}", input.old_pid),
         "$schtasksExe = Join-Path $env:WINDIR 'System32\\schtasks.exe'".to_string(),
         "$icaclsExe = Join-Path $env:WINDIR 'System32\\icacls.exe'".to_string(),
-        "$useTask = $false".to_string(),
+        format!("$useTask = {}", if input.use_scheduled_task { "$true" } else { "$false" }),
         "$watchdogPaused = $false".to_string(),
+        "$mainStopped = $false".to_string(),
         "$mainBackedUp = $false".to_string(),
+        "$manifestBackedUp = $false".to_string(),
+        "$manifestCommitted = $false".to_string(),
         "$standaloneChild = $null".to_string(),
         r#"function Write-UpgradeResultRecord { param([bool]$ok, [bool]$rolledBack, [string]$reason, [string]$failureId)
   $obj = [ordered]@{
@@ -876,13 +1128,18 @@ function Invoke-WithIoRetry { param([scriptblock]$action, [int]$attempts = 8, [i
   }
 }
 function Set-ExecutableAcl { param([string]$path)
-  if (-not (Test-Path -LiteralPath $path)) { return }
-  & $icaclsExe $path /reset /Q | Out-Null
-  & $icaclsExe $path /grant:r '*S-1-5-18:F' /Q | Out-Null
-  & $icaclsExe $path /grant:r '*S-1-5-32-544:F' /Q | Out-Null
-  & $icaclsExe $path /grant:r '*S-1-5-11:RX' /Q | Out-Null
-  & $icaclsExe $path /inheritance:r /Q | Out-Null
-  & $icaclsExe $path /setowner '*S-1-5-18' /Q | Out-Null
+  if (-not (Test-Path -LiteralPath $path)) { throw 'acl_target_missing' }
+  foreach ($cmdArgs in @(
+    @($path, '/reset', '/Q'),
+    @($path, '/grant:r', '*S-1-5-18:F', '/Q'),
+    @($path, '/grant:r', '*S-1-5-32-544:F', '/Q'),
+    @($path, '/grant:r', '*S-1-5-11:RX', '/Q'),
+    @($path, '/inheritance:r', '/Q'),
+    @($path, '/setowner', '*S-1-5-18', '/Q')
+  )) {
+    & $icaclsExe @cmdArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls_failed:$LASTEXITCODE" }
+  }
 }
 function Get-ExactExeProcesses { param([string]$exePath)
   return @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
@@ -913,7 +1170,8 @@ function Start-NodeProcess {
     & $schtasksExe /Run /TN $taskName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "schtasks run failed with exit $LASTEXITCODE" }
   } else {
-    $script:standaloneChild = Start-Process -FilePath $dst -ArgumentList @('--headless', '--credential', $credPath, '--state-dir', $stateDir) -WindowStyle Hidden -PassThru
+    $script:standaloneChild = Start-Process -FilePath $dst -ArgumentList $standaloneArgsLine -WindowStyle Hidden -PassThru
+    if (-not $script:standaloneChild) { throw 'standalone_start_failed' }
   }
 }
 function Wait-NodeHealthy { param([int64]$swapMs)
@@ -936,13 +1194,16 @@ function Wait-NodeHealthy { param([int64]$swapMs)
             throw 'new_node_exited_during_stability_window'
           }
         }
-      } catch { }
+      } catch {
+        if ([string]$_.Exception.Message -eq 'new_node_exited_during_stability_window') { throw }
+      }
     }
     Start-Sleep -Milliseconds 250
   }
   return $false
 }
 try {
+  # Phase 1: Preflight before stopping running service or creating backups
   if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw 'staged_binary_missing' }
   $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $src).Hash.ToLowerInvariant()
   if ($actualSha -cne $expectedSha256) { throw 'staged_sha256_mismatch' }
@@ -959,16 +1220,18 @@ try {
   if ($LASTEXITCODE -ne 0 -or ($targetVersion -ne 'latest' -and $probeOut -cne $targetVersion)) {
     throw "version_probe_failed:$probeOut"
   }
-  try { & $schtasksExe /Query /TN $taskName *> $null; if ($LASTEXITCODE -eq 0) { $useTask = $true } } catch { }
+
+  # Phase 2: Stop old verified task/process
   if ($useTask) {
-    try {
+    if ($watchdogTaskName) {
       & $schtasksExe /Query /TN $watchdogTaskName *> $null
       if ($LASTEXITCODE -eq 0) {
         & $schtasksExe /Change /TN $watchdogTaskName /DISABLE *> $null
-        & $schtasksExe /End /TN $watchdogTaskName *> $null
+        if ($LASTEXITCODE -ne 0) { throw "watchdog_disable_failed:$LASTEXITCODE" }
         $watchdogPaused = $true
+        & $schtasksExe /End /TN $watchdogTaskName *> $null
       }
-    } catch { }
+    }
     & $schtasksExe /End /TN $taskName *> $null
   } elseif ($oldPid -gt 0) {
     $oldProc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
@@ -978,48 +1241,79 @@ try {
       if ($matchOld) { Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue }
     }
   }
+  $mainStopped = $true
   Stop-ExactExeAndWait $dst 15000
+
+  # Phase 3: Backup binary & manifest, then swap
   if (Test-Path -LiteralPath $backupDst) { Invoke-WithIoRetry { Remove-Item -Force -LiteralPath $backupDst } }
   if (Test-Path -LiteralPath $dst -PathType Leaf) {
     Invoke-WithIoRetry { Move-Item -Force -LiteralPath $dst -Destination $backupDst }
     $mainBackedUp = $true
   }
+  if (Test-Path -LiteralPath $backupManifest) { Invoke-WithIoRetry { Remove-Item -Force -LiteralPath $backupManifest } }
+  if (Test-Path -LiteralPath $dstManifest -PathType Leaf) {
+    Invoke-WithIoRetry { Copy-Item -Force -LiteralPath $dstManifest -Destination $backupManifest }
+    $manifestBackedUp = $true
+  }
   Invoke-WithIoRetry { Move-Item -Force -LiteralPath $src -Destination $dst }
   Set-ExecutableAcl $dst
+
+  # Phase 4: Start new process & verify health
   Remove-Item -Force -LiteralPath $healthLease,$livenessLease -ErrorAction SilentlyContinue
   $swapMs = [int64][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   Start-NodeProcess
   if (-not (Wait-NodeHealthy $swapMs)) { throw 'health_lease_timeout' }
+
+  # Phase 5: Commit manifest & result BEFORE removing backups
   $tmpManifest = "$dstManifest.pending-$PID"
   try {
     Copy-Item -Force -LiteralPath $srcManifest -Destination $tmpManifest
     Move-Item -Force -LiteralPath $tmpManifest -Destination $dstManifest
+    $manifestCommitted = $true
   } finally { Remove-Item -Force -LiteralPath $tmpManifest -ErrorAction SilentlyContinue }
   Write-UpgradeResultRecord $true $false '' ''
-  Remove-Item -Force -LiteralPath $backupDst -ErrorAction SilentlyContinue
+  Remove-Item -Force -LiteralPath $backupDst,$backupManifest -ErrorAction SilentlyContinue
 } catch {
   $errMsg = [string]$_.Exception.Message
   $rolledBack = $false
   try {
-    if ($useTask) { & $schtasksExe /End /TN $taskName *> $null }
-    elseif ($standaloneChild) { Stop-Process -Id $standaloneChild.Id -Force -ErrorAction SilentlyContinue }
-    Stop-ExactExeAndWait $dst 15000
-    if ($mainBackedUp -and (Test-Path -LiteralPath $backupDst -PathType Leaf)) {
-      if (Test-Path -LiteralPath $dst) { Invoke-WithIoRetry { Remove-Item -Force -LiteralPath $dst } }
-      Invoke-WithIoRetry { Move-Item -Force -LiteralPath $backupDst -Destination $dst }
-      Set-ExecutableAcl $dst
-      $rolledBack = Test-Path -LiteralPath $dst -PathType Leaf
-      if ($rolledBack) { Start-NodeProcess }
+    if ($mainStopped -or $mainBackedUp -or $standaloneChild) {
+      if ($useTask) { & $schtasksExe /End /TN $taskName *> $null }
+      elseif ($standaloneChild) { Stop-Process -Id $standaloneChild.Id -Force -ErrorAction SilentlyContinue }
+      Stop-ExactExeAndWait $dst 15000
+      if ($mainBackedUp -and (Test-Path -LiteralPath $backupDst -PathType Leaf)) {
+        if (Test-Path -LiteralPath $dst) { Invoke-WithIoRetry { Remove-Item -Force -LiteralPath $dst } }
+        Invoke-WithIoRetry { Move-Item -Force -LiteralPath $backupDst -Destination $dst }
+        Set-ExecutableAcl $dst
+        $rolledBack = Test-Path -LiteralPath $dst -PathType Leaf
+        if ($manifestCommitted) {
+          if ($manifestBackedUp -and (Test-Path -LiteralPath $backupManifest -PathType Leaf)) {
+            Invoke-WithIoRetry { Move-Item -Force -LiteralPath $backupManifest -Destination $dstManifest }
+          } else {
+            Remove-Item -Force -LiteralPath $dstManifest -ErrorAction SilentlyContinue
+          }
+        }
+        if ($rolledBack) { Start-NodeProcess }
+      } elseif (-not $mainBackedUp -and $mainStopped -and (Test-Path -LiteralPath $dst -PathType Leaf)) {
+        # Stopped old process before creating backup: untouched old binary must still be restarted
+        Start-NodeProcess
+      }
     }
   } catch {
     $errMsg = "$errMsg; rollback: $($_.Exception.Message)"
   }
-  Write-UpgradeResultRecord $false $rolledBack $errMsg ([guid]::NewGuid().ToString())
+  try {
+    Write-UpgradeResultRecord $false $rolledBack $errMsg ([guid]::NewGuid().ToString())
+  } catch { }
 } finally {
-  if ($watchdogPaused) {
-    try { & $schtasksExe /Change /TN $watchdogTaskName /ENABLE *> $null } catch { }
+  if ($watchdogPaused -and $watchdogTaskName) {
+    try {
+      & $schtasksExe /Change /TN $watchdogTaskName /ENABLE *> $null
+    } catch { }
   }
-  try { & $schtasksExe /Delete /TN $transientTaskName /F *> $null } catch { }
+  if ($useTask) {
+    try { & $schtasksExe /Delete /TN $transientTaskName /F *> $null } catch { }
+  }
   if (Test-Path -LiteralPath $stagingDir) {
     try { Remove-Item -Recurse -Force -LiteralPath $stagingDir -ErrorAction SilentlyContinue } catch { }
   }
@@ -1156,7 +1450,7 @@ pub fn render_macos_upgrader_plist(label: &str, script_path: &Path, log_path: &P
 <dict>\n\
   <key>Label</key><string>{label_xml}</string>\n\
   <key>ProgramArguments</key><array><string>/bin/sh</string><string>{script_xml}</string></array>\n\
-  <key>RunAtLoad</key><true/>\n\
+  <key>RunAtLoad</key><false/>\n\
   <key>KeepAlive</key><false/>\n\
   <key>AbandonProcessGroup</key><true/>\n\
   <key>StandardOutPath</key><string>{log_xml}</string>\n\
@@ -1191,6 +1485,11 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         input.target_exe.display(),
         CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
     );
+    let backup_manifest = format!(
+        "{}{}",
+        input.manifest_path.display(),
+        CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
+    );
     let wd_label = input.ctx.watchdog_label.as_deref().unwrap_or("");
     let wd_plist = input
         .ctx
@@ -1210,6 +1509,7 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         format!("IMCODES_SRC={}", sh_single_quote(&input.staged_bin.to_string_lossy())),
         format!("IMCODES_BACKUP={}", sh_single_quote(&backup_exe)),
         format!("IMCODES_MANIFEST={}", sh_single_quote(&input.manifest_path.to_string_lossy())),
+        format!("IMCODES_MANIFEST_BACKUP={}", sh_single_quote(&backup_manifest)),
         format!("IMCODES_SRC_MANIFEST={}", sh_single_quote(&input.staged_manifest_path.to_string_lossy())),
         format!("IMCODES_LEASE={}", sh_single_quote(&input.health_lease_path.to_string_lossy())),
         format!("IMCODES_LIVENESS={}", sh_single_quote(&input.liveness_lease_path.to_string_lossy())),
@@ -1227,7 +1527,10 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         format!("IMCODES_OLD_PID={}", input.ctx.current_pid),
         format!("IMCODES_TIMEOUT_MS={}", input.health_timeout_ms),
         "IMCODES_WD_PAUSED=0".to_string(),
+        "IMCODES_MAIN_STOPPED=0".to_string(),
         "IMCODES_BACKED_UP=0".to_string(),
+        "IMCODES_MANIFEST_BACKED_UP=0".to_string(),
+        "IMCODES_MANIFEST_COMMITTED=0".to_string(),
         r#"imcodes_wall_ms() { echo $(( $(date +%s) * 1000 )); }
 imcodes_json_str() { printf '%s' "$1" | tr -d '\000-\037"\\' | cut -c1-240; }
 imcodes_write_result() {
@@ -1250,19 +1553,64 @@ imcodes_sha256() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
 imcodes_launchd_pid() {
   launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p' | head -n 1
 }
-imcodes_wait_pid_exit() {
-  # $1 pid
-  case "$1" in ''|*[!0-9]*|0) return 0;; esac
+imcodes_pid_matches_target() {
+  # $1 pid: confirm either the launchd unit currently owns $1 OR ps command matches $IMCODES_DST
+  case "$1" in ''|*[!0-9]*|0|1) return 1;; esac
+  unit_pid=$(imcodes_launchd_pid)
+  if [ "$unit_pid" = "$1" ]; then return 0; fi
+  cmd_line=$(ps -p "$1" -o args= 2>/dev/null || true)
+  case "$cmd_line" in
+    *"$IMCODES_DST"*) return 0;;
+  esac
+  return 1
+}
+imcodes_wait_unit_stopped_and_pid_exit() {
+  # $1 pre_bootout_pid
   tries=0
   while [ "$tries" -lt 20 ]; do
-    kill -0 "$1" 2>/dev/null || return 0
+    unit_loaded=0
+    launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1 && unit_loaded=1
+    pid_alive=0
+    case "$1" in ''|*[!0-9]*|0|1) :;; *)
+      if kill -0 "$1" 2>/dev/null && imcodes_pid_matches_target "$1"; then pid_alive=1; fi
+    ;; esac
+    if [ "$unit_loaded" = "0" ] && [ "$pid_alive" = "0" ]; then return 0; fi
     sleep 0.5
     tries=$(( tries + 1 ))
   done
-  kill -TERM "$1" 2>/dev/null || true
-  sleep 1
-  kill -0 "$1" 2>/dev/null && kill -KILL "$1" 2>/dev/null || true
-  sleep 0.5
+  case "$1" in ''|*[!0-9]*|0|1) :;; *)
+    if kill -0 "$1" 2>/dev/null && imcodes_pid_matches_target "$1"; then
+      kill -TERM "$1" 2>/dev/null || true
+      sleep 1
+    fi
+    if kill -0 "$1" 2>/dev/null && imcodes_pid_matches_target "$1"; then
+      kill -KILL "$1" 2>/dev/null || true
+      sleep 1
+    fi
+    if kill -0 "$1" 2>/dev/null && imcodes_pid_matches_target "$1"; then
+      return 1
+    fi
+  ;; esac
+  if launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+imcodes_bootout_main() {
+  cur_pid=$(imcodes_launchd_pid)
+  if [ -z "$cur_pid" ] && imcodes_pid_matches_target "$IMCODES_OLD_PID"; then
+    cur_pid="$IMCODES_OLD_PID"
+  fi
+  if launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1; then
+    launchctl bootout "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1 || true
+  fi
+  imcodes_wait_unit_stopped_and_pid_exit "$cur_pid" || return 1
+  IMCODES_MAIN_STOPPED=1
+  return 0
+}
+imcodes_start_main() {
+  launchctl bootstrap "$IMCODES_DOMAIN" "$IMCODES_PLIST" >/dev/null 2>&1 || return 1
+  launchctl kickstart -k "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1 || return 1
   return 0
 }
 imcodes_verify_staged() {
@@ -1295,24 +1643,37 @@ imcodes_cleanup() {
 }
 imcodes_rollback() {
   # $1 reason
-  launchctl bootout "$IMCODES_DOMAIN/$IMCODES_LABEL" 2>/dev/null || true
-  cur_pid=$(imcodes_launchd_pid)
-  imcodes_wait_pid_exit "$cur_pid"
+  rb_reason="$1"
+  imcodes_bootout_main || rb_reason="$rb_reason:stop_failed"
   rolled="false"
+  should_start=0
   if [ "$IMCODES_BACKED_UP" = "1" ] && [ -f "$IMCODES_BACKUP" ]; then
-    (ln -f "$IMCODES_BACKUP" "$IMCODES_DST.rollback" 2>/dev/null || cp -p "$IMCODES_BACKUP" "$IMCODES_DST.rollback") && \
-      mv -f "$IMCODES_DST.rollback" "$IMCODES_DST" && rolled="true"
+    if (ln -f "$IMCODES_BACKUP" "$IMCODES_DST.rollback" 2>/dev/null || cp -p "$IMCODES_BACKUP" "$IMCODES_DST.rollback") && \
+      mv -f "$IMCODES_DST.rollback" "$IMCODES_DST"; then
+      rolled="true"
+      should_start=1
+      if [ "$IMCODES_MANIFEST_COMMITTED" = "1" ]; then
+        if [ "$IMCODES_MANIFEST_BACKED_UP" = "1" ] && [ -f "$IMCODES_MANIFEST_BACKUP" ]; then
+          mv -f "$IMCODES_MANIFEST_BACKUP" "$IMCODES_MANIFEST" 2>/dev/null || true
+        else
+          rm -f -- "$IMCODES_MANIFEST" 2>/dev/null || true
+        fi
+      fi
+    fi
+  elif [ "$IMCODES_BACKED_UP" = "0" ] && [ "$IMCODES_MAIN_STOPPED" = "1" ] && [ -f "$IMCODES_DST" ]; then
+    # Service stopped before any backup/swap occurred; untouched binary must still be restarted
+    should_start=1
   fi
-  if [ "$rolled" = "true" ]; then
-    launchctl bootstrap "$IMCODES_DOMAIN" "$IMCODES_PLIST" 2>/dev/null || true
-    launchctl kickstart -k "$IMCODES_DOMAIN/$IMCODES_LABEL" 2>/dev/null || true
+  if [ "$should_start" = "1" ]; then
+    imcodes_start_main || rb_reason="$rb_reason:recovery_start_failed"
   fi
   fid="rb-$(date +%s)-$$"
-  imcodes_write_result false "$rolled" "$1" "$fid" || true
+  imcodes_write_result false "$rolled" "$rb_reason" "$fid" || true
   imcodes_cleanup
   return 1
 }
 
+# Phase 1: Preflight before touching running service or watchdog
 sleep 1
 preflight_err=$(imcodes_verify_staged)
 if [ $? -ne 0 ]; then
@@ -1322,20 +1683,35 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
-if [ -n "$IMCODES_WD_LABEL" ]; then
-  if launchctl bootout "$IMCODES_DOMAIN/$IMCODES_WD_LABEL" 2>/dev/null; then
-    IMCODES_WD_PAUSED=1
+# Phase 2: Pause watchdog if loaded, then bootout main unit and confirm exact PID exit
+if [ -n "$IMCODES_WD_LABEL" ] && launchctl print "$IMCODES_DOMAIN/$IMCODES_WD_LABEL" >/dev/null 2>&1; then
+  launchctl bootout "$IMCODES_DOMAIN/$IMCODES_WD_LABEL" >/dev/null 2>&1 || true
+  if launchctl print "$IMCODES_DOMAIN/$IMCODES_WD_LABEL" >/dev/null 2>&1; then
+    fid="wd-$(date +%s)-$$"
+    imcodes_write_result false false "watchdog_bootout_failed" "$fid" || true
+    imcodes_cleanup
+    exit 1
   fi
+  IMCODES_WD_PAUSED=1
 fi
-launchctl bootout "$IMCODES_DOMAIN/$IMCODES_LABEL" 2>/dev/null || true
-imcodes_wait_pid_exit "$IMCODES_OLD_PID"
+imcodes_bootout_main || {
+  imcodes_rollback "main_bootout_failed"; exit 1
+}
 
+# Phase 3: Backup binary & manifest before atomic swap
 if [ -f "$IMCODES_DST" ]; then
   rm -f -- "$IMCODES_BACKUP" 2>/dev/null || true
   (ln -f "$IMCODES_DST" "$IMCODES_BACKUP" 2>/dev/null || cp -p "$IMCODES_DST" "$IMCODES_BACKUP") || {
     imcodes_rollback "backup_failed"; exit 1
   }
   IMCODES_BACKED_UP=1
+fi
+if [ -f "$IMCODES_MANIFEST" ]; then
+  rm -f -- "$IMCODES_MANIFEST_BACKUP" 2>/dev/null || true
+  cp -p "$IMCODES_MANIFEST" "$IMCODES_MANIFEST_BACKUP" || {
+    imcodes_rollback "manifest_backup_failed"; exit 1
+  }
+  IMCODES_MANIFEST_BACKED_UP=1
 fi
 
 pending="$IMCODES_DST.pending-$$"
@@ -1354,13 +1730,11 @@ mv -f "$pending" "$IMCODES_DST" || {
   imcodes_rollback "atomic_swap_failed"; exit 1
 }
 
+# Phase 4: Start updated unit & confirm launchd PID + fresh health-lease across stability window
 rm -f -- "$IMCODES_LEASE" "$IMCODES_LIVENESS" 2>/dev/null || true
 started_ms=$(imcodes_wall_ms)
-launchctl bootstrap "$IMCODES_DOMAIN" "$IMCODES_PLIST" || {
-  imcodes_rollback "launchctl_bootstrap_failed"; exit 1
-}
-launchctl kickstart -k "$IMCODES_DOMAIN/$IMCODES_LABEL" || {
-  imcodes_rollback "launchctl_kickstart_failed"; exit 1
+imcodes_start_main || {
+  imcodes_rollback "launchctl_start_failed"; exit 1
 }
 
 elapsed_ms=0
@@ -1373,7 +1747,8 @@ while [ "$elapsed_ms" -lt "$IMCODES_TIMEOUT_MS" ]; do
     lease_ver=$(sed -n 's/.*"version":\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
     if [ "$lease_ver" = "1" ] && [ "$lease_pid" = "$new_pid" ] && [ -n "$lease_at" ] && [ "$lease_at" -ge "$started_ms" ]; then
       sleep 2
-      if kill -0 "$new_pid" 2>/dev/null; then
+      stable_pid=$(imcodes_launchd_pid)
+      if [ "$stable_pid" = "$new_pid" ] && kill -0 "$new_pid" 2>/dev/null; then
         healthy=1
         break
       fi
@@ -1390,12 +1765,21 @@ if [ "$healthy" != "1" ]; then
   exit 1
 fi
 
+# Phase 5: Commit manifest & result BEFORE removing backups
 if [ -f "$IMCODES_SRC_MANIFEST" ]; then
   tmp_man="$IMCODES_MANIFEST.pending-$$"
-  cp -f "$IMCODES_SRC_MANIFEST" "$tmp_man" && mv -f "$tmp_man" "$IMCODES_MANIFEST" || rm -f -- "$tmp_man" 2>/dev/null || true
+  if ! (cp -f "$IMCODES_SRC_MANIFEST" "$tmp_man" && mv -f "$tmp_man" "$IMCODES_MANIFEST"); then
+    rm -f -- "$tmp_man" 2>/dev/null || true
+    imcodes_rollback "manifest_commit_failed"
+    exit 1
+  fi
+  IMCODES_MANIFEST_COMMITTED=1
 fi
-imcodes_write_result true false "" "" || true
-rm -f -- "$IMCODES_BACKUP" 2>/dev/null || true
+if ! imcodes_write_result true false "" ""; then
+  imcodes_rollback "result_commit_failed"
+  exit 1
+fi
+rm -f -- "$IMCODES_BACKUP" "$IMCODES_MANIFEST_BACKUP" 2>/dev/null || true
 imcodes_cleanup
 exit 0"#
             .to_string(),
@@ -1423,6 +1807,33 @@ fn launch_windows_self_upgrade(
     let staged_manifest_path = staging_dir.join("manifest.json");
     atomic_write_json(&staged_manifest_path, manifest)?;
 
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let schtasks_exe = PathBuf::from(&win_dir).join("System32").join("schtasks.exe");
+    let powershell_exe = PathBuf::from(&win_dir)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+
+    let win_ctx = detect_windows_upgrade_context_with(
+        cfg.binary_path.is_some(),
+        current_exe,
+        &cfg.state_dir,
+        &cfg.credential_path,
+        &|task_name| {
+            let out = std::process::Command::new(&schtasks_exe)
+                .args(["/Query", "/XML", "/TN", task_name])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(decode_schtasks_xml_bytes(&out.stdout))
+        },
+    );
+
     let short_id = Uuid::new_v4().simple().to_string();
     let transient_task_name = format!("imcodes-node-upgrader-{}", &short_id[..12]);
     let script_path = staging_dir.join("upgrade.ps1");
@@ -1443,8 +1854,9 @@ fn launch_windows_self_upgrade(
         target_version,
         expected_sha256,
         expected_signer_sha256,
-        task_name: crate::config::SERVICE_WINDOWS_TASK,
-        watchdog_task_name: WINDOWS_WATCHDOG_TASK,
+        use_scheduled_task: win_ctx.use_scheduled_task,
+        task_name: &win_ctx.task_name,
+        watchdog_task_name: win_ctx.watchdog_task_name.as_deref(),
         transient_task_name: &transient_task_name,
         health_timeout_ms: WINDOWS_HEALTH_VERIFY_TIMEOUT_MS,
         old_pid: std::process::id(),
@@ -1453,24 +1865,7 @@ fn launch_windows_self_upgrade(
     ps_bytes.extend_from_slice(ps_script.as_bytes());
     atomic_write_bytes(&script_path, &ps_bytes, false)?;
 
-    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let schtasks_exe = PathBuf::from(&win_dir).join("System32").join("schtasks.exe");
-    let powershell_exe = PathBuf::from(&win_dir)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-
-    let task_exists = cfg.binary_path.is_none()
-        && std::process::Command::new(&schtasks_exe)
-            .args(["/Query", "/TN", crate::config::SERVICE_WINDOWS_TASK])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-
-    if task_exists {
+    if win_ctx.use_scheduled_task {
         let task_xml_path = staging_dir.join("upgrade-task.xml");
         let xml = render_windows_upgrade_task_xml(&script_path);
         atomic_write_bytes(&task_xml_path, &encode_utf16_le_bom(&xml), false)?;
@@ -1530,8 +1925,9 @@ fn launch_windows_self_upgrade(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn launch_macos_launchd_upgrade(
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn launch_macos_launchd_upgrade_with(
     ctx: &MacosLaunchdContext,
     cfg: &EdgeConfig,
     current_exe: &Path,
@@ -1541,9 +1937,9 @@ fn launch_macos_launchd_upgrade(
     manifest: &ArtifactManifest,
     target_version: &str,
     expected_sha256: &str,
+    run_launchctl: &dyn Fn(&[&str]) -> Result<(), String>,
+    spawn_detached: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-
     let staged_manifest_path = staging_dir.join("manifest.json");
     atomic_write_json(&staged_manifest_path, manifest)?;
 
@@ -1576,25 +1972,20 @@ fn launch_macos_launchd_upgrade(
     let plist_body = render_macos_upgrader_plist(&helper_label, &script_path, &log_path);
     atomic_write_bytes(&helper_plist_path, plist_body.as_bytes(), false)?;
 
-    let boot_ok = std::process::Command::new("/bin/launchctl")
-        .args(["bootstrap", &ctx.domain, &helper_plist_path.to_string_lossy()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if boot_ok {
-        let _ = std::process::Command::new("/bin/launchctl")
-            .args(["kickstart", "-k", &format!("{}/{}", ctx.domain, helper_label)])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    let helper_plist_str = helper_plist_path.to_string_lossy().into_owned();
+    let helper_target = format!("{}/{}", ctx.domain, helper_label);
+    if run_launchctl(&["bootstrap", &ctx.domain, &helper_plist_str]).is_ok() {
+        // Single deterministic start (`RunAtLoad=false` in helper plist so kickstart starts it once)
+        if let Err(err) = run_launchctl(&["kickstart", &helper_target]) {
+            let _ = run_launchctl(&["bootout", &helper_target]);
+            let _ = fs::remove_file(&helper_plist_path);
+            return Err(format!("macos_helper_kickstart:{err}"));
+        }
         return Ok(());
     }
 
     let _ = fs::remove_file(&helper_plist_path);
-    // Fallback: detached session outside caller's wait tree
+    // Fallback only when launchctl bootstrap failed: detached session outside caller's wait tree
     let fallback_script = render_macos_launchd_upgrade_script(&MacosLaunchdUpgradeScriptInput {
         ctx,
         target_exe: current_exe,
@@ -1612,20 +2003,62 @@ fn launch_macos_launchd_upgrade(
         health_timeout_ms: MACOS_LAUNCHD_HEALTH_VERIFY_TIMEOUT_MS,
     });
     atomic_write_bytes(&script_path, fallback_script.as_bytes(), true)?;
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg(&script_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            let _ = libc::setsid();
+    spawn_detached(&script_path)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn launch_macos_launchd_upgrade(
+    ctx: &MacosLaunchdContext,
+    cfg: &EdgeConfig,
+    current_exe: &Path,
+    staged_bin: &Path,
+    staging_dir: &Path,
+    manifest_path: &Path,
+    manifest: &ArtifactManifest,
+    target_version: &str,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    launch_macos_launchd_upgrade_with(
+        ctx,
+        cfg,
+        current_exe,
+        staged_bin,
+        staging_dir,
+        manifest_path,
+        manifest,
+        target_version,
+        expected_sha256,
+        &|args| {
+            let out = std::process::Command::new("/bin/launchctl")
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("launchctl_exec:{e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
             Ok(())
-        });
-    }
-    cmd.spawn()
-        .map_err(|e| format!("macos_upgrader_spawn:{e}"))?;
-    Ok(())
+        },
+        &|script_path| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(script_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setsid();
+                    Ok(())
+                });
+            }
+            cmd.spawn()
+                .map(|_| ())
+                .map_err(|e| format!("macos_upgrader_spawn:{e}"))
+        },
+    )
 }
 
 enum ExecuteUpgradeError {
@@ -2386,14 +2819,17 @@ impl UpgradeCoordinator {
         }));
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // Close old WS loop and synchronously stop any warm/idle RD worker child
-        // before spawning the replacement or handing off to the OS service manager.
-        let _ = shutdown_tx.send(true);
-        self.bridge.shutdown_for_upgrade().await;
-
         let target_ver = hdrs.version.clone();
         let target_ver_for_err = target_ver.clone();
         let manifest_path = manifest_path_for_executable(&current_exe);
+
+        // Synchronously stop any warm/idle RD worker child BEFORE OS handoff.
+        // Do NOT assert `shutdown_tx` until handoff or helper launch succeeds, so any
+        // pre-handoff failure keeps the running node connected and alive on WS.
+        if let Err(reason) = self.bridge.shutdown_for_upgrade().await {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(block(reason, Some(&target_ver_for_err)));
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -2418,18 +2854,30 @@ impl UpgradeCoordinator {
                 })
             })
             .await
-            .map_err(|e| ExecuteUpgradeError::Blocked {
-                target_version: target_ver_for_err.clone(),
-                reason: format!("upgrade_join:{e}"),
-                rolled_back: false,
-                persisted_failure_id: None,
+            .map_err(|e| {
+                self.bridge.cancel_upgrade_shutdown();
+                ExecuteUpgradeError::Blocked {
+                    target_version: target_ver_for_err.clone(),
+                    reason: format!("upgrade_join:{e}"),
+                    rolled_back: false,
+                    persisted_failure_id: None,
+                }
             })?;
-            return launch_res.map_err(|reason| ExecuteUpgradeError::Blocked {
-                target_version: target_ver_for_err,
-                reason,
-                rolled_back: false,
-                persisted_failure_id: None,
-            });
+            return match launch_res {
+                Ok(()) => {
+                    let _ = shutdown_tx.send(true);
+                    Ok(())
+                }
+                Err(reason) => {
+                    self.bridge.cancel_upgrade_shutdown();
+                    Err(ExecuteUpgradeError::Blocked {
+                        target_version: target_ver_for_err,
+                        reason,
+                        rolled_back: false,
+                        persisted_failure_id: None,
+                    })
+                }
+            };
         }
 
         #[cfg(target_os = "macos")]
@@ -2455,18 +2903,30 @@ impl UpgradeCoordinator {
                     })
                 })
                 .await
-                .map_err(|e| ExecuteUpgradeError::Blocked {
-                    target_version: target_ver_for_err.clone(),
-                    reason: format!("upgrade_join:{e}"),
-                    rolled_back: false,
-                    persisted_failure_id: None,
+                .map_err(|e| {
+                    self.bridge.cancel_upgrade_shutdown();
+                    ExecuteUpgradeError::Blocked {
+                        target_version: target_ver_for_err.clone(),
+                        reason: format!("upgrade_join:{e}"),
+                        rolled_back: false,
+                        persisted_failure_id: None,
+                    }
                 })?;
-                return launch_res.map_err(|reason| ExecuteUpgradeError::Blocked {
-                    target_version: target_ver_for_err,
-                    reason,
-                    rolled_back: false,
-                    persisted_failure_id: None,
-                });
+                return match launch_res {
+                    Ok(()) => {
+                        let _ = shutdown_tx.send(true);
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        self.bridge.cancel_upgrade_shutdown();
+                        Err(ExecuteUpgradeError::Blocked {
+                            target_version: target_ver_for_err,
+                            reason,
+                            rolled_back: false,
+                            persisted_failure_id: None,
+                        })
+                    }
+                };
             }
         }
 
@@ -2497,7 +2957,7 @@ impl UpgradeCoordinator {
                     &res_path,
                     &refs,
                     DEFAULT_HEALTH_VERIFY_TIMEOUT_MS,
-                    true,
+                    false,
                     systemd_exec_handoff,
                     Some(&staging_dir),
                     Some((&manifest_path, &manifest)),
@@ -2508,18 +2968,30 @@ impl UpgradeCoordinator {
                 res
             })
             .await
-            .map_err(|e| ExecuteUpgradeError::Blocked {
-                target_version: target_ver_for_err.clone(),
-                reason: format!("upgrade_join:{e}"),
-                rolled_back: false,
-                persisted_failure_id: None,
+            .map_err(|e| {
+                self.bridge.cancel_upgrade_shutdown();
+                ExecuteUpgradeError::Blocked {
+                    target_version: target_ver_for_err.clone(),
+                    reason: format!("upgrade_join:{e}"),
+                    rolled_back: false,
+                    persisted_failure_id: None,
+                }
             })?;
-            handle_res.map_err(|failure| ExecuteUpgradeError::Blocked {
-                target_version: target_ver_for_err,
-                reason: failure.reason,
-                rolled_back: failure.rolled_back,
-                persisted_failure_id: Some(failure.failure_id),
-            })
+            match handle_res {
+                Ok(()) => {
+                    let _ = shutdown_tx.send(true);
+                    Ok(())
+                }
+                Err(failure) => {
+                    self.bridge.cancel_upgrade_shutdown();
+                    Err(ExecuteUpgradeError::Blocked {
+                        target_version: target_ver_for_err,
+                        reason: failure.reason,
+                        rolled_back: failure.rolled_back,
+                        persisted_failure_id: Some(failure.failure_id),
+                    })
+                }
+            }
         }
     }
 }
@@ -3795,8 +4267,60 @@ mod tests {
         let liveness_lease_path = PathBuf::from("C:\\ProgramData\\imcodes-node\\liveness-lease.json");
         let upgrade_result_path = PathBuf::from("C:\\ProgramData\\imcodes-node\\last-upgrade-result.json");
         let staging_dir = PathBuf::from("C:\\ProgramData\\imcodes-node\\staging");
-        let credential_path = PathBuf::from("C:\\ProgramData\\imcodes-node\\node-credential.json");
-        let state_dir = PathBuf::from("C:\\ProgramData\\imcodes-node");
+        let credential_path = PathBuf::from("C:\\Program Files (x86)\\IM's\\credential.json");
+        let state_dir = PathBuf::from("C:\\Program Files (x86)\\IM's");
+
+        // Argv quoting preserves spaces, quotes, and trailing backslashes
+        assert_eq!(
+            quote_windows_command_line_arg(r#"C:\Program Files (x86)\IM's\"#),
+            r#""C:\Program Files (x86)\IM's\\""#
+        );
+        let standalone_args = render_windows_standalone_args(&credential_path, &state_dir);
+        assert_eq!(
+            standalone_args,
+            r#"--headless --credential "C:\Program Files (x86)\IM's\credential.json" --state-dir "C:\Program Files (x86)\IM's""#
+        );
+
+        // Task ownership checks executable path and --state-dir/--credential arguments
+        let owned_ctx = detect_windows_upgrade_context_with(
+            false,
+            &target_exe,
+            &state_dir,
+            &credential_path,
+            &|tn| match tn {
+                "imcodes-node" => Some(format!(
+                    r#"<Task><Actions><Exec><Command>"{}"</Command><Arguments>{}</Arguments></Exec></Actions></Task>"#,
+                    target_exe.display(),
+                    escape_xml_text(&standalone_args)
+                )),
+                "imcodes-node-watchdog" => Some(format!(
+                    r#"<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>-File "{}\imcodes-node-health-watchdog.ps1"</Arguments></Exec></Actions></Task>"#,
+                    state_dir.display()
+                )),
+                _ => None,
+            },
+        );
+        assert!(owned_ctx.use_scheduled_task);
+        assert_eq!(owned_ctx.watchdog_task_name.as_deref(), Some("imcodes-node-watchdog"));
+
+        // Unrelated default task pointing to another binary must NOT be touched (stays standalone!)
+        let unrelated_ctx = detect_windows_upgrade_context_with(
+            false,
+            Path::new(r"D:\Scoped Node\imcodes-edge.exe"),
+            Path::new(r"D:\Scoped Node\state"),
+            Path::new(r"D:\Scoped Node\state\credential.json"),
+            &|tn| match tn {
+                "imcodes-node" => Some(
+                    r#"<Task><Actions><Exec><Command>"C:\Other Install\imcodes-node.exe"</Command></Exec></Actions></Task>"#.to_string(),
+                ),
+                "imcodes-node-watchdog" => Some(
+                    r#"<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>-File "C:\Other Install\imcodes-node-health-watchdog.ps1"</Arguments></Exec></Actions></Task>"#.to_string(),
+                ),
+                _ => None,
+            },
+        );
+        assert!(!unrelated_ctx.use_scheduled_task);
+        assert!(unrelated_ctx.watchdog_task_name.is_none());
 
         let ps = render_windows_upgrade_script(&WindowsUpgradeScriptInput {
             target_exe: &target_exe,
@@ -3812,22 +4336,25 @@ mod tests {
             target_version: "0.2.0",
             expected_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             expected_signer_sha256: Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
+            use_scheduled_task: false,
             task_name: "imcodes-node",
-            watchdog_task_name: "imcodes-node-watchdog",
+            watchdog_task_name: None,
             transient_task_name: "imcodes-node-upgrade-test",
             health_timeout_ms: 90_000,
             old_pid: 4242,
         });
 
+        assert!(ps.contains("$useTask = $false"));
+        assert!(!ps.contains("& $schtasksExe /Query /TN $taskName"));
         assert!(ps.contains("'C:\\Program Files (x86)\\IM''s\\imcodes-node.exe'"));
+        assert!(ps.contains("-ArgumentList $standaloneArgsLine"));
+        assert!(ps.contains("$backupManifest"));
         assert!(ps.contains("Get-AuthenticodeSignature"));
-        assert!(ps.contains("icacls"));
+        assert!(ps.contains("icacls_failed"));
         assert!(ps.contains("health-lease.json"));
         assert!(ps.contains("last-upgrade-result.json"));
         assert!(ps.contains("Move-Item -Force -LiteralPath $backupDst -Destination $dst"));
-        assert!(ps.contains("imcodes-node-watchdog"));
         assert!(ps.contains("Start-Process -FilePath $dst"));
-        assert!(ps.contains("/Delete /TN $transientTaskName"));
     }
 
     #[test]
@@ -3871,6 +4398,7 @@ mod tests {
             Path::new("/Library/Application Support/imcodes-node/upgrade.sh"),
             Path::new("/Library/Application Support/imcodes-node/upgrade.log"),
         );
+        assert!(plist_xml.contains("<key>RunAtLoad</key><false/>"));
         assert!(plist_xml.contains("<key>AbandonProcessGroup</key>"));
         assert!(plist_xml.contains("<true/>"));
 
@@ -3893,11 +4421,438 @@ mod tests {
 
         assert!(sh.contains("'/Library/Application Support/imcodes-node/imcodes-node-macos'"));
         assert!(sh.contains("codesign --verify --strict"));
-        assert!(sh.contains("launchctl bootout"));
-        assert!(sh.contains("launchctl bootstrap"));
-        assert!(sh.contains("launchctl kickstart -k"));
-        assert!(sh.contains("health-lease.json"));
+        assert!(sh.contains("imcodes_pid_matches_target"));
+        assert!(sh.contains("imcodes_bootout_main"));
+        assert!(sh.contains("IMCODES_MANIFEST_BACKUP="));
+        assert!(sh.contains("stable_pid=$(imcodes_launchd_pid)"));
         assert!(sh.contains("imcodes_rollback"));
-        assert!(sh.contains("cc.imcodes.node.watchdog"));
+    }
+
+    #[test]
+    fn macos_helper_launch_single_start_and_kickstart_failure_never_falls_back() {
+        let dir = std::env::temp_dir().join(format!("imcodes_mac_launch_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_edge_config(&dir, None);
+        let ctx = MacosLaunchdContext {
+            domain: "system".into(),
+            label: "cc.imcodes.node".into(),
+            plist_path: dir.join("cc.imcodes.node.plist"),
+            watchdog_label: None,
+            watchdog_plist_path: None,
+            current_pid: 4242,
+        };
+        let manifest = ArtifactManifest {
+            schema_version: 1,
+            build: ArtifactBuildInfo {
+                version: "0.2.0".into(),
+                source: Some("test".into()),
+            },
+            artifact: ArtifactMetadata {
+                file_name: "imcodes-edge-macos".into(),
+                os: "mac".into(),
+                arch: "universal".into(),
+                abi_profile: ABI_PROFILE_EDGE.into(),
+                size: 12,
+                sha256: "a".repeat(64),
+                authenticode_signer_sha256: None,
+            },
+        };
+
+        // 1. Happy path: bootstrap once + kickstart once, never detached fallback
+        let stage1 = dir.join("stage1");
+        fs::create_dir_all(&stage1).unwrap();
+        let calls1 = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let fallback1 = std::cell::Cell::new(false);
+        launch_macos_launchd_upgrade_with(
+            &ctx,
+            &cfg,
+            &dir.join("imcodes-edge-macos"),
+            &stage1.join("staged"),
+            &stage1,
+            &dir.join("manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            &|args| {
+                calls1.borrow_mut().push(args.iter().map(|s| s.to_string()).collect());
+                Ok(())
+            },
+            &|_p| {
+                fallback1.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!fallback1.get());
+        let c1 = calls1.into_inner();
+        assert_eq!(c1.len(), 2);
+        assert_eq!(c1[0][0], "bootstrap");
+        assert_eq!(c1[1][0], "kickstart");
+        assert!(!c1[1].contains(&"-k".to_string()));
+
+        // 2. bootstrap succeeds + kickstart fails: cleans up bootout, returns Err, never detached fallback
+        let stage2 = dir.join("stage2");
+        fs::create_dir_all(&stage2).unwrap();
+        let calls2 = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let fallback2 = std::cell::Cell::new(false);
+        let err = launch_macos_launchd_upgrade_with(
+            &ctx,
+            &cfg,
+            &dir.join("imcodes-edge-macos"),
+            &stage2.join("staged"),
+            &stage2,
+            &dir.join("manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            &|args| {
+                calls2.borrow_mut().push(args.iter().map(|s| s.to_string()).collect());
+                if args.first().copied() == Some("kickstart") {
+                    Err("kickstart_err".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &|_p| {
+                fallback2.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("macos_helper_kickstart"));
+        assert!(!fallback2.get());
+        let c2 = calls2.into_inner();
+        assert_eq!(c2.len(), 3);
+        assert_eq!(c2[2][0], "bootout");
+
+        // 3. bootstrap fails -> removes plist & falls back to detached script
+        let stage3 = dir.join("stage3");
+        fs::create_dir_all(&stage3).unwrap();
+        let fallback3 = std::cell::Cell::new(false);
+        launch_macos_launchd_upgrade_with(
+            &ctx,
+            &cfg,
+            &dir.join("imcodes-edge-macos"),
+            &stage3.join("staged"),
+            &stage3,
+            &dir.join("manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            &|_args| Err("bootstrap_denied".into()),
+            &|_p| {
+                fallback3.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(fallback3.get());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rd_shutdown_timeout_aborts_upgrade_without_sending_shutdown_tx() {
+        struct HangingRdBridge {
+            ended: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl RemoteDesktopBridge for HangingRdBridge {
+            fn shutdown_for_upgrade(&self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Err("rd_worker_shutdown_timeout".to_string()) })
+            }
+            fn end_node_upgrade_commit(&self) {
+                self.ended.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let payload = b"#!/bin/sh\necho 9.9.9\n";
+        let payload_len = payload.len();
+        let (expected_file, _) = expected_edge_artifact(runtime_os(), runtime_arch()).unwrap();
+        let hdrs_block = http_artifact_headers_block(runtime_os(), expected_file, "9.9.9", payload);
+        let (addr, handle) = spawn_http_mock_server(move |_req, _hdrs| {
+            let hdrs_block = hdrs_block.clone();
+            async move {
+                let mut out = format!(
+                    "HTTP/1.1 200 OK\r\n{hdrs_block}Content-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+                out.extend_from_slice(payload);
+                out
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_upg_rd_hang_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("imcodes-edge-macos");
+        fs::write(&fake_exe, b"old-exe").unwrap();
+        let cfg = make_test_edge_config(&dir, Some(fake_exe.clone()));
+        let cred = make_test_cred(format!("http://{addr}"));
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge = Arc::new(HangingRdBridge {
+            ended: Arc::clone(&ended),
+        });
+        let coord = UpgradeCoordinator::new(cfg.clone(), Arc::new(Mutex::new(cred)), bridge);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
+                out_tx,
+                shutdown_tx,
+                auth_rx,
+            )
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while *coord.in_flight_rx.borrow() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut saw_blocked = false;
+        while let Ok(msg) = out_rx.try_recv() {
+            if msg["type"] == "daemon.upgrade_blocked" {
+                assert_eq!(msg["reason"], "rd_worker_shutdown_timeout");
+                saw_blocked = true;
+            }
+        }
+        assert!(saw_blocked);
+        assert!(!*shutdown_rx.borrow(), "shutdown_tx must remain false when RD shutdown fails");
+        assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(fs::read(&fake_exe).unwrap(), b"old-exe");
+
+        handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_launchd_script_exec_fault_injection_and_generational_safety() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_dir = std::env::temp_dir().join(format!("imcodes_mac_exec_fi_{}", Uuid::new_v4()));
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let write_exec = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Helper to run the generated macOS launchd script with mocked launchctl + fail hooks
+        let run_scenario = |name: &str, scenario_env: &[(&str, &str)]| -> (PathBuf, String, Value) {
+            let sdir = base_dir.join(name);
+            let app_dir = sdir.join("Library With Spaces");
+            let stage_dir = sdir.join("staging");
+            let mock_bin = sdir.join("mock_bin");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::create_dir_all(&stage_dir).unwrap();
+            fs::create_dir_all(&mock_bin).unwrap();
+
+            let target_exe = app_dir.join("imcodes-node-macos");
+            let staged_bin = stage_dir.join("imcodes-edge-macos");
+            let manifest_path = app_dir.join("imcodes-edge.manifest.json");
+            let staged_manifest = stage_dir.join("manifest.json");
+            let health_lease = app_dir.join("health-lease.json");
+            let liveness_lease = app_dir.join("liveness-lease.json");
+            let result_path = app_dir.join("last-upgrade-result.json");
+            let launchctl_log = sdir.join("launchctl.log");
+            let loaded_flag = sdir.join("main.loaded");
+            let wd_loaded_flag = sdir.join("wd.loaded");
+            let state_counter = sdir.join("start_count");
+
+            write_exec(&target_exe, "#!/bin/sh\necho 0.1.0\n");
+            let staged_body = if scenario_env.iter().any(|(k, v)| *k == "BAD_VERSION" && *v == "1") {
+                "#!/bin/sh\necho 0.0.0-bad\n"
+            } else {
+                "#!/bin/sh\necho 0.2.0\n"
+            };
+            write_exec(&staged_bin, staged_body);
+            fs::write(&manifest_path, r#"{"version":"0.1.0"}"#).unwrap();
+            fs::write(&staged_manifest, r#"{"version":"0.2.0"}"#).unwrap();
+            fs::write(&loaded_flag, "1").unwrap();
+            fs::write(&wd_loaded_flag, "1").unwrap();
+            fs::write(&state_counter, "0").unwrap();
+
+            // Mock `launchctl` script simulating launchd state transitions & lease writes
+            let mock_launchctl = format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+sub="$1"
+arg2="$2"
+arg3="$3"
+if [ "$sub" = "print" ]; then
+  if [ "$arg2" = "system/cc.imcodes.node.watchdog" ]; then
+    [ -f "{wd_flag}" ] && echo "pid = 111" && exit 0
+    exit 113
+  fi
+  if [ "$arg2" = "system/cc.imcodes.node" ] && [ -f "{main_flag}" ]; then
+    cnt=$(cat "{cnt}")
+    if [ "${{FLAKY_STABILITY:-0}}" = "1" ] && [ "$cnt" -eq 1 ]; then
+      # Simulate crash-and-respawn during 2s stability window: lease matches 80001, then unit switches to 80002!
+      if [ -f "{sdir}/printed_once" ]; then
+        echo "pid = 80002"
+      else
+        touch "{sdir}/printed_once"
+        echo "pid = 80001"
+      fi
+    elif [ "$cnt" -eq 0 ]; then
+      echo ""
+    else
+      echo "pid = 80001"
+    fi
+    exit 0
+  fi
+  exit 113
+elif [ "$sub" = "bootout" ]; then
+  if [ "$arg2" = "system/cc.imcodes.node.watchdog" ]; then
+    [ "${{FAIL_WD_BOOTOUT:-0}}" = "1" ] && exit 1
+    rm -f "{wd_flag}"
+    exit 0
+  fi
+  if [ "$arg2" = "system/cc.imcodes.node" ]; then
+    rm -f "{main_flag}"
+    exit 0
+  fi
+  exit 0
+elif [ "$sub" = "bootstrap" ]; then
+  if echo "$arg3" | grep -q watchdog; then
+    touch "{wd_flag}"
+    exit 0
+  fi
+  if [ "${{FAIL_MAIN_BOOTSTRAP:-0}}" = "1" ]; then
+    if grep -q "bootstrap system" "{log}" | wc -l >/dev/null 2>&1; then :; fi
+    # Allow recovery bootstrap once rolled back!
+    if [ ! -f "{sdir}/boot_failed_once" ]; then
+      touch "{sdir}/boot_failed_once"
+      exit 1
+    fi
+  fi
+  touch "{main_flag}"
+  if [ "${{MAKE_BACKUP_FAIL:-0}}" = "1" ]; then chmod 755 "{app_dir}" 2>/dev/null || true; fi
+  exit 0
+elif [ "$sub" = "kickstart" ]; then
+  cnt=$(( $(cat "{cnt}") + 1 ))
+  echo "$cnt" > "{cnt}"
+  if [ "$cnt" -eq 1 ] && [ "${{WRITE_LEASE:-0}}" = "1" ]; then
+    now_ms=$(( ($(date +%s) + 5) * 1000 ))
+    # Use a PID that responds to kill -0 (this shell's background sleep 4)
+    (sleep 4 >/dev/null 2>&1) &
+    bg=$!
+    sed -i.bak 's/80001/'"$bg"'/g' "{mock_bin}/launchctl" 2>/dev/null || true
+    printf '{{"version":1,"pid":%s,"updatedAt":%s}}' "$bg" "$now_ms" > "{lease}"
+  fi
+  exit 0
+fi
+exit 0
+"#,
+                log = launchctl_log.display(),
+                wd_flag = wd_loaded_flag.display(),
+                main_flag = loaded_flag.display(),
+                cnt = state_counter.display(),
+                sdir = sdir.display(),
+                app_dir = app_dir.display(),
+                lease = health_lease.display(),
+                mock_bin = mock_bin.display(),
+            );
+            write_exec(&mock_bin.join("launchctl"), &mock_launchctl);
+            write_exec(&mock_bin.join("codesign"), "#!/bin/sh\nexit 0\n");
+            write_exec(&mock_bin.join("file"), "#!/bin/sh\necho 'Mach-O 64-bit executable'\n");
+
+            let ctx = MacosLaunchdContext {
+                domain: "system".into(),
+                label: "cc.imcodes.node".into(),
+                plist_path: sdir.join("cc.imcodes.node.plist"),
+                watchdog_label: Some("cc.imcodes.node.watchdog".into()),
+                watchdog_plist_path: Some(sdir.join("cc.imcodes.node.watchdog.plist")),
+                current_pid: 0,
+            };
+            fs::write(&ctx.plist_path, "plist").unwrap();
+            fs::write(ctx.watchdog_plist_path.as_ref().unwrap(), "wd").unwrap();
+
+            let expected_sha = sha256_hex(fs::read(&staged_bin).unwrap().as_slice());
+            let mut sh = render_macos_launchd_upgrade_script(&MacosLaunchdUpgradeScriptInput {
+                ctx: &ctx,
+                target_exe: &target_exe,
+                staged_bin: &staged_bin,
+                manifest_path: &manifest_path,
+                staged_manifest_path: &staged_manifest,
+                health_lease_path: &health_lease,
+                liveness_lease_path: &liveness_lease,
+                upgrade_result_path: &result_path,
+                staging_dir: &stage_dir,
+                helper_label: "",
+                helper_plist_path: None,
+                target_version: "0.2.0",
+                expected_sha256: &expected_sha,
+                health_timeout_ms: 2500,
+            });
+            // Speed up initial settle sleep for unit test
+            sh = sh.replacen("sleep 1\n", "", 1);
+            if scenario_env.iter().any(|(k, v)| *k == "MAKE_MANIFEST_FAIL" && *v == "1") {
+                sh = sh.replace(
+                    "tmp_man=\"$IMCODES_MANIFEST.pending-$$\"",
+                    "tmp_man=\"/nonexistent_dir_xyz/man\"",
+                );
+            }
+            if scenario_env.iter().any(|(k, v)| *k == "MAKE_BACKUP_FAIL" && *v == "1") {
+                sh = sh.replace(
+                    "(ln -f \"$IMCODES_DST\" \"$IMCODES_BACKUP\" 2>/dev/null || cp -p \"$IMCODES_DST\" \"$IMCODES_BACKUP\")",
+                    "false",
+                );
+            }
+
+            let script_file = sdir.join("run.sh");
+            write_exec(&script_file, &sh);
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg(&script_file);
+            let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+            cmd.env("PATH", format!("{}:{sys_path}", mock_bin.display()));
+            for (k, v) in scenario_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success(), "scenario {name} should exit non-zero on failure");
+            let log_txt = fs::read_to_string(&launchctl_log).unwrap_or_default();
+            let res_json: Value = serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+            (app_dir, log_txt, res_json)
+        };
+
+        // Case A: Preflight failure leaves running unit & watchdog completely untouched
+        let (app_a, log_a, res_a) = run_scenario("preflight_fail", &[("BAD_VERSION", "1")]);
+        assert_eq!(res_a["ok"], false);
+        assert_eq!(res_a["rolledBack"], false);
+        assert!(res_a["reason"].as_str().unwrap().contains("version_probe_mismatch"));
+        assert!(!log_a.contains("bootout"), "preflight failure must not bootout running service: {log_a}");
+        assert_eq!(fs::read_to_string(app_a.join("imcodes-node-macos")).unwrap(), "#!/bin/sh\necho 0.1.0\n");
+
+        // Case B: backup_failed AFTER stopping main unit MUST restart untouched old unit + resume watchdog
+        let (app_b, log_b, res_b) = run_scenario("backup_fail_restarts_old", &[("MAKE_BACKUP_FAIL", "1")]);
+        assert_eq!(res_b["ok"], false);
+        assert_eq!(res_b["rolledBack"], false);
+        assert!(log_b.contains("bootstrap system"), "untouched old unit must be restarted after post-stop backup failure: {log_b}");
+        assert!(log_b.contains("kickstart -k system/cc.imcodes.node"));
+        assert!(app_b.parent().unwrap().join("main.loaded").exists(), "main unit must be loaded again");
+        assert!(app_b.parent().unwrap().join("wd.loaded").exists(), "watchdog must be resumed");
+
+        // Case C: manifest commit failure AFTER healthy check triggers full rollback of binary + manifest + restart
+        let (app_c, log_c, res_c) = run_scenario("manifest_commit_fail", &[("MAKE_MANIFEST_FAIL", "1"), ("WRITE_LEASE", "1")]);
+        assert_eq!(res_c["ok"], false);
+        assert_eq!(res_c["rolledBack"], true);
+        assert!(res_c["reason"].as_str().unwrap().contains("manifest_commit_failed"));
+        assert_eq!(fs::read_to_string(app_c.join("imcodes-node-macos")).unwrap(), "#!/bin/sh\necho 0.1.0\n");
+        assert_eq!(fs::read_to_string(app_c.join("imcodes-edge.manifest.json")).unwrap(), r#"{"version":"0.1.0"}"#);
+        assert!(app_c.parent().unwrap().join("wd.loaded").exists());
+        assert!(log_c.contains("kickstart -k system/cc.imcodes.node"));
+
+        // Case D: PID change during stability window triggers rollback
+        let (app_d, _log_d, res_d) = run_scenario("stability_pid_change", &[("FLAKY_STABILITY", "1"), ("WRITE_LEASE", "1")]);
+        assert_eq!(res_d["ok"], false);
+        assert_eq!(res_d["rolledBack"], true);
+        assert!(res_d["reason"].as_str().unwrap().contains("new_node_exited_during_stability_window"));
+        assert_eq!(fs::read_to_string(app_d.join("imcodes-node-macos")).unwrap(), "#!/bin/sh\necho 0.1.0\n");
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

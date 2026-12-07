@@ -70,10 +70,12 @@ pub trait RemoteDesktopBridge: Send + Sync {
 
     fn shutdown(&self) {}
 
-    fn shutdown_for_upgrade(&self) -> BoxFuture<'_, ()> {
+    fn shutdown_for_upgrade(&self) -> BoxFuture<'_, Result<(), String>> {
         self.shutdown();
-        Box::pin(async {})
+        Box::pin(async { Ok(()) })
     }
+
+    fn cancel_upgrade_shutdown(&self) {}
 }
 
 /// Default headless implementation of `RemoteDesktopBridge`.
