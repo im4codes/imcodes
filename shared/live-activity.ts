@@ -3,6 +3,7 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { isGlobalTaskAttentionNeeded, isGlobalTaskTerminalStatus } from './global-task-mode.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { isSubSessionName } from './push-notifications.js';
 
 export interface AgentBadgeConfig {
   label: string;
@@ -432,9 +433,10 @@ export function buildLiveActivityProjection(
     selectedServerId?: string | null;
     globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
   },
-  options?: { includeKey?: boolean },
+  options?: { includeKey?: boolean; includeSubSessions?: boolean },
 ): LiveActivityProjectionResult {
   const includeKey = options?.includeKey === true;
+  const includeSubSessions = options?.includeSubSessions === true;
   const selectedServerId = params.selectedServerId?.trim() || '';
 
   const mainByServerAndName = new Map<string, LiveActivityActiveMainSessionLike>();
@@ -539,6 +541,7 @@ export function buildLiveActivityProjection(
   let waitingSessionCount = 0;
   for (const q of params.pendingQuestions) {
     if (!q.sessionName) continue;
+    if (!includeSubSessions && isSubSessionName(q.sessionName)) continue;
     const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
     const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, q.sessionName) : q.sessionName;
     if (seen.has(dedupKey)) continue;
@@ -592,23 +595,25 @@ export function buildLiveActivityProjection(
     );
   }
 
-  for (const sub of params.subSessions) {
-    if (sub.state !== 'permission' || !sub.sessionName) continue;
-    const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
-    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    waitingSessionCount += 1;
-    const label = sub.label?.trim() || sub.sessionName;
-    fullItems.push(
-      toLiveActivityItem(label, sub.type, 'waiting', {
-        ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
-        stage: LIVE_ACTIVITY_STAGE_WAITING,
-        isAbnormal: true,
-        ...(scopedServerId ? { serverId: scopedServerId } : {}),
-        sessionName: cleanLiveActivityItemId(sub.sessionName),
-      }),
-    );
+  if (includeSubSessions) {
+    for (const sub of params.subSessions) {
+      if (sub.state !== 'permission' || !sub.sessionName) continue;
+      const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+      const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      waitingSessionCount += 1;
+      const label = sub.label?.trim() || sub.sessionName;
+      fullItems.push(
+        toLiveActivityItem(label, sub.type, 'waiting', {
+          ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
+          stage: LIVE_ACTIVITY_STAGE_WAITING,
+          isAbnormal: true,
+          ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          sessionName: cleanLiveActivityItemId(sub.sessionName),
+        }),
+      );
+    }
   }
 
   pushTaskBucket(reworkTasks);
@@ -633,21 +638,23 @@ export function buildLiveActivityProjection(
     );
   }
 
-  for (const sub of params.runningSubs) {
-    if (!sub.sessionName || sub.state === 'permission') continue;
-    const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
-    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    nonWaitingRunningSessionCount += 1;
-    const label = sub.label?.trim() || sub.sessionName;
-    fullItems.push(
-      toLiveActivityItem(label, sub.type, 'running', {
-        ...(includeKey ? { key: cleanLiveActivityItemId(`sub:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
-        ...(scopedServerId ? { serverId: scopedServerId } : {}),
-        sessionName: cleanLiveActivityItemId(sub.sessionName),
-      }),
-    );
+  if (includeSubSessions) {
+    for (const sub of params.runningSubs) {
+      if (!sub.sessionName || sub.state === 'permission') continue;
+      const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+      const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      nonWaitingRunningSessionCount += 1;
+      const label = sub.label?.trim() || sub.sessionName;
+      fullItems.push(
+        toLiveActivityItem(label, sub.type, 'running', {
+          ...(includeKey ? { key: cleanLiveActivityItemId(`sub:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
+          ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          sessionName: cleanLiveActivityItemId(sub.sessionName),
+        }),
+      );
+    }
   }
 
   const runningTaskCount = uniqueTaskEntries.filter((item) => item.state === 'running').length;
@@ -657,7 +664,7 @@ export function buildLiveActivityProjection(
   const waitingCount = waitingTaskCount + waitingSessionCount;
   const totalCount = Math.max(
     runningCount + waitingCount,
-    params.visibleMainSessions.length + params.subSessions.length,
+    params.visibleMainSessions.length + (includeSubSessions ? params.subSessions.length : 0),
     nonTerminalTaskCount,
   );
 
@@ -708,7 +715,7 @@ export function buildLiveActivityActiveItems(
     selectedServerId?: string | null;
     globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
   },
-  options?: { includeKey?: boolean },
+  options?: { includeKey?: boolean; includeSubSessions?: boolean },
 ): LiveActivityItem[] {
   return buildLiveActivityProjection(params, options).activeItems;
 }

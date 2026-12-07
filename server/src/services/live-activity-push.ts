@@ -12,12 +12,14 @@ import {
   isPushEnabledForServer,
   isPushTypeAllowedForUserAndTokens,
   isSubSessionName,
+  isSubSessionPushEvent,
   isValidLiveActivityToken,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
   LIVE_ACTIVITY_STALE_SECONDS,
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -598,6 +600,18 @@ async function buildContentStateForUser(
     return access ? isSessionAllowedByAccess(access, t.brainSession ?? '') : false;
   });
 
+  const includeSubSessionsInLiveActivity = isPushTypeAllowedForUserAndTokens(
+    userNotificationTypes,
+    tokenNotificationTypeLists,
+    { type: PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION },
+  );
+  const pushEventExcludedBySubFilter = !includeSubSessionsInLiveActivity && isSubSessionPushEvent({
+    type: pushEvent?.type,
+    data: pushEvent?.data,
+    eventType: pushEvent?.data?.type,
+  });
+  const pushEventAllowedInContentState = pushEventMatchesAccess && !pushEventExcludedBySubFilter;
+
   const projection = buildLiveActivityProjection(
     {
       visibleMainSessions,
@@ -608,12 +622,12 @@ async function buildContentStateForUser(
       activeTasks,
       globalBrains: snapshot?.brains,
     },
-    { includeKey: true },
+    { includeKey: true, includeSubSessions: includeSubSessionsInLiveActivity },
   );
 
   const runningCount = projection.runningCount;
   const waitingCount =
-    pushEventMatchesAccess && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    pushEventAllowedInContentState && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
       ? Math.max(1, projection.waitingCount)
       : projection.waitingCount;
   const totalCount = Math.max(runningCount + waitingCount, projection.totalCount);
@@ -621,9 +635,9 @@ async function buildContentStateForUser(
   const activeLabel = cleanLabel(projection.attentionItem?.label)
     ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
     ?? cleanLabel(projection.activeItems[0]?.label)
-    ?? (pushEventMatchesAccess ? cleanLabel(pushEvent?.title) : undefined);
+    ?? (pushEventAllowedInContentState ? cleanLabel(pushEvent?.title) : undefined);
 
-  const urgentPrompt = pushEventMatchesAccess && isUrgentPromptEventType(pushEvent?.type)
+  const urgentPrompt = pushEventAllowedInContentState && isUrgentPromptEventType(pushEvent?.type)
     ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.attentionDetail))
     : cleanUrgentPrompt(projection.attentionDetail);
 
@@ -668,7 +682,7 @@ async function buildContentStateForUser(
       activeTasks,
       globalBrains: snapshot?.brains,
     },
-    { includeKey: true },
+    { includeKey: true, includeSubSessions: true },
   );
 
   const alertWaitingCount =

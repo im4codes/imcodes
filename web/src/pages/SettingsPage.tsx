@@ -28,7 +28,7 @@ import {
   type TtsResponseFormat,
 } from '@shared/tts-config.js';
 import { isNative } from '../native.js';
-import { hasNativeProPlugin, openNativeProSettings } from '../pro-extension.js';
+import { hasNativeProPlugin, openNativeProSettings, setNativeProLiveActivityPreferences } from '../pro-extension.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import {
@@ -40,6 +40,7 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   resolveEffectivePushEnabledServerIds,
   type PushNotificationType,
 } from '@shared/push-notifications.js';
@@ -54,6 +55,7 @@ import {
   requestAndroidBatteryOptimizationExemption,
   requestAndroidNotificationPermission,
   subscribeAndroidBackgroundPushStatus,
+  subscribePushNotificationPreferences,
   syncPushNotificationPreferences,
   commitPushEnabledServers,
   subscribePushEnabledServers,
@@ -508,6 +510,13 @@ export function SettingsPage({
 
   useEffect(() => {
     let unmounted = false;
+    const unsubscribeTypes = typeof subscribePushNotificationPreferences === 'function'
+      ? subscribePushNotificationPreferences((next) => {
+        if (!unmounted) {
+          setPushPreferences(next);
+        }
+      })
+      : () => {};
     const unsubscribe = typeof subscribePushEnabledServers === 'function'
       ? subscribePushEnabledServers((next) => {
         if (!unmounted) {
@@ -528,6 +537,7 @@ export function SettingsPage({
     });
     return () => {
       unmounted = true;
+      unsubscribeTypes();
       unsubscribe();
     };
   }, []);
@@ -624,6 +634,9 @@ export function SettingsPage({
     setPushPreferences((prev) => {
       const next = prev.includes(type) ? prev.filter((item) => item !== type) : [...prev, type];
       void syncPushNotificationPreferences(next);
+      if (type === PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION && typeof setNativeProLiveActivityPreferences === 'function') {
+        void setNativeProLiveActivityPreferences(!next.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION));
+      }
       return next;
     });
   };
@@ -2100,6 +2113,24 @@ export function SettingsPage({
                         <span style={securityBadgeStyle}>{t('settings.push_security_highest_badge')}</span>
                       </div>
                       <div style={checkboxDescStyle}>{t('settings.push_remote_desktop_desc')}</div>
+                    </div>
+                  </label>
+                </div>
+
+                {/* Group 4: Live Activity & Widgets */}
+                <div style={pushGroupTitleStyle}>{t('settings.push_group_live_activity')}</div>
+                <div style={{ display: 'grid', gap: '8px' }}>
+                  <label class="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      aria-label={t('settings.push_live_activity_main_only_title')}
+                      checked={!pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION)}
+                      onChange={() => togglePushType(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION)}
+                      style={checkboxStyle}
+                    />
+                    <div style={checkboxTextWrapStyle}>
+                      <div style={checkboxTitleStyle}>{t('settings.push_live_activity_main_only_title')}</div>
+                      <div style={checkboxDescStyle}>{t('settings.push_live_activity_main_only_desc')}</div>
                     </div>
                   </label>
                 </div>

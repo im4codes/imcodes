@@ -520,10 +520,14 @@ import {
   initPushNotifications,
   resetPushBadge,
   stopAndroidBackgroundPushOnLogout,
+  getLocalPushNotificationPreferences,
   getLocalPushEnabledServers,
   fetchPushNotificationSettings,
+  subscribePushNotificationPreferences,
   subscribePushEnabledServers,
+  syncPushNotificationPreferences,
   commitPushEnabledServers,
+  hasUnsyncedPushNotificationEdits,
   hasUnsyncedPushEnabledServerEdits,
 } from './push-notifications.js';
 import {
@@ -533,8 +537,10 @@ import {
 } from './desktop-notifications.js';
 import { syncTtsConfigFromServer } from './tts.js';
 import {
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   resolveEffectivePushEnabledServerIds,
   sanitizePushEnabledServerIds,
+  type PushNotificationType,
 } from '@shared/push-notifications.js';
 import { ServerSetupPage } from './pages/ServerSetupPage.js';
 import { NativeAuthBridge } from './pages/NativeAuthBridge.js';
@@ -559,9 +565,11 @@ import {
 } from './services/share-receiver.js';
 import {
   buildNativeProActiveItems,
+  getNativeProLiveActivityPreferences,
   hasNativeProPlugin,
   openNativeProSettings,
   resolveProSessionLabelTarget,
+  setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
   updateNativeProLiveActivity,
 } from './pro-extension.js';
@@ -1379,6 +1387,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ));
   const pushEnabledServersRef = useRef<string[] | null>(pushEnabledServers);
   pushEnabledServersRef.current = pushEnabledServers;
+  const [pushPreferences, setPushPreferences] = useState<PushNotificationType[]>(() => (
+    typeof getLocalPushNotificationPreferences === 'function' ? getLocalPushNotificationPreferences() : []
+  ));
+  const pushPreferencesRef = useRef<PushNotificationType[]>(pushPreferences);
+  pushPreferencesRef.current = pushPreferences;
+  const lastNativeSyncedMainSessionsOnlyRef = useRef<boolean | null>(null);
+  const applyMainSessionsOnlyFromNative = useCallback((mainSessionsOnly: boolean) => {
+    lastNativeSyncedMainSessionsOnlyRef.current = mainSessionsOnly;
+    const current = pushPreferencesRef.current;
+    const currentlyMainOnly = !current.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+    if (currentlyMainOnly === mainSessionsOnly) return;
+    const next: PushNotificationType[] = mainSessionsOnly
+      ? current.filter((item) => item !== PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION)
+      : [...current, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION];
+    pushPreferencesRef.current = next;
+    setPushPreferences(next);
+    if (typeof syncPushNotificationPreferences === 'function') {
+      void syncPushNotificationPreferences(next);
+    }
+  }, []);
   const [newDevicePushPrompts, setNewDevicePushPrompts] = useState<PendingNewDevicePushPrompt[]>([]);
   const [newDevicePushSaving, setNewDevicePushSaving] = useState(false);
   const newDevicePushSavingRef = useRef(false);
@@ -2712,6 +2740,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       if (event.event === 'proEntitlementChanged') {
         window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: event.payload ?? {} }));
+        return;
+      }
+      if (event.event === 'liveActivityPreferencesChanged') {
+        applyMainSessionsOnlyFromNative(event.payload?.mainSessionsOnly !== false);
       }
     });
   }, []);
@@ -3149,25 +3181,54 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, [auth]);
 
-  // Keep per-server push preferences synchronized with Settings -> Notifications and remote devices.
+  // Keep per-server and type push preferences synchronized with Settings -> Notifications and remote devices.
   useEffect(() => {
     if (!auth) return;
+    let disposed = false;
+    const unsubscribeTypes = typeof subscribePushNotificationPreferences === 'function'
+      ? subscribePushNotificationPreferences((next) => {
+        pushPreferencesRef.current = next;
+        setPushPreferences(next);
+      })
+      : () => {};
     const unsubscribe = typeof subscribePushEnabledServers === 'function'
       ? subscribePushEnabledServers((next) => {
         pushEnabledServersRef.current = next;
         setPushEnabledServers(next);
       })
       : () => {};
+    if (typeof getLocalPushNotificationPreferences === 'function') {
+      const localTypes = getLocalPushNotificationPreferences();
+      pushPreferencesRef.current = localTypes;
+      setPushPreferences(localTypes);
+    }
     if (typeof getLocalPushEnabledServers === 'function') {
       const localServers = getLocalPushEnabledServers();
       pushEnabledServersRef.current = localServers;
       setPushEnabledServers(localServers);
     }
     if (typeof fetchPushNotificationSettings === 'function') {
-      void fetchPushNotificationSettings().then((snapshot) => {
-        if (snapshot && snapshot.enabledServerIds !== undefined && (typeof hasUnsyncedPushEnabledServerEdits !== 'function' || !hasUnsyncedPushEnabledServerEdits())) {
-          pushEnabledServersRef.current = snapshot.enabledServerIds;
-          setPushEnabledServers(snapshot.enabledServerIds);
+      void fetchPushNotificationSettings().then(async (snapshot) => {
+        if (disposed) return;
+        if (snapshot) {
+          if (snapshot.types !== null && (typeof hasUnsyncedPushNotificationEdits !== 'function' || !hasUnsyncedPushNotificationEdits())) {
+            pushPreferencesRef.current = snapshot.types;
+            setPushPreferences(snapshot.types);
+          }
+          if (snapshot.enabledServerIds !== undefined && (typeof hasUnsyncedPushEnabledServerEdits !== 'function' || !hasUnsyncedPushEnabledServerEdits())) {
+            pushEnabledServersRef.current = snapshot.enabledServerIds;
+            setPushEnabledServers(snapshot.enabledServerIds);
+          }
+          return;
+        }
+        if (
+          hasNativeProPlugin()
+          && typeof getNativeProLiveActivityPreferences === 'function'
+          && (typeof hasUnsyncedPushNotificationEdits !== 'function' || !hasUnsyncedPushNotificationEdits())
+        ) {
+          const nativePrefs = await getNativeProLiveActivityPreferences();
+          if (disposed) return;
+          applyMainSessionsOnlyFromNative(nativePrefs.mainSessionsOnly !== false);
         }
       });
     }
@@ -3178,10 +3239,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      disposed = true;
+      unsubscribeTypes();
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [auth]);
+
+  useEffect(() => {
+    if (!auth || !hasNativeProPlugin()) return;
+    if (typeof setNativeProLiveActivityPreferences !== 'function') return;
+    const mainSessionsOnly = !pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+    if (lastNativeSyncedMainSessionsOnlyRef.current === mainSessionsOnly) return;
+    lastNativeSyncedMainSessionsOnlyRef.current = mainSessionsOnly;
+    void setNativeProLiveActivityPreferences(mainSessionsOnly);
+  }, [auth, pushPreferences]);
 
   // PC App auto-registration as a shared remote ASR provider + client provider freshness sync.
   useEffect(() => {
@@ -15216,13 +15288,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const lastNativeProLiveActivityKeyRef = useRef('');
   useEffect(() => {
     if (!hasNativeProPlugin()) return;
+    const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     const runningMain = visibleMainSessions.filter((session) => isWorkingSessionState(session.state));
     const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
-    const runningCount = runningMain.length + runningSubs.length;
-    const totalCount = Math.max(runningCount, visibleMainSessions.length + subSessions.length);
-    const waitingCount = pendingQuestions.length;
+    const filteredSubs = includeSubSessions ? subSessions : [];
+    const filteredRunningSubs = includeSubSessions ? runningSubs : [];
+    const filteredPendingQuestions = includeSubSessions
+      ? pendingQuestions
+      : pendingQuestions.filter((q) => !isSubSessionName(q.sessionName));
+    const runningCount = runningMain.length + filteredRunningSubs.length;
+    const totalCount = Math.max(runningCount, visibleMainSessions.length + filteredSubs.length);
+    const waitingCount = filteredPendingQuestions.length;
     const locale = (i18n?.resolvedLanguage || i18n?.language || '').trim() || undefined;
-    const urgentPrompt = pendingQuestions[0]?.questions
+    const urgentPrompt = filteredPendingQuestions[0]?.questions
       .map((item) => item.question.trim())
       .find(Boolean) || undefined;
     const activeInfo = (activeSession
@@ -15231,19 +15309,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const activeLabel = activeInfo?.label?.trim()
       || activeInfo?.project?.trim()
       || activeInfo?.name
-      || runningSubs[0]?.label?.trim()
-      || runningSubs[0]?.sessionName
+      || (includeSubSessions ? (runningSubs[0]?.label?.trim() || runningSubs[0]?.sessionName) : undefined)
       || undefined;
-    const activeItems = buildNativeProActiveItems({
-      visibleMainSessions,
-      subSessions,
-      runningMain,
-      runningSubs,
-      pendingQuestions,
-      activeTasks: globalTaskSnapshot.activeTasks,
-      selectedServerId,
-      globalBrains: globalTaskSnapshot.brains,
-    });
+    const activeItems = buildNativeProActiveItems(
+      {
+        visibleMainSessions,
+        subSessions,
+        runningMain,
+        runningSubs,
+        pendingQuestions,
+        activeTasks: globalTaskSnapshot.activeTasks,
+        selectedServerId,
+        globalBrains: globalTaskSnapshot.brains,
+      },
+      { includeSubSessions },
+    );
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
     const timer = setTimeout(() => {
@@ -15260,7 +15340,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, selectedServerId, subSessions, visibleMainSessions]);
+  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions]);
 
   const hasRunningTask = useMemo(() => (
     activeGlobalTasks.length > 0

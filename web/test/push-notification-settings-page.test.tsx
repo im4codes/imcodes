@@ -10,6 +10,7 @@ import {
 } from '../src/push-notifications.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
@@ -68,6 +69,9 @@ vi.mock('react-i18next', () => ({
         'settings.push_security_highest_badge': 'Highest Security Alert',
         'settings.push_remote_desktop_title': 'Remote Desktop Auto-Unlock Alert',
         'settings.push_remote_desktop_desc': 'Highest severity alert',
+        'settings.push_group_live_activity': 'Dynamic Island & Widgets',
+        'settings.push_live_activity_main_only_title': 'Main Sessions Only (Dynamic Island & Widgets)',
+        'settings.push_live_activity_main_only_desc': 'Enabled by default',
         'settings.push_servers_label': 'Allowed Servers',
         'settings.push_servers_title': 'Push Notification Servers',
         'settings.push_servers_desc': 'All servers are disabled by default.',
@@ -205,6 +209,45 @@ describe('SettingsPage push notification settings', () => {
       const body = JSON.parse(lastCall[1].body as string);
       expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_SUBSESSION);
     });
+
+    // Dynamic Island & Widgets: Main Sessions Only is ON by default; toggling OFF adds live_activity_subsession and notifies native Pro bridge
+    const setLiveActivityPreferencesMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          setLiveActivityPreferences: setLiveActivityPreferencesMock,
+        },
+      },
+    });
+    try {
+      const mainOnlyCb = screen.getByLabelText('Main Sessions Only (Dynamic Island & Widgets)') as HTMLInputElement;
+      expect(mainOnlyCb.checked).toBe(true);
+      fireEvent.click(mainOnlyCb);
+      expect(mainOnlyCb.checked).toBe(false);
+
+      await waitFor(() => {
+        const calls = apiFetchMock.mock.calls;
+        const lastCall = calls[calls.length - 1];
+        expect(lastCall[0]).toBe('/api/push/preferences');
+        const body = JSON.parse(lastCall[1].body as string);
+        expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+        expect(setLiveActivityPreferencesMock).toHaveBeenCalledWith({ mainSessionsOnly: false });
+      });
+
+      fireEvent.click(mainOnlyCb);
+      expect(mainOnlyCb.checked).toBe(true);
+      await waitFor(() => {
+        const calls = apiFetchMock.mock.calls;
+        const lastCall = calls[calls.length - 1];
+        expect(lastCall[0]).toBe('/api/push/preferences');
+        const body = JSON.parse(lastCall[1].body as string);
+        expect(body.types).not.toContain(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+        expect(setLiveActivityPreferencesMock).toHaveBeenCalledWith({ mainSessionsOnly: true });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('renders server checklist unchecked by default, syncs server selection, and tolerates deleted server IDs', async () => {

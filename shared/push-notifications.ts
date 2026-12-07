@@ -161,6 +161,7 @@ export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED = 'task_pair_paused';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT = 'task_pair_audit';
 export const PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP = 'remote_desktop';
 export const PUSH_NOTIFICATION_TYPE_SUBSESSION = 'subsession';
+export const PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION = 'live_activity_subsession';
 
 export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
@@ -170,7 +171,8 @@ export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
   | typeof PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
-  | typeof PUSH_NOTIFICATION_TYPE_SUBSESSION;
+  | typeof PUSH_NOTIFICATION_TYPE_SUBSESSION
+  | typeof PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION;
 
 export const PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -181,6 +183,7 @@ export const PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
 ] as const;
 
 export function isPushNotificationType(value: unknown): value is PushNotificationType {

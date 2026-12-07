@@ -26,8 +26,10 @@ import { createOrUpdateShare } from '../src/db/tab-sharing.js';
 import { upsertGlobalTaskSummary } from '../src/db/global-task-summaries.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import {
+  DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_PLATFORM_IOS,
 } from '../../shared/push-notifications.js';
@@ -350,10 +352,29 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
     const state = (sent[0]!.aps as Record<string, any>)['content-state'];
     const labels = (state.activeItems ?? []).map((i: { label: string }) => i.label);
     expect(labels).toContain('Shared task');
-    expect(labels).toContain('Shared Sub');
+    expect(labels).not.toContain('Shared Sub');
     expect(labels).not.toContain('Secret owner task');
     expect(labels).not.toContain('Secret Live');
     expect(labels).not.toContain('Secret Sub');
+
+    // Opting participant into live_activity_subsession exposes ONLY ACL-allowed Shared Sub, never Secret Sub
+    await db.execute(
+      `UPDATE users SET push_notification_types = $1 WHERE id = $2`,
+      [[...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION], participantId],
+    );
+    const optedInRes = await dispatchLiveActivityForUser(db, { DB: db } as any, {
+      userId: participantId,
+      transport,
+    });
+    expect(optedInRes).toEqual({ dispatched: 1 });
+    expect(sent).toHaveLength(2);
+    const optedInState = (sent[1]!.aps as Record<string, any>)['content-state'];
+    const optedInLabels = (optedInState.activeItems ?? []).map((i: { label: string }) => i.label);
+    expect(optedInLabels).toContain('Shared task');
+    expect(optedInLabels).toContain('Shared Sub');
+    expect(optedInLabels).not.toContain('Secret owner task');
+    expect(optedInLabels).not.toContain('Secret Live');
+    expect(optedInLabels).not.toContain('Secret Sub');
 
     // Legacy user with ONLY push_tokens (no live_activity_tokens) triggers zero Live Activity relay calls
     const legacyOnlyUser = `la-legacy-${tag}`;

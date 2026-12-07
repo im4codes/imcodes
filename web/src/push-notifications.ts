@@ -987,6 +987,12 @@ export async function syncPushNotificationPreferences(types: PushNotificationTyp
   return pushTypesPref.sync(types);
 }
 
+export function subscribePushNotificationPreferences(
+  listener: (types: PushNotificationType[]) => void,
+): () => void {
+  return pushTypesPref.subscribe(listener);
+}
+
 export async function syncPushEnabledServers(serverIds: string[] | null): Promise<boolean> {
   return pushServersPref.sync(serverIds === null ? null : sanitizePushEnabledServerIds(serverIds));
 }

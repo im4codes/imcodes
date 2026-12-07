@@ -10,6 +10,7 @@ import {
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -923,6 +924,7 @@ describe('Live Activity remote push & registration', () => {
       {
         user_status: 'active',
         push_enabled_server_ids: ['srv-shared', 'srv-full'],
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
         token: VALID_TOKEN_64,
         token_kind: 'update',
         bundle_id: 'com.im.codes',
@@ -1650,7 +1652,8 @@ describe('Live Activity remote push & registration', () => {
       expect(calls).toHaveLength(0);
     }
 
-    // 2. Exact same pure-sub snapshot WITH an update token STILL delivers silent content-state update (without aps.alert)
+    // 2. Exact same pure-sub snapshot WITH an update token delivers silent end (hiding deck_sub_* by default)
+    //    and delivers silent update (without aps.alert) when live_activity_subsession IS enabled
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
@@ -1665,12 +1668,12 @@ describe('Live Activity remote push & registration', () => {
     expect(silentStateUpdate).toEqual({ dispatched: 1 });
     expect(calls).toHaveLength(1);
     const silentAps = calls[0]!.body.aps as Record<string, unknown>;
-    expect(silentAps.event).toBe('update');
+    expect(silentAps.event).toBe('end');
     expect(silentAps.alert).toBeUndefined();
     expect(calls[0]!.headers['apns-priority']).toBe('5');
-    expect(silentAps['content-state']).toMatchObject({ waitingCount: 1 });
+    expect(silentAps['content-state']).toMatchObject({ runningCount: 0, waitingCount: 0, activeItems: [] });
 
-    // 3. Mixed snapshot (>4 muted sub-session questions truncating activeItems + 1 running main session), state-only + push_to_start -> starts ONLY with main session alert
+    // 3. Mixed snapshot (>4 muted sub-session questions + 1 running main session), state-only + push_to_start -> starts ONLY with main session alert & content-state
     resetLiveActivityPushForTesting();
     registerLiveActivityBridgeProvider({
       getUserServerSnapshots: () => [{
@@ -1706,7 +1709,7 @@ describe('Live Activity remote push & registration', () => {
     expect(calls).toHaveLength(2);
     const mixedAps = calls[1]!.body.aps as Record<string, unknown>;
     expect(mixedAps.event).toBe('start');
-    expect(mixedAps['content-state']).toMatchObject({ runningCount: 1, waitingCount: 5 });
+    expect(mixedAps['content-state']).toMatchObject({ runningCount: 1, waitingCount: 0, totalCount: 1 });
     expect(mixedAps.alert).toEqual({
       title: 'Main Brain',
       body: '1 running',
@@ -1714,7 +1717,7 @@ describe('Live Activity remote push & registration', () => {
 
     // 4. Auto-created non-clone pair sub running + ask.question (no permission state):
     //    - push_to_start MUST stay suppressed EVEN when user opts into 'subsession'
-    //    - existing update token MUST reflect waitingCount: 1, runningCount: 0 silently (no aps.alert)
+    //    - existing update token stays silent and hides deck_sub_* unless live_activity_subsession is ALSO enabled
     resetLiveActivityPushForTesting();
     registerLiveActivityBridgeProvider({
       getUserServerSnapshots: () => [{
@@ -1753,13 +1756,13 @@ describe('Live Activity remote push & registration', () => {
     expect(autoSilentUpdate).toEqual({ dispatched: 1 });
     expect(calls).toHaveLength(3);
     const autoUpdateAps = calls[2]!.body.aps as Record<string, unknown>;
-    expect(autoUpdateAps.event).toBe('update');
+    expect(autoUpdateAps.event).toBe('end');
     expect(autoUpdateAps.alert).toBeUndefined();
     expect(calls[2]!.headers['apns-priority']).toBe('5');
     expect(autoUpdateAps['content-state']).toMatchObject({
       runningCount: 0,
-      waitingCount: 1,
-      urgentPrompt: 'Internal pair question?',
+      waitingCount: 0,
+      activeItems: [],
     });
 
     // 5. Regular sub-session opted in via device token preference ONLY CAN push-to-start in state-only path
@@ -1936,5 +1939,120 @@ describe('Live Activity remote push & registration', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('filters deck_sub_* out of APNs Live Activity content-state by default while keeping Task Mode cards and honoring live_activity_subsession opt-in', async () => {
+    const env = {
+      DB: mockDb,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+    } as any;
+    const calls = makeFakeHttp2Client([
+      { status: 200 },
+      { status: 200 },
+    ]);
+
+    resetLiveActivityPushForTesting();
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-1' }, scope: 'full' }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      brains: [
+        {
+          serverId: 'srv-1',
+          sessionName: 'deck_proj_brain',
+          label: 'Main Brain',
+          projectName: 'Alpha',
+          agentType: 'claude-code-sdk',
+          state: 'running',
+        },
+      ],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          taskId: 'tsk_live_1',
+          title: 'Active Task Card',
+          status: 'working',
+          round: 1,
+          brainSession: 'deck_proj_brain',
+          executorLabel: 'deck_sub_exec',
+          startedAt: 1_700_000_000_000,
+        },
+      ],
+    });
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId: 'srv-1',
+        mainSessions: [{ name: 'deck_proj_brain', label: 'Main Brain', agentType: 'claude-code-sdk', state: 'running' }],
+        subSessions: [
+          { sessionName: 'deck_sub_exec', label: 'Task Exec', type: 'codex-sdk', state: 'running', parentSession: 'deck_proj_brain' },
+          { sessionName: 'deck_sub_wait', label: 'Wait Sub', type: 'agy-sdk', state: 'permission', parentSession: 'deck_proj_brain' },
+        ],
+        pendingQuestions: [
+          { serverId: 'srv-1', sessionName: 'deck_sub_wait', questions: [{ question: 'Sub waiting question?' }] },
+        ],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    // 1. Default prefs (no live_activity_subsession): hides deck_sub_* sessions/questions, keeps Main Brain + Active Task Card (with resolved executor badge)
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      push_token_notification_type_lists: [],
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    const defaultRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-la-default',
+      pushEvent: {
+        userId: 'user-la-default',
+        serverId: 'srv-1',
+        title: 'Wait Sub',
+        body: 'Sub waiting question?',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        data: { serverId: 'srv-1', session: 'deck_sub_wait' },
+      },
+    });
+    expect(defaultRes).toEqual({ dispatched: 1 });
+    const defaultState = (calls[0]!.body.aps as Record<string, unknown>)['content-state'] as Record<string, unknown>;
+    expect(defaultState.runningCount).toBe(1);
+    expect(defaultState.waitingCount).toBe(0);
+    expect(defaultState.totalCount).toBe(1);
+    expect(defaultState.urgentPrompt).toBeUndefined();
+    expect(defaultState.activeItems).toEqual([
+      expect.objectContaining({ label: 'Active Task Card', taskId: 'tsk_live_1', badge: 'cx', state: 'running' }),
+      expect.objectContaining({ label: 'Main Brain', sessionName: 'deck_proj_brain', state: 'running' }),
+    ]);
+
+    // 2. Opted into live_activity_subsession: includes deck_sub_* items/counts/prompt
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+      push_token_notification_type_lists: [],
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    const optInRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-la-optin' });
+    expect(optInRes).toEqual({ dispatched: 1 });
+    const optInState = (calls[1]!.body.aps as Record<string, unknown>)['content-state'] as Record<string, unknown>;
+    expect(optInState.runningCount).toBe(2);
+    expect(optInState.waitingCount).toBe(1);
+    expect(optInState.totalCount).toBe(3);
+    expect(optInState.urgentPrompt).toBe('Sub waiting question?');
+    expect((optInState.activeItems as Array<{ label: string }>).map((i) => i.label)).toEqual([
+      'Wait Sub',
+      'Active Task Card',
+      'Main Brain',
+      'Task Exec',
+    ]);
   });
 });

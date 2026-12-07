@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildNativeProActiveItems,
   checkCanAddCustomServer,
+  getNativeProLiveActivityPreferences,
   getNativeProLiveActivityPushTokens,
   hasNativeProPlugin,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
@@ -13,6 +14,7 @@ import {
   polishTranscriptViaNativePro,
   readSyncedCustomServersFromNativePro,
   resolveProSessionLabelTarget,
+  setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
   subscribeNativeProLiveActivityToken,
   syncCustomServersToNativePro,
@@ -95,6 +97,8 @@ describe('pro-extension thin Capacitor bridge', () => {
       })),
       polishTranscript: vi.fn(async ({ text }) => ({ text: `${text} (polished)`, polished: true })),
       updateLiveActivity: vi.fn(async () => undefined),
+      getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: false })),
+      setLiveActivityPreferences: vi.fn(async () => undefined),
       getLiveActivityPushTokens: vi.fn(async () => ({
         updateToken: '  abcd'.padEnd(66, '0'),
         pushToStartToken: '1234'.padEnd(64, 'f'),
@@ -203,21 +207,27 @@ describe('pro-extension thin Capacitor bridge', () => {
     await triggerNativeProHapticSignature('warning');
     expect(mockPlugin.triggerHapticSignature).toHaveBeenCalledWith({ kind: 'warning' });
 
+    expect(await getNativeProLiveActivityPreferences()).toEqual({ mainSessionsOnly: false });
+    await setNativeProLiveActivityPreferences(true);
+    expect(mockPlugin.setLiveActivityPreferences).toHaveBeenCalledWith({ mainSessionsOnly: true });
+
     const received: unknown[] = [];
     const dispose = subscribeNativeProEvents((evt) => received.push(evt));
-    await vi.waitFor(() => expect(handlers.size).toBe(4));
+    await vi.waitFor(() => expect(handlers.size).toBe(5));
     handlers.get('proOpenSession')?.({ serverId: 'srv-1', sessionName: 'deck_app_brain' });
     handlers.get('proOpenVoice')?.({ sessionName: 'deck_app_brain' });
     handlers.get('proEntitlementChanged')?.({ active: true });
     handlers.get('proOpenTask')?.({ taskId: 'tsk_1', serverId: 'srv-1' });
+    handlers.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
     expect(received).toEqual([
       { event: 'proOpenSession', payload: { serverId: 'srv-1', sessionName: 'deck_app_brain' } },
       { event: 'proOpenVoice', payload: { sessionName: 'deck_app_brain' } },
       { event: 'proEntitlementChanged', payload: { active: true } },
       { event: 'proOpenTask', payload: { taskId: 'tsk_1', serverId: 'srv-1' } },
+      { event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: false } },
     ]);
     dispose();
-    expect(removeSpy).toHaveBeenCalledTimes(4);
+    expect(removeSpy).toHaveBeenCalledTimes(5);
 
     // Timeout and rejection fallback for transcript polish
     vi.useFakeTimers();
@@ -272,7 +282,7 @@ describe('pro-extension thin Capacitor bridge', () => {
         { sessionName: 'deck_sub_1' }, // waiting AND running -> appears once first as waiting
         { sessionName: 'deck_orphan_q', questions: [{ header: 'Deploy Check' }] },
       ],
-    });
+    }, { includeSubSessions: true });
 
     expect(items).toEqual([
       { label: 'Codex Sub', badge: 'cx', colorHex: '#d97706', state: 'waiting', sessionName: 'deck_sub_1' },
@@ -508,7 +518,7 @@ describe('pro-extension thin Capacitor bridge', () => {
           startedAt: 1_700_000_300_000,
         },
       ],
-    });
+    }, { includeSubSessions: true });
 
     expect(mixedItems).toEqual([
       {
@@ -662,6 +672,7 @@ describe('pro-extension thin Capacitor bridge', () => {
     await Promise.resolve();
 
     expect(Array.from(listeners.keys()).sort()).toEqual([
+      'liveActivityPreferencesChanged',
       'proEntitlementChanged',
       'proOpenSession',
       'proOpenTask',
@@ -677,7 +688,7 @@ describe('pro-extension thin Capacitor bridge', () => {
 
     unsubscribe();
     await Promise.resolve();
-    expect(removed).toHaveLength(4);
+    expect(removed).toHaveLength(5);
 
     const ctx = {
       servers: [{ id: 'srv-1', name: 'Mac Studio' }],
@@ -746,5 +757,74 @@ describe('pro-extension thin Capacitor bridge', () => {
     // Unresolved native getter times out cleanly fail-open
     getTokensMock.mockImplementationOnce(() => new Promise(() => {}));
     expect(await getNativeProLiveActivityPushTokens(15)).toBeNull();
+  });
+
+  it('hides deck_sub_* sessions and sub-session questions by default while preserving Task Mode cards and executor badges', async () => {
+    const items = buildNativeProActiveItems({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { name: 'deck_m1', label: 'Main Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [
+        { sessionName: 'deck_sub_exec', label: 'Exec Worker', type: 'codex-sdk', state: 'running' },
+        { sessionName: 'deck_sub_perm', label: 'Perm Worker', type: 'agy-sdk', state: 'permission' },
+      ],
+      runningMain: [
+        { name: 'deck_m1', label: 'Main Brain', project: 'Alpha', agentType: 'claude-code-sdk' },
+      ],
+      runningSubs: [
+        { sessionName: 'deck_sub_exec', label: 'Exec Worker', type: 'codex-sdk', state: 'running' },
+      ],
+      pendingQuestions: [
+        { sessionName: 'deck_sub_exec', questions: [{ question: 'Sub question?' }] },
+      ],
+      activeTasks: [
+        {
+          serverId: 'srv-1',
+          taskId: 'tsk_pair_1',
+          title: 'Active Task Pair',
+          status: 'working',
+          round: 1,
+          executorLabel: 'deck_sub_exec',
+        },
+      ],
+    });
+
+    expect(items).toEqual([
+      {
+        label: 'Active Task Pair',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'running',
+        stage: 'working',
+        round: 1,
+        taskId: 'tsk_pair_1',
+        serverId: 'srv-1',
+      },
+      {
+        label: 'Main Brain',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        serverId: 'srv-1',
+        sessionName: 'deck_m1',
+      },
+    ]);
+
+    // Safe fallback when native Pro plugin is absent or throws
+    vi.unstubAllGlobals();
+    expect(await getNativeProLiveActivityPreferences()).toEqual({ mainSessionsOnly: true });
+    await expect(setNativeProLiveActivityPreferences(false)).resolves.toBeUndefined();
+
+    const failingPlugin = {
+      getLiveActivityPreferences: vi.fn(async () => { throw new Error('boom'); }),
+      setLiveActivityPreferences: vi.fn(async () => { throw new Error('boom'); }),
+    };
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: failingPlugin },
+    });
+    expect(await getNativeProLiveActivityPreferences()).toEqual({ mainSessionsOnly: true });
+    await expect(setNativeProLiveActivityPreferences(false)).resolves.toBeUndefined();
   });
 });

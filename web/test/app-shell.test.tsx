@@ -300,10 +300,14 @@ vi.mock('../src/push-notifications.js', () => ({
   resetPushBadge: vi.fn(async () => undefined),
   stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
   clearNativePushReplyAuth: vi.fn(async () => undefined),
+  getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
+  subscribePushNotificationPreferences: vi.fn(() => () => {}),
   subscribePushEnabledServers: vi.fn(() => () => {}),
+  syncPushNotificationPreferences: vi.fn(async () => true),
   commitPushEnabledServers: vi.fn(async () => true),
+  hasUnsyncedPushNotificationEdits: vi.fn(() => false),
   hasUnsyncedPushEnabledServerEdits: vi.fn(() => false),
 }));
 
@@ -20691,6 +20695,136 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     globalTaskModeStore.clearSessionState();
     nativeState.value = false;
     vi.unstubAllGlobals();
+  }, 20000);
+
+  it('hides deck_sub_* sessions in foreground Live Activity updates by default and syncs liveActivityPreferencesChanged without echo loops', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    const setLiveActivityPreferencesMock = vi.fn(async () => undefined);
+    const getLiveActivityPreferencesMock = vi.fn(async () => ({ mainSessionsOnly: true }));
+    const nativeListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (evt: string, cb: (payload: Record<string, unknown>) => void) => {
+            nativeListeners.set(evt, cb);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+          getLiveActivityPreferences: getLiveActivityPreferencesMock,
+          setLiveActivityPreferences: setLiveActivityPreferencesMock,
+        },
+      },
+    });
+
+    const subEntry = {
+      id: 'sub-1',
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_worker',
+      parentSession: 'deck_srv1_a',
+      type: 'codex-sdk',
+      runtimeType: 'transport',
+      label: 'Sub Worker',
+      state: 'running',
+      closedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    useSubSessionsState.subSessions = [subEntry];
+    useSubSessionsState.visibleSubSessions = [subEntry];
+    useSubSessionsState.loadedServerId = 'srv-1';
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'running' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const pushMod = await import('../src/push-notifications.js');
+    vi.mocked(pushMod.syncPushNotificationPreferences).mockClear();
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(nativeListeners.has('liveActivityPreferencesChanged')).toBe(true));
+
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      ws1.connected = true;
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+          ],
+        });
+        ws1.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-sub-live-ask',
+            ts: Date.now(),
+            sessionId: 'deck_sub_worker',
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_sub_1', waitMs: 60_000, questions: [{ question: 'Hidden sub question?' }] },
+          },
+        });
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall).toBeTruthy();
+        expect(lastCall?.runningCount).toBe(1);
+        expect(lastCall?.totalCount).toBe(1);
+        expect(lastCall?.waitingCount).toBe(0);
+        expect(lastCall?.urgentPrompt).toBeUndefined();
+        expect(lastCall?.activeItems).toEqual([
+          { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
+        ]);
+      });
+
+      // Initial sync sets native preference to true once; emitting liveActivityPreferencesChanged(false) syncs Web prefs WITHOUT bouncing back
+      setLiveActivityPreferencesMock.mockClear();
+      await act(async () => {
+        nativeListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
+      });
+
+      expect(pushMod.syncPushNotificationPreferences).toHaveBeenCalledWith(
+        expect.arrayContaining(['live_activity_subsession']),
+      );
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.runningCount).toBe(2);
+        expect(lastCall?.totalCount).toBe(2);
+        expect(lastCall?.waitingCount).toBe(1);
+        expect(lastCall?.urgentPrompt).toBe('Hidden sub question?');
+      });
+      expect(setLiveActivityPreferencesMock).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
   }, 20000);
 
   it('shows pinch onboarding hint while tasks are running on touch devices, toggles Task Mode on two-finger pinch, and hides hint permanently after use', async () => {

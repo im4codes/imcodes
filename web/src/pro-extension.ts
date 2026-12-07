@@ -53,14 +53,16 @@ export type NativeProEventName =
   | 'proOpenVoice'
   | 'proOpenSession'
   | 'proOpenTask'
-  | 'liveActivityToken';
+  | 'liveActivityToken'
+  | 'liveActivityPreferencesChanged';
 
 export type NativeProEventPayload =
   | { event: 'proEntitlementChanged'; payload?: { active?: boolean } }
   | { event: 'proOpenVoice'; payload?: { serverId?: string; sessionName?: string } }
   | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string; label?: string } }
   | { event: 'proOpenTask'; payload?: { taskId?: string; serverId?: string; sessionName?: string } }
-  | { event: 'liveActivityToken'; payload?: NativeProLiveActivityTokenPayload };
+  | { event: 'liveActivityToken'; payload?: NativeProLiveActivityTokenPayload }
+  | { event: 'liveActivityPreferencesChanged'; payload?: { mainSessionsOnly?: boolean } };
 
 export const buildNativeProActiveItems = buildLiveActivityActiveItems;
 
@@ -85,6 +87,8 @@ export interface NativeProPluginContract {
     hotwords?: string[];
   }) => Promise<{ text?: string; polished?: boolean }>;
   updateLiveActivity?: (args: NativeProLiveActivitySnapshot) => Promise<void>;
+  getLiveActivityPreferences?: () => Promise<{ mainSessionsOnly?: boolean }>;
+  setLiveActivityPreferences?: (args: { mainSessionsOnly: boolean }) => Promise<void>;
   getLiveActivityPushTokens?: () => Promise<NativeProLiveActivityTokenPayload>;
   triggerHapticSignature?: (args: { kind: NativeProHapticKind }) => Promise<void>;
   addListener?: (
@@ -373,6 +377,29 @@ export async function triggerNativeProHapticSignature(kind: NativeProHapticKind)
   }
 }
 
+export async function getNativeProLiveActivityPreferences(): Promise<{ mainSessionsOnly: boolean }> {
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.getLiveActivityPreferences !== 'function') {
+    return { mainSessionsOnly: true };
+  }
+  try {
+    const res = await plugin.getLiveActivityPreferences();
+    return { mainSessionsOnly: res?.mainSessionsOnly !== false };
+  } catch {
+    return { mainSessionsOnly: true };
+  }
+}
+
+export async function setNativeProLiveActivityPreferences(mainSessionsOnly: boolean): Promise<void> {
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.setLiveActivityPreferences !== 'function') return;
+  try {
+    await plugin.setLiveActivityPreferences({ mainSessionsOnly });
+  } catch {
+    // Optional extension bridge must fail open.
+  }
+}
+
 export function subscribeNativeProEvents(
   handler: (event: NativeProEventPayload) => void,
 ): () => void {
@@ -407,6 +434,7 @@ export function subscribeNativeProEvents(
   register('proOpenVoice');
   register('proOpenSession');
   register('proOpenTask');
+  register('liveActivityPreferencesChanged');
 
   return () => {
     disposed = true;
