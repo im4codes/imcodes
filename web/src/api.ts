@@ -4950,8 +4950,11 @@ export async function listMintableDesks(): Promise<TeamSummary[]> {
   return teams.filter((team) => team.role === 'owner' || team.role === 'admin');
 }
 
-export async function listTeams(): Promise<TeamSummary[]> {
-  const response = await apiFetch<{ teams: TeamSummary[] }>('/api/team', { method: 'GET' });
+export async function listTeams(options?: { accountUserId?: string | null }): Promise<TeamSummary[]> {
+  const response = await apiFetch<{ teams: TeamSummary[] }>('/api/team', {
+    method: 'GET',
+    ...(options?.accountUserId !== undefined ? { accountUserId: options.accountUserId } : {}),
+  });
   return response.teams;
 }
 

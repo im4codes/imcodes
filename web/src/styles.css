@@ -6774,6 +6774,8 @@ html.native-ios-mac .chat-dl-btn {
   background: rgba(8, 145, 178, 0.16);
 }
 .controlled-nodes-group-option.is-busy { opacity: 0.65; cursor: progress; }
+.controlled-nodes-group-option.is-readonly { opacity: 0.65; cursor: not-allowed; }
+.controlled-nodes-group-option.is-readonly input[type="checkbox"] { cursor: not-allowed; }
 .controlled-nodes-group-option input[type="checkbox"] {
   flex: 0 0 auto;
   width: 16px;

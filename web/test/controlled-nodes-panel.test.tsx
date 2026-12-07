@@ -207,7 +207,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
     beginControlledNodeDesktopDownload: () => beginControlledNodeDesktopDownload(),
     listMintableDesks: () => listMintableDesks(),
     createTeam: (...a: unknown[]) => createTeam(...a),
-    listTeams: () => listTeams(),
+    listTeams: (...a: unknown[]) => listTeams(...a),
     getTeam: (...a: unknown[]) => getTeam(...a),
     addTeamMember: (...a: unknown[]) => addTeamMember(...a),
     setMachineGroupMembership: (...a: unknown[]) => setMachineGroupMembership(...a),
@@ -4102,6 +4102,11 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         accessRole: 'participant',
         canRename: true,
       }),
+      machine({
+        serverId: 'srv-ungrouped',
+        displayName: 'Ungrouped Box',
+        accessRole: 'owner',
+      }),
     ];
 
     const { container } = render(<ControlledNodesPanel />);
@@ -4160,18 +4165,134 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(container.querySelector('[data-testid="controlled-node-group-dialog-srv-grp-1"]')).toBeNull();
 
-    // Empty teams case shows empty hint and button navigating to Groups tab
+    // Empty teams case on an ungrouped machine shows empty hint and navigates to Groups tab
     listTeams.mockResolvedValueOnce([]);
-    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[0]!);
-    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-grp-1"]')!);
+    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[2]!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-ungrouped"]')!);
     const openTabBtn = await waitFor(() => {
-      const btn = container.querySelector('[data-testid="controlled-node-group-open-tab-srv-grp-1"]');
+      const btn = container.querySelector('[data-testid="controlled-node-group-open-tab-srv-ungrouped"]');
       if (!btn) throw new Error('open groups tab button not found');
       return btn;
     });
     expect(container.textContent).toContain('controlled_nodes.no_groups_yet');
     fireEvent.click(openTabBtn);
     await waitFor(() => expect(container.querySelector('[data-testid="controlled-nodes-tab-teams"]')?.getAttribute('aria-selected')).toBe('true'));
+  });
+
+  it('scopes listTeams/group membership for companion machines, allows leaving bound-only groups omitted by listTeams, and preserves in-flight lock/error across close/reopen', async () => {
+    listTeams.mockImplementation(async (opts?: { accountUserId?: string | null }) => {
+      if (opts?.accountUserId === 'acc-2') {
+        return [{ id: 'team-comp', name: 'Companion Group', role: 'owner' }];
+      }
+      return [{ id: 'team-a', name: 'Alpha Group', role: 'owner' }];
+    });
+    machines = [
+      machine({
+        serverId: 'srv-bound-only',
+        nodeId: '1000000001',
+        displayName: 'Bound Lost Group Box',
+        accessRole: 'owner',
+        teamIds: ['team-lost'],
+        teamNames: ['Lost Group'],
+      }),
+    ];
+    const companionList = [
+      machine({
+        serverId: 'srv-comp',
+        nodeId: '1000000002',
+        displayName: 'Companion Box',
+        accessRole: 'owner',
+        accountUserId: 'acc-2',
+        accountBadge: 'acc-2@example.com',
+      }),
+    ];
+
+    const { container } = render(
+      <ControlledNodesPanel companionMachines={companionList} primaryAccountBadge="primary@example.com" />,
+    );
+    await waitFor(() => expect(container.textContent).toContain('Bound Lost Group Box'));
+
+    // 1. Bound-only group omitted by listTeams() stays visible, allows unchecking (leaving), and blocks re-adding
+    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[0]!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-bound-only"]')!);
+    const boundDialog = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-bound-only"]');
+      if (!el) throw new Error('bound dialog not open');
+      return el;
+    });
+    await waitFor(() => expect(boundDialog.textContent).toContain('Alpha Group'));
+    expect(boundDialog.textContent).toContain('Lost Group');
+    expect(boundDialog.textContent).not.toContain('team_role_null');
+
+    const cbLost = boundDialog.querySelector('[data-testid="controlled-node-group-checkbox-srv-bound-only-team-lost"]') as HTMLInputElement;
+    expect(cbLost.checked).toBe(true);
+    expect(cbLost.disabled).toBe(false);
+    fireEvent.click(cbLost);
+    await waitFor(() => expect(setMachineGroupMembership).toHaveBeenCalledWith('srv-bound-only', 'team-lost', false, { accountUserId: null }));
+    await waitFor(() => expect(cbLost.checked).toBe(false));
+    expect(cbLost.disabled).toBe(true);
+
+    // 2. Closing and reopening mid-flight keeps the lock on team-a, rejects duplicate submit, and preserves post-close errors
+    let resolveAlpha!: () => void;
+    setMachineGroupMembership.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveAlpha = resolve; }),
+    );
+    const cbAlpha = boundDialog.querySelector('[data-testid="controlled-node-group-checkbox-srv-bound-only-team-a"]') as HTMLInputElement;
+    fireEvent.click(cbAlpha);
+    await waitFor(() => expect(cbAlpha.disabled).toBe(true));
+
+    // Close dialog via Close button while request is still pending
+    fireEvent.click(boundDialog.querySelector('.controlled-nodes-group-dialog-close')!);
+    expect(container.querySelector('[data-testid="controlled-node-group-dialog-srv-bound-only"]')).toBeNull();
+
+    // Reopen dialog before save resolves: team-a must still be disabled and not submit a second call
+    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[0]!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-bound-only"]')!);
+    const reopenedDialog = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-bound-only"]');
+      if (!el) throw new Error('reopened dialog not open');
+      return el;
+    });
+    const reopenedCbAlpha = reopenedDialog.querySelector('[data-testid="controlled-node-group-checkbox-srv-bound-only-team-a"]') as HTMLInputElement;
+    await waitFor(() => expect(reopenedCbAlpha.disabled).toBe(true));
+    fireEvent.click(reopenedCbAlpha);
+    expect(setMachineGroupMembership).toHaveBeenCalledTimes(2); // only team-lost + first team-a
+
+    resolveAlpha();
+    await waitFor(() => expect(reopenedCbAlpha.disabled).toBe(false));
+    expect(reopenedCbAlpha.checked).toBe(true);
+
+    // Delayed rejection after close must surface when reopened
+    let rejectAlpha!: (err: unknown) => void;
+    setMachineGroupMembership.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => { rejectAlpha = reject; }),
+    );
+    fireEvent.click(reopenedCbAlpha);
+    fireEvent.click(reopenedDialog.querySelector('.controlled-nodes-group-dialog-close')!);
+    rejectAlpha(new ApiError(403, JSON.stringify({ error: 'group_manage_denied' })));
+    await new Promise((r) => setTimeout(r, 0));
+
+    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[0]!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-bound-only"]')!);
+    await waitFor(() => {
+      const alert = container.querySelector('[data-testid="controlled-node-group-dialog-srv-bound-only"] [role="alert"]');
+      expect(alert?.textContent).toBe('controlled_nodes.team_error_group_manage_denied');
+    });
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // 3. Companion machine forwards { accountUserId: 'acc-2' } to both listTeams and setMachineGroupMembership
+    fireEvent.click(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')[1]!);
+    fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-comp"]')!);
+    const compDialog = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-comp"]');
+      if (!el) throw new Error('companion dialog not open');
+      return el;
+    });
+    await waitFor(() => expect(listTeams).toHaveBeenCalledWith({ accountUserId: 'acc-2' }));
+    await waitFor(() => expect(compDialog.textContent).toContain('Companion Group'));
+    const cbComp = compDialog.querySelector('[data-testid="controlled-node-group-checkbox-srv-comp-team-comp"]') as HTMLInputElement;
+    fireEvent.click(cbComp);
+    await waitFor(() => expect(setMachineGroupMembership).toHaveBeenCalledWith('srv-comp', 'team-comp', true, { accountUserId: 'acc-2' }));
   });
 
   it('defines new inline rename, remark, and group-picker translation keys across all 7 locales', () => {

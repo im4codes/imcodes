@@ -235,10 +235,24 @@ export interface ControlledNodesPanelProps {
 
 const CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH = 640;
 
+function machineGroupOpKey(serverId: string, teamId: string): string {
+  return `${serverId}\u0000${teamId}`;
+}
+
+interface MachineGroupPickerEntry {
+  id: string;
+  name: string;
+  role: TeamSummary['role'] | null;
+  canManage: boolean;
+}
+
 interface MachineGroupPickerDialogProps {
   machine: MachineListItem;
   scopeArgs: [MachineAccountScopeOptions] | [];
-  onRefreshMachines: () => Promise<void>;
+  busyByTeamId: Record<string, boolean>;
+  optimisticByTeamId: Record<string, boolean>;
+  toggleError: string | null;
+  onToggleGroup: (teamId: string, nextChecked: boolean) => Promise<void>;
   onOpenGroupsTab: () => void;
   onClose: () => void;
 }
@@ -246,17 +260,22 @@ interface MachineGroupPickerDialogProps {
 function MachineGroupPickerDialog({
   machine,
   scopeArgs,
-  onRefreshMachines,
+  busyByTeamId,
+  optimisticByTeamId,
+  toggleError,
+  onToggleGroup,
   onOpenGroupsTab,
   onClose,
 }: MachineGroupPickerDialogProps) {
   const { t } = useTranslation();
   const [teams, setTeams] = useState<TeamSummary[]>([]);
   const [loadingTeams, setLoadingTeams] = useState(true);
-  const [groupError, setGroupError] = useState<string | null>(null);
-  const [busyTeamIds, setBusyTeamIds] = useState<Record<string, boolean>>({});
-  const [optimisticByTeamId, setOptimisticByTeamId] = useState<Record<string, boolean>>({});
-  const pendingTeamIdsRef = useRef<Set<string>>(new Set());
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const scopeAccountUserId = scopeArgs[0]?.accountUserId;
+  const effectiveScopeArgs = useMemo<[MachineAccountScopeOptions] | []>(
+    () => (scopeAccountUserId !== undefined ? [{ accountUserId: scopeAccountUserId }] : []),
+    [scopeAccountUserId],
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -269,46 +288,43 @@ function MachineGroupPickerDialog({
   useEffect(() => {
     let active = true;
     setLoadingTeams(true);
-    setGroupError(null);
-    setOptimisticByTeamId({});
-    setBusyTeamIds({});
-    pendingTeamIdsRef.current.clear();
-    void listTeams().then((rows) => {
+    setLoadError(null);
+    void listTeams(...effectiveScopeArgs).then((rows) => {
       if (!active) return;
       setTeams(rows);
       setLoadingTeams(false);
     }).catch((cause) => {
       if (!active) return;
-      setGroupError(formatTeamApiError(cause, t));
+      setLoadError(formatTeamApiError(cause, t));
       setLoadingTeams(false);
     });
     return () => { active = false; };
-  }, [machine.serverId, t]);
+  }, [machine.serverId, effectiveScopeArgs, t]);
 
-  const visibleTeams = teams.filter(
-    (team) => team.role === 'owner' || team.role === 'admin' || machineIsInGroup(machine, team.id),
-  );
-
-  const toggleGroup = async (team: TeamSummary, nextChecked: boolean) => {
-    if (pendingTeamIdsRef.current.has(team.id)) return;
-    pendingTeamIdsRef.current.add(team.id);
-    setGroupError(null);
-    setBusyTeamIds((prev) => ({ ...prev, [team.id]: true }));
-    try {
-      await setMachineGroupMembership(machine.serverId, team.id, nextChecked, ...scopeArgs);
-      setOptimisticByTeamId((prev) => ({ ...prev, [team.id]: nextChecked }));
-      await onRefreshMachines();
-    } catch (cause) {
-      setGroupError(formatTeamApiError(cause, t));
-    } finally {
-      pendingTeamIdsRef.current.delete(team.id);
-      setBusyTeamIds((prev) => {
-        const next = { ...prev };
-        delete next[team.id];
-        return next;
-      });
+  const visibleEntries = useMemo<MachineGroupPickerEntry[]>(() => {
+    const entries: MachineGroupPickerEntry[] = [];
+    const seenIds = new Set<string>();
+    for (const team of teams) {
+      const canManage = team.role === 'owner' || team.role === 'admin';
+      if (!canManage && !machineIsInGroup(machine, team.id) && optimisticByTeamId[team.id] === undefined) {
+        continue;
+      }
+      seenIds.add(team.id);
+      entries.push({ id: team.id, name: team.name, role: team.role, canManage });
     }
-  };
+    const boundIds = machine.teamIds ?? [];
+    const boundNames = machine.teamNames ?? [];
+    boundIds.forEach((teamId, index) => {
+      if (!teamId || seenIds.has(teamId)) return;
+      seenIds.add(teamId);
+      const rawName = boundNames[index];
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : teamId;
+      entries.push({ id: teamId, name, role: null, canManage: false });
+    });
+    return entries;
+  }, [teams, machine, optimisticByTeamId]);
+
+  const activeError = toggleError ?? loadError;
 
   return (
     <div
@@ -336,7 +352,7 @@ function MachineGroupPickerDialog({
 
         {loadingTeams ? (
           <p class="controlled-nodes-muted">{t('common.loading')}</p>
-        ) : visibleTeams.length === 0 && !groupError ? (
+        ) : visibleEntries.length === 0 && !activeError ? (
           <div class="controlled-nodes-group-empty">
             <p class="controlled-nodes-muted">{t('controlled_nodes.no_groups_yet')}</p>
             <button
@@ -353,35 +369,38 @@ function MachineGroupPickerDialog({
           </div>
         ) : (
           <div class="controlled-nodes-group-list">
-            {visibleTeams.map((team) => {
-              const checked = optimisticByTeamId[team.id] ?? machineIsInGroup(machine, team.id);
-              const busy = Boolean(busyTeamIds[team.id]);
+            {visibleEntries.map((entry) => {
+              const checked = optimisticByTeamId[entry.id] ?? machineIsInGroup(machine, entry.id);
+              const busy = Boolean(busyByTeamId[entry.id]);
+              const canToggle = !busy && (entry.canManage || checked);
               return (
                 <label
-                  key={team.id}
-                  class={`controlled-nodes-group-option${checked ? ' is-checked' : ''}${busy ? ' is-busy' : ''}`}
+                  key={entry.id}
+                  class={`controlled-nodes-group-option${checked ? ' is-checked' : ''}${busy ? ' is-busy' : ''}${!canToggle && !busy ? ' is-readonly' : ''}`}
                 >
                   <input
                     type="checkbox"
                     checked={checked}
-                    disabled={busy}
-                    data-testid={`controlled-node-group-checkbox-${machine.serverId}-${team.id}`}
+                    disabled={!canToggle}
+                    data-testid={`controlled-node-group-checkbox-${machine.serverId}-${entry.id}`}
                     onChange={(e) => {
-                      void toggleGroup(team, (e.target as HTMLInputElement).checked);
+                      void onToggleGroup(entry.id, (e.target as HTMLInputElement).checked);
                     }}
                   />
-                  <span class="controlled-nodes-group-option-name">{team.name}</span>
-                  <span class="controlled-nodes-group-option-role">
-                    {t(`controlled_nodes.team_role_${team.role}`)}
-                  </span>
+                  <span class="controlled-nodes-group-option-name">{entry.name}</span>
+                  {entry.role && (
+                    <span class="controlled-nodes-group-option-role">
+                      {t(`controlled_nodes.team_role_${entry.role}`)}
+                    </span>
+                  )}
                 </label>
               );
             })}
           </div>
         )}
 
-        {groupError && (
-          <p class="controlled-nodes-error" role="alert">{groupError}</p>
+        {activeError && (
+          <p class="controlled-nodes-error" role="alert">{activeError}</p>
         )}
 
         <div class="controlled-nodes-group-dialog-foot">
@@ -536,6 +555,10 @@ export function ControlledNodesPanel({
   const [sharingMachine, setSharingMachine] = useState<MachineListItem | null>(null);
   const [sharingMachineSection, setSharingMachineSection] = useState<'account' | 'remote-desktop'>('account');
   const [groupPickerServerId, setGroupPickerServerId] = useState<string | null>(null);
+  const pendingMachineGroupOpsRef = useRef<Set<string>>(new Set());
+  const [busyMachineGroupKeys, setBusyMachineGroupKeys] = useState<Record<string, boolean>>({});
+  const [optimisticMachineGroupByKey, setOptimisticMachineGroupByKey] = useState<Record<string, boolean>>({});
+  const [groupErrorByServerId, setGroupErrorByServerId] = useState<Record<string, string | null>>({});
   const [manualInstallDialogMachine, setManualInstallDialogMachine] = useState<MachineListItem | null>(null);
   const [mobileActions, setMobileActions] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH,
@@ -2702,15 +2725,73 @@ export function ControlledNodesPanel({
       {groupPickerServerId && (() => {
         const groupPickerMachine = machines.find((item) => item.serverId === groupPickerServerId);
         if (!groupPickerMachine) return null;
+        const serverPrefix = `${groupPickerMachine.serverId}\u0000`;
+        const busyByTeamId: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(busyMachineGroupKeys)) {
+          if (v && k.startsWith(serverPrefix)) busyByTeamId[k.slice(serverPrefix.length)] = true;
+        }
+        const optimisticByTeamId: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(optimisticMachineGroupByKey)) {
+          if (k.startsWith(serverPrefix)) optimisticByTeamId[k.slice(serverPrefix.length)] = v;
+        }
         return (
           <MachineGroupPickerDialog
             machine={groupPickerMachine}
             scopeArgs={machineScopeArgs(groupPickerMachine.serverId)}
-            onRefreshMachines={async () => {
-              await refreshPresence();
+            busyByTeamId={busyByTeamId}
+            optimisticByTeamId={optimisticByTeamId}
+            toggleError={groupErrorByServerId[groupPickerMachine.serverId] ?? null}
+            onToggleGroup={async (teamId, nextChecked) => {
+              const opKey = machineGroupOpKey(groupPickerMachine.serverId, teamId);
+              if (pendingMachineGroupOpsRef.current.has(opKey)) return;
+              pendingMachineGroupOpsRef.current.add(opKey);
+              setGroupErrorByServerId((prev) => {
+                if (!prev[groupPickerMachine.serverId]) return prev;
+                const next = { ...prev };
+                delete next[groupPickerMachine.serverId];
+                return next;
+              });
+              setBusyMachineGroupKeys((prev) => ({ ...prev, [opKey]: true }));
+              try {
+                await setMachineGroupMembership(
+                  groupPickerMachine.serverId,
+                  teamId,
+                  nextChecked,
+                  ...machineScopeArgs(groupPickerMachine.serverId),
+                );
+                setOptimisticMachineGroupByKey((prev) => ({ ...prev, [opKey]: nextChecked }));
+                await refreshPresence();
+              } catch (cause) {
+                setGroupErrorByServerId((prev) => ({
+                  ...prev,
+                  [groupPickerMachine.serverId]: formatTeamApiError(cause, t),
+                }));
+              } finally {
+                pendingMachineGroupOpsRef.current.delete(opKey);
+                setBusyMachineGroupKeys((prev) => {
+                  if (!prev[opKey]) return prev;
+                  const next = { ...prev };
+                  delete next[opKey];
+                  return next;
+                });
+              }
             }}
             onOpenGroupsTab={() => setTab('teams')}
-            onClose={() => setGroupPickerServerId(null)}
+            onClose={() => {
+              const closingServerId = groupPickerMachine.serverId;
+              setGroupPickerServerId(null);
+              const hasPendingForServer = Array.from(pendingMachineGroupOpsRef.current).some((k) =>
+                k.startsWith(serverPrefix),
+              );
+              if (!hasPendingForServer) {
+                setGroupErrorByServerId((prev) => {
+                  if (!(closingServerId in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[closingServerId];
+                  return next;
+                });
+              }
+            }}
           />
         );
       })()}
