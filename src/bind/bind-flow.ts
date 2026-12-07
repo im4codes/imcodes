@@ -4,7 +4,6 @@ import { dirname, join } from 'path';
 import { homedir, hostname } from 'os';
 import { execSync } from 'child_process';
 import logger from '../util/logger.js';
-import { BACKEND } from '../agent/tmux.js';
 import { restartWindowsDaemon } from '../util/windows-daemon.js';
 import { resolveDaemonLaunchTarget, renderSystemdExecStart } from '../util/launch-target.js';
 import { planMacosPlistProgramArguments, renderMacosLaunchAgentPlist, resolveMacosDaemonLaunchFacts } from '../util/macos-launch-agent.js';
@@ -226,6 +225,7 @@ async function installWindowsStartup(): Promise<void> {
 /** Ensure terminal backend + system service are installed. Shared by bind and re-bind. */
 async function ensureServiceInstalled(): Promise<void> {
   if (process.platform === 'win32') {
+    const { BACKEND } = await import('../agent/tmux.js');
     if ((BACKEND as string) !== 'conpty') {
       await ensureWezTerm();
     }

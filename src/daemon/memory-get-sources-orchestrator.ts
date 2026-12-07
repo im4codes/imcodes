@@ -133,6 +133,7 @@ function normalizeNullableMetaId(value: unknown): string | null {
 type CloudOwnerLookupResult =
   | { status: 'ok'; meta: CloudProjectionOwnerMeta }
   | { status: 'not_found' }
+  | { status: 'scope_forbidden' }
   | { status: 'unavailable' };
 
 type AuthorizedGetFn = (url: string, signal: AbortSignal) => Promise<
@@ -154,10 +155,11 @@ async function resolveOwnerFromCloud(
   const fetched = await fetchGet(url, signal);
   if (!fetched.ok) {
     logger.debug({ projectionId, reason: fetched.reason }, 'projection-owner resolver request failed');
-    return { status: 'unavailable' };
+    return fetched.reason === 'scope_forbidden' ? { status: 'scope_forbidden' } : { status: 'unavailable' };
   }
   const { response } = fetched;
   try {
+    if (response.status === 403) return { status: 'scope_forbidden' };
     if (response.status === 404) return { status: 'not_found' };
     if (!response.ok) {
       logger.debug({ projectionId, status: response.status }, 'projection-owner resolver returned non-OK');
@@ -478,6 +480,9 @@ export async function getMemorySourcesOrchestrated(
       const lookup = await resolveOwnerFromCloud(trimmed, projectId, credentials, fetchAuthorizedGet(credentials), step.signal);
       if (isAclInvalidated()) {
         return { ok: false, result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed } };
+      }
+      if (lookup.status === 'scope_forbidden') {
+        return { ok: false, result: { status: 'error', reason: 'scope_forbidden', projectionId: trimmed } };
       }
       return { ok: true, lookup };
     } finally {

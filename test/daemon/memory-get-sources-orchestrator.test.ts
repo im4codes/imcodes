@@ -489,4 +489,28 @@ describe('get_memory_sources orchestrator', () => {
     expect(calls).toBe(2);
     expect(res).toMatchObject({ status: 'ok', sourceEventCount: 1 });
   });
+
+  it('preserves scope_forbidden on projection-owner 403 without falling back to local SQLite, while keeping 500 local fallback', async () => {
+    const localForbidden = vi.fn(localResolvesTo({ sourceEventCount: 1 }));
+    const fetch403 = vi.fn(async () => new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }));
+    const res403 = await getMemorySourcesOrchestrated('proj-403-owner', caller, {
+      cache: createProjectionOwnerCache(),
+      fetchImpl: fetch403 as unknown as typeof fetch,
+      loadCredentials: async () => fakeCredentials(),
+      localGetSources: localForbidden,
+    });
+    expect(res403).toEqual({ status: 'error', reason: 'scope_forbidden', projectionId: 'proj-403-owner' });
+    expect(localForbidden).not.toHaveBeenCalled();
+
+    const local500 = vi.fn(localResolvesTo({ sourceEventCount: 0, sources: [] }));
+    const fetch500 = vi.fn(async () => new Response('upstream error', { status: 500 }));
+    const res500 = await getMemorySourcesOrchestrated('proj-500-owner', caller, {
+      cache: createProjectionOwnerCache(),
+      fetchImpl: fetch500 as unknown as typeof fetch,
+      loadCredentials: async () => fakeCredentials(),
+      localGetSources: local500,
+    });
+    expect(local500).toHaveBeenCalledOnce();
+    expect(res500.status).toBe('ok');
+  });
 });

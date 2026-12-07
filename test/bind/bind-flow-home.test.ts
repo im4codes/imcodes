@@ -56,4 +56,28 @@ describe('bind credential state home isolation', () => {
     await expect(clearStaleWelcomeSentinel(sentinelPath, 'srv-new')).resolves.toBe(false);
     expect(existsSync(sentinelPath)).toBe(true);
   });
+
+  it('does not eagerly load tmux runtime on import when node:child_process lacks execFileSync on linux', async () => {
+    const origPlatform = process.platform;
+    const origMux = process.env.IMCODES_MUX;
+    delete process.env.IMCODES_MUX;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    vi.doMock('node:child_process', () => ({
+      execFile: vi.fn(),
+      execSync: vi.fn(),
+      spawn: vi.fn(),
+    }));
+    vi.resetModules();
+    try {
+      const mod = await import('../../src/bind/bind-flow.js');
+      expect(typeof mod.bindFlow).toBe('function');
+      expect(typeof mod.loadCredentials).toBe('function');
+      expect(typeof mod.clearStaleWelcomeSentinel).toBe('function');
+    } finally {
+      vi.doUnmock('node:child_process');
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      if (origMux === undefined) delete process.env.IMCODES_MUX;
+      else process.env.IMCODES_MUX = origMux;
+    }
+  });
 });

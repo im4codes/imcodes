@@ -281,6 +281,30 @@ describe('ServerSwitchWatermark', () => {
     expect(tail).toContain('@media (prefers-reduced-motion: reduce)');
     expect(tail).toMatch(/@media \(max-width: 480px\)[\s\S]*\.server-switch-watermark-server-name\s*\{[\s\S]*font-size:\s*clamp\(30px,\s*8\.5vw,\s*48px\);[\s\S]*\.server-switch-watermark-session-name\s*\{[\s\S]*font-size:\s*clamp\(18px,\s*5vw,\s*28px\);/);
     expect(css).toContain(':is(html.native-ios-mac, html.native-mac-desktop) .server-switch-watermark-card');
-    expect(tail).toMatch(/@media \(prefers-color-scheme: light\)\s*\{\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.server-switch-watermark-card\s*\{\s*background:\s*rgba\(255,\s*255,\s*255,\s*0\.94\);/);
+    const lightMediaBlocks: string[] = [];
+    let searchPos = 0;
+    while (searchPos < tail.length) {
+      const lightMediaStart = tail.indexOf('@media (prefers-color-scheme: light)', searchPos);
+      if (lightMediaStart === -1) break;
+      const openBrace = tail.indexOf('{', lightMediaStart);
+      if (openBrace === -1) break;
+      let depth = 0;
+      let lightMediaEnd = -1;
+      for (let i = openBrace; i < tail.length; i += 1) {
+        if (tail[i] === '{') depth += 1;
+        else if (tail[i] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            lightMediaEnd = i;
+            break;
+          }
+        }
+      }
+      expect(lightMediaEnd).toBeGreaterThan(openBrace);
+      lightMediaBlocks.push(tail.slice(openBrace + 1, lightMediaEnd));
+      searchPos = lightMediaEnd + 1;
+    }
+    const nativeLightCardPattern = /:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.server-switch-watermark-card\s*\{\s*background:\s*rgba\(255,\s*255,\s*255,\s*0\.94\);/;
+    expect(lightMediaBlocks.some((block) => nativeLightCardPattern.test(block))).toBe(true);
   });
 });
