@@ -558,7 +558,35 @@ export function ControlledNodesPanel({
   const pendingMachineGroupOpsRef = useRef<Set<string>>(new Set());
   const [busyMachineGroupKeys, setBusyMachineGroupKeys] = useState<Record<string, boolean>>({});
   const [optimisticMachineGroupByKey, setOptimisticMachineGroupByKey] = useState<Record<string, boolean>>({});
+  const optimisticMachineGroupRef = useRef<Record<string, boolean>>({});
+  optimisticMachineGroupRef.current = optimisticMachineGroupByKey;
   const [groupErrorByServerId, setGroupErrorByServerId] = useState<Record<string, string | null>>({});
+
+  useEffect(() => {
+    setOptimisticMachineGroupByKey((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, boolean> = { ...prev };
+      for (const opKey of keys) {
+        if (pendingMachineGroupOpsRef.current.has(opKey)) continue;
+        const sep = opKey.indexOf('\u0000');
+        if (sep <= 0) {
+          delete next[opKey];
+          changed = true;
+          continue;
+        }
+        const serverId = opKey.slice(0, sep);
+        const teamId = opKey.slice(sep + 1);
+        const matched = machines.find((item) => item.serverId === serverId);
+        if (!matched || machineIsInGroup(matched, teamId) === prev[opKey]) {
+          delete next[opKey];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [machines, busyMachineGroupKeys]);
   const [manualInstallDialogMachine, setManualInstallDialogMachine] = useState<MachineListItem | null>(null);
   const [mobileActions, setMobileActions] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH,
@@ -924,20 +952,48 @@ export function ControlledNodesPanel({
     if (error) setPresenceRefreshFailed(true);
   }, [error]);
 
-  const refreshPresence = useCallback(async (): Promise<void> => {
+  const retirePrimaryGroupOverrides = useCallback((
+    primaryRows: MachineListItem[] | null | undefined,
+    candidateKeys: ReadonlySet<string>,
+  ): void => {
+    if (!Array.isArray(primaryRows) || candidateKeys.size === 0) return;
+    const primaryServerIds = new Set(primaryRows.map((item) => item.serverId));
+    setOptimisticMachineGroupByKey((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = { ...prev };
+      for (const opKey of candidateKeys) {
+        if (!(opKey in next) || pendingMachineGroupOpsRef.current.has(opKey)) continue;
+        const sep = opKey.indexOf('\u0000');
+        const serverId = sep > 0 ? opKey.slice(0, sep) : '';
+        if (serverId && primaryServerIds.has(serverId)) {
+          delete next[opKey];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const refreshPresence = useCallback(async (): Promise<MachineListItem[] | null> => {
+    const settledCandidates = new Set(
+      Object.keys(optimisticMachineGroupRef.current).filter((k) => !pendingMachineGroupOpsRef.current.has(k)),
+    );
     try {
-      await Promise.all([
+      const [primaryRows] = await Promise.all([
         refetch(),
         Promise.resolve(onRefreshCompanionMachinesRef.current?.()).catch(() => undefined),
       ]);
+      retirePrimaryGroupOverrides(primaryRows, settledCandidates);
       if (presenceMountedRef.current) setPresenceRefreshFailed(false);
+      return primaryRows ?? null;
     } catch {
       // Keep the last known machine list visible and contain the rejection at
       // this boundary. A failed refresh must never become an operation error
       // or an unhandled rejection interpreted as a failed app update.
       if (presenceMountedRef.current) setPresenceRefreshFailed(true);
+      return null;
     }
-  }, [refetch]);
+  }, [refetch, retirePrimaryGroupOverrides]);
 
   useEffect(() => {
     const refreshQuietly = (): void => {
@@ -2397,7 +2453,16 @@ export function ControlledNodesPanel({
           <div class="controlled-nodes-section-heading">
             <h3>{t('controlled_nodes.team_section_title')}</h3>
           </div>
-          <TeamManagementPanel machines={rawMachines} onMachinesChanged={async () => { await refetch(); }} />
+          <TeamManagementPanel
+            machines={rawMachines}
+            onMachinesChanged={async () => {
+              const settled = new Set(
+                Object.keys(optimisticMachineGroupRef.current).filter((k) => !pendingMachineGroupOpsRef.current.has(k)),
+              );
+              const primaryRows = await refetch();
+              retirePrimaryGroupOverrides(primaryRows, settled);
+            }}
+          />
         </section>
       )}
 
@@ -2742,29 +2807,38 @@ export function ControlledNodesPanel({
             optimisticByTeamId={optimisticByTeamId}
             toggleError={groupErrorByServerId[groupPickerMachine.serverId] ?? null}
             onToggleGroup={async (teamId, nextChecked) => {
-              const opKey = machineGroupOpKey(groupPickerMachine.serverId, teamId);
+              const targetServerId = groupPickerMachine.serverId;
+              const opKey = machineGroupOpKey(targetServerId, teamId);
               if (pendingMachineGroupOpsRef.current.has(opKey)) return;
               pendingMachineGroupOpsRef.current.add(opKey);
               setGroupErrorByServerId((prev) => {
-                if (!prev[groupPickerMachine.serverId]) return prev;
+                if (!prev[targetServerId]) return prev;
                 const next = { ...prev };
-                delete next[groupPickerMachine.serverId];
+                delete next[targetServerId];
                 return next;
               });
               setBusyMachineGroupKeys((prev) => ({ ...prev, [opKey]: true }));
               try {
                 await setMachineGroupMembership(
-                  groupPickerMachine.serverId,
+                  targetServerId,
                   teamId,
                   nextChecked,
-                  ...machineScopeArgs(groupPickerMachine.serverId),
+                  ...machineScopeArgs(targetServerId),
                 );
                 setOptimisticMachineGroupByKey((prev) => ({ ...prev, [opKey]: nextChecked }));
-                await refreshPresence();
+                const primaryRows = await refreshPresence();
+                if (Array.isArray(primaryRows) && primaryRows.some((item) => item.serverId === targetServerId)) {
+                  setOptimisticMachineGroupByKey((prev) => {
+                    if (!(opKey in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[opKey];
+                    return next;
+                  });
+                }
               } catch (cause) {
                 setGroupErrorByServerId((prev) => ({
                   ...prev,
-                  [groupPickerMachine.serverId]: formatTeamApiError(cause, t),
+                  [targetServerId]: formatTeamApiError(cause, t),
                 }));
               } finally {
                 pendingMachineGroupOpsRef.current.delete(opKey);

@@ -4295,6 +4295,121 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     await waitFor(() => expect(setMachineGroupMembership).toHaveBeenCalledWith('srv-comp', 'team-comp', true, { accountUserId: 'acc-2' }));
   });
 
+  it('retires optimistic group overrides once authoritative machine list refreshes, tracking Teams tab and subsequent refresh changes cleanly', async () => {
+    listTeams.mockResolvedValue([{ id: 'team-a', name: 'Alpha Group', role: 'owner' }]);
+    getTeam.mockResolvedValue({ id: 'team-a', name: 'Alpha Group', myRole: 'owner', members: [] });
+    machines = [
+      machine({
+        serverId: 'srv-life',
+        displayName: 'Lifecycle Box',
+        accessRole: 'owner',
+        teamIds: [],
+        teamNames: [],
+      }),
+    ];
+
+    try {
+      const { container, rerender } = render(<ControlledNodesPanel />);
+      refetch.mockImplementation(async () => {
+        rerender(<ControlledNodesPanel />);
+        return [...machines];
+      });
+      setMachineGroupMembership.mockImplementation(async (_serverId: unknown, _teamId: unknown, member: unknown) => {
+        machines = [
+          machine({
+            serverId: 'srv-life',
+            displayName: 'Lifecycle Box',
+            accessRole: 'owner',
+            teamIds: member ? ['team-a'] : [],
+            teamNames: member ? ['Alpha Group'] : [],
+          }),
+        ];
+      });
+
+      await waitFor(() => expect(container.textContent).toContain('Lifecycle Box'));
+
+      // 1. Add group via card picker -> saved & reflected in authoritative machines list
+      fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+      fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-life"]')!);
+      const dialog1 = await waitFor(() => {
+        const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-life"]');
+        if (!el) throw new Error('dialog1 not open');
+        return el;
+      });
+      await waitFor(() => expect(dialog1.textContent).toContain('Alpha Group'));
+      const cb1 = dialog1.querySelector('[data-testid="controlled-node-group-checkbox-srv-life-team-a"]') as HTMLInputElement;
+      expect(cb1.checked).toBe(false);
+      fireEvent.click(cb1);
+      await waitFor(() => expect(cb1.disabled).toBe(false));
+      expect(cb1.checked).toBe(true);
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      // 2. Remove from group via Teams tab -> machine list updates -> reopen picker must show unchecked
+      fireEvent.click(container.querySelector('[data-testid="controlled-nodes-tab-teams"]')!);
+      const removeBtn = await waitFor(() => {
+        const btn = container.querySelector('[data-testid="controlled-nodes-team-machine-remove-srv-life"]') as HTMLButtonElement | null;
+        if (!btn) throw new Error('team remove button not rendered');
+        return btn;
+      });
+      fireEvent.click(removeBtn); // arms ConfirmButton
+      fireEvent.click(removeBtn); // confirms removal
+      await waitFor(() => expect(machines[0]!.teamIds).toEqual([]));
+
+      fireEvent.click(container.querySelector('[data-testid="controlled-nodes-tab-machines"]')!);
+      await waitFor(() => expect(container.querySelector('.controlled-nodes-mobile-menu-trigger')).not.toBeNull());
+      fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+      fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-life"]')!);
+      const dialog2 = await waitFor(() => {
+        const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-life"]');
+        if (!el) throw new Error('dialog2 not open');
+        return el;
+      });
+      await waitFor(() => expect(dialog2.textContent).toContain('Alpha Group'));
+      const cb2 = dialog2.querySelector('[data-testid="controlled-node-group-checkbox-srv-life-team-a"]') as HTMLInputElement;
+      expect(cb2.checked).toBe(false);
+
+      // 3. Even if post-save refresh failed once (leaving unconfirmed optimistic=true), a later authoritative refresh retires it
+      setMachineGroupMembership.mockImplementationOnce(async () => {
+        // Server added it, then refresh failed so machines stays stale ([])
+      });
+      refetch.mockRejectedValueOnce(new Error('transient_refresh_failure'));
+      fireEvent.click(cb2);
+      await waitFor(() => expect(cb2.disabled).toBe(false));
+      expect(cb2.checked).toBe(true);
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      // External change removes membership before next successful refresh
+      machines = [
+        machine({
+          serverId: 'srv-life',
+          displayName: 'Lifecycle Box',
+          accessRole: 'owner',
+          teamIds: [],
+          teamNames: [],
+        }),
+      ];
+      const refreshCallsBeforeManual = refetch.mock.calls.length;
+      fireEvent.click(container.querySelector('.controlled-nodes-refresh')!);
+      await waitFor(() => expect(refetch.mock.calls.length).toBeGreaterThan(refreshCallsBeforeManual));
+
+      fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+      fireEvent.click(container.querySelector('[data-testid="controlled-node-add-to-group-srv-life"]')!);
+      const dialog3 = await waitFor(() => {
+        const el = container.querySelector('[data-testid="controlled-node-group-dialog-srv-life"]');
+        if (!el) throw new Error('dialog3 not open');
+        return el;
+      });
+      await waitFor(() => expect(dialog3.textContent).toContain('Alpha Group'));
+      const cb3 = dialog3.querySelector('[data-testid="controlled-node-group-checkbox-srv-life-team-a"]') as HTMLInputElement;
+      expect(cb3.checked).toBe(false);
+    } finally {
+      setMachineGroupMembership.mockReset();
+      setMachineGroupMembership.mockResolvedValue(undefined);
+      refetch.mockReset();
+      refetch.mockResolvedValue(null);
+    }
+  });
+
   it('defines new inline rename, remark, and group-picker translation keys across all 7 locales', () => {
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
     const requiredKeys = [
