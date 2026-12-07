@@ -461,5 +461,90 @@ describe('process session: origin chain rows', () => {
     releaseRaceWs();
     await expect(racePromise).resolves.toEqual({ retry: false, reason: 'participant_turn_forbidden' });
     expect(readProcessSharedMachineAuthority(SESSION, identity, 3_200, true).required).toBe(true);
+
+    // Unknown/forged token NEVER refreshes or borrows a newer cached owner trg_
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_valid_cached' }, 4_000);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_forged_unknown',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: false, reason: 'unverified_owner_origin' });
+
+    // Owner pre-participant token becomes ineligible once participant enters the tree, even after settlement + new owner turn
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_pre_participant' }, 4_100);
+    bindProcessSharedMachineCommand(SESSION, record, { sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' }, sharedMachineAuthority: 'trg_part_taint' }, 4_150);
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'after-idle\r', ownerMachineAuthority: 'trg_post_participant' }, 4_200, false);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_pre_participant',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: false, reason: 'unverified_owner_origin' });
+
+    // Concurrent newer owner trg_new arriving during WS refresh for trg_old: late absent_owner NEVER clears trg_new
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run-1\r', ownerMachineAuthority: 'trg_old_cas' }, 5_000);
+    let releaseCasWs!: () => void;
+    const casPromise = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_old_cas',
+      sessionRunning: true,
+      requestWsRefresh: async () => {
+        await new Promise<void>((resolve) => { releaseCasWs = resolve; });
+        return { ok: true, mode: 'absent_owner' };
+      },
+    });
+    while (!releaseCasWs) await new Promise((r) => setTimeout(r, 5));
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run-2\r', ownerMachineAuthority: 'trg_new_cas' }, 5_100);
+    releaseCasWs();
+    await expect(casPromise).resolves.toEqual({ retry: true, authority: 'trg_new_cas', source: 'cached' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 5_150, true)).toEqual({
+      required: false,
+      authority: 'trg_new_cas',
+      isParticipantScoped: false,
+    });
+
+    // WS ws_unavailable offline fallback on sharedHost: requires PG personalSharesPresent === false
+    resetDaemonCliControlState();
+    clearProcessSharedMachineAuthoritiesForTests();
+    setDaemonCliControlEnabled(true, { sharedHost: true });
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_shared_unknown' }, 6_000);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_shared_unknown',
+      sessionRunning: true,
+      verifyCliControl: async () => ({ enabled: true, sharedHost: true }),
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_shared_with_personal' }, 6_100);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_shared_with_personal',
+      sessionRunning: true,
+      verifyCliControl: async () => ({ enabled: true, sharedHost: true, personalSharesPresent: true }),
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_shared_no_personal' }, 6_200);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_shared_no_personal',
+      sessionRunning: true,
+      verifyCliControl: async () => ({ enabled: true, sharedHost: true, personalSharesPresent: false }),
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    })).resolves.toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+    resetDaemonCliControlState();
   });
 });

@@ -601,7 +601,13 @@ describe('host CLI control & group authorization', () => {
       headers: daemonHeaders('host-1', 'tok-host-1'),
     });
     expect(daemonGet.status).toBe(200);
-    await expect(daemonGet.json()).resolves.toEqual({ ok: true, serverId: 'host-1', enabled: true, sharedHost: false });
+    await expect(daemonGet.json()).resolves.toEqual({
+      ok: true,
+      serverId: 'host-1',
+      enabled: true,
+      sharedHost: false,
+      personalSharesPresent: false,
+    });
 
     // GET /api/server returns cliControl fields for owner
     const listRes = await app.request('/api/server', { headers: webHeaders('owner-1') });
@@ -1085,6 +1091,7 @@ describe('host CLI control & group authorization', () => {
       serverId: 'host-dyn',
       enabled: false,
       sharedHost: false,
+      personalSharesPresent: false,
     });
 
     // 2. Host is shared directly (server_shares created) -> live sync pushes sharedHost=true while enabled stays false!
@@ -1102,6 +1109,19 @@ describe('host CLI control & group authorization', () => {
       enabled: false,
       sharedHost: true,
     });
+
+    const getTeamOnlyDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
+      method: 'GET',
+      headers: daemonHeaders('host-dyn', 'tok-host-dyn'),
+    });
+    expect(getTeamOnlyDaemon.status).toBe(200);
+    await expect(getTeamOnlyDaemon.json()).resolves.toEqual({
+      ok: true,
+      serverId: 'host-dyn',
+      enabled: false,
+      sharedHost: true,
+      personalSharesPresent: false,
+    });
     expect(bridgeStatus).toBe('disabled');
     const getSharedDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
       method: 'GET',
@@ -1112,6 +1132,7 @@ describe('host CLI control & group authorization', () => {
       serverId: 'host-dyn',
       enabled: false,
       sharedHost: true,
+      personalSharesPresent: true,
     });
 
     // 3. Direct share revoked -> live sync pushes sharedHost=false again
@@ -1130,6 +1151,19 @@ describe('host CLI control & group authorization', () => {
       type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
       enabled: false,
       sharedHost: true,
+    });
+
+    const getTeamOnlyDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
+      method: 'GET',
+      headers: daemonHeaders('host-dyn', 'tok-host-dyn'),
+    });
+    expect(getTeamOnlyDaemon.status).toBe(200);
+    await expect(getTeamOnlyDaemon.json()).resolves.toEqual({
+      ok: true,
+      serverId: 'host-dyn',
+      enabled: false,
+      sharedHost: true,
+      personalSharesPresent: false,
     });
 
     // Owner UI cli-control toggle state remained unpolluted (enabled:false, runtimeStatus:'disabled')

@@ -266,6 +266,8 @@ async function readSessionRecordForHome(
  * retried only after the on-disk record proves the same instance still owns the
  * named session; never adopt a replacement that reuses the name.
  */
+const latestOwnerRuntimeEpoch = new WeakMap<SessionResourceOwner, string>();
+
 export function createResourceOwnerHookWithEpochRefresh(options: {
   resourceOwner: SessionResourceOwner;
   callerSessionName: string;
@@ -278,7 +280,7 @@ export function createResourceOwnerHookWithEpochRefresh(options: {
   requireHookPort: (operation: string) => Promise<number>;
 }): ((body?: Record<string, unknown>) => Promise<Record<string, unknown>>) {
   const env = options.env ?? process.env;
-  let runtimeEpoch = options.resourceOwner.runtimeEpoch;
+  let runtimeEpoch = latestOwnerRuntimeEpoch.get(options.resourceOwner) ?? options.resourceOwner.runtimeEpoch;
   return async (body = {}) => {
     const sendOnce = () => options.requireHookPort(options.hookPath).then((port) => postHookSend(
       port,
@@ -295,7 +297,9 @@ export function createResourceOwnerHookWithEpochRefresh(options: {
     ));
 
     try {
-      return await sendOnce();
+      const answer = await sendOnce();
+      latestOwnerRuntimeEpoch.set(options.resourceOwner, runtimeEpoch);
+      return answer;
     } catch (err) {
       if (!(err instanceof Error) || err.message !== options.staleRuntimeError) throw err;
       const fresh = await readSessionRecordForHome(imcodesStateDir(env), options.callerSessionName);
@@ -306,6 +310,7 @@ export function createResourceOwnerHookWithEpochRefresh(options: {
         throw err;
       }
       runtimeEpoch = fresh.runtimeEpoch;
+      latestOwnerRuntimeEpoch.set(options.resourceOwner, runtimeEpoch);
       return sendOnce();
     }
   };
@@ -533,19 +538,26 @@ export function createSessionSharedMachineAuthorityRefresher(
     if (resolution.ok) return resolution.port;
     throw new HookAuthorityUnavailableError(resolution.reason, operation, resolution.detail);
   });
-  const postRefreshHook = createResourceOwnerHookWithEpochRefresh({
-    resourceOwner: effectiveOwner,
-    callerSessionName: callerName,
-    hookPath: SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
-    timeoutMs: SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
-    staleRuntimeError: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
-    rejectStopped: true,
-    env,
-    requireHookPort,
-  });
   return async (usedAuthority: string | null) => {
+    if (!usedAuthority || !usedAuthority.trim()) {
+      return { retry: false, reason: 'no_stale_authority' };
+    }
     try {
-      const answer = await postRefreshHook({ usedAuthority });
+      const port = await requireHookPort(SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH);
+      const pinnedEpoch = latestOwnerRuntimeEpoch.get(effectiveOwner) ?? effectiveOwner.runtimeEpoch;
+      const answer = await postHookSend(
+        port,
+        {
+          usedAuthority: usedAuthority.trim(),
+          sessionInstanceId: effectiveOwner.sessionInstanceId,
+          runtimeEpoch: pinnedEpoch,
+        },
+        SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
+        callerName,
+        SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
+        false,
+        env as NodeJS.ProcessEnv,
+      );
       return sharedMachineAuthorityRefreshFromHookResponse(answer);
     } catch {
       return { retry: false, reason: 'refresh_hook_failed' };

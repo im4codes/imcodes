@@ -48,6 +48,7 @@ import {
   isTurnAuthorityGrantActive,
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
+  resolveOwnerRefreshEligibility,
   resolveSharedMachineAuthority,
   revokeTurnAuthorityGrantByToken,
   revokeTurnAuthorityGrantsForTree,
@@ -1950,6 +1951,70 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
         reason: 'participant_turn_forbidden',
       });
       expect(isTurnAuthorityGrantActive(activePartToken)).toBe(true);
+
+      // 7. Real PG /api/server/:id/cli-control/daemon returns exact personalSharesPresent across private, team-only, and personal-shared hosts
+      const privCliRes = await app.request(`/api/server/${M_PRIV_HOST}/cli-control/daemon`, { headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST) });
+      expect(privCliRes.status).toBe(200);
+      await expect(privCliRes.json()).resolves.toEqual({
+        ok: true,
+        serverId: M_PRIV_HOST,
+        enabled: false,
+        sharedHost: false,
+        personalSharesPresent: false,
+      });
+
+      const teamCliRes = await app.request(`/api/server/${M_CLI_TEAM}/cli-control/daemon`, { headers: daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM) });
+      expect(teamCliRes.status).toBe(200);
+      await expect(teamCliRes.json()).resolves.toEqual({
+        ok: true,
+        serverId: M_CLI_TEAM,
+        enabled: false,
+        sharedHost: true,
+        personalSharesPresent: false,
+      });
+
+      const sharedCliRes = await app.request(`/api/server/${M_SHARED}/cli-control/daemon`, { headers: daemonHeaders(M_SHARED, TOK_SHARED) });
+      expect(sharedCliRes.status).toBe(200);
+      await expect(sharedCliRes.json()).resolves.toEqual({
+        ok: true,
+        serverId: M_SHARED,
+        enabled: false,
+        sharedHost: true,
+        personalSharesPresent: true,
+      });
+
+      // 8. Mid-flight RAM participant takeover during PG awaits fails closed before absent_owner can be granted
+      await db.execute(`UPDATE servers SET cli_control_enabled = TRUE WHERE id = $1`, [M_CLI_TEAM]);
+      let injectedMidFlight = false;
+      const raceDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === 'query') {
+            return async (sql: string, params?: unknown[]) => {
+              const res = await target.query(sql, params);
+              if (!injectedMidFlight && sql.includes('AS shared')) {
+                injectedMidFlight = true;
+                const midFlightGrant = await issueSharedMachineAuthorityForSession(db, {
+                  actorUserId: PART_P1,
+                  sourceServerId: M_CLI_TEAM,
+                  sessionName: cliSession,
+                  shareTarget: { kind: 'server', serverId: M_CLI_TEAM },
+                  actionId: 'midflight-race',
+                });
+                expect(midFlightGrant).toBeTruthy();
+              }
+              return res;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }) as Database;
+      clearTurnAuthorityGrantsForTests();
+      const raceEligibility = await resolveOwnerRefreshEligibility(raceDb, {
+        serverId: M_CLI_TEAM,
+        ownerUserId: OWNER_O,
+        sessionName: cliSession,
+      });
+      expect(raceEligibility).toEqual({ ok: false, reason: 'participant_turn_forbidden' });
     } finally {
       dShared.close();
       dPriv.close();

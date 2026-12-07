@@ -18,6 +18,7 @@ import {
   createSessionSharedMachineAuthorityRefresher,
   postHookSend,
   resolveDaemonServerAuthHeaders,
+  withSharedMachineAuthorityRetry,
 } from '../../src/daemon/shared-machine-authority.js';
 
 describe('resolve daemon server auth headers', () => {
@@ -333,6 +334,45 @@ describe('daemon shared machine authority clients', () => {
       await expect(refresher('trg_old_hook')).resolves.toEqual({ retry: true, authority: 'trg_new_hook' });
     } finally {
       await new Promise<void>((resolve, reject) => refreshServer.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it('does NOT trigger refresh on bare 403 shared_machine_authority_invalid without turn_authority_invalidated header and never auto-bumps 409 runtimeEpoch', async () => {
+    const refreshSharedMachineAuthority = vi.fn(async () => ({ retry: true, authority: 'trg_never_used' }));
+    for (const reason of ['shared_machine_authority_invalid', 'invalid_shared_machine_authority']) {
+      const bareRes = await withSharedMachineAuthorityRetry(
+        {
+          loadSharedMachineAuthority: async () => 'trg_initial',
+          refreshSharedMachineAuthority,
+        },
+        async () => new Response(JSON.stringify({ error: 'forbidden', reason }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      expect(bareRes.status).toBe(403);
+    }
+    expect(refreshSharedMachineAuthority).not.toHaveBeenCalled();
+
+    let epoch409Hits = 0;
+    const epoch409Server = http.createServer((_req, res) => {
+      epoch409Hits += 1;
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, reason: 'stale_runtime' }));
+    });
+    await new Promise<void>((resolve) => epoch409Server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = epoch409Server.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+      const refresher = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: 'deck_proj_brain',
+        resourceOwner: { sessionName: 'deck_proj_brain', sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        resolveHookAuthority: async () => ({ ok: true, port: addr.port, owner: null }),
+      });
+      await expect(refresher('trg_stale')).resolves.toEqual({ retry: false });
+      expect(epoch409Hits).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => epoch409Server.close((e) => (e ? reject(e) : resolve())));
     }
   });
 });

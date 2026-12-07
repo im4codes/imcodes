@@ -37,9 +37,7 @@ export const INVALID_SHARED_MACHINE_AUTHORITY_REASON = 'invalid_shared_machine_a
 export const AUTHORITY_DENIAL_HEADER = 'x-imcodes-authority-denial' as const;
 
 export function isSharedMachineAuthorityInvalidationReason(reason: unknown): boolean {
-  return reason === TURN_AUTHORITY_INVALIDATED_REASON
-    || reason === SHARED_MACHINE_AUTHORITY_INVALID_REASON
-    || reason === INVALID_SHARED_MACHINE_AUTHORITY_REASON;
+  return reason === TURN_AUTHORITY_INVALIDATED_REASON;
 }
 
 export const SHARED_MACHINE_AUTHORITY_ACTOR_KIND = {

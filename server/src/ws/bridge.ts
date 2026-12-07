@@ -61,6 +61,8 @@ import { MemoryRateLimiter } from './rate-limiter.js';
 import { SHARE_MESSAGE_LANE, SHARE_MESSAGE_LANE_MAX_PENDING, shareBrowserMessageLane, type ShareMessageLane } from './share-lanes.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import {
+  hasActiveParticipantGrantForTree,
+  isTokenHashParticipantGrant,
   isTurnAuthorityGrantActive,
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
@@ -9173,6 +9175,13 @@ export class WsBridge {
     }
     if (!eligibility.ok) {
       sendReply({ ok: false, reason: eligibility.reason });
+      return;
+    }
+    if (
+      hasActiveParticipantGrantForTree(this.serverId, eligibility.rootSessionName)
+      || (msg.staleTokenHash && isTokenHashParticipantGrant(this.serverId, msg.staleTokenHash))
+    ) {
+      sendReply({ ok: false, reason: 'participant_turn_forbidden' });
       return;
     }
     if (!isSameSocket()) {

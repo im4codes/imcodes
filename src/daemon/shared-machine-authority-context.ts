@@ -15,7 +15,7 @@ import { getActiveServerLink } from './active-server-link.js';
 import {
   hasActiveSharedParticipantTurnInSessions,
   verifyCliControlExternalTurnBypassable,
-  verifyDaemonCliControlEnabledForExternalTurn,
+  verifyDaemonAbsentOwnerOfflineFallbackAllowed,
   type CliControlVerifyResult,
   type TurnParticipantSummary,
 } from './cli-control-state.js';
@@ -108,7 +108,42 @@ export type RefreshOwnerTurnAuthorityResult =
 type CoalescedWsRefreshOutcome = {
   wsResult: { ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string };
   disconnected: boolean;
+  evictedGeneration: number | null;
+  wsBoundAuthority: string | null;
 };
+
+interface OwnerGrantLineage {
+  rootSessionName: string;
+  issueSeq: number;
+  linkGeneration?: number;
+}
+
+const MAX_OWNER_LINEAGE_HASHES = 256;
+const ownerGrantLineageByHash = new Map<string, OwnerGrantLineage>();
+
+function recordOwnerGrantLineage(
+  rootSessionName: string,
+  tokenHash: string | null | undefined,
+  issueSeq: number,
+  linkGeneration?: number,
+): void {
+  if (!tokenHash) return;
+  if (ownerGrantLineageByHash.has(tokenHash)) {
+    ownerGrantLineageByHash.delete(tokenHash);
+  } else if (ownerGrantLineageByHash.size >= MAX_OWNER_LINEAGE_HASHES) {
+    const oldest = ownerGrantLineageByHash.keys().next().value;
+    if (oldest !== undefined) ownerGrantLineageByHash.delete(oldest);
+  }
+  ownerGrantLineageByHash.set(tokenHash, { rootSessionName, issueSeq, linkGeneration });
+}
+
+function purgeOwnerGrantLineageForTree(rootSessionName: string): void {
+  for (const [hash, entry] of ownerGrantLineageByHash.entries()) {
+    if (entry.rootSessionName === rootSessionName) {
+      ownerGrantLineageByHash.delete(hash);
+    }
+  }
+}
 
 const inflightOwnerAuthorityRefreshes = new Map<string, Promise<CoalescedWsRefreshOutcome>>();
 
@@ -698,6 +733,9 @@ export function bindTreeTurnAuthority(
                   : AMBIGUOUS_TREE_PARTICIPANT_ACTOR)
               : normalizedIncoming.actorUserId)
           : existing.actorUserId;
+      if (nextMixedHasHumanParticipant) {
+        purgeOwnerGrantLineageForTree(rootSessionName);
+      }
       treeAuthorities.set(rootSessionName, {
         rootSessionName,
         generation,
@@ -745,11 +783,17 @@ export function bindTreeTurnAuthority(
         existing.tokenHash = incomingHash;
         existing.tokenIssueSeq = incomingIssueSeq;
         existing.linkGeneration = currentLinkGeneration;
+        if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+          recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
+        }
       } else if (incomingAuthority && !existing.authority) {
         existing.authority = incomingAuthority;
         existing.tokenHash = incomingHash;
         existing.tokenIssueSeq = incomingIssueSeq;
         existing.linkGeneration = currentLinkGeneration;
+        if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+          recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
+        }
       }
       existing.sessionActors.set(sessionName, normalizedIncoming);
       if (existing.pendingRevokeHashes.size > 0) {
@@ -820,6 +864,9 @@ export function bindTreeTurnAuthority(
               ? existing.actorUserId
               : AMBIGUOUS_TREE_PARTICIPANT_ACTOR)
           : normalizedIncoming.actorUserId);
+    if (freshMixedHasHumanParticipant) {
+      purgeOwnerGrantLineageForTree(rootSessionName);
+    }
     treeAuthorities.set(rootSessionName, {
       rootSessionName,
       generation,
@@ -841,6 +888,7 @@ export function bindTreeTurnAuthority(
   }
 
   if (normalizedIncoming.kind === 'participant') {
+    purgeOwnerGrantLineageForTree(rootSessionName);
     const generation = ++globalTreeGeneration;
     treeAuthorities.set(rootSessionName, {
       rootSessionName,
@@ -862,6 +910,9 @@ export function bindTreeTurnAuthority(
   }
 
   const generation = ++globalTreeGeneration;
+  if (incomingHash && !hasParticipantWindowInTree(rootSessionName)) {
+    recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
+  }
   treeAuthorities.set(rootSessionName, {
     rootSessionName,
     generation,
@@ -1038,6 +1089,9 @@ export function bindProcessSharedMachineActivity(
     window.participants.add(activity.actorUserId);
     window.ownerAuthority = null;
     if (activity.authority) window.authority = activity.authority;
+    if (activity.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER) {
+      purgeOwnerGrantLineageForTree(resolveDaemonRootSessionName(sessionName));
+    }
   }
   const pureExternalCliWindow = window.participants.size === 1
     && window.participants.has(IMCODES_EXTERNAL_CLI_SENDER)
@@ -1240,6 +1294,7 @@ export function cleanupSessionSharedMachineAuthorityOnRemoval(
 
   const directRootEntry = treeAuthorities.get(sessionName);
   if (directRootEntry) {
+    purgeOwnerGrantLineageForTree(sessionName);
     directRootEntry.activeSessions.delete(sessionName);
     directRootEntry.sessionActors.delete(sessionName);
     directRootEntry.updatedAt = now;
@@ -1804,12 +1859,11 @@ export interface RefreshOwnerTurnAuthorityInput {
   }) => Promise<{ ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string }>;
 }
 
-function evictStaleOwnerAuthority(
+function evictOwnerAuthorityIfMatches(
   rootSessionName: string,
-  usedAuthority: string | null,
-): void {
-  if (!usedAuthority) return;
-  const usedHash = sha256Hex(usedAuthority);
+  usedAuthority: string,
+  usedHash: string,
+): number | null {
   const entry = treeAuthorities.get(rootSessionName);
   if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName) && entry.tokenHash === usedHash) {
     recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
@@ -1824,23 +1878,40 @@ function evictStaleOwnerAuthority(
       window.ownerAuthority = null;
     }
   }
+  return entry?.generation ?? null;
 }
 
-function clearOwnerAuthorityForTree(rootSessionName: string): void {
+function clearOwnerAuthorityIfMatches(
+  rootSessionName: string,
+  usedAuthority: string,
+  usedHash: string,
+  expectedEvictedGeneration: number | null,
+): void {
   const entry = treeAuthorities.get(rootSessionName);
-  if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+  const canClearEntry = Boolean(
+    entry
+    && entry.kind === 'owner'
+    && !hasParticipantWindowInTree(rootSessionName)
+    && (
+      entry.tokenHash === usedHash
+      || (entry.tokenHash === null && entry.generation === expectedEvictedGeneration)
+    ),
+  );
+  if (entry && canClearEntry) {
     if (entry.tokenHash) {
       recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
+      entry.generation = ++globalTreeGeneration;
+      entry.updatedAt = Date.now();
     }
     entry.authority = null;
     entry.tokenHash = null;
-    entry.generation = ++globalTreeGeneration;
-    entry.updatedAt = Date.now();
   }
-  for (const [windowSession, window] of windows.entries()) {
-    if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
-    if (window.participants.size === 0) {
-      window.ownerAuthority = null;
+  if (!entry || canClearEntry) {
+    for (const [windowSession, window] of windows.entries()) {
+      if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+      if (window.participants.size === 0 && window.ownerAuthority === usedAuthority) {
+        window.ownerAuthority = null;
+      }
     }
   }
 }
@@ -1884,8 +1955,8 @@ function isNonHumanBypassCandidate(resolved: ReturnType<typeof resolveSessionEff
 /**
  * Invalidate a server-rejected stale owner `trg_` token and recover owner access over the
  * authenticated daemon WS (`absent_owner` / `trg_`, coalesced across concurrent callers),
- * or verified CLI-control offline fallback when WS is unavailable/timed out.
- * Human participant turns and mixed human/participant trees ALWAYS fail closed.
+ * or Option 1 PG-confirmed offline fallback when WS is unavailable/timed out.
+ * Human participant turns, mixed human/participant trees, and unverified/stale origins ALWAYS fail closed.
  */
 export async function refreshOwnerTurnAuthorityForSession(
   input: RefreshOwnerTurnAuthorityInput,
@@ -1896,6 +1967,7 @@ export async function refreshOwnerTurnAuthorityForSession(
   if (!normalizedUsed) {
     return { retry: false, reason: 'no_stale_authority' };
   }
+  const usedHash = sha256Hex(normalizedUsed);
 
   const preRuntime = input.verifyRuntimeIdentity
     ? input.verifyRuntimeIdentity()
@@ -1904,6 +1976,7 @@ export async function refreshOwnerTurnAuthorityForSession(
     return { retry: false, reason: 'stale_runtime' };
   }
 
+  const rootSessionName = resolveDaemonRootSessionName(input.sessionName);
   const readTurnForSummary = (targetSessionName: string): TurnParticipantSummary => readParticipantTurnSummaryForSession(
     targetSessionName,
     input.getRuntime,
@@ -1926,27 +1999,57 @@ export async function refreshOwnerTurnAuthorityForSession(
       return { retry: false, reason: 'participant_turn_forbidden' };
     }
   }
+
+  const initialLineage = ownerGrantLineageByHash.get(usedHash);
+  if (!initialLineage || initialLineage.rootSessionName !== rootSessionName) {
+    return { retry: false, reason: 'unverified_owner_origin' };
+  }
+
+  const entryBefore = treeAuthorities.get(rootSessionName);
   if (!initial.required && !initial.isParticipantScoped && initial.authority && initial.authority !== normalizedUsed) {
-    return { retry: true, authority: initial.authority, source: 'cached' };
+    if (
+      entryBefore
+      && entryBefore.kind === 'owner'
+      && entryBefore.authority === initial.authority
+      && entryBefore.supersededTokenHashes.has(usedHash)
+      && entryBefore.tokenIssueSeq >= initialLineage.issueSeq
+    ) {
+      return { retry: true, authority: initial.authority, source: 'cached' };
+    }
+    return { retry: false, reason: 'unverified_owner_origin' };
   }
 
   const waiterFence = captureTurnAuthorityFence();
-  const rootSessionName = resolveDaemonRootSessionName(input.sessionName);
-  const coalesceKey = `${rootSessionName}\0${normalizedUsed}`;
+  const coalesceKey = `${rootSessionName}\0${usedHash}`;
 
   let wsPromise = inflightOwnerAuthorityRefreshes.get(coalesceKey);
   if (!wsPromise) {
     const sharedFence = captureTurnAuthorityFence();
     wsPromise = (async (): Promise<CoalescedWsRefreshOutcome> => {
-      evictStaleOwnerAuthority(rootSessionName, normalizedUsed);
-      const staleTokenHash = sha256Hex(normalizedUsed);
+      const preEvictEntry = treeAuthorities.get(rootSessionName);
+      if (
+        preEvictEntry
+        && preEvictEntry.kind === 'owner'
+        && !hasParticipantWindowInTree(rootSessionName)
+        && preEvictEntry.tokenHash !== null
+        && preEvictEntry.tokenHash !== usedHash
+      ) {
+        return {
+          wsResult: { ok: false, reason: 'superseded_by_newer_owner' },
+          disconnected: false,
+          evictedGeneration: preEvictEntry.generation,
+          wsBoundAuthority: null,
+        };
+      }
+
+      const evictedGeneration = evictOwnerAuthorityIfMatches(rootSessionName, normalizedUsed, usedHash);
 
       let wsResult: { ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string };
       if (input.requestWsRefresh) {
         wsResult = await input.requestWsRefresh({
           sessionName: input.sessionName,
           rootSessionName,
-          staleTokenHash,
+          staleTokenHash: usedHash,
         });
       } else {
         const link = getActiveServerLink();
@@ -1954,37 +2057,62 @@ export async function refreshOwnerTurnAuthorityForSession(
           ? await link.requestOwnerTurnAuthorityRefresh({
               sessionName: input.sessionName,
               rootSessionName,
-              staleTokenHash,
+              staleTokenHash: usedHash,
             })
           : { ok: false, reason: 'ws_unavailable' };
       }
 
       if (!sharedFence.isCurrent()) {
-        return { wsResult: { ok: false, reason: 'ws_disconnected' }, disconnected: true };
+        return {
+          wsResult: { ok: false, reason: 'ws_disconnected' },
+          disconnected: true,
+          evictedGeneration,
+          wsBoundAuthority: null,
+        };
+      }
+
+      const afterWsEntry = treeAuthorities.get(rootSessionName);
+      const casIntact = Boolean(
+        !hasParticipantWindowInTree(rootSessionName)
+        && (
+          !afterWsEntry
+          || (afterWsEntry.kind === 'owner' && (
+            afterWsEntry.tokenHash === usedHash
+            || (afterWsEntry.tokenHash === null && afterWsEntry.generation === evictedGeneration)
+          ))
+        ),
+      );
+
+      if (!casIntact) {
+        return {
+          wsResult,
+          disconnected: false,
+          evictedGeneration,
+          wsBoundAuthority: null,
+        };
       }
 
       if (wsResult.ok && wsResult.mode === 'absent_owner') {
-        clearOwnerAuthorityForTree(rootSessionName);
-        return { wsResult, disconnected: false };
+        clearOwnerAuthorityIfMatches(rootSessionName, normalizedUsed, usedHash, evictedGeneration);
+        return { wsResult, disconnected: false, evictedGeneration, wsBoundAuthority: null };
       }
 
       if (wsResult.ok && typeof wsResult.authority === 'string' && wsResult.authority.trim()) {
         const freshAuthority = wsResult.authority.trim();
-        if (!hasParticipantWindowInTree(rootSessionName)) {
-          bindTreeTurnAuthority(
-            input.sessionName,
-            { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: freshAuthority },
-            { markActive: false },
-          );
-          for (const [windowSession, window] of windows.entries()) {
-            if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
-            if (window.participants.size === 0) {
-              window.ownerAuthority = freshAuthority;
-            }
+        bindTreeTurnAuthority(
+          input.sessionName,
+          { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: freshAuthority },
+          { markActive: false },
+        );
+        for (const [windowSession, window] of windows.entries()) {
+          if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+          if (window.participants.size === 0 && (window.ownerAuthority === null || window.ownerAuthority === normalizedUsed)) {
+            window.ownerAuthority = freshAuthority;
           }
         }
+        return { wsResult, disconnected: false, evictedGeneration, wsBoundAuthority: freshAuthority };
       }
-      return { wsResult, disconnected: false };
+      return { wsResult, disconnected: false, evictedGeneration, wsBoundAuthority: null };
     })().finally(() => {
       if (inflightOwnerAuthorityRefreshes.get(coalesceKey) === wsPromise) {
         inflightOwnerAuthorityRefreshes.delete(coalesceKey);
@@ -1996,6 +2124,11 @@ export async function refreshOwnerTurnAuthorityForSession(
   const outcome = await wsPromise;
   if (outcome.disconnected || !waiterFence.isCurrent()) {
     return { retry: false, reason: 'ws_disconnected' };
+  }
+
+  const liveLineage = ownerGrantLineageByHash.get(usedHash);
+  if (!liveLineage || liveLineage.rootSessionName !== rootSessionName) {
+    return { retry: false, reason: 'participant_turn_forbidden' };
   }
 
   const readLive = (): {
@@ -2044,8 +2177,28 @@ export async function refreshOwnerTurnAuthorityForSession(
     }
   }
 
+  // If a newer verified owner grant arrived concurrently (different from the stale token AND not bound by this WS RPC),
+  // adopt it strictly without letting a late absent_owner/stale response clobber it.
+  if (
+    !postCheck.required
+    && !postCheck.isParticipantScoped
+    && postCheck.authority
+    && postCheck.authority !== normalizedUsed
+    && postCheck.authority !== outcome.wsBoundAuthority
+  ) {
+    const liveEntry = treeAuthorities.get(rootSessionName);
+    if (
+      liveEntry
+      && liveEntry.kind === 'owner'
+      && liveEntry.authority === postCheck.authority
+      && liveEntry.supersededTokenHashes.has(usedHash)
+      && liveEntry.tokenIssueSeq >= liveLineage.issueSeq
+    ) {
+      return { retry: true, authority: postCheck.authority, source: 'cached' };
+    }
+  }
+
   if (wsResult.ok && wsResult.mode === 'absent_owner') {
-    clearOwnerAuthorityForTree(rootSessionName);
     if (postCheck.required || postCheck.isParticipantScoped) {
       const cliVerified = await verifyCliControlExternalTurnBypassable(
         () => firstLive.readSummary(input.sessionName),
@@ -2058,6 +2211,9 @@ export async function refreshOwnerTurnAuthorityForSession(
       }
       if (!waiterFence.isCurrent()) {
         return { retry: false, reason: 'ws_disconnected' };
+      }
+      if (!ownerGrantLineageByHash.has(usedHash)) {
+        return { retry: false, reason: 'participant_turn_forbidden' };
       }
       const afterCli = readLive();
       if (!afterCli.ok || !afterCli.postCheck) {
@@ -2074,11 +2230,7 @@ export async function refreshOwnerTurnAuthorityForSession(
     if (postCheck.required || postCheck.isParticipantScoped) {
       return { retry: false, reason: 'participant_turn_forbidden' };
     }
-    return { retry: true, authority: postCheck.authority ?? wsResult.authority.trim(), source: 'ws_refresh' };
-  }
-
-  if (!postCheck.required && !postCheck.isParticipantScoped && postCheck.authority && postCheck.authority !== normalizedUsed) {
-    return { retry: true, authority: postCheck.authority, source: 'cached' };
+    return { retry: true, authority: outcome.wsBoundAuthority ?? wsResult.authority.trim(), source: 'ws_refresh' };
   }
 
   const reason = wsResult.reason ?? 'ws_unavailable';
@@ -2086,31 +2238,38 @@ export async function refreshOwnerTurnAuthorityForSession(
     return { retry: false, reason };
   }
 
-  // WS is unavailable or timed out while fence remained intact: NEVER blindly fall back to
-  // absent headers. Require verified host CLI control / confirmed unshared host, zero active
-  // human participant turns, and unchanged live runtime identity.
-  const cliBypassConfirmed = (postCheck.required || postCheck.isParticipantScoped)
-    ? await verifyCliControlExternalTurnBypassable(
-        () => {
-          const cur = readLive();
-          return cur.ok ? cur.readSummary(input.sessionName) : null;
-        },
-        listSessions,
-        (targetSessionName) => {
-          const cur = readLive();
-          return cur.readSummary(targetSessionName);
-        },
-        input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
-      )
-    : await verifyDaemonCliControlEnabledForExternalTurn(
-        input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
-      );
-
-  if (!cliBypassConfirmed) {
+  // WS is unavailable or timed out while fence remained intact: NEVER bypass Option 1 PG provenance.
+  // Require live PG verification confirming either an unshared host (sharedHost === false) or
+  // host CLI control enabled with zero active personal shares (personalSharesPresent === false),
+  // plus zero active human participant turns and unchanged live runtime identity & owner lineage.
+  const offlinePgConfirmed = await verifyDaemonAbsentOwnerOfflineFallbackAllowed(
+    input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
+  );
+  if (!offlinePgConfirmed) {
     return { retry: false, reason };
+  }
+  if (postCheck.required || postCheck.isParticipantScoped) {
+    const extVerified = await verifyCliControlExternalTurnBypassable(
+      () => {
+        const cur = readLive();
+        return cur.ok ? cur.readSummary(input.sessionName) : null;
+      },
+      listSessions,
+      (targetSessionName) => {
+        const cur = readLive();
+        return cur.readSummary(targetSessionName);
+      },
+      input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
+    );
+    if (!extVerified) {
+      return { retry: false, reason: 'participant_turn_forbidden' };
+    }
   }
   if (!waiterFence.isCurrent()) {
     return { retry: false, reason: 'ws_disconnected' };
+  }
+  if (!ownerGrantLineageByHash.has(usedHash)) {
+    return { retry: false, reason: 'participant_turn_forbidden' };
   }
   const afterFallback = readLive();
   if (!afterFallback.ok || !afterFallback.postCheck) {
@@ -2123,7 +2282,7 @@ export async function refreshOwnerTurnAuthorityForSession(
   ) {
     return { retry: false, reason: 'participant_turn_forbidden' };
   }
-  clearOwnerAuthorityForTree(rootSessionName);
+  clearOwnerAuthorityIfMatches(rootSessionName, normalizedUsed, usedHash, outcome.evictedGeneration);
   return { retry: true, authority: null, source: 'absent_fallback' };
 }
 
@@ -2134,4 +2293,5 @@ export function clearProcessSharedMachineAuthoritiesForTests(): void {
   windows.clear();
   treeAuthorities.clear();
   pendingIdleRevokeHashes.clear();
+  ownerGrantLineageByHash.clear();
 }

@@ -33,6 +33,8 @@ let cliControlConfirmedAt = 0;
 let sharedHostPolicy = true;
 let sharedHostConfirmationFailed = false;
 let sharedHostConfirmedAt = 0;
+let personalSharesPresentPolicy: boolean | null = null;
+let personalSharesConfirmedAt = 0;
 let policyRecoveryNeeded = false;
 let lastReportedStatus: CliControlRuntimeStatus = 'disabled';
 let inflightRefresh: { gen: number; promise: Promise<boolean> } | null = null;
@@ -124,6 +126,10 @@ export function setDaemonCliControlEnabled(
     sharedHostConfirmationFailed = false;
     sharedHostConfirmedAt = 0;
   }
+  personalSharesPresentPolicy = typeof (options as { personalSharesPresent?: unknown } | undefined)?.personalSharesPresent === 'boolean'
+    ? Boolean((options as { personalSharesPresent?: boolean }).personalSharesPresent)
+    : null;
+  personalSharesConfirmedAt = personalSharesPresentPolicy !== null ? now : 0;
   publishCliControlStatusIfChanged(now, true);
 }
 
@@ -138,6 +144,8 @@ export function resetDaemonCliControlState(): void {
   sharedHostPolicy = true;
   sharedHostConfirmationFailed = false;
   sharedHostConfirmedAt = 0;
+  personalSharesPresentPolicy = null;
+  personalSharesConfirmedAt = 0;
   lastReportedStatus = 'disabled';
 }
 
@@ -190,6 +198,8 @@ function runCliControlRefresh(
         sharedHostPolicy = true;
         sharedHostConfirmationFailed = false;
         sharedHostConfirmedAt = 0;
+        personalSharesPresentPolicy = null;
+        personalSharesConfirmedAt = 0;
         publishCliControlStatusIfChanged(now);
       }
       return false;
@@ -201,6 +211,8 @@ function runCliControlRefresh(
         cliControlConfirmedAt = 0;
         sharedHostConfirmationFailed = !sharedHostPolicy;
         sharedHostConfirmedAt = 0;
+        personalSharesPresentPolicy = null;
+        personalSharesConfirmedAt = 0;
         if (transientFailure) {
           policyRecoveryNeeded = true;
         }
@@ -236,6 +248,7 @@ function runCliControlRefresh(
         serverId?: unknown;
         enabled?: unknown;
         sharedHost?: unknown;
+        personalSharesPresent?: unknown;
       } | null;
       if (cliControlGeneration !== startGen) {
         return isDaemonCliControlEnabled(nowFn());
@@ -254,6 +267,10 @@ function runCliControlRefresh(
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = 0;
         }
+        personalSharesPresentPolicy = typeof data.personalSharesPresent === 'boolean'
+          ? data.personalSharesPresent
+          : (nextSharedHost ? null : false);
+        personalSharesConfirmedAt = personalSharesPresentPolicy !== null ? now : 0;
         if (data.enabled) {
           cliControlPolicyEnabled = true;
           cliControlConfirmationFailed = false;
@@ -285,7 +302,9 @@ export async function refreshDaemonCliControlState(options?: CliControlRefreshOp
   return runCliControlRefresh(options, 0);
 }
 
-export type CliControlVerifyResult = boolean | { enabled: boolean; sharedHost?: boolean };
+export type CliControlVerifyResult =
+  | boolean
+  | { enabled: boolean; sharedHost?: boolean; personalSharesPresent?: boolean };
 
 export type CliControlVerifyOptions = CliControlRefreshOptions & {
   verifyCliControl?: () => Promise<CliControlVerifyResult>;
@@ -343,6 +362,8 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
         cliControlConfirmedAt = 0;
         sharedHostConfirmationFailed = !sharedHostPolicy;
         sharedHostConfirmedAt = 0;
+        personalSharesPresentPolicy = null;
+        personalSharesConfirmedAt = 0;
         policyRecoveryNeeded = true;
       } else if (typeof raw === 'object' && raw !== null) {
         clearRecoveryTimer();
@@ -367,6 +388,10 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = 0;
         }
+        personalSharesPresentPolicy = typeof raw.personalSharesPresent === 'boolean'
+          ? raw.personalSharesPresent
+          : (nextSharedHost ? null : false);
+        personalSharesConfirmedAt = personalSharesPresentPolicy !== null ? now : 0;
       } else {
         clearRecoveryTimer();
         policyRecoveryNeeded = false;
@@ -384,6 +409,11 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
           sharedHostPolicy = false;
           sharedHostConfirmationFailed = false;
           sharedHostConfirmedAt = now;
+          personalSharesPresentPolicy = false;
+          personalSharesConfirmedAt = now;
+        } else {
+          personalSharesPresentPolicy = null;
+          personalSharesConfirmedAt = 0;
         }
       }
       publishCliControlStatusIfChanged(now);
@@ -397,6 +427,27 @@ export async function verifyDaemonCliControlEnabledForExternalTurn(
   await refreshDaemonCliControlState(options);
   const checkNow = nowFn();
   return isDaemonCliControlEnabled(checkNow) || isUnsharedHostCliBypassActive(checkNow);
+}
+
+/**
+ * Strict Option 1 offline owner-refresh gate: live-verifies with PostgreSQL and allows
+ * `absent_fallback` ONLY when PostgreSQL confirms either an unshared host (`sharedHost === false`)
+ * or CLI control enabled with zero active personal shares (`personalSharesPresent === false`).
+ * Shared hosts without explicit `personalSharesPresent === false` fail closed until WS refreshes.
+ */
+export async function verifyDaemonAbsentOwnerOfflineFallbackAllowed(
+  options?: CliControlVerifyOptions,
+): Promise<boolean> {
+  const nowFn = options?.now ?? Date.now;
+  const confirmed = await verifyDaemonCliControlEnabledForExternalTurn(options);
+  if (!confirmed) return false;
+  const now = nowFn();
+  if (isUnsharedHostCliBypassActive(now)) return true;
+  return Boolean(
+    isDaemonCliControlEnabled(now)
+    && personalSharesPresentPolicy === false
+    && isTimestampWithinLeaseTtl(personalSharesConfirmedAt, now),
+  );
 }
 
 export type TurnParticipantSummary = {

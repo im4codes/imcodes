@@ -41,6 +41,7 @@ import { isUserStatusActive } from '../../../shared/user-status.js';
 import {
   canManageOwnPrivateDevicePolicy,
   getServerPrivateDeviceBlock,
+  hasActivePersonalShareGrants,
   listServerPrivateDeviceBlocksForUser,
   setServerPrivateDeviceBlock,
 } from '../security/server-share-boundary.js';
@@ -1055,7 +1056,7 @@ serverRoutes.get(`/:id/${CLI_CONTROL_DAEMON_SUBPATH}`, async (c) => {
   }
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: false, denyParticipant: true });
   if (denied) return denied;
-  const [row, sharedHost] = await Promise.all([
+  const [row, sharedHost, personalSharesPresent] = await Promise.all([
     c.env.DB.queryOne<{
       cli_control_enabled?: boolean | null;
       revoked_at?: number | null;
@@ -1073,6 +1074,7 @@ serverRoutes.get(`/:id/${CLI_CONTROL_DAEMON_SUBPATH}`, async (c) => {
       [serverId, authed.auth.userId],
     ),
     isSharedOrContributedServer(c.env.DB, serverId),
+    hasActivePersonalShareGrants(c.env.DB, serverId),
   ]);
   const enabled = Boolean(
     row
@@ -1080,7 +1082,7 @@ serverRoutes.get(`/:id/${CLI_CONTROL_DAEMON_SUBPATH}`, async (c) => {
     && isUserStatusActive(row.owner_status)
     && row.cli_control_enabled === true,
   );
-  return c.json({ ok: true, serverId, enabled, sharedHost });
+  return c.json({ ok: true, serverId, enabled, sharedHost, personalSharesPresent });
 });
 
 // GET /api/server/:id/my-private-device-policy — read caller's own self-protection toggle on a host

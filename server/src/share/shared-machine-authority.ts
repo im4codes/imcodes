@@ -588,7 +588,10 @@ export async function resolveOwnerRefreshEligibility(
   const shareRows = Array.isArray(shareResult)
     ? shareResult
     : (shareResult as { rows?: Array<{ shared?: boolean }> })?.rows;
-  if (shareRows?.[0]?.shared) {
+  if (!Array.isArray(shareRows) || shareRows.length === 0 || typeof shareRows[0]?.shared !== 'boolean') {
+    return { ok: false, reason: 'unavailable' };
+  }
+  if (shareRows[0].shared) {
     return { ok: false, reason: 'shared_tree_turn_unverified' };
   }
   const hostExposed = await isSharedOrContributedServer(db, input.serverId, now);
@@ -602,6 +605,13 @@ export async function resolveOwnerRefreshEligibility(
     if (!cliPolicy.enabled) {
       return { ok: false, reason: 'shared_tree_turn_unverified' };
     }
+  }
+  const postNow = Date.now();
+  if (
+    (input.staleTokenHash && isTokenHashParticipantGrant(input.serverId, input.staleTokenHash, postNow))
+    || hasActiveParticipantGrantForTree(input.serverId, binding.rootSessionName, postNow)
+  ) {
+    return { ok: false, reason: 'participant_turn_forbidden' };
   }
   return {
     ok: true,
