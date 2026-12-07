@@ -4986,11 +4986,51 @@ describe('useTimeline window-isolated cache bounds', () => {
         const read = mountProbe({ connected: false, isActiveSession: true, sessionName: `deck_cold_bound_${Date.now()}` });
         await vi.waitFor(() => expect(read()).toBe('pending'), { timeout: 3_000 });
 
-        await act(async () => { await vi.advanceTimersByTimeAsync(15_000 + 500); });
-        expect(read()).toBe('offline');
-      } finally {
-        vi.useRealTimers();
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000 + 500); });
+      expect(read()).toBe('offline');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+  it('bounds persisted localStorage rcc_timeline_snapshot:* count across many servers while sparing the active server', async () => {
+    vi.useFakeTimers();
+    try {
+      __clearPersistedTimelineSnapshotsForTests();
+      const baseServer = 'srv-active-cap';
+      for (let i = 0; i < 14; i += 1) {
+        const srv = i === 0 || i >= 12 ? baseServer : `srv-cap-${i}`;
+        const sessionName = `deck_cap_${i}_brain`;
+        const cacheKey = `${srv}:${sessionName}`;
+        __setTimelineCacheForTests(cacheKey, [
+          {
+            eventId: `ev-${i}`,
+            sessionId: sessionName,
+            ts: 1000 + i,
+            epoch: 1,
+            seq: 1,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'assistant.text',
+            payload: { text: `msg-${i}` },
+          },
+        ]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(800); });
       }
-    });
+      const snapshotKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (key?.startsWith('rcc_timeline_snapshot:')) snapshotKeys.push(key);
+      }
+      expect(snapshotKeys.length).toBeLessThanOrEqual(12);
+      expect(localStorage.getItem(`rcc_timeline_snapshot:${baseServer}:deck_cap_0_brain`)).not.toBeNull();
+      expect(localStorage.getItem(`rcc_timeline_snapshot:${baseServer}:deck_cap_13_brain`)).not.toBeNull();
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv-cap-1:deck_cap_1_brain')).toBeNull();
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv-cap-2:deck_cap_2_brain')).toBeNull();
+    } finally {
+      __clearPersistedTimelineSnapshotsForTests();
+      vi.useRealTimers();
+    }
   });
 });

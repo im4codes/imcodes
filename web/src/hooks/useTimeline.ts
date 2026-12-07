@@ -66,6 +66,7 @@ import { reduceTimelineActivity } from '@shared/session-activity-types.js';
 import type { QueueEvent, QueueProjectionEntry, QueueSnapshot } from '@shared/transport-queue-types.js';
 import {
   TIMELINE_SNAPSHOT_STORAGE_PREFIX,
+  pruneOverflowTimelineSnapshots,
   safeLocalStorageRemoveItem,
   safeLocalStorageSetItem,
 } from '../local-storage-quota.js';
@@ -1684,6 +1685,8 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
     // seeds resident. Each retry spends only this window's smaller budget; the
     // storage helper never evicts another window's timeline/file/terminal cache.
     const storageKey = getTimelineSnapshotStorageKey(cacheKey);
+    const sep = cacheKey.indexOf(':');
+    const preferredServerId = sep > 0 ? cacheKey.slice(0, sep) : undefined;
     const serialized = prepareTimelineSnapshotTail(tail);
     let durableWritten = false;
     let windowWritten = false;
@@ -1692,7 +1695,12 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
       if (!windowWritten) {
         try { sessionStorage.setItem(storageKey, value); windowWritten = true; } catch { /* self-shrink */ }
       }
-      if (!durableWritten) durableWritten = safeLocalStorageSetItem(storageKey, value);
+      if (!durableWritten) {
+        try {
+          pruneOverflowTimelineSnapshots(window.localStorage, storageKey, value.length, preferredServerId);
+        } catch { /* ignore */ }
+        durableWritten = safeLocalStorageSetItem(storageKey, value);
+      }
       if (windowWritten && durableWritten) break;
     }
     // Record ONLY a write that landed: areTimelineSnapshotTailsSame() skips a

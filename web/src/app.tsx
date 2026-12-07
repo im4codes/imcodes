@@ -392,7 +392,7 @@ import {
   shouldShowDaemonUpgradeBlockedToast,
   type DaemonUpgradeBlockedToastState,
 } from './daemon-upgrade-blocked.js';
-import { safeLocalStorageRemoveItem, safeLocalStorageSetItem } from './local-storage-quota.js';
+import { safeCriticalLocalStorageSetItem, safeLocalStorageRemoveItem, safeLocalStorageSetItem } from './local-storage-quota.js';
 import { getSessionRuntimeType } from '@shared/agent-types.js';
 import { canSessionRoleOwnAutomaticSupervision, getSupportedSupervisionBackendOptions } from '@shared/supervision-config.js';
 import type { SupervisionExecutionPoolKind } from '@shared/supervision-execution-pool.js';
@@ -615,7 +615,7 @@ import {
   shouldResetSelectedServer,
   shouldShowInitialConnectingGate,
 } from './server-selection.js';
-import { readLastRememberedServerId, readServerSession, writeServerSession } from './server-tab-state.js';
+import { clearServerTabState, readLastRememberedServerId, readServerSession, writeServerSession } from './server-tab-state.js';
 import { installNativeAppResumeRefresh } from './app-resume-refresh.js';
 import { resumeDirectFileTransfers } from './direct-file-transfer.js';
 import { isImeComposingKeyEvent } from './ime-keyboard.js';
@@ -2161,10 +2161,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectedServerIdRef.current = selectedServerId;
     if (sharedHashRestorePending) return;
     if (selectedServerId) {
-      localStorage.setItem('rcc_server', selectedServerId);
+      safeCriticalLocalStorageSetItem('rcc_server', selectedServerId, { preferredServerId: selectedServerId });
       return;
     }
-    localStorage.removeItem('rcc_server');
+    safeLocalStorageRemoveItem('rcc_server');
   }, [selectedServerId, sharedHashRestorePending]);
 
   const resolvedSelectedServerName = useMemo(
@@ -2180,10 +2180,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (resolvedSelectedServerName === selectedServerName) return;
     setSelectedServerName(resolvedSelectedServerName);
     if (resolvedSelectedServerName) {
-      localStorage.setItem('rcc_server_name', resolvedSelectedServerName);
+      safeCriticalLocalStorageSetItem('rcc_server_name', resolvedSelectedServerName, { preferredServerId: selectedServerId });
       return;
     }
-    localStorage.removeItem('rcc_server_name');
+    safeLocalStorageRemoveItem('rcc_server_name');
   }, [resolvedSelectedServerName, selectedServerId, selectedServerName, servers.length, sharedHashRestorePending]);
 
   useEffect(() => {
@@ -3432,7 +3432,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name } : s));
     if (server.id === selectedServerIdRef.current) {
       setSelectedServerName(name);
-      safeLocalStorageSetItem('rcc_server_name', name);
+      safeCriticalLocalStorageSetItem('rcc_server_name', name, { preferredServerId: server.id });
     }
     setRenameServerTarget((current) => current === server ? null : current);
   }, [serverAccountScope]);
@@ -6806,9 +6806,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!selection) return;
 
       const server = servers.find((item) => item.id === selection.serverId);
-      localStorage.setItem('rcc_server', selection.serverId);
-      if (server?.name) localStorage.setItem('rcc_server_name', server.name);
-      else localStorage.removeItem('rcc_server_name');
+      safeCriticalLocalStorageSetItem('rcc_server', selection.serverId, { preferredServerId: selection.serverId });
+      if (server?.name) {
+        safeCriticalLocalStorageSetItem('rcc_server_name', server.name, { preferredServerId: selection.serverId });
+      } else {
+        safeLocalStorageRemoveItem('rcc_server_name');
+      }
       const nextScope = { serverId: selection.serverId, accountUserId: server?.accountUserId ?? null };
       setSelectedServerAccountScopeState(nextScope);
       setSelectedServerAccountScope(nextScope);
@@ -7808,8 +7811,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
             })()
           : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
-      safeLocalStorageSetItem('rcc_server', opened.server.id);
-      safeLocalStorageSetItem('rcc_server_name', opened.server.name);
+      safeCriticalLocalStorageSetItem('rcc_server', opened.server.id, { preferredServerId: opened.server.id });
+      safeCriticalLocalStorageSetItem('rcc_server_name', opened.server.name, { preferredServerId: opened.server.id });
       if (activeFromTarget) {
         safeLocalStorageSetItem('rcc_session', activeFromTarget);
       } else {
@@ -11041,7 +11044,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
-    localStorage.removeItem('rcc_session_index_v1');
+    clearServerTabState();
     localStorage.removeItem('rcc_tab_pinned');
     localStorage.removeItem('rcc_tab_order');
     localStorage.removeItem('rcc_push_target');
@@ -11727,8 +11730,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
 
-    localStorage.setItem('rcc_server', serverId);
-    if (serverName) localStorage.setItem('rcc_server_name', serverName);
+    safeCriticalLocalStorageSetItem('rcc_server', serverId, { preferredServerId: serverId });
+    if (serverName) safeCriticalLocalStorageSetItem('rcc_server_name', serverName, { preferredServerId: serverId });
 
     // The destination server's session list is not loaded yet. Keep the
     // scoped snapshot in storage, but do not put an unvalidated candidate in
@@ -12109,8 +12112,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           clearSharedTabRestoreMarker();
           setShowSharedReturnGuide(false);
           setManualDashboard(false);
-          localStorage.setItem('rcc_server', ownedServer.id);
-          if (ownedServer.name) localStorage.setItem('rcc_server_name', ownedServer.name);
+          safeCriticalLocalStorageSetItem('rcc_server', ownedServer.id, { preferredServerId: ownedServer.id });
+          if (ownedServer.name) safeCriticalLocalStorageSetItem('rcc_server_name', ownedServer.name, { preferredServerId: ownedServer.id });
           initialHashStateRef.current = {
             serverId: ownedServer.id,
             sessionName: route.sessionName,

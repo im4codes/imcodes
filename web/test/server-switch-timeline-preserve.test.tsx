@@ -242,7 +242,17 @@ vi.mock('../src/components/Sidebar.js', () => ({
   saveSidebarCollapsed: vi.fn(),
 }));
 vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
-vi.mock('../src/components/SessionTabs.js', () => ({ SessionTabs: () => null }));
+vi.mock('../src/components/SessionTabs.js', () => ({
+  SessionTabs: ({ sessions, onSelect }: any) => (
+    <div data-testid="session-tabs-stub">
+      {(sessions ?? []).map((s: any) => (
+        <button key={s.name} type="button" data-testid={`tab-pick-${s.name}`} onClick={() => onSelect?.(s.name)}>
+          {s.name}
+        </button>
+      ))}
+    </div>
+  ),
+}));
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
   SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
@@ -1186,6 +1196,136 @@ describe('Server switch & timeline cache preservation', () => {
     expect(sawBothPanesMissingFrame).toBe(false);
     const extRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-uncached-ext' && r.sessionId === 'deck_cd_brain');
     expect(extRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
+  }, 15_000);
+
+  it('reclaims timeline quota and restores user-selected tabs across multi-server switches when Android localStorage is saturated', async () => {
+    history.replaceState(null, '', '/#/srv-124/deck_w_brain');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-124');
+    // Simulate pre-quota shorter remembered tabs before localStorage became saturated
+    writeServerSession('srv-124', 'deck_w_brain');
+    writeServerSession('srv-108', 'deck_cc_brain');
+    writeCachedServerSessions('srv-124', [
+      { name: 'deck_w_brain', project: 'welcome', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_hotwave_brain', project: 'hotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeCachedServerSessions('srv-108', [
+      { name: 'deck_cc_brain', project: 'control-center', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_materials_prod_rules_brain', project: 'materials_prod_rules', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    // Saturate localStorage with bloated timeline snapshots from other servers so raw setItem throws QuotaExceededError
+    for (let i = 0; i < 6; i += 1) {
+      localStorage.setItem(
+        `rcc_timeline_snapshot:srv-old-${i}:deck_old_${i}`,
+        JSON.stringify([{ ts: 100 + i, text: 'x'.repeat(250) }]),
+      );
+    }
+
+    const origSetItem = Storage.prototype.setItem;
+    const quotaSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (this === localStorage) {
+        let total = 0;
+        let hasAnyOldTimeline = false;
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          if (k.startsWith('rcc_timeline_snapshot:srv-old-')) hasAnyOldTimeline = true;
+          total += localStorage.getItem(k)?.length ?? 0;
+        }
+        const prev = localStorage.getItem(key)?.length ?? 0;
+        if (hasAnyOldTimeline && total - prev + value.length > total) {
+          throw new DOMException('Android WebView localStorage quota exceeded', 'QuotaExceededError');
+        }
+      }
+      return origSetItem.call(this, key, value);
+    });
+
+    vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'memoryOnly', 'get').mockReturnValue(false);
+    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => [
+      makeChatEvent(key.split(':')[1] ?? 'deck', `${key}-ev-1`, 1, `msg-${key}`),
+    ]);
+    vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ epoch: 1, seq: 1 });
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-124', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-108', name: '108管理机', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-124/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_w_brain', project_name: 'welcome', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' },
+            { name: 'deck_hotwave_brain', project_name: 'hotwave', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-108/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_cc_brain', project_name: 'control-center', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' },
+            { name: 'deck_materials_prod_rules_brain', project_name: 'materials_prod_rules', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' },
+          ],
+        };
+      }
+      return {};
+    });
+
+    try {
+      const { App } = await import('../src/app.js');
+      const view = render(<App />);
+
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-124-deck_w_brain')).not.toBeNull();
+      }, { timeout: 2000 });
+
+      // 1. User selects hotwave on vm-124-pub while localStorage is at quota
+      const hotwaveTab = await waitFor(() => {
+        const el = view.queryByTestId('tab-pick-deck_hotwave_brain') as HTMLButtonElement | null;
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      fireEvent.click(hotwaveTab);
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-124-deck_hotwave_brain')).not.toBeNull();
+      });
+
+      // 2. User switches to 108管理机, selects materials_prod_rules
+      fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="108管理机"]') as HTMLButtonElement);
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-108-deck_cc_brain')).not.toBeNull();
+      }, { timeout: 2000 });
+      const rulesTab = await waitFor(() => {
+        const el = view.queryByTestId('tab-pick-deck_materials_prod_rules_brain') as HTMLButtonElement | null;
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      fireEvent.click(rulesTab);
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-108-deck_materials_prod_rules_brain')).not.toBeNull();
+      });
+
+      // 3. Switch back to vm-124-pub -> must restore hotwave (NOT welcome)!
+      fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="vm-124-pub"]') as HTMLButtonElement);
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-124-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+      }, { timeout: 2000 });
+
+      // 4. Switch back to 108管理机 -> must restore materials_prod_rules (NOT control-center)!
+      fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="108管理机"]') as HTMLButtonElement);
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-108-deck_materials_prod_rules_brain')?.getAttribute('data-active')).toBe('true');
+      }, { timeout: 2000 });
+    } finally {
+      quotaSpy.mockRestore();
+    }
   }, 15_000);
 });
 

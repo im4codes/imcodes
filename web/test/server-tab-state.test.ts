@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_REMEMBERED_SERVER_SESSIONS,
   SERVER_SESSION_INDEX_STORAGE_KEY,
+  clearServerTabState,
   readLastRememberedServerId,
   readServerSession,
   serverSessionStorageKey,
   writeServerSession,
 } from '../src/server-tab-state.js';
+import { TIMELINE_SNAPSHOT_STORAGE_PREFIX } from '../src/local-storage-quota.js';
 
 class MemoryStorage implements Storage {
   private readonly map = new Map<string, string>();
@@ -131,5 +133,57 @@ describe('server tab state', () => {
     writeServerSession('', 'deck_a', storage);
     expect(readServerSession('', storage)).toBeNull();
     expect(storage.keys()).toEqual([]);
+  });
+
+  it('reclaims stale timeline snapshots to persist updated tabs when localStorage hits quota', () => {
+    class QuotaStorage extends MemoryStorage {
+      maxTotalLength = Number.POSITIVE_INFINITY;
+      override setItem(key: string, value: string): void {
+        const prev = this.getItem(key)?.length ?? 0;
+        const total = this.keys().reduce((sum, k) => sum + (this.getItem(k)?.length ?? 0), 0);
+        if (total - prev + value.length > this.maxTotalLength) {
+          throw new DOMException('quota', 'QuotaExceededError');
+        }
+        super.setItem(key, value);
+      }
+    }
+    const storage = new QuotaStorage();
+    storage.setItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-other:old`, JSON.stringify([{ ts: 1, text: 'x'.repeat(120) }]));
+    storage.setItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-124:tab`, JSON.stringify([{ ts: 5, text: 'keep' }]));
+    storage.setItem(serverSessionStorageKey('srv-124'), 'welcome');
+    storage.setItem(SERVER_SESSION_INDEX_STORAGE_KEY, JSON.stringify(['srv-124']));
+    storage.maxTotalLength = storage.keys().reduce((sum, k) => sum + (storage.getItem(k)?.length ?? 0), 0);
+
+    // Writing a longer session name overflows without reclaim, so writeServerSession reclaims srv-other:old and persists hotwave.
+    writeServerSession('srv-124', 'deck_hotwave_brain', storage);
+    expect(readServerSession('srv-124', storage)).toBe('deck_hotwave_brain');
+    expect(storage.getItem(serverSessionStorageKey('srv-124'))).toBe('deck_hotwave_brain');
+    expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-other:old`)).toBeNull();
+    expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-124:tab`)).not.toBeNull();
+  });
+
+  it('uses per-storage in-memory fallback when writes stay quota-rejected while storage remains readable, and clears on forget/logout', () => {
+    const storage = new MemoryStorage();
+    writeServerSession('srv-124', 'welcome', storage);
+    writeServerSession('srv-108', 'control-center', storage);
+
+    // Subsequent writes reject with QuotaExceededError even without reclaimable keys
+    storage.throwOn = new Set(['set']);
+    writeServerSession('srv-124', 'hotwave', storage);
+    writeServerSession('srv-108', 'materials_prod_rules', storage);
+    expect(readServerSession('srv-124', storage)).toBe('hotwave');
+    expect(readServerSession('srv-108', storage)).toBe('materials_prod_rules');
+    expect(readLastRememberedServerId(storage)).toBe('srv-108');
+
+    // Forgetting one server clears its fallback without leaking old disk value
+    writeServerSession('srv-124', null, storage);
+    expect(readServerSession('srv-124', storage)).toBeNull();
+    expect(readLastRememberedServerId(storage)).toBe('srv-108');
+
+    // Logout clears both durable storage and in-memory fallback
+    storage.throwOn = new Set();
+    clearServerTabState(storage);
+    expect(readServerSession('srv-108', storage)).toBeNull();
+    expect(readLastRememberedServerId(storage)).toBeNull();
   });
 });

@@ -298,4 +298,40 @@ describe('mergeRestSessionEntry', () => {
     expect(mergedPartial.map((s) => s.name)).toEqual(['deck_a_brain', 'deck_b_brain']);
     expect(mergedPartial[0]).toMatchObject({ label: 'A from DB', modelDisplay: 'opus' });
   });
+
+  it('reclaims timeline caches and falls back cleanly on QuotaExceededError without throwing', () => {
+    class BoundedStorage implements Storage {
+      private readonly map = new Map<string, string>();
+      maxTotalLength = Number.POSITIVE_INFINITY;
+      get length(): number { return this.map.size; }
+      clear(): void { this.map.clear(); }
+      getItem(key: string): string | null { return this.map.get(key) ?? null; }
+      key(index: number): string | null { return [...this.map.keys()][index] ?? null; }
+      removeItem(key: string): void { this.map.delete(key); }
+      setItem(key: string, value: string): void {
+        const prev = this.map.get(key)?.length ?? 0;
+        const total = [...this.map.values()].reduce((s, v) => s + v.length, 0);
+        if (total - prev + value.length > this.maxTotalLength) {
+          throw new DOMException('quota', 'QuotaExceededError');
+        }
+        this.map.set(key, value);
+      }
+    }
+
+    const storage = new BoundedStorage();
+    storage.setItem('rcc_timeline_snapshot:srv-old:tab', JSON.stringify([{ ts: 1, text: 'x'.repeat(2000) }]));
+    storage.maxTotalLength = storage.getItem('rcc_timeline_snapshot:srv-old:tab')!.length;
+
+    writeCachedServerSessions('srv-100', [makeSession()], storage);
+    expect(storage.getItem('rcc_timeline_snapshot:srv-old:tab')).toBeNull();
+    expect(readCachedServerSessions('srv-100', storage).map((s) => s.name)).toEqual(['deck_control_center_brain']);
+
+    // Even when completely blocked (maxTotalLength = 0), readable fallback works until cleared
+    storage.clear();
+    storage.maxTotalLength = 0;
+    writeCachedServerSessions('srv-200', [makeSession({ name: 'deck_fallback_brain' })], storage);
+    expect(readCachedServerSessions('srv-200', storage).map((s) => s.name)).toEqual(['deck_fallback_brain']);
+    clearCachedServerSessions(storage);
+    expect(readCachedServerSessions('srv-200', storage)).toEqual([]);
+  });
 });

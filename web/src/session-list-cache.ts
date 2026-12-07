@@ -1,9 +1,25 @@
 import { sanitizeProviderQuotaMeta, type ProviderQuotaMeta } from '@shared/provider-quota.js';
 import type { SessionInfo } from './types.js';
 import { isNavigableMainSession } from './session-list-merge.js';
+import { writeCriticalStorageItem } from './local-storage-quota.js';
 
 export const SESSION_LIST_CACHE_STORAGE_KEY = 'imcodes_session_list_cache_v1';
 export const MAX_CACHED_SERVERS = 16;
+
+interface PendingCacheFallback {
+  payload: SessionListCachePayload;
+  storageLengthWhenStored: number;
+}
+
+const pendingCacheFallbackByStorage = new WeakMap<Storage, PendingCacheFallback>();
+
+function safeCacheStorageLength(storage: Storage): number {
+  try {
+    return typeof storage.length === 'number' ? storage.length : 0;
+  } catch {
+    return 0;
+  }
+}
 
 interface CachedSessionSnapshot {
   name: string;
@@ -61,6 +77,14 @@ function sanitizeCachedQuotaMeta(value: unknown): ProviderQuotaMeta | null | und
 function readCacheStore(storage: Storage): SessionListCachePayload {
   try {
     const raw = storage.getItem(SESSION_LIST_CACHE_STORAGE_KEY);
+    const pending = pendingCacheFallbackByStorage.get(storage);
+    if (pending) {
+      if (pending.storageLengthWhenStored > 0 && safeCacheStorageLength(storage) === 0) {
+        pendingCacheFallbackByStorage.delete(storage);
+      } else {
+        return pending.payload;
+      }
+    }
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -80,19 +104,60 @@ function readCacheStore(storage: Storage): SessionListCachePayload {
   }
 }
 
-function writeCacheStore(storage: Storage, payload: SessionListCachePayload): void {
+function writeCacheStore(
+  storage: Storage,
+  payload: SessionListCachePayload,
+  preferredServerId?: string,
+): void {
   try {
     const entries = Object.entries(payload);
     if (entries.length === 0) {
-      storage.removeItem(SESSION_LIST_CACHE_STORAGE_KEY);
+      try {
+        storage.removeItem(SESSION_LIST_CACHE_STORAGE_KEY);
+        pendingCacheFallbackByStorage.delete(storage);
+      } catch {
+        pendingCacheFallbackByStorage.set(storage, {
+          payload: {},
+          storageLengthWhenStored: safeCacheStorageLength(storage),
+        });
+      }
       return;
     }
+    entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
     if (entries.length > MAX_CACHED_SERVERS) {
-      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
       entries.length = MAX_CACHED_SERVERS;
     }
-    const bounded: SessionListCachePayload = Object.fromEntries(entries);
-    storage.setItem(SESSION_LIST_CACHE_STORAGE_KEY, JSON.stringify(bounded));
+    // Try writing bounded multi-server payload via critical reclaim; if even after
+    // reclaiming caches/snapshots localStorage cannot fit all servers, trim the
+    // oldest server buckets down toward the preferred server before falling back.
+    while (entries.length > 0) {
+      const bounded: SessionListCachePayload = Object.fromEntries(entries);
+      const serialized = JSON.stringify(bounded);
+      if (writeCriticalStorageItem(
+        storage,
+        SESSION_LIST_CACHE_STORAGE_KEY,
+        serialized,
+        { preferredServerId, allowEvictSessionListCache: false },
+      )) {
+        pendingCacheFallbackByStorage.delete(storage);
+        return;
+      }
+      if (entries.length === 1) {
+        pendingCacheFallbackByStorage.set(storage, {
+          payload: bounded,
+          storageLengthWhenStored: safeCacheStorageLength(storage),
+        });
+        return;
+      }
+      let dropIndex = entries.length - 1;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i]![0] !== preferredServerId) {
+          dropIndex = i;
+          break;
+        }
+      }
+      entries.splice(dropIndex, 1);
+    }
   } catch {
     // Storage quota exceeded or unavailable — degrade gracefully without throwing.
   }
@@ -227,14 +292,17 @@ export function writeCachedServerSessions(
   } else {
     store[serverId] = { updatedAt: Date.now(), sessions: snapshots };
   }
-  writeCacheStore(target, store);
+  writeCacheStore(target, store, serverId);
 }
 
 /** Clear all cached owned-server session lists (e.g. on logout). */
 export function clearCachedServerSessions(storage?: Storage): void {
   try {
     const target = resolveStorage(storage);
-    target?.removeItem(SESSION_LIST_CACHE_STORAGE_KEY);
+    if (target) {
+      pendingCacheFallbackByStorage.delete(target);
+      target.removeItem(SESSION_LIST_CACHE_STORAGE_KEY);
+    }
   } catch {
     // Ignore restricted/unavailable storage.
   }
