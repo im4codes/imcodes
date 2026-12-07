@@ -446,9 +446,28 @@ async fn main() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         let _ = signal_tx.send(true);
     });
+
+    service::ensure_linux_systemd_kill_mode_process();
+    service::notify_systemd_ready();
+    service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
 
     let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(EdgeRemoteDesktopBridge::new(
         cfg.clone(),

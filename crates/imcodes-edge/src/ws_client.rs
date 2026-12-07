@@ -47,6 +47,7 @@ pub enum InboundDecision {
 pub fn is_privileged_command(msg_type: &str) -> bool {
     msg_type == "machine.exec"
         || msg_type == "daemon.upgrade"
+        || msg_type == "daemon.upgrade_blocked_ack"
         || msg_type == "controlled_node.worker_refresh_request"
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
@@ -187,6 +188,7 @@ pub async fn handle_inbound_text_frame(
         let _ = write_liveness_lease(cfg);
         if !already_authenticated {
             bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+            upgrader.replay_unacked_result_on_connect(out_tx, auth_rx);
         }
         upgrader
             .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
@@ -211,6 +213,8 @@ pub async fn handle_inbound_text_frame(
         upgrader
             .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
+    } else if msg_type == "daemon.upgrade_blocked_ack" {
+        upgrader.mark_upgrade_blocked_acknowledged();
     } else {
         let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
     }
@@ -1034,6 +1038,174 @@ mod tests {
             );
             assert_eq!(spy.dispatch_calls.load(Ordering::Acquire), dispatches_before);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ack_replays_unacked_upgrade_failure_once_and_clears_on_ack() {
+        struct NullBridge;
+        impl RemoteDesktopBridge for NullBridge {}
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_upg_replay_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let rec = crate::upgrade::UpgradeResultRecord {
+            version: "9.9.9".into(),
+            ok: false,
+            rolled_back: true,
+            acknowledged: false,
+            reason: Some("version_probe_failed".into()),
+            updated_at: 1_700_000_000_000,
+        };
+        crate::enrollment::atomic_write_json(&cfg.upgrade_result_path(), &rec).unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NullBridge);
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_1".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let mut session = SessionAuthState::default();
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
+        let hb_ack = json!({
+            "type": "heartbeat_ack",
+            "serverId": cred.server_id,
+            "nodeId": cred.node_id,
+            "abiProfile": "edge"
+        })
+        .to_string();
+
+        // First heartbeat_ack (initial auth) replays the unacked failure once.
+        assert_eq!(
+            handle_inbound_text_frame(
+                &hb_ack,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        let replayed = out_rx.try_recv().unwrap();
+        assert_eq!(replayed["type"], "daemon.upgrade_blocked");
+        assert_eq!(replayed["reason"], "version_probe_failed");
+        assert_eq!(replayed["targetVersion"], "9.9.9");
+
+        // Second heartbeat_ack on same connection does NOT re-spam.
+        assert_eq!(
+            handle_inbound_text_frame(
+                &hb_ack,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        assert!(out_rx.try_recv().is_err());
+
+        // Server ACK marks the failure acknowledged so reconnect stays silent.
+        let ack_frame = json!({
+            "type": "daemon.upgrade_blocked_ack",
+            "disposition": "accepted"
+        })
+        .to_string();
+        assert_eq!(
+            handle_inbound_text_frame(
+                &ack_frame,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        let updated: crate::upgrade::UpgradeResultRecord =
+            serde_json::from_str(&std::fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(updated.acknowledged);
+
+        let mut session2 = SessionAuthState::default();
+        let (auth_tx2, auth_rx2) = watch::channel(false);
+        assert_eq!(
+            handle_inbound_text_frame(
+                &hb_ack,
+                &mut session2,
+                &auth_tx2,
+                &auth_rx2,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        assert!(out_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

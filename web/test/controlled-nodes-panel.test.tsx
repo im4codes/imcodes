@@ -2937,6 +2937,38 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(controlBtn?.getAttribute('aria-label')).toBe('controlled_nodes.show_controls');
   });
 
+  it('surfaces machine.upgradeReason visibly on failed upgrades in the machine row and expanded panel', async () => {
+    machines = [
+      machine({
+        serverId: 'failed-edge-node',
+        displayName: 'Failed Edge Node',
+        os: 'linux',
+        online: true,
+        updateAvailable: true,
+        upgradeStatus: 'failed',
+        upgradeTargetVersion: '2026.12.9001',
+        upgradeReason: 'artifact_http_502',
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Failed Edge Node'));
+
+    const statusBadge = container.querySelector('.controlled-nodes-machine-meta .controlled-nodes-upgrade-status');
+    expect(statusBadge?.textContent).toBe('controlled_nodes.upgrade_status_failed');
+    expect(statusBadge?.getAttribute('title')).toBe('artifact_http_502');
+    const reasonChip = container.querySelector('.controlled-nodes-machine-meta .controlled-nodes-upgrade-reason');
+    expect(reasonChip?.textContent).toBe('artifact_http_502');
+    expect(reasonChip?.getAttribute('title')).toBe('artifact_http_502');
+
+    // Open expanded controls panel and verify upgradeReason still appears even without transient WS upgradeResult
+    const toggle = container.querySelector('.controlled-nodes-control-toggle') as HTMLButtonElement;
+    toggle.click();
+    await waitFor(() => {
+      const detailErr = container.querySelector('.controlled-nodes-upgrade-error');
+      expect(detailErr?.textContent).toContain('artifact_http_502');
+    });
+  });
+
   it('moves Linux secondary manual install fallback into owner overflow menu while keeping primary install and sudo-required single manual entry on the card bar', async () => {
     setViewportSize(390, 844);
     machines = [

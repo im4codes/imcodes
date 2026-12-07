@@ -7040,6 +7040,18 @@ html.native-ios-mac .chat-dl-btn {
 .controlled-nodes-machine-meta span.controlled-nodes-upgrade-status.is-failed,
 .controlled-nodes-upgrade-status.is-failed { color: #fb7185; border-color: rgba(248, 113, 113, 0.36); background: rgba(220, 38, 38, 0.14); }
 .controlled-nodes-upgrade-status.is-deferred { color: #fbbf24; }
+.controlled-nodes-machine-meta span.controlled-nodes-upgrade-reason {
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-color: rgba(248, 113, 113, 0.28);
+  background: rgba(127, 29, 29, 0.28);
+  color: #fda4af;
+  font-size: 10px;
+  font-weight: 500;
+}
 .controlled-nodes-machine-actions.is-desktop > button,
 .controlled-nodes-machine-actions.is-desktop .controlled-nodes-rd-split > button {
   white-space: nowrap;

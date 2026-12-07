@@ -7,6 +7,7 @@ use crate::enrollment::atomic_write_json;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -52,11 +53,240 @@ Restart=always\n\
 RestartSec=5\n\
 WatchdogSec=180\n\
 NotifyAccess=all\n\
+KillMode=process\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n"
     )
 }
+
+#[cfg(target_os = "linux")]
+pub fn send_systemd_notify_to(socket: &str, payload: &str) -> Result<(), String> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let trimmed = socket.trim();
+    if trimmed.is_empty() {
+        return Err("empty_notify_socket".to_string());
+    }
+    let sock = UnixDatagram::unbound().map_err(|e| format!("sd_notify_socket:{e}"))?;
+    let addr = if let Some(abstract_name) = trimmed.strip_prefix('@') {
+        SocketAddr::from_abstract_name(abstract_name.as_bytes())
+            .map_err(|e| format!("sd_notify_abstract:{e}"))?
+    } else {
+        SocketAddr::from_pathname(Path::new(trimmed))
+            .map_err(|e| format!("sd_notify_path:{e}"))?
+    };
+    sock.send_to_addr(payload.as_bytes(), &addr)
+        .map_err(|e| format!("sd_notify_send:{e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn send_systemd_notify_to(_socket: &str, _payload: &str) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn notify_systemd_state(payload: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(sock) = std::env::var_os("NOTIFY_SOCKET") {
+            let sock_str = sock.to_string_lossy();
+            if !sock_str.trim().is_empty() {
+                let _ = send_systemd_notify_to(&sock_str, payload);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = payload;
+}
+
+pub fn notify_systemd_ready() {
+    notify_systemd_state("READY=1");
+}
+
+pub fn compute_watchdog_interval(watchdog_usec: &str) -> Option<Duration> {
+    let usec = watchdog_usec.trim().parse::<u64>().ok()?;
+    if usec == 0 {
+        return None;
+    }
+    let half = (usec / 2).clamp(1_000_000, 60_000_000);
+    Some(Duration::from_micros(half))
+}
+
+pub fn spawn_linux_systemd_watchdog(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    #[cfg(target_os = "linux")]
+    {
+        let notify_sock = std::env::var("NOTIFY_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let watchdog_interval = std::env::var("WATCHDOG_USEC")
+            .ok()
+            .and_then(|v| compute_watchdog_interval(&v));
+        if notify_sock.is_none() || watchdog_interval.is_none() {
+            return;
+        }
+        let interval = watchdog_interval.unwrap();
+        notify_systemd_state("WATCHDOG=1");
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        notify_systemd_state("WATCHDOG=1");
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = &mut shutdown_rx;
+}
+
+pub fn is_running_under_linux_systemd() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_invocation = std::env::var_os("INVOCATION_ID")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !has_invocation {
+            return false;
+        }
+        let has_notify = std::env::var_os("NOTIFY_SOCKET")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let has_watchdog = std::env::var_os("WATCHDOG_USEC")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let in_unit_cgroup = fs::read_to_string("/proc/self/cgroup")
+            .map(|s| s.contains(SERVICE_LINUX_UNIT))
+            .unwrap_or(false);
+        has_notify || has_watchdog || in_unit_cgroup
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Inserts or updates `KillMode=process` inside an existing `imcodes-node.service` `[Service]` section.
+/// Returns `None` if no change is needed or the file does not appear to be an `imcodes-edge` unit.
+pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String> {
+    if !unit_content.contains("imcodes-edge")
+        && !unit_content.contains("Description=IM.codes Edge Controlled Node")
+    {
+        return None;
+    }
+    let mut lines: Vec<String> = unit_content.lines().map(|l| l.to_string()).collect();
+    let mut in_service = false;
+    let mut service_seen = false;
+    let mut service_end_idx = None;
+    let mut kill_mode_idx = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_service {
+                service_end_idx = Some(idx);
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("[Service]") {
+                in_service = true;
+                service_seen = true;
+            }
+            continue;
+        }
+        if in_service {
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some((key, val)) = trimmed.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("KillMode") {
+                    if val.trim().eq_ignore_ascii_case("process") {
+                        return None;
+                    }
+                    kill_mode_idx = Some(idx);
+                }
+            }
+        }
+    }
+
+    if !service_seen {
+        return None;
+    }
+
+    if let Some(idx) = kill_mode_idx {
+        lines[idx] = "KillMode=process".to_string();
+    } else {
+        let insert_at = service_end_idx.unwrap_or(lines.len());
+        let mut back = insert_at;
+        while back > 0 && lines[back - 1].trim().is_empty() {
+            back -= 1;
+        }
+        lines.insert(back, "KillMode=process".to_string());
+    }
+
+    let mut out = lines.join("\n");
+    if unit_content.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_systemd_kill_mode_process() {
+    if !is_running_under_linux_systemd() {
+        return;
+    }
+    let mut candidates: Vec<(PathBuf, bool)> = vec![(
+        PathBuf::from(format!("/etc/systemd/system/{SERVICE_LINUX_UNIT}")),
+        false,
+    )];
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        candidates.push((
+            PathBuf::from(xdg).join("systemd/user").join(SERVICE_LINUX_UNIT),
+            true,
+        ));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        candidates.push((
+            PathBuf::from(home)
+                .join(".config/systemd/user")
+                .join(SERVICE_LINUX_UNIT),
+            true,
+        ));
+    }
+    for (path, is_user) in candidates {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(updated) = patch_systemd_unit_kill_mode_process(&content) else {
+            continue;
+        };
+        if crate::enrollment::atomic_write_bytes(&path, updated.as_bytes(), false).is_ok() {
+            let mut cmd = std::process::Command::new("systemctl");
+            if is_user {
+                cmd.arg("--user");
+            }
+            cmd.arg("daemon-reload");
+            let _ = cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn ensure_linux_systemd_kill_mode_process() {}
 
 pub fn render_macos_launch_daemon_plist(
     bin_path: &Path,
@@ -318,6 +548,68 @@ mod tests {
         assert_eq!(l["version"], 1);
         assert_eq!(h["pid"], current_pid());
         assert_eq!(l["pid"], current_pid());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_systemd_unit_includes_kill_mode_process_and_patches_legacy_units() {
+        let unit = render_linux_systemd_unit(
+            Path::new("/usr/local/bin/imcodes-edge"),
+            Path::new("/var/lib/imcodes/credential.json"),
+            Path::new("/var/lib/imcodes"),
+        );
+        assert!(unit.contains("KillMode=process\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&unit).is_none());
+
+        let legacy = "[Unit]\nDescription=IM.codes Edge Controlled Node\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nRestart=always\nWatchdogSec=180\nNotifyAccess=all\n\n[Install]\nWantedBy=multi-user.target\n";
+        let patched = patch_systemd_unit_kill_mode_process(legacy).expect("legacy unit patched");
+        assert!(patched.contains("KillMode=process\n"));
+        assert!(patched.contains("\n[Install]\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&patched).is_none());
+
+        let unrelated = "[Unit]\nDescription=Other\n[Service]\nExecStart=/bin/true\n";
+        assert!(patch_systemd_unit_kill_mode_process(unrelated).is_none());
+    }
+
+    #[test]
+    fn watchdog_interval_uses_half_and_clamps_bounds() {
+        assert_eq!(compute_watchdog_interval("0"), None);
+        assert_eq!(compute_watchdog_interval("bad"), None);
+        assert_eq!(
+            compute_watchdog_interval("180000000"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            compute_watchdog_interval("30000000"),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            compute_watchdog_interval("500000"),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sd_notify_sends_ready_and_watchdog_over_unix_datagram() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = std::env::temp_dir().join(format!("imcodes_sdnotify_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("notify.sock");
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let sock_str = sock_path.to_string_lossy().to_string();
+        send_systemd_notify_to(&sock_str, "READY=1").unwrap();
+        send_systemd_notify_to(&sock_str, "WATCHDOG=1").unwrap();
+
+        let mut buf = [0u8; 64];
+        let n1 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"READY=1");
+        let n2 = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"WATCHDOG=1");
         let _ = fs::remove_dir_all(&dir);
     }
 }

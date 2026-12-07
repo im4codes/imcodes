@@ -1574,6 +1574,34 @@ describe('WsBridge', () => {
       }
     });
 
+    it('sends daemon.upgrade_blocked_ack for controlled-node failure receipts without failureId while ignoring soft deferrals', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.7.1234-dev.5';
+      const ws = new MockWs();
+      await authControlled(ws);
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+
+      const ackFrames = () => ws.sent
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .filter((m) => m.type === DAEMON_MSG.UPGRADE_BLOCKED_ACK);
+
+      // Soft deferral (`session_busy`) must not spuriously ACK a prior failed record
+      ws.emit('message', JSON.stringify({
+        type: DAEMON_MSG.UPGRADE_BLOCKED, reason: 'session_busy', targetVersion: process.env.APP_VERSION,
+      }));
+      await flushAsync();
+      expect(ackFrames()).toHaveLength(0);
+
+      // Real failure receipt without failureId must be ACKed so edge clears replay state
+      ws.emit('message', JSON.stringify({
+        type: DAEMON_MSG.UPGRADE_BLOCKED, reason: 'version_probe_failed', targetVersion: process.env.APP_VERSION,
+      }));
+      await flushAsync();
+      expect(ackFrames()).toEqual([
+        { type: DAEMON_MSG.UPGRADE_BLOCKED_ACK, disposition: 'accepted' },
+      ]);
+    });
+
     it('does not auto-upgrade a controlled node when the explicit deployment opt-out is set', async () => {
       vi.useFakeTimers();
       process.env.APP_VERSION = '2026.7.1234-dev.5';

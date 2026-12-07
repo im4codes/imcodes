@@ -18,6 +18,10 @@ use tokio::time::Duration;
 use uuid::Uuid;
 
 pub const DEFAULT_HEALTH_VERIFY_TIMEOUT_MS: u64 = 20_000;
+pub const EXTERNAL_REDIRECT_HEADER: &str = "x-imcodes-external-artifact-redirect";
+pub const EXTERNAL_REDIRECT_OPT_IN: &str = "1";
+pub const MAX_EXTERNAL_REDIRECTS: usize = 5;
+const ORIGIN_TRANSIENT_RETRY_DELAYS_MS: &[u64] = &[1_000, 3_000];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +58,8 @@ pub struct UpgradeResultRecord {
     pub version: String,
     pub ok: bool,
     pub rolled_back: bool,
+    #[serde(default)]
+    pub acknowledged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub updated_at: u64,
@@ -85,6 +91,59 @@ pub fn expected_edge_artifact(os: &str, arch: &str) -> Result<(&'static str, &'s
 
 pub fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+}
+
+/// Matches `DAEMON_UPGRADE_TARGET_VERSION_RE` from `shared/daemon-upgrade.ts`:
+/// `/^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/`.
+pub fn is_valid_target_version_for_wire(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "latest" {
+        return false;
+    }
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if !(2..=4).contains(&core_parts.len()) {
+        return false;
+    }
+    if core_parts
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some(prerelease) = pre {
+        let pre_parts: Vec<&str> = prerelease.split('.').collect();
+        if pre_parts.is_empty()
+            || pre_parts
+                .iter()
+                .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Constructs a controlled-node `daemon.upgrade_blocked` message that strictly obeys
+/// `validateControlledNodeUpgradeBlockedMessage` (`type`, `reason`, optional valid `targetVersion`).
+pub fn build_upgrade_blocked_message(reason: &str, target_version: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "type".to_string(),
+        Value::String("daemon.upgrade_blocked".to_string()),
+    );
+    obj.insert("reason".to_string(), Value::String(reason.to_string()));
+    if let Some(ver) = target_version.filter(|v| is_valid_target_version_for_wire(v)) {
+        obj.insert("targetVersion".to_string(), Value::String(ver.to_string()));
+    }
+    Value::Object(obj)
+}
+
+pub fn manifest_path_for_executable(exe: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.manifest.json", exe.display()))
 }
 
 pub fn parse_and_validate_artifact_headers(
@@ -316,6 +375,7 @@ pub fn replace_relaunch_and_verify_health(
                 version: expected_version.to_string(),
                 ok: false,
                 rolled_back: true,
+                acknowledged: false,
                 reason: Some(reason.to_string()),
                 updated_at: now_epoch_ms(),
             },
@@ -407,11 +467,534 @@ pub fn replace_relaunch_and_verify_health(
             version: expected_version.to_string(),
             ok: true,
             rolled_back: false,
+            acknowledged: false,
             reason: None,
             updated_at: now_epoch_ms(),
         },
     );
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn exec_linux_systemd_handoff(target_exe: &Path, spawn_args: &[&str]) -> String {
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(target_exe)
+        .args(spawn_args)
+        .stdin(Stdio::null())
+        .exec();
+    format!("systemd_exec_handoff:{err}")
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+fn exec_linux_systemd_handoff(_target_exe: &Path, _spawn_args: &[&str]) -> String {
+    "systemd_exec_unsupported".to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_relaunch_and_verify_health_with_mode(
+    target_exe: &Path,
+    staged_bin: &Path,
+    expected_version: &str,
+    health_lease_path: &Path,
+    upgrade_result_path: &Path,
+    spawn_args: &[&str],
+    health_timeout_ms: u64,
+    relaunch_backup_on_rollback: bool,
+    systemd_exec_handoff: bool,
+    staging_dir_to_clean: Option<&Path>,
+    manifest_to_write: Option<(&Path, &ArtifactManifest)>,
+) -> Result<(), String> {
+    if !systemd_exec_handoff {
+        let res = replace_relaunch_and_verify_health(
+            target_exe,
+            staged_bin,
+            expected_version,
+            health_lease_path,
+            upgrade_result_path,
+            spawn_args,
+            health_timeout_ms,
+            relaunch_backup_on_rollback,
+        );
+        if res.is_ok() {
+            if let Some((manifest_path, manifest)) = manifest_to_write {
+                let _ = atomic_write_json(manifest_path, manifest);
+            }
+        }
+        return res;
+    }
+
+    #[cfg(target_os = "linux")]
+    crate::service::ensure_linux_systemd_kill_mode_process();
+
+    let backup_path = PathBuf::from(format!(
+        "{}{}",
+        target_exe.display(),
+        CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
+    ));
+    if backup_path.exists() {
+        let _ = fs::remove_file(&backup_path);
+    }
+    if target_exe.exists() {
+        fs::rename(target_exe, &backup_path).map_err(|e| format!("backup_current:{e}"))?;
+    }
+
+    let rollback_and_exec = |reason: &str| -> String {
+        let _ = fs::remove_file(target_exe);
+        if backup_path.exists() {
+            let _ = fs::rename(&backup_path, target_exe);
+        }
+        let _ = atomic_write_json(
+            upgrade_result_path,
+            &UpgradeResultRecord {
+                version: expected_version.to_string(),
+                ok: false,
+                rolled_back: true,
+                acknowledged: false,
+                reason: Some(reason.to_string()),
+                updated_at: now_epoch_ms(),
+            },
+        );
+        if let Some(dir) = staging_dir_to_clean {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if target_exe.exists() {
+            let _ = exec_linux_systemd_handoff(target_exe, spawn_args);
+        }
+        reason.to_string()
+    };
+
+    if let Err(e) = fs::rename(staged_bin, target_exe) {
+        let copy_res = fs::read(staged_bin)
+            .map_err(|err| format!("read_staged:{err}"))
+            .and_then(|bytes| atomic_write_bytes(target_exe, &bytes, true));
+        if copy_res.is_err() {
+            return Err(rollback_and_exec(&format!("replace_failed:{e}")));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target_exe, fs::Permissions::from_mode(0o755));
+    }
+
+    let probe = std::process::Command::new(target_exe)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let probe_ok = match probe {
+        Ok(out) if out.status.success() => {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            ver == expected_version || expected_version == "latest"
+        }
+        _ => false,
+    };
+    if !probe_ok {
+        return Err(rollback_and_exec("version_probe_failed"));
+    }
+
+    let pre_handoff_ms = now_epoch_ms();
+    let mut child = match std::process::Command::new(target_exe)
+        .args(spawn_args)
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("WATCHDOG_USEC")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(rollback_and_exec(&format!("spawn_replacement:{e}")));
+        }
+    };
+    let new_pid = child.id();
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(health_timeout_ms);
+    let mut healthy = false;
+    let mut fail_reason = "health_lease_timeout";
+
+    while std::time::Instant::now() < deadline {
+        if read_health_lease_if_fresh(health_lease_path, new_pid, pre_handoff_ms) {
+            healthy = true;
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                fail_reason = "replacement_exited_before_healthy";
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                fail_reason = "replacement_wait_error";
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    if !healthy {
+        return Err(rollback_and_exec(fail_reason));
+    }
+
+    let _ = atomic_write_json(
+        upgrade_result_path,
+        &UpgradeResultRecord {
+            version: expected_version.to_string(),
+            ok: true,
+            rolled_back: false,
+            acknowledged: false,
+            reason: None,
+            updated_at: now_epoch_ms(),
+        },
+    );
+    if let Some((manifest_path, manifest)) = manifest_to_write {
+        let _ = atomic_write_json(manifest_path, manifest);
+    }
+    if let Some(dir) = staging_dir_to_clean {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Err(exec_linux_systemd_handoff(target_exe, spawn_args))
+}
+
+enum ExecuteUpgradeError {
+    SessionRevoked,
+    Blocked {
+        target_version: String,
+        reason: String,
+        rolled_back: bool,
+    },
+}
+
+enum RedirectAttemptOutcome {
+    Success((NodeArtifactHeaders, Vec<u8>)),
+    ExternalFallback(String),
+    Fatal {
+        reason: String,
+        parsed_version: Option<String>,
+    },
+    SessionRevoked,
+}
+
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn build_artifact_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(900))
+        .build()
+        .map_err(|e| format!("http_client:{e}"))
+}
+
+async fn sleep_or_auth_revoked(delay: Duration, auth_rx: &mut watch::Receiver<bool>) -> bool {
+    if !*auth_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => false,
+        _ = tokio::time::sleep(delay) => *auth_rx.borrow(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_external_redirect_target(
+    client: &reqwest::Client,
+    origin_url: &str,
+    initial_location: &str,
+    hdrs: &NodeArtifactHeaders,
+    os: &str,
+    allow_insecure_http_for_test: bool,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>, String> {
+    let base = url::Url::parse(origin_url).map_err(|_| "invalid_origin_url".to_string())?;
+    let mut current_url = base
+        .join(initial_location)
+        .map_err(|_| "invalid_redirect_url".to_string())?;
+
+    for hop in 0..MAX_EXTERNAL_REDIRECTS {
+        if !*auth_rx.borrow() {
+            return Err("session_revoked".to_string());
+        }
+        let scheme_ok = current_url.scheme() == "https"
+            || (allow_insecure_http_for_test && current_url.scheme() == "http");
+        if !scheme_ok {
+            return Err("insecure_external_redirect_scheme".to_string());
+        }
+
+        // Send external CDN requests strictly without auth/server headers.
+        let dl_resp = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => return Err("session_revoked".to_string()),
+            r = client.get(current_url.as_str()).send() => {
+                r.map_err(|e| format!("external_artifact_fetch:{e}"))?
+            }
+        };
+
+        let status = dl_resp.status();
+        if status.is_redirection() {
+            if hop + 1 >= MAX_EXTERNAL_REDIRECTS {
+                return Err("external_artifact_too_many_redirects".to_string());
+            }
+            let next_loc = dl_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing_redirect_location".to_string())?;
+            current_url = current_url
+                .join(&next_loc)
+                .map_err(|_| "invalid_redirect_url".to_string())?;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(format!("external_artifact_http_{}", status.as_u16()));
+        }
+
+        let bytes = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => return Err("session_revoked".to_string()),
+            b = dl_resp.bytes() => b.map_err(|e| format!("external_artifact_read:{e}"))?,
+        };
+        let bytes_vec = bytes.to_vec();
+        verify_downloaded_artifact_bytes(hdrs, &bytes_vec, os, None)?;
+        return Ok(bytes_vec);
+    }
+
+    Err("external_artifact_too_many_redirects".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_origin_attempt_with_retries(
+    client: &reqwest::Client,
+    artifact_url: &str,
+    cred: &ControlledNodeCredential,
+    os: &str,
+    arch: &str,
+    expected_file: &str,
+    target_version: &str,
+    allow_external_redirect: bool,
+    allow_insecure_http_for_test: bool,
+    retry_delays_ms: &[u64],
+    auth_rx: &mut watch::Receiver<bool>,
+) -> RedirectAttemptOutcome {
+    let max_attempts = retry_delays_ms.len() + 1;
+    let mut last_parsed_version: Option<String> = None;
+
+    for attempt in 0..max_attempts {
+        if !*auth_rx.borrow() {
+            return RedirectAttemptOutcome::SessionRevoked;
+        }
+
+        let mut req = client
+            .get(artifact_url)
+            .bearer_auth(&cred.token)
+            .header("X-Server-Id", &cred.server_id)
+            .header("x-imcodes-node-runtime-arch", arch);
+        if allow_external_redirect {
+            req = req.header(EXTERNAL_REDIRECT_HEADER, EXTERNAL_REDIRECT_OPT_IN);
+        }
+
+        let resp = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => return RedirectAttemptOutcome::SessionRevoked,
+            r = req.send() => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let msg = format!("artifact_fetch:{e}");
+                    if attempt < retry_delays_ms.len() {
+                        if !sleep_or_auth_revoked(
+                            Duration::from_millis(retry_delays_ms[attempt]),
+                            auth_rx,
+                        ).await {
+                            return RedirectAttemptOutcome::SessionRevoked;
+                        }
+                        continue;
+                    }
+                    return RedirectAttemptOutcome::Fatal {
+                        reason: msg,
+                        parsed_version: last_parsed_version,
+                    };
+                }
+            }
+        };
+
+        let status = resp.status();
+        // Check HTTP status before validating artifact metadata headers so 404/5xx errors
+        // report `artifact_http_<status>` instead of `missing_artifact_abi_profile`.
+        if !status.is_success() && !status.is_redirection() {
+            let reason = format!("artifact_http_{}", status.as_u16());
+            if is_retryable_http_status(status) && attempt < retry_delays_ms.len() {
+                if !sleep_or_auth_revoked(
+                    Duration::from_millis(retry_delays_ms[attempt]),
+                    auth_rx,
+                )
+                .await
+                {
+                    return RedirectAttemptOutcome::SessionRevoked;
+                }
+                continue;
+            }
+            return RedirectAttemptOutcome::Fatal {
+                reason,
+                parsed_version: last_parsed_version,
+            };
+        }
+
+        let hdrs = match parse_and_validate_artifact_headers(
+            resp.headers(),
+            os,
+            expected_file,
+            Some(target_version),
+        ) {
+            Ok(h) => {
+                last_parsed_version = Some(h.version.clone());
+                h
+            }
+            Err(e) => {
+                return RedirectAttemptOutcome::Fatal {
+                    reason: e,
+                    parsed_version: last_parsed_version,
+                };
+            }
+        };
+
+        if status.is_redirection() {
+            let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                return RedirectAttemptOutcome::ExternalFallback(
+                    "missing_redirect_location".to_string(),
+                );
+            };
+            match fetch_external_redirect_target(
+                client,
+                artifact_url,
+                &location,
+                &hdrs,
+                os,
+                allow_insecure_http_for_test,
+                auth_rx,
+            )
+            .await
+            {
+                Ok(bytes) => return RedirectAttemptOutcome::Success((hdrs, bytes)),
+                Err(e) if e == "session_revoked" => {
+                    return RedirectAttemptOutcome::SessionRevoked;
+                }
+                Err(e) => return RedirectAttemptOutcome::ExternalFallback(e),
+            }
+        }
+
+        let body_res = tokio::select! {
+            _ = wait_auth_revoked(auth_rx) => return RedirectAttemptOutcome::SessionRevoked,
+            b = resp.bytes() => b,
+        };
+        match body_res {
+            Ok(bytes) => return RedirectAttemptOutcome::Success((hdrs, bytes.to_vec())),
+            Err(e) => {
+                let reason = format!("artifact_read:{e}");
+                if attempt < retry_delays_ms.len() {
+                    if !sleep_or_auth_revoked(
+                        Duration::from_millis(retry_delays_ms[attempt]),
+                        auth_rx,
+                    )
+                    .await
+                    {
+                        return RedirectAttemptOutcome::SessionRevoked;
+                    }
+                    continue;
+                }
+                return RedirectAttemptOutcome::Fatal {
+                    reason,
+                    parsed_version: last_parsed_version,
+                };
+            }
+        }
+    }
+
+    RedirectAttemptOutcome::Fatal {
+        reason: "artifact_fetch:exhausted".to_string(),
+        parsed_version: last_parsed_version,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_artifact(
+    client: &reqwest::Client,
+    artifact_url: &str,
+    cred: &ControlledNodeCredential,
+    os: &str,
+    arch: &str,
+    expected_file: &str,
+    target_version: &str,
+    allow_insecure_http_for_test: bool,
+    retry_delays_ms: &[u64],
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<(NodeArtifactHeaders, Vec<u8>), (String, Option<String>)> {
+    match fetch_origin_attempt_with_retries(
+        client,
+        artifact_url,
+        cred,
+        os,
+        arch,
+        expected_file,
+        target_version,
+        true,
+        allow_insecure_http_for_test,
+        retry_delays_ms,
+        auth_rx,
+    )
+    .await
+    {
+        RedirectAttemptOutcome::Success(ok) => Ok(ok),
+        RedirectAttemptOutcome::SessionRevoked => Err(("session_revoked".to_string(), None)),
+        RedirectAttemptOutcome::Fatal {
+            reason,
+            parsed_version,
+        } => Err((reason, parsed_version)),
+        RedirectAttemptOutcome::ExternalFallback(ext_err) => {
+            eprintln!(
+                "imcodes-edge: external artifact fetch failed ({ext_err}); falling back to direct origin stream"
+            );
+            match fetch_origin_attempt_with_retries(
+                client,
+                artifact_url,
+                cred,
+                os,
+                arch,
+                expected_file,
+                target_version,
+                false,
+                allow_insecure_http_for_test,
+                retry_delays_ms,
+                auth_rx,
+            )
+            .await
+            {
+                RedirectAttemptOutcome::Success(ok) => Ok(ok),
+                RedirectAttemptOutcome::SessionRevoked => {
+                    Err(("session_revoked".to_string(), None))
+                }
+                RedirectAttemptOutcome::Fatal {
+                    reason,
+                    parsed_version,
+                } => Err((reason, parsed_version)),
+                RedirectAttemptOutcome::ExternalFallback(e) => Err((e, None)),
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -487,26 +1070,76 @@ impl UpgradeCoordinator {
         let force = cmd.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
         if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
-            let _ = outbound_tx.send(json!({
-                "type": "daemon.upgrade_blocked",
-                "reason": "unsupported_platform",
-                "targetVersion": target_version,
-            }));
+            let _ = outbound_tx.send(build_upgrade_blocked_message(
+                "unsupported_platform",
+                Some(&target_version),
+            ));
             return;
         }
 
         if self.bridge.is_upgrade_blocked() && !force {
             *self.deferred_target.lock().await = Some(target_version.clone());
-            let _ = outbound_tx.send(json!({
-                "type": "daemon.upgrade_blocked",
-                "reason": "session_busy",
-                "targetVersion": target_version,
-            }));
+            let _ = outbound_tx.send(build_upgrade_blocked_message(
+                "session_busy",
+                Some(&target_version),
+            ));
             return;
         }
 
         self.start_upgrade(target_version, outbound_tx, shutdown_tx, auth_rx)
             .await;
+    }
+
+    pub fn replay_unacked_result_on_connect(
+        &self,
+        outbound_tx: &mpsc::UnboundedSender<Value>,
+        auth_rx: &watch::Receiver<bool>,
+    ) {
+        if !*auth_rx.borrow() {
+            return;
+        }
+        let path = self.cfg.upgrade_result_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut record) = serde_json::from_str::<UpgradeResultRecord>(&raw) else {
+            return;
+        };
+        if record.ok || record.acknowledged {
+            return;
+        }
+        if record.version == crate::DAEMON_VERSION {
+            record.ok = true;
+            record.acknowledged = true;
+            record.reason = None;
+            record.updated_at = now_epoch_ms();
+            let _ = atomic_write_json(&path, &record);
+            return;
+        }
+        let reason = record
+            .reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("upgrade_failed");
+        let _ = outbound_tx.send(build_upgrade_blocked_message(
+            reason,
+            Some(&record.version),
+        ));
+    }
+
+    pub fn mark_upgrade_blocked_acknowledged(&self) {
+        let path = self.cfg.upgrade_result_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut record) = serde_json::from_str::<UpgradeResultRecord>(&raw) else {
+            return;
+        };
+        if !record.ok && !record.acknowledged {
+            record.acknowledged = true;
+            record.updated_at = now_epoch_ms();
+            let _ = atomic_write_json(&path, &record);
+        }
     }
 
     pub async fn retry_deferred_if_ready(
@@ -542,11 +1175,10 @@ impl UpgradeCoordinator {
             let mut lock = self.in_flight.lock().await;
             if *lock {
                 if *auth_rx.borrow() {
-                    let _ = outbound_tx.send(json!({
-                        "type": "daemon.upgrade_blocked",
-                        "reason": "already_in_progress",
-                        "targetVersion": target_version,
-                    }));
+                    let _ = outbound_tx.send(build_upgrade_blocked_message(
+                        "already_in_progress",
+                        Some(&target_version),
+                    ));
                 }
                 return;
             }
@@ -556,21 +1188,36 @@ impl UpgradeCoordinator {
 
         let this = self.clone();
         tokio::spawn(async move {
+            let auth_check = auth_rx.clone();
             let res = this
                 .execute_upgrade(&target_version, &outbound_tx, &shutdown_tx, auth_rx)
                 .await;
-            if let Err(err) = res {
-                if err != "session_revoked" {
-                    let _ = atomic_write_json(
-                        &this.cfg.upgrade_result_path(),
-                        &UpgradeResultRecord {
-                            version: target_version,
-                            ok: false,
-                            rolled_back: false,
-                            reason: Some(err),
-                            updated_at: now_epoch_ms(),
-                        },
-                    );
+            match res {
+                Ok(()) | Err(ExecuteUpgradeError::SessionRevoked) => {}
+                Err(ExecuteUpgradeError::Blocked {
+                    target_version: failed_version,
+                    reason,
+                    rolled_back,
+                }) => {
+                    if !rolled_back {
+                        let _ = atomic_write_json(
+                            &this.cfg.upgrade_result_path(),
+                            &UpgradeResultRecord {
+                                version: failed_version.clone(),
+                                ok: false,
+                                rolled_back: false,
+                                acknowledged: false,
+                                reason: Some(reason.clone()),
+                                updated_at: now_epoch_ms(),
+                            },
+                        );
+                    }
+                    if *auth_check.borrow() {
+                        let _ = outbound_tx.send(build_upgrade_blocked_message(
+                            &reason,
+                            Some(&failed_version),
+                        ));
+                    }
                 }
             }
             *this.in_flight.lock().await = false;
@@ -584,87 +1231,67 @@ impl UpgradeCoordinator {
         outbound_tx: &mpsc::UnboundedSender<Value>,
         shutdown_tx: &watch::Sender<bool>,
         mut auth_rx: watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExecuteUpgradeError> {
+        let block = |reason: String, ver: Option<&str>| ExecuteUpgradeError::Blocked {
+            target_version: ver.unwrap_or(target_version).to_string(),
+            reason,
+            rolled_back: false,
+        };
+
         if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
-            return Err("unsupported_platform".to_string());
+            return Err(block("unsupported_platform".to_string(), None));
         }
         if !*auth_rx.borrow() {
-            return Err("session_revoked".to_string());
+            return Err(ExecuteUpgradeError::SessionRevoked);
         }
 
         let cred = self.cred.lock().await.clone();
-        let origin = normalize_server_origin(&cred.server_url)?;
+        let origin = normalize_server_origin(&cred.server_url)
+            .map_err(|e| block(e, None))?;
         let os = runtime_os();
         let arch = runtime_arch();
-        let (expected_file, artifact_arch) = expected_edge_artifact(os, arch)?;
+        let (expected_file, artifact_arch) = expected_edge_artifact(os, arch)
+            .map_err(|e| block(e.to_string(), None))?;
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|e| format!("http_client:{e}"))?;
+        let client = build_artifact_http_client().map_err(|e| block(e, None))?;
 
         let artifact_url = format!(
             "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
             cred.server_id
         );
-        let resp = tokio::select! {
-            _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
-            r = client
-                .get(&artifact_url)
-                .bearer_auth(&cred.token)
-                .header("X-Server-Id", &cred.server_id)
-                .header("x-imcodes-node-runtime-arch", arch)
-                .send() => r.map_err(|e| format!("artifact_fetch:{e}"))?,
-        };
-
-        let hdrs = parse_and_validate_artifact_headers(
-            resp.headers(),
+        let (hdrs, bytes) = download_verified_artifact(
+            &client,
+            &artifact_url,
+            &cred,
             os,
+            arch,
             expected_file,
-            Some(target_version),
-        )?;
-
-        let bytes = if resp.status().is_redirection() {
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or("missing_redirect_location")?;
-            let redir_parsed = url::Url::parse(location).map_err(|_| "invalid_redirect_url")?;
-            if redir_parsed.scheme() != "https" {
-                return Err("insecure_external_redirect_scheme".to_string());
+            target_version,
+            false,
+            ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
+            &mut auth_rx,
+        )
+        .await
+        .map_err(|(reason, parsed_ver)| {
+            if reason == "session_revoked" {
+                ExecuteUpgradeError::SessionRevoked
+            } else {
+                block(reason, parsed_ver.as_deref())
             }
-            let dl_resp = tokio::select! {
-                _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
-                r = client.get(location).send() => r.map_err(|e| format!("external_artifact_fetch:{e}"))?,
-            };
-            if !dl_resp.status().is_success() {
-                return Err(format!("external_artifact_http_{}", dl_resp.status().as_u16()));
-            }
-            tokio::select! {
-                _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
-                b = dl_resp.bytes() => b.map_err(|e| format!("external_artifact_read:{e}"))?,
-            }
-        } else if resp.status().is_success() {
-            tokio::select! {
-                _ = wait_auth_revoked(&mut auth_rx) => return Err("session_revoked".to_string()),
-                b = resp.bytes() => b.map_err(|e| format!("artifact_read:{e}"))?,
-            }
-        } else {
-            return Err(format!("artifact_http_{}", resp.status().as_u16()));
-        };
+        })?;
+        let resolved_version = hdrs.version.clone();
 
         if !*auth_rx.borrow() {
-            return Err("session_revoked".to_string());
+            return Err(ExecuteUpgradeError::SessionRevoked);
         }
 
         let staging_dir = std::env::temp_dir().join(format!("imcodes-edge-upgrade-{}", Uuid::new_v4()));
-        fs::create_dir_all(&staging_dir).map_err(|e| format!("mkdir_stage:{e}"))?;
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| block(format!("mkdir_stage:{e}"), Some(&resolved_version)))?;
         let staged_bin = staging_dir.join(expected_file);
         if let Err(e) = atomic_write_bytes(&staged_bin, &bytes, true) {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
+            return Err(block(e, Some(&resolved_version)));
         }
 
         if let Err(e) = verify_downloaded_artifact_bytes(
@@ -674,7 +1301,7 @@ impl UpgradeCoordinator {
             if os == "win" { Some(&staged_bin) } else { None },
         ) {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
+            return Err(block(e, Some(&resolved_version)));
         }
 
         let current_exe = self
@@ -684,12 +1311,12 @@ impl UpgradeCoordinator {
             .or_else(|| std::env::current_exe().ok())
             .ok_or_else(|| {
                 let _ = fs::remove_dir_all(&staging_dir);
-                "missing_current_exe".to_string()
+                block("missing_current_exe".to_string(), Some(&resolved_version))
             })?;
 
         if !*auth_rx.borrow() {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err("session_revoked".to_string());
+            return Err(ExecuteUpgradeError::SessionRevoked);
         }
 
         struct NodeUpgradeCommitGuard<'a>(&'a dyn RemoteDesktopBridge);
@@ -701,13 +1328,12 @@ impl UpgradeCoordinator {
 
         if !self.bridge.try_begin_node_upgrade_commit() {
             let _ = fs::remove_dir_all(&staging_dir);
-            *self.deferred_target.lock().await = Some(target_version.to_string());
+            *self.deferred_target.lock().await = Some(resolved_version.clone());
             if *auth_rx.borrow() {
-                let _ = outbound_tx.send(json!({
-                    "type": "daemon.upgrade_blocked",
-                    "reason": "session_busy",
-                    "targetVersion": target_version,
-                }));
+                let _ = outbound_tx.send(build_upgrade_blocked_message(
+                    "session_busy",
+                    Some(&resolved_version),
+                ));
             }
             return Ok(());
         }
@@ -745,7 +1371,10 @@ impl UpgradeCoordinator {
         let health_path = self.cfg.health_lease_path();
         let res_path = self.cfg.upgrade_result_path();
         let target_ver = hdrs.version.clone();
-        let manifest_path = current_exe.with_extension("manifest.json");
+        let target_ver_for_err = target_ver.clone();
+        let manifest_path = manifest_path_for_executable(&current_exe);
+        let systemd_exec_handoff =
+            self.cfg.binary_path.is_none() && crate::service::is_running_under_linux_systemd();
         let spawn_args_owned = [
             "--headless".to_string(),
             "--credential".to_string(),
@@ -756,7 +1385,7 @@ impl UpgradeCoordinator {
 
         let handle_res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = spawn_args_owned.iter().map(|s| s.as_str()).collect();
-            let res = replace_relaunch_and_verify_health(
+            let res = replace_relaunch_and_verify_health_with_mode(
                 &current_exe,
                 &staged_bin,
                 &target_ver,
@@ -765,22 +1394,31 @@ impl UpgradeCoordinator {
                 &refs,
                 DEFAULT_HEALTH_VERIFY_TIMEOUT_MS,
                 true,
+                systemd_exec_handoff,
+                Some(&staging_dir),
+                Some((&manifest_path, &manifest)),
             );
             let _ = fs::remove_dir_all(&staging_dir);
-            if res.is_ok() {
-                let _ = atomic_write_json(&manifest_path, &manifest);
-            }
             res
         })
         .await
-        .map_err(|e| format!("upgrade_join:{e}"))?;
-        handle_res
+        .map_err(|e| ExecuteUpgradeError::Blocked {
+            target_version: target_ver_for_err.clone(),
+            reason: format!("upgrade_join:{e}"),
+            rolled_back: false,
+        })?;
+        handle_res.map_err(|reason| ExecuteUpgradeError::Blocked {
+            target_version: target_ver_for_err,
+            reason,
+            rolled_back: true,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn validates_real_server_headers_and_rejects_missing_or_tampered_fields() {
@@ -1194,6 +1832,446 @@ mod tests {
         assert!(!*shutdown_rx.borrow());
         assert_eq!(fs::read(&fake_exe).unwrap(), b"old-exe");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct AllowUpgradeBridge;
+    impl RemoteDesktopBridge for AllowUpgradeBridge {}
+
+    async fn spawn_http_mock_server<F, Fut>(
+        handler: F,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, std::collections::HashMap<String, String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Vec<u8>> + Send + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.is_err() {
+                        return;
+                    }
+                    let mut headers = std::collections::HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':') {
+                                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    let resp = handler(req_line, headers).await;
+                    let _ = write_half.write_all(&resp).await;
+                    let _ = write_half.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    fn http_artifact_headers_block(
+        os: &str,
+        file_name: &str,
+        version: &str,
+        payload: &[u8],
+    ) -> String {
+        let sha = sha256_hex(payload);
+        let mut s = format!(
+            "x-imcodes-node-artifact-abi-profile: {ABI_PROFILE_EDGE}\r\n\
+             x-imcodes-node-artifact-sha256: {sha}\r\n\
+             x-imcodes-node-artifact-filename: {file_name}\r\n\
+             x-imcodes-node-artifact-size-bytes: {}\r\n\
+             x-imcodes-node-artifact-version: {version}\r\n",
+            payload.len()
+        );
+        if os == "win" {
+            s.push_str(&format!(
+                "x-imcodes-node-artifact-authenticode-signer-sha256: {sha}\r\n"
+            ));
+        }
+        s
+    }
+
+    fn make_test_edge_config(dir: &Path, exe: Option<PathBuf>) -> EdgeConfig {
+        EdgeConfig {
+            credential_path: dir.join("credential.json"),
+            state_dir: dir.to_path_buf(),
+            binary_path: exe,
+            log_level: "info".into(),
+            headless: true,
+        }
+    }
+
+    fn make_test_cred(server_url: String) -> ControlledNodeCredential {
+        ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_test".into(),
+            server_url,
+            node_id: Some("1234567890".into()),
+            token: "tok_secret".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        }
+    }
+
+    #[test]
+    fn manifest_path_preserves_dots_and_upgrade_blocked_wire_schema_is_strict() {
+        assert_eq!(
+            manifest_path_for_executable(Path::new("/usr/local/bin/imcodes-edge-v2026.12.linux")),
+            PathBuf::from("/usr/local/bin/imcodes-edge-v2026.12.linux.manifest.json")
+        );
+
+        let latest_msg = build_upgrade_blocked_message("artifact_http_502", Some("latest"));
+        assert_eq!(latest_msg["type"], "daemon.upgrade_blocked");
+        assert_eq!(latest_msg["reason"], "artifact_http_502");
+        assert!(latest_msg.get("targetVersion").is_none());
+
+        let concrete_msg = build_upgrade_blocked_message("version_probe_failed", Some("2026.12.8346-dev.7376"));
+        assert_eq!(concrete_msg["targetVersion"], "2026.12.8346-dev.7376");
+        assert_eq!(concrete_msg.as_object().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn download_checks_non_2xx_status_before_artifact_headers() {
+        let (addr, handle) = spawn_http_mock_server(|_req, _hdrs| async {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_vec()
+        })
+        .await;
+        let client = build_artifact_http_client().unwrap();
+        let cred = make_test_cred(format!("http://{addr}"));
+        let (_tx, mut auth_rx) = watch::channel(true);
+        let err = download_verified_artifact(
+            &client,
+            &format!("http://{addr}/api/enroll/v2/node-artifact"),
+            &cred,
+            "linux",
+            "x64",
+            "imcodes-edge-linux",
+            "latest",
+            true,
+            &[1, 1],
+            &mut auth_rx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, "artifact_http_404");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn download_follows_external_redirect_without_auth_headers_and_falls_back_on_cdn_failure() {
+        use std::sync::atomic::Ordering;
+        let payload = b"clean-edge-artifact-binary";
+        let payload_len = payload.len();
+        let hdrs_block = http_artifact_headers_block("linux", "imcodes-edge-linux", "2026.12.9001", payload);
+
+        // Scenario 1: 302 redirect to CDN succeeds without auth headers
+        let origin_saw_redirect_opt_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cdn_received_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_opt = origin_saw_redirect_opt_in.clone();
+        let flag_auth = cdn_received_auth.clone();
+        let hdrs_clone = hdrs_block.clone();
+        let (cdn_addr, cdn_handle) = spawn_http_mock_server(move |_req, hdrs| {
+            let flag_auth = flag_auth.clone();
+            async move {
+                if hdrs.contains_key("authorization") || hdrs.contains_key("x-server-id") {
+                    flag_auth.store(true, Ordering::Release);
+                }
+                let mut out = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+                out.extend_from_slice(payload);
+                out
+            }
+        })
+        .await;
+        let (origin_addr, origin_handle) = spawn_http_mock_server(move |_req, hdrs| {
+            let flag_opt = flag_opt.clone();
+            let hdrs_clone = hdrs_clone.clone();
+            async move {
+                if hdrs.get(EXTERNAL_REDIRECT_HEADER).map(|s| s.as_str()) == Some("1")
+                    && hdrs.contains_key("authorization")
+                    && hdrs.contains_key("x-server-id")
+                {
+                    flag_opt.store(true, Ordering::Release);
+                }
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{cdn_addr}/artifact\r\n{hdrs_clone}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes()
+            }
+        })
+        .await;
+
+        let client = build_artifact_http_client().unwrap();
+        let cred = make_test_cred(format!("http://{origin_addr}"));
+        let (_tx, mut auth_rx) = watch::channel(true);
+        let (hdrs, bytes) = download_verified_artifact(
+            &client,
+            &format!("http://{origin_addr}/api/enroll/v2/node-artifact"),
+            &cred,
+            "linux",
+            "x64",
+            "imcodes-edge-linux",
+            "latest",
+            true,
+            &[1, 1],
+            &mut auth_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(hdrs.version, "2026.12.9001");
+        assert!(origin_saw_redirect_opt_in.load(Ordering::Acquire));
+        assert!(!cdn_received_auth.load(Ordering::Acquire));
+        cdn_handle.abort();
+        origin_handle.abort();
+
+        // Scenario 2: CDN returns corrupted bytes (sha256 mismatch) -> falls back once to direct origin stream
+        let (bad_cdn_addr, bad_cdn_handle) = spawn_http_mock_server(|_req, _hdrs| async {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncorrupted".to_vec()
+        })
+        .await;
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fb_calls = fallback_calls.clone();
+        let (fb_origin_addr, fb_origin_handle) = spawn_http_mock_server(move |_req, hdrs| {
+            let fb_calls = fb_calls.clone();
+            let hdrs_block = hdrs_block.clone();
+            async move {
+                fb_calls.fetch_add(1, Ordering::AcqRel);
+                if hdrs.get(EXTERNAL_REDIRECT_HEADER).map(|s| s.as_str()) == Some("1") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{bad_cdn_addr}/bad\r\n{hdrs_block}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes()
+                } else {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\n{hdrs_block}Content-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(payload);
+                    out
+                }
+            }
+        })
+        .await;
+
+        let cred_fb = make_test_cred(format!("http://{fb_origin_addr}"));
+        let (_hdrs2, bytes2) = download_verified_artifact(
+            &client,
+            &format!("http://{fb_origin_addr}/api/enroll/v2/node-artifact"),
+            &cred_fb,
+            "linux",
+            "x64",
+            "imcodes-edge-linux",
+            "2026.12.9001",
+            true,
+            &[1, 1],
+            &mut auth_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes2, payload);
+        assert_eq!(fallback_calls.load(Ordering::Acquire), 2);
+        bad_cdn_handle.abort();
+        fb_origin_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn download_retries_transient_503_before_succeeding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let payload = b"recovered-after-503";
+        let payload_len = payload.len();
+        let hdrs_block = http_artifact_headers_block("linux", "imcodes-edge-linux", "2026.12.9002", payload);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (addr, handle) = spawn_http_mock_server(move |_req, _hdrs| {
+            let hits_srv = hits_srv.clone();
+            let hdrs_block = hdrs_block.clone();
+            async move {
+                let n = hits_srv.fetch_add(1, Ordering::AcqRel);
+                if n < 2 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_vec()
+                } else {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\n{hdrs_block}Content-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(payload);
+                    out
+                }
+            }
+        })
+        .await;
+        let client = build_artifact_http_client().unwrap();
+        let cred = make_test_cred(format!("http://{addr}"));
+        let (_tx, mut auth_rx) = watch::channel(true);
+        let (_hdrs, bytes) = download_verified_artifact(
+            &client,
+            &format!("http://{addr}/api/enroll/v2/node-artifact"),
+            &cred,
+            "linux",
+            "x64",
+            "imcodes-edge-linux",
+            "2026.12.9002",
+            true,
+            &[1, 1],
+            &mut auth_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(hits.load(Ordering::Acquire), 3);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_download_failure_emits_upgrade_blocked_and_writes_result() {
+        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_dl_fail_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (addr, handle) = spawn_http_mock_server(|_req, _hdrs| async {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone".to_vec()
+        })
+        .await;
+        let cfg = make_test_edge_config(&dir, Some(dir.join("edge-bin")));
+        let cred = make_test_cred(format!("http://{addr}"));
+        let bridge = Arc::new(AllowUpgradeBridge);
+        let coord = UpgradeCoordinator::new(cfg.clone(), Arc::new(Mutex::new(cred)), bridge);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "latest" }),
+                out_tx,
+                shutdown_tx,
+                auth_rx,
+            )
+            .await;
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg["type"], "daemon.upgrade_blocked");
+        assert_eq!(msg["reason"], "artifact_http_404");
+        assert!(msg.get("targetVersion").is_none());
+
+        let rec: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(!rec.ok);
+        assert!(!rec.rolled_back);
+        assert!(!rec.acknowledged);
+        assert_eq!(rec.reason.as_deref(), Some("artifact_http_404"));
+        handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rollback_preserves_rolled_back_true_and_replays_once_until_ack() {
+        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_rb_ack_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("imcodes-edge-linux");
+        fs::write(&fake_exe, b"#!/bin/sh\necho old-backup\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755));
+        }
+
+        // Valid shell script payload whose `--version` outputs wrong version -> triggers rollback!
+        let bad_payload = b"#!/bin/sh\necho 0.0.0-bad\n";
+        let payload_len = bad_payload.len();
+        let (expected_file, _) = expected_edge_artifact(runtime_os(), runtime_arch()).unwrap();
+        let hdrs_block = http_artifact_headers_block(runtime_os(), expected_file, "9.9.9", bad_payload);
+        let (addr, handle) = spawn_http_mock_server(move |_req, _hdrs| {
+            let hdrs_block = hdrs_block.clone();
+            async move {
+                let mut out = format!(
+                    "HTTP/1.1 200 OK\r\n{hdrs_block}Content-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+                out.extend_from_slice(bad_payload);
+                out
+            }
+        })
+        .await;
+
+        let cfg = make_test_edge_config(&dir, Some(fake_exe.clone()));
+        let cred = make_test_cred(format!("http://{addr}"));
+        let bridge = Arc::new(AllowUpgradeBridge);
+        let coord = UpgradeCoordinator::new(cfg.clone(), Arc::new(Mutex::new(cred)), bridge);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
+                out_tx.clone(),
+                shutdown_tx,
+                auth_rx.clone(),
+            )
+            .await;
+
+        // Wait until in_flight settles back to false
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while *coord.in_flight_rx.borrow() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!*coord.in_flight_rx.borrow());
+
+        let rec: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(!rec.ok);
+        assert!(rec.rolled_back, "rolled_back: true must be preserved after rollback");
+        assert!(!rec.acknowledged);
+        assert_eq!(rec.reason.as_deref(), Some("version_probe_failed"));
+
+        // Drain upgrading message and simulate reconnect replay
+        while out_rx.try_recv().is_ok() {}
+        coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
+        let replayed = out_rx.try_recv().unwrap();
+        assert_eq!(replayed["type"], "daemon.upgrade_blocked");
+        assert_eq!(replayed["reason"], "version_probe_failed");
+        assert_eq!(replayed["targetVersion"], "9.9.9");
+
+        // ACK marks acknowledged=true so future reconnect does not replay again
+        coord.mark_upgrade_blocked_acknowledged();
+        let rec_acked: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(rec_acked.acknowledged);
+        coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
+        assert!(out_rx.try_recv().is_err());
+
+        handle.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

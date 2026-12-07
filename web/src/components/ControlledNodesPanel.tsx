@@ -1567,7 +1567,14 @@ export function ControlledNodesPanel({
             {workerRefresh.artifactSha256 ? ` #${workerRefresh.artifactSha256.slice(0, 12)}` : ''}
             {workerRefresh.reason ? `: ${workerRefresh.reason}` : ''}
           </span>}
-          {upgrade?.upgrade?.status === 'terminal_blocked' && <span class="controlled-nodes-upgrade-error" role="alert">{t('controlled_nodes.upgrade_failed_reason')}{upgradeResultByServerId[machine.serverId] ? ` (${upgradeResultByServerId[machine.serverId]})` : ''}</span>}
+          {(upgrade?.upgrade?.status === 'terminal_blocked' || (machine.upgradeStatus === 'failed' && machine.upgradeReason)) && (
+            <span class="controlled-nodes-upgrade-error" role="alert">
+              {t('controlled_nodes.upgrade_failed_reason')}
+              {(upgradeResultByServerId[machine.serverId] || machine.upgradeReason)
+                ? ` (${upgradeResultByServerId[machine.serverId] || machine.upgradeReason})`
+                : ''}
+            </span>
+          )}
           {(machine.updateAvailable || (upgrade?.latestVersion && upgrade.currentVersion && upgrade.latestVersion !== upgrade.currentVersion)) && (
             <button
               type="button"
@@ -2288,8 +2295,20 @@ export function ControlledNodesPanel({
                     )
                     : <span class="controlled-nodes-meta-version-unknown" title={t('controlled_nodes.version_unknown')}>{t('controlled_nodes.version_unknown')}</span>}
                   {upgradeMeta.showStatus && (
-                    <span class={`controlled-nodes-upgrade-status is-${upgradeMeta.status ?? 'available'}`}>
+                    <span
+                      class={`controlled-nodes-upgrade-status is-${upgradeMeta.status ?? 'available'}`}
+                      title={upgradeMeta.status === 'failed' && m.upgradeReason ? m.upgradeReason : undefined}
+                    >
                       {t(upgradeMeta.statusKey)}
+                    </span>
+                  )}
+                  {upgradeMeta.status === 'failed' && m.upgradeReason && (
+                    <span
+                      class="controlled-nodes-upgrade-reason"
+                      role="status"
+                      title={m.upgradeReason}
+                    >
+                      {m.upgradeReason}
                     </span>
                   )}
                   <span class="controlled-nodes-meta-role">{t('controlled_nodes.access_role', { role: t(`share.role.${machineAccessRole(m)}`) })}</span>

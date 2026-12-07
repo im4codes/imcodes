@@ -14082,7 +14082,7 @@ export class WsBridge {
       : null;
     const blockedReason = typeof msg.reason === 'string' ? msg.reason : 'unknown';
     if (!serverVersion || serverVersion === '0.0.0' || !this.daemonVersion || this.daemonVersion === serverVersion) {
-      if (failureId) {
+      if (failureId || (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !isRetryableDaemonUpgradeBlockReason(blockedReason))) {
         this.sendDaemonUpgradeBlockedAck(
           ws,
           failureId,
@@ -14162,6 +14162,8 @@ export class WsBridge {
     const duplicate = failureId ? this.hasSeenUpgradeBlockedFailure(failureId) : false;
     if (failureId) {
       this.rememberUpgradeBlockedFailure(failureId);
+    }
+    if (failureId || (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !isRetryableDaemonUpgradeBlockReason(blockedReason))) {
       this.sendDaemonUpgradeBlockedAck(
         ws,
         failureId,
@@ -14519,11 +14521,11 @@ export class WsBridge {
     failureId: string | null,
     disposition: DaemonUpgradeBlockedAckDisposition,
   ): void {
-    if (!failureId) return;
+    if (!failureId && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return;
     try {
       ws.send(JSON.stringify({
         type: DAEMON_MSG.UPGRADE_BLOCKED_ACK,
-        failureId,
+        ...(failureId ? { failureId } : {}),
         disposition,
       }));
     } catch {
