@@ -5205,4 +5205,81 @@ describe('Live Activity remote push & registration', () => {
     await vi.waitFor(() => expect(newSentFeatured.length).toBeGreaterThanOrEqual(2), { timeout: 1000 });
     expect(newSentFeatured.slice(0, 2)).toEqual([0, 1]);
   });
+
+  it('promotes default 3-arg scheduleLiveActivityStateUpdate over pending handoff debounce so idle end and start-only start are never swallowed', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const apnsCalls = makeFakeHttp2Client([
+      { status: 200, body: '' },
+      { status: 200, body: '' },
+    ]);
+    const apnsEnv = {
+      DB: mockDb as unknown as Database,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    };
+    const userId = 'user-default-state-coalesce';
+    let sessionState: 'running' | 'idle' = 'idle';
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [
+            { name: 'deck_dc1', label: 'DC1', agentType: 'claude-code-sdk', state: sessionState },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    // (a) Pending handoff followed in same debounce window by default 3-arg state update when session is idle -> must deliver `end`.
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [{
+          id: 'lat-dc-upd',
+          user_id: userId,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          activity_id: 'act-dc-upd',
+        }];
+      }
+      return [];
+    });
+    mockDb.execute.mockResolvedValue({ changes: 1 });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { reason: 'handoff' });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId);
+
+    await vi.waitFor(() => expect(apnsCalls).toHaveLength(1), { timeout: 1000 });
+    expect((apnsCalls[0]!.body.aps as Record<string, unknown>).event).toBe('end');
+
+    // (b) Pending handoff followed in same debounce window by omitted-reason { transport } state update with start-only token -> must deliver `start`.
+    sessionState = 'running';
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [{
+          id: 'lat-dc-pts',
+          user_id: userId,
+          token: '77777777'.repeat(8),
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          activity_id: 'act-dc-pts',
+        }];
+      }
+      return [];
+    });
+    const sentEvents: string[] = [];
+    const transport = {
+      sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+        sentEvents.push(String((payload.aps as Record<string, unknown>).event));
+      }),
+    };
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { reason: 'handoff', transport });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, apnsEnv, userId, { transport });
+
+    await vi.waitFor(() => expect(sentEvents).toEqual(['start']), { timeout: 1000 });
+  });
 });

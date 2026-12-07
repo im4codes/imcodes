@@ -1452,17 +1452,18 @@ export function scheduleLiveActivityStateUpdate(
   const existing = pendingDebounceTimers.get(cleanUserId);
   if (existing) clearTimeout(existing);
 
+  const incomingReason: LiveActivityUpdateReason = options?.reason ?? 'state';
   const prevReason = pendingDebounceReasons.get(cleanUserId);
   const nextReason: LiveActivityUpdateReason =
-    options?.reason === 'state' || prevReason === 'state'
+    incomingReason === 'state' || prevReason === 'state'
       ? 'state'
-      : options?.reason === 'event' || prevReason === 'event'
+      : incomingReason === 'event' || prevReason === 'event'
         ? 'event'
-        : options?.reason === 'preferences' || prevReason === 'preferences'
+        : incomingReason === 'preferences' || prevReason === 'preferences'
           ? 'preferences'
-          : options?.reason ?? prevReason ?? 'state';
+          : 'handoff';
   pendingDebounceReasons.set(cleanUserId, nextReason);
-  if (options?.reason === 'handoff') {
+  if (incomingReason === 'handoff') {
     pendingDebounceHandoffSeed.add(cleanUserId);
     bumpRotationEpochForUser(cleanUserId);
     rotationCursorByUser.delete(cleanUserId);
