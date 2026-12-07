@@ -1,4 +1,5 @@
 import {
+  cancelLiveActivityRotationForUser,
   cancelPendingLiveActivityTimers,
   clearPendingLiveActivityWait,
   clearPendingLiveActivityWaitsForServer,
@@ -8127,7 +8128,10 @@ export class WsBridge {
     }
     this.db = db;
     this.browserSockets.add(ws);
-    if (isMobile) this.mobileSockets.add(ws);
+    if (isMobile) {
+      this.mobileSockets.add(ws);
+      cancelLiveActivityRotationForUser(userId);
+    }
     this.browserSubscriptions.set(ws, new Map());
     this.transportSubscriptions.set(ws, new Set());
     this.timelineSubscriptions.set(ws, new Map());
@@ -13117,11 +13121,38 @@ export class WsBridge {
     }
   }
 
+  private scheduleLiveActivityBackgroundHandoff(userId: string): void {
+    WsBridge.ensureLiveActivityBridgeProvider();
+    let targetDb: Database | null = null;
+    let targetEnv: Env | null = null;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.disposed || !bridge.authenticated) continue;
+      if (bridge.daemonOwnerUserId === userId && bridge.db && bridge.pushEnv) {
+        targetDb = bridge.db;
+        targetEnv = bridge.pushEnv;
+        break;
+      }
+    }
+    if (!targetDb || !targetEnv) {
+      if (!this.disposed && this.db && this.pushEnv) {
+        targetDb = this.db;
+        targetEnv = this.pushEnv;
+      }
+    }
+    if (!targetDb || !targetEnv) return;
+    scheduleLiveActivityStateUpdate(targetDb, targetEnv, userId, { reason: 'handoff' });
+  }
+
   private cleanupBrowserSocket(ws: WebSocket): void {
+    const wasMobile = this.mobileSockets.has(ws);
+    const socketUserId = this.browserUserIds.get(ws);
     this.releaseBrowserConsoleSubscriptions(ws);
     this.browserSockets.delete(ws);
     this.mobileSockets.delete(ws);
     this.browserUserIds.delete(ws);
+    if (wasMobile && socketUserId && !this.disposed && !WsBridge.hasActiveMobileSocketForUser(socketUserId)) {
+      this.scheduleLiveActivityBackgroundHandoff(socketUserId);
+    }
     this.browserSessionEpochs.delete(ws);
     this.browserCompanionProvenance.delete(ws);
     this.controlledTargetBrowserSockets.delete(ws);
@@ -19980,6 +20011,7 @@ export class WsBridge {
     WsBridge.instances.clear();
     WsBridge.shareSweepBridges.clear();
     WsBridge.stopShareExpirySweepTimer();
+    WsBridge.liveActivityProviderRegistered = false;
     cancelPendingLiveActivityTimers();
     if (cleanupSweepHandle) {
       clearInterval(cleanupSweepHandle);

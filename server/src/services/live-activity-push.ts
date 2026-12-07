@@ -117,8 +117,9 @@ interface RotationCursorEntry {
 let liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
 let liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
 let liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
+let liveActivityGlobalEpoch = 0;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
-export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'rotation';
+export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'rotation' | 'handoff';
 
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingDebounceReasons = new Map<string, LiveActivityUpdateReason>();
@@ -129,6 +130,7 @@ const userDispatchQueues = new Map<string, Promise<unknown>>();
 const rotationCursorByUser = new Map<string, RotationCursorEntry>();
 const pendingRotationTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const rotationTicksByUser = new Map<string, number>();
+const rotationEpochByUser = new Map<string, number>();
 
 export function registerLiveActivityBridgeProvider(provider: LiveActivityBridgeProvider | null): void {
   bridgeProvider = provider;
@@ -156,8 +158,22 @@ function cancelRotationTimerForUser(userId: string): void {
   }
 }
 
-function clearRotationStateForUser(userId: string): void {
+function bumpRotationEpochForUser(userId: string): void {
   cancelRotationTimerForUser(userId);
+  const nextEpoch = (rotationEpochByUser.get(userId) ?? 0) + 1;
+  rotationEpochByUser.delete(userId);
+  rotationEpochByUser.set(userId, nextEpoch);
+  trimBoundedMap(rotationEpochByUser);
+}
+
+export function cancelLiveActivityRotationForUser(userId: string): void {
+  const cleanUserId = userId.trim();
+  if (!cleanUserId) return;
+  bumpRotationEpochForUser(cleanUserId);
+}
+
+function clearRotationStateForUser(userId: string): void {
+  bumpRotationEpochForUser(userId);
   rotationCursorByUser.delete(userId);
   rotationTicksByUser.delete(userId);
 }
@@ -171,6 +187,7 @@ function trimBoundedMap<K, V>(map: Map<K, V>): void {
 }
 
 export function resetLiveActivityPushForTesting(): void {
+  liveActivityGlobalEpoch += 1;
   liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
   liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
   liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
@@ -185,6 +202,7 @@ export function resetLiveActivityPushForTesting(): void {
   pendingRotationTimers.clear();
   rotationCursorByUser.clear();
   rotationTicksByUser.clear();
+  rotationEpochByUser.clear();
   lastDispatchedDigests.clear();
   pendingStartFlightByUser.clear();
   unresolvedWaitByServerSession.clear();
@@ -192,6 +210,7 @@ export function resetLiveActivityPushForTesting(): void {
 }
 
 export function cancelPendingLiveActivityTimers(): void {
+  liveActivityGlobalEpoch += 1;
   for (const timer of pendingDebounceTimers.values()) {
     clearTimeout(timer);
   }
@@ -868,18 +887,26 @@ export async function dispatchLiveActivityForUser(
     nowMs?: number;
     transport?: LiveActivityTransport;
     reason?: LiveActivityUpdateReason;
+    rotationEpoch?: number;
+    globalEpoch?: number;
   },
 ): Promise<{ dispatched: number; alertDelivered: boolean; skipped?: string }> {
   const userId = input.userId.trim();
   if (!userId) return { dispatched: 0, alertDelivered: false, skipped: 'empty_user' };
 
+  let effectiveReason = input.reason;
   if (input.pushEvent) {
     const pendingTimer = pendingDebounceTimers.get(userId);
     if (pendingTimer) {
       clearTimeout(pendingTimer);
       pendingDebounceTimers.delete(userId);
     }
+    const prevDebouncedReason = pendingDebounceReasons.get(userId);
     pendingDebounceReasons.delete(userId);
+    if (!effectiveReason && prevDebouncedReason === 'handoff') {
+      effectiveReason = 'handoff';
+    }
+    rotationTicksByUser.delete(userId);
     const eventNowMs = input.nowMs ?? Date.now();
     if (input.pushEvent.serverId && input.pushEvent.data?.session) {
       if (input.pushEvent.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT) {
@@ -897,7 +924,21 @@ export async function dispatchLiveActivityForUser(
     }
   }
 
-  return enqueueUserDispatch(userId, () => dispatchLiveActivityForUserSerialized(db, env, userId, input));
+  if (effectiveReason === 'handoff') {
+    bumpRotationEpochForUser(userId);
+    rotationCursorByUser.delete(userId);
+    rotationTicksByUser.delete(userId);
+  }
+
+  const capturedGlobalEpoch = input.globalEpoch ?? liveActivityGlobalEpoch;
+  const capturedRotationEpoch = input.rotationEpoch ?? (rotationEpochByUser.get(userId) ?? 0);
+
+  return enqueueUserDispatch(userId, () => dispatchLiveActivityForUserSerialized(db, env, userId, {
+    ...input,
+    ...(effectiveReason ? { reason: effectiveReason } : {}),
+    globalEpoch: capturedGlobalEpoch,
+    rotationEpoch: capturedRotationEpoch,
+  }));
 }
 
 async function dispatchLiveActivityForUserSerialized(
@@ -910,8 +951,33 @@ async function dispatchLiveActivityForUserSerialized(
     nowMs?: number;
     transport?: LiveActivityTransport;
     reason?: LiveActivityUpdateReason;
+    rotationEpoch?: number;
+    globalEpoch?: number;
   },
 ): Promise<{ dispatched: number; alertDelivered: boolean; skipped?: string }> {
+  const myGlobalEpoch = input.globalEpoch ?? liveActivityGlobalEpoch;
+  const myRotationEpoch = input.rotationEpoch ?? (rotationEpochByUser.get(userId) ?? 0);
+  const isRotationDispatch = input.reason === 'rotation';
+
+  const checkRotationCancellation = (): string | null => {
+    if (myGlobalEpoch !== liveActivityGlobalEpoch) return 'rotation_cancelled';
+    if (isRotationDispatch) {
+      if (myRotationEpoch !== (rotationEpochByUser.get(userId) ?? 0)) return 'rotation_cancelled';
+      if (bridgeProvider?.hasActiveMobileSocketForUser(userId)) {
+        clearRotationStateForUser(userId);
+        return 'mobile_active';
+      }
+    }
+    return null;
+  };
+
+  if (isRotationDispatch) {
+    const cancelReason = checkRotationCancellation();
+    if (cancelReason) return { dispatched: 0, alertDelivered: false, skipped: cancelReason };
+  } else if (myGlobalEpoch !== liveActivityGlobalEpoch) {
+    return { dispatched: 0, alertDelivered: false, skipped: 'reset_cancelled' };
+  }
+
   let tokenRows: LiveActivityTokenRow[] = [];
   try {
     tokenRows = await db.query<LiveActivityTokenRow>(
@@ -941,18 +1007,28 @@ async function dispatchLiveActivityForUserSerialized(
     return { dispatched: 0, alertDelivered: false, skipped: 'db_error' };
   }
 
+  if (isRotationDispatch) {
+    const cancelReason = checkRotationCancellation();
+    if (cancelReason) return { dispatched: 0, alertDelivered: false, skipped: cancelReason };
+  } else if (myGlobalEpoch !== liveActivityGlobalEpoch) {
+    return { dispatched: 0, alertDelivered: false, skipped: 'reset_cancelled' };
+  }
+
   if (!Array.isArray(tokenRows) || tokenRows.length === 0) {
     pendingStartFlightByUser.delete(userId);
+    clearRotationStateForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'no_tokens' };
   }
   const userStatus = tokenRows[0]!.user_status;
   if (userStatus !== undefined && userStatus !== null && userStatus !== 'active') {
+    clearRotationStateForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'inactive_user' };
   }
 
   const validRows = tokenRows.filter((r) => isValidLiveActivityToken(r.token) && typeof r.bundle_id === 'string' && r.bundle_id.trim());
   if (validRows.length === 0) {
     pendingStartFlightByUser.delete(userId);
+    clearRotationStateForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'no_valid_tokens' };
   }
 
@@ -993,28 +1069,38 @@ async function dispatchLiveActivityForUserSerialized(
     attentionAlert,
     nowMs,
   );
+
+  if (isRotationDispatch) {
+    const cancelReason = checkRotationCancellation();
+    if (cancelReason) return { dispatched: 0, alertDelivered: false, skipped: cancelReason };
+  } else if (myGlobalEpoch !== liveActivityGlobalEpoch) {
+    return { dispatched: 0, alertDelivered: false, skipped: 'reset_cancelled' };
+  }
+
   if (skippedByServerMute) {
+    clearRotationStateForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'muted_server' };
   }
   if (accessLookupFailed) {
+    if (isRotationDispatch) cancelRotationTimerForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'access_error' };
   }
 
-  // Only preference-save refreshes defer when lacking relevant local bridge authority:
-  // - Non-holding pod (zero local bridges for online enabled servers) defers to the holding pod.
-  // - When sub-sessions are enabled in Live Activity display and another online server is remote,
-  //   avoid racing partial projections or emitting destructive `end`; default main-only still ends normally.
-  // - Regular state/event lifecycle stays untouched so multi-pod main-only activities always terminate.
-  if (input.reason === 'preferences') {
+  // Preference-save refreshes AND autonomous background rotation ticks defer when lacking
+  // relevant local bridge authority so non-holding pods / partial multi-pod observations never
+  // send destructive `end` or competing partial snapshots.
+  if (input.reason === 'preferences' || input.reason === 'rotation') {
     if (onlineEnabledServerCount > 0 && localBridgeCount === 0) {
+      if (isRotationDispatch) clearRotationStateForUser(userId);
       return { dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' };
     }
     if (includeSubSessionsInLiveActivity && hasUnobservedOnlineServer) {
+      if (isRotationDispatch) clearRotationStateForUser(userId);
       return { dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' };
     }
   }
 
-  if (input.reason !== 'rotation') {
+  if (!isRotationDispatch) {
     rotationTicksByUser.delete(userId);
   }
 
@@ -1029,7 +1115,11 @@ async function dispatchLiveActivityForUserSerialized(
     pendingStartFlightByUser.delete(userId);
   }
   if (!isMultiItemActive) {
-    clearRotationStateForUser(userId);
+    // Clear cursor/timer/ticks now without bumping rotationEpoch mid-dispatch so a rotation
+    // tick observing transition to 1-item or idle (`end`) is not aborted inside sendTargets.
+    cancelRotationTimerForUser(userId);
+    rotationCursorByUser.delete(userId);
+    rotationTicksByUser.delete(userId);
   }
 
   const updateTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE);
@@ -1045,11 +1135,16 @@ async function dispatchLiveActivityForUserSerialized(
   const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
   const transport = await resolveTransport(input.transport);
 
+  const canArmRotationTimer = (): boolean =>
+    myGlobalEpoch === liveActivityGlobalEpoch
+    && myRotationEpoch === (rotationEpochByUser.get(userId) ?? 0)
+    && !bridgeProvider?.hasActiveMobileSocketForUser(userId);
+
   const scheduleNextRotationIfEligible = (liveUpdateTokenCount: number) => {
     if (
-      !isMultiItemActive
+      !canArmRotationTimer()
+      || !isMultiItemActive
       || liveUpdateTokenCount <= 0
-      || bridgeProvider?.hasActiveMobileSocketForUser(userId)
     ) {
       cancelRotationTimerForUser(userId);
       return;
@@ -1060,11 +1155,17 @@ async function dispatchLiveActivityForUserSerialized(
       return;
     }
     cancelRotationTimerForUser(userId);
+    const timerGlobalEpoch = myGlobalEpoch;
+    const timerRotationEpoch = myRotationEpoch;
     const timer = setTimeout(() => {
       if (pendingRotationTimers.get(userId) === timer) {
         pendingRotationTimers.delete(userId);
       }
-      if (bridgeProvider?.hasActiveMobileSocketForUser(userId)) {
+      if (
+        timerGlobalEpoch !== liveActivityGlobalEpoch
+        || timerRotationEpoch !== (rotationEpochByUser.get(userId) ?? 0)
+        || bridgeProvider?.hasActiveMobileSocketForUser(userId)
+      ) {
         return;
       }
       const nextTick = (rotationTicksByUser.get(userId) ?? 0) + 1;
@@ -1075,6 +1176,8 @@ async function dispatchLiveActivityForUserSerialized(
         userId,
         reason: 'rotation',
         transport: input.transport,
+        rotationEpoch: timerRotationEpoch,
+        globalEpoch: timerGlobalEpoch,
       }).catch((err) => {
         logger.warn({ err, userId }, 'Scheduled Live Activity rotation update failed');
       });
@@ -1085,7 +1188,7 @@ async function dispatchLiveActivityForUserSerialized(
 
   const computeFeaturedIndexForEvent = (eventKind: 'start' | 'update' | 'end'): { index: number; advanced: boolean } | undefined => {
     if (!isMultiItemActive || eventKind === 'end') return undefined;
-    if (eventKind === 'start') {
+    if (eventKind === 'start' || input.reason === 'handoff') {
       return { index: 0, advanced: true };
     }
     const prev = rotationCursorByUser.get(userId);
@@ -1093,7 +1196,7 @@ async function dispatchLiveActivityForUserSerialized(
       return { index: 0, advanced: true };
     }
     const stepWindowMs = Math.min(8000, Math.floor(liveActivityRotationIntervalMs * 0.8));
-    if (input.reason === 'rotation' || nowMs - prev.lastAdvancedAt >= stepWindowMs) {
+    if (isRotationDispatch || nowMs - prev.lastAdvancedAt >= stepWindowMs) {
       return { index: (prev.index + 1) % activeItemCount, advanced: true };
     }
     return { index: prev.index % activeItemCount, advanced: false };
@@ -1104,6 +1207,13 @@ async function dispatchLiveActivityForUserSerialized(
     targets: LiveActivityTokenRow[],
     bypassUnchangedCheck = false,
   ): Promise<{ dispatched: number; unregisteredCount: number; alertDelivered: boolean; skipped?: string }> => {
+    if (isRotationDispatch) {
+      const cancelReason = checkRotationCancellation();
+      if (cancelReason) return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: cancelReason };
+    } else if (myGlobalEpoch !== liveActivityGlobalEpoch) {
+      return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'reset_cancelled' };
+    }
+
     const startAlert = eventKind === 'start' ? buildStartAlert(startAlertState, locale, attentionAlert) : undefined;
     const effectiveAlert = eventKind === 'start' ? startAlert : attentionAlert;
     const nextCursor = computeFeaturedIndexForEvent(eventKind);
@@ -1153,6 +1263,8 @@ async function dispatchLiveActivityForUserSerialized(
     let dispatched = 0;
     let unregisteredCount = 0;
     for (const target of targets) {
+      if (myGlobalEpoch !== liveActivityGlobalEpoch) break;
+      if (isRotationDispatch && checkRotationCancellation()) break;
       try {
         if (hasApns) {
           await runWithTransportDeadline(transport.sendApnsLiveActivity(target.token, target.bundle_id, livePayload, env));
@@ -1190,7 +1302,7 @@ async function dispatchLiveActivityForUserSerialized(
         pendingStartFlightByUser.delete(userId);
         clearRotationStateForUser(userId);
       }
-      if (nextCursor !== undefined && isMultiItemActive) {
+      if (nextCursor !== undefined && isMultiItemActive && canArmRotationTimer()) {
         const prev = rotationCursorByUser.get(userId);
         rotationCursorByUser.delete(userId);
         rotationCursorByUser.set(userId, {
@@ -1206,17 +1318,28 @@ async function dispatchLiveActivityForUserSerialized(
 
   if (updateTokens.length > 0) {
     const updateEventKind: 'update' | 'end' = isActive ? 'update' : 'end';
-    const res = await sendTargets(updateEventKind, updateTokens);
-    if (res.skipped) return { dispatched: 0, alertDelivered: false, skipped: res.skipped };
+    const bypassDigestForHandoff = input.reason === 'handoff' && isMultiItemActive && updateEventKind === 'update';
+    const res = await sendTargets(updateEventKind, updateTokens, bypassDigestForHandoff);
+    if (res.skipped) {
+      if (res.skipped === 'unchanged' && input.reason === 'handoff' && isMultiItemActive && updateEventKind === 'update') {
+        scheduleNextRotationIfEligible(updateTokens.length);
+      } else if (!isMultiItemActive) {
+        clearRotationStateForUser(userId);
+      }
+      return { dispatched: 0, alertDelivered: false, skipped: res.skipped };
+    }
     if (res.dispatched > 0) {
-      if (updateEventKind === 'update') {
+      if (updateEventKind === 'update' && isMultiItemActive) {
         scheduleNextRotationIfEligible(updateTokens.length - res.unregisteredCount);
+      } else if (!isMultiItemActive) {
+        clearRotationStateForUser(userId);
       }
       return { dispatched: res.dispatched, alertDelivered: res.alertDelivered };
     }
-    // Recover in the same cycle if every update token returned 410 Unregistered and active start tokens exist.
+    // Pure rotation ticks must never fall back to sending a `push_to_start` alert when all update tokens 410.
     if (
-      res.unregisteredCount === updateTokens.length
+      !isRotationDispatch
+      && res.unregisteredCount === updateTokens.length
       && startEligible
       && pushToStartTokens.length > 0
     ) {
@@ -1226,12 +1349,18 @@ async function dispatchLiveActivityForUserSerialized(
       if (startRes.skipped) return { dispatched: 0, alertDelivered: false, skipped: startRes.skipped };
       return { dispatched: startRes.dispatched, alertDelivered: startRes.alertDelivered };
     }
-    cancelRotationTimerForUser(userId);
+    clearRotationStateForUser(userId);
     return { dispatched: 0, alertDelivered: false };
   }
 
+  // No update tokens remain: autonomous rotation ticks must stop without starting a new Activity.
+  if (isRotationDispatch) {
+    clearRotationStateForUser(userId);
+    return { dispatched: 0, alertDelivered: false, skipped: 'rotation_no_update_token' };
+  }
+
   if (!startEligible || pushToStartTokens.length === 0) {
-    cancelRotationTimerForUser(userId);
+    clearRotationStateForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' };
   }
 
@@ -1266,26 +1395,36 @@ export function scheduleLiveActivityStateUpdate(
 
   const prevReason = pendingDebounceReasons.get(cleanUserId);
   const nextReason: LiveActivityUpdateReason =
-    options?.reason === 'state' || prevReason === 'state'
-      ? 'state'
-      : options?.reason === 'event' || prevReason === 'event'
-        ? 'event'
-        : options?.reason ?? prevReason ?? 'state';
+    options?.reason === 'handoff' || prevReason === 'handoff'
+      ? 'handoff'
+      : options?.reason === 'state' || prevReason === 'state'
+        ? 'state'
+        : options?.reason === 'event' || prevReason === 'event'
+          ? 'event'
+          : options?.reason ?? prevReason ?? 'state';
   pendingDebounceReasons.set(cleanUserId, nextReason);
-  if (nextReason === 'state' || nextReason === 'event') {
+  if (nextReason === 'handoff') {
+    bumpRotationEpochForUser(cleanUserId);
+    rotationCursorByUser.delete(cleanUserId);
+    rotationTicksByUser.delete(cleanUserId);
+  } else if (nextReason === 'state' || nextReason === 'event') {
     rotationTicksByUser.delete(cleanUserId);
   }
+
+  const scheduledGlobalEpoch = liveActivityGlobalEpoch;
 
   const flush = () => {
     pendingDebounceTimers.delete(cleanUserId);
     const flushReason = pendingDebounceReasons.get(cleanUserId);
     pendingDebounceReasons.delete(cleanUserId);
+    if (scheduledGlobalEpoch !== liveActivityGlobalEpoch) return;
     if (bridgeProvider?.hasActiveMobileSocketForUser(cleanUserId)) {
       return;
     }
     void dispatchLiveActivityForUser(db, env, {
       userId: cleanUserId,
       transport: options?.transport,
+      globalEpoch: scheduledGlobalEpoch,
       ...(flushReason ? { reason: flushReason } : {}),
     }).catch((err) => {
       logger.warn({ err, userId: cleanUserId }, 'Debounced Live Activity update failed');
@@ -1294,10 +1433,12 @@ export function scheduleLiveActivityStateUpdate(
 
   if (liveActivityDebounceMs <= 0) {
     const timer = setTimeout(flush, 0);
+    timer.unref?.();
     pendingDebounceTimers.set(cleanUserId, timer);
     return;
   }
 
   const timer = setTimeout(flush, liveActivityDebounceMs);
+  timer.unref?.();
   pendingDebounceTimers.set(cleanUserId, timer);
 }
