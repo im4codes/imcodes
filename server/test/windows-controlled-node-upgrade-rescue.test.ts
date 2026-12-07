@@ -205,7 +205,7 @@ describe('legacy Windows controlled-node upgrade rescue', () => {
 
   it('derives one signer anchor from matching current main and worker manifests', async () => {
     const version = '2026.8.3411-dev.3849';
-    const worker = JSON.stringify({
+    const makeWorker = (override: Record<string, unknown> = {}) => JSON.stringify({
       manifestVersion: 2,
       workerVersion: version,
       protocolVersion: 2,
@@ -230,24 +230,104 @@ describe('legacy Windows controlled-node upgrade rescue', () => {
         ninja: 'not-used-sdk',
         depotTools: 'a1bda5b6167435ad0666191f0353f242104f5845',
       },
+      ...override,
     });
-    const main = JSON.stringify({
+    const makeLegacyMain = (artifactOverride: Record<string, unknown> = {}, buildOverride: Record<string, unknown> = {}) => JSON.stringify({
       schemaVersion: 1,
       artifact: {
         fileName: 'imcodes-node.exe',
         os: 'win32',
         arch: 'x64',
         authenticodeSignerSha256: SIGNER_SHA256,
+        ...artifactOverride,
       },
-      build: { version },
+      build: { version, ...buildOverride },
     });
-    const read = (async (path: string) => (
-      path.endsWith('imcodes-node.exe.manifest.json') ? main : worker
-    )) as never;
-    await expect(resolveLegacyWindowsUpgradePublisherSignerSha256(version, 'C:\\artifacts', read))
+    const makeEdgeMain = (artifactOverride: Record<string, unknown> = {}, buildOverride: Record<string, unknown> = {}) => JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        fileName: 'imcodes-edge.exe',
+        os: 'win',
+        arch: 'x64',
+        abiProfile: 'edge',
+        authenticodeSignerSha256: SIGNER_SHA256,
+        ...artifactOverride,
+      },
+      build: { version, ...buildOverride },
+    });
+    const makeRead = (files: { worker?: string; legacy?: string; edge?: string }) => (async (path: string) => {
+      if (path.endsWith('imcodes-remote-desktop-worker.exe.manifest.json') && files.worker !== undefined) return files.worker;
+      if (path.endsWith('imcodes-node.exe.manifest.json') && files.legacy !== undefined) return files.legacy;
+      if (path.endsWith('imcodes-edge.exe.manifest.json') && files.edge !== undefined) return files.edge;
+      throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+    }) as never;
+
+    // 1. Legacy imcodes-node.exe.manifest.json only
+    const legacyOnlyRead = makeRead({ worker: makeWorker(), legacy: makeLegacyMain() });
+    await expect(resolveLegacyWindowsUpgradePublisherSignerSha256(version, 'C:\\artifacts', legacyOnlyRead))
       .resolves.toBe(SIGNER_SHA256);
-    await expect(resolveLegacyWindowsUpgradePublisherSignerSha256(`${version}-wrong`, 'C:\\artifacts', read))
+    await expect(resolveLegacyWindowsUpgradePublisherSignerSha256(`${version}-wrong`, 'C:\\artifacts', legacyOnlyRead))
       .rejects.toThrow('windows_release_artifact_signer_manifest_mismatch');
+
+    // 2. Edge imcodes-edge.exe.manifest.json only (os: 'win' and 'win32')
+    await expect(
+      resolveLegacyWindowsUpgradePublisherSignerSha256(
+        version,
+        '/artifacts',
+        makeRead({ worker: makeWorker(), edge: makeEdgeMain() }),
+      ),
+    ).resolves.toBe(SIGNER_SHA256);
+    await expect(
+      resolveLegacyWindowsUpgradePublisherSignerSha256(
+        version,
+        '/artifacts',
+        makeRead({ worker: makeWorker(), edge: makeEdgeMain({ os: 'win32' }) }),
+      ),
+    ).resolves.toBe(SIGNER_SHA256);
+
+    // 3. Both present and matching -> succeeds
+    await expect(
+      resolveLegacyWindowsUpgradePublisherSignerSha256(
+        version,
+        '/artifacts',
+        makeRead({ worker: makeWorker(), legacy: makeLegacyMain(), edge: makeEdgeMain() }),
+      ),
+    ).resolves.toBe(SIGNER_SHA256);
+
+    // 4. Both present, mismatch in either manifest fails closed
+    for (const badFiles of [
+      { worker: makeWorker(), legacy: makeLegacyMain(), edge: makeEdgeMain({}, { version: '2026.12.0-other.1' }) },
+      { worker: makeWorker(), legacy: makeLegacyMain({}, { version: '2026.12.0-other.1' }), edge: makeEdgeMain() },
+      { worker: makeWorker(), legacy: makeLegacyMain(), edge: makeEdgeMain({ authenticodeSignerSha256: 'c'.repeat(64) }) },
+      { worker: makeWorker(), legacy: makeLegacyMain({ authenticodeSignerSha256: 'c'.repeat(64) }), edge: makeEdgeMain() },
+      { worker: makeWorker(), edge: makeEdgeMain({ abiProfile: 'modern' }) },
+      { worker: makeWorker(), edge: makeEdgeMain({ fileName: 'imcodes-node.exe' }) },
+      { worker: makeWorker(), edge: makeEdgeMain({ os: 'linux' }) },
+      { worker: makeWorker(), edge: makeEdgeMain({ arch: 'arm64' }) },
+      { worker: makeWorker(), legacy: makeLegacyMain({ abiProfile: 'edge' }) },
+    ]) {
+      await expect(
+        resolveLegacyWindowsUpgradePublisherSignerSha256(version, '/artifacts', makeRead(badFiles)),
+      ).rejects.toThrow('windows_release_artifact_signer_manifest_mismatch');
+    }
+
+    // 5. Neither present or malformed JSON -> manifest_unavailable
+    await expect(
+      resolveLegacyWindowsUpgradePublisherSignerSha256(version, '/artifacts', makeRead({ worker: makeWorker() })),
+    ).rejects.toThrow('windows_release_artifact_manifest_unavailable');
+    await expect(
+      resolveLegacyWindowsUpgradePublisherSignerSha256(
+        version,
+        '/artifacts',
+        makeRead({ worker: makeWorker(), legacy: makeLegacyMain(), edge: '{not-json' }),
+      ),
+    ).rejects.toThrow('windows_release_artifact_manifest_unavailable');
+
+    // 6. Missing artifactDir or expectedVersion -> context_unavailable
+    await expect(resolveLegacyWindowsUpgradePublisherSignerSha256('', '/artifacts', legacyOnlyRead))
+      .rejects.toThrow('windows_release_artifact_context_unavailable');
+    await expect(resolveLegacyWindowsUpgradePublisherSignerSha256(version, '', legacyOnlyRead))
+      .rejects.toThrow('windows_release_artifact_context_unavailable');
   });
 });
 
