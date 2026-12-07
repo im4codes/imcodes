@@ -1,5 +1,5 @@
 import {
-  buildLiveActivityActiveItems,
+  buildLiveActivityProjection,
   MAX_LIVE_ACTIVITY_LABEL_LENGTH,
   MAX_LIVE_ACTIVITY_URGENT_PROMPT_LENGTH,
   type LiveActivityActiveMainSessionLike,
@@ -18,6 +18,7 @@ import {
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+  PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   resolveEffectivePushEnabledServerIds,
@@ -32,6 +33,7 @@ import type { Database } from '../db/client.js';
 import {
   listGlobalTaskSnapshotForUser,
   resolveGlobalTaskAccessDetailsForUser,
+  type ResolvedGlobalTaskServerAccess,
 } from '../db/global-task-summaries.js';
 import type { Env } from '../env.js';
 import logger from '../util/logger.js';
@@ -48,7 +50,8 @@ export interface LiveActivityTokenRow {
 export interface BridgeLiveActivityServerSnapshot {
   serverId: string;
   mainSessions: Array<LiveActivityActiveMainSessionLike & { state: string }>;
-  subSessions: Array<LiveActivityActiveSubSessionLike & { state?: string }>;
+  subSessions: Array<LiveActivityActiveSubSessionLike & { state?: string; parentSession?: string | null }>;
+  pendingQuestions?: Array<LiveActivityPendingQuestionLike & { serverId?: string | null }>;
 }
 
 export interface LiveActivityBridgeProvider {
@@ -79,12 +82,25 @@ export interface LiveActivityPushEventInput {
 
 const DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS = 400;
 const DIGEST_TTL_MS = 5 * 60 * 1000;
+const PENDING_WAIT_TTL_MS = 24 * 60 * 60 * 1000;
+const START_FLIGHT_TTL_MS = LIVE_ACTIVITY_STALE_SECONDS * 1000;
 const MAX_DIGEST_ENTRIES = 10_000;
+
+interface UnresolvedWaitEntry {
+  serverId: string;
+  sessionName: string;
+  header?: string;
+  question?: string;
+  updatedAt: number;
+}
 
 let liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastDispatchedDigests = new Map<string, { digest: string; at: number }>();
+const pendingStartFlightByUser = new Map<string, { startedAt: number; tokenKey: string }>();
+const unresolvedWaitByServerSession = new Map<string, UnresolvedWaitEntry>();
+const userDispatchQueues = new Map<string, Promise<unknown>>();
 
 export function registerLiveActivityBridgeProvider(provider: LiveActivityBridgeProvider | null): void {
   bridgeProvider = provider;
@@ -101,6 +117,9 @@ export function resetLiveActivityPushForTesting(): void {
   }
   pendingDebounceTimers.clear();
   lastDispatchedDigests.clear();
+  pendingStartFlightByUser.clear();
+  unresolvedWaitByServerSession.clear();
+  userDispatchQueues.clear();
 }
 
 export function cancelPendingLiveActivityTimers(): void {
@@ -108,6 +127,67 @@ export function cancelPendingLiveActivityTimers(): void {
     clearTimeout(timer);
   }
   pendingDebounceTimers.clear();
+}
+
+export function clearLiveActivityPendingStartForUser(userId: string): void {
+  const cleanUserId = userId.trim();
+  if (cleanUserId) {
+    pendingStartFlightByUser.delete(cleanUserId);
+  }
+}
+
+export function recordPendingLiveActivityWait(
+  serverId: string,
+  sessionName: string,
+  opts?: { header?: string; question?: string; nowMs?: number },
+): void {
+  const sid = serverId.trim();
+  const sname = sessionName.trim();
+  if (!sid || !sname) return;
+  const key = `${sid}\u0000${sname}`;
+  unresolvedWaitByServerSession.delete(key);
+  unresolvedWaitByServerSession.set(key, {
+    serverId: sid,
+    sessionName: sname,
+    ...(opts?.header?.trim() ? { header: opts.header.trim() } : {}),
+    ...(opts?.question?.trim() ? { question: opts.question.trim() } : {}),
+    updatedAt: opts?.nowMs ?? Date.now(),
+  });
+  while (unresolvedWaitByServerSession.size > MAX_DIGEST_ENTRIES) {
+    const oldest = unresolvedWaitByServerSession.keys().next().value;
+    if (oldest === undefined) break;
+    unresolvedWaitByServerSession.delete(oldest);
+  }
+}
+
+export function clearPendingLiveActivityWait(serverId: string, sessionName: string): boolean {
+  const sid = serverId.trim();
+  const sname = sessionName.trim();
+  if (!sid || !sname) return false;
+  return unresolvedWaitByServerSession.delete(`${sid}\u0000${sname}`);
+}
+
+export function clearPendingLiveActivityWaitsForServer(serverId: string): void {
+  const sid = serverId.trim();
+  if (!sid) return;
+  const prefix = `${sid}\u0000`;
+  for (const key of [...unresolvedWaitByServerSession.keys()]) {
+    if (key.startsWith(prefix)) {
+      unresolvedWaitByServerSession.delete(key);
+    }
+  }
+}
+
+function enqueueUserDispatch<T>(userId: string, task: () => Promise<T>): Promise<T> {
+  const prev = userDispatchQueues.get(userId) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(task);
+  const cleanup = run.finally(() => {
+    if (userDispatchQueues.get(userId) === cleanup) {
+      userDispatchQueues.delete(userId);
+    }
+  });
+  userDispatchQueues.set(userId, cleanup);
+  return run;
 }
 
 function recordDigest(userId: string, digest: string, nowMs: number): void {
@@ -153,11 +233,46 @@ function extractAttentionAlert(event?: LiveActivityPushEventInput): LiveActivity
   };
 }
 
+function buildStartAlert(
+  contentState: LiveActivityContentState,
+  locale: string | undefined,
+  attentionAlert: LiveActivityApnsAlert | undefined,
+): LiveActivityApnsAlert {
+  if (attentionAlert) return attentionAlert;
+  const isZh = typeof locale === 'string' && locale.toLowerCase().startsWith('zh');
+  const title = cleanLabel(contentState.activeLabel) || 'IM.codes';
+  let body = cleanUrgentPrompt(contentState.urgentPrompt);
+  if (!body) {
+    if (contentState.waitingCount > 0) {
+      body = isZh ? `${contentState.waitingCount} 项等待处理` : `${contentState.waitingCount} waiting`;
+    } else if (contentState.runningCount > 0) {
+      body = isZh ? `${contentState.runningCount} 项运行中` : `${contentState.runningCount} running`;
+    } else {
+      body = isZh ? '会话活动中' : 'Session active';
+    }
+  }
+  return { title, body };
+}
+
 function isUrgentPromptEventType(type?: PushNotificationType): boolean {
   return type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
     || type === PUSH_NOTIFICATION_TYPE_SESSION_ERROR
     || type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
     || type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+}
+
+function isSessionAllowedByAccess(
+  access: ResolvedGlobalTaskServerAccess | undefined,
+  sessionName: string,
+  parentSession?: string | null,
+): boolean {
+  if (!access) return false;
+  if (access.scope !== 'sessions') return true;
+  const allowed = access.allowedBrainSessions;
+  if (!allowed || allowed.size === 0) return false;
+  if (allowed.has(sessionName)) return true;
+  if (parentSession && allowed.has(parentSession)) return true;
+  return false;
 }
 
 async function resolveTransport(overrides?: LiveActivityTransport): Promise<LiveActivityTransport> {
@@ -185,6 +300,7 @@ async function buildContentStateForUser(
     accesses: [],
     earliestExpiresAt: null,
   }));
+  const accessByServerId = new Map(accesses.accesses.map((a) => [a.server.id, a]));
   const allServerIds = accesses.accesses.map((a) => a.server.id);
   const enabledServerIds = resolveEffectivePushEnabledServerIds(rawEnabledServerIds, allServerIds);
   const enabledServerSet = new Set(enabledServerIds);
@@ -218,29 +334,55 @@ async function buildContentStateForUser(
   const bridgeSnapshots = bridgeProvider && enabledServerIds.length > 0
     ? bridgeProvider.getUserServerSnapshots(userId, enabledServerSet)
     : [];
-  const bridgeByServerId = new Map(bridgeSnapshots.map((entry) => [entry.serverId, entry]));
 
   type ScopedMainSession = LiveActivityActiveMainSessionLike & { serverId: string; state: string };
-  type ScopedSubSession = LiveActivityActiveSubSessionLike & { serverId: string; state?: string };
+  type ScopedSubSession = LiveActivityActiveSubSessionLike & { serverId: string; state?: string; parentSession?: string | null };
 
   const visibleMainSessions: ScopedMainSession[] = [];
   const mainByServerAndName = new Map<string, ScopedMainSession>();
   for (const brain of snapshot?.brains ?? []) {
     if (!enabledServerSet.has(brain.serverId)) continue;
+    const access = accessByServerId.get(brain.serverId);
+    if (access && !isSessionAllowedByAccess(access, brain.sessionName)) continue;
     const key = `${brain.serverId}\u0000${brain.sessionName}`;
-    const entry: ScopedMainSession = {
+    mainByServerAndName.set(key, {
       serverId: brain.serverId,
       name: brain.sessionName,
       label: brain.label,
       project: brain.projectName,
       agentType: brain.agentType,
       state: brain.state,
-    };
-    mainByServerAndName.set(key, entry);
+    });
   }
+
+  const subSessions: ScopedSubSession[] = [];
+  const subParentByKey = new Map<string, string | null>();
+  const rawPendingQuestionMap = new Map<string, LiveActivityPendingQuestionLike & { serverId: string }>();
+
   for (const bridgeSnap of bridgeSnapshots) {
     if (!enabledServerSet.has(bridgeSnap.serverId)) continue;
+    const access = accessByServerId.get(bridgeSnap.serverId);
+    if (!access) continue;
+
+    for (const sub of bridgeSnap.subSessions) {
+      const parentSession = sub.parentSession ?? null;
+      const subKey = `${bridgeSnap.serverId}\u0000${sub.sessionName}`;
+      subParentByKey.set(subKey, parentSession);
+      if (access.scope === 'sessions') {
+        if (!parentSession || !access.allowedBrainSessions?.has(parentSession)) continue;
+      }
+      subSessions.push({
+        serverId: bridgeSnap.serverId,
+        sessionName: sub.sessionName,
+        label: sub.label,
+        type: sub.type,
+        state: sub.state,
+        parentSession,
+      });
+    }
+
     for (const liveMain of bridgeSnap.mainSessions) {
+      if (access.scope === 'sessions' && !access.allowedBrainSessions?.has(liveMain.name)) continue;
       const key = `${bridgeSnap.serverId}\u0000${liveMain.name}`;
       const existing = mainByServerAndName.get(key);
       mainByServerAndName.set(key, {
@@ -252,39 +394,117 @@ async function buildContentStateForUser(
         state: liveMain.state,
       });
     }
-  }
-  for (const session of mainByServerAndName.values()) {
-    visibleMainSessions.push(session);
-  }
 
-  const subSessions: ScopedSubSession[] = [];
-  for (const [serverId, bridgeSnap] of bridgeByServerId) {
-    if (!enabledServerSet.has(serverId)) continue;
-    for (const sub of bridgeSnap.subSessions) {
-      subSessions.push({
-        serverId,
-        sessionName: sub.sessionName,
-        label: sub.label,
-        type: sub.type,
-        state: sub.state,
+    for (const q of bridgeSnap.pendingQuestions ?? []) {
+      const sessionName = q.sessionName?.trim();
+      if (!sessionName) continue;
+      const qServerId = q.serverId?.trim() || bridgeSnap.serverId;
+      if (qServerId !== bridgeSnap.serverId) continue;
+      const parent = subParentByKey.get(`${qServerId}\u0000${sessionName}`) ?? null;
+      if (!isSessionAllowedByAccess(access, sessionName, parent)) continue;
+      rawPendingQuestionMap.set(`${qServerId}\u0000${sessionName}`, {
+        serverId: qServerId,
+        sessionName,
+        ...(q.questions ? { questions: q.questions } : {}),
       });
     }
   }
 
-  const runningMain = visibleMainSessions.filter((s) => isWorkingSessionState(s.state));
-  const runningSubs = subSessions.filter((s) => isWorkingSessionState(s.state));
-
-  const pendingQuestions: Array<LiveActivityPendingQuestionLike & { serverId?: string | null }> = [];
-  if (pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT && pushEvent.data?.session) {
-    pendingQuestions.push({
-      serverId: pushEvent.serverId ?? null,
-      sessionName: pushEvent.data.session,
-      questions: pushEvent.body ? [{ header: pushEvent.title, question: pushEvent.body }] : undefined,
-    });
+  for (const session of mainByServerAndName.values()) {
+    visibleMainSessions.push(session);
   }
 
-  const activeTasks: LiveActivityActiveTaskLike[] = snapshot?.tasks ?? [];
-  const activeItems = buildLiveActivityActiveItems(
+  // Merge unresolved persistent waiting prompts for enabled & authorized sessions.
+  for (const [key, entry] of unresolvedWaitByServerSession.entries()) {
+    if (nowMs - entry.updatedAt > PENDING_WAIT_TTL_MS) {
+      unresolvedWaitByServerSession.delete(key);
+      continue;
+    }
+    if (!enabledServerSet.has(entry.serverId)) continue;
+    const access = accessByServerId.get(entry.serverId);
+    if (!access) continue;
+    const parent = subParentByKey.get(key) ?? null;
+    if (!isSessionAllowedByAccess(access, entry.sessionName, parent)) continue;
+    if (!rawPendingQuestionMap.has(key)) {
+      rawPendingQuestionMap.set(key, {
+        serverId: entry.serverId,
+        sessionName: entry.sessionName,
+        ...(entry.header || entry.question
+          ? {
+              questions: [
+                {
+                  ...(entry.header ? { header: entry.header } : {}),
+                  ...(entry.question ? { question: entry.question } : {}),
+                },
+              ],
+            }
+          : {}),
+      });
+    }
+  }
+
+  // Also ensure an immediate waiting pushEvent with authorized scope enters pendingQuestions.
+  let pushEventMatchesAccess = true;
+  if (pushEvent?.serverId) {
+    const pushAccess = accessByServerId.get(pushEvent.serverId);
+    if (!pushAccess) {
+      pushEventMatchesAccess = false;
+    } else if (pushEvent.data?.session) {
+      const parent = subParentByKey.get(`${pushEvent.serverId}\u0000${pushEvent.data.session}`) ?? null;
+      pushEventMatchesAccess = isSessionAllowedByAccess(pushAccess, pushEvent.data.session, parent);
+    }
+  }
+  if (
+    pushEventMatchesAccess
+    && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    && pushEvent.data?.session
+  ) {
+    const qServerId = pushEvent.serverId?.trim() || '';
+    const key = `${qServerId}\u0000${pushEvent.data.session}`;
+    if (qServerId && enabledServerSet.has(qServerId)) {
+      rawPendingQuestionMap.set(key, {
+        serverId: qServerId,
+        sessionName: pushEvent.data.session,
+        questions: pushEvent.body || pushEvent.title
+          ? [{ header: pushEvent.title, question: pushEvent.body }]
+          : undefined,
+      });
+    } else if (!qServerId) {
+      rawPendingQuestionMap.set(key, {
+        serverId: null as unknown as string,
+        sessionName: pushEvent.data.session,
+        questions: pushEvent.body || pushEvent.title
+          ? [{ header: pushEvent.title, question: pushEvent.body }]
+          : undefined,
+      });
+    }
+  }
+
+  const pendingQuestions = [...rawPendingQuestionMap.values()];
+  const pendingQuestionKeys = new Set(
+    pendingQuestions.map((q) => `${q.serverId ?? ''}\u0000${q.sessionName}`),
+  );
+
+  const runningMain = visibleMainSessions.filter(
+    (s) =>
+      isWorkingSessionState(s.state)
+      && s.state !== 'permission'
+      && !pendingQuestionKeys.has(`${s.serverId}\u0000${s.name}`),
+  );
+  const runningSubs = subSessions.filter(
+    (s) =>
+      isWorkingSessionState(s.state)
+      && s.state !== 'permission'
+      && !pendingQuestionKeys.has(`${s.serverId}\u0000${s.sessionName}`),
+  );
+
+  const activeTasks: LiveActivityActiveTaskLike[] = (snapshot?.tasks ?? []).filter((t) => {
+    if (!t.serverId) return true;
+    const access = accessByServerId.get(t.serverId);
+    return access ? isSessionAllowedByAccess(access, t.brainSession ?? '') : false;
+  });
+
+  const projection = buildLiveActivityProjection(
     {
       visibleMainSessions,
       subSessions,
@@ -297,37 +517,23 @@ async function buildContentStateForUser(
     { includeKey: true },
   );
 
-  const nonTerminalTasks = activeItems.filter((item) => Boolean(item.taskId));
-  const activeRunningTaskItems = nonTerminalTasks.filter((item) => item.state === 'running').length;
-  const blockedTaskItems = activeItems.filter((item) => item.state === 'waiting').length;
+  const runningCount = projection.runningCount;
+  const waitingCount =
+    pushEventMatchesAccess && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+      ? Math.max(1, projection.waitingCount)
+      : projection.waitingCount;
+  const totalCount = Math.max(runningCount + waitingCount, projection.totalCount);
 
-  const sessionRunningCount = runningMain.length + runningSubs.length;
-  const runningCount = Math.max(sessionRunningCount, activeRunningTaskItems);
-  const waitingCount = pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
-    ? Math.max(1, blockedTaskItems)
-    : blockedTaskItems;
-  const totalCount = Math.max(
-    runningCount + waitingCount,
-    visibleMainSessions.length + subSessions.length,
-    nonTerminalTasks.length,
-  );
-
-  const attentionItem = activeItems.find((item) => item.state === 'waiting' || item.isAbnormal);
-  const activeLabel = cleanLabel(attentionItem?.label)
+  const activeLabel = cleanLabel(projection.attentionItem?.label)
     ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
-    ?? cleanLabel(activeItems[0]?.label)
-    ?? cleanLabel(pushEvent?.title);
+    ?? cleanLabel(projection.activeItems[0]?.label)
+    ?? (pushEventMatchesAccess ? cleanLabel(pushEvent?.title) : undefined);
 
-  const urgentPrompt = isUrgentPromptEventType(pushEvent?.type)
-    ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(attentionItem?.detail))
-    : cleanUrgentPrompt(attentionItem?.detail);
+  const urgentPrompt = pushEventMatchesAccess && isUrgentPromptEventType(pushEvent?.type)
+    ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.attentionDetail))
+    : cleanUrgentPrompt(projection.attentionDetail);
 
-  let oldestActiveStartedAt = nowMs;
-  for (const item of activeItems) {
-    if (typeof item.startedAt === 'number' && Number.isFinite(item.startedAt) && item.startedAt > 0 && item.startedAt < oldestActiveStartedAt) {
-      oldestActiveStartedAt = item.startedAt;
-    }
-  }
+  const oldestActiveStartedAt = projection.oldestActiveStartedAt ?? nowMs;
 
   return {
     contentState: {
@@ -337,7 +543,7 @@ async function buildContentStateForUser(
       ...(activeLabel ? { activeLabel } : {}),
       ...(urgentPrompt ? { urgentPrompt } : {}),
       ...(locale ? { locale } : {}),
-      activeItems,
+      activeItems: projection.activeItems,
       updatedAt: nowMs,
     },
     oldestActiveStartedAt,
@@ -358,6 +564,43 @@ export async function dispatchLiveActivityForUser(
   const userId = input.userId.trim();
   if (!userId) return { dispatched: 0, skipped: 'empty_user' };
 
+  if (input.pushEvent) {
+    const pendingTimer = pendingDebounceTimers.get(userId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingDebounceTimers.delete(userId);
+    }
+    const eventNowMs = input.nowMs ?? Date.now();
+    if (input.pushEvent.serverId && input.pushEvent.data?.session) {
+      if (input.pushEvent.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT) {
+        recordPendingLiveActivityWait(input.pushEvent.serverId, input.pushEvent.data.session, {
+          header: input.pushEvent.title,
+          question: input.pushEvent.body,
+          nowMs: eventNowMs,
+        });
+      } else if (
+        input.pushEvent.type === PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
+        || input.pushEvent.type === PUSH_NOTIFICATION_TYPE_SESSION_ERROR
+      ) {
+        clearPendingLiveActivityWait(input.pushEvent.serverId, input.pushEvent.data.session);
+      }
+    }
+  }
+
+  return enqueueUserDispatch(userId, () => dispatchLiveActivityForUserSerialized(db, env, userId, input));
+}
+
+async function dispatchLiveActivityForUserSerialized(
+  db: Database,
+  env: Env,
+  userId: string,
+  input: {
+    userId: string;
+    pushEvent?: LiveActivityPushEventInput;
+    nowMs?: number;
+    transport?: LiveActivityTransport;
+  },
+): Promise<{ dispatched: number; skipped?: string }> {
   let tokenRows: LiveActivityTokenRow[] = [];
   try {
     tokenRows = await db.query<LiveActivityTokenRow>(
@@ -378,6 +621,7 @@ export async function dispatchLiveActivityForUser(
   }
 
   if (!Array.isArray(tokenRows) || tokenRows.length === 0) {
+    pendingStartFlightByUser.delete(userId);
     return { dispatched: 0, skipped: 'no_tokens' };
   }
   const userStatus = tokenRows[0]!.user_status;
@@ -387,6 +631,7 @@ export async function dispatchLiveActivityForUser(
 
   const validRows = tokenRows.filter((r) => isValidLiveActivityToken(r.token) && typeof r.bundle_id === 'string' && r.bundle_id.trim());
   if (validRows.length === 0) {
+    pendingStartFlightByUser.delete(userId);
     return { dispatched: 0, skipped: 'no_valid_tokens' };
   }
 
@@ -407,54 +652,21 @@ export async function dispatchLiveActivityForUser(
     return { dispatched: 0, skipped: 'muted_server' };
   }
 
-  const alert = extractAttentionAlert(input.pushEvent);
+  const attentionAlert = extractAttentionAlert(input.pushEvent);
   const isActive =
     contentState.runningCount > 0
     || contentState.waitingCount > 0
     || (contentState.activeItems?.length ?? 0) > 0;
 
+  if (!isActive) {
+    pendingStartFlightByUser.delete(userId);
+  }
+
   const updateTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE);
   const pushToStartTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START);
-
-  // Only push-to-start when there is active/alerting content AND no active update token.
-  const targets = updateTokens.length > 0
-    ? updateTokens
-    : (isActive || Boolean(alert) ? pushToStartTokens : []);
-
-  if (targets.length === 0) {
-    return { dispatched: 0, skipped: 'idle_no_update_token' };
-  }
-
-  const eventKind: 'start' | 'update' | 'end' = updateTokens.length > 0
-    ? (isActive ? 'update' : 'end')
-    : 'start';
-
-  const { updatedAt: _omitUpdatedAt, ...digestState } = contentState;
-  const digest = JSON.stringify({
-    eventKind,
-    digestState,
-    tokens: targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort(),
-  });
-  if (!alert && wasRecentlyDispatched(userId, digest, nowMs)) {
-    return { dispatched: 0, skipped: 'unchanged' };
-  }
-
-  const livePayload: LiveActivityApnsPayload = {
-    aps: {
-      timestamp: nowSec,
-      event: eventKind,
-      'content-state': contentState,
-      'stale-date': nowSec + LIVE_ACTIVITY_STALE_SECONDS,
-      ...(eventKind === 'end' ? { 'dismissal-date': nowSec + LIVE_ACTIVITY_END_DISMISSAL_SECONDS } : {}),
-      ...(eventKind === 'start'
-        ? {
-            'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
-            attributes: { startedAt: oldestActiveStartedAt },
-          }
-        : {}),
-      ...(alert ? { alert } : {}),
-    },
-  };
+  const startEligible = isActive || (
+    Boolean(attentionAlert) && input.pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
+  );
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
   const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
@@ -462,33 +674,126 @@ export async function dispatchLiveActivityForUser(
   const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
   const transport = await resolveTransport(input.transport);
 
-  let dispatched = 0;
-  for (const target of targets) {
-    try {
-      if (hasApns) {
-        await transport.sendApnsLiveActivity(target.token, target.bundle_id, livePayload, env);
-      } else if (relayUrl) {
-        await transport.relayLiveActivityPush(relayUrl, target.token, target.bundle_id, livePayload, relayClientSecret);
-      }
-      dispatched += 1;
-    } catch (err) {
-      logger.warn(
-        { token: target.token.slice(0, 10) + '...', tokenKind: target.token_kind, err: err instanceof Error ? err.message : err },
-        'Live Activity dispatch failed',
-      );
-      if (isUnregisteredPushError(err)) {
-        await db.execute(
-          'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2',
-          [userId, target.token],
-        ).catch(() => {});
+  const sendTargets = async (
+    eventKind: 'start' | 'update' | 'end',
+    targets: LiveActivityTokenRow[],
+    bypassUnchangedCheck = false,
+  ): Promise<{ dispatched: number; unregisteredCount: number; skipped?: string }> => {
+    const startAlert = eventKind === 'start' ? buildStartAlert(contentState, locale, attentionAlert) : undefined;
+    const effectiveAlert = eventKind === 'start' ? startAlert : attentionAlert;
+    const { updatedAt: _omitUpdatedAt, ...digestState } = contentState;
+    const targetKey = targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort().join(',');
+
+    if (eventKind === 'start') {
+      const flight = pendingStartFlightByUser.get(userId);
+      if (
+        flight
+        && nowMs - flight.startedAt < START_FLIGHT_TTL_MS
+        && flight.tokenKey === targetKey
+      ) {
+        return { dispatched: 0, unregisteredCount: 0, skipped: 'start_pending_update_token' };
       }
     }
+
+    const digest = JSON.stringify({
+      eventKind,
+      digestState,
+      tokens: targetKey,
+    });
+    if (!bypassUnchangedCheck && !effectiveAlert && wasRecentlyDispatched(userId, digest, nowMs)) {
+      return { dispatched: 0, unregisteredCount: 0, skipped: 'unchanged' };
+    }
+
+    const livePayload: LiveActivityApnsPayload = {
+      aps: {
+        timestamp: nowSec,
+        event: eventKind,
+        'content-state': contentState,
+        'stale-date': nowSec + LIVE_ACTIVITY_STALE_SECONDS,
+        ...(eventKind === 'end' ? { 'dismissal-date': nowSec + LIVE_ACTIVITY_END_DISMISSAL_SECONDS } : {}),
+        ...(eventKind === 'start'
+          ? {
+              'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+              attributes: { startedAt: oldestActiveStartedAt },
+            }
+          : {}),
+        ...(effectiveAlert ? { alert: effectiveAlert } : {}),
+      },
+    };
+
+    let dispatched = 0;
+    let unregisteredCount = 0;
+    for (const target of targets) {
+      try {
+        if (hasApns) {
+          await transport.sendApnsLiveActivity(target.token, target.bundle_id, livePayload, env);
+        } else if (relayUrl) {
+          await transport.relayLiveActivityPush(relayUrl, target.token, target.bundle_id, livePayload, relayClientSecret);
+        }
+        dispatched += 1;
+        if (eventKind === 'end' && target.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {
+          await db.execute(
+            'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3',
+            [userId, target.token, LIVE_ACTIVITY_TOKEN_KIND_UPDATE],
+          ).catch(() => {});
+        }
+      } catch (err) {
+        logger.warn(
+          { token: target.token.slice(0, 10) + '...', tokenKind: target.token_kind, err: err instanceof Error ? err.message : err },
+          'Live Activity dispatch failed',
+        );
+        if (isUnregisteredPushError(err)) {
+          unregisteredCount += 1;
+          await db.execute(
+            'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2',
+            [userId, target.token],
+          ).catch(() => {});
+        }
+      }
+    }
+
+    if (dispatched > 0) {
+      recordDigest(userId, digest, nowMs);
+      if (eventKind === 'start') {
+        pendingStartFlightByUser.set(userId, { startedAt: nowMs, tokenKey: targetKey });
+        while (pendingStartFlightByUser.size > MAX_DIGEST_ENTRIES) {
+          const oldest = pendingStartFlightByUser.keys().next().value;
+          if (oldest === undefined) break;
+          pendingStartFlightByUser.delete(oldest);
+        }
+      } else if (eventKind === 'end') {
+        pendingStartFlightByUser.delete(userId);
+      }
+    }
+    return { dispatched, unregisteredCount };
+  };
+
+  if (updateTokens.length > 0) {
+    const updateEventKind: 'update' | 'end' = isActive ? 'update' : 'end';
+    const res = await sendTargets(updateEventKind, updateTokens);
+    if (res.skipped) return { dispatched: 0, skipped: res.skipped };
+    if (res.dispatched > 0) return { dispatched: res.dispatched };
+    // Recover in the same cycle if every update token returned 410 Unregistered and active start tokens exist.
+    if (
+      res.unregisteredCount === updateTokens.length
+      && startEligible
+      && pushToStartTokens.length > 0
+    ) {
+      pendingStartFlightByUser.delete(userId);
+      const startRes = await sendTargets('start', pushToStartTokens, true);
+      if (startRes.skipped) return { dispatched: 0, skipped: startRes.skipped };
+      return { dispatched: startRes.dispatched };
+    }
+    return { dispatched: 0 };
   }
 
-  if (dispatched > 0) {
-    recordDigest(userId, digest, nowMs);
+  if (!startEligible || pushToStartTokens.length === 0) {
+    return { dispatched: 0, skipped: 'idle_no_update_token' };
   }
-  return { dispatched };
+
+  const startRes = await sendTargets('start', pushToStartTokens);
+  if (startRes.skipped) return { dispatched: 0, skipped: startRes.skipped };
+  return { dispatched: startRes.dispatched };
 }
 
 export async function dispatchLiveActivityForPushEvent(

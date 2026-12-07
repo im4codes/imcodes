@@ -42,6 +42,7 @@ export async function preparePushNotificationsForAccountSwitch(
   ]);
   await waitForInFlightPushRegistrations();
 
+  let deferredConfirmedFailure: PushSwitchTeardownResult | null = null;
   const liveActivityTargets = await getRegisteredLiveActivityTargets(options?.serverUrl, options?.fromUserId);
   for (const laTarget of liveActivityTargets) {
     const saved = laTarget.userId
@@ -55,7 +56,12 @@ export async function preparePushNotificationsForAccountSwitch(
       || saved?.apiKey?.trim()
       || (!laTarget.userId ? (await getAuthKey(laTarget.serverUrl).catch(() => null))?.trim() : null)
       || null;
-    if (!bearerKey) continue;
+    if (!bearerKey) {
+      if (options?.requireConfirmed && !deferredConfirmedFailure) {
+        deferredConfirmedFailure = { ok: false, error: 'missing_credentials' };
+      }
+      continue;
+    }
     let res: Response | null = null;
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -85,12 +91,20 @@ export async function preparePushNotificationsForAccountSwitch(
         laTarget.userId ?? options?.fromUserId ?? null,
         laTarget.token,
       );
+      continue;
+    }
+    if (options?.requireConfirmed && !deferredConfirmedFailure) {
+      deferredConfirmedFailure = {
+        ok: false,
+        status: res?.status ?? 0,
+        error: 'live_activity_unregister_failed',
+      };
     }
   }
 
   const targets = await getRegisteredPushTargets(options?.serverUrl, options?.fromUserId);
   if (targets.length === 0) {
-    return { ok: true };
+    return deferredConfirmedFailure ?? { ok: true };
   }
 
   for (const target of targets) {
@@ -198,5 +212,5 @@ export async function preparePushNotificationsForAccountSwitch(
     }
   }
 
-  return { ok: true };
+  return deferredConfirmedFailure ?? { ok: true };
 }

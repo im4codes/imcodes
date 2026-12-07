@@ -727,7 +727,14 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(laListeners).toHaveLength(1);
     laListeners[0]?.({ pushToStartToken: 'b'.repeat(64), bundleId: 'app.imcodes' });
     laListeners[0]?.({ updateToken: '', pushToStartToken: null });
-    expect(events).toEqual([{ pushToStartToken: 'b'.repeat(64), bundleId: 'app.imcodes' }]);
+    laListeners[0]?.({ token: 'c'.repeat(64), tokenKind: 'pushToStart', valid: true, bundleId: 'com.im.codes' });
+    laListeners[0]?.({ token: '', tokenKind: 'update', valid: false, invalidated: true, bundleId: 'com.im.codes' });
+    expect(events).toEqual([
+      { pushToStartToken: 'b'.repeat(64), bundleId: 'app.imcodes' },
+      { updateTokenCleared: true, pushToStartTokenCleared: true },
+      { pushToStartToken: 'c'.repeat(64), bundleId: 'com.im.codes' },
+      { updateTokenCleared: true, bundleId: 'com.im.codes' },
+    ]);
 
     dispose();
     await Promise.resolve();
@@ -735,5 +742,9 @@ describe('pro-extension thin Capacitor bridge', () => {
 
     getTokensMock.mockRejectedValueOnce(new Error('native error'));
     expect(await getNativeProLiveActivityPushTokens()).toBeNull();
+
+    // Unresolved native getter times out cleanly fail-open
+    getTokensMock.mockImplementationOnce(() => new Promise(() => {}));
+    expect(await getNativeProLiveActivityPushTokens(15)).toBeNull();
   });
 });

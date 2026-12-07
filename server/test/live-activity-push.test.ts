@@ -73,6 +73,7 @@ import {
   sendApnsLiveActivity,
 } from '../src/routes/push.js';
 import { dispatchLiveActivityForUser,
+  dispatchLiveActivityForPushEvent,
   registerLiveActivityBridgeProvider,
   resetLiveActivityPushForTesting,
   scheduleLiveActivityStateUpdate,
@@ -256,6 +257,42 @@ describe('Live Activity remote push & registration', () => {
       'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3',
       ['user-123', VALID_TOKEN_64, 'update'],
     );
+
+    // 5. Rejects malformed JSON / non-object JSON / invalid token on DELETE instead of wiping all user tokens
+    mockDb.execute.mockClear();
+    const malformedDelete = await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    expect(malformedDelete.status).toBe(400);
+
+    const nonObjectDelete = await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    expect(nonObjectDelete.status).toBe(400);
+
+    const badTokenDelete = await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'too-short' }),
+    });
+    expect(badTokenDelete.status).toBe(400);
+    expect(mockDb.execute).not.toHaveBeenCalled();
+
+    // 6. Explicit empty body on DELETE clears caller tokens intentionally
+    mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
+    const emptyBodyDelete = await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token' },
+    });
+    expect(emptyBodyDelete.status).toBe(200);
+    expect(mockDb.execute).toHaveBeenCalledWith(
+      'DELETE FROM live_activity_tokens WHERE user_id = $1',
+      ['user-123'],
+    );
   });
 
   it('caps ActivityKit APNs payloads at <= 4096 UTF-8 bytes even with CJK prompts and 4 rich items', () => {
@@ -303,6 +340,37 @@ describe('Live Activity remote push & registration', () => {
     expect(bytes).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
     expect(payload.aps.event).toBe('start');
     expect(payload.aps['attributes-type']).toBe(LIVE_ACTIVITY_ATTRIBUTES_TYPE);
+    expect(payload.aps.attributes).toEqual({ startedAt: 1_700_000_000_000 });
+    expect(payload.aps.alert).toBeTruthy();
+    expect(typeof payload.aps.alert?.title).toBe('string');
+    expect((payload.aps.alert?.title ?? '').length).toBeGreaterThan(0);
+
+    // Extreme oversized attributes + title/body still preserves required start alert & attributes <= 4096 bytes
+    const extremeStart = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'start',
+        'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+        attributes: { startedAt: 1_700_000_000_000 },
+        alert: {
+          title: '非常长的主标题'.repeat(600),
+          body: longCjk.repeat(4),
+          sound: 'default',
+        },
+        'content-state': {
+          runningCount: 3,
+          waitingCount: 1,
+          totalCount: 4,
+          activeLabel: '极长标签'.repeat(40),
+          urgentPrompt: longCjk,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(extremeStart), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(extremeStart.aps.event).toBe('start');
+    expect(extremeStart.aps['attributes-type']).toBe(LIVE_ACTIVITY_ATTRIBUTES_TYPE);
+    expect(extremeStart.aps.alert?.title.length).toBeGreaterThan(0);
   });
 
   it('sends liveactivity APNs headers, chooses priority 10 vs 5, falls back to sandbox on BadDeviceToken, and handles relay', async () => {
@@ -364,6 +432,28 @@ describe('Live Activity remote push & registration', () => {
     expect(calls).toHaveLength(3);
     expect(calls[2]!.headers['apns-priority']).toBe('10');
     expect(calls[2]!.headers['apns-topic']).toBe('com.im.codes.push-type.liveactivity');
+
+    // 3. Relay rejects event='start' missing required ActivityKit alert
+    const invalidRelayStart = await testApp.request('/api/push/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: PUSH_RELAY_KIND_LIVE_ACTIVITY,
+        token: VALID_TOKEN_64,
+        bundleId: 'com.im.codes',
+        liveActivityPayload: {
+          aps: {
+            timestamp: 1_700_000_020,
+            event: 'start',
+            'attributes-type': LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+            attributes: { startedAt: 1_700_000_020_000 },
+            'content-state': { runningCount: 1, waitingCount: 0, updatedAt: 1_700_000_020_000 },
+          },
+        },
+      }),
+    });
+    expect(invalidRelayStart.status).toBe(400);
+    expect(calls).toHaveLength(3);
   });
 
   it('incurs zero extra DB queries or APNs traffic for users without Live Activity tokens', async () => {
@@ -395,7 +485,7 @@ describe('Live Activity remote push & registration', () => {
       { status: 410, body: '{"reason":"Unregistered"}' },
     ]);
 
-    // Case A: push_to_start token when user has running task -> sends event: 'start'
+    // Case A: push_to_start token without pushEvent sends valid ActivityKit start wire payload (alert + attributes-type + attributes + priority 10)
     listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
       tasks: [
         {
@@ -433,9 +523,18 @@ describe('Live Activity remote push & registration', () => {
       nowMs: 1_700_000_050_000,
     });
     expect(startRes).toEqual({ dispatched: 1 });
-    expect((calls[0]!.body.aps as Record<string, unknown>).event).toBe('start');
-    expect((calls[0]!.body.aps as Record<string, unknown>)['attributes-type']).toBe(LIVE_ACTIVITY_ATTRIBUTES_TYPE);
-    expect((calls[0]!.body.aps as Record<string, unknown>)['content-state']).toMatchObject({
+    expect(calls[0]!.headers['apns-priority']).toBe('10');
+    const startAps = calls[0]!.body.aps as Record<string, unknown>;
+    expect(startAps.event).toBe('start');
+    expect(startAps['attributes-type']).toBe(LIVE_ACTIVITY_ATTRIBUTES_TYPE);
+    expect(startAps.attributes).toEqual({ startedAt: 1_700_000_000_000 });
+    expect(startAps.alert).toMatchObject({
+      title: expect.any(String),
+      body: expect.any(String),
+    });
+    expect((startAps.alert as { title: string; body: string }).title.length).toBeGreaterThan(0);
+    expect((startAps.alert as { title: string; body: string }).body.length).toBeGreaterThan(0);
+    expect(startAps['content-state']).toMatchObject({
       runningCount: 1,
       waitingCount: 0,
       locale: 'zh-CN',
@@ -701,5 +800,298 @@ describe('Live Activity remote push & registration', () => {
       },
     ]);
     expect(WsBridge.hasActiveMobileSocketForUser('user-bridge')).toBe(false);
+  });
+
+  it('enforces session-level Global Task ACL boundaries and server-scoped label resolution across servers', async () => {
+    const sendMock = vi.fn(async () => {});
+    const relayMock = vi.fn(async () => {});
+    const env = {
+      DB: mockDb,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+    } as any;
+
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+      accesses: [
+        {
+          server: { id: 'srv-shared', name: 'Shared Box', status: 'online' },
+          scope: 'sessions',
+          allowedBrainSessions: new Set(['deck_same_brain']),
+        },
+        {
+          server: { id: 'srv-full', name: 'Full Box', status: 'online' },
+          scope: 'full',
+        },
+      ],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-shared', serverName: 'Shared Box', serverOnline: true, sessionName: 'deck_same_brain', projectName: 'SharedApp', label: 'Shared Brain', state: 'running', agentType: 'claude-code-sdk' },
+        { serverId: 'srv-full', serverName: 'Full Box', serverOnline: true, sessionName: 'deck_same_brain', projectName: 'FullApp', label: 'Full Brain', state: 'idle', agentType: 'codex-sdk' },
+      ],
+      servers: [
+        { id: 'srv-shared', name: 'Shared Box', online: true },
+        { id: 'srv-full', name: 'Full Box', online: true },
+      ],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: 1_700_000_000_000,
+    });
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-shared',
+          mainSessions: [
+            { name: 'deck_same_brain', label: 'Shared Brain Live', agentType: 'claude-code-sdk', state: 'running' },
+            { name: 'deck_unauthorized_brain', label: 'Secret Owner Brain', agentType: 'codex-sdk', state: 'running' },
+          ],
+          subSessions: [
+            { sessionName: 'deck_sub_allowed', label: 'Allowed Sub', type: 'codex-sdk', state: 'running', parentSession: 'deck_same_brain' },
+            { sessionName: 'deck_sub_forbidden', label: 'Secret Sub', type: 'codex-sdk', state: 'running', parentSession: 'deck_unauthorized_brain' },
+            { sessionName: 'deck_sub_orphan', label: 'No Parent Sub', type: 'codex-sdk', state: 'running', parentSession: null },
+          ],
+          pendingQuestions: [
+            { serverId: 'srv-shared', sessionName: 'deck_same_brain', questions: [{ question: 'Approve shared deploy?' }] },
+            { serverId: 'srv-shared', sessionName: 'deck_unauthorized_brain', questions: [{ question: 'Secret question' }] },
+          ],
+        },
+        {
+          serverId: 'srv-full',
+          mainSessions: [
+            { name: 'deck_same_brain', label: 'Full Brain Live', agentType: 'codex-sdk', state: 'running' },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-shared', 'srv-full'],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-acl',
+      transport: { sendApnsLiveActivity: sendMock, relayLiveActivityPush: relayMock },
+    });
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    const state = sendMock.mock.calls[0]![2].aps['content-state'];
+    const labels = (state.activeItems ?? []).map((i: { label: string }) => i.label);
+    expect(labels).not.toContain('Secret Owner Brain');
+    expect(labels).not.toContain('Secret Sub');
+    expect(labels).not.toContain('No Parent Sub');
+    expect(state.waitingCount).toBe(1);
+    expect(state.runningCount).toBe(2); // deck_sub_allowed on srv-shared + deck_same_brain on srv-full
+    // Question item on srv-shared MUST keep srv-shared's badge/label, NOT srv-full's codex-sdk
+    const questionItem = (state.activeItems ?? []).find((i: { serverId?: string; state: string }) => i.serverId === 'srv-shared' && i.state === 'waiting');
+    expect(questionItem).toMatchObject({ label: 'Shared Brain Live', badge: 'cc', state: 'waiting' });
+  });
+
+  it('closes start->dedupe->update->end->next-start lifecycle, recovers 410 update token in same dispatch, and preserves waiting/untruncated counts', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const sentPayloads: Array<{ token: string; event: string; aps: Record<string, unknown> }> = [];
+    const env = {
+      DB: mockDb,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+    } as any;
+    const ptsToken = VALID_TOKEN_160;
+    const updateToken1 = '1'.repeat(64);
+    const staleUpdateToken = '2'.repeat(64);
+
+    const transport = {
+      sendApnsLiveActivity: vi.fn(async (token: string, _bundle: string, payload: any) => {
+        if (token === staleUpdateToken) {
+          throw Object.assign(new Error('APNs 410: Unregistered'), { unregistered: true });
+        }
+        sentPayloads.push({ token, event: payload.aps.event, aps: payload.aps });
+      }),
+      relayLiveActivityPush: vi.fn(async () => {}),
+    };
+
+    // 1. Start (pts only) -> snapshot changes while awaiting update token -> bounded dedupe skips duplicate start
+    let runningTasksCount = 1;
+    listGlobalTaskSnapshotForUserMock.mockImplementation(async () => ({
+      tasks: Array.from({ length: runningTasksCount }, (_, idx) => ({
+        serverId: 'srv-1',
+        taskId: `tsk_${idx}`,
+        title: `Task ${idx}`,
+        status: 'working',
+        isTerminal: false,
+        startedAt: 1_700_000_000_000 + idx,
+      })),
+      brains: [],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    }));
+    mockDb.query.mockResolvedValue([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_000_000 })).toEqual({ dispatched: 1 });
+    runningTasksCount = 2; // changed snapshot before update token arrives
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_001_000 })).toEqual({ dispatched: 0, skipped: 'start_pending_update_token' });
+
+    // 2. Update token registered -> sends update -> all tasks finish -> sends end and deletes ended update token -> new task starts -> sends fresh start!
+    mockDb.query.mockResolvedValue([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: updateToken1, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    mockDb.execute.mockResolvedValue({ rowCount: 1 });
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_002_000 })).toEqual({ dispatched: 1 });
+
+    runningTasksCount = 0;
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_003_000 })).toEqual({ dispatched: 1 });
+    expect(mockDb.execute).toHaveBeenCalledWith(
+      'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3',
+      ['user-cycle', updateToken1, 'update'],
+    );
+
+    // Server DB now only retains ptsToken; Activity 2 starts cleanly
+    runningTasksCount = 1;
+    mockDb.query.mockResolvedValue([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cycle', transport, nowMs: 1_700_000_004_000 })).toEqual({ dispatched: 1 });
+    expect(sentPayloads.map((p) => `${p.token}:${p.event}`)).toEqual([
+      `${ptsToken}:start`,
+      `${updateToken1}:update`,
+      `${updateToken1}:end`,
+      `${ptsToken}:start`,
+    ]);
+
+    // 3. 410 on stale update token recovers in same dispatch to push_to_start
+    mockDb.query.mockResolvedValueOnce([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: staleUpdateToken, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: ptsToken, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    const recovery = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-recover',
+      transport,
+      nowMs: 1_700_000_005_000,
+    });
+    expect(recovery).toEqual({ dispatched: 1 });
+    expect(sentPayloads[sentPayloads.length - 1]).toMatchObject({ token: ptsToken, event: 'start' });
+
+    // 4. Waiting persistence across silent updates & >4 untruncated counts
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue(
+      {
+        tasks: Array.from({ length: 6 }, (_, idx) => ({
+          serverId: 'srv-1',
+          taskId: `tsk_blk_${idx}`,
+          title: `Blocked ${idx}`,
+          status: 'blocked',
+          needsAttention: true,
+          isTerminal: false,
+          startedAt: 1_700_000_000_000 + idx,
+        })).concat(
+          Array.from({ length: 2 }, (_, idx) => ({
+            serverId: 'srv-1',
+            taskId: `tsk_run_${idx}`,
+            title: `Running ${idx}`,
+            status: 'working',
+            isTerminal: false,
+            startedAt: 1_700_000_010_000 + idx,
+          })),
+        ),
+        brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'permission', agentType: 'codex-sdk' }],
+        servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      },
+    );
+    mockDb.query.mockResolvedValue([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: updateToken1, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    sentPayloads.length = 0;
+
+    // Initial WAITING_INPUT push event + persistent question
+    await dispatchLiveActivityForPushEvent(
+      mockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-wait',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Mac · Brain',
+        body: 'Confirm database migration?',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+    // Subsequent silent debounced update (e.g., another running task starts) MUST keep waitingCount & urgentPrompt (AND >4 untruncated totals!)
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: Array.from({ length: 6 }, (_, idx) => ({
+        serverId: 'srv-1',
+        taskId: `tsk_blk_${idx}`,
+        title: `Blocked ${idx}`,
+        status: 'blocked',
+        needsAttention: true,
+        isTerminal: false,
+        startedAt: 1_700_000_000_000 + idx,
+      })).concat(
+        Array.from({ length: 3 }, (_, idx) => ({
+          serverId: 'srv-1',
+          taskId: `tsk_run_${idx}`,
+          title: `Running ${idx}`,
+          status: 'working',
+          isTerminal: false,
+          startedAt: 1_700_000_010_000 + idx,
+        })),
+      ),
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'permission', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, env, 'user-wait', { transport });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sentPayloads).toHaveLength(2);
+    const silentState = sentPayloads[1]!.aps['content-state'] as Record<string, unknown>;
+    expect(silentState.activeItems).toHaveLength(4);
+    expect(silentState.waitingCount).toBe(7); // 6 blocked tasks + 1 pendingQuestion session (NOT truncated to 4!)
+    expect(silentState.runningCount).toBe(3); // 3 running tasks; permission session not double-counted as running
+    expect(silentState.urgentPrompt).toBe('Confirm database migration?');
+
+    // Answering/idle clears pending question; with tasks gone and session idle, waitingCount drops to 0
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    await dispatchLiveActivityForPushEvent(
+      mockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-wait',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        title: 'Mac · Brain',
+        body: 'Done',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+    const endState = sentPayloads[sentPayloads.length - 1]!.aps['content-state'] as Record<string, unknown>;
+    expect(endState.waitingCount).toBe(0);
+    expect(endState.urgentPrompt).toBeUndefined();
   });
 });

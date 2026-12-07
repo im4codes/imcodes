@@ -1,5 +1,8 @@
 import {
   cancelPendingLiveActivityTimers,
+  clearPendingLiveActivityWait,
+  clearPendingLiveActivityWaitsForServer,
+  recordPendingLiveActivityWait,
   registerLiveActivityBridgeProvider,
   scheduleLiveActivityStateUpdate,
   type BridgeLiveActivityServerSnapshot,
@@ -2995,6 +2998,12 @@ export class WsBridge {
    * sender that isn't subscribed to the session. See CommandAckOriginRouter.
    */
   private readonly commandAckOrigins = new CommandAckOriginRouter(COMMAND_ACK_ORIGIN_TTL_MS);
+  private readonly pendingLiveActivityQuestions = new Map<string, {
+    sessionName: string;
+    header?: string;
+    question?: string;
+    updatedAt: number;
+  }>();
   private readonly pendingRestAskAnswers = new Map<string, {
     token: symbol;
     generation: number;
@@ -6770,6 +6779,8 @@ export class WsBridge {
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
+        this.pendingLiveActivityQuestions.clear();
+        clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
         this.invalidateSessionOwnershipCache();
@@ -7640,6 +7651,8 @@ export class WsBridge {
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
+        this.pendingLiveActivityQuestions.clear();
+        clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
         this.invalidateSessionOwnershipCache();
@@ -10015,16 +10028,37 @@ export class WsBridge {
         continue;
       }
       subSessions.push({
+        serverId: this.serverId,
         sessionName: sub.name,
         label: sub.label ?? null,
         type: sub.agentType ?? null,
         state: sub.state,
+        parentSession: sub.parentSession ?? null,
+      });
+    }
+    const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
+    for (const q of this.pendingLiveActivityQuestions.values()) {
+      if (this.incognitoSessions.has(q.sessionName)) continue;
+      pendingQuestions.push({
+        serverId: this.serverId,
+        sessionName: q.sessionName,
+        ...(q.header || q.question
+          ? {
+              questions: [
+                {
+                  ...(q.header ? { header: q.header } : {}),
+                  ...(q.question ? { question: q.question } : {}),
+                },
+              ],
+            }
+          : {}),
       });
     }
     return {
       serverId: this.serverId,
       mainSessions,
       subSessions,
+      pendingQuestions,
     };
   }
 
@@ -10901,12 +10935,17 @@ export class WsBridge {
         && (msg.event === 'stopped' || msg.event === 'deleted' || msg.event === 'removed' || msg.event === 'closed')) {
         this.invalidateSessionOwnershipCache(msg.session);
         this.invalidateSessionAgentTypeCache(msg.session);
+        const hadPendingQuestion = this.pendingLiveActivityQuestions.delete(msg.session)
+          || clearPendingLiveActivityWait(this.serverId, msg.session);
         if (msg.event === 'deleted' || msg.event === 'removed') {
           this.activeMainSessions.delete(msg.session);
         }
         if (msg.event === 'stopped') {
           this.incognitoSessions.delete(msg.session);
           this.recentTextBySession.delete(msg.session);
+        }
+        if (hadPendingQuestion) {
+          this.maybeScheduleLiveActivityUpdate();
         }
       } else if (typeof msg.session === 'string' && msg.session && msg.event === 'started') {
         this.invalidateSessionAgentTypeCache(msg.session);
@@ -10962,10 +11001,48 @@ export class WsBridge {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
           if (commandId) this.clearInflightOnAuthoritativeEcho(commandId);
+          if (!isPrivate) {
+            const cleared = this.pendingLiveActivityQuestions.delete(sessionId)
+              || clearPendingLiveActivityWait(this.serverId, sessionId);
+            if (cleared) this.maybeScheduleLiveActivityUpdate();
+          }
+        }
+        if (rawEvent.type === 'ask.question' && !isPrivate) {
+          const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
+            ? (rawEvent.payload as Record<string, unknown>)
+            : {};
+          const questionBody = this.extractAskQuestionBody(payload) || undefined;
+          const firstQuestion = Array.isArray(payload.questions) && payload.questions[0] && typeof payload.questions[0] === 'object'
+            ? (payload.questions[0] as Record<string, unknown>)
+            : undefined;
+          const header = typeof firstQuestion?.header === 'string' && firstQuestion.header.trim()
+            ? firstQuestion.header.trim()
+            : undefined;
+          this.pendingLiveActivityQuestions.set(sessionId, {
+            sessionName: sessionId,
+            ...(header ? { header } : {}),
+            ...(questionBody ? { question: questionBody } : {}),
+            updatedAt: Date.now(),
+          });
+          while (this.pendingLiveActivityQuestions.size > 256) {
+            const oldest = this.pendingLiveActivityQuestions.keys().next().value;
+            if (oldest === undefined) break;
+            this.pendingLiveActivityQuestions.delete(oldest);
+          }
+          recordPendingLiveActivityWait(this.serverId, sessionId, {
+            ...(header ? { header } : {}),
+            ...(questionBody ? { question: questionBody } : {}),
+          });
         }
         if (rawEvent.type === 'session.state') {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
-          if (typeof payload?.state === 'string') this.updateAuthoritativeSessionState(sessionId, payload.state);
+          if (typeof payload?.state === 'string') {
+            if (!isPrivate && (payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error')) {
+              this.pendingLiveActivityQuestions.delete(sessionId);
+              clearPendingLiveActivityWait(this.serverId, sessionId);
+            }
+            this.updateAuthoritativeSessionState(sessionId, payload.state);
+          }
         }
         this.ingestRecentTextFromTimelineEvent(rawEvent);
         if (this.db && !isPrivate) {
@@ -11098,7 +11175,12 @@ export class WsBridge {
       // behind PTY frames so the browser spinner clears in lockstep with
       // the push.
       if (type === 'session.idle') {
+        const hadPendingQuestion = this.pendingLiveActivityQuestions.delete(sessionName)
+          || clearPendingLiveActivityWait(this.serverId, sessionName);
         this.updateAuthoritativeSessionState(sessionName, 'idle');
+        if (hadPendingQuestion) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
       }
       this.sendJsonToSessionSubscribers(sessionName, JSON.stringify(msg));
       return;

@@ -30,6 +30,7 @@ import {
   APNS_PUSH_TYPE_ALERT,
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
+  LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
@@ -59,7 +60,10 @@ import {
   sanitizeLiveActivityItem,
   type LiveActivityContentState,
 } from '../../../shared/live-activity.js';
-import { dispatchLiveActivityForPushEvent } from '../services/live-activity-push.js';
+import {
+  clearLiveActivityPendingStartForUser,
+  dispatchLiveActivityForPushEvent,
+} from '../services/live-activity-push.js';
 import { listAccessibleControlledMachines } from '../share/machine-access.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
@@ -676,6 +680,9 @@ pushRoutes.post('/live-activity/register', async (c) => {
     bundleId?: unknown;
     locale?: unknown;
   }>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
 
   const rawToken = typeof body?.token === 'string' ? body.token.trim() : '';
   if (!isValidLiveActivityToken(rawToken)) {
@@ -710,6 +717,10 @@ pushRoutes.post('/live-activity/register', async (c) => {
     return c.json({ error: 'failed to register live activity token' }, 500);
   }
 
+  if (body.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {
+    clearLiveActivityPendingStartForUser(userId);
+  }
+
   return c.json({ ok: true });
 });
 
@@ -719,14 +730,28 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
   const serverId = c.get('serverId' as never) as string | undefined;
   if (!userId || serverId) return c.json({ error: 'unauthorized' }, 401);
 
-  const body = await c.req.json<{ token?: unknown; tokenKind?: unknown }>().catch(() => ({} as { token?: unknown; tokenKind?: unknown }));
-  const hasToken = body?.token !== undefined && body?.token !== null;
-  const token = typeof body?.token === 'string' ? body.token.trim().toLowerCase() : '';
-  if (hasToken && !token) {
+  const rawBody = await c.req.text().catch(() => '');
+  let body: { token?: unknown; tokenKind?: unknown } = {};
+  if (rawBody.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    body = parsed as { token?: unknown; tokenKind?: unknown };
+  }
+
+  const hasToken = body.token !== undefined && body.token !== null;
+  const token = typeof body.token === 'string' ? body.token.trim().toLowerCase() : '';
+  if (hasToken && (!token || !isValidLiveActivityToken(token))) {
     return c.json({ error: 'invalid_live_activity_token' }, 400);
   }
-  const hasKind = body?.tokenKind !== undefined && body?.tokenKind !== null;
-  if (hasKind && !isLiveActivityTokenKind(body?.tokenKind)) {
+  const hasKind = body.tokenKind !== undefined && body.tokenKind !== null;
+  if (hasKind && !isLiveActivityTokenKind(body.tokenKind)) {
     return c.json({ error: 'invalid_token_kind' }, 400);
   }
 
@@ -736,7 +761,7 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
     params.push(token);
     conditions.push(`token = $${params.length}`);
   }
-  if (hasKind && isLiveActivityTokenKind(body?.tokenKind)) {
+  if (hasKind && isLiveActivityTokenKind(body.tokenKind)) {
     params.push(body.tokenKind);
     conditions.push(`token_kind = $${params.length}`);
   }
@@ -747,6 +772,8 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
     logger.warn({ err, userId }, 'live_activity_tokens delete failed');
     return c.json({ error: 'failed to unregister live activity token' }, 500);
   }
+
+  clearLiveActivityPendingStartForUser(userId);
 
   return c.json({ ok: true });
 });
@@ -812,12 +839,22 @@ pushRoutes.post('/relay', async (c) => {
       return c.json({ error: 'invalid_bundle_id' }, 400);
     }
     const aps = body.liveActivityPayload?.aps;
+    const hasStartAlert = aps?.event !== 'start'
+      || Boolean(
+        aps.alert
+        && typeof aps.alert === 'object'
+        && (
+          (typeof aps.alert.title === 'string' && aps.alert.title.trim().length > 0)
+          || (typeof aps.alert.body === 'string' && aps.alert.body.trim().length > 0)
+        ),
+      );
     if (
       !aps
       || typeof aps !== 'object'
       || (aps.event !== 'start' && aps.event !== 'update' && aps.event !== 'end')
       || !aps['content-state']
       || typeof aps['content-state'] !== 'object'
+      || !hasStartAlert
     ) {
       return c.json({ error: 'invalid_live_activity_payload' }, 400);
     }
@@ -1527,13 +1564,21 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
   const dismissalDate = typeof rawAps['dismissal-date'] === 'number' && Number.isFinite(rawAps['dismissal-date'])
     ? Math.floor(rawAps['dismissal-date'])
     : undefined;
-  const alert = rawAps.alert && typeof rawAps.alert === 'object' && typeof rawAps.alert.title === 'string'
+  const rawAlert = rawAps.alert && typeof rawAps.alert === 'object' && typeof rawAps.alert.title === 'string'
     ? {
         title: rawAps.alert.title,
         body: typeof rawAps.alert.body === 'string' ? rawAps.alert.body : '',
         ...(typeof rawAps.alert.sound === 'string' && rawAps.alert.sound ? { sound: rawAps.alert.sound } : {}),
       }
     : undefined;
+  const alert = rawAps.event === 'start'
+    ? (rawAlert && (rawAlert.title.trim() || rawAlert.body.trim())
+        ? rawAlert
+        : {
+            title: state.activeLabel || 'IM.codes',
+            body: state.urgentPrompt || 'Session active',
+          })
+    : rawAlert;
 
   const assemble = (
     nextState: LiveActivityContentState,
@@ -1665,6 +1710,7 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
   }
 
   // Step 5: Minimal guaranteed-budget fallback.
+  // Push-to-Start requires attributes-type, attributes, AND alert; keep all three intact.
   const minimalState: LiveActivityContentState = {
     runningCount: workingState.runningCount,
     waitingCount: workingState.waitingCount,
@@ -1673,6 +1719,18 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
   };
   const minimalWithAlert = assemble(minimalState, workingAlert, true);
   if (fits(minimalWithAlert)) return minimalWithAlert;
+  if (rawAps.event === 'start') {
+    const fallbackAlert = {
+      title: fitStringFieldToApnsBudget(
+        (t) => assemble(minimalState, { title: t || 'IM.codes', body: '' }, true) as unknown as Record<string, unknown>,
+        workingAlert?.title || 'IM.codes',
+        APNS_MAX_PAYLOAD_BYTES,
+      ) || 'IM.codes',
+      body: '',
+    };
+    const fittedStart = assemble(minimalState, fallbackAlert, true);
+    if (fits(fittedStart)) return fittedStart;
+  }
   return assemble(minimalState, undefined, rawAps.event === 'start');
 }
 

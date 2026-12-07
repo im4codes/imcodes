@@ -511,6 +511,7 @@ import {
 } from './biometric-auth-v3.js';
 import { preparePushNotificationsForAccountSwitch } from './push-account-switch.js';
 import {
+  getRegisteredLiveActivityTargets,
   getRegisteredPushTargets,
   recordPendingPushUnregister,
   type PendingPushUnregister,
@@ -725,6 +726,36 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
           revokeKeyId: effectiveKeyId,
           pushUnregistered: target.pushUnregistered === true || !target.token,
           keyRevoked: !effectiveKeyId || sameKeyAlreadyConfirmedRevoked,
+        });
+      }
+      const remainingLiveActivity = await getRegisteredLiveActivityTargets(serverUrl, activeUserId).catch(() => []);
+      for (const laTarget of remainingLiveActivity) {
+        const retryKey = laTarget.apiKey?.trim() || activeApiKey?.trim() || null;
+        if (!retryKey) continue;
+        pendingItems.push({
+          targetKind: 'live_activity',
+          liveActivityTokenKind: laTarget.tokenKind,
+          bundleId: laTarget.bundleId ?? null,
+          serverUrl: laTarget.serverUrl,
+          userId: laTarget.userId ?? activeUserId,
+          token: laTarget.token,
+          platform: 'ios',
+          apiKey: retryKey,
+          revokeKeyId: null,
+          pushUnregistered: false,
+          keyRevoked: true,
+        });
+      }
+      if (remaining.length === 0 && activeKeyId && activeApiKey?.trim()) {
+        pendingItems.push({
+          serverUrl,
+          userId: activeUserId,
+          token: '',
+          platform: 'ios',
+          apiKey: activeApiKey.trim(),
+          revokeKeyId: activeKeyId,
+          pushUnregistered: true,
+          keyRevoked: false,
         });
       }
     }

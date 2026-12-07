@@ -17,6 +17,7 @@ import { isNative, isValidServerUrl } from './native.js';
 export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
 export const MAX_NATIVE_PRO_ACTIVE_ITEMS = MAX_LIVE_ACTIVITY_ACTIVE_ITEMS;
 const POLISH_TIMEOUT_MS = 1500;
+export const LIVE_ACTIVITY_PLUGIN_READ_TIMEOUT_MS = 2500;
 
 export type NativeProLiveActivityStage = LiveActivityStage;
 export type NativeProLiveActivityItem = LiveActivityItem;
@@ -30,6 +31,10 @@ export type NativeProActiveTaskLike = LiveActivityActiveTaskLike;
 export interface NativeProLiveActivityTokenPayload {
   updateToken?: string | null;
   pushToStartToken?: string | null;
+  token?: string | null;
+  tokenKind?: 'pushToStart' | 'push_to_start' | 'update' | string | null;
+  valid?: boolean | null;
+  invalidated?: boolean | null;
   bundleId?: string | null;
   locale?: string | null;
 }
@@ -37,6 +42,8 @@ export interface NativeProLiveActivityTokenPayload {
 export interface NormalizedNativeProLiveActivityTokens {
   updateToken?: string;
   pushToStartToken?: string;
+  updateTokenCleared?: boolean;
+  pushToStartTokenCleared?: boolean;
   bundleId?: string;
   locale?: string;
 }
@@ -243,29 +250,77 @@ function normalizeLiveActivityTokenPayload(
   raw: NativeProLiveActivityTokenPayload | Record<string, unknown> | null | undefined,
 ): NormalizedNativeProLiveActivityTokens | null {
   if (!raw || typeof raw !== 'object') return null;
-  const updateToken = typeof raw.updateToken === 'string' && raw.updateToken.trim() ? raw.updateToken.trim() : undefined;
-  const pushToStartToken = typeof raw.pushToStartToken === 'string' && raw.pushToStartToken.trim()
-    ? raw.pushToStartToken.trim()
-    : undefined;
+  let updateToken: string | undefined;
+  let pushToStartToken: string | undefined;
+  let updateTokenCleared = false;
+  let pushToStartTokenCleared = false;
+
+  if ('updateToken' in raw) {
+    if (typeof raw.updateToken === 'string' && raw.updateToken.trim()) {
+      updateToken = raw.updateToken.trim();
+    } else if (raw.updateToken === null || raw.updateToken === '') {
+      updateTokenCleared = true;
+    }
+  }
+  if ('pushToStartToken' in raw) {
+    if (typeof raw.pushToStartToken === 'string' && raw.pushToStartToken.trim()) {
+      pushToStartToken = raw.pushToStartToken.trim();
+    } else if (raw.pushToStartToken === null || raw.pushToStartToken === '') {
+      pushToStartTokenCleared = true;
+    }
+  }
+
+  // Also handle Swift notifyListeners("liveActivityToken", { token, tokenKind, valid, invalidated, bundleId })
+  const rawKind = typeof raw.tokenKind === 'string' ? raw.tokenKind.trim() : '';
+  if (rawKind === 'update' || rawKind === 'pushToStart' || rawKind === 'push_to_start') {
+    const mappedKind = rawKind === 'update' ? 'update' : 'push_to_start';
+    const tok = typeof raw.token === 'string' ? raw.token.trim() : '';
+    const isInvalidated = raw.invalidated === true || raw.valid === false || tok === '';
+    if (isInvalidated) {
+      if (mappedKind === 'update') updateTokenCleared = true;
+      else pushToStartTokenCleared = true;
+    } else if (mappedKind === 'update') {
+      updateToken = tok;
+      updateTokenCleared = false;
+    } else {
+      pushToStartToken = tok;
+      pushToStartTokenCleared = false;
+    }
+  }
+
   const bundleId = typeof raw.bundleId === 'string' && raw.bundleId.trim() ? raw.bundleId.trim() : undefined;
   const locale = typeof raw.locale === 'string' && raw.locale.trim() ? raw.locale.trim() : undefined;
-  if (!updateToken && !pushToStartToken) return null;
+  if (!updateToken && !pushToStartToken && !updateTokenCleared && !pushToStartTokenCleared) {
+    return null;
+  }
   return {
     ...(updateToken ? { updateToken } : {}),
     ...(pushToStartToken ? { pushToStartToken } : {}),
+    ...(updateTokenCleared ? { updateTokenCleared: true } : {}),
+    ...(pushToStartTokenCleared ? { pushToStartTokenCleared: true } : {}),
     ...(bundleId ? { bundleId } : {}),
     ...(locale ? { locale } : {}),
   };
 }
 
-export async function getNativeProLiveActivityPushTokens(): Promise<NormalizedNativeProLiveActivityTokens | null> {
+export async function getNativeProLiveActivityPushTokens(
+  timeoutMs = LIVE_ACTIVITY_PLUGIN_READ_TIMEOUT_MS,
+): Promise<NormalizedNativeProLiveActivityTokens | null> {
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.getLiveActivityPushTokens !== 'function') return null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const res = await plugin.getLiveActivityPushTokens();
+    const res = await Promise.race([
+      Promise.resolve(plugin.getLiveActivityPushTokens()),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(0, timeoutMs));
+      }),
+    ]);
     return normalizeLiveActivityTokenPayload(res);
   } catch {
     return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 

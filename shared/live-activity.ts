@@ -115,19 +115,24 @@ export interface LiveActivityContentState {
 }
 
 export interface LiveActivityActiveMainSessionLike {
+  serverId?: string | null;
   name: string;
   label?: string | null;
   project?: string | null;
   agentType?: string | null;
+  state?: string | null;
 }
 
 export interface LiveActivityActiveSubSessionLike {
+  serverId?: string | null;
   sessionName: string;
   label?: string | null;
   type?: string | null;
+  state?: string | null;
 }
 
 export interface LiveActivityPendingQuestionLike {
+  serverId?: string | null;
   sessionName: string;
   questions?: ReadonlyArray<{ header?: string | null; question?: string | null }>;
 }
@@ -260,27 +265,22 @@ function resolveTaskAgentType(
   task: LiveActivityActiveTaskLike,
   stage: LiveActivityStage,
   selectedServerId: string,
-  mainByName: ReadonlyMap<string, LiveActivityActiveMainSessionLike>,
-  subByName: ReadonlyMap<string, LiveActivityActiveSubSessionLike>,
+  lookupSub: (sessionName: string, serverId?: string | null) => LiveActivityActiveSubSessionLike | undefined,
+  lookupMain: (sessionName: string, serverId?: string | null) => LiveActivityActiveMainSessionLike | undefined,
   brainByServerAndSession: ReadonlyMap<string, LiveActivityActiveBrainLike>,
 ): string | undefined {
-  const taskServerId = task.serverId?.trim() || '';
-  const matchesSelectedServer = !selectedServerId || !taskServerId || taskServerId === selectedServerId;
+  const taskServerId = task.serverId?.trim() || selectedServerId || '';
 
   if (stage === LIVE_ACTIVITY_STAGE_AUDITING) {
-    if (matchesSelectedServer) {
-      const auditorSub = (task.auditor && subByName.get(task.auditor))
-        || (task.auditorLabel && subByName.get(task.auditorLabel))
-        || undefined;
-      if (auditorSub?.type) return auditorSub.type;
-    }
+    const auditorSub = (task.auditor && lookupSub(task.auditor, taskServerId))
+      || (task.auditorLabel && lookupSub(task.auditorLabel, taskServerId))
+      || undefined;
+    if (auditorSub?.type) return auditorSub.type;
     return inferAgentTypeFromModel(task.auditorModel);
   }
 
-  if (matchesSelectedServer) {
-    const execSub = (task.executorLabel && subByName.get(task.executorLabel)) || undefined;
-    if (execSub?.type) return execSub.type;
-  }
+  const execSub = (task.executorLabel && lookupSub(task.executorLabel, taskServerId)) || undefined;
+  if (execSub?.type) return execSub.type;
   const inferredExec = inferAgentTypeFromModel(task.executorModel);
   if (inferredExec) return inferredExec;
 
@@ -289,8 +289,8 @@ function resolveTaskAgentType(
     const serverBrain = brainByServerAndSession.get(buildServerScopedKey(taskServerId, brainSession));
     if (serverBrain?.agentType) return serverBrain.agentType;
   }
-  if (matchesSelectedServer && brainSession) {
-    return mainByName.get(brainSession)?.agentType ?? undefined;
+  if (brainSession) {
+    return lookupMain(brainSession, taskServerId)?.agentType ?? undefined;
   }
   return undefined;
 }
@@ -304,8 +304,8 @@ interface NormalizedTaskEntry {
 function normalizeActiveTaskEntry(
   task: LiveActivityActiveTaskLike,
   selectedServerId: string,
-  mainByName: ReadonlyMap<string, LiveActivityActiveMainSessionLike>,
-  subByName: ReadonlyMap<string, LiveActivityActiveSubSessionLike>,
+  lookupSub: (sessionName: string, serverId?: string | null) => LiveActivityActiveSubSessionLike | undefined,
+  lookupMain: (sessionName: string, serverId?: string | null) => LiveActivityActiveMainSessionLike | undefined,
   brainByServerAndSession: ReadonlyMap<string, LiveActivityActiveBrainLike>,
   includeKey: boolean,
 ): NormalizedTaskEntry | null {
@@ -360,8 +360,8 @@ function normalizeActiveTaskEntry(
     task,
     stage,
     selectedServerId,
-    mainByName,
-    subByName,
+    lookupSub,
+    lookupMain,
     brainByServerAndSession,
   );
   const badgeCfg = getAgentBadgeConfig(agentType);
@@ -399,6 +399,297 @@ function normalizeActiveTaskEntry(
   };
 }
 
+export interface LiveActivityProjectionResult {
+  activeItems: LiveActivityItem[];
+  allItemsCount: number;
+  runningTaskCount: number;
+  waitingTaskCount: number;
+  nonTerminalTaskCount: number;
+  waitingSessionCount: number;
+  runningCount: number;
+  waitingCount: number;
+  totalCount: number;
+  oldestActiveStartedAt?: number;
+  attentionItem?: LiveActivityItem;
+  attentionDetail?: string;
+}
+
+/**
+ * Compute full untruncated counts plus up to 4 priority-ordered live active items:
+ * 1) blocked/needs_input tasks, pending-question waiting sessions & permission sessions,
+ * 2) rework tasks,
+ * 3) auditing tasks,
+ * 4) working tasks, running main sessions, and running sub-sessions.
+ */
+export function buildLiveActivityProjection(
+  params: {
+    visibleMainSessions: ReadonlyArray<LiveActivityActiveMainSessionLike>;
+    subSessions: ReadonlyArray<LiveActivityActiveSubSessionLike>;
+    runningMain: ReadonlyArray<LiveActivityActiveMainSessionLike & { serverId?: string | null }>;
+    runningSubs: ReadonlyArray<LiveActivityActiveSubSessionLike & { serverId?: string | null }>;
+    pendingQuestions: ReadonlyArray<LiveActivityPendingQuestionLike & { serverId?: string | null }>;
+    activeTasks?: ReadonlyArray<LiveActivityActiveTaskLike>;
+    selectedServerId?: string | null;
+    globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
+  },
+  options?: { includeKey?: boolean },
+): LiveActivityProjectionResult {
+  const includeKey = options?.includeKey === true;
+  const selectedServerId = params.selectedServerId?.trim() || '';
+
+  const mainByServerAndName = new Map<string, LiveActivityActiveMainSessionLike>();
+  const mainByUnscopedName = new Map<string, LiveActivityActiveMainSessionLike>();
+  for (const session of params.visibleMainSessions) {
+    const sid = session.serverId?.trim() || '';
+    if (sid) {
+      mainByServerAndName.set(buildServerScopedKey(sid, session.name), session);
+    } else {
+      mainByUnscopedName.set(session.name, session);
+    }
+  }
+
+  const subByServerAndName = new Map<string, LiveActivityActiveSubSessionLike>();
+  const subByUnscopedName = new Map<string, LiveActivityActiveSubSessionLike>();
+  for (const sub of params.subSessions) {
+    const sid = sub.serverId?.trim() || '';
+    if (sid) {
+      subByServerAndName.set(buildServerScopedKey(sid, sub.sessionName), sub);
+    } else {
+      subByUnscopedName.set(sub.sessionName, sub);
+    }
+  }
+
+  const brainByServerAndSession = new Map<string, LiveActivityActiveBrainLike>();
+  for (const brain of params.globalBrains ?? []) {
+    if (brain.serverId && brain.sessionName) {
+      brainByServerAndSession.set(buildServerScopedKey(brain.serverId, brain.sessionName), brain);
+    }
+  }
+
+  const lookupMain = (sessionName: string, serverId?: string | null): LiveActivityActiveMainSessionLike | undefined => {
+    const cleanServerId = serverId?.trim() || '';
+    if (cleanServerId) {
+      const exact = mainByServerAndName.get(buildServerScopedKey(cleanServerId, sessionName));
+      if (exact) return exact;
+      if (selectedServerId && cleanServerId === selectedServerId) {
+        return mainByUnscopedName.get(sessionName);
+      }
+      return undefined;
+    }
+    if (selectedServerId) {
+      return mainByServerAndName.get(buildServerScopedKey(selectedServerId, sessionName))
+        ?? mainByUnscopedName.get(sessionName);
+    }
+    return mainByUnscopedName.get(sessionName);
+  };
+
+  const lookupSub = (sessionName: string, serverId?: string | null): LiveActivityActiveSubSessionLike | undefined => {
+    const cleanServerId = serverId?.trim() || '';
+    if (cleanServerId) {
+      const exact = subByServerAndName.get(buildServerScopedKey(cleanServerId, sessionName));
+      if (exact) return exact;
+      if (selectedServerId && cleanServerId === selectedServerId) {
+        return subByUnscopedName.get(sessionName);
+      }
+      return undefined;
+    }
+    if (selectedServerId) {
+      return subByServerAndName.get(buildServerScopedKey(selectedServerId, sessionName))
+        ?? subByUnscopedName.get(sessionName);
+    }
+    return subByUnscopedName.get(sessionName);
+  };
+
+  const blockedTasks: NormalizedTaskEntry[] = [];
+  const reworkTasks: NormalizedTaskEntry[] = [];
+  const auditingTasks: NormalizedTaskEntry[] = [];
+  const workingTasks: NormalizedTaskEntry[] = [];
+  for (const task of params.activeTasks ?? []) {
+    const entry = normalizeActiveTaskEntry(
+      task,
+      selectedServerId,
+      lookupSub,
+      lookupMain,
+      brainByServerAndSession,
+      includeKey,
+    );
+    if (!entry) continue;
+    if (entry.priority === 1) blockedTasks.push(entry);
+    else if (entry.priority === 2) reworkTasks.push(entry);
+    else if (entry.priority === 3) auditingTasks.push(entry);
+    else workingTasks.push(entry);
+  }
+  const hasTaskEnrichment =
+    blockedTasks.length + reworkTasks.length + auditingTasks.length + workingTasks.length > 0;
+
+  const fullItems: LiveActivityItem[] = [];
+  const seen = new Set<string>();
+  const uniqueTaskEntries: LiveActivityItem[] = [];
+  const pushTaskBucket = (bucket: ReadonlyArray<NormalizedTaskEntry>) => {
+    for (const entry of bucket) {
+      if (seen.has(entry.key)) continue;
+      seen.add(entry.key);
+      fullItems.push(entry.item);
+      uniqueTaskEntries.push(entry.item);
+    }
+  };
+
+  pushTaskBucket(blockedTasks);
+
+  let waitingSessionCount = 0;
+  for (const q of params.pendingQuestions) {
+    if (!q.sessionName) continue;
+    const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, q.sessionName) : q.sessionName;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    waitingSessionCount += 1;
+    const questionEnrichment = {
+      ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
+      ...(hasTaskEnrichment || includeKey
+        ? {
+            stage: LIVE_ACTIVITY_STAGE_WAITING,
+            detail: cleanLiveActivityItemDetail(q.questions?.[0]?.question)
+              ?? cleanLiveActivityItemDetail(q.questions?.[0]?.header),
+            isAbnormal: true,
+          }
+        : {}),
+      ...(scopedServerId ? { serverId: scopedServerId } : {}),
+      sessionName: cleanLiveActivityItemId(q.sessionName),
+    };
+    const main = lookupMain(q.sessionName, scopedServerId);
+    if (main) {
+      const label = main.label?.trim() || main.project?.trim() || main.name;
+      fullItems.push(toLiveActivityItem(label, main.agentType, 'waiting', questionEnrichment));
+      continue;
+    }
+    const sub = lookupSub(q.sessionName, scopedServerId);
+    if (sub) {
+      const label = sub.label?.trim() || sub.sessionName;
+      fullItems.push(toLiveActivityItem(label, sub.type, 'waiting', questionEnrichment));
+      continue;
+    }
+    const fallbackLabel = q.questions?.[0]?.header?.trim() || q.sessionName;
+    fullItems.push(toLiveActivityItem(fallbackLabel, undefined, 'waiting', questionEnrichment));
+  }
+
+  for (const session of params.visibleMainSessions) {
+    if (session.state !== 'permission' || !session.name) continue;
+    const scopedServerId = cleanLiveActivityItemId(session.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, session.name) : session.name;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    waitingSessionCount += 1;
+    const label = session.label?.trim() || session.project?.trim() || session.name;
+    fullItems.push(
+      toLiveActivityItem(label, session.agentType, 'waiting', {
+        ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${session.name}`) } : {}),
+        stage: LIVE_ACTIVITY_STAGE_WAITING,
+        isAbnormal: true,
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: cleanLiveActivityItemId(session.name),
+      }),
+    );
+  }
+
+  for (const sub of params.subSessions) {
+    if (sub.state !== 'permission' || !sub.sessionName) continue;
+    const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    waitingSessionCount += 1;
+    const label = sub.label?.trim() || sub.sessionName;
+    fullItems.push(
+      toLiveActivityItem(label, sub.type, 'waiting', {
+        ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
+        stage: LIVE_ACTIVITY_STAGE_WAITING,
+        isAbnormal: true,
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: cleanLiveActivityItemId(sub.sessionName),
+      }),
+    );
+  }
+
+  pushTaskBucket(reworkTasks);
+  pushTaskBucket(auditingTasks);
+  pushTaskBucket(workingTasks);
+
+  let nonWaitingRunningSessionCount = 0;
+  for (const session of params.runningMain) {
+    if (!session.name || session.state === 'permission') continue;
+    const scopedServerId = cleanLiveActivityItemId(session.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, session.name) : session.name;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    nonWaitingRunningSessionCount += 1;
+    const label = session.label?.trim() || session.project?.trim() || session.name;
+    fullItems.push(
+      toLiveActivityItem(label, session.agentType, 'running', {
+        ...(includeKey ? { key: cleanLiveActivityItemId(`session:${scopedServerId ?? ''}:${session.name}`) } : {}),
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: cleanLiveActivityItemId(session.name),
+      }),
+    );
+  }
+
+  for (const sub of params.runningSubs) {
+    if (!sub.sessionName || sub.state === 'permission') continue;
+    const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+    const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    nonWaitingRunningSessionCount += 1;
+    const label = sub.label?.trim() || sub.sessionName;
+    fullItems.push(
+      toLiveActivityItem(label, sub.type, 'running', {
+        ...(includeKey ? { key: cleanLiveActivityItemId(`sub:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
+        ...(scopedServerId ? { serverId: scopedServerId } : {}),
+        sessionName: cleanLiveActivityItemId(sub.sessionName),
+      }),
+    );
+  }
+
+  const runningTaskCount = uniqueTaskEntries.filter((item) => item.state === 'running').length;
+  const waitingTaskCount = uniqueTaskEntries.filter((item) => item.state === 'waiting').length;
+  const nonTerminalTaskCount = uniqueTaskEntries.length;
+  const runningCount = Math.max(nonWaitingRunningSessionCount, runningTaskCount);
+  const waitingCount = waitingTaskCount + waitingSessionCount;
+  const totalCount = Math.max(
+    runningCount + waitingCount,
+    params.visibleMainSessions.length + params.subSessions.length,
+    nonTerminalTaskCount,
+  );
+
+  let oldestActiveStartedAt: number | undefined;
+  for (const item of fullItems) {
+    if (typeof item.startedAt === 'number' && Number.isFinite(item.startedAt) && item.startedAt > 0) {
+      if (oldestActiveStartedAt === undefined || item.startedAt < oldestActiveStartedAt) {
+        oldestActiveStartedAt = item.startedAt;
+      }
+    }
+  }
+  const attentionItem = fullItems.find((item) => item.state === 'waiting' || item.isAbnormal);
+  const attentionDetail =
+    attentionItem?.detail
+    ?? fullItems.find((item) => (item.state === 'waiting' || item.isAbnormal) && Boolean(item.detail))?.detail;
+
+  return {
+    activeItems: fullItems.slice(0, MAX_LIVE_ACTIVITY_ACTIVE_ITEMS),
+    allItemsCount: fullItems.length,
+    runningTaskCount,
+    waitingTaskCount,
+    nonTerminalTaskCount,
+    waitingSessionCount,
+    runningCount,
+    waitingCount,
+    totalCount,
+    ...(oldestActiveStartedAt !== undefined ? { oldestActiveStartedAt } : {}),
+    ...(attentionItem ? { attentionItem } : {}),
+    ...(attentionDetail ? { attentionDetail } : {}),
+  };
+}
+
 /**
  * Derive up to 4 live active items prioritizing:
  * 1) blocked/needs_input tasks & pending-question waiting sessions,
@@ -419,131 +710,5 @@ export function buildLiveActivityActiveItems(
   },
   options?: { includeKey?: boolean },
 ): LiveActivityItem[] {
-  const includeKey = options?.includeKey === true;
-  const mainByName = new Map<string, LiveActivityActiveMainSessionLike>();
-  for (const session of params.visibleMainSessions) {
-    mainByName.set(session.name, session);
-  }
-  const subByName = new Map<string, LiveActivityActiveSubSessionLike>();
-  for (const sub of params.subSessions) {
-    subByName.set(sub.sessionName, sub);
-  }
-  const brainByServerAndSession = new Map<string, LiveActivityActiveBrainLike>();
-  for (const brain of params.globalBrains ?? []) {
-    if (brain.serverId && brain.sessionName) {
-      brainByServerAndSession.set(buildServerScopedKey(brain.serverId, brain.sessionName), brain);
-    }
-  }
-  const selectedServerId = params.selectedServerId?.trim() || '';
-
-  const blockedTasks: NormalizedTaskEntry[] = [];
-  const reworkTasks: NormalizedTaskEntry[] = [];
-  const auditingTasks: NormalizedTaskEntry[] = [];
-  const workingTasks: NormalizedTaskEntry[] = [];
-  for (const task of params.activeTasks ?? []) {
-    const entry = normalizeActiveTaskEntry(
-      task,
-      selectedServerId,
-      mainByName,
-      subByName,
-      brainByServerAndSession,
-      includeKey,
-    );
-    if (!entry) continue;
-    if (entry.priority === 1) blockedTasks.push(entry);
-    else if (entry.priority === 2) reworkTasks.push(entry);
-    else if (entry.priority === 3) auditingTasks.push(entry);
-    else workingTasks.push(entry);
-  }
-  const hasTaskEnrichment =
-    blockedTasks.length + reworkTasks.length + auditingTasks.length + workingTasks.length > 0;
-
-  const items: LiveActivityItem[] = [];
-  const seen = new Set<string>();
-  const pushTaskBucket = (bucket: ReadonlyArray<NormalizedTaskEntry>) => {
-    for (const entry of bucket) {
-      if (items.length >= MAX_LIVE_ACTIVITY_ACTIVE_ITEMS) break;
-      if (seen.has(entry.key)) continue;
-      seen.add(entry.key);
-      items.push(entry.item);
-    }
-  };
-
-  pushTaskBucket(blockedTasks);
-
-  for (const q of params.pendingQuestions) {
-    if (items.length >= MAX_LIVE_ACTIVITY_ACTIVE_ITEMS) break;
-    if (!q.sessionName) continue;
-    const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
-    const dedupKey = q.serverId ? buildServerScopedKey(q.serverId, q.sessionName) : q.sessionName;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    const questionEnrichment = {
-      ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
-      ...(hasTaskEnrichment
-        ? {
-            stage: LIVE_ACTIVITY_STAGE_WAITING,
-            detail: cleanLiveActivityItemDetail(q.questions?.[0]?.question)
-              ?? cleanLiveActivityItemDetail(q.questions?.[0]?.header),
-            isAbnormal: true,
-          }
-        : {}),
-      ...(scopedServerId ? { serverId: scopedServerId } : {}),
-      sessionName: cleanLiveActivityItemId(q.sessionName),
-    };
-    const main = mainByName.get(q.sessionName);
-    if (main) {
-      const label = main.label?.trim() || main.project?.trim() || main.name;
-      items.push(toLiveActivityItem(label, main.agentType, 'waiting', questionEnrichment));
-      continue;
-    }
-    const sub = subByName.get(q.sessionName);
-    if (sub) {
-      const label = sub.label?.trim() || sub.sessionName;
-      items.push(toLiveActivityItem(label, sub.type, 'waiting', questionEnrichment));
-      continue;
-    }
-    const fallbackLabel = q.questions?.[0]?.header?.trim() || q.sessionName;
-    items.push(toLiveActivityItem(fallbackLabel, undefined, 'waiting', questionEnrichment));
-  }
-
-  pushTaskBucket(reworkTasks);
-  pushTaskBucket(auditingTasks);
-  pushTaskBucket(workingTasks);
-
-  for (const session of params.runningMain) {
-    if (items.length >= MAX_LIVE_ACTIVITY_ACTIVE_ITEMS) break;
-    if (!session.name) continue;
-    const scopedServerId = cleanLiveActivityItemId(session.serverId) ?? cleanLiveActivityItemId(selectedServerId);
-    const dedupKey = session.serverId ? buildServerScopedKey(session.serverId, session.name) : session.name;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    const label = session.label?.trim() || session.project?.trim() || session.name;
-    items.push(
-      toLiveActivityItem(label, session.agentType, 'running', {
-        ...(includeKey ? { key: cleanLiveActivityItemId(`session:${scopedServerId ?? ''}:${session.name}`) } : {}),
-        ...(scopedServerId ? { serverId: scopedServerId } : {}),
-        sessionName: cleanLiveActivityItemId(session.name),
-      }),
-    );
-  }
-
-  for (const sub of params.runningSubs) {
-    if (items.length >= MAX_LIVE_ACTIVITY_ACTIVE_ITEMS) break;
-    if (!sub.sessionName) continue;
-    const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
-    const dedupKey = sub.serverId ? buildServerScopedKey(sub.serverId, sub.sessionName) : sub.sessionName;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    const label = sub.label?.trim() || sub.sessionName;
-    items.push(
-      toLiveActivityItem(label, sub.type, 'running', {
-        ...(includeKey ? { key: cleanLiveActivityItemId(`sub:${scopedServerId ?? ''}:${sub.sessionName}`) } : {}),
-        ...(scopedServerId ? { serverId: scopedServerId } : {}),
-        sessionName: cleanLiveActivityItemId(sub.sessionName),
-      }),
-    );
-  }
-
-  return items;
+  return buildLiveActivityProjection(params, options).activeItems;
 }

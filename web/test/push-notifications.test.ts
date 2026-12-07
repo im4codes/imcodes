@@ -818,8 +818,11 @@ describe('push device token registration', () => {
       const { initPushNotifications, preparePushNotificationsForAccountSwitch } = await import('../src/push-notifications.js');
       await initPushNotifications('key-user-a', 'https://app.im.codes/', 'user-a');
 
+      await vi.waitFor(() => {
+        const registerCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+        expect(registerCalls).toHaveLength(2);
+      });
       const registerCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
-      expect(registerCalls).toHaveLength(2);
       expect(JSON.parse(String((registerCalls[0]?.[1] as RequestInit).body))).toEqual({
         token: updateTok,
         tokenKind: 'update',
@@ -833,13 +836,25 @@ describe('push device token registration', () => {
         locale: 'zh-CN',
       });
 
-      // Live listener registers newly rotated update token while same account is active
+      // Live listener registers newly rotated update token AND invalidates previous update token while same account is active
       tokenListener?.({ updateToken: newUpdateTok, bundleId: 'com.im.codes', locale: 'en-US' });
       await vi.waitFor(() => {
         expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'))).toHaveLength(3);
+        expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/unregister'))).toHaveLength(1);
+      });
+      const rotationUnreg = fetchSpy.mock.calls.find(([url]) => String(url).includes('/api/push/live-activity/unregister'));
+      expect(JSON.parse(String((rotationUnreg?.[1] as RequestInit).body))).toEqual({
+        token: updateTok,
+        tokenKind: 'update',
       });
 
-      // Account switch unregisters departing user's tokens cleanly
+      // Swift invalidation shape clears remaining update token cleanly
+      tokenListener?.({ token: '', tokenKind: 'update', valid: false, invalidated: true, bundleId: 'com.im.codes' });
+      await vi.waitFor(() => {
+        expect(fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/unregister'))).toHaveLength(2);
+      });
+
+      // Account switch unregisters remaining departing user token (ptsTok) cleanly
       fetchSpy.mockClear();
       const result = await preparePushNotificationsForAccountSwitch({
         serverUrl: 'https://app.im.codes',
@@ -848,7 +863,11 @@ describe('push device token registration', () => {
       });
       expect(result).toEqual({ ok: true });
       const unregisterCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/unregister'));
-      expect(unregisterCalls).toHaveLength(3);
+      expect(unregisterCalls).toHaveLength(1);
+      expect(JSON.parse(String((unregisterCalls[0]?.[1] as RequestInit).body))).toEqual({
+        token: ptsTok,
+        tokenKind: 'push_to_start',
+      });
       expect(removeListenerSpy).toHaveBeenCalledTimes(1);
 
       // Late native event after account switch teardown is ignored
@@ -879,6 +898,9 @@ describe('push device token registration', () => {
     try {
       const { initPushNotifications, preparePushNotificationsForAccountSwitch } = await import('../src/push-notifications.js');
       await expect(initPushNotifications('key-old', 'https://legacy.im.codes/', 'user-old')).resolves.toBeUndefined();
+      await vi.waitFor(() => {
+        expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/api/push/live-activity/register'))).toBe(true);
+      });
       await expect(preparePushNotificationsForAccountSwitch({
         serverUrl: 'https://legacy.im.codes',
         fromUserId: 'user-old',
@@ -886,6 +908,177 @@ describe('push device token registration', () => {
         requireConfirmed: true,
       })).resolves.toEqual({ ok: true });
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('never blocks APNs registration or account switch on hung optional plugin/network, and rejects confirmed switch when DELETE fails', async () => {
+    const hungToken = 'f'.repeat(64);
+    const ptsToken = '9'.repeat(64);
+    const aborts: number[] = [];
+
+    const fetchSpy = vi.fn((url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/api/push/live-activity/register')) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            aborts.push(1);
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (u.includes('/api/push/live-activity/unregister')) {
+        return Promise.resolve(new Response('Server Error', { status: 500 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Case 1: Hung plugin getter must NOT block PushNotifications.register()
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(() => new Promise(() => {})),
+        },
+      },
+    };
+
+    try {
+      const {
+        initPushNotifications,
+        preparePushNotificationsForAccountSwitch,
+        setLiveActivitySyncTimeoutMsForTesting,
+      } = await import('../src/push-notifications.js');
+      setLiveActivitySyncTimeoutMsForTesting(30);
+
+      await initPushNotifications('key-hung', 'https://hung.im.codes/', 'user-hung');
+      expect(pushRegisterMock).toHaveBeenCalledTimes(1);
+
+      // Case 2: Hung Live Activity POST must be aborted on account switch, and DELETE 500 must fail requireConfirmed
+      vi.resetModules();
+      pushRegisterMock.mockClear();
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getLiveActivityPushTokens: vi.fn(async () => ({
+              updateToken: hungToken,
+              pushToStartToken: ptsToken,
+            })),
+          },
+        },
+      };
+
+      const mod2 = await import('../src/push-notifications.js');
+      mod2.setLiveActivitySyncTimeoutMsForTesting(5000);
+      await mod2.initPushNotifications('key-abort', 'https://abort.im.codes/', 'user-abort');
+      expect(pushRegisterMock).toHaveBeenCalledTimes(1);
+
+      await vi.waitFor(() => {
+        expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes('/api/push/live-activity/register')).length).toBeGreaterThanOrEqual(2);
+      });
+
+      const switchRes = await mod2.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://abort.im.codes',
+        fromUserId: 'user-abort',
+        fromApiKey: 'key-abort',
+        requireConfirmed: true,
+      });
+      expect(aborts.length).toBeGreaterThanOrEqual(2);
+      expect(switchRes).toEqual({ ok: false, status: 500, error: 'live_activity_unregister_failed' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('serializes concurrent multi-token Live Activity persistence and cleans both after simulated WebView restart + pending logout retry', async () => {
+    const updateTok = '1'.repeat(64);
+    const ptsTok = '2'.repeat(64);
+    const asyncPrefs = new Map<string, string>();
+    const delayedPrefsMock = {
+      get: vi.fn(async ({ key }: { key: string }) => {
+        await new Promise((r) => setTimeout(r, 5));
+        return { value: asyncPrefs.get(key) ?? null };
+      }),
+      set: vi.fn(async ({ key, value }: { key: string; value: string }) => {
+        await new Promise((r) => setTimeout(r, 5));
+        asyncPrefs.set(key, value);
+      }),
+      remove: vi.fn(async ({ key }: { key: string }) => {
+        await new Promise((r) => setTimeout(r, 5));
+        asyncPrefs.delete(key);
+      }),
+    };
+    vi.doMock('@capacitor/preferences', () => ({ Preferences: delayedPrefsMock }));
+
+    try {
+      const registry = await import('../src/push-token-registry.js');
+      registry.resetPushTokenRegistryForTests();
+
+      // Parallel bucket writes MUST preserve both tokens atomically
+      await Promise.all([
+        registry.recordRegisteredLiveActivityTarget({
+          token: updateTok,
+          tokenKind: 'update',
+          bundleId: 'com.im.codes',
+          serverUrl: 'https://restart.im.codes',
+          userId: 'user-r1',
+          generation: 1,
+        }),
+        registry.recordRegisteredLiveActivityTarget({
+          token: ptsTok,
+          tokenKind: 'push_to_start',
+          bundleId: 'com.im.codes',
+          serverUrl: 'https://restart.im.codes',
+          userId: 'user-r1',
+          generation: 1,
+        }),
+      ]);
+
+      // Record pending logout retry item (simulating clearAllSavedAccounts after failed logout DELETE)
+      await registry.recordPendingPushUnregister({
+        targetKind: 'live_activity',
+        liveActivityTokenKind: 'update',
+        serverUrl: 'https://restart.im.codes',
+        userId: 'user-r1',
+        token: updateTok,
+        platform: 'ios',
+        apiKey: 'departed-api-key',
+      });
+      await registry.recordPendingPushUnregister({
+        targetKind: 'live_activity',
+        liveActivityTokenKind: 'push_to_start',
+        serverUrl: 'https://restart.im.codes',
+        userId: 'user-r1',
+        token: ptsTok,
+        platform: 'ios',
+        apiKey: 'departed-api-key',
+      });
+
+      // Simulate cold WebView restart by resetting all in-memory maps while keeping Preferences storage intact
+      vi.resetModules();
+      vi.doMock('@capacitor/preferences', () => ({ Preferences: delayedPrefsMock }));
+
+      const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const { preparePushNotificationsForAccountSwitch } = await import('../src/push-account-switch.js');
+      const switchRes = await preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://restart.im.codes',
+        requireConfirmed: true,
+      });
+      expect(switchRes).toEqual({ ok: true });
+
+      const unregTokens = fetchSpy.mock.calls
+        .filter(([u]) => String(u).includes('/api/push/live-activity/unregister'))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)).token)
+        .sort();
+      expect(unregTokens).toEqual([updateTok, ptsTok].sort());
+    } finally {
+      vi.doUnmock('@capacitor/preferences');
       vi.unstubAllGlobals();
     }
   });
