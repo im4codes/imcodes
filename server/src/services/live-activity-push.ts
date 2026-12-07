@@ -92,6 +92,8 @@ export interface LiveActivityPushEventInput {
 
 const DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS = 400;
 const DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS = 15_000;
+const DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS = 15_000;
+const MAX_LIVE_ACTIVITY_ROTATION_TICKS = 24;
 const DIGEST_TTL_MS = 5 * 60 * 1000;
 const PENDING_WAIT_TTL_MS = 24 * 60 * 60 * 1000;
 const START_FLIGHT_TTL_MS = LIVE_ACTIVITY_STALE_SECONDS * 1000;
@@ -106,10 +108,17 @@ interface UnresolvedWaitEntry {
   updatedAt: number;
 }
 
+interface RotationCursorEntry {
+  index: number;
+  itemCount: number;
+  lastAdvancedAt: number;
+}
+
 let liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
 let liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
+let liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
-export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state';
+export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'rotation';
 
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingDebounceReasons = new Map<string, LiveActivityUpdateReason>();
@@ -117,6 +126,9 @@ const lastDispatchedDigests = new Map<string, { digest: string; at: number }>();
 const pendingStartFlightByUser = new Map<string, { startedAt: number; tokenKey: string }>();
 const unresolvedWaitByServerSession = new Map<string, UnresolvedWaitEntry>();
 const userDispatchQueues = new Map<string, Promise<unknown>>();
+const rotationCursorByUser = new Map<string, RotationCursorEntry>();
+const pendingRotationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const rotationTicksByUser = new Map<string, number>();
 
 export function registerLiveActivityBridgeProvider(provider: LiveActivityBridgeProvider | null): void {
   bridgeProvider = provider;
@@ -130,14 +142,49 @@ export function setLiveActivityTransportTimeoutMsForTesting(ms: number): void {
   liveActivityTransportTimeoutMs = Math.max(5, ms);
 }
 
+export function setLiveActivityRotationIntervalMsForTesting(ms: number): void {
+  liveActivityRotationIntervalMs = Math.max(5, ms);
+}
+
+export const _setLiveActivityRotationIntervalMsForTests = setLiveActivityRotationIntervalMsForTesting;
+
+function cancelRotationTimerForUser(userId: string): void {
+  const existing = pendingRotationTimers.get(userId);
+  if (existing) {
+    clearTimeout(existing);
+    pendingRotationTimers.delete(userId);
+  }
+}
+
+function clearRotationStateForUser(userId: string): void {
+  cancelRotationTimerForUser(userId);
+  rotationCursorByUser.delete(userId);
+  rotationTicksByUser.delete(userId);
+}
+
+function trimBoundedMap<K, V>(map: Map<K, V>): void {
+  while (map.size > MAX_DIGEST_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export function resetLiveActivityPushForTesting(): void {
   liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
   liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
+  liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
   for (const timer of pendingDebounceTimers.values()) {
     clearTimeout(timer);
   }
   pendingDebounceTimers.clear();
   pendingDebounceReasons.clear();
+  for (const timer of pendingRotationTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingRotationTimers.clear();
+  rotationCursorByUser.clear();
+  rotationTicksByUser.clear();
   lastDispatchedDigests.clear();
   pendingStartFlightByUser.clear();
   unresolvedWaitByServerSession.clear();
@@ -150,6 +197,10 @@ export function cancelPendingLiveActivityTimers(): void {
   }
   pendingDebounceTimers.clear();
   pendingDebounceReasons.clear();
+  for (const timer of pendingRotationTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingRotationTimers.clear();
 }
 
 export function clearLiveActivityPendingStartForUser(userId: string): void {
@@ -963,23 +1014,90 @@ async function dispatchLiveActivityForUserSerialized(
     }
   }
 
+  if (input.reason !== 'rotation') {
+    rotationTicksByUser.delete(userId);
+  }
+
   const isActive =
     contentState.runningCount > 0
     || contentState.waitingCount > 0
     || (contentState.activeItems?.length ?? 0) > 0;
+  const activeItemCount = contentState.activeItems?.length ?? 0;
+  const isMultiItemActive = isActive && activeItemCount > 1;
 
   if (!isActive) {
     pendingStartFlightByUser.delete(userId);
   }
+  if (!isMultiItemActive) {
+    clearRotationStateForUser(userId);
+  }
 
   const updateTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE);
   const pushToStartTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START);
+
+  if (updateTokens.length === 0 || bridgeProvider?.hasActiveMobileSocketForUser(userId)) {
+    cancelRotationTimerForUser(userId);
+  }
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
   const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
   const relayUrl = !hasApns ? (configuredRelayUrl || 'https://app.im.codes') : null;
   const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
   const transport = await resolveTransport(input.transport);
+
+  const scheduleNextRotationIfEligible = (liveUpdateTokenCount: number) => {
+    if (
+      !isMultiItemActive
+      || liveUpdateTokenCount <= 0
+      || bridgeProvider?.hasActiveMobileSocketForUser(userId)
+    ) {
+      cancelRotationTimerForUser(userId);
+      return;
+    }
+    const ticks = rotationTicksByUser.get(userId) ?? 0;
+    if (ticks >= MAX_LIVE_ACTIVITY_ROTATION_TICKS) {
+      cancelRotationTimerForUser(userId);
+      return;
+    }
+    cancelRotationTimerForUser(userId);
+    const timer = setTimeout(() => {
+      if (pendingRotationTimers.get(userId) === timer) {
+        pendingRotationTimers.delete(userId);
+      }
+      if (bridgeProvider?.hasActiveMobileSocketForUser(userId)) {
+        return;
+      }
+      const nextTick = (rotationTicksByUser.get(userId) ?? 0) + 1;
+      rotationTicksByUser.delete(userId);
+      rotationTicksByUser.set(userId, nextTick);
+      trimBoundedMap(rotationTicksByUser);
+      void dispatchLiveActivityForUser(db, env, {
+        userId,
+        reason: 'rotation',
+        transport: input.transport,
+      }).catch((err) => {
+        logger.warn({ err, userId }, 'Scheduled Live Activity rotation update failed');
+      });
+    }, liveActivityRotationIntervalMs);
+    timer.unref?.();
+    pendingRotationTimers.set(userId, timer);
+  };
+
+  const computeFeaturedIndexForEvent = (eventKind: 'start' | 'update' | 'end'): { index: number; advanced: boolean } | undefined => {
+    if (!isMultiItemActive || eventKind === 'end') return undefined;
+    if (eventKind === 'start') {
+      return { index: 0, advanced: true };
+    }
+    const prev = rotationCursorByUser.get(userId);
+    if (!prev) {
+      return { index: 0, advanced: true };
+    }
+    const stepWindowMs = Math.min(8000, Math.floor(liveActivityRotationIntervalMs * 0.8));
+    if (input.reason === 'rotation' || nowMs - prev.lastAdvancedAt >= stepWindowMs) {
+      return { index: (prev.index + 1) % activeItemCount, advanced: true };
+    }
+    return { index: prev.index % activeItemCount, advanced: false };
+  };
 
   const sendTargets = async (
     eventKind: 'start' | 'update' | 'end',
@@ -988,7 +1106,11 @@ async function dispatchLiveActivityForUserSerialized(
   ): Promise<{ dispatched: number; unregisteredCount: number; alertDelivered: boolean; skipped?: string }> => {
     const startAlert = eventKind === 'start' ? buildStartAlert(startAlertState, locale, attentionAlert) : undefined;
     const effectiveAlert = eventKind === 'start' ? startAlert : attentionAlert;
-    const { updatedAt: _omitUpdatedAt, ...digestState } = contentState;
+    const nextCursor = computeFeaturedIndexForEvent(eventKind);
+    const targetContentState: LiveActivityContentState = nextCursor !== undefined
+      ? { ...contentState, featuredIndex: nextCursor.index }
+      : contentState;
+    const { updatedAt: _omitUpdatedAt, ...digestState } = targetContentState;
     const targetKey = targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort().join(',');
 
     if (eventKind === 'start') {
@@ -1015,7 +1137,7 @@ async function dispatchLiveActivityForUserSerialized(
       aps: {
         timestamp: nowSec,
         event: eventKind,
-        'content-state': contentState,
+        'content-state': targetContentState,
         'stale-date': nowSec + LIVE_ACTIVITY_STALE_SECONDS,
         ...(eventKind === 'end' ? { 'dismissal-date': nowSec + LIVE_ACTIVITY_END_DISMISSAL_SECONDS } : {}),
         ...(eventKind === 'start'
@@ -1063,13 +1185,20 @@ async function dispatchLiveActivityForUserSerialized(
       recordDigest(userId, digest, nowMs);
       if (eventKind === 'start') {
         pendingStartFlightByUser.set(userId, { startedAt: nowMs, tokenKey: targetKey });
-        while (pendingStartFlightByUser.size > MAX_DIGEST_ENTRIES) {
-          const oldest = pendingStartFlightByUser.keys().next().value;
-          if (oldest === undefined) break;
-          pendingStartFlightByUser.delete(oldest);
-        }
+        trimBoundedMap(pendingStartFlightByUser);
       } else if (eventKind === 'end') {
         pendingStartFlightByUser.delete(userId);
+        clearRotationStateForUser(userId);
+      }
+      if (nextCursor !== undefined && isMultiItemActive) {
+        const prev = rotationCursorByUser.get(userId);
+        rotationCursorByUser.delete(userId);
+        rotationCursorByUser.set(userId, {
+          index: nextCursor.index,
+          itemCount: activeItemCount,
+          lastAdvancedAt: nextCursor.advanced || !prev ? nowMs : prev.lastAdvancedAt,
+        });
+        trimBoundedMap(rotationCursorByUser);
       }
     }
     return { dispatched, unregisteredCount, alertDelivered: dispatched > 0 && Boolean(effectiveAlert) };
@@ -1079,7 +1208,12 @@ async function dispatchLiveActivityForUserSerialized(
     const updateEventKind: 'update' | 'end' = isActive ? 'update' : 'end';
     const res = await sendTargets(updateEventKind, updateTokens);
     if (res.skipped) return { dispatched: 0, alertDelivered: false, skipped: res.skipped };
-    if (res.dispatched > 0) return { dispatched: res.dispatched, alertDelivered: res.alertDelivered };
+    if (res.dispatched > 0) {
+      if (updateEventKind === 'update') {
+        scheduleNextRotationIfEligible(updateTokens.length - res.unregisteredCount);
+      }
+      return { dispatched: res.dispatched, alertDelivered: res.alertDelivered };
+    }
     // Recover in the same cycle if every update token returned 410 Unregistered and active start tokens exist.
     if (
       res.unregisteredCount === updateTokens.length
@@ -1087,14 +1221,17 @@ async function dispatchLiveActivityForUserSerialized(
       && pushToStartTokens.length > 0
     ) {
       pendingStartFlightByUser.delete(userId);
+      cancelRotationTimerForUser(userId);
       const startRes = await sendTargets('start', pushToStartTokens, true);
       if (startRes.skipped) return { dispatched: 0, alertDelivered: false, skipped: startRes.skipped };
       return { dispatched: startRes.dispatched, alertDelivered: startRes.alertDelivered };
     }
+    cancelRotationTimerForUser(userId);
     return { dispatched: 0, alertDelivered: false };
   }
 
   if (!startEligible || pushToStartTokens.length === 0) {
+    cancelRotationTimerForUser(userId);
     return { dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' };
   }
 
@@ -1135,6 +1272,9 @@ export function scheduleLiveActivityStateUpdate(
         ? 'event'
         : options?.reason ?? prevReason ?? 'state';
   pendingDebounceReasons.set(cleanUserId, nextReason);
+  if (nextReason === 'state' || nextReason === 'event') {
+    rotationTicksByUser.delete(cleanUserId);
+  }
 
   const flush = () => {
     pendingDebounceTimers.delete(cleanUserId);

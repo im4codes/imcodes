@@ -60,7 +60,7 @@ export function inferAgentTypeFromModel(rawModel: string | null | undefined): st
   return undefined;
 }
 
-export const MAX_LIVE_ACTIVITY_ACTIVE_ITEMS = 4;
+export const MAX_LIVE_ACTIVITY_ACTIVE_ITEMS = 8;
 export const MAX_LIVE_ACTIVITY_ITEM_LABEL_LENGTH = 48;
 export const MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH = 120;
 export const MAX_LIVE_ACTIVITY_ID_LENGTH = 160;
@@ -111,6 +111,7 @@ export interface LiveActivityContentState {
   activeLabel?: string;
   urgentPrompt?: string;
   locale?: string;
+  featuredIndex?: number;
   activeItems?: LiveActivityItem[];
   updatedAt: number;
 }
@@ -1000,7 +1001,7 @@ export function buildLiveActivityProjection(
 }
 
 /**
- * Derive up to 4 live active items prioritizing:
+ * Derive up to 8 live active items prioritizing:
  * 1) blocked/needs_input tasks & pending-question waiting sessions,
  * 2) rework tasks,
  * 3) auditing tasks,

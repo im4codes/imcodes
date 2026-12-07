@@ -1719,6 +1719,15 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
   const activeItems = Array.isArray(state.activeItems)
     ? state.activeItems.slice(0, MAX_LIVE_ACTIVITY_ACTIVE_ITEMS).map(sanitizeLiveActivityItem)
     : undefined;
+  const rawFeaturedIndex =
+    typeof state.featuredIndex === 'number'
+    && Number.isFinite(state.featuredIndex)
+    && state.featuredIndex >= 0
+      ? Math.floor(state.featuredIndex)
+      : undefined;
+  const featuredIndex = rawFeaturedIndex !== undefined
+    ? (activeItems && activeItems.length > 0 ? rawFeaturedIndex % activeItems.length : rawFeaturedIndex)
+    : undefined;
   const updatedAt = typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt) && state.updatedAt > 0
     ? Math.floor(state.updatedAt)
     : Date.now();
@@ -1729,6 +1738,7 @@ function sanitizeLiveActivityContentState(state: LiveActivityContentState): Live
     ...(activeLabel ? { activeLabel } : {}),
     ...(urgentPrompt ? { urgentPrompt } : {}),
     ...(locale ? { locale } : {}),
+    ...(featuredIndex !== undefined ? { featuredIndex } : {}),
     ...(activeItems ? { activeItems } : {}),
     updatedAt,
   };
@@ -1846,6 +1856,9 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
     }
     if (workingState.activeItems.length === 0) {
       delete workingState.activeItems;
+      delete workingState.featuredIndex;
+    } else if (workingState.featuredIndex !== undefined) {
+      workingState.featuredIndex = workingState.featuredIndex % workingState.activeItems.length;
     }
     candidate = assemble(workingState, workingAlert);
     if (fits(candidate)) return candidate;

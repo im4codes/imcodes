@@ -20366,7 +20366,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       ]);
     });
 
-    // Adding a pending question on Beta + 4 running sessions prioritizes waiting and caps activeItems at 4
+    // Adding a pending question on Beta + 4 running sessions prioritizes waiting and retains up to 8 activeItems
     await act(async () => {
       ws1.emit({
         type: 'session_list',
@@ -20400,6 +20400,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
         { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_c' },
         { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_d' },
+        { label: 'Echo', badge: 'sc', colorHex: '#64748b', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_e' },
       ]);
     });
 

@@ -82,6 +82,7 @@ import {
   setApnsHttp2TimeoutMsForTesting,
 } from '../src/routes/push.js';
 import {
+  _setLiveActivityRotationIntervalMsForTests,
   dispatchLiveActivityForUser,
   dispatchLiveActivityForPushEvent,
   recordPendingLiveActivityWait,
@@ -1120,7 +1121,7 @@ describe('Live Activity remote push & registration', () => {
 
     expect(sentPayloads).toHaveLength(2);
     const silentState = sentPayloads[1]!.aps['content-state'] as Record<string, unknown>;
-    expect(silentState.activeItems).toHaveLength(4);
+    expect(silentState.activeItems).toHaveLength(8);
     expect(silentState.waitingCount).toBe(7); // 6 blocked tasks + 1 pendingQuestion session (NOT truncated to 4!)
     expect(silentState.runningCount).toBe(3); // 3 running tasks; permission session not double-counted as running
     expect(silentState.urgentPrompt).toBe('Confirm database migration?');
@@ -4212,5 +4213,223 @@ describe('Live Activity remote push & registration', () => {
       fetchSpy.mockRestore();
       resetLiveActivityPushForTesting();
     }
+  });
+
+  it('preserves featuredIndex in buildLiveActivityApnsPayload and fits 8 rich active items under 4096 bytes', () => {
+    const eightItems = Array.from({ length: 8 }, (_, idx) => ({
+      key: `task:srv-${idx}:tsk_${idx}`,
+      label: `Task ${idx + 1}`,
+      badge: 'cc',
+      colorHex: '#7c3aed',
+      state: idx === 0 ? ('waiting' as const) : ('running' as const),
+      stage: idx === 0 ? ('blocked' as const) : ('working' as const),
+      round: 1,
+      startedAt: 1_700_000_000_000 + idx * 1000,
+      detail: `Working on step ${idx + 1}`,
+      taskId: `tsk_${idx}`,
+      serverId: 'srv-1',
+      sessionName: `deck_s_${idx}`,
+    }));
+
+    const payload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 7,
+          waitingCount: 1,
+          totalCount: 8,
+          featuredIndex: 5.9,
+          locale: 'zh-CN',
+          activeItems: eightItems,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(payload.aps['content-state'].activeItems).toHaveLength(8);
+    expect(payload.aps['content-state'].featuredIndex).toBe(5);
+    expect(Buffer.byteLength(JSON.stringify(payload), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+
+    // Invalid / negative / NaN featuredIndex values are omitted; out-of-range wraps into activeItems bounds
+    const negativePayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 2,
+          waitingCount: 0,
+          featuredIndex: -3,
+          activeItems: eightItems.slice(0, 2),
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(negativePayload.aps['content-state'].featuredIndex).toBeUndefined();
+
+    const wrappedPayload = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 3,
+          waitingCount: 0,
+          featuredIndex: 7,
+          activeItems: eightItems.slice(0, 3),
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(wrappedPayload.aps['content-state'].featuredIndex).toBe(1);
+
+    // Oversized 8-item detail trims tail cleanly and keeps payload <= 4096 bytes with valid featuredIndex
+    const longDetail = '非常长的中文运行摘要和任务进展上下文需要截断适配APNs大小限制'.repeat(25);
+    const oversizedEight = buildLiveActivityApnsPayload({
+      aps: {
+        timestamp: 1_700_000_000,
+        event: 'update',
+        'content-state': {
+          runningCount: 8,
+          waitingCount: 0,
+          totalCount: 12,
+          featuredIndex: 7,
+          activeLabel: '极长任务标题'.repeat(25),
+          activeItems: eightItems.map((it) => ({ ...it, detail: longDetail, taskId: `tsk_${'x'.repeat(120)}` })),
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(oversizedEight), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    const remainingCount = oversizedEight.aps['content-state'].activeItems?.length ?? 0;
+    if (remainingCount > 0) {
+      expect(oversizedEight.aps['content-state'].featuredIndex).toBeLessThan(remainingCount);
+    } else {
+      expect(oversizedEight.aps['content-state'].featuredIndex).toBeUndefined();
+    }
+  });
+
+  it('rotates featuredIndex cyclically on background updates, stops on mobile socket / idle / max ticks, and keeps single-item dedupe', async () => {
+    _setLiveActivityRotationIntervalMsForTests(20);
+    const env = {
+      DB: mockDb,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+    } as any;
+
+    let mobileActive = false;
+    let sessionsCount = 3;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: Array.from({ length: sessionsCount }, (_, idx) => ({
+            name: `deck_m_${idx}`,
+            label: `Session ${idx + 1}`,
+            agentType: 'claude-code-sdk',
+            state: 'running',
+            startedAt: 1_700_000_000_000 + idx,
+          })),
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => mobileActive,
+    });
+    mockDb.query.mockResolvedValue([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+
+    const sentStates: Array<{ event: string; featuredIndex?: number; itemCount: number }> = [];
+    const transport = {
+      sendApnsLiveActivity: vi.fn(async (_tok: string, _bundle: string, payload: any) => {
+        const cs = payload.aps['content-state'];
+        sentStates.push({
+          event: payload.aps.event,
+          featuredIndex: cs.featuredIndex,
+          itemCount: cs.activeItems?.length ?? 0,
+        });
+      }),
+      relayLiveActivityPush: vi.fn(async () => {}),
+    };
+
+    // Initial dispatch sets featuredIndex=0 and schedules background rotation timer
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-rotate',
+      reason: 'state',
+      transport,
+    });
+
+    // Wait long enough for several 20ms background rotation ticks (0 -> 1 -> 2 -> 0)
+    await vi.waitFor(() => expect(sentStates.length).toBeGreaterThanOrEqual(4), { timeout: 1000 });
+    expect(sentStates.slice(0, 4).map((s) => s.featuredIndex)).toEqual([0, 1, 2, 0]);
+
+    // Connecting mobile socket stops further background rotation ticks cleanly
+    mobileActive = true;
+    const countWhenMobileConnected = sentStates.length;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sentStates.length).toBe(countWhenMobileConnected);
+
+    // Becoming idle sends 'end' (without featuredIndex) and keeps timers cleared
+    mobileActive = false;
+    sessionsCount = 0;
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-rotate',
+      reason: 'state',
+      transport,
+    });
+    expect(sentStates.at(-1)).toMatchObject({ event: 'end', featuredIndex: undefined, itemCount: 0 });
+    const countAfterEnd = sentStates.length;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sentStates.length).toBe(countAfterEnd);
+
+    // Steady single-item updates still deduplicate cleanly (featuredIndex omitted)
+    resetLiveActivityPushForTesting();
+    _setLiveActivityRotationIntervalMsForTests(15);
+    sentStates.length = 0;
+    sessionsCount = 1;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_solo', label: 'Solo', agentType: 'claude-code-sdk', state: 'running', startedAt: 1_700_000_000_000 }],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-solo', reason: 'state', transport });
+    const dupRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-solo', reason: 'state', transport });
+    expect(dupRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'unchanged' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sentStates).toEqual([{ event: 'update', featuredIndex: undefined, itemCount: 1 }]);
+
+    // Bounded MAX_LIVE_ACTIVITY_ROTATION_TICKS (24): rotation halts cleanly after 24 ticks (1 initial + 24 ticks = 25 total)
+    resetLiveActivityPushForTesting();
+    _setLiveActivityRotationIntervalMsForTests(5);
+    sentStates.length = 0;
+    sessionsCount = 2;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [
+            { name: 'deck_b1', label: 'B1', agentType: 'claude-code-sdk', state: 'running', startedAt: 1_700_000_000_000 },
+            { name: 'deck_b2', label: 'B2', agentType: 'codex-sdk', state: 'running', startedAt: 1_700_000_001_000 },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-cap', reason: 'state', transport });
+    await vi.waitFor(() => expect(sentStates.length).toBe(25), { timeout: 2000 });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sentStates.length).toBe(25);
   });
 });

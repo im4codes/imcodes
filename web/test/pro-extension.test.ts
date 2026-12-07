@@ -186,27 +186,37 @@ describe('pro-extension thin Capacitor bridge', () => {
     });
 
     await updateNativeProLiveActivity({
-      runningCount: 5,
-      totalCount: 8,
+      runningCount: 8,
+      totalCount: 9,
       waitingCount: 1,
+      featuredIndex: 3,
       activeItems: [
         { label: 'W1', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
         { label: 'R1', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
         { label: 'R2', badge: 'ag', colorHex: '#2563eb', state: 'running' },
         { label: 'R3', badge: 'sh', colorHex: '#475569', state: 'running' },
-        { label: 'R4-overflow', badge: 'mu', colorHex: '#0081fb', state: 'running' },
+        { label: 'R4', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+        { label: 'R5', badge: 'cx', colorHex: '#d97706', state: 'running' },
+        { label: 'R6', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+        { label: 'R7', badge: 'sh', colorHex: '#475569', state: 'running' },
+        { label: 'R8-overflow', badge: 'mu', colorHex: '#0081fb', state: 'running' },
       ],
       updatedAt: 789,
     });
     expect(mockPlugin.updateLiveActivity).toHaveBeenLastCalledWith({
-      runningCount: 5,
-      totalCount: 8,
+      runningCount: 8,
+      totalCount: 9,
       waitingCount: 1,
+      featuredIndex: 3,
       activeItems: [
         { label: 'W1', badge: 'cx', colorHex: '#d97706', state: 'waiting' },
         { label: 'R1', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
         { label: 'R2', badge: 'ag', colorHex: '#2563eb', state: 'running' },
         { label: 'R3', badge: 'sh', colorHex: '#475569', state: 'running' },
+        { label: 'R4', badge: 'cc', colorHex: '#7c3aed', state: 'running' },
+        { label: 'R5', badge: 'cx', colorHex: '#d97706', state: 'running' },
+        { label: 'R6', badge: 'ag', colorHex: '#2563eb', state: 'running' },
+        { label: 'R7', badge: 'sh', colorHex: '#475569', state: 'running' },
       ],
       updatedAt: 789,
     });
@@ -254,8 +264,8 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(await checkCanAddCustomServer(99)).toEqual({ allowed: true });
   });
 
-  it('derives up to 4 activeItems prioritizing waiting over running main and sub-sessions with agent badges', () => {
-    expect(MAX_NATIVE_PRO_ACTIVE_ITEMS).toBe(4);
+  it('derives up to 8 activeItems prioritizing waiting over running main and sub-sessions with agent badges', () => {
+    expect(MAX_NATIVE_PRO_ACTIVE_ITEMS).toBe(8);
     expect(
       buildNativeProActiveItems({
         visibleMainSessions: [{ name: 'deck_m1', project: 'Alpha', agentType: 'claude-code-sdk' }],
@@ -296,8 +306,28 @@ describe('pro-extension thin Capacitor bridge', () => {
       { label: 'Deploy Check', state: 'waiting', sessionName: 'deck_orphan_q' },
       { label: 'Main Brain', badge: 'cc', colorHex: '#7c3aed', state: 'running', sessionName: 'deck_m1' },
       { label: 'Worker 2', badge: 'ag', colorHex: '#2563eb', state: 'running', sessionName: 'deck_m2' },
+      { label: 'Shell Sub', badge: 'sh', colorHex: '#475569', state: 'running', sessionName: 'deck_sub_2' },
+      { label: 'Unknown Sub', state: 'running', sessionName: 'deck_sub_3' },
     ]);
-    expect(items).toHaveLength(4);
+    expect(items).toHaveLength(6);
+
+    const tenRunning = buildNativeProActiveItems({
+      visibleMainSessions: Array.from({ length: 10 }, (_, idx) => ({
+        name: `deck_m_${idx}`,
+        label: `Main ${idx + 1}`,
+        agentType: 'claude-code-sdk',
+      })),
+      subSessions: [],
+      runningMain: Array.from({ length: 10 }, (_, idx) => ({
+        name: `deck_m_${idx}`,
+        label: `Main ${idx + 1}`,
+        agentType: 'claude-code-sdk',
+      })),
+      runningSubs: [],
+      pendingQuestions: [{ sessionName: 'deck_m_9' }],
+    });
+    expect(tenRunning).toHaveLength(8);
+    expect(tenRunning[0]).toMatchObject({ label: 'Main 10', state: 'waiting', sessionName: 'deck_m_9' });
   });
 
   it('merges non-terminal task-pair stages with abnormal priority, bounded detail, and startedAt sanitization', async () => {
@@ -361,7 +391,7 @@ describe('pro-extension thin Capacitor bridge', () => {
       ],
     });
 
-    expect(items).toHaveLength(4);
+    expect(items).toHaveLength(5);
     expect(items).toEqual([
       {
         label: 'Blocked decision',
@@ -408,6 +438,14 @@ describe('pro-extension thin Capacitor bridge', () => {
         startedAt: 1_700_000_100_000,
         detail: 'Editing bridge',
         taskId: 'tsk_work',
+      },
+      {
+        label: 'Main Brain',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        detail: 'Blocked decision: Needs API scope',
+        sessionName: 'deck_m1',
       },
     ]);
     expect(items[1]!.detail!.length).toBeLessThanOrEqual(120);
