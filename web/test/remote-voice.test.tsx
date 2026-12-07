@@ -5704,6 +5704,212 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
+  it('counterexample (Round 2 P0): preserves buffered Apple PCM recovery across normal release during pending mid-hold handoff/permission/start while ignoring late results on abort:true or owner switch', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const transcribePcm = vi.fn(async () => ({ text: 'SHOULD_NOT_CALL_QWEN' }));
+    const transcribeSystemPcm = vi.fn();
+    const platformListeners: Record<string, (ev: any) => void> = {};
+    const prevPlatformAddListener = platformBridge.addListener.getMockImplementation();
+    const prevStreamingAddListener = streamingBridge.addListener.getMockImplementation();
+    try {
+      const setupIosDefaultWithSystemPcm = () => {
+        localStorage.clear();
+        vi.stubGlobal('Capacitor', {
+          getPlatform: () => 'ios',
+          isNativePlatform: () => true,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+          PluginHeaders: [
+            {
+              name: 'StreamingSpeech',
+              methods: [
+                { name: 'available', rtype: 'promise' },
+                { name: 'checkPermissions', rtype: 'promise' },
+                { name: 'requestPermissions', rtype: 'promise' },
+                { name: 'start', rtype: 'promise' },
+                { name: 'stop', rtype: 'promise' },
+                { name: 'transcribePcm', rtype: 'promise' },
+                { name: 'transcribeSystemPcm', rtype: 'promise' },
+              ],
+            },
+          ],
+        });
+        platformBridge.available.mockResolvedValue({ available: true });
+        platformBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+        platformBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+        platformBridge.start.mockResolvedValue({});
+        platformBridge.stop.mockImplementation(async () => {
+          platformListeners.listeningState?.({ status: 'stopped' });
+        });
+        platformBridge.addListener.mockImplementation(async (eventName: string, cb: (ev: any) => void) => {
+          platformListeners[eventName] = cb;
+          return { remove: vi.fn() };
+        });
+        (streamingBridge as Record<string, unknown>).transcribePcm = transcribePcm;
+        (streamingBridge as Record<string, unknown>).transcribeSystemPcm = transcribeSystemPcm;
+      };
+
+      const startRemoteAndTriggerMidHoldOffline = async () => {
+        FakeWebSocket.instances.length = 0;
+        resetRemoteVoiceClientForTesting({
+          primaryDeviceId: 'pc-1',
+          providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+          fetchedAt: Date.now(),
+        });
+        apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-mid-stop' });
+        const results: Array<{ text: string; isFinal: boolean }> = [];
+        const listeningStates: boolean[] = [];
+        const errors: string[] = [];
+        const startP = VoiceInput.startListening(
+          (t, f) => results.push({ text: t, isFinal: f }),
+          (l) => listeningStates.push(l),
+          (e) => errors.push(e),
+        );
+        for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+          await vi.advanceTimersByTimeAsync(5);
+        }
+        const ws = FakeWebSocket.instances[0]!;
+        ws.emitOpen();
+        const session = JSON.parse(ws.sent[0]!) as { sessionId: string };
+        ws.emitMessage({ type: 'voice.session.ready', sessionId: session.sessionId });
+        expect(await startP).toBe(true);
+        ws.emitMessage({ type: 'voice.session.result', sessionId: session.sessionId, text: '第一句。', isFinal: true });
+        audio.emitSamples(new Float32Array(1_600).fill(0.3));
+        return { results, listeningStates, errors };
+      };
+
+      // Case 1: local platformBridge.start() hung + Apple transcribeSystemPcm pending -> normal stop({abort:false}) -> resolve Apple PCM -> merged final text, 0 Qwen, no extra live capture
+      setupIosDefaultWithSystemPcm();
+      let resolveSystemPcm1!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise((res) => { resolveSystemPcm1 = res; }));
+      platformBridge.start.mockReturnValueOnce(new Promise(() => {})); // hung live start
+      const c1 = await startRemoteAndTriggerMidHoldOffline();
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(platformBridge.start).toHaveBeenCalledTimes(1);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+
+      let stop1Done = false;
+      const stop1P = VoiceInput.stopListening({ abort: false }).then(() => { stop1Done = true; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(c1.listeningStates[c1.listeningStates.length - 1]).toBe(false);
+      expect(stop1Done).toBe(false);
+
+      resolveSystemPcm1({ text: '第二句。' });
+      await stop1P;
+      expect(stop1Done).toBe(true);
+      expect(c1.errors).toEqual([]);
+      expect(c1.results[c1.results.length - 1]).toEqual({ text: '第一句。第二句。', isFinal: true });
+      expect(platformBridge.start).toHaveBeenCalledTimes(1);
+      expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // Case 2: local requestPermissions() hung + Apple transcribeSystemPcm pending -> normal stop({abort:false}) -> resolve Apple PCM -> merged final text, 0 live start even if permission later resolves
+      await VoiceInput.stopListening({ abort: true });
+      platformBridge.start.mockClear();
+      transcribeSystemPcm.mockClear();
+      let resolvePerm2!: (v: { speechRecognition: string }) => void;
+      platformBridge.requestPermissions.mockReturnValueOnce(new Promise((res) => { resolvePerm2 = res; }));
+      let resolveSystemPcm2!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise((res) => { resolveSystemPcm2 = res; }));
+      const c2 = await startRemoteAndTriggerMidHoldOffline();
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      expect(platformBridge.start).not.toHaveBeenCalled();
+
+      let stop2Done = false;
+      const stop2P = VoiceInput.stopListening({ abort: false }).then(() => { stop2Done = true; });
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_UNSTARTED_STOP_DRAIN_MS);
+      expect(stop2Done).toBe(false);
+      resolveSystemPcm2({ text: '权限挂起兜底。' });
+      await stop2P;
+      expect(stop2Done).toBe(true);
+      expect(c2.errors).toEqual([]);
+      expect(c2.results[c2.results.length - 1]).toEqual({ text: '第一句。权限挂起兜底。', isFinal: true });
+      resolvePerm2({ speechRecognition: 'granted' });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(platformBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // Case 3: normal stop({abort:false}) arrives BEFORE local owner is created (same tick as mid-hold offline) -> finalizeBufferedSpeechOnOwner path recovers PCM without opening live mic
+      await VoiceInput.stopListening({ abort: true });
+      platformBridge.start.mockClear();
+      transcribeSystemPcm.mockClear();
+      let resolveSystemPcm3!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise((res) => { resolveSystemPcm3 = res; }));
+      const c3 = await startRemoteAndTriggerMidHoldOffline();
+      window.dispatchEvent(new Event('offline'));
+      const stop3P = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(platformBridge.start).not.toHaveBeenCalled();
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      resolveSystemPcm3({ text: '秒松手兜底。' });
+      await stop3P;
+      expect(c3.results[c3.results.length - 1]).toEqual({ text: '第一句。秒松手兜底。', isFinal: true });
+      expect(platformBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+
+      // Case 4: Same pending scenario with stopListening({ abort: true }) -> late Apple PCM resolution MUST be ignored
+      await VoiceInput.stopListening({ abort: true });
+      platformBridge.start.mockClear();
+      transcribeSystemPcm.mockClear();
+      let resolveSystemPcm4!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise((res) => { resolveSystemPcm4 = res; }));
+      let resolvePerm4!: (v: { speechRecognition: string }) => void;
+      platformBridge.requestPermissions.mockReturnValueOnce(new Promise((res) => { resolvePerm4 = res; }));
+      const c4 = await startRemoteAndTriggerMidHoldOffline();
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+      const abort4P = VoiceInput.stopListening({ abort: true });
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_ABORT_DRAIN_MS + 100);
+      await abort4P;
+      resolvePerm4({ speechRecognition: 'granted' });
+      resolveSystemPcm4({ text: 'ABORT_SHOULD_IGNORE' });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(c4.results.some((r) => r.text.includes('ABORT_SHOULD_IGNORE'))).toBe(false);
+
+      // Case 5: Same pending scenario where normal stop({abort:false}) is waiting on Apple PCM, then owner switches (new startListening) before Apple PCM resolves -> late result MUST be ignored
+      await VoiceInput.stopListening({ abort: true });
+      platformBridge.start.mockClear();
+      transcribeSystemPcm.mockClear();
+      let resolveSystemPcm5!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise((res) => { resolveSystemPcm5 = res; }));
+      let resolveStart5!: (v: Record<string, never>) => void;
+      platformBridge.start.mockReturnValueOnce(new Promise((res) => { resolveStart5 = res; }));
+      const c5 = await startRemoteAndTriggerMidHoldOffline();
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(10);
+      const stop5P = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Switch owner before resolveSystemPcm5 arrives
+      const nextOwnerResults: Array<{ text: string; isFinal: boolean }> = [];
+      const nextOwnerStartP = VoiceInput.startListening((t, f) => nextOwnerResults.push({ text: t, isFinal: f }));
+      resolveSystemPcm5({ text: 'OWNER_SWITCH_LATE_IGNORED' });
+      resolveStart5({});
+      await stop5P;
+      await vi.advanceTimersByTimeAsync(10);
+      expect(c5.results.some((r) => r.text.includes('OWNER_SWITCH_LATE_IGNORED'))).toBe(false);
+      expect(nextOwnerResults.some((r) => r.text.includes('OWNER_SWITCH_LATE_IGNORED'))).toBe(false);
+      const cleanupStopP = VoiceInput.stopListening({ abort: true });
+      await vi.advanceTimersByTimeAsync(10);
+      await cleanupStopP;
+      await nextOwnerStartP.catch(() => false);
+      expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
+    } finally {
+      delete (streamingBridge as Record<string, unknown>).transcribePcm;
+      delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+      if (prevPlatformAddListener) platformBridge.addListener.mockImplementation(prevPlatformAddListener);
+      if (prevStreamingAddListener) streamingBridge.addListener.mockImplementation(prevStreamingAddListener);
+      vi.useRealTimers();
+    }
+  });
+
   it('triggers local buffered fallback on stopDrainMs timeout without voice.session.end, preserves delivered transcript on timeout error, and stays silent on abort', async () => {
     vi.useFakeTimers();
     const audio = setupFakeWebAudio({ sampleRate: 16_000 });
