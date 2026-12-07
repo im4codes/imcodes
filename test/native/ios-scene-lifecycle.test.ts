@@ -189,6 +189,7 @@ describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
 import UIKit
 import WebKit
 import Foundation
+import UserNotifications
 
 open class CAPBridgePlugin: NSObject {}
 public typealias CAPPlugin = CAPBridgePlugin
@@ -212,8 +213,17 @@ public class CAPPluginCall: NSObject {
     public func resolve(_ data: [String: Any] = [:]) {}
     public func reject(_ message: String) {}
 }
+@objc(CAPNotificationHandlerProtocol) public protocol NotificationHandlerProtocol {
+    func willPresent(notification: UNNotification) -> UNNotificationPresentationOptions
+    func didReceive(response: UNNotificationResponse)
+}
+@objc(CAPNotificationRouter) public class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
+    public weak var pushNotificationHandler: NotificationHandlerProtocol?
+    public weak var localNotificationHandler: NotificationHandlerProtocol?
+}
 public protocol CAPBridgeProtocol: AnyObject {
     var webView: WKWebView? { get }
+    var notificationRouter: NotificationRouter { get }
     func plugin(withName: String) -> CAPPlugin?
     func registerPluginInstance(_ plugin: CAPBridgePlugin)
 }
