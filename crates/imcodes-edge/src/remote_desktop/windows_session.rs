@@ -3,17 +3,17 @@
 //! When `imcodes-edge` runs as a `LocalSystem` service inside Session 0, child
 //! processes inherit Session 0 where no interactive desktop exists (`protected_desktop`).
 //! Under the `ordinary_desktop` security boundary, this module resolves ONLY an
-//! authorized `WTSActive` interactive user session (`SessionId > 0`), obtains the
-//! user's token (or its linked elevated token when present), grants connect
-//! permission on the Named Pipe strictly to `SYSTEM`, `Administrators`, and that
-//! exact user's SID via a protected DACL, and launches `imcodes-remote-desktop-worker.exe`
-//! on `winsta0\default`.
+//! unlocked, authorized `WTSActive` interactive user session (`SessionId > 0`),
+//! obtains the user's standard (non-elevated) token via `WTSQueryUserToken`,
+//! grants connect permission on the Named Pipe strictly to `SYSTEM`,
+//! `Administrators`, and that exact user's SID via a protected DACL, and
+//! launches `imcodes-remote-desktop-worker.exe` on `winsta0\default`.
 //!
-//! Disconnected sessions (`tscon`), `winsta0\Winlogon`, `--secure-console`, and
-//! `LocalSystem` desktop injection are intentionally excluded: when no active
-//! interactive user session exists, launch fails closed with
-//! `no_interactive_user_session`. Outside Session 0 (`ProcessIdToSessionId != 0`),
-//! callers fall back to `tokio::process::Command`.
+//! Disconnected sessions (`tscon`), `winsta0\Winlogon`, `--secure-console`,
+//! `TokenLinkedToken` elevation, and `LocalSystem` desktop injection are
+//! intentionally excluded: locked, unknown-lock-state, or missing-user sessions
+//! fail closed. Outside Session 0 (`ProcessIdToSessionId != 0`), callers fall
+//! back to `tokio::process::Command`.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -41,10 +41,31 @@ impl WtsSessionState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLockState {
+    Unlocked,
+    Locked,
+    Unknown,
+}
+
+impl SessionLockState {
+    /// Parses Windows `WTSSessionInfoEx` (`WTS_INFO_CLASS = 25`) Level-1 `SessionFlags`.
+    /// `WTS_SESSIONSTATE_LOCK` is `0` and `WTS_SESSIONSTATE_UNLOCK` is `1`.
+    /// Unknown levels or flags stay `Unknown` and fail closed.
+    pub fn from_wts_session_info_ex(level: u32, session_flags: i32) -> Self {
+        match (level, session_flags) {
+            (1, 1) => Self::Unlocked,
+            (1, 0) => Self::Locked,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WtsSessionCandidate {
     pub session_id: u32,
     pub state: WtsSessionState,
     pub has_user_token: bool,
+    pub lock_state: SessionLockState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +79,20 @@ impl ActiveUserSessionTarget {
     }
 }
 
+fn validate_unlocked_candidate(candidate: WtsSessionCandidate) -> Result<ActiveUserSessionTarget, String> {
+    match candidate.lock_state {
+        SessionLockState::Unlocked => Ok(ActiveUserSessionTarget {
+            session_id: candidate.session_id,
+        }),
+        SessionLockState::Locked => Err("session_locked".to_string()),
+        SessionLockState::Unknown => Err("session_lock_state_unknown".to_string()),
+    }
+}
+
 /// Pure, cross-platform ordinary interactive user session selector (`ordinary_desktop`):
-/// - Only `SessionId > 0`, `WTSActive`, and `has_user_token == true` qualify.
-/// - Disconnected, Session 0, or tokenless sessions never match (`no_interactive_user_session`).
+/// - Only `SessionId > 0`, `WTSActive`, `has_user_token == true`, and explicitly
+///   `SessionLockState::Unlocked` qualify.
+/// - Disconnected, Session 0, tokenless, locked, or unknown-lock-state sessions fail closed.
 /// - If multiple active user sessions exist, `active_console_session_id` disambiguates;
 ///   otherwise fails closed with `ambiguous_interactive_user_sessions`.
 pub fn select_active_interactive_user_session(
@@ -68,31 +100,32 @@ pub fn select_active_interactive_user_session(
     active_console_session_id: u32,
 ) -> Result<ActiveUserSessionTarget, String> {
     let valid_console = active_console_session_id != 0 && active_console_session_id != 0xFFFF_FFFF;
-    let mut active_ids: Vec<u32> = Vec::new();
+    let mut active_candidates: Vec<WtsSessionCandidate> = Vec::new();
 
-    for s in sessions {
+    for &s in sessions {
         if s.session_id == 0 || !s.has_user_token || s.state != WtsSessionState::Active {
             continue;
         }
-        if !active_ids.contains(&s.session_id) {
-            active_ids.push(s.session_id);
+        if !active_candidates.iter().any(|c| c.session_id == s.session_id) {
+            active_candidates.push(s);
         }
     }
 
-    if active_ids.is_empty() {
+    if active_candidates.is_empty() {
         return Err("no_interactive_user_session".to_string());
     }
 
-    if valid_console && active_ids.contains(&active_console_session_id) {
-        return Ok(ActiveUserSessionTarget {
-            session_id: active_console_session_id,
-        });
+    if valid_console {
+        if let Some(&console_candidate) = active_candidates
+            .iter()
+            .find(|c| c.session_id == active_console_session_id)
+        {
+            return validate_unlocked_candidate(console_candidate);
+        }
     }
 
-    if active_ids.len() == 1 {
-        return Ok(ActiveUserSessionTarget {
-            session_id: active_ids[0],
-        });
+    if active_candidates.len() == 1 {
+        return validate_unlocked_candidate(active_candidates[0]);
     }
 
     Err("ambiguous_interactive_user_sessions".to_string())
@@ -117,7 +150,6 @@ pub fn validate_user_sid_for_sddl(user_sid: &str) -> Result<&str, String> {
     {
         return Err("invalid_user_sid_characters".to_string());
     }
-    // Reject well-known broad/service SIDs and local built-in groups (requires concrete account SID).
     if parts.len() < 4 || parts[0] == "32" {
         return Err("disallowed_non_user_sid".to_string());
     }
@@ -201,7 +233,7 @@ pub fn build_worker_command_line(worker_exe: &Path, pipe_path: &str, nonce: &str
 mod win32 {
     use super::{
         build_pipe_security_sddl, build_worker_command_line, select_active_interactive_user_session,
-        ActiveUserSessionTarget, WtsSessionCandidate, WtsSessionState,
+        ActiveUserSessionTarget, SessionLockState, WtsSessionCandidate, WtsSessionState,
     };
     use std::ffi::c_void;
     use std::io;
@@ -225,9 +257,8 @@ mod win32 {
     const SECURITY_IMPERSONATION: i32 = 2;
     const TOKEN_PRIMARY: i32 = 1;
     const TOKEN_USER_CLASS: i32 = 1;
-    const TOKEN_ELEVATION_TYPE_CLASS: i32 = 18;
-    const TOKEN_LINKED_TOKEN_CLASS: i32 = 19;
-    const TOKEN_ELEVATION_TYPE_LIMITED: u32 = 3;
+    const WTS_SESSION_INFO_EX_CLASS: i32 = 25;
+    const WTS_INFO_EX_MIN_HEADER_BYTES: DWORD = 20;
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
@@ -356,6 +387,13 @@ mod win32 {
             ppSessionInfo: *mut *mut WTS_SESSION_INFOW,
             pCount: *mut DWORD,
         ) -> BOOL;
+        fn WTSQuerySessionInformationW(
+            hServer: HANDLE,
+            SessionId: DWORD,
+            WTSInfoClass: i32,
+            ppBuffer: *mut LPWSTR,
+            pBytesReturned: *mut DWORD,
+        ) -> BOOL;
         fn WTSFreeMemory(pMemory: PVOID);
         fn WTSQueryUserToken(SessionId: DWORD, phToken: *mut HANDLE) -> BOOL;
     }
@@ -410,13 +448,13 @@ mod win32 {
         }
     }
 
-    struct WtsMemoryGuard(*mut WTS_SESSION_INFOW);
+    struct WtsMemoryGuard(PVOID);
 
     impl Drop for WtsMemoryGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
-                    WTSFreeMemory(self.0 as PVOID);
+                    WTSFreeMemory(self.0);
                 }
             }
         }
@@ -458,8 +496,9 @@ mod win32 {
         }
     }
 
-    /// Resolved active interactive user identity and duplicated Primary token ready to
-    /// protect a Named Pipe and spawn `imcodes-remote-desktop-worker.exe` on `winsta0\default`.
+    /// Resolved active unlocked interactive user identity and duplicated non-elevated
+    /// Primary token ready to protect a Named Pipe and spawn
+    /// `imcodes-remote-desktop-worker.exe` on `winsta0\default`.
     pub struct PreparedActiveUserLaunch {
         primary_token: OwnedHandle,
         user_sid: String,
@@ -510,7 +549,8 @@ mod win32 {
             nonce: &str,
         ) -> Result<ActiveUserWorkerProcess, String> {
             let mut raw_env: LPVOID = ptr::null_mut();
-            let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, self.primary_token.as_raw(), 0) };
+            let env_ok =
+                unsafe { CreateEnvironmentBlock(&mut raw_env, self.primary_token.as_raw(), 0) };
             let env_guard = if env_ok != 0 && !raw_env.is_null() {
                 EnvBlockGuard(raw_env)
             } else {
@@ -642,6 +682,41 @@ mod win32 {
         true
     }
 
+    fn query_session_lock_state(session_id: u32) -> SessionLockState {
+        let mut info_ptr: LPWSTR = ptr::null_mut();
+        let mut bytes: DWORD = 0;
+        let ok = unsafe {
+            WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session_id,
+                WTS_SESSION_INFO_EX_CLASS,
+                &mut info_ptr,
+                &mut bytes,
+            )
+        };
+        if ok == 0 || info_ptr.is_null() {
+            return SessionLockState::Unknown;
+        }
+        let _guard = WtsMemoryGuard(info_ptr.cast::<c_void>());
+        if bytes < WTS_INFO_EX_MIN_HEADER_BYTES {
+            return SessionLockState::Unknown;
+        }
+        // Offsets verified against x86_64-w64-mingw32 WTSINFOEXW header:
+        // Level @ 0 (u32), WTSInfoExLevel1.SessionId @ 8 (u32), SessionFlags @ 16 (i32).
+        let base = info_ptr.cast::<u8>();
+        let (level, info_sid, session_flags) = unsafe {
+            (
+                ptr::read_unaligned(base.cast::<u32>()),
+                ptr::read_unaligned(base.add(8).cast::<u32>()),
+                ptr::read_unaligned(base.add(16).cast::<i32>()),
+            )
+        };
+        if level != 1 || info_sid != session_id {
+            return SessionLockState::Unknown;
+        }
+        SessionLockState::from_wts_session_info_ex(level, session_flags)
+    }
+
     fn resolve_active_user_target() -> Result<ActiveUserSessionTarget, String> {
         let mut sessions_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
         let mut count: DWORD = 0;
@@ -660,7 +735,7 @@ mod win32 {
                 io::Error::last_os_error()
             ));
         }
-        let _mem_guard = WtsMemoryGuard(sessions_ptr);
+        let _mem_guard = WtsMemoryGuard(sessions_ptr.cast::<c_void>());
 
         let raw_sessions = if count == 0 || sessions_ptr.is_null() {
             &[][..]
@@ -670,12 +745,20 @@ mod win32 {
 
         let candidates: Vec<WtsSessionCandidate> = raw_sessions
             .iter()
-            .map(|entry| WtsSessionCandidate {
-                session_id: entry.SessionId,
-                state: WtsSessionState::from_raw(entry.State),
-                has_user_token: entry.SessionId > 0
-                    && entry.State == 0
-                    && has_user_token(entry.SessionId),
+            .map(|entry| {
+                let is_active_user_candidate = entry.SessionId > 0 && entry.State == 0;
+                let has_token = is_active_user_candidate && has_user_token(entry.SessionId);
+                let lock_state = if has_token {
+                    query_session_lock_state(entry.SessionId)
+                } else {
+                    SessionLockState::Unknown
+                };
+                WtsSessionCandidate {
+                    session_id: entry.SessionId,
+                    state: WtsSessionState::from_raw(entry.State),
+                    has_user_token: has_token,
+                    lock_state,
+                }
             })
             .collect();
 
@@ -743,40 +826,10 @@ mod win32 {
         }
     }
 
-    fn resolve_linked_elevated_token(user_token: &OwnedHandle) -> Option<OwnedHandle> {
-        let mut elevation_type: DWORD = 0;
-        let mut returned: DWORD = 0;
-        let ok = unsafe {
-            GetTokenInformation(
-                user_token.as_raw(),
-                TOKEN_ELEVATION_TYPE_CLASS,
-                (&mut elevation_type as *mut DWORD).cast::<c_void>(),
-                std::mem::size_of::<DWORD>() as DWORD,
-                &mut returned,
-            )
-        };
-        if ok == 0 || elevation_type != TOKEN_ELEVATION_TYPE_LIMITED {
-            return None;
-        }
-        let mut raw_linked: HANDLE = ptr::null_mut();
-        let ok = unsafe {
-            GetTokenInformation(
-                user_token.as_raw(),
-                TOKEN_LINKED_TOKEN_CLASS,
-                (&mut raw_linked as *mut HANDLE).cast::<c_void>(),
-                std::mem::size_of::<HANDLE>() as DWORD,
-                &mut returned,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        OwnedHandle::from_raw(raw_linked)
-    }
-
-    /// Resolves the authorized active interactive user session (`winsta0\default`) when
-    /// running inside Windows Session 0 (`LocalSystem` service). Returns `Ok(None)` when
-    /// running outside Session 0 so callers fall back to `tokio::process::Command`.
+    /// Resolves the unlocked, authorized active interactive user session (`winsta0\default`)
+    /// when running inside Windows Session 0 (`LocalSystem` service), keeping ordinary
+    /// non-elevated user privileges. Returns `Ok(None)` outside Session 0 so callers
+    /// fall back to `tokio::process::Command`.
     pub fn prepare_active_user_launch() -> Result<Option<PreparedActiveUserLaunch>, String> {
         if current_process_session_id()? != 0 {
             return Ok(None);
@@ -798,13 +851,17 @@ mod win32 {
         // Validate SID upfront before creating pipe or spawning anything.
         let _ = build_pipe_security_sddl(&user_sid)?;
 
-        let linked_token = resolve_linked_elevated_token(&user_token);
-        let source_token = linked_token.as_ref().unwrap_or(&user_token);
+        // Re-verify unlock state immediately before duplicating token / launching.
+        match query_session_lock_state(target.session_id) {
+            SessionLockState::Unlocked => {}
+            SessionLockState::Locked => return Err("session_locked".to_string()),
+            SessionLockState::Unknown => return Err("session_lock_state_unknown".to_string()),
+        }
 
         let mut raw_primary: HANDLE = ptr::null_mut();
         let ok = unsafe {
             DuplicateTokenEx(
-                source_token.as_raw(),
+                user_token.as_raw(),
                 TOKEN_ALL_ACCESS,
                 ptr::null(),
                 SECURITY_IMPERSONATION,
@@ -837,26 +894,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_authorized_active_user_session_succeeds_and_fails_closed_otherwise() {
+    fn only_unlocked_authorized_active_user_session_succeeds() {
         let sessions = vec![
             WtsSessionCandidate {
                 session_id: 0,
                 state: WtsSessionState::Active,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
             WtsSessionCandidate {
                 session_id: 2,
                 state: WtsSessionState::Disconnected,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
             WtsSessionCandidate {
                 session_id: 1,
                 state: WtsSessionState::Active,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
         ];
         let target = select_active_interactive_user_session(&sessions, 1)
-            .expect("active user session 1 should be selected");
+            .expect("unlocked active user session 1 should be selected");
         assert_eq!(target, ActiveUserSessionTarget { session_id: 1 });
         assert_eq!(target.desktop(), r"winsta0\default");
 
@@ -866,11 +926,13 @@ mod tests {
                 session_id: 1,
                 state: WtsSessionState::Active,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
             WtsSessionCandidate {
                 session_id: 3,
                 state: WtsSessionState::Active,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
         ];
         assert_eq!(
@@ -884,34 +946,87 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_for_disconnected_session0_tokenless_or_empty_sessions() {
-        // Disconnected user session must NOT be reconnected via tscon; must fail closed.
+    fn fails_closed_for_locked_unknown_lock_state_disconnected_or_session0() {
+        // Real locked state even with active WTS state & valid user token MUST fail closed.
+        let locked_active = vec![WtsSessionCandidate {
+            session_id: 1,
+            state: WtsSessionState::Active,
+            has_user_token: true,
+            lock_state: SessionLockState::from_wts_session_info_ex(1, 0),
+        }];
+        assert_eq!(
+            select_active_interactive_user_session(&locked_active, 1).unwrap_err(),
+            "session_locked"
+        );
+
+        // Unknown lock state or invalid WTSSessionInfoEx level MUST fail closed (never guess unlocked).
+        for (level, flags) in [(0, 1), (2, 1), (1, -1), (1, 2)] {
+            let unknown_lock = vec![WtsSessionCandidate {
+                session_id: 1,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+                lock_state: SessionLockState::from_wts_session_info_ex(level, flags),
+            }];
+            assert_eq!(
+                select_active_interactive_user_session(&unknown_lock, 1).unwrap_err(),
+                "session_lock_state_unknown"
+            );
+        }
+        assert_eq!(
+            SessionLockState::from_wts_session_info_ex(1, 1),
+            SessionLockState::Unlocked
+        );
+
+        // Locked console session must NOT fall back to another user's unlocked active session.
+        let locked_console_with_other = vec![
+            WtsSessionCandidate {
+                session_id: 1,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+                lock_state: SessionLockState::Locked,
+            },
+            WtsSessionCandidate {
+                session_id: 2,
+                state: WtsSessionState::Active,
+                has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
+            },
+        ];
+        assert_eq!(
+            select_active_interactive_user_session(&locked_console_with_other, 1).unwrap_err(),
+            "session_locked"
+        );
+
+        // Disconnected user session, Session 0, tokenless, and empty lists all fail closed.
         let disconnected_only = vec![WtsSessionCandidate {
             session_id: 1,
             state: WtsSessionState::Disconnected,
             has_user_token: true,
+            lock_state: SessionLockState::Unlocked,
         }];
         assert_eq!(
             select_active_interactive_user_session(&disconnected_only, 1).unwrap_err(),
             "no_interactive_user_session"
         );
 
-        // Lock screen / active console without user token or Session 0 only must NOT launch Winlogon.
         let no_interactive_user = vec![
             WtsSessionCandidate {
                 session_id: 0,
                 state: WtsSessionState::Active,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
             WtsSessionCandidate {
                 session_id: 1,
                 state: WtsSessionState::Connected,
                 has_user_token: true,
+                lock_state: SessionLockState::Unlocked,
             },
             WtsSessionCandidate {
                 session_id: 2,
                 state: WtsSessionState::Active,
                 has_user_token: false,
+                lock_state: SessionLockState::Unlocked,
             },
         ];
         assert_eq!(
@@ -943,7 +1058,6 @@ mod tests {
         assert!(is_authorized_pipe_principal(user_sid, user_sid));
         assert!(!is_authorized_pipe_principal(user_sid, other_sid));
 
-        // Broad groups, service accounts, and malformed injection strings must fail closed.
         for rejected in [
             "",
             "S-1-5-11",

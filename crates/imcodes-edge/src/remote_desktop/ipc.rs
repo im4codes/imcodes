@@ -1763,6 +1763,54 @@ pub async fn spawn_linux_stdio_worker_with_env(
     })
 }
 
+/// RAII cancellation-safe guard owning an in-flight worker spawn prior to IPC handshake
+/// completion. On both explicit launch/handshake failure AND `tokio::select!` future
+/// drop/cancellation, terminates the pending worker process cleanly and releases waiter
+/// resources; only `disarm()` transitions ownership to the steady-state `WorkerSessionHandle`.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct PendingWorkerLaunchGuard {
+    terminate_fn: Option<Box<dyn FnOnce() + Send>>,
+    wait_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PendingWorkerLaunchGuard {
+    fn new<F>(terminate_fn: F, wait_task: tokio::task::JoinHandle<()>) -> Self
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        Self {
+            terminate_fn: Some(Box::new(terminate_fn)),
+            wait_task: Some(wait_task),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.terminate_fn = None;
+        self.wait_task = None;
+    }
+
+    async fn cancel_and_wait(mut self, timeout: Duration) {
+        if let Some(terminate) = self.terminate_fn.take() {
+            terminate();
+        }
+        if let Some(wait_task) = self.wait_task.take() {
+            let _ = tokio::time::timeout(timeout, wait_task).await;
+        }
+    }
+}
+
+impl Drop for PendingWorkerLaunchGuard {
+    fn drop(&mut self) {
+        if let Some(terminate) = self.terminate_fn.take() {
+            terminate();
+        }
+        // Detach (do not abort) `wait_task` so it completes immediately after
+        // process termination, updates `exit_rx`, and drops OS process handles.
+        self.wait_task = None;
+    }
+}
+
 /// Spawns `imcodes-remote-desktop-worker.exe --pipe <path> --nonce <b64url>` and completes Named Pipe handshake on Windows.
 #[cfg(windows)]
 pub async fn spawn_windows_named_pipe_worker(
@@ -1789,19 +1837,23 @@ pub async fn spawn_windows_named_pipe_worker(
     };
 
     let (exit_tx, exit_rx) = watch::channel(false);
-    let mut active_user_kill_handle = None;
-    let child_pid = match prepared {
+    let (child_pid, launch_guard) = match prepared {
         Some(active_user) => {
             let proc_handle = active_user.spawn_worker(worker_exe, &pipe_path, &nonce)?;
             let pid = proc_handle.pid();
             let wait_handle = proc_handle.clone();
-            active_user_kill_handle = Some(proc_handle);
             let exit_tx_wait = exit_tx.clone();
-            tokio::task::spawn_blocking(move || {
+            let wait_task = tokio::task::spawn_blocking(move || {
                 wait_handle.wait_exit();
                 let _ = exit_tx_wait.send(true);
             });
-            Some(pid)
+            let guard = PendingWorkerLaunchGuard::new(
+                move || {
+                    proc_handle.terminate();
+                },
+                wait_task,
+            );
+            (Some(pid), guard)
         }
         None => {
             let mut cmd = tokio::process::Command::new(worker_exe);
@@ -1812,13 +1864,29 @@ pub async fn spawn_windows_named_pipe_worker(
                 .creation_flags(0x0800_0000);
             let mut child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
             let pid = child.id();
+            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let exit_tx_wait = exit_tx.clone();
-            tokio::spawn(async move {
-                if child.wait().await.is_ok() {
-                    let _ = exit_tx_wait.send(true);
+            let wait_task = tokio::spawn(async move {
+                tokio::select! {
+                    res = child.wait() => {
+                        if res.is_ok() {
+                            let _ = exit_tx_wait.send(true);
+                        }
+                    }
+                    Ok(()) = &mut cancel_rx => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        let _ = exit_tx_wait.send(true);
+                    }
                 }
             });
-            pid
+            let guard = PendingWorkerLaunchGuard::new(
+                move || {
+                    let _ = cancel_tx.send(());
+                },
+                wait_task,
+            );
+            (pid, guard)
         }
     };
 
@@ -1827,9 +1895,7 @@ pub async fn spawn_windows_named_pipe_worker(
         .map_err(|_| "named_pipe_connect_timeout".to_string())
         .and_then(|res| res.map_err(|e| format!("named_pipe_connect:{e}")))
     {
-        if let Some(proc_handle) = active_user_kill_handle.take() {
-            proc_handle.terminate();
-        }
+        launch_guard.cancel_and_wait(Duration::from_secs(2)).await;
         return Err(err);
     }
 
@@ -1861,12 +1927,11 @@ pub async fn spawn_windows_named_pipe_worker(
     {
         Ok(pid) => pid,
         Err(err) => {
-            if let Some(proc_handle) = active_user_kill_handle.take() {
-                proc_handle.terminate();
-            }
+            launch_guard.cancel_and_wait(Duration::from_secs(2)).await;
             return Err(err);
         }
     };
+    launch_guard.disarm();
     Ok((
         WorkerSessionHandle {
             outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
@@ -3292,5 +3357,95 @@ sock.sendall((json.dumps(reply) + "\n").encode())
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_worker_launch_guard_terminates_and_completes_waiter_on_select_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        // 1. Cancellation via tokio::select! drops the pending launch future mid-await:
+        //    terminate_fn MUST fire, waiter task MUST complete cleanly, and exit_rx MUST become true.
+        let terminated = Arc::new(AtomicBool::new(false));
+        let (proc_kill_tx, proc_kill_rx) = tokio::sync::oneshot::channel::<()>();
+        let (exit_tx, mut exit_rx) = watch::channel(false);
+        let (waiter_done_tx, waiter_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let term_flag = Arc::clone(&terminated);
+        let wait_task = tokio::spawn(async move {
+            let _ = proc_kill_rx.await;
+            let _ = exit_tx.send(true);
+            let _ = waiter_done_tx.send(());
+        });
+        let guard = PendingWorkerLaunchGuard::new(
+            move || {
+                term_flag.store(true, AtomicOrdering::Release);
+                let _ = proc_kill_tx.send(());
+            },
+            wait_task,
+        );
+
+        let (revoke_tx, revoke_rx) = tokio::sync::oneshot::channel::<()>();
+        let launch_fut = async move {
+            let _guard = guard;
+            // Simulate waiting indefinitely for pipe connect or hello handshake.
+            std::future::pending::<()>().await;
+            #[allow(unreachable_code)]
+            Ok::<(), String>(())
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = revoke_tx.send(());
+        });
+
+        let selected = tokio::select! {
+            _ = revoke_rx => Err("session_revoked".to_string()),
+            res = launch_fut => res,
+        };
+        assert_eq!(selected.unwrap_err(), "session_revoked");
+        assert!(terminated.load(AtomicOrdering::Acquire));
+        tokio::time::timeout(Duration::from_secs(1), waiter_done_rx)
+            .await
+            .expect("waiter task should finish instead of hanging")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), exit_rx.changed())
+            .await
+            .ok();
+        assert!(*exit_rx.borrow());
+
+        // 2. Explicit error cleanup (`cancel_and_wait`) terminates and awaits waiter exit.
+        let (kill2_tx, kill2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (exit2_tx, exit2_rx) = watch::channel(false);
+        let wait2 = tokio::spawn(async move {
+            let _ = kill2_rx.await;
+            let _ = exit2_tx.send(true);
+        });
+        let guard2 = PendingWorkerLaunchGuard::new(
+            move || {
+                let _ = kill2_tx.send(());
+            },
+            wait2,
+        );
+        guard2.cancel_and_wait(Duration::from_secs(1)).await;
+        assert!(*exit2_rx.borrow());
+
+        // 3. Disarm after handshake success keeps worker alive until natural exit.
+        let disarmed_killed = Arc::new(AtomicBool::new(false));
+        let disarmed_killed_flag = Arc::clone(&disarmed_killed);
+        let (exit3_tx, exit3_rx) = watch::channel(false);
+        let (natural_tx, natural_rx) = tokio::sync::oneshot::channel::<()>();
+        let wait3 = tokio::spawn(async move {
+            let _ = natural_rx.await;
+            let _ = exit3_tx.send(true);
+        });
+        let guard3 = PendingWorkerLaunchGuard::new(
+            move || {
+                disarmed_killed_flag.store(true, AtomicOrdering::Release);
+            },
+            wait3,
+        );
+        guard3.disarm();
+        assert!(!disarmed_killed.load(AtomicOrdering::Acquire));
+        assert!(!*exit3_rx.borrow());
+        let _ = natural_tx.send(());
     }
 }
