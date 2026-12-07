@@ -4915,4 +4915,294 @@ describe('Live Activity remote push & registration', () => {
     expect(idleRotRes).toEqual({ dispatched: 1, alertDelivered: false });
     expect(sentEvents).toEqual(['end']);
   });
+
+  it('enforces multi-item, update-token, local-authority, and reconnect cancellation guards on pure handoff without hijacking real state or event dispatches', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    _setLiveActivityRotationIntervalMsForTests(15);
+    const env = {
+      DB: mockDb as unknown as Database,
+      APNS_KEY: 'test-key',
+      APNS_KEY_ID: 'key-id',
+      APNS_TEAM_ID: 'team-id',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    };
+    const userId = 'user-handoff-guards';
+    const ptsToken = '55555555'.repeat(8);
+    const updateToken = '66666666'.repeat(8);
+    let mobileActive = false;
+    let sessionsCount = 2;
+
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: sessionsCount >= 2
+            ? [
+                { name: 'deck_g1', label: 'G1', agentType: 'claude-code-sdk', state: 'running', startedAt: 1_700_000_000_000 },
+                { name: 'deck_g2', label: 'G2', agentType: 'codex-sdk', state: 'running', startedAt: 1_700_000_001_000 },
+              ]
+            : sessionsCount === 1
+              ? [{ name: 'deck_g1', label: 'G1', agentType: 'claude-code-sdk', state: 'running', startedAt: 1_700_000_000_000 }]
+              : [],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => mobileActive,
+    });
+
+    const sentEvents: string[] = [];
+    const spyTransport = {
+      sendApnsLiveActivity: vi.fn(async (_token: string, _bundleId: string, payload: Record<string, unknown>) => {
+        const aps = payload.aps as Record<string, unknown>;
+        sentEvents.push(String(aps.event));
+      }),
+    };
+
+    // (a) Start-only token during pure handoff -> skips without sending push_to_start alert.
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [{
+          id: 'lat-h-pts',
+          user_id: userId,
+          token: ptsToken,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          activity_id: 'act-h-pts',
+        }];
+      }
+      return [];
+    });
+    const ptsHandoff = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'handoff',
+      transport: spyTransport,
+    });
+    expect(ptsHandoff).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'handoff_no_update_token' });
+    expect(sentEvents).toEqual([]);
+
+    // (b) 410 update + pts during pure handoff -> deletes stale update, NEVER falls back to 'start'.
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [
+          {
+            id: 'lat-h-upd410',
+            user_id: userId,
+            token: updateToken,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            activity_id: 'act-h-upd',
+          },
+          {
+            id: 'lat-h-pts2',
+            user_id: userId,
+            token: ptsToken,
+            token_kind: 'push_to_start',
+            bundle_id: 'com.im.codes',
+            activity_id: 'act-h-pts',
+          },
+        ];
+      }
+      return [];
+    });
+    mockDb.execute.mockResolvedValue({ changes: 1 });
+    const goneHandoff = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'handoff',
+      transport: {
+        sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+          sentEvents.push(String((payload.aps as Record<string, unknown>).event));
+          throw Object.assign(new Error('APNs 410: {"reason":"Unregistered"}'), { unregistered: true });
+        }),
+      },
+    });
+    expect(goneHandoff).toEqual({ dispatched: 0, alertDelivered: false });
+    expect(sentEvents).toEqual(['update']);
+
+    // (c) Single-item session during pure handoff -> skips without sending update/end.
+    sentEvents.length = 0;
+    sessionsCount = 1;
+    const singleHandoff = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'handoff',
+      transport: spyTransport,
+    });
+    expect(singleHandoff).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'handoff_single_item' });
+    expect(sentEvents).toEqual([]);
+
+    // (d) No local bridge authority during pure handoff -> skips cleanly, NEVER sends end.
+    sessionsCount = 0;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const noLocalHandoff = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'handoff',
+      transport: spyTransport,
+    });
+    expect(noLocalHandoff).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' });
+    expect(sentEvents).toEqual([]);
+
+    // (e) Mobile reconnects while pure handoff DB query is deferred -> aborts cleanly with zero APNs dispatch.
+    sessionsCount = 2;
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [
+            { name: 'deck_g1', label: 'G1', agentType: 'claude-code-sdk', state: 'running', startedAt: 1_700_000_000_000 },
+            { name: 'deck_g2', label: 'G2', agentType: 'codex-sdk', state: 'running', startedAt: 1_700_000_001_000 },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => mobileActive,
+    });
+    let resolveDb!: (rows: unknown[]) => void;
+    let dbEntered = false;
+    mockDb.query.mockImplementation((sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        dbEntered = true;
+        return new Promise((resolve) => {
+          resolveDb = resolve;
+        });
+      }
+      return Promise.resolve([]);
+    });
+    const pendingHandoff = dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'handoff',
+      transport: spyTransport,
+    });
+    await vi.waitFor(() => expect(dbEntered).toBe(true), { timeout: 500 });
+    mobileActive = true;
+    cancelLiveActivityRotationForUser(userId);
+    resolveDb([{
+      id: 'lat-h-deferred',
+      user_id: userId,
+      token: updateToken,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      activity_id: 'act-h-upd',
+    }]);
+    const abortedHandoff = await pendingHandoff;
+    expect(abortedHandoff).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'rotation_cancelled' });
+    expect(sentEvents).toEqual([]);
+
+    // (f) Real pushEvent coalescing over pending handoff debounce keeps normal start semantics with pts-only token.
+    mobileActive = false;
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [{
+          id: 'lat-h-pts-real',
+          user_id: userId,
+          token: ptsToken,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          activity_id: 'act-h-pts',
+        }];
+      }
+      return [];
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, env, userId, {
+      reason: 'handoff',
+      transport: spyTransport,
+    });
+    const eventRes = await dispatchLiveActivityForPushEvent(
+      mockDb as unknown as Database,
+      env,
+      {
+        userId,
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Build Approval',
+        body: 'Confirm step?',
+        serverId: 'srv-1',
+        data: { session: 'deck_g1' },
+      },
+      spyTransport,
+    );
+    expect(eventRes).toEqual({ dispatched: 1, alertDelivered: true });
+    expect(sentEvents).toEqual(['start']);
+  });
+
+  it('prevents stale generation transport completion after reset from clobbering new generation digest or rotation timer', async () => {
+    const env = {
+      DB: mockDb as unknown as Database,
+      APNS_KEY: 'test-key',
+      APNS_KEY_ID: 'key-id',
+      APNS_TEAM_ID: 'team-id',
+      APNS_BUNDLE_ID: 'com.im.codes',
+    };
+    const userId = 'user-cross-gen';
+    mockDb.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM live_activity_tokens')) {
+        return [{
+          id: 'lat-cg',
+          user_id: userId,
+          token: VALID_TOKEN_64,
+          token_kind: 'update',
+          bundle_id: 'com.im.codes',
+          activity_id: 'act-cg',
+        }];
+      }
+      return [];
+    });
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [
+            { name: 'deck_cg1', label: 'CG1', agentType: 'claude-code-sdk', state: 'running', startedAt: 1_700_000_000_000 },
+            { name: 'deck_cg2', label: 'CG2', agentType: 'codex-sdk', state: 'running', startedAt: 1_700_000_001_000 },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    let resolveOldSend!: () => void;
+    let oldSendInFlight = false;
+    const oldTransport = {
+      sendApnsLiveActivity: vi.fn(() => {
+        oldSendInFlight = true;
+        return new Promise<void>((resolve) => {
+          resolveOldSend = resolve;
+        });
+      }),
+    };
+    const oldRotationPromise = dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'rotation',
+      transport: oldTransport,
+    });
+    await vi.waitFor(() => expect(oldSendInFlight).toBe(true), { timeout: 500 });
+
+    // Reset creates a brand new generation while old rotation transport is still pending.
+    resetLiveActivityPushForTesting();
+    _setLiveActivityRotationIntervalMsForTests(20);
+
+    const newSentFeatured: Array<number | undefined> = [];
+    const newTransport = {
+      sendApnsLiveActivity: vi.fn(async (_t: string, _b: string, payload: Record<string, unknown>) => {
+        const cs = (payload.aps as Record<string, unknown>)['content-state'] as Record<string, unknown>;
+        newSentFeatured.push(cs.featuredIndex as number | undefined);
+      }),
+    };
+    const newInitial = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId,
+      reason: 'state',
+      transport: newTransport,
+    });
+    expect(newInitial).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(newSentFeatured).toEqual([0]);
+
+    // Release stale transport -> must NOT cancel the new generation's rotation timer.
+    resolveOldSend();
+    const staleRes = await oldRotationPromise;
+    expect(staleRes.dispatched).toBe(1);
+
+    await vi.waitFor(() => expect(newSentFeatured.length).toBeGreaterThanOrEqual(2), { timeout: 1000 });
+    expect(newSentFeatured.slice(0, 2)).toEqual([0, 1]);
+  });
 });
