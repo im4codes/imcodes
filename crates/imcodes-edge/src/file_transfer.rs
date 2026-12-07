@@ -3057,8 +3057,9 @@ mod tests {
         )
         .await;
         let done = rx.recv().await.unwrap();
-        if cfg!(target_os = "ios") || cfg!(target_os = "android") {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
             assert_eq!(done["type"], "file.path_handle_error");
+            assert_eq!(done["error"], "unsupported_platform");
         } else {
             assert_eq!(done["type"], "file.path_handle_done");
             let guard = state.attachments.lock().await;
@@ -3152,8 +3153,14 @@ mod tests {
         .await;
         let reply = rx.recv().await.unwrap();
         assert_eq!(reply["type"], "file.upload_error");
-        assert_eq!(reply["message"], "missing_download_url");
-        assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert_eq!(reply["message"], "missing_download_url");
+            assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
+        } else {
+            assert_eq!(reply["message"], "unsupported_platform");
+            assert!(state.lookup_client_upload("cli_1", 50_000).await.is_none());
+            assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
