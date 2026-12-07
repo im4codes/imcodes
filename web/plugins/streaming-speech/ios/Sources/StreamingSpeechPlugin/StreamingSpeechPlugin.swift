@@ -519,30 +519,37 @@ final class MetalCacheClearGate {
     private var pendingClear = false
     private let canExecuteMetalNow: () -> Bool
     private let runMetalClear: () -> Void
+    private let runMetalSync: () -> Void
 
     init(
-        canExecuteMetalNow: @escaping () -> Bool = { MetalCacheClearGate.isAppForegroundOnMain() },
-        runMetalClear: @escaping () -> Void = { Qwen3ASRModel.clearMetalCache() }
+        canExecuteMetalNow: @escaping () -> Bool = { MetalCacheClearGate.isAppActiveOnMain() },
+        runMetalClear: @escaping () -> Void = { Qwen3ASRModel.clearMetalCache() },
+        runMetalSync: @escaping () -> Void = { Qwen3ASRModel.synchronizeMetalStream() }
     ) {
         self.canExecuteMetalNow = canExecuteMetalNow
         self.runMetalClear = runMetalClear
+        self.runMetalSync = runMetalSync
     }
 
-    static func isAppForegroundOnMain() -> Bool {
+    static func isAppActiveOnMain() -> Bool {
         #if canImport(UIKit)
         if Thread.isMainThread {
-            return UIApplication.shared.applicationState != .background
+            return UIApplication.shared.applicationState == .active
         }
         return DispatchQueue.main.sync {
-            UIApplication.shared.applicationState != .background
+            UIApplication.shared.applicationState == .active
         }
         #else
         return true
         #endif
     }
 
+    static func isAppForegroundOnMain() -> Bool {
+        isAppActiveOnMain()
+    }
+
     static func isAppBackgroundedOnMain() -> Bool {
-        !isAppForegroundOnMain()
+        !isAppActiveOnMain()
     }
 
     var hasPendingClear: Bool {
@@ -557,11 +564,35 @@ final class MetalCacheClearGate {
         lock.unlock()
     }
 
-    /// Execute `runMetalClear()` synchronously when both `canRunMetal()` and `canExecuteMetalNow()`
+    private func canProceedNow(canRunMetal: () -> Bool) -> Bool {
+        // Check main-thread UIKit state first (which may wait on DispatchQueue.main.sync and
+        // let queued willResignActive/didEnterBackground handlers update coordinator state),
+        // then re-check the coordinator/capture predicate immediately afterward.
+        guard canExecuteMetalNow() else { return false }
+        return canRunMetal()
+    }
+
+    /// Synchronize pending MLX GPU work synchronously only when foreground-active and permitted by
+    /// `canRunMetal()`; otherwise skip GPU sync, run `onDefer()`, and record a pending clear.
+    @discardableResult
+    func synchronizeStreamOrDefer(
+        canRunMetal: () -> Bool = { true },
+        onDefer: () -> Void = {}
+    ) -> Bool {
+        guard canProceedNow(canRunMetal: canRunMetal) else {
+            onDefer()
+            markPending()
+            return false
+        }
+        runMetalSync()
+        return true
+    }
+
+    /// Execute `runMetalClear()` synchronously when both `canExecuteMetalNow()` and `canRunMetal()`
     /// confirm foreground execution; otherwise defer via `pendingClear = true`.
     @discardableResult
     func clearOrDefer(canRunMetal: () -> Bool = { true }) -> Bool {
-        guard canRunMetal(), canExecuteMetalNow() else {
+        guard canProceedNow(canRunMetal: canRunMetal) else {
             markPending()
             return false
         }
@@ -569,7 +600,7 @@ final class MetalCacheClearGate {
         pendingClear = false
         lock.unlock()
         // Re-check immediately before Metal execution in case UIKit/coordinator transitioned to background.
-        guard canRunMetal(), canExecuteMetalNow() else {
+        guard canProceedNow(canRunMetal: canRunMetal) else {
             markPending()
             return false
         }
@@ -584,7 +615,7 @@ final class MetalCacheClearGate {
         let hasPending = pendingClear
         lock.unlock()
         guard hasPending else { return false }
-        guard canRunMetal(), canExecuteMetalNow() else { return false }
+        guard canProceedNow(canRunMetal: canRunMetal) else { return false }
 
         lock.lock()
         let stillPending = pendingClear
@@ -595,7 +626,7 @@ final class MetalCacheClearGate {
         guard stillPending else { return false }
 
         // Final foreground barrier right before invoking MLX Metal sync/clear.
-        guard canRunMetal(), canExecuteMetalNow() else {
+        guard canProceedNow(canRunMetal: canRunMetal) else {
             markPending()
             return false
         }
@@ -1310,12 +1341,18 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private func warmUpRecognizerOnWorkerIfIdle() {
         coordinator.worker.async { [weak self] in
             guard let self = self,
-                  !self.coordinator.isBackgrounded,
+                  !self.coordinator.isBackgroundedNow(),
                   !self.coordinator.hasActiveCapture,
                   let recognizer = self.ensureRecognizer() else { return }
-            recognizer.warmupMetalIfNeeded { [weak self] in
+            recognizer.warmupMetalIfNeeded(
+                metalCacheClearGate: self.metalCacheClearGate,
+                canSynchronizeMetal: { [weak self] in
+                    guard let self = self else { return false }
+                    return !self.coordinator.isBackgroundedNow()
+                }
+            ) { [weak self] in
                 guard let self = self else { return false }
-                return !self.coordinator.isBackgrounded && !self.coordinator.hasActiveCapture
+                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
             }
         }
     }
@@ -1437,7 +1474,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     @objc public func deleteOfflineModel(_ call: CAPPluginCall) {
         coordinator.worker.async { [weak self] in
             self?.recognizer = nil
-            SharedSpeechRecognizerStore.shared.deleteDownloadedModels { result in
+            SharedSpeechRecognizerStore.shared.deleteDownloadedModels(canRunMetal: { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
+            }) { result in
                 call.resolve(result)
             }
         }
@@ -1769,8 +1809,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                           let recognizer = self.ensureRecognizer(),
                           let decoder = SpeechDecoder(recognizer: recognizer, language: targetLanguage, hotwords: requestHotwords) else { return nil }
                     return SpeechCoordinator.Decoder(
-                        decode: { samples, prefixTokens, shouldContinue in
-                            decoder.decode(samples: samples, prefixTokens: prefixTokens, shouldContinue: shouldContinue)
+                        decode: { [weak self] samples, prefixTokens, shouldContinue in
+                            decoder.decode(
+                                samples: samples,
+                                prefixTokens: prefixTokens,
+                                canSynchronizeMetal: { [weak self] in
+                                    !(self?.coordinator.isBackgroundedNow() ?? true)
+                                },
+                                shouldContinue: shouldContinue
+                            )
                         },
                         rollbackPrefix: { tokens, rollbackCount in
                             decoder.rollbackPrefix(tokens, rollbackCount: rollbackCount)
@@ -3237,8 +3284,11 @@ final class SharedSpeechRecognizerStore {
         ]
     }
 
-    func deleteDownloadedModels(completion: @escaping ([String: Any]) -> Void) {
-        clearRecognizer()
+    func deleteDownloadedModels(
+        canRunMetal: @escaping () -> Bool = { true },
+        completion: @escaping ([String: Any]) -> Void
+    ) {
+        clearRecognizer(canRunMetal: canRunMetal)
         downloader.deleteDownloadedModels { [weak self] in
             guard let self else {
                 completion(["deleted": true])
@@ -3420,12 +3470,7 @@ public final class WatchAsrBridge {
     }
 
     private static func isAppBackgroundedOnMain() -> Bool {
-        if Thread.isMainThread {
-            return UIApplication.shared.applicationState == .background
-        }
-        return DispatchQueue.main.sync {
-            UIApplication.shared.applicationState == .background
-        }
+        MetalCacheClearGate.isAppBackgroundedOnMain()
     }
 
     @objc private func handleWillResignOrBackground() {
@@ -3495,8 +3540,15 @@ public final class WatchAsrBridge {
                     return nil
                 }
                 return SpeechCoordinator.Decoder(
-                    decode: { samples, prefixTokens, shouldContinue in
-                        decoder.decode(samples: samples, prefixTokens: prefixTokens, shouldContinue: shouldContinue)
+                    decode: { [weak coordinator] samples, prefixTokens, shouldContinue in
+                        decoder.decode(
+                            samples: samples,
+                            prefixTokens: prefixTokens,
+                            canSynchronizeMetal: { [weak coordinator] in
+                                !(coordinator?.isBackgroundedNow() ?? true)
+                            },
+                            shouldContinue: shouldContinue
+                        )
                     },
                     rollbackPrefix: { tokens, rollbackCount in
                         decoder.rollbackPrefix(tokens, rollbackCount: rollbackCount)
@@ -3916,6 +3968,7 @@ final class SpeechRecognizer {
 
     func warmupMetalIfNeeded(
         metalCacheClearGate: MetalCacheClearGate = .shared,
+        canSynchronizeMetal: (() -> Bool)? = nil,
         shouldContinue: () -> Bool
     ) {
         guard !didWarmupMetal, shouldContinue() else { return }
@@ -3926,7 +3979,13 @@ final class SpeechRecognizer {
                 audio: silent,
                 sampleRate: 16000,
                 options: options,
-                prefixTokens: []
+                prefixTokens: [],
+                synchronizeStream: {
+                    _ = metalCacheClearGate.synchronizeStreamOrDefer(
+                        canRunMetal: { canSynchronizeMetal?() ?? shouldContinue() },
+                        onDefer: { self.model.clearInferenceCaches() }
+                    )
+                }
             ) {
                 if !shouldContinue() { throw CancellationError() }
             }
@@ -4003,6 +4062,8 @@ final class SpeechDecoder {
     func decode(
         samples: [Float],
         prefixTokens: [Int32] = [],
+        metalCacheClearGate: MetalCacheClearGate = .shared,
+        canSynchronizeMetal: (() -> Bool)? = nil,
         shouldContinue: () -> Bool = { true }
     ) -> (text: String, tokens: [Int32])? {
         if samples.isEmpty { return ("", prefixTokens) }
@@ -4013,7 +4074,13 @@ final class SpeechDecoder {
                 audio: samples,
                 sampleRate: 16000,
                 options: options,
-                prefixTokens: prefixTokens
+                prefixTokens: prefixTokens,
+                synchronizeStream: {
+                    _ = metalCacheClearGate.synchronizeStreamOrDefer(
+                        canRunMetal: { canSynchronizeMetal?() ?? shouldContinue() },
+                        onDefer: { [recognizer] in recognizer.model.clearInferenceCaches() }
+                    )
+                }
             ) {
                 if !shouldContinue() { throw CancellationError() }
             }

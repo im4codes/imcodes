@@ -326,6 +326,7 @@ public class Qwen3ASRModel {
         audio: [Float],
         sampleRate: Int = 16000,
         options: Qwen3DecodingOptions = Qwen3DecodingOptions(),
+        synchronizeStream: () -> Void = { Qwen3ASRModel.synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) throws -> String {
         try transcribeSegmentWithCancellation(
@@ -333,6 +334,7 @@ public class Qwen3ASRModel {
             sampleRate: sampleRate,
             options: options,
             prefixTokens: [],
+            synchronizeStream: synchronizeStream,
             checkCancellation: checkCancellation
         ).text
     }
@@ -345,6 +347,7 @@ public class Qwen3ASRModel {
         sampleRate: Int = 16000,
         options: Qwen3DecodingOptions = Qwen3DecodingOptions(),
         prefixTokens: [Int32] = [],
+        synchronizeStream: () -> Void = { Qwen3ASRModel.synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) throws -> (text: String, tokens: [Int32]) {
         guard _isLoaded, textDecoder != nil, tokenizer != nil else {
@@ -355,6 +358,7 @@ public class Qwen3ASRModel {
             sampleRate: sampleRate,
             options: options,
             prefixTokens: prefixTokens,
+            synchronizeStream: synchronizeStream,
             checkCancellation: checkCancellation
         )
     }
@@ -419,6 +423,7 @@ public class Qwen3ASRModel {
         sampleRate: Int,
         options: Qwen3DecodingOptions,
         prefixTokens: [Int32],
+        synchronizeStream: () -> Void = { Qwen3ASRModel.synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) rethrows -> (text: String, tokens: [Int32]) {
         try checkCancellation()
@@ -455,6 +460,7 @@ public class Qwen3ASRModel {
             decodingOptions: effective,
             prefixTokens: prefixTokens,
             audioBlockCacheId: audioCacheId,
+            synchronizeStream: synchronizeStream,
             checkCancellation: checkCancellation
         )
     }
@@ -534,6 +540,27 @@ public class Qwen3ASRModel {
         )
     }
 
+    /// Drain pending MLX GPU work without releasing cached Metal buffers.
+    public static func synchronizeMetalStream() {
+        StreamOrDevice.default.stream.synchronize()
+    }
+
+    /// Run `body` and guarantee `synchronizeStream()` executes in `defer`, enabling callers
+    /// to skip synchronous Metal synchronization and defer cleanup when backgrounded.
+    static func withStreamCleanup<T>(
+        synchronizeStream: () -> Void = { synchronizeMetalStream() },
+        body: () throws -> T
+    ) rethrows -> T {
+        defer {
+            // Speculative greedy work can still be running at EOS or
+            // cancellation. Wait for its buffers to become reusable before
+            // decoder scratch arrays go out of scope, while keeping the
+            // bounded Metal cache pool warm across consecutive steps.
+            synchronizeStream()
+        }
+        return try body()
+    }
+
     /// Drain pending MLX GPU work and release cached scratch Metal buffers.
     /// Call at session teardown or memory warnings, never between streaming steps.
     public static func clearMetalCache() {
@@ -570,6 +597,7 @@ public class Qwen3ASRModel {
         maxTokens: Int,
         context: String? = nil,
         decodingOptions: Qwen3DecodingOptions = Qwen3DecodingOptions(),
+        synchronizeStream: () -> Void = { synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) rethrows -> String {
         try generateTextSegment(
@@ -580,6 +608,7 @@ public class Qwen3ASRModel {
             context: context,
             decodingOptions: decodingOptions,
             prefixTokens: [],
+            synchronizeStream: synchronizeStream,
             checkCancellation: checkCancellation
         ).text
     }
@@ -593,21 +622,17 @@ public class Qwen3ASRModel {
         decodingOptions: Qwen3DecodingOptions = Qwen3DecodingOptions(),
         prefixTokens: [Int32] = [],
         audioBlockCacheId: UInt64? = nil,
+        synchronizeStream: () -> Void = { synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) rethrows -> (text: String, tokens: [Int32]) {
-        defer {
-            // Speculative greedy work can still be running at EOS or
-            // cancellation. Wait for its buffers to become reusable before
-            // decoder scratch arrays go out of scope, while keeping the
-            // bounded Metal cache pool warm across consecutive steps.
-            StreamOrDevice.default.stream.synchronize()
+        try Self.withStreamCleanup(synchronizeStream: synchronizeStream) {
+            try generateTextSegmentImpl(
+                audioEmbeds: audioEmbeds, textDecoder: textDecoder,
+                language: language, maxTokens: maxTokens, context: context,
+                decodingOptions: decodingOptions, prefixTokens: prefixTokens,
+                audioBlockCacheId: audioBlockCacheId,
+                checkCancellation: checkCancellation)
         }
-        return try generateTextSegmentImpl(
-            audioEmbeds: audioEmbeds, textDecoder: textDecoder,
-            language: language, maxTokens: maxTokens, context: context,
-            decodingOptions: decodingOptions, prefixTokens: prefixTokens,
-            audioBlockCacheId: audioBlockCacheId,
-            checkCancellation: checkCancellation)
     }
 
     private func generateTextSegmentImpl(

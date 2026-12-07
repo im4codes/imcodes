@@ -1,4 +1,5 @@
 import XCTest
+@testable import Qwen3ASR
 @testable import StreamingSpeechPlugin
 
 private final class LockedBool {
@@ -227,5 +228,196 @@ final class MetalCacheClearGateTests: XCTestCase {
         XCTAssertTrue(gate.flushPendingIfPossible())
         XCTAssertEqual(metalClearCount, 1)
         XCTAssertFalse(gate.hasPendingClear)
+    }
+
+    func testDeleteDownloadedModelsThreadsCanRunMetalAndDefersUntilForeground() throws {
+        let modelsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metal-delete-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: modelsDir) }
+
+        var isForegroundActive = false
+        var coordinatorBackgrounded = false
+        var metalClearCount = 0
+        let gate = MetalCacheClearGate(
+            canExecuteMetalNow: { isForegroundActive },
+            runMetalClear: { metalClearCount += 1 }
+        )
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: .ephemeral
+        )
+        defer { downloader.invalidateSession() }
+
+        let store = SharedSpeechRecognizerStore(
+            downloader: downloader,
+            bundleResourceURL: nil,
+            metalCacheClearGate: gate
+        )
+
+        // Even when coordinator isn't backgrounded, inactive/background UIKit gate blocks delete Metal clear.
+        let inactiveDeleteExp = expectation(description: "delete completes while inactive")
+        store.deleteDownloadedModels(canRunMetal: { !coordinatorBackgrounded }) { result in
+            XCTAssertEqual(result["deleted"] as? Bool, true)
+            inactiveDeleteExp.fulfill()
+        }
+        wait(for: [inactiveDeleteExp], timeout: 2.0)
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // When UIKit becomes active but coordinator is still backgrounded/capturing, delete still defers.
+        isForegroundActive = true
+        coordinatorBackgrounded = true
+        let coordBlockedExp = expectation(description: "delete defers while coordinator backgrounded")
+        store.deleteDownloadedModels(canRunMetal: { !coordinatorBackgrounded }) { result in
+            XCTAssertEqual(result["deleted"] as? Bool, true)
+            coordBlockedExp.fulfill()
+        }
+        wait(for: [coordBlockedExp], timeout: 2.0)
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // Clean foreground active flush runs once.
+        coordinatorBackgrounded = false
+        XCTAssertTrue(gate.flushPendingIfPossible { !coordinatorBackgrounded })
+        XCTAssertEqual(metalClearCount, 1)
+        XCTAssertFalse(gate.hasPendingClear)
+    }
+
+    func testBarrierEvaluatesCanExecuteMetalNowBeforeCoordinatorCheckSoWillResignDuringMainSyncDefers() {
+        let worker = DispatchQueue(label: "test.metal-barrier-order.worker")
+        let coordinator = SpeechCoordinator(worker: worker, emitQueue: .main) { _ in }
+        var simulateWillResignDuringMainSync = true
+        var metalClearCount = 0
+        var metalSyncCount = 0
+
+        let gate = MetalCacheClearGate(
+            canExecuteMetalNow: {
+                // Simulates willResignActive running on main while DispatchQueue.main.sync waits,
+                // marking the coordinator backgrounded while UIApplication.applicationState still looks active.
+                if simulateWillResignDuringMainSync {
+                    coordinator.setBackgrounded(true)
+                }
+                return true
+            },
+            runMetalClear: { metalClearCount += 1 },
+            runMetalSync: { metalSyncCount += 1 }
+        )
+
+        coordinator.setBackgrounded(false)
+        XCTAssertFalse(gate.clearOrDefer { !coordinator.isBackgroundedNow() })
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // Simulate foreground resume racing with immediate willResignActive inside main.sync.
+        coordinator.setBackgrounded(false)
+        XCTAssertFalse(gate.flushPendingIfPossible { !coordinator.isBackgroundedNow() && !coordinator.hasActiveCapture })
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // Same ordering guarantee applies to stream synchronization on decode cancel/exit.
+        coordinator.setBackgrounded(false)
+        var deferredCount = 0
+        XCTAssertFalse(
+            gate.synchronizeStreamOrDefer(
+                canRunMetal: { !coordinator.isBackgroundedNow() },
+                onDefer: { deferredCount += 1 }
+            )
+        )
+        XCTAssertEqual(metalSyncCount, 0)
+        XCTAssertEqual(deferredCount, 1)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // Once foreground settles without resigning active during main.sync, flush drains cleanly.
+        simulateWillResignDuringMainSync = false
+        coordinator.setBackgrounded(false)
+        XCTAssertTrue(gate.flushPendingIfPossible { !coordinator.isBackgroundedNow() && !coordinator.hasActiveCapture })
+        XCTAssertEqual(metalClearCount, 1)
+        XCTAssertFalse(gate.hasPendingClear)
+    }
+
+    func testWithStreamCleanupSkipsMetalSyncWhenBackgroundedOnCancelAndDrainsOnForegroundReturn() {
+        let worker = DispatchQueue(label: "test.stream-cleanup.worker")
+        let coordinator = SpeechCoordinator(worker: worker, emitQueue: .main) { _ in }
+        var isAppActive = true
+        var metalSyncCount = 0
+        var metalClearCount = 0
+        var swiftCacheClearCount = 0
+
+        let gate = MetalCacheClearGate(
+            canExecuteMetalNow: { isAppActive },
+            runMetalClear: { metalClearCount += 1 },
+            runMetalSync: { metalSyncCount += 1 }
+        )
+
+        // 1. Foreground decode completion or foreground user-stop runs synchronous stream sync cleanly.
+        let fgValue = Qwen3ASRModel.withStreamCleanup(synchronizeStream: {
+            _ = gate.synchronizeStreamOrDefer(
+                canRunMetal: { !coordinator.isBackgroundedNow() },
+                onDefer: { swiftCacheClearCount += 1 }
+            )
+        }) {
+            "ok"
+        }
+        XCTAssertEqual(fgValue, "ok")
+        XCTAssertEqual(metalSyncCount, 1)
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertEqual(swiftCacheClearCount, 0)
+        XCTAssertFalse(gate.hasPendingClear)
+
+        // 2. Background transition mid-decode triggers CancellationError: defer skips Stream.synchronize(),
+        // drops Swift inference caches, and marks MetalCacheClearGate pending.
+        XCTAssertThrowsError(
+            try Qwen3ASRModel.withStreamCleanup(synchronizeStream: {
+                _ = gate.synchronizeStreamOrDefer(
+                    canRunMetal: { !coordinator.isBackgroundedNow() },
+                    onDefer: { swiftCacheClearCount += 1 }
+                )
+            }) {
+                isAppActive = false
+                coordinator.setBackgrounded(true)
+                throw CancellationError()
+            }
+        ) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(metalSyncCount, 1, "Background cancellation must not invoke Stream.synchronize()")
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertEqual(swiftCacheClearCount, 1)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // 3. Flush still stays deferred while backgrounded.
+        XCTAssertFalse(gate.flushPendingIfPossible { !coordinator.isBackgroundedNow() })
+        XCTAssertEqual(metalClearCount, 0)
+        XCTAssertTrue(gate.hasPendingClear)
+
+        // 4. Returning to active foreground drains the pending GPU work safely once.
+        isAppActive = true
+        coordinator.setBackgrounded(false)
+        XCTAssertTrue(gate.flushPendingIfPossible { !coordinator.isBackgroundedNow() })
+        XCTAssertEqual(metalClearCount, 1)
+        XCTAssertFalse(gate.hasPendingClear)
+    }
+
+    func testDefaultUiKitGateRequiresActiveStateAndBlocksNonActiveTransitions() {
+        var metalClearCount = 0
+        var metalSyncCount = 0
+        let gate = MetalCacheClearGate(
+            runMetalClear: { metalClearCount += 1 },
+            runMetalSync: { metalSyncCount += 1 }
+        )
+
+        #if canImport(UIKit)
+        let isActive = MetalCacheClearGate.isAppActiveOnMain()
+        if !isActive {
+            XCTAssertTrue(MetalCacheClearGate.isAppBackgroundedOnMain())
+            XCTAssertFalse(gate.clearOrDefer { true })
+            XCTAssertFalse(gate.synchronizeStreamOrDefer(canRunMetal: { true }))
+            XCTAssertEqual(metalClearCount, 0)
+            XCTAssertEqual(metalSyncCount, 0)
+            XCTAssertTrue(gate.hasPendingClear)
+        }
+        #endif
     }
 }
