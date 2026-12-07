@@ -233,6 +233,7 @@ export function isTimeGatedDaemonUpgradeReason(reason: string | null | undefined
 export const CONTROLLED_NODE_UPGRADE_WAIT_REASON = {
   DAEMON_NOT_READY: 'daemon_not_ready',
   BLOCKED_SYNC_PENDING: 'blocked_sync_pending',
+  HEARTBEAT_ACK_PENDING: 'heartbeat_ack_pending',
   LEGACY_RESCUE_PENDING: 'legacy_rescue_pending',
   /** The operator set IMCODES_DISABLE_AUTO_UPGRADE on this deployment. */
   DISABLED_BY_ENV: 'auto_upgrade_disabled_by_env',

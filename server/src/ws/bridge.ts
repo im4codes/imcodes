@@ -2678,13 +2678,35 @@ export class WsBridge {
     const hbVersion = typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion;
     if (typeof hbVersion === 'string') this.daemonVersion = hbVersion;
     this.persistHeartbeatIfDue(db, connectionGeneration, hbVersion);
-    try { ws.send(JSON.stringify(heartbeatAckWithClock(
-      msg,
-      this.daemonControlledNodeId,
-      this.serverId,
-      this.daemonNodeRole === NODE_ROLE.CONTROLLED ? controlledNodeAdvertisedUrls() : undefined,
-      this.daemonControlledAbiProfile,
-    ))); } catch { /* ignore */ }
+    let ackSent = false;
+    try {
+      ws.send(JSON.stringify(heartbeatAckWithClock(
+        msg,
+        this.daemonControlledNodeId,
+        this.serverId,
+        this.daemonNodeRole === NODE_ROLE.CONTROLLED ? controlledNodeAdvertisedUrls() : undefined,
+        this.daemonControlledAbiProfile,
+      )));
+      ackSent = true;
+    } catch { /* ignore */ }
+    if (ackSent && this.daemonWs === ws && this.daemonGeneration === connectionGeneration) {
+      const firstHeartbeatAck = this.controlledNodeHeartbeatAckedGeneration !== connectionGeneration;
+      this.controlledNodeHeartbeatAckedGeneration = connectionGeneration;
+      if (
+        firstHeartbeatAck
+        && this.authenticated
+        && this.authPromise === null
+      ) {
+        setImmediate(() => {
+          if (
+            this.daemonWs !== ws
+            || this.daemonGeneration !== connectionGeneration
+            || !this.authenticated
+          ) return;
+          this.flushPendingDaemonUpgrade(ws);
+        });
+      }
+    }
     void this.sendRemoteDesktopNodeContext(db, ws, connectionGeneration);
   }
 
@@ -2896,6 +2918,8 @@ export class WsBridge {
   private upgradeBlockedSyncRequiredGeneration: number | null = null;
   /** Connection generation whose persisted blocker replay has completed. */
   private upgradeBlockedSyncCompleteGeneration: number | null = null;
+  /** Connection generation whose controlled-node heartbeat_ack has been sent on the wire. */
+  private controlledNodeHeartbeatAckedGeneration = 0;
   private daemonSupportsRestartResponse = false;
   private daemonSupportsCloudDocSummaryAck = false;
   private sessionDbMutationChains = new Map<string, Promise<void>>();
@@ -6494,6 +6518,7 @@ export class WsBridge {
     this.credentialPromise = null;
     this.upgradeBlockedSyncRequiredGeneration = null;
     this.upgradeBlockedSyncCompleteGeneration = null;
+    this.controlledNodeHeartbeatAckedGeneration = 0;
     this.daemonSupportsRestartResponse = false;
     this.daemonSupportsCloudDocSummaryAck = false;
     this.supportedSharedContextRuntimeBackends = null;
@@ -7388,7 +7413,13 @@ export class WsBridge {
         // upgrade) still flushes immediately on a full daemon.
         const staggerTimer = setTimeout(() => runPostAuthUpgrade(true), controlledNodeUpgradeStaggerMs(this.serverId));
         (staggerTimer as { unref?: () => void }).unref?.();
-        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+        if (
+          this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          || (
+            this.daemonControlledAbiProfile === CONTROLLED_NODE_ABI_EDGE
+            && this.controlledNodeHeartbeatAckedGeneration === connectionGeneration
+          )
+        ) {
           setImmediate(() => runPostAuthUpgrade(false));
         }
         return;
@@ -7885,6 +7916,7 @@ export class WsBridge {
         this.credentialPromise = null;
         this.upgradeBlockedSyncRequiredGeneration = null;
         this.upgradeBlockedSyncCompleteGeneration = null;
+        this.controlledNodeHeartbeatAckedGeneration = 0;
         this.cliControlRuntimeStatus = null;
         if (!wasControlled) {
           this.persistCliControlRuntimeStatus('unconfirmed');
@@ -15119,7 +15151,11 @@ export class WsBridge {
             ? CONTROLLED_NODE_UPGRADE_STATUS.FAILED
             : CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
         result.targetVersion ?? this.autoUpgradeTargetVersion,
-        result.reason ?? null,
+        result.reason ?? (
+          result.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE
+            ? this.daemonUpgradeNotReadyReason({ force: input.force === true })
+            : null
+        ),
       );
     }
     if (
@@ -15230,6 +15266,13 @@ export class WsBridge {
     const syncReady = this.upgradeBlockedSyncRequiredGeneration !== this.daemonGeneration
       || this.upgradeBlockedSyncCompleteGeneration === this.daemonGeneration;
     if (!syncReady) return CONTROLLED_NODE_UPGRADE_WAIT_REASON.BLOCKED_SYNC_PENDING;
+    if (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.daemonControlledAbiProfile === CONTROLLED_NODE_ABI_EDGE
+      && this.controlledNodeHeartbeatAckedGeneration !== this.daemonGeneration
+    ) {
+      return CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING;
+    }
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED && this.hasAuthoritativeBusySession()) {
       return DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY;
     }
@@ -15895,6 +15938,7 @@ export class WsBridge {
       this.credentialPromise = null;
       this.upgradeBlockedSyncRequiredGeneration = null;
       this.upgradeBlockedSyncCompleteGeneration = null;
+      this.controlledNodeHeartbeatAckedGeneration = 0;
       this.cliControlRuntimeStatus = null;
       this.persistCliControlRuntimeStatus('unconfirmed');
       this.daemonP2pWorkflowCapabilities = null;

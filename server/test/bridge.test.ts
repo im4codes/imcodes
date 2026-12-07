@@ -1720,11 +1720,13 @@ describe('WsBridge', () => {
       ws: MockWs,
       daemonVersion = '0.1.2',
       db = makeDb('valid-hash', 'controlled'),
+      abiProfile?: string,
     ) => {
       WsBridge.get(serverId).handleDaemonConnection(ws as never, db, {} as never);
       ws.emit('message', JSON.stringify({
         type: 'auth', serverId, token: 'my-token', daemonVersion,
         capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        ...(abiProfile !== undefined ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: abiProfile } : {}),
       }));
       await flushAsync();
     };
@@ -2015,6 +2017,272 @@ describe('WsBridge', () => {
       await flushAsync();
       expect(ws.sentStrings.some((message) => message.includes('\"type\":\"daemon.upgrade\"'))).toBe(true);
       expect(ws.sentStrings.some((message) => message.includes('\"type\":\"machine.exec\"'))).toBe(false);
+    });
+
+    it('holds auto daemon.upgrade on edge controlled nodes until first heartbeat_ack (delayed-heartbeat 2026.12.8622-dev.7616 scenario)', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      await authControlled(
+        ws,
+        '2026.12.8622-dev.7616',
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE),
+        CONTROLLED_NODE_ABI_EDGE,
+      );
+
+      // Stagger timer fires before the node sends its delayed 5s heartbeat.
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(0);
+      expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+        status: 'pending_offline',
+        targetVersion: process.env.APP_VERSION,
+        source: 'auto',
+      });
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        reason: CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING,
+        targetVersion: process.env.APP_VERSION,
+      });
+
+      // Node sends its first heartbeat: heartbeat_ack MUST be sent strictly before daemon.upgrade.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      const sentTypes = ws.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      const ackIdx = sentTypes.indexOf('heartbeat_ack');
+      const upgradeIdx = sentTypes.indexOf('daemon.upgrade');
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(upgradeIdx).toBeGreaterThan(ackIdx);
+      expect(upgradeFrames(ws)).toHaveLength(1);
+      expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+        status: 'sent',
+        targetVersion: process.env.APP_VERSION,
+      });
+      expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING,
+        targetVersion: process.env.APP_VERSION,
+      });
+
+      // Subsequent periodic heartbeats in the same generation must NOT flush redundantly.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(1);
+    });
+
+    it('holds manual requestDaemonUpgrade on edge controlled nodes until heartbeat_ack and ignores failed ack sends', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      await authControlled(
+        ws,
+        '2026.12.8622-dev.7616',
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE),
+        CONTROLLED_NODE_ABI_EDGE,
+      );
+
+      const manual = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(manual.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+      expect(upgradeFrames(ws)).toHaveLength(0);
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        reason: CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING,
+        targetVersion: process.env.APP_VERSION,
+      });
+
+      // If sending heartbeat_ack throws, acked generation must NOT advance.
+      const origSend = ws.send.bind(ws);
+      let failOnce = true;
+      ws.send = ((data: string) => {
+        if (failOnce && data.includes('"type":"heartbeat_ack"')) {
+          failOnce = false;
+          throw new Error('socket send failed');
+        }
+        origSend(data);
+      }) as typeof ws.send;
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(0);
+
+      // Next heartbeat succeeds -> sends heartbeat_ack before flushing manual daemon.upgrade.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      const sentTypes = ws.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      const ackIdx = sentTypes.indexOf('heartbeat_ack');
+      const upgradeIdx = sentTypes.indexOf('daemon.upgrade');
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(upgradeIdx).toBeGreaterThan(ackIdx);
+      expect(upgradeFrames(ws)).toHaveLength(1);
+      expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+        status: 'sent',
+        source: 'manual',
+        targetVersion: process.env.APP_VERSION,
+      });
+    });
+
+    it('handles early heartbeat during async handleAuth on edge nodes without hanging', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+
+      // Queue an offline manual upgrade before the edge node reconnects.
+      const offlineReq = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(offlineReq.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+
+      let resolveContextQuery!: (value: unknown) => void;
+      const contextQueryPromise = new Promise((resolve) => {
+        resolveContextQuery = resolve;
+      });
+      const db = {
+        queryOne: async (sql?: string) => {
+          if (sql?.includes('FROM remote_desktop_host_endpoints')) {
+            return await contextQueryPromise;
+          }
+          return {
+            token_hash: 'valid-hash',
+            owner_status: 'active',
+            node_role: 'controlled',
+            revoked_at: null,
+            os: CONTROLLED_NODE_OS_LINUX,
+            abi_profile: CONTROLLED_NODE_ABI_EDGE,
+            node_id: '9909368908',
+          };
+        },
+        query: async () => [],
+        execute: async () => ({ changes: 1 }),
+        exec: async () => {},
+        transaction: async <T>(fn: (tx: import('../src/db/client.js').Database) => Promise<T>) => fn(db as unknown as import('../src/db/client.js').Database),
+        close: () => {},
+      } as unknown as import('../src/db/client.js').Database;
+
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(ws as never, db, {} as never);
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        daemonVersion: '2026.12.8622-dev.7616',
+        capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+      }));
+      await flushAsync();
+
+      // Early heartbeat arrives after credentialPromise resolves while authPromise is still awaiting contextQueryPromise.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      expect(ws.sentStrings.some((raw) => raw.includes('"type":"heartbeat_ack"'))).toBe(true);
+      expect(upgradeFrames(ws)).toHaveLength(0);
+
+      // Auth finishes -> pending manual upgrade flushes cleanly without needing a second heartbeat.
+      resolveContextQuery(null);
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+
+      const sentTypes = ws.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      const ackIdx = sentTypes.indexOf('heartbeat_ack');
+      const upgradeIdx = sentTypes.indexOf('daemon.upgrade');
+      expect(ackIdx).toBeGreaterThanOrEqual(0);
+      expect(upgradeIdx).toBeGreaterThan(ackIdx);
+      expect(upgradeFrames(ws)).toHaveLength(1);
+    });
+
+    it('handles immediate post-auth heartbeat on edge nodes and resets ack gating across reconnects', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const edgeDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_EDGE);
+      const browserWs = new MockWs();
+      bridge.handleBrowserConnection(browserWs as never, 'test-user', edgeDb);
+
+      // Generation 1: immediate heartbeat right after auth -> heartbeat_ack precedes daemon.upgrade.
+      const ws1 = new MockWs();
+      await authControlled(ws1, '2026.12.8622-dev.7616', edgeDb, CONTROLLED_NODE_ABI_EDGE);
+      ws1.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+      await flushAsync();
+
+      const gen1Types = ws1.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      expect(gen1Types.indexOf('heartbeat_ack')).toBeGreaterThanOrEqual(0);
+      expect(gen1Types.indexOf('daemon.upgrade')).toBeGreaterThan(gen1Types.indexOf('heartbeat_ack'));
+      expect(upgradeFrames(ws1)).toHaveLength(1);
+
+      // Disconnect and immediately reconnect on Generation 2 on the same WsBridge instance:
+      // Generation 2 MUST reset/ignore Generation 1's heartbeat_ack and still gate upgrades.
+      ws1.emit('close');
+      expect(bridge).toBe(WsBridge.get(serverId));
+      const ws2 = new MockWs();
+      await authControlled(ws2, '2026.12.8622-dev.7616', edgeDb, CONTROLLED_NODE_ABI_EDGE);
+      await flushAsync();
+      expect(bridge.isAuthenticated).toBe(true);
+
+      const gen2Manual = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(gen2Manual.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE);
+      expect(upgradeFrames(ws2)).toHaveLength(0);
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({
+        status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        reason: CONTROLLED_NODE_UPGRADE_WAIT_REASON.HEARTBEAT_ACK_PENDING,
+      });
+
+      ws2.emit('message', JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.8622-dev.7616' }));
+      await vi.advanceTimersByTimeAsync(0);
+      await flushAsync();
+      const gen2Types = ws2.sentStrings.map((raw) => (JSON.parse(raw) as { type?: string }).type);
+      expect(gen2Types.indexOf('heartbeat_ack')).toBeGreaterThanOrEqual(0);
+      expect(gen2Types.indexOf('daemon.upgrade')).toBeGreaterThan(gen2Types.indexOf('heartbeat_ack'));
+      expect(upgradeFrames(ws2)).toHaveLength(1);
+    });
+
+    it.each([
+      CONTROLLED_NODE_ABI_MODERN,
+      CONTROLLED_NODE_ABI_GLIBC217,
+    ])('does not delay daemon.upgrade waiting for heartbeat_ack on TS controlled node (%s)', async (abiProfile) => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      await authControlled(
+        ws,
+        '2026.12.8622-dev.7616',
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', abiProfile),
+        abiProfile,
+      );
+      await vi.advanceTimersByTimeAsync(STAGGER_MS);
+      await flushAsync();
+      expect(upgradeFrames(ws)).toHaveLength(1);
+      expect(bridge.getControlledNodeUpgradeStatus()).toMatchObject({ status: CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING });
+    });
+
+    it('does not delay manual daemon.upgrade waiting for heartbeat_ack on a FULL daemon', async () => {
+      vi.useFakeTimers();
+      process.env.APP_VERSION = '2026.12.8625-dev.7620';
+      markDaemonUpgradeTargetVersionPublishedForTest(process.env.APP_VERSION);
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'full'), {} as never);
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        daemonVersion: '2026.12.8622-dev.7616',
+      }));
+      await flushAsync();
+      ws.emit('message', JSON.stringify({ type: 'session_list', sessions: [] }));
+      await flushAsync();
+
+      const res = bridge.requestDaemonUpgrade({ targetVersion: process.env.APP_VERSION, source: 'manual' });
+      expect(res.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.SENT);
+      expect(upgradeFrames(ws)).toHaveLength(1);
     });
 
     it('keeps a controlled node online when it advertises a bounded future capability', async () => {
