@@ -55,7 +55,7 @@ describe('iOS background & lock-screen TTS contract', () => {
       );
       const source = await readFile(swiftUrl, 'utf8');
       const start = source.indexOf('enum RawPcmCaptureLifecyclePolicy {');
-      const end = source.indexOf('/// Pure Foundation/Dispatch session coordinator');
+      const end = source.indexOf('/// Thread-safe foreground gate');
       expect(start).toBeGreaterThan(0);
       expect(end).toBeGreaterThan(start);
       const slice = source.slice(start, end);

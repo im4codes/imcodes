@@ -1870,9 +1870,11 @@ const swiftCompiler = process.env.SWIFTC || (existsSync('/usr/bin/swiftc') ? '/u
 it.skipIf(!swiftCompiler)('executes the production Swift recognizer, decoder, and background cancellation coordinator', async () => {
   await setup();
   const plugin = await readFile(new URL('../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift', import.meta.url), 'utf8');
+  const metalGateSlice = plugin.slice(plugin.indexOf('final class MetalCacheClearGate {'), plugin.indexOf('/// Pure Foundation/Dispatch session coordinator'));
   const coordinatorSlice = plugin.slice(plugin.indexOf('final class SpeechCoordinator {'), plugin.indexOf('/// The same Capacitor'));
   const recognizerSlice = plugin.slice(plugin.indexOf('final class SpeechRecognizer {'), plugin.indexOf('// MARK: - Token Prefix Rollback'));
   const windowAndInboxSlice = plugin.slice(plugin.indexOf('struct SpeechWindow {'));
+  expect(metalGateSlice).toContain('final class MetalCacheClearGate');
   expect(coordinatorSlice).toContain('final class SpeechCoordinator');
   expect(recognizerSlice).toContain('final class SpeechRecognizer');
   expect(recognizerSlice).toContain('final class SpeechDecoder');
@@ -1904,6 +1906,8 @@ final class Qwen3ASRModel {
     let root: URL
     init(root: URL) { self.root = root }
     static func clearMetalCache() {}
+    static func synchronizeMetalStream() {}
+    func clearInferenceCaches() {}
     static func loadLocal(from root: URL) throws -> Qwen3ASRModel {
         loadedRoots.append(root)
         return Qwen3ASRModel(root: root)
@@ -1913,8 +1917,10 @@ final class Qwen3ASRModel {
         sampleRate: Int,
         options: Qwen3DecodingOptions,
         prefixTokens: [Int32] = [],
+        synchronizeStream: () -> Void = { Qwen3ASRModel.synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) throws -> (text: String, tokens: [Int32]) {
+        defer { synchronizeStream() }
         seenOptions.append(options)
         seenPrefixTokens.append(prefixTokens)
         precondition(sampleRate == 16000)
@@ -1936,6 +1942,7 @@ final class Qwen3ASRModel {
         return Array(tokens.dropLast(rollbackCount))
     }
 }
+${metalGateSlice}
 ${recognizerSlice}
 ${windowAndInboxSlice}
 ${coordinatorSlice}
@@ -2915,7 +2922,7 @@ it.skipIf(!swiftCompiler)('executes the actual Swift TtsVoiceSelector priority, 
   await setup();
   const plugin = await readFile(new URL('../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift', import.meta.url), 'utf8');
   const start = plugin.indexOf('struct TtsVoiceCandidate: Equatable {');
-  const end = plugin.indexOf('/// Pure Foundation/Dispatch session coordinator');
+  const end = plugin.indexOf('/// Thread-safe foreground gate');
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
   const voiceSelectorSlice = plugin.slice(start, end);
@@ -2963,7 +2970,7 @@ it.skipIf(!swiftCompiler)('executes the actual Swift TtsBackgroundLifecyclePolic
   await setup();
   const plugin = await readFile(new URL('../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift', import.meta.url), 'utf8');
   const start = plugin.indexOf('enum TtsLifecycleEvent: Equatable {');
-  const end = plugin.indexOf('/// Pure Foundation/Dispatch session coordinator');
+  const end = plugin.indexOf('/// Thread-safe foreground gate');
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
   const policySlice = plugin.slice(start, end);
@@ -3553,9 +3560,11 @@ it.skipIf(!swiftCompiler)('parses iOS StreamingSpeechPlugin.swift and executes p
   await runNativeOrThrow(swiftCompiler!, ['-parse', '-swift-version', '5', pluginPath], { timeout: 60000 });
 
   // 2. Execute production SpeechCoordinator prefill + StreamingSpeechPcmCodec offline transcription.
+  const metalGateSlice = plugin.slice(plugin.indexOf('final class MetalCacheClearGate {'), plugin.indexOf('/// Pure Foundation/Dispatch session coordinator'));
   const coordinatorSlice = plugin.slice(plugin.indexOf('final class SpeechCoordinator {'), plugin.indexOf('/// The same Capacitor'));
   const recognizerSlice = plugin.slice(plugin.indexOf('final class SpeechRecognizer {'), plugin.indexOf('// MARK: - Token Prefix Rollback'));
   const windowAndInboxSlice = plugin.slice(plugin.indexOf('struct SpeechWindow {'));
+  expect(metalGateSlice).toContain('final class MetalCacheClearGate');
   expect(windowAndInboxSlice).toContain('enum StreamingSpeechPcmCodec');
   expect(coordinatorSlice).toContain('warmupSamples');
 
@@ -3575,14 +3584,18 @@ final class Qwen3ASRModel {
     let root: URL
     init(root: URL) { self.root = root }
     static func clearMetalCache() {}
+    static func synchronizeMetalStream() {}
+    func clearInferenceCaches() {}
     static func loadLocal(from root: URL) throws -> Qwen3ASRModel { Qwen3ASRModel(root: root) }
     func transcribeSegmentWithCancellation(
         audio: [Float],
         sampleRate: Int,
         options: Qwen3DecodingOptions,
         prefixTokens: [Int32] = [],
+        synchronizeStream: () -> Void = { Qwen3ASRModel.synchronizeMetalStream() },
         checkCancellation: () throws -> Void
     ) throws -> (text: String, tokens: [Int32]) {
+        defer { synchronizeStream() }
         try checkCancellation()
         return ("ok:\\(audio.count)", prefixTokens + [10, 11])
     }
@@ -3591,6 +3604,7 @@ final class Qwen3ASRModel {
         tokens.count > rollbackCount ? Array(tokens.dropLast(rollbackCount)) : []
     }
 }
+${metalGateSlice}
 ${recognizerSlice}
 ${windowAndInboxSlice}
 ${coordinatorSlice}
