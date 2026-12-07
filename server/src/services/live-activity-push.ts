@@ -368,6 +368,7 @@ async function buildContentStateForUser(
   onlineEnabledServerCount: number;
   localBridgeCount: number;
   hasUnobservedOnlineServer: boolean;
+  includeSubSessionsInLiveActivity: boolean;
 }> {
   let accessLookupFailed = false;
   const accesses = await resolveGlobalTaskAccessDetailsForUser(db, userId, nowMs).catch(() => {
@@ -408,6 +409,7 @@ async function buildContentStateForUser(
         onlineEnabledServerCount: 0,
         localBridgeCount: 0,
         hasUnobservedOnlineServer: false,
+        includeSubSessionsInLiveActivity: false,
       };
     }
   }
@@ -787,6 +789,7 @@ async function buildContentStateForUser(
     onlineEnabledServerCount,
     localBridgeCount: localBridgeServerIds.size,
     hasUnobservedOnlineServer,
+    includeSubSessionsInLiveActivity,
   };
 }
 
@@ -911,6 +914,7 @@ async function dispatchLiveActivityForUserSerialized(
     onlineEnabledServerCount,
     localBridgeCount,
     hasUnobservedOnlineServer,
+    includeSubSessionsInLiveActivity,
   } = await buildContentStateForUser(
     db,
     userId,
@@ -929,21 +933,24 @@ async function dispatchLiveActivityForUserSerialized(
     return { dispatched: 0, skipped: 'access_error' };
   }
 
-  const isPreferenceRefresh = input.reason === 'preferences';
-  if (isPreferenceRefresh && onlineEnabledServerCount > 0 && localBridgeCount === 0) {
-    return { dispatched: 0, skipped: 'no_local_bridge_authority' };
+  // Only preference-save refreshes defer when lacking relevant local bridge authority:
+  // - Non-holding pod (zero local bridges for online enabled servers) defers to the holding pod.
+  // - When sub-sessions are enabled in Live Activity display and another online server is remote,
+  //   avoid racing partial projections or emitting destructive `end`; default main-only still ends normally.
+  // - Regular state/event lifecycle stays untouched so multi-pod main-only activities always terminate.
+  if (input.reason === 'preferences') {
+    if (onlineEnabledServerCount > 0 && localBridgeCount === 0) {
+      return { dispatched: 0, skipped: 'no_local_bridge_authority' };
+    }
+    if (includeSubSessionsInLiveActivity && hasUnobservedOnlineServer) {
+      return { dispatched: 0, skipped: 'remote_bridge_unobservable' };
+    }
   }
 
   const isActive =
     contentState.runningCount > 0
     || contentState.waitingCount > 0
     || (contentState.activeItems?.length ?? 0) > 0;
-
-  // Never emit a destructive `end` or delete update tokens when enabled servers are online
-  // on other pods whose sub-session bridge state cannot be observed from this pod.
-  if (!isActive && hasUnobservedOnlineServer && (isPreferenceRefresh || bridgeProvider !== null)) {
-    return { dispatched: 0, skipped: 'remote_bridge_unobservable' };
-  }
 
   if (!isActive) {
     pendingStartFlightByUser.delete(userId);

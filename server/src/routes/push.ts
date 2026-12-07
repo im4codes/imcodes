@@ -541,43 +541,61 @@ pushRoutes.post('/preferences', async (c) => {
         push_notification_types?: string[] | null;
         token_notification_types?: string[] | null;
         has_la_tokens?: boolean | number | null;
-        any_token_la_optin?: boolean | number | null;
+        any_token_la_sub?: boolean | number | null;
+        any_token_sub?: boolean | number | null;
       }>(
         `SELECT u.push_notification_types,
                 pt.notification_types AS token_notification_types,
                 EXISTS(SELECT 1 FROM live_activity_tokens la WHERE la.user_id = u.id) AS has_la_tokens,
                 EXISTS(
-                  SELECT 1 FROM push_tokens pt_any
-                   WHERE pt_any.user_id = u.id
-                     AND pt_any.notification_types && ARRAY['live_activity_subsession', 'subsession']::text[]
-                ) AS any_token_la_optin
+                  SELECT 1 FROM push_tokens pt_la
+                   WHERE pt_la.user_id = u.id
+                     AND $3 = ANY(pt_la.notification_types)
+                ) AS any_token_la_sub,
+                EXISTS(
+                  SELECT 1 FROM push_tokens pt_sub
+                   WHERE pt_sub.user_id = u.id
+                     AND $4 = ANY(pt_sub.notification_types)
+                ) AS any_token_sub
            FROM users u
            LEFT JOIN push_tokens pt ON pt.user_id = u.id AND pt.token = $2
           WHERE u.id = $1
           LIMIT 1`,
-        [userId, typeof body.token === 'string' ? body.token : ''],
+        [
+          userId,
+          typeof body.token === 'string' ? body.token : '',
+          PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+          PUSH_NOTIFICATION_TYPE_SUBSESSION,
+        ],
       );
       if (prevRow && typeof prevRow === 'object') {
         const hasLaTokens = prevRow.has_la_tokens === true || prevRow.has_la_tokens === 1;
         if (!hasLaTokens && prevRow.has_la_tokens !== undefined) {
           shouldRefreshLiveActivity = false;
         } else {
-          const prevTypes = body.token && Array.isArray(prevRow.token_notification_types)
-            ? prevRow.token_notification_types
-            : Array.isArray(prevRow.push_notification_types)
-              ? prevRow.push_notification_types
-              : DEFAULT_PUSH_NOTIFICATION_TYPES;
-          const prevLaSub = prevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+          const userPrevTypes = Array.isArray(prevRow.push_notification_types)
+            ? prevRow.push_notification_types
+            : DEFAULT_PUSH_NOTIFICATION_TYPES;
           const nextLaSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
-          const prevSub = prevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
           const nextSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
-          const anyTokenLaOptIn = prevRow.any_token_la_optin === true || prevRow.any_token_la_optin === 1;
-          if (
-            prevLaSub === nextLaSub
-            && prevSub === nextSub
-            && !(!body.token && anyTokenLaOptIn && !nextLaSub && !nextSub)
-          ) {
-            shouldRefreshLiveActivity = false;
+
+          if (body.token) {
+            const targetPrevTypes = Array.isArray(prevRow.token_notification_types)
+              ? prevRow.token_notification_types
+              : userPrevTypes;
+            const tokPrevLaSub = targetPrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+            const tokPrevSub = targetPrevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+            if (tokPrevLaSub === nextLaSub && tokPrevSub === nextSub) {
+              shouldRefreshLiveActivity = false;
+            }
+          } else {
+            const anyTokenPrevLaSub = prevRow.any_token_la_sub === true || prevRow.any_token_la_sub === 1;
+            const anyTokenPrevSub = prevRow.any_token_sub === true || prevRow.any_token_sub === 1;
+            const effectivePrevLaSub = userPrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION) || anyTokenPrevLaSub;
+            const effectivePrevSub = userPrevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION) || anyTokenPrevSub;
+            if (effectivePrevLaSub === nextLaSub && effectivePrevSub === nextSub) {
+              shouldRefreshLiveActivity = false;
+            }
           }
         }
       }

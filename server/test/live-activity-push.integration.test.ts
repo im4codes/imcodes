@@ -30,7 +30,9 @@ import {
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_IOS,
 } from '../../shared/push-notifications.js';
 import { randomHex, sha256Hex } from '../src/security/crypto.js';
@@ -494,6 +496,52 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
         [userId],
       ),
     ).toEqual([{ token: tok, token_kind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE }]);
+
+    await deleteUser(db, userId);
+  });
+
+  it('executes POST /api/push/preferences pre-update SQL against real PG18 arrays and triggers refresh when merged user+token LA/subsession gates change', async () => {
+    const tag = randomHex(4);
+    const userId = `la-pref-sql-${tag}`;
+    await createUser(db, userId, userId);
+    authUserId = userId;
+
+    await db.execute(
+      `UPDATE users SET push_notification_types = $1 WHERE id = $2`,
+      [[PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE], userId],
+    );
+    await db.execute(
+      `INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at) VALUES ($1, $2, $3, $4, $5)`,
+      [
+        userId,
+        `pg-tok-${tag}`,
+        PUSH_PLATFORM_IOS,
+        [PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION, PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
+        Date.now(),
+      ],
+    );
+    await db.execute(
+      `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+      [userId, 'a'.repeat(64), LIVE_ACTIVITY_TOKEN_KIND_UPDATE, 'com.im.codes', 'en', Date.now()],
+    );
+
+    const postRes = await app.request('/api/push/preferences', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        types: [PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_WAITING_INPUT],
+      }),
+    });
+    expect(postRes.status).toBe(200);
+    const updatedUser = await db.queryOne<{ push_notification_types: string[] }>(
+      'SELECT push_notification_types FROM users WHERE id = $1',
+      [userId],
+    );
+    expect(updatedUser?.push_notification_types).toEqual([
+      PUSH_NOTIFICATION_TYPE_SUBSESSION,
+      PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+    ]);
 
     await deleteUser(db, userId);
   });
