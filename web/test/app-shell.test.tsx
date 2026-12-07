@@ -20783,9 +20783,51 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     };
 
     const workspaceTarget = view.container.firstElementChild ?? view.container;
+    const layoutEl = view.container.querySelector('.layout') as HTMLElement;
+    expect(layoutEl).toBeTruthy();
+
+    // Partial inward pinch updates --pinch-task-progress & .is-pinching-task-mode cleanly, then early lift resets it
+    await act(async () => {
+      const s1 = new Event('touchstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(s1, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 60, clientY: 220, target: workspaceTarget }] });
+      Object.defineProperty(s1, 'changedTouches', { configurable: true, value: [{ identifier: 1, clientX: 60, clientY: 220, target: workspaceTarget }] });
+      workspaceTarget.dispatchEvent(s1);
+
+      const s2 = new Event('touchstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(s2, 'touches', {
+        configurable: true,
+        value: [
+          { identifier: 1, clientX: 60, clientY: 220, target: workspaceTarget },
+          { identifier: 2, clientX: 260, clientY: 220, target: workspaceTarget },
+        ],
+      });
+      Object.defineProperty(s2, 'changedTouches', { configurable: true, value: [{ identifier: 2, clientX: 260, clientY: 220, target: workspaceTarget }] });
+      workspaceTarget.dispatchEvent(s2);
+
+      const partialMove = new Event('touchmove', { bubbles: true, cancelable: true });
+      Object.defineProperty(partialMove, 'touches', {
+        configurable: true,
+        value: [
+          { identifier: 1, clientX: 74, clientY: 220, target: workspaceTarget },
+          { identifier: 2, clientX: 246, clientY: 220, target: workspaceTarget },
+        ],
+      });
+      workspaceTarget.dispatchEvent(partialMove);
+    });
+    expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(true);
+    expect(Number(layoutEl.style.getPropertyValue('--pinch-task-progress'))).toBeGreaterThan(0);
+    expect(layoutEl.style.getPropertyValue('--pinch-origin-x')).toMatch(/%$/);
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+    await dispatchRelease(workspaceTarget);
+    expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(false);
+    expect(layoutEl.style.getPropertyValue('--pinch-task-progress')).toBe('');
+
     await dispatchPinchMove(workspaceTarget);
     const taskModeOverlay = await screen.findByTestId('global-task-mode-overlay');
     expect(taskModeOverlay).toBeTruthy();
+    expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(false);
+    expect(layoutEl.style.getPropertyValue('--pinch-task-progress')).toBe('');
+    expect(layoutEl.style.getPropertyValue('--task-mode-pinch-origin-x')).toMatch(/%$/);
     await dispatchRelease(workspaceTarget);
     expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
     await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
@@ -20809,6 +20851,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     await dispatchPinchMove(taskModeOverlay);
     await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
     expect(taskModeOverlay.isConnected).toBe(false);
+    expect(layoutEl.classList.contains('is-pinch-returning-task-mode')).toBe(true);
+    await waitFor(() => expect(layoutEl.classList.contains('is-pinch-returning-task-mode')).toBe(false));
     // Browser delivers touchend solely to the detached overlay target
     await dispatchRelease(taskModeOverlay);
     expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();

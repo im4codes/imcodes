@@ -487,6 +487,7 @@ import {
   isPinchTouchSupported,
   markPinchTaskModeHintUsed,
   readPinchTaskModeHintUsed,
+  type PinchGestureProgress,
   useTaskModePinchGesture,
 } from './task-mode-pinch-gesture.js';
 import {
@@ -15239,11 +15240,77 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
     )
     : hasBlockingComposerOverlay;
+  const layoutRef = useRef<HTMLDivElement | null>(null);
+  const prevShowTaskModeRef = useRef(showTaskMode);
+  const taskModeReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleTaskModePinchProgress = useCallback((state: PinchGestureProgress | null) => {
+    const el = layoutRef.current;
+    if (!el) return;
+    if (!state || (!state.active && !state.triggered)) {
+      el.classList.remove('is-pinching-task-mode');
+      el.style.removeProperty('--pinch-task-progress');
+      el.style.removeProperty('--pinch-origin-x');
+      el.style.removeProperty('--pinch-origin-y');
+      return;
+    }
+    const ox = `${state.centerXPercent.toFixed(2)}%`;
+    const oy = `${state.centerYPercent.toFixed(2)}%`;
+    el.style.setProperty('--pinch-origin-x', ox);
+    el.style.setProperty('--pinch-origin-y', oy);
+    el.style.setProperty('--task-mode-pinch-origin-x', ox);
+    el.style.setProperty('--task-mode-pinch-origin-y', oy);
+    if (state.triggered) {
+      el.classList.remove('is-pinching-task-mode');
+      el.style.removeProperty('--pinch-task-progress');
+      return;
+    }
+    el.classList.remove('is-pinch-returning-task-mode');
+    if (taskModeReturnTimerRef.current) {
+      clearTimeout(taskModeReturnTimerRef.current);
+      taskModeReturnTimerRef.current = null;
+    }
+    el.classList.add('is-pinching-task-mode');
+    el.style.setProperty('--pinch-task-progress', state.progress.toFixed(4));
+  }, []);
+
+  useEffect(() => {
+    const prev = prevShowTaskModeRef.current;
+    prevShowTaskModeRef.current = showTaskMode;
+    const el = layoutRef.current;
+    if (!el) return;
+    if (showTaskMode) {
+      el.classList.remove('is-pinch-returning-task-mode');
+      if (taskModeReturnTimerRef.current) {
+        clearTimeout(taskModeReturnTimerRef.current);
+        taskModeReturnTimerRef.current = null;
+      }
+      return;
+    }
+    if (prev && !showTaskMode) {
+      el.classList.remove('is-pinching-task-mode');
+      el.style.removeProperty('--pinch-task-progress');
+      el.classList.add('is-pinch-returning-task-mode');
+      if (taskModeReturnTimerRef.current) clearTimeout(taskModeReturnTimerRef.current);
+      taskModeReturnTimerRef.current = setTimeout(() => {
+        taskModeReturnTimerRef.current = null;
+        layoutRef.current?.classList.remove('is-pinch-returning-task-mode');
+      }, 220);
+    }
+  }, [showTaskMode]);
+
+  useEffect(() => () => {
+    if (taskModeReturnTimerRef.current) {
+      clearTimeout(taskModeReturnTimerRef.current);
+      taskModeReturnTimerRef.current = null;
+    }
+  }, []);
+
   useTaskModePinchGesture({
     enabled: Boolean(auth) && !hasBlockingTaskModePinchOverlay,
     showTaskMode,
     onToggleTaskMode: () => setShowTaskMode((prev) => !prev),
     onPinchUsed: markPinchHintUsed,
+    onPinchProgress: handleTaskModePinchProgress,
   });
 
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
@@ -15897,6 +15964,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     <NodeGroupsNavContext.Provider value={openControlledNodes}>
     <AskQuestionDismissContext.Provider value={askQuestionDismissal}>
     <div
+      ref={layoutRef}
       class={`layout${isMobile ? ' layout-mobile' : ''}${isMobile && isExpandedMobile ? ' layout-mobile-expanded' : ''}${mobileRemoteSurfaceActive ? ' layout-mobile-remote-surface-active' : ''}`}
       key={selectedServerId ?? ''}
     >

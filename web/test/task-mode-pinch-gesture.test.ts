@@ -6,6 +6,7 @@ import { useState } from 'preact/hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render } from '@testing-library/preact';
 import {
+  computePinchInProgress,
   evaluatePinchInTrigger,
   hasPinchBlockingOverlay,
   isPinchTaskModeEligibleTarget,
@@ -13,6 +14,7 @@ import {
   markPinchTaskModeHintUsed,
   PINCH_TASK_MODE_HINT_USED_KEY,
   readPinchTaskModeHintUsed,
+  type PinchGestureProgress,
   useTaskModePinchGesture,
 } from '../src/task-mode-pinch-gesture.js';
 
@@ -51,18 +53,21 @@ function PinchHarness({
   withOpenModal = false,
   onToggle,
   onPinchUsed,
+  onPinchProgress,
 }: {
   enabled?: boolean;
   showTaskMode?: boolean;
   withOpenModal?: boolean;
   onToggle: () => void;
   onPinchUsed?: () => void;
+  onPinchProgress?: (state: PinchGestureProgress | null) => void;
 }) {
   useTaskModePinchGesture({
     enabled,
     showTaskMode,
     onToggleTaskMode: onToggle,
     onPinchUsed,
+    onPinchProgress,
   });
 
   return h(
@@ -430,5 +435,142 @@ describe('task-mode pinch gesture helpers', () => {
       { clientX: 180, clientY: 180, target: workspace },
     ]);
     expect(onToggle).not.toHaveBeenCalled();
+  });
+
+  it('computes normalized [0, 1] pinch-in progress accurately across valid, deadzone, pinch-out, and invalid inputs', () => {
+    expect(computePinchInProgress(200, 200)).toBe(0);
+    expect(computePinchInProgress(200, 240)).toBe(0);
+    expect(computePinchInProgress(200, 197)).toBe(0);
+    expect(computePinchInProgress(200, 196)).toBe(0);
+    expect(computePinchInProgress(200, 172)).toBeCloseTo(0.5, 5);
+    expect(computePinchInProgress(200, 148)).toBe(1);
+    expect(computePinchInProgress(200, 90)).toBe(1);
+    expect(computePinchInProgress(100, 64)).toBe(1);
+    expect(computePinchInProgress(29, 10)).toBe(0);
+    expect(computePinchInProgress(200, -5)).toBe(0);
+    expect(computePinchInProgress(Number.NaN, 120)).toBe(0);
+    expect(computePinchInProgress(200, Number.POSITIVE_INFINITY)).toBe(0);
+  });
+
+  it('emits live onPinchProgress during inward pinch, falls back safely on zero viewport size, and clears on cancel/early-lift/overlay/disabled/unmount', () => {
+    const onToggle = vi.fn();
+    const onPinchProgress = vi.fn();
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 400 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    try {
+      const view = render(
+        h(PinchHarness, { enabled: true, showTaskMode: false, onToggle, onPinchProgress }),
+      );
+      const surface = view.getByTestId('workspace-surface');
+
+      // 1. Pinch-out emits zero progress events
+      dispatchTouch(surface, 'touchstart', [
+        { clientX: 140, clientY: 200, target: surface },
+        { clientX: 260, clientY: 200, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchmove', [
+        { clientX: 100, clientY: 200, target: surface },
+        { clientX: 300, clientY: 200, target: surface },
+      ]);
+      expect(onPinchProgress).not.toHaveBeenCalled();
+      dispatchTouch(surface, 'touchend', []);
+
+      // 2. Partial inward pinch emits normalized progress + viewport % origin, then clears to null on early lift
+      dispatchTouch(surface, 'touchstart', [
+        { identifier: 1, clientX: 100, clientY: 400, target: surface },
+        { identifier: 2, clientX: 300, clientY: 400, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchmove', [
+        { identifier: 1, clientX: 114, clientY: 400, target: surface },
+        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+      ]);
+      expect(onPinchProgress).toHaveBeenLastCalledWith({
+        active: true,
+        progress: 0.5,
+        centerXPercent: 50,
+        centerYPercent: 50,
+        triggered: false,
+      });
+      dispatchTouch(surface, 'touchend', [{ identifier: 1, clientX: 114, clientY: 400, target: surface }]);
+      expect(onPinchProgress).toHaveBeenLastCalledWith(null);
+      dispatchTouch(surface, 'touchend', []);
+
+      // 3. Three fingers (>2) clears active progress cleanly
+      dispatchTouch(surface, 'touchstart', [
+        { identifier: 1, clientX: 100, clientY: 400, target: surface },
+        { identifier: 2, clientX: 300, clientY: 400, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchmove', [
+        { identifier: 1, clientX: 114, clientY: 400, target: surface },
+        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchstart', [
+        { identifier: 1, clientX: 114, clientY: 400, target: surface },
+        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 3, clientX: 200, clientY: 450, target: surface },
+      ]);
+      expect(onPinchProgress).toHaveBeenLastCalledWith(null);
+      dispatchTouch(surface, 'touchend', []);
+
+      // 4. Blocking overlay appearing mid-pinch clears progress without toggling
+      dispatchTouch(surface, 'touchstart', [
+        { identifier: 1, clientX: 100, clientY: 400, target: surface },
+        { identifier: 2, clientX: 300, clientY: 400, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchmove', [
+        { identifier: 1, clientX: 114, clientY: 400, target: surface },
+        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+      ]);
+      view.rerender(h(PinchHarness, { enabled: true, withOpenModal: true, onToggle, onPinchProgress }));
+      dispatchTouch(surface, 'touchmove', [
+        { identifier: 1, clientX: 140, clientY: 400, target: surface },
+        { identifier: 2, clientX: 260, clientY: 400, target: surface },
+      ]);
+      expect(onPinchProgress).toHaveBeenLastCalledWith(null);
+      expect(onToggle).not.toHaveBeenCalled();
+      dispatchTouch(surface, 'touchend', []);
+
+      // 5. enabled=false mid-pinch clears progress cleanly
+      view.rerender(h(PinchHarness, { enabled: true, withOpenModal: false, onToggle, onPinchProgress }));
+      dispatchTouch(surface, 'touchstart', [
+        { identifier: 1, clientX: 100, clientY: 400, target: surface },
+        { identifier: 2, clientX: 300, clientY: 400, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchmove', [
+        { identifier: 1, clientX: 114, clientY: 400, target: surface },
+        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+      ]);
+      view.rerender(h(PinchHarness, { enabled: false, withOpenModal: false, onToggle, onPinchProgress }));
+      expect(onPinchProgress).toHaveBeenLastCalledWith(null);
+      dispatchTouch(surface, 'touchend', []);
+
+      // 6. Zero viewport fallback defaults to 50% without NaN/Infinity & unmount clears progress
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 0 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 0 });
+      view.rerender(h(PinchHarness, { enabled: true, withOpenModal: false, onToggle, onPinchProgress }));
+      dispatchTouch(surface, 'touchstart', [
+        { identifier: 1, clientX: 100, clientY: 400, target: surface },
+        { identifier: 2, clientX: 300, clientY: 400, target: surface },
+      ]);
+      dispatchTouch(surface, 'touchmove', [
+        { identifier: 1, clientX: 114, clientY: 400, target: surface },
+        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+      ]);
+      expect(onPinchProgress).toHaveBeenLastCalledWith({
+        active: true,
+        progress: 0.5,
+        centerXPercent: 50,
+        centerYPercent: 50,
+        triggered: false,
+      });
+      view.unmount();
+      expect(onPinchProgress).toHaveBeenLastCalledWith(null);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origW });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origH });
+    }
   });
 });

@@ -2690,4 +2690,31 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.server-icon-return-hint[^}]*\.server-return-hint[^}]*animation:\s*none/s);
     expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.mobile-server-btn\.mobile-server-btn-return-hint\s*\{[^}]*animation:\s*none/s);
   });
+
+  it('animates Task Mode pinch-in transitions on child surfaces without transforming .layout and disables motion under prefers-reduced-motion', () => {
+    const topLevelCss = `{\n${cssWithoutComments}\n}`;
+    const layoutRule = extractDirectStyleRule(topLevelCss, /\.layout\s*/) ?? '';
+    expect(layoutRule).not.toMatch(/transform:/);
+
+    const overlayRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\s*/) ?? '';
+    expect(overlayRule).toMatch(/position:\s*fixed/);
+    expect(overlayRule).toMatch(/animation:\s*global-task-mode-pinch-in/);
+    expect(overlayRule).toMatch(/transform-origin:\s*var\(--task-mode-pinch-origin-x,\s*50%\)\s+var\(--task-mode-pinch-origin-y,\s*50%\)/);
+
+    expect(cssWithoutComments).toMatch(/@keyframes\s+global-task-mode-pinch-in\s*\{/);
+    expect(cssWithoutComments).toMatch(/@keyframes\s+pinch-task-mode-return\s*\{/);
+
+    const pinchingMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s*>\s*\.main,\s*\.layout\.is-pinching-task-mode\s*>\s*\.sidebar,\s*\.layout\.is-pinching-task-mode\s*>\s*\.server-icon-bar\s*/) ?? '';
+    expect(pinchingMainRule).toMatch(/transition:\s*none/);
+    expect(pinchingMainRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.085\)\)/);
+
+    const returningMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinch-returning-task-mode\s*>\s*\.main\s*/) ?? '';
+    expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return/);
+
+    const pinchingOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay\s*/) ?? '';
+    expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.085\)\)/);
+
+    const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
+    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?animation:\s*none[\s\S]*?transform:\s*none/);
+  });
 });

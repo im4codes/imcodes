@@ -29575,6 +29575,54 @@ html.native-ios-mac .global-task-mode-entry-btn {
   }
 }
 
+@keyframes global-task-mode-pinch-in {
+  from {
+    opacity: 0;
+    transform: scale(1.08);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes pinch-task-mode-return {
+  from {
+    opacity: 0.84;
+    transform: scale(0.925);
+    border-radius: 14px;
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    border-radius: 0;
+  }
+}
+
+.layout > .main,
+.layout > .sidebar,
+.layout > .server-icon-bar {
+  transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, border-radius 200ms ease;
+}
+
+.layout.is-pinching-task-mode > .main,
+.layout.is-pinching-task-mode > .sidebar,
+.layout.is-pinching-task-mode > .server-icon-bar {
+  transition: none;
+  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.085));
+  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.18);
+  will-change: transform, opacity;
+}
+
+.layout.is-pinching-task-mode > .main {
+  border-radius: calc(var(--pinch-task-progress, 0) * 14px);
+}
+
+.layout.is-pinch-returning-task-mode > .main {
+  animation: pinch-task-mode-return 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
 .global-task-mode-overlay {
   position: fixed;
   inset: 0;
@@ -29591,6 +29639,37 @@ html.native-ios-mac .global-task-mode-entry-btn {
   background: #080d16;
   color: #e2e8f0;
   overflow: hidden;
+  transform-origin: var(--task-mode-pinch-origin-x, 50%) var(--task-mode-pinch-origin-y, 50%);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, border-radius 200ms ease;
+  animation: global-task-mode-pinch-in 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.layout.is-pinching-task-mode .global-task-mode-overlay {
+  transition: none;
+  transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
+  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.085));
+  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.22);
+  border-radius: calc(var(--pinch-task-progress, 0) * 14px);
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .global-task-mode-overlay,
+  .layout > .main,
+  .layout > .sidebar,
+  .layout > .server-icon-bar,
+  .layout.is-pinching-task-mode > .main,
+  .layout.is-pinching-task-mode > .sidebar,
+  .layout.is-pinching-task-mode > .server-icon-bar,
+  .layout.is-pinch-returning-task-mode > .main,
+  .layout.is-pinching-task-mode .global-task-mode-overlay {
+    animation: none;
+    transition: none;
+    transform: none;
+    border-radius: 0;
+    opacity: 1;
+    will-change: auto;
+  }
 }
 
 .global-task-mode-view {

@@ -7,6 +7,15 @@ export const PINCH_MIN_START_DISTANCE_PX = 30;
 export const PINCH_TRIGGER_MAX_RATIO = 0.74;
 export const PINCH_TRIGGER_MIN_DELTA_PX = 36;
 export const PINCH_MAX_CENTER_DRIFT_BASE_PX = 120;
+export const PINCH_PROGRESS_NOISE_DEADZONE_PX = 4;
+
+export interface PinchGestureProgress {
+  active: boolean;
+  progress: number;
+  centerXPercent: number;
+  centerYPercent: number;
+  triggered: boolean;
+}
 
 const EXCLUDED_PINCH_SELECTORS = [
   '[data-pinch-zoom-surface]',
@@ -117,6 +126,45 @@ export function evaluatePinchInTrigger(
   return true;
 }
 
+/**
+ * Compute normalized [0, 1] inward pinch progress between deadzone and trigger threshold.
+ */
+export function computePinchInProgress(
+  startDistance: number,
+  currentDistance: number,
+): number {
+  if (!Number.isFinite(startDistance) || !Number.isFinite(currentDistance)) return 0;
+  if (startDistance < PINCH_MIN_START_DISTANCE_PX || currentDistance < 0) return 0;
+  const inwardDelta = startDistance - currentDistance;
+  if (inwardDelta <= PINCH_PROGRESS_NOISE_DEADZONE_PX) return 0;
+  const triggerDistance = Math.max(
+    0,
+    Math.min(startDistance * PINCH_TRIGGER_MAX_RATIO, startDistance - PINCH_TRIGGER_MIN_DELTA_PX),
+  );
+  const triggerDelta = startDistance - triggerDistance;
+  if (triggerDelta <= PINCH_PROGRESS_NOISE_DEADZONE_PX) {
+    return inwardDelta >= triggerDelta ? 1 : 0;
+  }
+  const normalized = (inwardDelta - PINCH_PROGRESS_NOISE_DEADZONE_PX)
+    / (triggerDelta - PINCH_PROGRESS_NOISE_DEADZONE_PX);
+  return Math.min(1, Math.max(0, normalized));
+}
+
+function normalizePinchOriginPercent(centerX: number, centerY: number): {
+  centerXPercent: number;
+  centerYPercent: number;
+} {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 0;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 0;
+  const centerXPercent = Number.isFinite(vw) && vw > 0 && Number.isFinite(centerX)
+    ? Math.min(100, Math.max(0, (centerX / vw) * 100))
+    : 50;
+  const centerYPercent = Number.isFinite(vh) && vh > 0 && Number.isFinite(centerY)
+    ? Math.min(100, Math.max(0, (centerY / vh) * 100))
+    : 50;
+  return { centerXPercent, centerYPercent };
+}
+
 export function readPinchTaskModeHintUsed(): boolean {
   try {
     return typeof localStorage !== 'undefined' && localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY) === '1';
@@ -186,6 +234,7 @@ export interface UseTaskModePinchGestureOptions {
   showTaskMode: boolean;
   onToggleTaskMode: () => void;
   onPinchUsed?: () => void;
+  onPinchProgress?: (state: PinchGestureProgress | null) => void;
 }
 
 /**
@@ -200,16 +249,20 @@ export function useTaskModePinchGesture({
   showTaskMode,
   onToggleTaskMode,
   onPinchUsed,
+  onPinchProgress,
 }: UseTaskModePinchGestureOptions): void {
   const enabledRef = useRef(enabled);
   const showTaskModeRef = useRef(showTaskMode);
   const onToggleRef = useRef(onToggleTaskMode);
   const onPinchUsedRef = useRef(onPinchUsed);
+  const onPinchProgressRef = useRef(onPinchProgress);
+  const hasActiveProgressRef = useRef(false);
 
   enabledRef.current = enabled;
   showTaskModeRef.current = showTaskMode;
   onToggleRef.current = onToggleTaskMode;
   onPinchUsedRef.current = onPinchUsed;
+  onPinchProgressRef.current = onPinchProgress;
 
   const gestureRef = useRef<{
     active: boolean;
@@ -222,6 +275,10 @@ export function useTaskModePinchGesture({
   useEffect(() => {
     if (!enabled) {
       gestureRef.current = null;
+      if (hasActiveProgressRef.current) {
+        hasActiveProgressRef.current = false;
+        onPinchProgressRef.current?.(null);
+      }
     }
   }, [enabled]);
 
@@ -229,6 +286,17 @@ export function useTaskModePinchGesture({
     if (typeof document === 'undefined') return;
 
     const trackedTargets = new Set<EventTarget>();
+
+    const clearProgress = () => {
+      if (!hasActiveProgressRef.current) return;
+      hasActiveProgressRef.current = false;
+      onPinchProgressRef.current?.(null);
+    };
+
+    const emitProgress = (state: PinchGestureProgress) => {
+      hasActiveProgressRef.current = true;
+      onPinchProgressRef.current?.(state);
+    };
 
     const clearTrackedTargets = () => {
       for (const target of trackedTargets) {
@@ -251,10 +319,12 @@ export function useTaskModePinchGesture({
       if (e.touches.length === 0) {
         gestureRef.current = null;
         clearTrackedTargets();
+        clearProgress();
         return;
       }
       if (e.touches.length < 2 && gestureRef.current) {
         gestureRef.current.active = false;
+        clearProgress();
       }
     };
 
@@ -266,17 +336,20 @@ export function useTaskModePinchGesture({
       if (hadZeroPriorTouches) {
         gestureRef.current = null;
         clearTrackedTargets();
+        clearProgress();
       }
 
       if (!enabledRef.current || hasPinchBlockingOverlay(document)) {
         gestureRef.current = null;
         clearTrackedTargets();
+        clearProgress();
         return;
       }
       if (e.touches.length !== 2) {
         if (e.touches.length > 2) {
           gestureRef.current = null;
           clearTrackedTargets();
+          clearProgress();
         }
         return;
       }
@@ -294,12 +367,14 @@ export function useTaskModePinchGesture({
       ) {
         gestureRef.current = null;
         clearTrackedTargets();
+        clearProgress();
         return;
       }
       const { distance, centerX, centerY } = measureTwoTouchGeometry(first, second);
       if (distance < PINCH_MIN_START_DISTANCE_PX) {
         gestureRef.current = null;
         clearTrackedTargets();
+        clearProgress();
         return;
       }
       trackTargetReleases(e);
@@ -318,6 +393,7 @@ export function useTaskModePinchGesture({
       if (hasPinchBlockingOverlay(document)) {
         gestureRef.current = null;
         clearTrackedTargets();
+        clearProgress();
         return;
       }
       if (e.touches.length !== 2) return;
@@ -326,6 +402,7 @@ export function useTaskModePinchGesture({
       const second = e.touches[1];
       const { distance, centerX, centerY } = measureTwoTouchGeometry(first, second);
       const centerDriftPx = Math.hypot(centerX - gesture.startCenterX, centerY - gesture.startCenterY);
+      const { centerXPercent, centerYPercent } = normalizePinchOriginPercent(centerX, centerY);
 
       if (distance < gesture.startDistance * 0.9 && e.cancelable) {
         e.preventDefault();
@@ -337,8 +414,28 @@ export function useTaskModePinchGesture({
         if (e.cancelable) {
           e.preventDefault();
         }
+        emitProgress({
+          active: false,
+          progress: 1,
+          centerXPercent,
+          centerYPercent,
+          triggered: true,
+        });
         onToggleRef.current();
         onPinchUsedRef.current?.();
+        return;
+      }
+      const progress = computePinchInProgress(gesture.startDistance, distance);
+      if (progress > 0) {
+        emitProgress({
+          active: true,
+          progress,
+          centerXPercent,
+          centerYPercent,
+          triggered: false,
+        });
+      } else {
+        clearProgress();
       }
     };
 
@@ -348,7 +445,9 @@ export function useTaskModePinchGesture({
     document.addEventListener('touchcancel', handleTouchEnd, { passive: true });
 
     return () => {
+      gestureRef.current = null;
       clearTrackedTargets();
+      clearProgress();
       document.removeEventListener('touchstart', handleTouchStart);
       document.removeEventListener('touchmove', handleTouchMove);
       document.removeEventListener('touchend', handleTouchEnd);
