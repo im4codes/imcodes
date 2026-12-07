@@ -748,15 +748,21 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       }));
 
       if (process.platform === 'win32') {
+        // Build step produces an unsigned --smoke artifact on Windows CI without a
+        // release .manifest.json, so Windows safe-self-upgrade now attempts the real
+        // /api/enroll/v2/node-artifact fetch and fails closed on HTTP 503.
         const blocked = await waitFor(
           () => msgs.find((m) => m.type === 'daemon.upgrade_blocked'),
           10_000,
-          'windows daemon.upgrade_blocked unsupported_platform',
+          'windows daemon.upgrade_blocked artifact_http_503',
         );
-        expect(blocked.reason).toBe('unsupported_platform');
+        expect(blocked.reason).toBe('artifact_http_503');
         expect(artifactRouteHitCount).toBe(0);
         expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(false);
-        expect(existsSync(join(stateDir, 'last-upgrade-result.json'))).toBe(false);
+        const resultRec = JSON.parse(await readFile(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
+        expect(resultRec.ok).toBe(false);
+        expect(resultRec.rolledBack).toBe(false);
+        expect(resultRec.reason).toBe('artifact_http_503');
         firstWs!.close(4003, 'win_smoke_done');
         await firstExit;
       } else {
