@@ -1777,25 +1777,25 @@ pub async fn spawn_windows_named_pipe_worker(
 
     let pipe_path = windows_pipe_path(pipe_suffix);
     let nonce = generate_nonce_b64url();
-    let server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&pipe_path)
-        .map_err(|e| format!("named_pipe_create:{e}"))?;
+    let prepared = super::windows_session::prepare_active_user_launch()?;
+
+    let server = match prepared.as_ref() {
+        Some(active_user) => active_user.create_secured_named_pipe(&pipe_path)?,
+        None => ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_path)
+            .map_err(|e| format!("named_pipe_create:{e}"))?,
+    };
 
     let (exit_tx, exit_rx) = watch::channel(false);
-    let mut non_session0_child: Option<tokio::process::Child> = None;
-    let mut console_proc_kill_handle: Option<super::windows_session::ConsoleWorkerProcess> = None;
-    let child_pid = match super::windows_session::spawn_worker_in_console_session(
-        worker_exe,
-        &pipe_path,
-        &nonce,
-    )
-    .await?
-    {
-        Some(proc_handle) => {
+    let mut active_user_kill_handle = None;
+    let child_pid = match prepared {
+        Some(active_user) => {
+            let proc_handle = active_user.spawn_worker(worker_exe, &pipe_path, &nonce)?;
             let pid = proc_handle.pid();
             let wait_handle = proc_handle.clone();
-            console_proc_kill_handle = Some(proc_handle);
+            active_user_kill_handle = Some(proc_handle);
             let exit_tx_wait = exit_tx.clone();
             tokio::task::spawn_blocking(move || {
                 wait_handle.wait_exit();
@@ -1810,27 +1810,24 @@ pub async fn spawn_windows_named_pipe_worker(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(0x0800_0000);
-            let child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
+            let mut child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
             let pid = child.id();
-            non_session0_child = Some(child);
+            let exit_tx_wait = exit_tx.clone();
+            tokio::spawn(async move {
+                if child.wait().await.is_ok() {
+                    let _ = exit_tx_wait.send(true);
+                }
+            });
             pid
         }
     };
-    if let Some(mut child) = non_session0_child.take() {
-        let exit_tx_wait = exit_tx.clone();
-        tokio::spawn(async move {
-            if child.wait().await.is_ok() {
-                let _ = exit_tx_wait.send(true);
-            }
-        });
-    }
 
     if let Err(err) = tokio::time::timeout(connect_timeout, server.connect())
         .await
         .map_err(|_| "named_pipe_connect_timeout".to_string())
         .and_then(|res| res.map_err(|e| format!("named_pipe_connect:{e}")))
     {
-        if let Some(proc_handle) = console_proc_kill_handle.take() {
+        if let Some(proc_handle) = active_user_kill_handle.take() {
             proc_handle.terminate();
         }
         return Err(err);
@@ -1864,7 +1861,7 @@ pub async fn spawn_windows_named_pipe_worker(
     {
         Ok(pid) => pid,
         Err(err) => {
-            if let Some(proc_handle) = console_proc_kill_handle.take() {
+            if let Some(proc_handle) = active_user_kill_handle.take() {
                 proc_handle.terminate();
             }
             return Err(err);
@@ -3183,5 +3180,117 @@ sock.sendall((json.dumps(reply) + "\n").encode())
 
         drop(handle);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ordinary_user_ipc_enforces_principal_isolation_and_nonce_auth() {
+        let expected_user_sid = "S-1-5-21-1000000000-2000000000-3000000000-1001";
+        let other_user_sid = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+
+        // 1. Broad/invalid SIDs fail closed before any IPC listener/worker starts.
+        assert!(super::super::windows_session::build_pipe_security_sddl("S-1-5-11").is_err());
+        assert!(super::super::windows_session::build_pipe_security_sddl("S-1-1-0").is_err());
+        let sddl = super::super::windows_session::build_pipe_security_sddl(expected_user_sid)
+            .expect("concrete active user SID builds least-privilege SDDL");
+        assert!(!sddl.contains("S-1-5-11"));
+
+        // Helper exercising the same principal-isolation gate + RawWorkerJsonl nonce pump.
+        async fn connect_fixture(
+            expected_sid: &str,
+            caller_sid: &str,
+            hello_line: &str,
+            expected_nonce: &str,
+        ) -> Result<Option<u32>, String> {
+            if !super::super::windows_session::is_authorized_pipe_principal(expected_sid, caller_sid)
+            {
+                return Err("pipe_access_denied_for_principal".to_string());
+            }
+            let (server, mut client) = tokio::io::duplex(4096);
+            let (reader, writer) = tokio::io::split(server);
+            let (_out_tx, out_rx) = mpsc::unbounded_channel();
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let closed = Arc::new(StdMutex::new(false));
+            let (closed_tx, _closed_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(pump_framed_stream(
+                reader,
+                writer,
+                IpcMode::RawWorkerJsonl {
+                    expected_nonce: expected_nonce.to_string(),
+                },
+                REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
+                Duration::from_secs(2),
+                out_rx,
+                ev_tx,
+                closed,
+                closed_tx,
+                ready_tx,
+            ));
+
+            client.write_all(hello_line.as_bytes()).await.unwrap();
+            client.write_all(b"\n").await.unwrap();
+            let pid = ready_rx
+                .await
+                .map_err(|_| "handshake_dropped".to_string())??;
+            if pid.is_some() {
+                assert!(ev_rx.try_recv().is_err());
+            }
+            Ok(pid)
+        }
+
+        let nonce = "expected_secret_nonce_123456";
+        let valid_hello = serde_json::json!({
+            "type": super::REMOTE_DESKTOP_WORKER_HELLO_TYPE,
+            "ipcVersion": super::REMOTE_DESKTOP_WORKER_IPC_VERSION,
+            "pid": 4242,
+            "nonce": nonce,
+        })
+        .to_string();
+
+        // Expected active user with valid nonce succeeds.
+        assert_eq!(
+            connect_fixture(expected_user_sid, expected_user_sid, &valid_hello, nonce)
+                .await
+                .expect("expected ordinary user with valid nonce should connect"),
+            Some(4242)
+        );
+
+        // Unrelated local user SID is denied even if knowing nonce.
+        assert_eq!(
+            connect_fixture(expected_user_sid, other_user_sid, &valid_hello, nonce)
+                .await
+                .unwrap_err(),
+            "pipe_access_denied_for_principal"
+        );
+
+        // Expected user with wrong nonce fails handshake authentication.
+        let wrong_hello = serde_json::json!({
+            "type": super::REMOTE_DESKTOP_WORKER_HELLO_TYPE,
+            "ipcVersion": super::REMOTE_DESKTOP_WORKER_IPC_VERSION,
+            "pid": 4242,
+            "nonce": "wrong_nonce",
+        })
+        .to_string();
+        assert_eq!(
+            connect_fixture(expected_user_sid, expected_user_sid, &wrong_hello, nonce)
+                .await
+                .unwrap_err(),
+            "hello_nonce_mismatch"
+        );
+
+        // Expected user sending unauthenticated spoof frame before hello fails closed.
+        let spoof = serde_json::json!({
+            "type": super::REMOTE_DESKTOP_MSG_ANSWER,
+            "sessionId": "s1",
+            "sdp": "v=0",
+        });
+        assert!(connect_fixture(
+            expected_user_sid,
+            expected_user_sid,
+            &spoof.to_string(),
+            nonce
+        )
+        .await
+        .is_err());
     }
 }
