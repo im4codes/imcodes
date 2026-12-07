@@ -2442,6 +2442,9 @@ export class WsBridge {
   private controlledNodeArtifactUnavailableReason: string | null = null;
   private controlledNodeArtifactTargetVersion: string | null = null;
   private controlledNodeBridgedToEdge = false;
+  private controlledAbiPromotionSeq = 0;
+  private controlledAbiPromotionCommitSeq = 0;
+  private controlledAbiPromotionPromise: Promise<void> | null = null;
   /** The authenticated controlled node's public ID (from `servers.node_id`), sent back in its heartbeat acks. */
   private daemonControlledNodeId: ControlledNodeId | null = null;
   private daemonOwnerUserId: string | null = null;
@@ -6605,6 +6608,15 @@ export class WsBridge {
           }
         };
 
+        if (this.controlledAbiPromotionPromise) {
+          await this.controlledAbiPromotionPromise;
+          if (!isCurrentAuthConnection()) {
+            finishLocalAuth();
+            return;
+          }
+        }
+        const authStartPromotionSeq = this.controlledAbiPromotionSeq;
+        const authStartPromotionCommitSeq = this.controlledAbiPromotionCommitSeq;
         const tokenHash = sha256Hex(msg.token);
         const lookupStartedAt = Date.now();
         let server: {
@@ -6702,6 +6714,42 @@ export class WsBridge {
         }
         let resolvedControlledAbiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN;
         if (resolvedRole === NODE_ROLE.CONTROLLED) {
+          if (
+            this.controlledAbiPromotionPromise
+            || this.controlledAbiPromotionSeq !== authStartPromotionSeq
+            || this.controlledAbiPromotionCommitSeq !== authStartPromotionCommitSeq
+          ) {
+            if (this.controlledAbiPromotionPromise) {
+              await this.controlledAbiPromotionPromise;
+              if (!isCurrentAuthConnection()) {
+                finishLocalAuth();
+                return;
+              }
+            }
+            const freshRow = await db.queryOne<{
+              node_role?: string | null;
+              abi_profile?: unknown;
+              revoked_at?: unknown;
+            }>(
+              'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+              [this.serverId],
+            ).catch(() => null);
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+            if (!freshRow || freshRow.revoked_at != null) {
+              ws.close(4003, 'revoked');
+              finishLocalAuth();
+              return;
+            }
+            if (freshRow.node_role !== NODE_ROLE.CONTROLLED) {
+              ws.close(4002, 'abi_profile_mismatch');
+              finishLocalAuth();
+              return;
+            }
+            server.abi_profile = freshRow.abi_profile;
+          }
           const rawStoredProfile = server.abi_profile;
           const storedProfile = rawStoredProfile === null || rawStoredProfile === undefined
             ? CONTROLLED_NODE_ABI_MODERN
@@ -6732,64 +6780,89 @@ export class WsBridge {
               finishLocalAuth();
               return;
             }
-            let promotionResult: { changes: number };
+            this.controlledAbiPromotionSeq += 1;
+            let resolvePromotion!: () => void;
+            const promotionLock = new Promise<void>((res) => { resolvePromotion = res; });
+            this.controlledAbiPromotionPromise = promotionLock;
             try {
-              promotionResult = await db.execute(
-                `UPDATE servers
-                    SET abi_profile = $2
-                  WHERE id = $1
-                    AND node_role = $3
-                    AND (abi_profile IS NULL OR abi_profile IN ($4, $5))
-                    AND revoked_at IS NULL`,
-                [
-                  this.serverId,
-                  CONTROLLED_NODE_ABI_EDGE,
-                  NODE_ROLE.CONTROLLED,
-                  CONTROLLED_NODE_ABI_MODERN,
-                  CONTROLLED_NODE_ABI_GLIBC217,
-                ],
-              );
-            } catch (err) {
-              if (!isCurrentAuthConnection()) {
+              let promotionResult: { changes: number };
+              try {
+                promotionResult = await db.execute(
+                  `UPDATE servers
+                      SET abi_profile = $2
+                    WHERE id = $1
+                      AND node_role = $3
+                      AND (abi_profile IS NULL OR abi_profile IN ($4, $5))
+                      AND revoked_at IS NULL`,
+                  [
+                    this.serverId,
+                    CONTROLLED_NODE_ABI_EDGE,
+                    NODE_ROLE.CONTROLLED,
+                    CONTROLLED_NODE_ABI_MODERN,
+                    CONTROLLED_NODE_ABI_GLIBC217,
+                  ],
+                );
+              } catch (err) {
+                if (!isCurrentAuthConnection()) {
+                  finishLocalAuth();
+                  return;
+                }
+                logger.warn({ err, serverId: this.serverId }, 'Controlled daemon auth aborted: failed to persist edge abi_profile promotion');
+                ws.close(1011, 'auth_error');
                 finishLocalAuth();
                 return;
               }
-              logger.warn({ err, serverId: this.serverId }, 'Controlled daemon auth aborted: failed to persist edge abi_profile promotion');
-              ws.close(1011, 'auth_error');
-              finishLocalAuth();
-              return;
-            }
-            if (!isCurrentAuthConnection()) {
-              finishLocalAuth();
-              return;
-            }
-            if (promotionResult.changes !== 1) {
-              const freshRow = await db.queryOne<{
-                node_role?: string | null;
-                abi_profile?: unknown;
-                revoked_at?: unknown;
-              }>(
-                'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
-                [this.serverId],
-              ).catch(() => null);
+              let promotionCommitted = promotionResult.changes === 1;
+              if (!promotionCommitted) {
+                const freshRow = await db.queryOne<{
+                  node_role?: string | null;
+                  abi_profile?: unknown;
+                  revoked_at?: unknown;
+                }>(
+                  'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+                  [this.serverId],
+                ).catch(() => null);
+                if (
+                  freshRow
+                  && freshRow.revoked_at == null
+                  && freshRow.node_role === NODE_ROLE.CONTROLLED
+                  && normalizeControlledNodeAbiProfile(freshRow.abi_profile) === CONTROLLED_NODE_ABI_EDGE
+                ) {
+                  promotionCommitted = true;
+                }
+              }
+              if (promotionCommitted) {
+                this.controlledAbiPromotionCommitSeq += 1;
+              }
               if (!isCurrentAuthConnection()) {
+                if (
+                  promotionCommitted
+                  && this.daemonWs
+                  && this.daemonWs !== ws
+                  && this.authenticated
+                  && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+                  && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE
+                ) {
+                  logger.warn({ serverId: this.serverId }, 'Closing incompatible legacy controlled connection after overlapping edge promotion');
+                  try { this.daemonWs.close(4002, 'abi_profile_mismatch'); } catch { /* already closing */ }
+                }
                 finishLocalAuth();
                 return;
               }
-              if (
-                !freshRow
-                || freshRow.revoked_at != null
-                || freshRow.node_role !== NODE_ROLE.CONTROLLED
-                || normalizeControlledNodeAbiProfile(freshRow.abi_profile) !== CONTROLLED_NODE_ABI_EDGE
-              ) {
+              if (!promotionCommitted) {
                 logger.warn({ serverId: this.serverId }, 'Controlled daemon auth aborted: edge abi_profile promotion rejected by authoritative row');
                 ws.close(4002, 'abi_profile_mismatch');
                 finishLocalAuth();
                 return;
               }
+              server.abi_profile = CONTROLLED_NODE_ABI_EDGE;
+              resolvedControlledAbiProfile = CONTROLLED_NODE_ABI_EDGE;
+            } finally {
+              if (this.controlledAbiPromotionPromise === promotionLock) {
+                this.controlledAbiPromotionPromise = null;
+              }
+              resolvePromotion();
             }
-            server.abi_profile = CONTROLLED_NODE_ABI_EDGE;
-            resolvedControlledAbiProfile = CONTROLLED_NODE_ABI_EDGE;
           } else {
             resolvedControlledAbiProfile = storedProfile;
           }
@@ -7078,15 +7151,51 @@ export class WsBridge {
             return;
           }
         }
-        this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
-        this.flushPendingDaemonUpgrade(ws);
-
-        // Controlled nodes are passive workers and may converge automatically
-        // at this authenticated, live-socket boundary. Full daemons retain the
-        // operator-confirmed/manual policy and never enter this path.
-        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
-          this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
+        if (
+          this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE
+          && (
+            this.controlledAbiPromotionPromise
+            || this.controlledAbiPromotionSeq !== authStartPromotionSeq
+            || this.controlledAbiPromotionCommitSeq !== authStartPromotionCommitSeq
+          )
+        ) {
+          if (this.controlledAbiPromotionPromise) {
+            await this.controlledAbiPromotionPromise;
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+          }
+          const reconciledRow = await db.queryOne<{
+            node_role?: string | null;
+            abi_profile?: unknown;
+            revoked_at?: unknown;
+          }>(
+            'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+            [this.serverId],
+          ).catch(() => null);
+          if (!isCurrentAuthConnection()) {
+            finishLocalAuth();
+            return;
+          }
+          const reconciledAbi = normalizeControlledNodeAbiProfile(reconciledRow?.abi_profile);
+          if (
+            !reconciledRow
+            || reconciledRow.revoked_at != null
+            || reconciledRow.node_role !== NODE_ROLE.CONTROLLED
+            || reconciledAbi === CONTROLLED_NODE_ABI_EDGE
+          ) {
+            logger.warn({ serverId: this.serverId }, 'Controlled daemon auth rejected after overlapping ABI promotion');
+            ws.close(4002, 'abi_profile_mismatch');
+            finishLocalAuth();
+            return;
+          }
         }
+        this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion, {
+          migrationPending: this.isLegacyControlledBridgeMigrationPending(),
+        });
+        this.flushPendingDaemonUpgrade(ws);
 
         // Replay queued messages, skipping terminal.subscribe/unsubscribe — refs replay below is authoritative
         const queuedBatch = this.queue;
@@ -14422,6 +14531,10 @@ export class WsBridge {
 
   private handleDaemonUpgradeBlocked(msg: Record<string, unknown>, ws: WebSocket): boolean {
     const serverVersion = process.env.APP_VERSION;
+    const expectedTargetVersion = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      ? (this.controlledNodeArtifactTargetVersion ?? serverVersion)
+      : serverVersion;
+    const migrationPending = this.isLegacyControlledBridgeMigrationPending();
     const failureId = typeof msg.failureId === 'string' && msg.failureId.length > 0 && msg.failureId.length <= 128
       ? msg.failureId
       : null;
@@ -14430,7 +14543,12 @@ export class WsBridge {
       ? msg.upgradeId
       : null;
     const blockedReason = typeof msg.reason === 'string' ? msg.reason : 'unknown';
-    if (!serverVersion || serverVersion === '0.0.0' || !this.daemonVersion || this.daemonVersion === serverVersion) {
+    if (
+      !expectedTargetVersion
+      || expectedTargetVersion === '0.0.0'
+      || !this.daemonVersion
+      || (this.daemonVersion === expectedTargetVersion && !migrationPending)
+    ) {
       if (failureId || (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !isRetryableDaemonUpgradeBlockReason(blockedReason))) {
         this.sendDaemonUpgradeBlockedAck(
           ws,
@@ -14443,7 +14561,7 @@ export class WsBridge {
     if (
       msg.reason === DAEMON_UPGRADE_BLOCK_REASON.INSTALL_FAILED
       && failedTargetVersion
-      && failedTargetVersion !== serverVersion
+      && failedTargetVersion !== expectedTargetVersion
     ) {
       this.sendDaemonUpgradeBlockedAck(
         ws,
@@ -14454,7 +14572,7 @@ export class WsBridge {
     }
 
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-      const targetVersion = failedTargetVersion ?? serverVersion;
+      const targetVersion = failedTargetVersion ?? expectedTargetVersion;
       if (!isRetryableDaemonUpgradeBlockReason(blockedReason)) {
         // `install_failed` AND every other node-reported reason (download,
         // checksum, disk space, ...): the node gave up on this attempt. Leaving
@@ -14473,7 +14591,7 @@ export class WsBridge {
         );
       }
     } else {
-      const handled = this.handleFullDaemonUpgradeBlocked(blockedReason, failedTargetVersion ?? serverVersion, msg);
+      const handled = this.handleFullDaemonUpgradeBlocked(blockedReason, failedTargetVersion ?? expectedTargetVersion, msg);
       if (handled === 'absorbed') {
         // An automatic attempt the daemon held back for its own reasons is
         // server-managed (retry/backoff) and shown on the status card; it is
@@ -14619,6 +14737,12 @@ export class WsBridge {
    * safely act through its own busy gates and answers with a block receipt
    * that handleDaemonUpgradeBlocked turns into a bounded retry.
    */
+  private isLegacyControlledBridgeMigrationPending(): boolean {
+    return this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeBridgedToEdge
+      && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE;
+  }
+
   private maybeAutoUpgradeDaemon(now = Date.now()): RequestDaemonUpgradeResult | null {
     if (!this.authenticated) return null;
     this.releaseManualUpgradeSentToEarlierConnection();
@@ -14659,15 +14783,15 @@ export class WsBridge {
     // A full daemon is only moved automatically along its own release channel;
     // a controlled node converges to the verified artifact target version,
     // including equal-version TS -> Rust edge migration when bridged.
-    const isLegacyControlledBridgeEligible = this.daemonNodeRole === NODE_ROLE.CONTROLLED
-      && this.controlledNodeBridgedToEdge
-      && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE;
+    const isLegacyControlledBridgeEligible = this.isLegacyControlledBridgeMigrationPending();
     const upgradeApplies = this.daemonNodeRole === NODE_ROLE.FULL
       ? isDaemonAutoUpgradeAvailable(this.daemonVersion, targetVersion)
       : isControlledNodeUpgradeOrBridgeAvailable(this.daemonVersion, targetVersion, isLegacyControlledBridgeEligible);
     if (!upgradeApplies) {
       this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.CURRENT, null, null);
-      this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
+      this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion, {
+        migrationPending: isLegacyControlledBridgeEligible,
+      });
       this.resetAutoUpgradeAttempts(null);
       return null;
     }

@@ -967,49 +967,247 @@ describe('WsBridge', () => {
           expect(bridge.isDaemonConnected()).toBe(false);
         });
 
-        it('does not let a superseded edge auth overwrite a replacement connection after promotion awaits', async () => {
-          const bridge = WsBridge.get(serverId);
-          const staleWs = new MockWs();
-          const freshWs = new MockWs();
-          let resolvePromotion!: (value: { changes: number }) => void;
-          const staleDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
-          staleDb.execute = async () => new Promise<{ changes: number }>((resolve) => {
-            resolvePromotion = resolve;
-          });
-          bridge.handleDaemonConnection(staleWs as never, staleDb, {} as never);
-          staleWs.emit('message', JSON.stringify({
-            type: 'auth',
-            serverId,
-            token: 'my-token',
-            capabilities: [],
-            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
-          }));
-          await flushAsync();
+        it('keeps durable abi_profile and admitted socket consistent across overlapping edge promotion and replacement auths', async () => {
+          const createSharedStatefulDb = (initialAbi: string, overrideExecute?: (sql: string, params: unknown[], defaultExec: () => Promise<{ changes: number }>) => Promise<{ changes: number }>) => {
+            let persistedAbi = initialAbi;
+            const db = {
+              queryOne: async <T>(sql: string, params: unknown[] = []) =>
+                makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', persistedAbi).queryOne<T>(sql, params),
+              query: async <T>(sql: string, params: unknown[] = []) =>
+                makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', persistedAbi).query<T>(sql, params),
+              execute: async (sql: string, params: unknown[] = []) => {
+                const runDefault = async () => {
+                  if (sql.includes('abi_profile = $2') && typeof params[1] === 'string') {
+                    persistedAbi = params[1];
+                  }
+                  return makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', persistedAbi).execute(sql, params);
+                };
+                if (overrideExecute && sql.includes('abi_profile = $2')) {
+                  return overrideExecute(sql, params, runDefault);
+                }
+                return runDefault();
+              },
+              getPersistedAbi: () => persistedAbi,
+            };
+            return db;
+          };
 
-          const freshDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_GLIBC217);
-          bridge.handleDaemonConnection(freshWs as never, freshDb, {} as never);
-          freshWs.emit('message', JSON.stringify({
-            type: 'auth',
-            serverId,
-            token: 'my-token',
-            capabilities: [],
-            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_GLIBC217,
-          }));
-          await flushAsync();
-          expect(bridge.isDaemonConnected()).toBe(true);
+          // Case 1: overlapping edge promotion commits -> superseded modern replacement cannot stay admitted
+          {
+            const caseServerId = `${serverId}-commit`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            const ws3 = new MockWs();
+            let releasePromotion!: () => void;
+            let promotionRunner!: () => Promise<{ changes: number }>;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, (_sql, _params, runDefault) => {
+              promotionRunner = runDefault;
+              return new Promise<{ changes: number }>((resolve) => {
+                releasePromotion = () => {
+                  void promotionRunner().then(resolve);
+                };
+              });
+            });
 
-          resolvePromotion({ changes: 1 });
-          await flushAsync();
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
 
-          freshWs.emit('message', JSON.stringify({ type: 'heartbeat' }));
-          await flushAsync();
-          const acks = freshWs.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
-          expect(acks[acks.length - 1]).toMatchObject({
-            type: 'heartbeat_ack',
-            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_GLIBC217,
-            nodeId: '9909368908',
-            serverId,
-          });
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+            }));
+            await flushAsync();
+
+            releasePromotion();
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_EDGE);
+            expect(ws2.closed).toBe(true);
+            expect(ws2.closeCode).toBe(4002);
+            expect(ws2.closeReason).toBe('abi_profile_mismatch');
+            expect(bridge.isDaemonConnected()).toBe(false);
+
+            bridge.handleDaemonConnection(ws3 as never, sharedDb as never, {} as never);
+            ws3.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+            expect(bridge.isDaemonConnected()).toBe(true);
+            ws3.emit('message', JSON.stringify({ type: 'heartbeat' }));
+            await flushAsync();
+            const acks = ws3.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+            expect(acks[acks.length - 1]).toMatchObject({
+              type: 'heartbeat_ack',
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+              nodeId: '9909368908',
+              serverId: caseServerId,
+            });
+            WsBridge.getAll().delete(caseServerId);
+          }
+
+          // Case 2: overlapping edge promotion returns 0 rows -> modern replacement stays admitted and DB stays legacy
+          {
+            const caseServerId = `${serverId}-zero-rows`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            let releasePromotion!: () => void;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, () =>
+              new Promise<{ changes: number }>((resolve) => {
+                releasePromotion = () => resolve({ changes: 0 });
+              }),
+            );
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+            }));
+            await flushAsync();
+
+            releasePromotion();
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_MODERN);
+            expect(ws2.closed).toBe(false);
+            expect(bridge.isDaemonConnected()).toBe(true);
+            ws2.emit('message', JSON.stringify({ type: 'heartbeat' }));
+            await flushAsync();
+            const acks = ws2.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+            expect(acks[acks.length - 1]).toMatchObject({
+              type: 'heartbeat_ack',
+              nodeId: '9909368908',
+              serverId: caseServerId,
+            });
+            expect(acks[acks.length - 1][CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBeUndefined();
+            WsBridge.getAll().delete(caseServerId);
+          }
+
+          // Case 3: overlapping edge promotion rejects -> modern replacement still stays admitted and DB stays legacy
+          {
+            const caseServerId = `${serverId}-reject`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            let rejectPromotion!: (err: Error) => void;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, () =>
+              new Promise<{ changes: number }>((_resolve, reject) => {
+                rejectPromotion = reject;
+              }),
+            );
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+            }));
+            await flushAsync();
+
+            rejectPromotion(new Error('transient promotion write failure'));
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_MODERN);
+            expect(ws2.closed).toBe(false);
+            expect(bridge.isDaemonConnected()).toBe(true);
+            WsBridge.getAll().delete(caseServerId);
+          }
+
+          // Case 4: overlapping edge + edge stays admitted as edge
+          {
+            const caseServerId = `${serverId}-edge-edge`;
+            const bridge = WsBridge.get(caseServerId);
+            const ws1 = new MockWs();
+            const ws2 = new MockWs();
+            let releasePromotion!: () => void;
+            let promotionRunner!: () => Promise<{ changes: number }>;
+            const sharedDb = createSharedStatefulDb(CONTROLLED_NODE_ABI_MODERN, (_sql, _params, runDefault) => {
+              promotionRunner = runDefault;
+              return new Promise<{ changes: number }>((resolve) => {
+                releasePromotion = () => {
+                  void promotionRunner().then(resolve);
+                };
+              });
+            });
+
+            bridge.handleDaemonConnection(ws1 as never, sharedDb as never, {} as never);
+            ws1.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            bridge.handleDaemonConnection(ws2 as never, sharedDb as never, {} as never);
+            ws2.emit('message', JSON.stringify({
+              type: 'auth',
+              serverId: caseServerId,
+              token: 'my-token',
+              capabilities: [],
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+            }));
+            await flushAsync();
+
+            releasePromotion();
+            await flushAsync();
+
+            expect(sharedDb.getPersistedAbi()).toBe(CONTROLLED_NODE_ABI_EDGE);
+            expect(ws2.closed).toBe(false);
+            expect(bridge.isDaemonConnected()).toBe(true);
+            ws2.emit('message', JSON.stringify({ type: 'heartbeat' }));
+            await flushAsync();
+            const acks = ws2.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+            expect(acks[acks.length - 1]).toMatchObject({
+              type: 'heartbeat_ack',
+              [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+              nodeId: '9909368908',
+              serverId: caseServerId,
+            });
+            WsBridge.getAll().delete(caseServerId);
+          }
         });
       });
     });

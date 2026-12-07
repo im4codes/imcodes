@@ -420,7 +420,11 @@ export class DaemonUpgradeCoordinator {
     );
   }
 
-  clearIfTargetVersionMatches(targetVersion: string | null | undefined): void {
+  clearIfTargetVersionMatches(
+    targetVersion: string | null | undefined,
+    options?: { migrationPending?: boolean },
+  ): void {
+    if (options?.migrationPending) return;
     let normalized: string | null = null;
     try {
       normalized = targetVersion ? normalizeDaemonUpgradeTargetVersion(targetVersion) : null;

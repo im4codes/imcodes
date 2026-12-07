@@ -912,4 +912,196 @@ describe('controlled-node upgrade artifact availability', () => {
     expect(edgeBridge.getControlledNodeUpgradeStatus()).toEqual({ status: CONTROLLED_NODE_UPGRADE_STATUS.CURRENT });
     WsBridge.getAll().delete(edgeServerId);
   });
+
+  it('preserves pending manual requests and failed/backoff lifecycle across same-version TS->Rust reconnects until edge promotes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const dir = makeTempDir();
+    const edgeVersion = '2026.12.2-edge.1';
+    const edgeSpecs = [
+      { fileName: 'imcodes-edge-linux', os: 'linux', arch: 'x64' },
+      { fileName: 'imcodes-edge-linux-arm64', os: 'linux', arch: 'arm64' },
+      { fileName: 'imcodes-edge-macos', os: 'mac', arch: 'universal' },
+      { fileName: 'imcodes-edge.exe', os: 'win', arch: 'x64', signer: 'a'.repeat(64) },
+    ] as const;
+
+    for (const spec of edgeSpecs) {
+      const bytes = Buffer.from(`edge-${spec.fileName}-${edgeVersion}`);
+      writeFileSync(join(dir, spec.fileName), bytes);
+      writeFileSync(join(dir, `${spec.fileName}.manifest.json`), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: spec.os,
+          arch: spec.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          fileName: spec.fileName,
+          size: bytes.length,
+          sha256: sha256(bytes),
+          ...('signer' in spec ? { authenticodeSignerSha256: spec.signer } : {}),
+        },
+        build: { version: edgeVersion },
+      }));
+    }
+    writeWindowsRemoteDesktopWorker(dir, edgeVersion);
+    writeLinuxRemoteDesktopWorker(dir, edgeVersion);
+
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = edgeVersion;
+    markDaemonUpgradeTargetVersionPublishedForTest(edgeVersion);
+
+    const token = 'same-version-lifecycle-token';
+    const tokenHash = sha256Hex(token);
+    const serverId = `same-ver-bridge-${randomBytes(4).toString('hex')}`;
+    let persistedAbi = CONTROLLED_NODE_ABI_MODERN;
+    const sharedDb = {
+      queryOne: async () => ({
+        token_hash: tokenHash,
+        owner_status: 'active',
+        user_id: 'owner-1',
+        node_role: 'controlled',
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_LINUX,
+        arch: 'x64',
+        abi_profile: persistedAbi,
+      }),
+      query: async () => [],
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('abi_profile = $2') && typeof params[1] === 'string') {
+          persistedAbi = params[1];
+        }
+        return { changes: 1 };
+      },
+      exec: async () => {},
+    } as unknown as Database;
+
+    const bridge = WsBridge.get(serverId);
+
+    // 1. Prime role/availability via initial legacy connection, then disconnect before stagger fires.
+    const ws0 = new MockWs();
+    bridge.handleDaemonConnection(ws0 as never, sharedDb, {} as never);
+    ws0.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    ws0.emit('close');
+
+    // 2. Queue a manual upgrade while offline; reconnecting same-version as modern must NOT clear it
+    //    and must flush the manual command immediately upon auth.
+    const manualReq = bridge.requestDaemonUpgrade({
+      targetVersion: edgeVersion,
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+    });
+    expect(manualReq.ok).toBe(true);
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'pending_offline',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+      upgradeId: manualReq.upgradeId,
+    });
+
+    const ws1 = new MockWs();
+    bridge.handleDaemonConnection(ws1 as never, sharedDb, {} as never);
+    ws1.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'pending_offline',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+      upgradeId: manualReq.upgradeId,
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const manualUpgrades = ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(manualUpgrades).toHaveLength(1);
+    expect(manualUpgrades[0]).toMatchObject({
+      type: 'daemon.upgrade',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+      upgradeId: manualReq.upgradeId,
+    });
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'sent',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+      targetVersion: edgeVersion,
+    });
+
+    // 3. Install failure on equal-version TS->Rust migration must record terminal_blocked & FAILED backoff
+    //    and remain intact across another same-version modern reconnect.
+    ws1.emit('message', JSON.stringify({
+      type: 'daemon.upgrade_blocked',
+      reason: 'install_failed',
+      targetVersion: edgeVersion,
+    }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'terminal_blocked',
+      targetVersion: edgeVersion,
+    });
+    expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+      status: CONTROLLED_NODE_UPGRADE_STATUS.FAILED,
+      targetVersion: edgeVersion,
+      reason: 'install_failed',
+    });
+
+    ws1.emit('close');
+    const ws2 = new MockWs();
+    bridge.handleDaemonConnection(ws2 as never, sharedDb, {} as never);
+    ws2.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
+      status: 'terminal_blocked',
+      targetVersion: edgeVersion,
+    });
+    expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+      status: CONTROLLED_NODE_UPGRADE_STATUS.FAILED,
+      targetVersion: edgeVersion,
+      reason: 'terminal_install_failure',
+    });
+    expect(ws2.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+
+    // 4. Authoritative reconnect as `edge` on the same bridge promotes persisted abi_profile and settles lifecycle.
+    ws2.emit('close');
+    const ws3 = new MockWs();
+    bridge.handleDaemonConnection(ws3 as never, sharedDb, {} as never);
+    ws3.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token,
+      daemonVersion: edgeVersion,
+      capabilities: [],
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    }));
+    await waitForPostAuthUpgradeArmed(bridge);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(persistedAbi).toBe(CONTROLLED_NODE_ABI_EDGE);
+    expect(bridge.daemonUpgradeStatus().upgrade).toBeNull();
+    expect(bridge.getControlledNodeUpgradeStatus()).toEqual({
+      status: CONTROLLED_NODE_UPGRADE_STATUS.CURRENT,
+    });
+    expect(ws3.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+
+    ws3.emit('close');
+    WsBridge.getAll().delete(serverId);
+  });
 });
