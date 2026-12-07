@@ -1273,6 +1273,7 @@ describe('pro-extension thin Capacitor bridge', () => {
     // Once reverted and settled, calling ja again deduplicates cleanly.
     await syncNativeProPreferredLocale('ja');
     expect(setLocaleMock).toHaveBeenCalledTimes(3);
+  });
 
   it('formats user_prompt across locales and merges linked activeTasks progress within 120 chars', async () => {
     const { buildLiveActivityProjection } = await import('../../shared/live-activity.js');

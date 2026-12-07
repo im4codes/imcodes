@@ -3355,6 +3355,7 @@ describe('Live Activity remote push & registration', () => {
       transport,
     });
     expect(sentLocales).toEqual(['zh-CN', 'ja']);
+  });
 
   it('tracks startedAt, active tool.call summary, >5m recentText fallback, and strictly excludes incognito/automation/streaming details', async () => {
     setLiveActivityDebounceMsForTesting(15);
