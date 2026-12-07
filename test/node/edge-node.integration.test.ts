@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
-import { copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { chmod, copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -749,4 +749,234 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       httpServer.close();
     }
   });
+
+  it('preserves single systemd MainPID across upgrade, rollback, and legacy-probe isolation on Linux', async () => {
+    if (process.platform !== 'linux') return;
+    const xdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    if (!xdgRuntimeDir) return;
+    const hasSystemdUser = await new Promise<boolean>((resolve) => {
+      const check = spawn('systemctl', ['--user', 'show-environment'], { stdio: 'ignore' });
+      check.once('exit', (code) => resolve(code === 0));
+      check.once('error', () => resolve(false));
+    });
+    if (!hasSystemdUser) return;
+
+    const unitName = `imcodes-edge-test-${Date.now()}-${process.pid}.service`;
+    const unitDir = join(xdgRuntimeDir, 'systemd', 'user');
+    const unitPath = join(unitDir, unitName);
+    const sysDir = join(workDir, 'systemd-e2e');
+    const stateDir = join(sysDir, 'state');
+    const exeDir = join(sysDir, 'bin');
+    const exeCopy = join(exeDir, targetSpec.fileName);
+    const credPath = join(stateDir, 'credential.json');
+    await mkdir(unitDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(exeDir, { recursive: true });
+    await copyFile(binaryPath, exeCopy);
+    await chmod(exeCopy, 0o755);
+
+    // Prepare bad v2 artifact that prints wrong --version to test systemd exec rollback!
+    const badExe = join(sysDir, 'bad-edge');
+    await writeFile(badExe, '#!/bin/sh\necho 0.0.0-bad\n');
+    await chmod(badExe, 0o755);
+
+    const goodBytes = await readFile(binaryPath);
+    const badBytes = await readFile(badExe);
+    const serverId = `srv-sys-${Date.now()}`;
+    const token = 'sys-token';
+    let serveBadArtifact = false;
+
+    const msgs: Array<{ wsIndex: number; msg: Record<string, unknown> }> = [];
+    const sockets: Array<{ ws: import('ws').WebSocket; idx: number }> = [];
+    let wsIdx = 0;
+
+    const httpServer = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/enroll/v2/node-artifact') {
+        const bytes = serveBadArtifact ? badBytes : goodBytes;
+        const sha = createHash('sha256').update(bytes).digest('hex');
+        const ver = serveBadArtifact ? '9.9.9' : pkgVersion;
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'x-imcodes-node-artifact-abi-profile': 'edge',
+          'x-imcodes-node-artifact-sha256': sha,
+          'x-imcodes-node-artifact-filename': targetSpec.fileName,
+          'x-imcodes-node-artifact-version': ver,
+          'x-imcodes-node-artifact-size-bytes': String(bytes.length),
+        });
+        res.end(bytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    const wss = new WebSocketServer({ server: httpServer });
+    wss.on('connection', (ws) => {
+      const idx = ++wsIdx;
+      sockets.push({ ws, idx });
+      ws.on('message', (d) => {
+        const m = JSON.parse(d.toString('utf8')) as Record<string, unknown>;
+        msgs.push({ wsIndex: idx, msg: m });
+        if (m.type === 'auth') {
+          ws.send(JSON.stringify({
+            type: 'heartbeat_ack',
+            serverId,
+            abiProfile: 'edge',
+            nodeId: '3234567890',
+          }));
+        } else if (m.type === 'daemon.upgrade_blocked' && serveBadArtifact) {
+          ws.send(JSON.stringify({
+            type: 'daemon.upgrade_blocked_ack',
+            disposition: 'accepted',
+          }));
+        }
+      });
+    });
+
+    await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+    const port = (httpServer.address() as { port: number }).port;
+    await writeFile(credPath, JSON.stringify({
+      version: 2,
+      serverId,
+      serverUrl: `http://127.0.0.1:${port}`,
+      token,
+      installId: 'inst-sys-1',
+      abiProfile: 'edge',
+      nodeRole: 'controlled',
+    }));
+
+    // Write legacy-style unit (NO KillMode=process initially -> KillMode=control-group default)
+    const legacyUnitContent = [
+      '[Unit]',
+      'Description=IM.codes Edge Controlled Node',
+      '',
+      '[Service]',
+      'Type=simple',
+      `ExecStart=${exeCopy} --headless --credential ${credPath} --state-dir ${stateDir}`,
+      'Restart=always',
+      'RestartSec=1',
+      'WatchdogSec=30',
+      'NotifyAccess=all',
+      '',
+    ].join('\n');
+    await writeFile(unitPath, legacyUnitContent);
+
+    const sysctl = (args: string[]) =>
+      execFileSync('systemctl', ['--user', ...args], { encoding: 'utf8' }).trim();
+
+    try {
+      sysctl(['daemon-reload']);
+      sysctl(['start', unitName]);
+
+      // Wait for first WS auth (note: probe child isn't running yet)
+      await waitFor(() => msgs.some((e) => e.wsIndex === 1 && e.msg.type === 'auth'), 10_000, 'systemd initial auth');
+      const mainPid1 = Number(sysctl(['show', '-p', 'MainPID', '--value', unitName]));
+      expect(mainPid1).toBeGreaterThan(1);
+
+      // True MainPID patches legacy unit to KillMode=process!
+      await waitFor(
+        async () => (await readFile(unitPath, 'utf8')).includes('KillMode=process'),
+        10_000,
+        'MainPID patches KillMode=process on unit',
+      );
+
+      // 1) Successful systemd upgrade -> probe (ws 2) then exec (ws 3) keeps EXACT SAME MainPID, zero duplicate instances!
+      sockets[0]!.ws.send(JSON.stringify({ type: 'daemon.upgrade', targetVersion: pkgVersion }));
+      await waitFor(
+        () => {
+          try {
+            const rec = JSON.parse(readFileSync(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
+            return rec.ok === true && sockets.length >= 3 && msgs.some((e) => e.wsIndex === sockets.length && e.msg.type === 'auth');
+          } catch {
+            return false;
+          }
+        },
+        20_000,
+        'post-exec systemd WS reconnect and ok=true',
+      );
+      await waitFor(
+        () => sockets.filter((s) => s.ws.readyState === s.ws.OPEN).length === 1,
+        10_000,
+        'single live WS socket after probe teardown',
+      );
+      const mainPidAfterUpgrade = Number(sysctl(['show', '-p', 'MainPID', '--value', unitName]));
+      expect(mainPidAfterUpgrade).toBe(mainPid1);
+
+      // 2) Failing upgrade inside systemd -> version_probe_failed rolls back to exeCopy, exec keeps MainPID,
+      // replays daemon.upgrade_blocked and clears on daemon.upgrade_blocked_ack!
+      serveBadArtifact = true;
+      const openSock = sockets.find((s) => s.ws.readyState === s.ws.OPEN)!;
+      const preRollbackWsCount = sockets.length;
+      openSock.ws.send(JSON.stringify({ type: 'daemon.upgrade', targetVersion: '9.9.9' }));
+      await waitFor(
+        () => msgs.some((e) => e.wsIndex > preRollbackWsCount && e.msg.type === 'daemon.upgrade_blocked' && e.msg.reason === 'version_probe_failed'),
+        20_000,
+        'systemd rollback replayed daemon.upgrade_blocked',
+      );
+      await waitFor(
+        () => JSON.parse(readFileSync(join(stateDir, 'last-upgrade-result.json'), 'utf8')).acknowledged === true,
+        10_000,
+        'systemd rollback result acknowledged=true',
+      );
+      const finalRec = JSON.parse(await readFile(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
+      expect(finalRec.ok).toBe(false);
+      expect(finalRec.rolledBack).toBe(true);
+      expect(finalRec.acknowledged).toBe(true);
+      expect(Number(sysctl(['show', '-p', 'MainPID', '--value', unitName]))).toBe(mainPid1);
+
+      // 3) Legacy->new non-MainPID child (without IMCODES_EDGE_UPGRADE_PROBE) spawned under a control-group unit
+      // must NOT rewrite KillMode=process while the old MainPID owns the unit!
+      const legacyUnitName = `imcodes-edge-legacy-probe-${Date.now()}-${process.pid}.service`;
+      const legacyUnitPath = join(unitDir, legacyUnitName);
+      const legacyStateDir = join(sysDir, 'legacy-probe-state');
+      const legacyCredPath = join(legacyStateDir, 'credential.json');
+      await mkdir(legacyStateDir, { recursive: true });
+      await writeFile(legacyCredPath, JSON.stringify({
+        version: 2,
+        serverId,
+        serverUrl: `http://127.0.0.1:${port}`,
+        token,
+        installId: 'inst-sys-legacy',
+        abiProfile: 'edge',
+        nodeRole: 'controlled',
+      }));
+      await writeFile(legacyUnitPath, [
+        '[Unit]',
+        'Description=IM.codes Edge Controlled Node',
+        '',
+        '[Service]',
+        'Type=simple',
+        `ExecStart=/bin/sh -c '"${exeCopy}" --headless --credential "${legacyCredPath}" --state-dir "${legacyStateDir}" & wait'`,
+        'Restart=no',
+        'NotifyAccess=all',
+        '',
+      ].join('\n'));
+      try {
+        sysctl(['daemon-reload']);
+        const preChildWsCount = sockets.length;
+        sysctl(['start', legacyUnitName]);
+        await waitFor(
+          () => msgs.some((e) => e.wsIndex > preChildWsCount && e.msg.type === 'auth'),
+          10_000,
+          'legacy non-MainPID child auth',
+        );
+        expect(await readFile(legacyUnitPath, 'utf8')).not.toContain('KillMode=process');
+      } finally {
+        try { execFileSync('systemctl', ['--user', 'stop', legacyUnitName], { stdio: 'ignore' }); } catch {}
+        try { await rm(legacyUnitPath, { force: true }); } catch {}
+        try { execFileSync('systemctl', ['--user', 'reset-failed', legacyUnitName], { stdio: 'ignore' }); } catch {}
+        try { execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' }); } catch {}
+      }
+    } finally {
+      try { execFileSync('systemctl', ['--user', 'stop', unitName], { stdio: 'ignore' }); } catch {}
+      try { await rm(unitPath, { force: true }); } catch {}
+      try { execFileSync('systemctl', ['--user', 'reset-failed', unitName], { stdio: 'ignore' }); } catch {}
+      try { execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' }); } catch {}
+      for (const client of wss.clients) {
+        client.close(4003, 'test_cleanup');
+      }
+      wss.close();
+      httpServer.close();
+    }
+  }, 60_000);
 });

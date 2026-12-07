@@ -214,7 +214,7 @@ pub async fn handle_inbound_text_frame(
             .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
             .await;
     } else if msg_type == "daemon.upgrade_blocked_ack" {
-        upgrader.mark_upgrade_blocked_acknowledged();
+        upgrader.mark_upgrade_blocked_acknowledged(&parsed);
     } else {
         let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
     }
@@ -1075,6 +1075,7 @@ mod tests {
             ok: false,
             rolled_back: true,
             acknowledged: false,
+            failure_id: Some("fid_ws_1".into()),
             reason: Some("version_probe_failed".into()),
             updated_at: 1_700_000_000_000,
         };

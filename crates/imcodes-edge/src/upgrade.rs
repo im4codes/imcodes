@@ -9,6 +9,7 @@ use crate::enrollment::{
 use crate::extension::RemoteDesktopBridge;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,6 +19,7 @@ use tokio::time::Duration;
 use uuid::Uuid;
 
 pub const DEFAULT_HEALTH_VERIFY_TIMEOUT_MS: u64 = 20_000;
+pub const DEFAULT_VERSION_PROBE_TIMEOUT_MS: u64 = 5_000;
 pub const EXTERNAL_REDIRECT_HEADER: &str = "x-imcodes-external-artifact-redirect";
 pub const EXTERNAL_REDIRECT_OPT_IN: &str = "1";
 pub const MAX_EXTERNAL_REDIRECTS: usize = 5;
@@ -60,6 +62,8 @@ pub struct UpgradeResultRecord {
     pub rolled_back: bool,
     #[serde(default)]
     pub acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub updated_at: u64,
@@ -331,6 +335,117 @@ fn read_health_lease_if_fresh(lease_path: &Path, expected_pid: u32, min_updated_
         && updated_at.map_or(false, |ts| ts >= min_updated_at)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffFailure {
+    pub reason: String,
+    pub rolled_back: bool,
+    pub failure_id: String,
+}
+
+fn is_valid_upgrade_blocked_ack_disposition(disposition: Option<&str>) -> bool {
+    matches!(disposition, Some("accepted" | "obsolete" | "superseded"))
+}
+
+fn backup_existing_executable(target_exe: &Path, backup_path: &Path) -> Result<(), String> {
+    if backup_path.exists() {
+        let _ = fs::remove_file(backup_path);
+    }
+    if target_exe.exists() {
+        fs::rename(target_exe, backup_path).map_err(|e| format!("backup_current:{e}"))?;
+    }
+    Ok(())
+}
+
+fn restore_backup_binary(backup_path: &Path, target_exe: &Path) -> bool {
+    let _ = fs::remove_file(target_exe);
+    if !backup_path.exists() {
+        return false;
+    }
+    if fs::rename(backup_path, target_exe).is_ok() {
+        return target_exe.exists();
+    }
+    if let Ok(bytes) = fs::read(backup_path) {
+        if atomic_write_bytes(target_exe, &bytes, true).is_ok() {
+            let _ = fs::remove_file(backup_path);
+            return target_exe.exists();
+        }
+    }
+    false
+}
+
+fn probe_binary_version(
+    target_exe: &Path,
+    expected_version: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(target_exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "version_probe_failed".to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err("version_probe_failed".to_string());
+                }
+                let mut buf = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut buf);
+                }
+                let ver = buf.trim();
+                if ver == expected_version || expected_version == "latest" {
+                    return Ok(());
+                }
+                return Err("version_probe_failed".to_string());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("version_probe_timeout".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("version_probe_failed".to_string());
+            }
+        }
+    }
+}
+
+fn persist_handoff_failure(
+    upgrade_result_path: &Path,
+    expected_version: &str,
+    rolled_back: bool,
+    reason: &str,
+) -> HandoffFailure {
+    let failure_id = Uuid::new_v4().to_string();
+    let _ = atomic_write_json(
+        upgrade_result_path,
+        &UpgradeResultRecord {
+            version: expected_version.to_string(),
+            ok: false,
+            rolled_back,
+            acknowledged: false,
+            failure_id: Some(failure_id.clone()),
+            reason: Some(reason.to_string()),
+            updated_at: now_epoch_ms(),
+        },
+    );
+    HandoffFailure {
+        reason: reason.to_string(),
+        rolled_back,
+        failure_id,
+    }
+}
+
 /// Atomically replaces `target_exe` with `staged_bin`, keeps `<target_exe>.upgrade-old`,
 /// spawns replacement (`spawn_args`), verifies BOTH `--version` AND live `health-lease.json`
 /// publication from the new PID within `health_timeout_ms`, and rolls back cleanly on any failure.
@@ -344,135 +459,21 @@ pub fn replace_relaunch_and_verify_health(
     health_timeout_ms: u64,
     relaunch_backup_on_rollback: bool,
 ) -> Result<(), String> {
-    let backup_path = PathBuf::from(format!(
-        "{}{}",
-        target_exe.display(),
-        CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
-    ));
-    if backup_path.exists() {
-        let _ = fs::remove_file(&backup_path);
-    }
-    if target_exe.exists() {
-        fs::rename(target_exe, &backup_path).map_err(|e| format!("backup_current:{e}"))?;
-    }
-
-    let rollback = |reason: &str| {
-        let _ = fs::remove_file(target_exe);
-        if backup_path.exists() {
-            let _ = fs::rename(&backup_path, target_exe);
-        }
-        if relaunch_backup_on_rollback && target_exe.exists() {
-            let _ = std::process::Command::new(target_exe)
-                .args(spawn_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        let _ = atomic_write_json(
-            upgrade_result_path,
-            &UpgradeResultRecord {
-                version: expected_version.to_string(),
-                ok: false,
-                rolled_back: true,
-                acknowledged: false,
-                reason: Some(reason.to_string()),
-                updated_at: now_epoch_ms(),
-            },
-        );
-    };
-
-    if let Err(e) = fs::rename(staged_bin, target_exe) {
-        let copy_res = fs::read(staged_bin)
-            .map_err(|err| format!("read_staged:{err}"))
-            .and_then(|bytes| atomic_write_bytes(target_exe, &bytes, true));
-        if copy_res.is_err() {
-            rollback(&format!("replace_failed:{e}"));
-            return Err(format!("replace_failed:{e}"));
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(target_exe, fs::Permissions::from_mode(0o755));
-    }
-
-    let probe = std::process::Command::new(target_exe)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let probe_ok = match probe {
-        Ok(out) if out.status.success() => {
-            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            ver == expected_version || expected_version == "latest"
-        }
-        _ => false,
-    };
-    if !probe_ok {
-        rollback("version_probe_failed");
-        return Err("version_probe_failed".to_string());
-    }
-
-    let pre_handoff_ms = now_epoch_ms();
-    let mut child = match std::process::Command::new(target_exe)
-        .args(spawn_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            rollback(&format!("spawn_replacement:{e}"));
-            return Err(format!("spawn_replacement:{e}"));
-        }
-    };
-    let new_pid = child.id();
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(health_timeout_ms);
-    let mut healthy = false;
-    let mut fail_reason = "health_lease_timeout";
-
-    while std::time::Instant::now() < deadline {
-        if read_health_lease_if_fresh(health_lease_path, new_pid, pre_handoff_ms) {
-            healthy = true;
-            break;
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                fail_reason = "replacement_exited_before_healthy";
-                break;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                fail_reason = "replacement_wait_error";
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    if !healthy {
-        let _ = child.kill();
-        let _ = child.wait();
-        rollback(fail_reason);
-        return Err(fail_reason.to_string());
-    }
-
-    let _ = atomic_write_json(
+    replace_relaunch_and_verify_health_with_mode(
+        target_exe,
+        staged_bin,
+        expected_version,
+        health_lease_path,
         upgrade_result_path,
-        &UpgradeResultRecord {
-            version: expected_version.to_string(),
-            ok: true,
-            rolled_back: false,
-            acknowledged: false,
-            reason: None,
-            updated_at: now_epoch_ms(),
-        },
-    );
-    Ok(())
+        spawn_args,
+        health_timeout_ms,
+        relaunch_backup_on_rollback,
+        false,
+        None,
+        None,
+        &exec_linux_systemd_handoff,
+    )
+    .map_err(|f| f.reason)
 }
 
 #[cfg(target_os = "linux")]
@@ -480,6 +481,7 @@ fn exec_linux_systemd_handoff(target_exe: &Path, spawn_args: &[&str]) -> String 
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(target_exe)
         .args(spawn_args)
+        .env_remove(crate::service::ENV_UPGRADE_PROBE)
         .stdin(Stdio::null())
         .exec();
     format!("systemd_exec_handoff:{err}")
@@ -489,6 +491,17 @@ fn exec_linux_systemd_handoff(target_exe: &Path, spawn_args: &[&str]) -> String 
 #[allow(dead_code)]
 fn exec_linux_systemd_handoff(_target_exe: &Path, _spawn_args: &[&str]) -> String {
     "systemd_exec_unsupported".to_string()
+}
+
+fn restore_manifest_snapshot(manifest_path: &Path, previous_bytes: Option<&[u8]>) {
+    match previous_bytes {
+        Some(bytes) => {
+            let _ = atomic_write_bytes(manifest_path, bytes, false);
+        }
+        None => {
+            let _ = fs::remove_file(manifest_path);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,64 +517,59 @@ fn replace_relaunch_and_verify_health_with_mode(
     systemd_exec_handoff: bool,
     staging_dir_to_clean: Option<&Path>,
     manifest_to_write: Option<(&Path, &ArtifactManifest)>,
-) -> Result<(), String> {
-    if !systemd_exec_handoff {
-        let res = replace_relaunch_and_verify_health(
-            target_exe,
-            staged_bin,
-            expected_version,
-            health_lease_path,
-            upgrade_result_path,
-            spawn_args,
-            health_timeout_ms,
-            relaunch_backup_on_rollback,
-        );
-        if res.is_ok() {
-            if let Some((manifest_path, manifest)) = manifest_to_write {
-                let _ = atomic_write_json(manifest_path, manifest);
-            }
-        }
-        return res;
-    }
-
+    exec_fn: &dyn Fn(&Path, &[&str]) -> String,
+) -> Result<(), HandoffFailure> {
     #[cfg(target_os = "linux")]
-    crate::service::ensure_linux_systemd_kill_mode_process();
+    if systemd_exec_handoff {
+        crate::service::ensure_linux_systemd_kill_mode_process();
+    }
 
     let backup_path = PathBuf::from(format!(
         "{}{}",
         target_exe.display(),
         CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
     ));
-    if backup_path.exists() {
-        let _ = fs::remove_file(&backup_path);
-    }
-    if target_exe.exists() {
-        fs::rename(target_exe, &backup_path).map_err(|e| format!("backup_current:{e}"))?;
+    if let Err(err) = backup_existing_executable(target_exe, &backup_path) {
+        if let Some(dir) = staging_dir_to_clean {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(persist_handoff_failure(
+            upgrade_result_path,
+            expected_version,
+            false,
+            &err,
+        ));
     }
 
-    let rollback_and_exec = |reason: &str| -> String {
-        let _ = fs::remove_file(target_exe);
-        if backup_path.exists() {
-            let _ = fs::rename(&backup_path, target_exe);
-        }
-        let _ = atomic_write_json(
+    let rollback = |reason: &str| -> HandoffFailure {
+        let actual_rolled_back = restore_backup_binary(&backup_path, target_exe);
+        let recorded_reason = if actual_rolled_back {
+            reason.to_string()
+        } else {
+            format!("{reason}:rollback_restore_failed")
+        };
+        let failure = persist_handoff_failure(
             upgrade_result_path,
-            &UpgradeResultRecord {
-                version: expected_version.to_string(),
-                ok: false,
-                rolled_back: true,
-                acknowledged: false,
-                reason: Some(reason.to_string()),
-                updated_at: now_epoch_ms(),
-            },
+            expected_version,
+            actual_rolled_back,
+            &recorded_reason,
         );
         if let Some(dir) = staging_dir_to_clean {
             let _ = fs::remove_dir_all(dir);
         }
-        if target_exe.exists() {
-            let _ = exec_linux_systemd_handoff(target_exe, spawn_args);
+        if actual_rolled_back && target_exe.exists() {
+            if systemd_exec_handoff {
+                let _ = exec_fn(target_exe, spawn_args);
+            } else if relaunch_backup_on_rollback {
+                let _ = std::process::Command::new(target_exe)
+                    .args(spawn_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
         }
-        reason.to_string()
+        failure
     };
 
     if let Err(e) = fs::rename(staged_bin, target_exe) {
@@ -569,7 +577,7 @@ fn replace_relaunch_and_verify_health_with_mode(
             .map_err(|err| format!("read_staged:{err}"))
             .and_then(|bytes| atomic_write_bytes(target_exe, &bytes, true));
         if copy_res.is_err() {
-            return Err(rollback_and_exec(&format!("replace_failed:{e}")));
+            return Err(rollback(&format!("replace_failed:{e}")));
         }
     }
 
@@ -579,35 +587,29 @@ fn replace_relaunch_and_verify_health_with_mode(
         let _ = fs::set_permissions(target_exe, fs::Permissions::from_mode(0o755));
     }
 
-    let probe = std::process::Command::new(target_exe)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let probe_ok = match probe {
-        Ok(out) if out.status.success() => {
-            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            ver == expected_version || expected_version == "latest"
-        }
-        _ => false,
-    };
-    if !probe_ok {
-        return Err(rollback_and_exec("version_probe_failed"));
+    if let Err(probe_err) = probe_binary_version(
+        target_exe,
+        expected_version,
+        DEFAULT_VERSION_PROBE_TIMEOUT_MS,
+    ) {
+        return Err(rollback(&probe_err));
     }
 
     let pre_handoff_ms = now_epoch_ms();
-    let mut child = match std::process::Command::new(target_exe)
-        .args(spawn_args)
-        .env_remove("NOTIFY_SOCKET")
-        .env_remove("WATCHDOG_USEC")
+    let mut cmd = std::process::Command::new(target_exe);
+    cmd.args(spawn_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    if systemd_exec_handoff {
+        cmd.env(crate::service::ENV_UPGRADE_PROBE, "1")
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("WATCHDOG_USEC");
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return Err(rollback_and_exec(&format!("spawn_replacement:{e}")));
+            return Err(rollback(&format!("spawn_replacement:{e}")));
         }
     };
     let new_pid = child.id();
@@ -635,11 +637,24 @@ fn replace_relaunch_and_verify_health_with_mode(
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    if systemd_exec_handoff {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     if !healthy {
-        return Err(rollback_and_exec(fail_reason));
+        if !systemd_exec_handoff {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(rollback(fail_reason));
+    }
+
+    let previous_manifest = manifest_to_write
+        .as_ref()
+        .and_then(|(path, _)| fs::read(path).ok());
+    if let Some((manifest_path, manifest)) = manifest_to_write {
+        let _ = atomic_write_json(manifest_path, manifest);
     }
 
     let _ = atomic_write_json(
@@ -649,17 +664,24 @@ fn replace_relaunch_and_verify_health_with_mode(
             ok: true,
             rolled_back: false,
             acknowledged: false,
+            failure_id: None,
             reason: None,
             updated_at: now_epoch_ms(),
         },
     );
-    if let Some((manifest_path, manifest)) = manifest_to_write {
-        let _ = atomic_write_json(manifest_path, manifest);
+
+    if systemd_exec_handoff {
+        if let Some(dir) = staging_dir_to_clean {
+            let _ = fs::remove_dir_all(dir);
+        }
+        let exec_err = exec_fn(target_exe, spawn_args);
+        if let Some((manifest_path, _)) = manifest_to_write {
+            restore_manifest_snapshot(manifest_path, previous_manifest.as_deref());
+        }
+        return Err(rollback(&exec_err));
     }
-    if let Some(dir) = staging_dir_to_clean {
-        let _ = fs::remove_dir_all(dir);
-    }
-    Err(exec_linux_systemd_handoff(target_exe, spawn_args))
+
+    Ok(())
 }
 
 enum ExecuteUpgradeError {
@@ -668,6 +690,7 @@ enum ExecuteUpgradeError {
         target_version: String,
         reason: String,
         rolled_back: bool,
+        persisted_failure_id: Option<String>,
     },
 }
 
@@ -1006,6 +1029,8 @@ pub struct UpgradeCoordinator {
     in_flight_tx: Arc<watch::Sender<bool>>,
     in_flight_rx: watch::Receiver<bool>,
     deferred_target: Arc<Mutex<Option<String>>>,
+    result_lock: Arc<std::sync::Mutex<()>>,
+    ack_fifo: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
@@ -1034,6 +1059,8 @@ impl UpgradeCoordinator {
             in_flight_tx: Arc::new(in_flight_tx),
             in_flight_rx,
             deferred_target: Arc::new(Mutex::new(None)),
+            result_lock: Arc::new(std::sync::Mutex::new(())),
+            ack_fifo: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         }
     }
 
@@ -1098,6 +1125,11 @@ impl UpgradeCoordinator {
         if !*auth_rx.borrow() {
             return;
         }
+        let _guard = self.result_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut fifo = self.ack_fifo.lock().unwrap_or_else(|e| e.into_inner());
+            fifo.clear();
+        }
         let path = self.cfg.upgrade_result_path();
         let Ok(raw) = fs::read_to_string(&path) else {
             return;
@@ -1116,18 +1148,42 @@ impl UpgradeCoordinator {
             let _ = atomic_write_json(&path, &record);
             return;
         }
+        let failure_id = match record.failure_id.clone() {
+            Some(id) if !id.is_empty() => id,
+            _ => {
+                let id = Uuid::new_v4().to_string();
+                record.failure_id = Some(id.clone());
+                let _ = atomic_write_json(&path, &record);
+                id
+            }
+        };
         let reason = record
             .reason
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("upgrade_failed");
-        let _ = outbound_tx.send(build_upgrade_blocked_message(
-            reason,
-            Some(&record.version),
-        ));
+        if outbound_tx
+            .send(build_upgrade_blocked_message(reason, Some(&record.version)))
+            .is_ok()
+        {
+            let mut fifo = self.ack_fifo.lock().unwrap_or_else(|e| e.into_inner());
+            fifo.push_back(failure_id);
+        }
     }
 
-    pub fn mark_upgrade_blocked_acknowledged(&self) {
+    pub fn mark_upgrade_blocked_acknowledged(&self, ack_msg: &Value) {
+        let disposition = ack_msg.get("disposition").and_then(|v| v.as_str());
+        if !is_valid_upgrade_blocked_ack_disposition(disposition) {
+            return;
+        }
+        let _guard = self.result_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let expected_failure_id = {
+            let mut fifo = self.ack_fifo.lock().unwrap_or_else(|e| e.into_inner());
+            fifo.pop_front()
+        };
+        let Some(acked_id) = expected_failure_id else {
+            return;
+        };
         let path = self.cfg.upgrade_result_path();
         let Ok(raw) = fs::read_to_string(&path) else {
             return;
@@ -1135,7 +1191,10 @@ impl UpgradeCoordinator {
         let Ok(mut record) = serde_json::from_str::<UpgradeResultRecord>(&raw) else {
             return;
         };
-        if !record.ok && !record.acknowledged {
+        if !record.ok
+            && !record.acknowledged
+            && record.failure_id.as_deref() == Some(acked_id.as_str())
+        {
             record.acknowledged = true;
             record.updated_at = now_epoch_ms();
             let _ = atomic_write_json(&path, &record);
@@ -1198,25 +1257,34 @@ impl UpgradeCoordinator {
                     target_version: failed_version,
                     reason,
                     rolled_back,
+                    persisted_failure_id,
                 }) => {
-                    if !rolled_back {
+                    let _guard = this.result_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let failure_id = if let Some(fid) = persisted_failure_id {
+                        fid
+                    } else {
+                        let fid = Uuid::new_v4().to_string();
                         let _ = atomic_write_json(
                             &this.cfg.upgrade_result_path(),
                             &UpgradeResultRecord {
                                 version: failed_version.clone(),
                                 ok: false,
-                                rolled_back: false,
+                                rolled_back,
                                 acknowledged: false,
+                                failure_id: Some(fid.clone()),
                                 reason: Some(reason.clone()),
                                 updated_at: now_epoch_ms(),
                             },
                         );
-                    }
-                    if *auth_check.borrow() {
-                        let _ = outbound_tx.send(build_upgrade_blocked_message(
-                            &reason,
-                            Some(&failed_version),
-                        ));
+                        fid
+                    };
+                    if *auth_check.borrow()
+                        && outbound_tx
+                            .send(build_upgrade_blocked_message(&reason, Some(&failed_version)))
+                            .is_ok()
+                    {
+                        let mut fifo = this.ack_fifo.lock().unwrap_or_else(|e| e.into_inner());
+                        fifo.push_back(failure_id);
                     }
                 }
             }
@@ -1236,6 +1304,7 @@ impl UpgradeCoordinator {
             target_version: ver.unwrap_or(target_version).to_string(),
             reason,
             rolled_back: false,
+            persisted_failure_id: None,
         };
 
         if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
@@ -1397,6 +1466,7 @@ impl UpgradeCoordinator {
                 systemd_exec_handoff,
                 Some(&staging_dir),
                 Some((&manifest_path, &manifest)),
+                &exec_linux_systemd_handoff,
             );
             let _ = fs::remove_dir_all(&staging_dir);
             res
@@ -1406,11 +1476,13 @@ impl UpgradeCoordinator {
             target_version: target_ver_for_err.clone(),
             reason: format!("upgrade_join:{e}"),
             rolled_back: false,
+            persisted_failure_id: None,
         })?;
-        handle_res.map_err(|reason| ExecuteUpgradeError::Blocked {
+        handle_res.map_err(|failure| ExecuteUpgradeError::Blocked {
             target_version: target_ver_for_err,
-            reason,
-            rolled_back: true,
+            reason: failure.reason,
+            rolled_back: failure.rolled_back,
+            persisted_failure_id: Some(failure.failure_id),
         })
     }
 }
@@ -2264,10 +2336,310 @@ mod tests {
         assert_eq!(replayed["targetVersion"], "9.9.9");
 
         // ACK marks acknowledged=true so future reconnect does not replay again
-        coord.mark_upgrade_blocked_acknowledged();
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack", "disposition": "accepted" }));
         let rec_acked: UpgradeResultRecord =
             serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
         assert!(rec_acked.acknowledged);
+        coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
+        assert!(out_rx.try_recv().is_err());
+
+        handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_failure_persists_rolled_back_false_and_keeps_original_file() {
+        if cfg!(not(unix)) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_bk_fail_{}", Uuid::new_v4()));
+        let bin_dir = dir.join("readonly_bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_exe = bin_dir.join("imcodes-edge-linux");
+        let staged_bin = dir.join("staged");
+        fs::write(&target_exe, b"original-exe").unwrap();
+        fs::write(&staged_bin, b"new-exe").unwrap();
+
+        let health_path = dir.join("health-lease.json");
+        let res_path = dir.join("last-upgrade-result.json");
+
+        // Pre-create backup path as a non-empty directory so removing/overwriting it fails cleanly even as root!
+        let backup_dir = PathBuf::from(format!("{}.upgrade-old", target_exe.display()));
+        fs::create_dir_all(backup_dir.join("nested")).unwrap();
+        fs::write(backup_dir.join("nested/lock"), b"x").unwrap();
+
+        let err = replace_relaunch_and_verify_health_with_mode(
+            &target_exe,
+            &staged_bin,
+            "9.9.9",
+            &health_path,
+            &res_path,
+            &[],
+            500,
+            false,
+            false,
+            None,
+            None,
+            &|_p, _a| "unused".into(),
+        )
+        .unwrap_err();
+        assert!(!err.rolled_back, "backup failure did not replace or roll back");
+        assert!(err.reason.starts_with("backup_current:"));
+        assert_eq!(fs::read(&target_exe).unwrap(), b"original-exe");
+
+        let rec: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(&res_path).unwrap()).unwrap();
+        assert!(!rec.ok);
+        assert!(!rec.rolled_back);
+        assert!(!rec.acknowledged);
+        assert!(rec.reason.as_deref().unwrap().starts_with("backup_current:"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_restore_failure_persists_rolled_back_false() {
+        if cfg!(not(unix)) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_rb_fail_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("imcodes-edge-linux");
+        let staged_bin = dir.join("staged");
+        // No initial target_exe exists -> backup_path never exists -> restore_backup_binary returns false!
+        fs::write(&staged_bin, b"#!/bin/sh\necho bad\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+        }
+        let health_path = dir.join("health-lease.json");
+        let res_path = dir.join("last-upgrade-result.json");
+
+        let err = replace_relaunch_and_verify_health_with_mode(
+            &target_exe,
+            &staged_bin,
+            "9.9.9",
+            &health_path,
+            &res_path,
+            &[],
+            500,
+            false,
+            false,
+            None,
+            None,
+            &|_p, _a| "unused".into(),
+        )
+        .unwrap_err();
+        assert!(!err.rolled_back);
+        assert!(err.reason.contains("rollback_restore_failed"));
+
+        let rec: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(&res_path).unwrap()).unwrap();
+        assert!(!rec.ok);
+        assert!(!rec.rolled_back);
+        assert!(rec.reason.as_deref().unwrap().contains("rollback_restore_failed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn systemd_exec_handoff_failure_rolls_back_binary_manifest_and_result() {
+        if cfg!(not(target_os = "linux")) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_exec_rb_{}", Uuid::new_v4()));
+        let stage_dir = dir.join("stage");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let target_exe = dir.join("imcodes-edge-linux");
+        let staged_bin = stage_dir.join("imcodes-edge-linux");
+        let health_path = dir.join("health-lease.json");
+        let res_path = dir.join("last-upgrade-result.json");
+        let manifest_path = manifest_path_for_executable(&target_exe);
+        let probe_env_file = dir.join("probe_env.txt");
+
+        fs::write(&target_exe, b"#!/bin/sh\necho 1.0.0\n").unwrap();
+        fs::write(&manifest_path, b"{\"old\":true}").unwrap();
+        // Healthy replacement script: outputs 2.0.0 on --version, else writes health lease with its PID + captures env
+        let new_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2.0.0; exit 0; fi\n\
+             printf '%s|%s' \"$IMCODES_EDGE_UPGRADE_PROBE\" \"$NOTIFY_SOCKET\" > \"{}\"\n\
+             printf '{{\"version\":1,\"pid\":%s,\"updatedAt\":%s}}' \"$$\" \"$(($(date +%s)*1000 + 2000))\" > \"{}\"\n\
+             sleep 5\n",
+            probe_env_file.display(),
+            health_path.display()
+        );
+        fs::write(&staged_bin, new_script.as_bytes()).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+        }
+
+        let manifest = ArtifactManifest {
+            schema_version: 1,
+            build: ArtifactBuildInfo {
+                version: "2.0.0".into(),
+                source: None,
+            },
+            artifact: ArtifactMetadata {
+                file_name: "imcodes-edge-linux".into(),
+                os: "linux".into(),
+                arch: "x64".into(),
+                abi_profile: ABI_PROFILE_EDGE.into(),
+                size: 10,
+                sha256: "a".repeat(64),
+                authenticode_signer_sha256: None,
+            },
+        };
+
+        let exec_calls = std::sync::Mutex::new(Vec::<Vec<u8>>::new());
+        let err = replace_relaunch_and_verify_health_with_mode(
+            &target_exe,
+            &staged_bin,
+            "2.0.0",
+            &health_path,
+            &res_path,
+            &["--headless"],
+            5_000,
+            true,
+            true,
+            Some(&stage_dir),
+            Some((&manifest_path, &manifest)),
+            &|exe, _args| {
+                exec_calls.lock().unwrap().push(fs::read(exe).unwrap());
+                "systemd_exec_handoff:EACCES".to_string()
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.rolled_back);
+        assert_eq!(err.reason, "systemd_exec_handoff:EACCES");
+        // Verify probe child received IMCODES_EDGE_UPGRADE_PROBE=1 and no NOTIFY_SOCKET
+        assert_eq!(fs::read_to_string(&probe_env_file).unwrap(), "1|");
+        // Verify target binary and old manifest were rolled back faithfully
+        assert_eq!(fs::read(&target_exe).unwrap(), b"#!/bin/sh\necho 1.0.0\n");
+        assert_eq!(fs::read(&manifest_path).unwrap(), b"{\"old\":true}");
+        // Second exec call attempted to re-exec the restored old binary
+        let calls = exec_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], b"#!/bin/sh\necho 1.0.0\n");
+        // Result file overwritten from ok:true to ok:false + rolledBack:true
+        let rec: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(&res_path).unwrap()).unwrap();
+        assert!(!rec.ok);
+        assert!(rec.rolled_back);
+        assert_eq!(rec.reason.as_deref(), Some("systemd_exec_handoff:EACCES"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_probe_timeout_kills_hung_binary() {
+        if cfg!(not(unix)) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_probe_to_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("hung-edge");
+        fs::write(&exe, b"#!/bin/sh\nsleep 10\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
+        }
+        let started = std::time::Instant::now();
+        let err = probe_binary_version(&exe, "1.0.0", 150).unwrap_err();
+        assert_eq!(err, "version_probe_timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn consecutive_failures_and_invalid_ack_dispositions_never_ack_newer_failure() {
+        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_ack_fifo_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (addr, handle) = spawn_http_mock_server(move |_req, _hdrs| {
+            let hits_srv = hits_srv.clone();
+            async move {
+                let n = hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if n == 0 {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\nConnection: close\r\n\r\na".to_vec()
+                } else {
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb".to_vec()
+                }
+            }
+        })
+        .await;
+
+        let cfg = make_test_edge_config(&dir, Some(dir.join("edge-bin")));
+        let cred = make_test_cred(format!("http://{addr}"));
+        let coord = UpgradeCoordinator::new(cfg.clone(), Arc::new(Mutex::new(cred)), Arc::new(AllowUpgradeBridge));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Failure A (404) sent live on WS -> pushed to FIFO (fid_A), ACK delayed
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "2.0.1" }),
+                out_tx.clone(),
+                shutdown_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let msg_a = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg_a["reason"], "artifact_http_404");
+        coord.wait_idle().await;
+
+        // Failure B (403) sent live on SAME WS -> overwrites file with fid_B, pushes fid_B to FIFO
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": "2.0.2" }),
+                out_tx.clone(),
+                shutdown_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let msg_b = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg_b["reason"], "artifact_http_403");
+        coord.wait_idle().await;
+
+        // Unknown / empty disposition ACKs must NOT consume FIFO or clear B
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack", "disposition": "" }));
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack", "disposition": "bogus" }));
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack" }));
+        let rec_still_unacked: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(!rec_still_unacked.acknowledged);
+        assert_eq!(rec_still_unacked.reason.as_deref(), Some("artifact_http_403"));
+
+        // Delayed ACK for A arrives: pops fid_A != fid_B -> MUST NOT mark B acknowledged!
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack", "disposition": "accepted" }));
+        let rec_after_a_ack: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(!rec_after_a_ack.acknowledged);
+        assert_eq!(rec_after_a_ack.reason.as_deref(), Some("artifact_http_403"));
+
+        // Reconnect replays B (clears old FIFO and sends B with fid_B), then valid ACK for B clears B
+        coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
+        let replayed_b = out_rx.try_recv().unwrap();
+        assert_eq!(replayed_b["reason"], "artifact_http_403");
+        assert_eq!(replayed_b["targetVersion"], "2.0.2");
+
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack", "disposition": "accepted" }));
+        let rec_done: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(rec_done.acknowledged);
         coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
         assert!(out_rx.try_recv().is_err());
 

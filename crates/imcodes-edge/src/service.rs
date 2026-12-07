@@ -87,9 +87,84 @@ pub fn send_systemd_notify_to(_socket: &str, _payload: &str) -> Result<(), Strin
     Ok(())
 }
 
+pub const ENV_UPGRADE_PROBE: &str = "IMCODES_EDGE_UPGRADE_PROBE";
+
+pub fn is_upgrade_probe_process() -> bool {
+    std::env::var_os(ENV_UPGRADE_PROBE).is_some_and(|v| v == "1")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_systemd_unit_from_cgroup(cgroup_content: &str) -> Option<(String, bool)> {
+    for line in cgroup_content.lines() {
+        let Some((_, path)) = line.rsplit_once(':') else {
+            continue;
+        };
+        let service_seg = path
+            .split('/')
+            .rev()
+            .find(|seg| seg.ends_with(".service"))?;
+        let is_user = path.contains("/user.slice/") || path.contains("/user@");
+        return Some((service_seg.to_string(), is_user));
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_systemd_main_pid_unit() -> Option<(String, bool)> {
+    if is_upgrade_probe_process() {
+        return None;
+    }
+    let has_invocation = std::env::var_os("INVOCATION_ID")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !has_invocation {
+        return None;
+    }
+    let has_notify = std::env::var_os("NOTIFY_SOCKET")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let has_watchdog = std::env::var_os("WATCHDOG_USEC")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let cgroup_unit = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| parse_systemd_unit_from_cgroup(&s));
+    let (unit_name, is_user) = match cgroup_unit {
+        Some((u, user)) => (u, user),
+        None if has_notify || has_watchdog => {
+            (SERVICE_LINUX_UNIT.to_string(), !crate::config::is_effective_root())
+        }
+        None => return None,
+    };
+
+    let mut cmd = std::process::Command::new("systemctl");
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args(["show", "-p", "MainPID", "--value", &unit_name])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let main_pid = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if main_pid != 0 && main_pid == current_pid() {
+        Some((unit_name, is_user))
+    } else {
+        None
+    }
+}
+
 pub fn notify_systemd_state(payload: &str) {
     #[cfg(target_os = "linux")]
     {
+        if current_systemd_main_pid_unit().is_none() {
+            return;
+        }
         if let Some(sock) = std::env::var_os("NOTIFY_SOCKET") {
             let sock_str = sock.to_string_lossy();
             if !sock_str.trim().is_empty() {
@@ -105,6 +180,7 @@ pub fn notify_systemd_ready() {
     notify_systemd_state("READY=1");
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn compute_watchdog_interval(watchdog_usec: &str) -> Option<Duration> {
     let usec = watchdog_usec.trim().parse::<u64>().ok()?;
     if usec == 0 {
@@ -117,6 +193,9 @@ pub fn compute_watchdog_interval(watchdog_usec: &str) -> Option<Duration> {
 pub fn spawn_linux_systemd_watchdog(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     #[cfg(target_os = "linux")]
     {
+        if current_systemd_main_pid_unit().is_none() {
+            return;
+        }
         let notify_sock = std::env::var("NOTIFY_SOCKET")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -153,22 +232,7 @@ pub fn spawn_linux_systemd_watchdog(mut shutdown_rx: tokio::sync::watch::Receive
 pub fn is_running_under_linux_systemd() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let has_invocation = std::env::var_os("INVOCATION_ID")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        if !has_invocation {
-            return false;
-        }
-        let has_notify = std::env::var_os("NOTIFY_SOCKET")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        let has_watchdog = std::env::var_os("WATCHDOG_USEC")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        let in_unit_cgroup = fs::read_to_string("/proc/self/cgroup")
-            .map(|s| s.contains(SERVICE_LINUX_UNIT))
-            .unwrap_or(false);
-        has_notify || has_watchdog || in_unit_cgroup
+        current_systemd_main_pid_unit().is_some()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -178,6 +242,7 @@ pub fn is_running_under_linux_systemd() -> bool {
 
 /// Inserts or updates `KillMode=process` inside an existing `imcodes-node.service` `[Service]` section.
 /// Returns `None` if no change is needed or the file does not appear to be an `imcodes-edge` unit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String> {
     if !unit_content.contains("imcodes-edge")
         && !unit_content.contains("Description=IM.codes Edge Controlled Node")
@@ -242,27 +307,32 @@ pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String
 
 #[cfg(target_os = "linux")]
 pub fn ensure_linux_systemd_kill_mode_process() {
-    if !is_running_under_linux_systemd() {
+    let Some((unit_name, is_user)) = current_systemd_main_pid_unit() else {
         return;
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !is_user {
+        candidates.push(PathBuf::from(format!("/etc/systemd/system/{unit_name}")));
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(xdg).join("systemd/user").join(&unit_name));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".config/systemd/user")
+                    .join(&unit_name),
+            );
+        }
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(runtime)
+                    .join("systemd/user")
+                    .join(&unit_name),
+            );
+        }
     }
-    let mut candidates: Vec<(PathBuf, bool)> = vec![(
-        PathBuf::from(format!("/etc/systemd/system/{SERVICE_LINUX_UNIT}")),
-        false,
-    )];
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        candidates.push((
-            PathBuf::from(xdg).join("systemd/user").join(SERVICE_LINUX_UNIT),
-            true,
-        ));
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        candidates.push((
-            PathBuf::from(home)
-                .join(".config/systemd/user")
-                .join(SERVICE_LINUX_UNIT),
-            true,
-        ));
-    }
-    for (path, is_user) in candidates {
+    for path in candidates {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
@@ -280,6 +350,7 @@ pub fn ensure_linux_systemd_kill_mode_process() {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+            break;
         }
     }
 }
@@ -611,5 +682,23 @@ mod tests {
         let n2 = server.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n2], b"WATCHDOG=1");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgroup_parser_extracts_leaf_service_and_scope() {
+        assert_eq!(
+            parse_systemd_unit_from_cgroup("0::/system.slice/imcodes-node.service\n"),
+            Some(("imcodes-node.service".to_string(), false))
+        );
+        assert_eq!(
+            parse_systemd_unit_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/imcodes-node.service\n"
+            ),
+            Some(("imcodes-node.service".to_string(), true))
+        );
+        assert_eq!(
+            parse_systemd_unit_from_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            None
+        );
     }
 }

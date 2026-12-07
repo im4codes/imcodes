@@ -465,9 +465,11 @@ async fn main() {
         let _ = signal_tx.send(true);
     });
 
-    service::ensure_linux_systemd_kill_mode_process();
-    service::notify_systemd_ready();
-    service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
+    if !service::is_upgrade_probe_process() {
+        service::ensure_linux_systemd_kill_mode_process();
+        service::notify_systemd_ready();
+        service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
+    }
 
     let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(EdgeRemoteDesktopBridge::new(
         cfg.clone(),
