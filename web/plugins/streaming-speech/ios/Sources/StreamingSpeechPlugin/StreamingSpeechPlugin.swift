@@ -509,6 +509,101 @@ enum TtsAudioPayloadValidator {
     }
 }
 
+/// Thread-safe foreground gate and deferred-purge coalescer for MLX Metal caches.
+/// Synchronizing or purging MLX Metal caches while iOS is backgrounded triggers a fatal
+/// assertion (`SIGTRAP`) via `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`.
+final class MetalCacheClearGate {
+    static let shared = MetalCacheClearGate()
+
+    private let lock = NSLock()
+    private var pendingClear = false
+    private let canExecuteMetalNow: () -> Bool
+    private let runMetalClear: () -> Void
+
+    init(
+        canExecuteMetalNow: @escaping () -> Bool = { MetalCacheClearGate.isAppForegroundOnMain() },
+        runMetalClear: @escaping () -> Void = { Qwen3ASRModel.clearMetalCache() }
+    ) {
+        self.canExecuteMetalNow = canExecuteMetalNow
+        self.runMetalClear = runMetalClear
+    }
+
+    static func isAppForegroundOnMain() -> Bool {
+        #if canImport(UIKit)
+        if Thread.isMainThread {
+            return UIApplication.shared.applicationState != .background
+        }
+        return DispatchQueue.main.sync {
+            UIApplication.shared.applicationState != .background
+        }
+        #else
+        return true
+        #endif
+    }
+
+    static func isAppBackgroundedOnMain() -> Bool {
+        !isAppForegroundOnMain()
+    }
+
+    var hasPendingClear: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingClear
+    }
+
+    func markPending() {
+        lock.lock()
+        pendingClear = true
+        lock.unlock()
+    }
+
+    /// Execute `runMetalClear()` synchronously when both `canRunMetal()` and `canExecuteMetalNow()`
+    /// confirm foreground execution; otherwise defer via `pendingClear = true`.
+    @discardableResult
+    func clearOrDefer(canRunMetal: () -> Bool = { true }) -> Bool {
+        guard canRunMetal(), canExecuteMetalNow() else {
+            markPending()
+            return false
+        }
+        lock.lock()
+        pendingClear = false
+        lock.unlock()
+        // Re-check immediately before Metal execution in case UIKit/coordinator transitioned to background.
+        guard canRunMetal(), canExecuteMetalNow() else {
+            markPending()
+            return false
+        }
+        runMetalClear()
+        return true
+    }
+
+    /// Flush a previously deferred Metal cache clear when foreground and allowed by `canRunMetal()`.
+    @discardableResult
+    func flushPendingIfPossible(canRunMetal: () -> Bool = { true }) -> Bool {
+        lock.lock()
+        let hasPending = pendingClear
+        lock.unlock()
+        guard hasPending else { return false }
+        guard canRunMetal(), canExecuteMetalNow() else { return false }
+
+        lock.lock()
+        let stillPending = pendingClear
+        if stillPending {
+            pendingClear = false
+        }
+        lock.unlock()
+        guard stillPending else { return false }
+
+        // Final foreground barrier right before invoking MLX Metal sync/clear.
+        guard canRunMetal(), canExecuteMetalNow() else {
+            markPending()
+            return false
+        }
+        runMetalClear()
+        return true
+    }
+}
+
 /// Pure Foundation/Dispatch session coordinator managing capture ownership, foreground Metal
 /// gating, serial inbox draining, and lossless background/stop error reporting.
 final class SpeechCoordinator {
@@ -1190,6 +1285,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     // Resident recognizer model kept across sessions on worker; Metal state is guarded for foreground use.
     private var recognizer: SpeechRecognizer?
+    private let metalCacheClearGate: MetalCacheClearGate = .shared
 
     public override func load() {
         coordinator.setBackgrounded(UIApplication.shared.applicationState == .background)
@@ -1224,10 +1320,20 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
     @objc private func didReceiveMemoryWarning(_ notification: Notification) {
+        if MetalCacheClearGate.isAppBackgroundedOnMain() {
+            coordinator.setBackgrounded(true)
+        }
         coordinator.worker.async { [weak self] in
-            SharedSpeechRecognizerStore.shared.clearInferenceCaches()
-            self?.recognizer?.model.clearInferenceCaches()
-            Qwen3ASRModel.clearMetalCache()
+            SharedSpeechRecognizerStore.shared.clearSwiftInferenceCaches()
+            guard let self = self else {
+                MetalCacheClearGate.shared.clearOrDefer { false }
+                return
+            }
+            self.recognizer?.model.clearInferenceCaches()
+            self.metalCacheClearGate.clearOrDefer { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow()
+            }
         }
     }
     deinit {
@@ -1821,7 +1927,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     return
                 }
                 defer {
-                    SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+                    SharedSpeechRecognizerStore.shared.clearInferenceCaches { [weak self] in
+                        guard let self = self else { return false }
+                        return !self.coordinator.isBackgroundedNow()
+                    }
                 }
                 do {
                     let text = try StreamingSpeechPcmCodec.transcribeOfflineSamples(
@@ -2350,6 +2459,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     @objc private func didBecomeActive(_ notification: Notification) {
         coordinator.setBackgrounded(false)
+        coordinator.worker.async { [weak self] in
+            guard let self = self else { return }
+            self.metalCacheClearGate.flushPendingIfPossible { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
+            }
+        }
         SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent { [weak self] ready in
             guard ready else { return }
             self?.warmUpRecognizerOnWorkerIfIdle()
@@ -2383,7 +2499,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         )
         coordinator.worker.async { [weak self] in
             self?.recognizer?.model.clearInferenceCaches()
-            Qwen3ASRModel.clearMetalCache()
+            let gate = self?.metalCacheClearGate ?? MetalCacheClearGate.shared
+            gate.clearOrDefer { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow()
+            }
         }
     }
 
@@ -3011,15 +3131,18 @@ final class SharedSpeechRecognizerStore {
     private let fileManager: FileManager
     private var cachedRecognizer: SpeechRecognizer?
     private var phoneCaptureActive = false
+    private let metalCacheClearGate: MetalCacheClearGate
 
     init(
         downloader: IosSpeechModelDownloader = .shared,
         bundleResourceURL: URL? = Bundle.module.resourceURL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        metalCacheClearGate: MetalCacheClearGate = .shared
     ) {
         self.downloader = downloader
         self.bundleResourceURL = bundleResourceURL
         self.fileManager = fileManager
+        self.metalCacheClearGate = metalCacheClearGate
     }
 
     static func directoryContainsRequiredModelFiles(_ root: URL, fileManager: FileManager = .default) -> Bool {
@@ -3128,13 +3251,20 @@ final class SharedSpeechRecognizerStore {
         }
     }
 
-    func clearRecognizer() {
+    func clearSwiftInferenceCaches() {
+        lock.lock()
+        let existing = cachedRecognizer
+        lock.unlock()
+        existing?.model.clearInferenceCaches()
+    }
+
+    func clearRecognizer(canRunMetal: @escaping () -> Bool = { true }) {
         lock.lock()
         let existing = cachedRecognizer
         cachedRecognizer = nil
         lock.unlock()
         existing?.model.clearInferenceCaches()
-        Qwen3ASRModel.clearMetalCache()
+        metalCacheClearGate.clearOrDefer(canRunMetal: canRunMetal)
     }
 
     private func formatOfflineModelStatusDictionary(_ snapshot: IosSpeechModelStatusSnapshot) -> [String: Any] {
@@ -3171,12 +3301,9 @@ final class SharedSpeechRecognizerStore {
         return created
     }
 
-    func clearInferenceCaches() {
-        lock.lock()
-        let existing = cachedRecognizer
-        lock.unlock()
-        existing?.model.clearInferenceCaches()
-        Qwen3ASRModel.clearMetalCache()
+    func clearInferenceCaches(canRunMetal: @escaping () -> Bool = { true }) {
+        clearSwiftInferenceCaches()
+        metalCacheClearGate.clearOrDefer(canRunMetal: canRunMetal)
     }
 
     func setPhoneCaptureActive(_ active: Bool) {
@@ -3313,6 +3440,20 @@ public final class WatchAsrBridge {
         let coordinator = activeStream?.coordinator
         lock.unlock()
         coordinator?.setBackgrounded(false)
+        SpeechCoordinator.sharedMlxWorker.async { [weak self] in
+            MetalCacheClearGate.shared.flushPendingIfPossible { [weak self] in
+                guard let self = self else { return false }
+                self.lock.lock()
+                let stream = self.activeStream
+                self.lock.unlock()
+                let activeCapture = stream?.coordinator.hasActiveCapture ?? false
+                let streamBackgrounded = stream?.coordinator.isBackgroundedNow() ?? false
+                return !Self.isAppBackgroundedOnMain()
+                    && !SharedSpeechRecognizerStore.shared.isPhoneCaptureActive
+                    && !activeCapture
+                    && !streamBackgrounded
+            }
+        }
     }
 
     @discardableResult
@@ -3413,8 +3554,11 @@ public final class WatchAsrBridge {
 
         if isFinal {
             current.coordinator.endCapture(stopAudio: {})
+            let streamCoordinator = current.coordinator
             SpeechCoordinator.sharedMlxWorker.async {
-                SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+                SharedSpeechRecognizerStore.shared.clearInferenceCaches {
+                    !streamCoordinator.isBackgroundedNow() && !Self.isAppBackgroundedOnMain()
+                }
             }
         }
     }
@@ -3438,8 +3582,11 @@ public final class WatchAsrBridge {
         lock.unlock()
 
         current.coordinator.endCapture(stopAudio: {})
+        let streamCoordinator = current.coordinator
         SpeechCoordinator.sharedMlxWorker.async {
-            SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+            SharedSpeechRecognizerStore.shared.clearInferenceCaches {
+                !streamCoordinator.isBackgroundedNow() && !Self.isAppBackgroundedOnMain()
+            }
         }
 
         if let reason, !reason.isEmpty {
@@ -3563,7 +3710,9 @@ public final class WatchAsrBridge {
             }
 
             defer {
-                SharedSpeechRecognizerStore.shared.clearInferenceCaches()
+                SharedSpeechRecognizerStore.shared.clearInferenceCaches {
+                    !Self.isAppBackgroundedOnMain()
+                }
             }
 
             var gain = SpeechGain()
@@ -3765,7 +3914,10 @@ final class SpeechRecognizer {
         self.model = loaded
     }
 
-    func warmupMetalIfNeeded(shouldContinue: () -> Bool) {
+    func warmupMetalIfNeeded(
+        metalCacheClearGate: MetalCacheClearGate = .shared,
+        shouldContinue: () -> Bool
+    ) {
         guard !didWarmupMetal, shouldContinue() else { return }
         let silent = [Float](repeating: 0, count: 1600)
         let options = Qwen3DecodingOptions(maxTokens: 1, language: nil, context: hotwords)
@@ -3782,7 +3934,7 @@ final class SpeechRecognizer {
         } catch {
             // Cancelled or transient failure: allow retry on next prewarm/capture.
         }
-        Qwen3ASRModel.clearMetalCache()
+        metalCacheClearGate.clearOrDefer(canRunMetal: shouldContinue)
     }
 }
 
