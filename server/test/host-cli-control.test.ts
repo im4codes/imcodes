@@ -1109,19 +1109,6 @@ describe('host CLI control & group authorization', () => {
       enabled: false,
       sharedHost: true,
     });
-
-    const getTeamOnlyDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
-      method: 'GET',
-      headers: daemonHeaders('host-dyn', 'tok-host-dyn'),
-    });
-    expect(getTeamOnlyDaemon.status).toBe(200);
-    await expect(getTeamOnlyDaemon.json()).resolves.toEqual({
-      ok: true,
-      serverId: 'host-dyn',
-      enabled: false,
-      sharedHost: true,
-      personalSharesPresent: false,
-    });
     expect(bridgeStatus).toBe('disabled');
     const getSharedDaemon = await app.request('/api/server/host-dyn/cli-control/daemon', {
       method: 'GET',

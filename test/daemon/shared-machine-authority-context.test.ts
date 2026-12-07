@@ -473,11 +473,13 @@ describe('process session: origin chain rows', () => {
       requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
     })).resolves.toEqual({ retry: false, reason: 'unverified_owner_origin' });
 
-    // Owner pre-participant token becomes ineligible once participant enters the tree, even after settlement + new owner turn
+    // Owner pre-participant token becomes ineligible once participant enters the tree, even after full settlement + new owner turn
     clearProcessSharedMachineAuthoritiesForTests();
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_pre_participant' }, 4_100);
-    bindProcessSharedMachineCommand(SESSION, record, { sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' }, sharedMachineAuthority: 'trg_part_taint' }, 4_150);
-    bindProcessSharedMachineCommand(SESSION, record, { data: 'after-idle\r', ownerMachineAuthority: 'trg_post_participant' }, 4_200, false);
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'part-run\r', sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' }, sharedMachineAuthority: 'trg_part_taint' }, 4_150);
+    const settleTs = 4_150 + PROCESS_SHARED_MACHINE_IDLE_GUARD_MS + 10;
+    releaseProcessSharedMachineAuthority(SESSION, { now: settleTs, forceSettle: true });
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'after-idle\r', ownerMachineAuthority: 'trg_post_participant' }, settleTs + 10);
     await expect(refreshOwnerTurnAuthorityForSession({
       sessionName: SESSION,
       identity,
@@ -506,8 +508,8 @@ describe('process session: origin chain rows', () => {
     await expect(casPromise).resolves.toEqual({ retry: true, authority: 'trg_new_cas', source: 'cached' });
     expect(readProcessSharedMachineAuthority(SESSION, identity, 5_150, true)).toEqual({
       required: false,
+      actorKind: 'owner',
       authority: 'trg_new_cas',
-      isParticipantScoped: false,
     });
 
     // WS ws_unavailable offline fallback on sharedHost: requires PG personalSharesPresent === false

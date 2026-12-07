@@ -17,6 +17,7 @@ import {
   createSessionSharedMachineAuthorityLoader,
   createSessionSharedMachineAuthorityRefresher,
   postHookSend,
+  readSharedMachineAuthorityInvalidationFromResponse,
   resolveDaemonServerAuthHeaders,
   withSharedMachineAuthorityRetry,
 } from '../../src/daemon/shared-machine-authority.js';
@@ -345,10 +346,16 @@ describe('daemon shared machine authority clients', () => {
           loadSharedMachineAuthority: async () => 'trg_initial',
           refreshSharedMachineAuthority,
         },
-        async () => new Response(JSON.stringify({ error: 'forbidden', reason }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        }),
+        async () => {
+          const result = new Response(JSON.stringify({ error: 'forbidden', reason }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+          return {
+            result,
+            authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(result),
+          };
+        },
       );
       expect(bareRes.status).toBe(403);
     }
@@ -369,7 +376,7 @@ describe('daemon shared machine authority clients', () => {
         resourceOwner: { sessionName: 'deck_proj_brain', sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
         resolveHookAuthority: async () => ({ ok: true, port: addr.port, owner: null }),
       });
-      await expect(refresher('trg_stale')).resolves.toEqual({ retry: false });
+      await expect(refresher('trg_stale')).resolves.toEqual({ retry: false, reason: 'refresh_hook_failed' });
       expect(epoch409Hits).toBe(1);
     } finally {
       await new Promise<void>((resolve, reject) => epoch409Server.close((e) => (e ? reject(e) : resolve())));
