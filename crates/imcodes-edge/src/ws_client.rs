@@ -329,6 +329,14 @@ pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesk
     })
 }
 
+pub fn build_heartbeat_frame() -> Value {
+    json!({
+        "type": "heartbeat",
+        "daemonVersion": DAEMON_VERSION,
+        "sentAt": now_epoch_ms(),
+    })
+}
+
 pub async fn run_ws_loop(
     cfg: EdgeConfig,
     initial_cred: ControlledNodeCredential,
@@ -397,13 +405,35 @@ pub async fn run_ws_loop(
                     .is_err()
                 {
                     let _ = auth_tx.send(false);
+                    bridge.on_disconnected();
+                    exec_worker.cancel_all().await;
+                    pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                     continue;
                 }
 
-                let mut hb_interval = tokio::time::interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
-                hb_interval.tick().await;
+                // Send initial heartbeat immediately after auth so server can issue
+                // heartbeat_ack without a 5-second unauthenticated startup window.
+                let _ = write_liveness_lease(&cfg);
+                if ws_sink
+                    .send(Message::Text(build_heartbeat_frame().to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    let _ = auth_tx.send(false);
+                    bridge.on_disconnected();
+                    exec_worker.cancel_all().await;
+                    pf_manager.close_all("ws_disconnected").await;
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+                    continue;
+                }
+
+                let mut hb_interval = tokio::time::interval_at(
+                    Instant::now() + Duration::from_millis(HEARTBEAT_INTERVAL_MS),
+                    Duration::from_millis(HEARTBEAT_INTERVAL_MS),
+                );
                 let mut last_inbound = Instant::now();
                 let mut session_auth = SessionAuthState::default();
                 let mut permanent_close: Option<ConnectionExitReason> = None;
@@ -492,11 +522,7 @@ pub async fn run_ws_loop(
                                 session_auth = SessionAuthState::default();
                                 break;
                             }
-                            let hb = json!({
-                                "type": "heartbeat",
-                                "daemonVersion": DAEMON_VERSION,
-                                "sentAt": now_epoch_ms(),
-                            });
+                            let hb = build_heartbeat_frame();
                             if ws_sink.send(Message::Text(hb.to_string().into())).await.is_err() {
                                 let _ = auth_tx.send(false);
                                 session_auth = SessionAuthState::default();
@@ -1564,6 +1590,191 @@ mod tests {
                 full.len()
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_ws_loop_sends_initial_heartbeat_immediately_and_resets_on_reconnect() {
+        #[derive(Default)]
+        struct LoopSpyBridge {
+            auth_calls: AtomicUsize,
+            dispatch_calls: AtomicUsize,
+        }
+        impl RemoteDesktopBridge for LoopSpyBridge {
+            fn on_authenticated(
+                &self,
+                _out_tx: mpsc::UnboundedSender<Value>,
+                _auth_rx: watch::Receiver<bool>,
+            ) {
+                self.auth_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            fn dispatch_command(
+                &self,
+                msg_type: &str,
+                _payload: &Value,
+                _out_tx: &mpsc::UnboundedSender<Value>,
+                _auth_rx: &watch::Receiver<bool>,
+            ) -> bool {
+                self.dispatch_calls.fetch_add(1, Ordering::AcqRel);
+                msg_type.starts_with("remote_desktop.")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_init_hb_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: ABI_PROFILE_EDGE.into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let spy = Arc::new(LoopSpyBridge::default());
+        let bridge: Arc<dyn RemoteDesktopBridge> = spy.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let loop_handle = tokio::spawn(run_ws_loop(cfg, cred, bridge, shutdown_rx, shutdown_tx.clone()));
+
+        let privileged_probe = json!({
+            "type": "remote_desktop.stop",
+            "requestId": "req_1",
+            "sessionId": "sid_1",
+            "capability": "a".repeat(43),
+        })
+        .to_string();
+        let hb_ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": ABI_PROFILE_EDGE,
+            "serverId": "srv_1",
+            "nodeId": "1234567890",
+        })
+        .to_string();
+
+        // Connection 1: auth -> immediate heartbeat (<500ms), privileged blocked pre-ack, dispatched post-ack
+        let (tcp1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept conn 1")
+            .unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        let auth1_txt = tokio::time::timeout(Duration::from_secs(1), ws1.next())
+            .await
+            .expect("auth 1 timeout")
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let auth1: Value = serde_json::from_str(&auth1_txt).unwrap();
+        assert_eq!(auth1["type"], "auth");
+
+        let hb_start = Instant::now();
+        let hb1_txt = tokio::time::timeout(Duration::from_millis(500), ws1.next())
+            .await
+            .expect("initial heartbeat must arrive immediately (<500ms), not after 5s")
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(hb_start.elapsed() < Duration::from_millis(500));
+        let hb1: Value = serde_json::from_str(&hb1_txt).unwrap();
+        assert_eq!(hb1["type"], "heartbeat");
+        assert_eq!(hb1["daemonVersion"], DAEMON_VERSION);
+        assert!(hb1["sentAt"].as_u64().is_some_and(|n| n > 0));
+
+        // Pre-ack privileged message is dropped before heartbeat_ack
+        ws1.send(Message::Text(privileged_probe.clone().into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(spy.dispatch_calls.load(Ordering::Acquire), 0);
+
+        // Send heartbeat_ack then post-ack privileged command
+        ws1.send(Message::Text(hb_ack.clone().into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while spy.auth_calls.load(Ordering::Acquire) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("on_authenticated should fire after heartbeat_ack");
+
+        ws1.send(Message::Text(privileged_probe.clone().into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while spy.dispatch_calls.load(Ordering::Acquire) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("post-ack privileged command should dispatch");
+
+        // Close conn 1 to trigger reconnect
+        let _ = ws1.close(None).await;
+        drop(ws1);
+
+        // Connection 2: auth state resets (pre-ack blocked again) and immediate heartbeat fires again
+        let (tcp2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept conn 2")
+            .unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+        let auth2: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(1), ws2.next())
+                .await
+                .expect("auth 2 timeout")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(auth2["type"], "auth");
+
+        let hb2: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_millis(500), ws2.next())
+                .await
+                .expect("reconnect initial heartbeat must arrive immediately (<500ms)")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hb2["type"], "heartbeat");
+
+        // Reconnect must start unauthenticated until new heartbeat_ack arrives
+        ws2.send(Message::Text(privileged_probe.clone().into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(spy.dispatch_calls.load(Ordering::Acquire), 1);
+
+        ws2.send(Message::Text(hb_ack.into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while spy.auth_calls.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconnect on_authenticated should fire");
+
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
