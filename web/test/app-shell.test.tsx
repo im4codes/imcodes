@@ -22218,4 +22218,105 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       vi.unstubAllGlobals();
     }
   }, 20000);
+
+  it('hides sidebar Pro settings button in plain non-native browsers', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      expect(screen.queryByTestId('desktop-pro-settings-btn')).toBeNull();
+      expect(screen.queryByTestId('sidebar-pro-settings-btn')).toBeNull();
+      expect(screen.queryByTestId('mobile-pro-settings-btn')).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  }, 20000);
+
+  it('surfaces Pro settings button at the top of mobile, fallback, and native-desktop sidebars when native plugin exists', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const openSettingsMock = vi.fn(async () => ({ opened: true }));
+    const prevHost = (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
+    const prevUA = navigator.userAgent;
+    const prevMaxTouch = navigator.maxTouchPoints;
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          openSettings: openSettingsMock,
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)',
+    });
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 0 });
+    delete (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    try {
+      const { App } = await importApp();
+      const view = render(<App />);
+      try {
+        await screen.findByTestId('session-pane-deck_alpha_brain', {}, { timeout: 5000 });
+
+        // 1. Mobile / fallback sidebar top headers show Pro buttons first.
+        const sidebarProBtn = await screen.findByTestId('sidebar-pro-settings-btn');
+        expect(sidebarProBtn.textContent?.trim()).toBe('Pro');
+        fireEvent.click(sidebarProBtn);
+        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(1));
+
+        const mobileProBtn = await screen.findByTestId('mobile-pro-settings-btn');
+        expect(mobileProBtn.textContent?.trim()).toBe('Pro');
+        const header = mobileProBtn.closest('.mobile-sidebar-header');
+        expect(header).not.toBeNull();
+        expect(header?.querySelectorAll('button')[0]).toBe(mobileProBtn);
+
+        const overlay = mobileProBtn.closest('.mobile-sidebar-overlay');
+        const toggleBtn = view.container.querySelector('.mobile-sidebar-toggle') as HTMLButtonElement | null;
+        expect(toggleBtn).toBeTruthy();
+        fireEvent.click(toggleBtn!);
+        await waitFor(() => expect(overlay?.classList.contains('open')).toBe(true));
+
+        fireEvent.click(mobileProBtn);
+        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(overlay?.classList.contains('open')).toBe(false));
+
+        // 2. Native desktop (iOS-on-Mac) <Sidebar> top row shows desktop-pro-settings-btn.
+        (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__ = {
+          isMacDesktop: true,
+          pageZoomApplied: true,
+        };
+        await act(async () => {
+          window.dispatchEvent(new CustomEvent('imcodes:native-host'));
+        });
+
+        const desktopProBtn = await screen.findByTestId('desktop-pro-settings-btn', {}, { timeout: 5000 });
+        expect(desktopProBtn.textContent?.trim()).toBe('Pro');
+        fireEvent.click(desktopProBtn);
+        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(3));
+      } finally {
+        view.unmount();
+      }
+    } finally {
+      if (prevHost === undefined) delete (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
+      else (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__ = prevHost;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: prevUA });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: prevMaxTouch });
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
 });

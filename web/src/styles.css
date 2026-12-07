@@ -8722,6 +8722,10 @@ html.native-ios-mac .chat-dl-btn {
 .mobile-sidebar-watch-sync { flex: 0 0 auto; margin-left: auto; padding: 1px 5px; border: 1px solid #334155; border-radius: 4px; background: none; color: #38bdf8; cursor: pointer; font-size: 10px; }
 .mobile-sidebar-hdr-btn { background: rgba(15,23,42,0.42); border: 1px solid rgba(125,211,252,0.14); color: #7b8797; border-radius: 6px; padding: 2px 6px; font-size: 13px; cursor: pointer; line-height: 1; }
 .mobile-sidebar-hdr-btn.active { color: var(--chrome-accent); border-color: rgba(34,211,238,0.5); background: rgba(8,145,178,0.16); box-shadow: 0 0 12px rgba(34,211,238,0.14); }
+.mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn { color: #e0f2fe; border-color: rgba(56,189,248,0.55); background: linear-gradient(135deg, rgba(14,165,233,0.34), rgba(34,211,238,0.2)); font-weight: 700; font-size: 11px; letter-spacing: 0.03em; padding: 3px 8px; }
+.mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn:active { background: linear-gradient(135deg, rgba(14,165,233,0.52), rgba(34,211,238,0.32)); }
+.btn.desktop-pro-settings-btn { background: linear-gradient(135deg, rgba(14,165,233,0.28), rgba(34,211,238,0.16)); border: 1px solid rgba(56,189,248,0.48); color: #e0f2fe; font-size: 12px; font-weight: 700; letter-spacing: 0.03em; }
+.btn.desktop-pro-settings-btn:hover { background: linear-gradient(135deg, rgba(14,165,233,0.42), rgba(34,211,238,0.26)); border-color: rgba(125,211,252,0.72); }
 
 /* ── Chat view ──────────────────────────────────────────────────── */
 .chat-view-wrap { flex: 1; min-height: 0; position: relative; overflow: hidden; display: flex; flex-direction: column; }

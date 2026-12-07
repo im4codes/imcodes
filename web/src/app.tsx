@@ -560,6 +560,7 @@ import {
 import {
   buildNativeProActiveItems,
   hasNativeProPlugin,
+  openNativeProSettings,
   resolveProSessionLabelTarget,
   subscribeNativeProEvents,
   updateNativeProLiveActivity,
@@ -16039,6 +16040,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }}
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '8px 12px 0' }}>
+              {hasNativeProPlugin() && (
+                <button
+                  type="button"
+                  class="btn desktop-pro-settings-btn"
+                  data-testid="desktop-pro-settings-btn"
+                  onClick={() => { void openNativeProSettings(); }}
+                  title={trans('settings.pro_extension_manage')}
+                  aria-label={trans('settings.pro_extension_manage')}
+                >
+                  Pro
+                </button>
+              )}
               <button
                 class="btn"
                 style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
@@ -16209,7 +16222,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       <aside class={`sidebar${!isMobile ? ' sidebar-desktop-hidden' : ''}`}>
         <div class="sidebar-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span>IM.codes</span>
-          <span style={{ display: 'flex', gap: '4px' }}>
+          <span style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+            {hasNativeProPlugin() && (
+              <button
+                type="button"
+                class="mobile-sidebar-hdr-btn mobile-sidebar-pro-btn"
+                data-testid="sidebar-pro-settings-btn"
+                onClick={() => { void openNativeProSettings(); }}
+                title={trans('settings.pro_extension_manage')}
+                aria-label={trans('settings.pro_extension_manage')}
+              >Pro</button>
+            )}
             {isAdmin && (
               <button
                 onClick={() => setShowAdminPage(true)}
@@ -17154,6 +17177,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             <div class="mobile-sidebar-header">
               <span style={{ fontWeight: 700, fontSize: 14, color: '#e2e8f0' }}>IM.codes</span>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', minWidth: 0 }}>
+                {hasNativeProPlugin() && (
+                  <button
+                    type="button"
+                    class="mobile-sidebar-hdr-btn mobile-sidebar-pro-btn"
+                    data-testid="mobile-pro-settings-btn"
+                    onClick={() => {
+                      void openNativeProSettings();
+                      closeSidebar();
+                    }}
+                    title={trans('settings.pro_extension_manage')}
+                    aria-label={trans('settings.pro_extension_manage')}
+                  >Pro</button>
+                )}
                 <button
                   class="mobile-sidebar-hdr-btn"
                   onClick={() => { handleBackToDashboard(); closeSidebar(); }}
