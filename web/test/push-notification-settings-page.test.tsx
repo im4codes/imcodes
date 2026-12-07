@@ -8,6 +8,7 @@ import {
   resetAndroidBackgroundPushStateForTesting,
   resetPushNotificationPreferencesStateForTesting,
 } from '../src/push-notifications.js';
+import { resetNativeProLiveActivitySyncForTesting } from '../src/pro-extension.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
@@ -94,6 +95,7 @@ describe('SettingsPage push notification settings', () => {
   beforeEach(() => {
     localStorage.clear();
     resetPushNotificationPreferencesStateForTesting();
+    resetNativeProLiveActivitySyncForTesting();
     apiFetchMock.mockReset().mockResolvedValue({
       ok: true,
       types: DEFAULT_PUSH_NOTIFICATION_TYPES,

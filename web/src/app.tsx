@@ -520,6 +520,7 @@ import {
   initPushNotifications,
   resetPushBadge,
   stopAndroidBackgroundPushOnLogout,
+  getCurrentPushNotificationEditGeneration,
   getLocalPushNotificationPreferences,
   getLocalPushEnabledServers,
   fetchPushNotificationSettings,
@@ -563,10 +564,11 @@ import {
   type PendingSharedSessionUpload,
   type SharedPayload,
 } from './services/share-receiver.js';
+import { buildLiveActivityProjection } from '@shared/live-activity.js';
 import {
-  buildNativeProActiveItems,
   getNativeProLiveActivityPreferences,
   hasNativeProPlugin,
+  noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProSettings,
   resolveProSessionLabelTarget,
   setNativeProLiveActivityPreferences,
@@ -1392,9 +1394,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ));
   const pushPreferencesRef = useRef<PushNotificationType[]>(pushPreferences);
   pushPreferencesRef.current = pushPreferences;
-  const lastNativeSyncedMainSessionsOnlyRef = useRef<boolean | null>(null);
+  const pushPrefVersionRef = useRef(0);
+  const [pushPrefsHydrated, setPushPrefsHydrated] = useState(false);
   const applyMainSessionsOnlyFromNative = useCallback((mainSessionsOnly: boolean) => {
-    lastNativeSyncedMainSessionsOnlyRef.current = mainSessionsOnly;
+    if (typeof noteNativeProLiveActivityPreferenceConfirmed === 'function') {
+      noteNativeProLiveActivityPreferenceConfirmed(mainSessionsOnly);
+    }
+    pushPrefVersionRef.current += 1;
     const current = pushPreferencesRef.current;
     const currentlyMainOnly = !current.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     if (currentlyMainOnly === mainSessionsOnly) return;
@@ -2742,8 +2748,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: event.payload ?? {} }));
         return;
       }
-      if (event.event === 'liveActivityPreferencesChanged') {
-        applyMainSessionsOnlyFromNative(event.payload?.mainSessionsOnly !== false);
+      if (event.event === 'liveActivityPreferencesChanged' && typeof event.payload?.mainSessionsOnly === 'boolean') {
+        applyMainSessionsOnlyFromNative(event.payload.mainSessionsOnly);
       }
     });
   }, []);
@@ -3187,6 +3193,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let disposed = false;
     const unsubscribeTypes = typeof subscribePushNotificationPreferences === 'function'
       ? subscribePushNotificationPreferences((next) => {
+        pushPrefVersionRef.current += 1;
         pushPreferencesRef.current = next;
         setPushPreferences(next);
       })
@@ -3208,10 +3215,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setPushEnabledServers(localServers);
     }
     if (typeof fetchPushNotificationSettings === 'function') {
+      const startVersion = pushPrefVersionRef.current;
+      const startGen = typeof getCurrentPushNotificationEditGeneration === 'function'
+        ? getCurrentPushNotificationEditGeneration()
+        : 0;
       void fetchPushNotificationSettings().then(async (snapshot) => {
         if (disposed) return;
+        const dirtyNow = typeof hasUnsyncedPushNotificationEdits === 'function' && hasUnsyncedPushNotificationEdits();
+        const currentGen = typeof getCurrentPushNotificationEditGeneration === 'function'
+          ? getCurrentPushNotificationEditGeneration()
+          : 0;
+        const staleRead = dirtyNow || pushPrefVersionRef.current !== startVersion || currentGen !== startGen;
         if (snapshot) {
-          if (snapshot.types !== null && (typeof hasUnsyncedPushNotificationEdits !== 'function' || !hasUnsyncedPushNotificationEdits())) {
+          if (snapshot.types !== null && !staleRead) {
+            pushPrefVersionRef.current += 1;
             pushPreferencesRef.current = snapshot.types;
             setPushPreferences(snapshot.types);
           }
@@ -3222,15 +3239,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           return;
         }
         if (
-          hasNativeProPlugin()
+          !staleRead
+          && hasNativeProPlugin()
           && typeof getNativeProLiveActivityPreferences === 'function'
-          && (typeof hasUnsyncedPushNotificationEdits !== 'function' || !hasUnsyncedPushNotificationEdits())
         ) {
           const nativePrefs = await getNativeProLiveActivityPreferences();
-          if (disposed) return;
-          applyMainSessionsOnlyFromNative(nativePrefs.mainSessionsOnly !== false);
+          if (disposed || !nativePrefs) return;
+          const afterDirty = typeof hasUnsyncedPushNotificationEdits === 'function' && hasUnsyncedPushNotificationEdits();
+          const afterGen = typeof getCurrentPushNotificationEditGeneration === 'function'
+            ? getCurrentPushNotificationEditGeneration()
+            : 0;
+          if (afterDirty || pushPrefVersionRef.current !== startVersion || afterGen !== startGen) {
+            return;
+          }
+          applyMainSessionsOnlyFromNative(nativePrefs.mainSessionsOnly);
         }
+      }).finally(() => {
+        if (!disposed) setPushPrefsHydrated(true);
       });
+    } else {
+      setPushPrefsHydrated(true);
     }
     const onVisible = () => {
       if (document.visibilityState === 'visible' && typeof fetchPushNotificationSettings === 'function') {
@@ -3240,20 +3268,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       disposed = true;
+      setPushPrefsHydrated(false);
       unsubscribeTypes();
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [auth]);
+  }, [auth, applyMainSessionsOnlyFromNative]);
 
   useEffect(() => {
-    if (!auth || !hasNativeProPlugin()) return;
+    if (!auth || !pushPrefsHydrated || !hasNativeProPlugin()) return;
     if (typeof setNativeProLiveActivityPreferences !== 'function') return;
     const mainSessionsOnly = !pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
-    if (lastNativeSyncedMainSessionsOnlyRef.current === mainSessionsOnly) return;
-    lastNativeSyncedMainSessionsOnlyRef.current = mainSessionsOnly;
     void setNativeProLiveActivityPreferences(mainSessionsOnly);
-  }, [auth, pushPreferences]);
+  }, [auth, pushPreferences, pushPrefsHydrated]);
 
   // PC App auto-registration as a shared remote ASR provider + client provider freshness sync.
   useEffect(() => {
@@ -15291,27 +15318,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     const runningMain = visibleMainSessions.filter((session) => isWorkingSessionState(session.state));
     const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
-    const filteredSubs = includeSubSessions ? subSessions : [];
-    const filteredRunningSubs = includeSubSessions ? runningSubs : [];
-    const filteredPendingQuestions = includeSubSessions
-      ? pendingQuestions
-      : pendingQuestions.filter((q) => !isSubSessionName(q.sessionName));
-    const runningCount = runningMain.length + filteredRunningSubs.length;
-    const totalCount = Math.max(runningCount, visibleMainSessions.length + filteredSubs.length);
-    const waitingCount = filteredPendingQuestions.length;
-    const locale = (i18n?.resolvedLanguage || i18n?.language || '').trim() || undefined;
-    const urgentPrompt = filteredPendingQuestions[0]?.questions
-      .map((item) => item.question.trim())
-      .find(Boolean) || undefined;
-    const activeInfo = (activeSession
-      ? visibleMainSessions.find((session) => session.name === activeSession)
-      : undefined) ?? runningMain[0] ?? visibleMainSessions[0];
-    const activeLabel = activeInfo?.label?.trim()
-      || activeInfo?.project?.trim()
-      || activeInfo?.name
-      || (includeSubSessions ? (runningSubs[0]?.label?.trim() || runningSubs[0]?.sessionName) : undefined)
-      || undefined;
-    const activeItems = buildNativeProActiveItems(
+    const projection = buildLiveActivityProjection(
       {
         visibleMainSessions,
         subSessions,
@@ -15324,6 +15331,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       },
       { includeSubSessions },
     );
+    const runningCount = projection.runningCount;
+    const totalCount = projection.totalCount;
+    const waitingCount = projection.waitingCount;
+    const locale = (i18n?.resolvedLanguage || i18n?.language || '').trim() || undefined;
+    const urgentPrompt = projection.attentionDetail || undefined;
+    const activeInfo = (activeSession
+      ? visibleMainSessions.find((session) => session.name === activeSession)
+      : undefined) ?? runningMain[0] ?? visibleMainSessions[0];
+    const activeLabel = projection.attentionItem?.label
+      || activeInfo?.label?.trim()
+      || activeInfo?.project?.trim()
+      || activeInfo?.name
+      || projection.activeItems[0]?.label
+      || undefined;
+    const activeItems = projection.activeItems;
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
     const timer = setTimeout(() => {

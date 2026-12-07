@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildLiveActivityProjection } from '../../shared/live-activity.js';
 import {
   buildNativeProActiveItems,
   checkCanAddCustomServer,
@@ -13,6 +14,7 @@ import {
   openNativeProSettings,
   polishTranscriptViaNativePro,
   readSyncedCustomServersFromNativePro,
+  resetNativeProLiveActivitySyncForTesting,
   resolveProSessionLabelTarget,
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
@@ -25,10 +27,12 @@ import {
 
 describe('pro-extension thin Capacitor bridge', () => {
   beforeEach(() => {
+    resetNativeProLiveActivitySyncForTesting();
     vi.unstubAllGlobals();
   });
 
   afterEach(() => {
+    resetNativeProLiveActivitySyncForTesting();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -811,9 +815,9 @@ describe('pro-extension thin Capacitor bridge', () => {
       },
     ]);
 
-    // Safe fallback when native Pro plugin is absent or throws
+    // Safe fallback when native Pro plugin is absent, malformed, or throws: getter returns null (never overwrites opt-in)
     vi.unstubAllGlobals();
-    expect(await getNativeProLiveActivityPreferences()).toEqual({ mainSessionsOnly: true });
+    expect(await getNativeProLiveActivityPreferences()).toBeNull();
     await expect(setNativeProLiveActivityPreferences(false)).resolves.toBeUndefined();
 
     const failingPlugin = {
@@ -824,7 +828,85 @@ describe('pro-extension thin Capacitor bridge', () => {
       isNativePlatform: () => true,
       Plugins: { ImcodesPro: failingPlugin },
     });
-    expect(await getNativeProLiveActivityPreferences()).toEqual({ mainSessionsOnly: true });
+    expect(await getNativeProLiveActivityPreferences()).toBeNull();
     await expect(setNativeProLiveActivityPreferences(false)).resolves.toBeUndefined();
+
+    // Non-boolean / empty payloads from getter or event are rejected
+    const malformedListeners = new Map<string, (raw: Record<string, unknown>) => void>();
+    const setMock = vi.fn(async () => undefined);
+    const malformedPlugin = {
+      getLiveActivityPreferences: vi.fn(async () => ({} as { mainSessionsOnly?: boolean })),
+      setLiveActivityPreferences: setMock,
+      addListener: vi.fn(async (evt: string, fn: (raw: Record<string, unknown>) => void) => {
+        malformedListeners.set(evt, fn);
+        return { remove: vi.fn(async () => undefined) };
+      }),
+    };
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: malformedPlugin },
+    });
+    expect(await getNativeProLiveActivityPreferences()).toBeNull();
+
+    const receivedPrefs: unknown[] = [];
+    const unsub = subscribeNativeProEvents((ev) => receivedPrefs.push(ev));
+    await Promise.resolve();
+    malformedListeners.get('liveActivityPreferencesChanged')?.({});
+    malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: 'true' });
+    expect(receivedPrefs).toEqual([]);
+
+    // Shared deduplication + failed write does NOT mark confirmed + rapid reverse toggle suppresses stale echo
+    setMock.mockRejectedValueOnce(new Error('transient'));
+    await setNativeProLiveActivityPreferences(false);
+    expect(setMock).toHaveBeenCalledTimes(1);
+    await setNativeProLiveActivityPreferences(false);
+    expect(setMock).toHaveBeenCalledTimes(2);
+    await setNativeProLiveActivityPreferences(false);
+    expect(setMock).toHaveBeenCalledTimes(2);
+
+    let resolveSlowTrue: (() => void) | undefined;
+    setMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveSlowTrue = r; }));
+    const slowToggle = setNativeProLiveActivityPreferences(true);
+    await vi.waitFor(() => expect(resolveSlowTrue).toBeTypeOf('function'));
+    malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
+    expect(receivedPrefs).toEqual([]);
+    resolveSlowTrue!();
+    await slowToggle;
+    malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
+    expect(receivedPrefs).toEqual([{ event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: false } }]);
+    unsub();
+
+    // Shared projection parity: main permission, blocked task with idle main, cross-server same-name main/sub, known non-prefix sub
+    const parityInputs = {
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { name: 'shared_name', label: 'Srv1 Main', agentType: 'claude-code-sdk', state: 'permission', serverId: 'srv-1' },
+      ],
+      subSessions: [
+        { sessionName: 'shared_name', label: 'Srv2 Sub', type: 'codex-sdk', state: 'running', serverId: 'srv-2' },
+        { sessionName: 'custom_non_prefix_sub', label: 'Custom Sub', type: 'agy-sdk', state: 'permission', serverId: 'srv-1' },
+      ],
+      runningMain: [],
+      runningSubs: [
+        { sessionName: 'shared_name', label: 'Srv2 Sub', type: 'codex-sdk', state: 'running', serverId: 'srv-2' },
+      ],
+      pendingQuestions: [
+        { serverId: 'srv-1', sessionName: 'custom_non_prefix_sub', questions: [{ question: 'Non-prefix sub wait?' }] },
+      ],
+      activeTasks: [
+        { serverId: 'srv-1', taskId: 'tsk_blocked_1', title: 'Blocked Card', status: 'blocked', round: 1, executorLabel: 'custom_non_prefix_sub' },
+      ],
+    };
+    const defaultProj = buildLiveActivityProjection(parityInputs, { includeSubSessions: false });
+    expect(defaultProj.runningCount).toBe(0);
+    expect(defaultProj.waitingCount).toBe(2);
+    expect(defaultProj.totalCount).toBe(2);
+    expect(defaultProj.activeItems.map((i) => i.label)).toEqual(['Blocked Card', 'Srv1 Main']);
+    expect(defaultProj.activeItems[0]?.badge).toBe('ag');
+
+    const optInProj = buildLiveActivityProjection(parityInputs, { includeSubSessions: true });
+    expect(optInProj.runningCount).toBe(1);
+    expect(optInProj.waitingCount).toBe(3);
+    expect(optInProj.totalCount).toBe(4);
   });
 });

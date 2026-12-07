@@ -301,6 +301,7 @@ vi.mock('../src/push-notifications.js', () => ({
   stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
   clearNativePushReplyAuth: vi.fn(async () => undefined),
   getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
+  getCurrentPushNotificationEditGeneration: vi.fn(() => 0),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
   subscribePushNotificationPreferences: vi.fn(() => () => {}),
@@ -20814,14 +20815,317 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       );
       await waitFor(() => {
         const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
-        expect(lastCall?.runningCount).toBe(2);
+        expect(lastCall?.runningCount).toBe(1);
         expect(lastCall?.totalCount).toBe(2);
         expect(lastCall?.waitingCount).toBe(1);
         expect(lastCall?.urgentPrompt).toBe('Hidden sub question?');
       });
       expect(setLiveActivityPreferencesMock).not.toHaveBeenCalled();
+
+      // Malformed/empty liveActivityPreferencesChanged payload is ignored cleanly
+      await act(async () => {
+        nativeListeners.get('liveActivityPreferencesChanged')?.({});
+        nativeListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: 'true' });
+      });
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.waitingCount).toBe(1);
+      });
     } finally {
       view.unmount();
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
+  it('matches server projection counts for main permission + blocked tasks, preserves opt-in when GET fails & getter is null, and rejects delayed stale getter after edit', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    const setLiveActivityPreferencesMock = vi.fn(async () => undefined);
+    let resolveDelayedGetter!: (val: { mainSessionsOnly: boolean }) => void;
+    const getLiveActivityPreferencesMock = vi.fn(
+      () => new Promise<{ mainSessionsOnly: boolean }>((resolve) => { resolveDelayedGetter = resolve; }),
+    );
+    const nativeListeners = new Map<string, (payload: Record<string, unknown>) => void>();
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async (evt: string, cb: (payload: Record<string, unknown>) => void) => {
+            nativeListeners.set(evt, cb);
+            return { remove: vi.fn(async () => undefined) };
+          }),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+          getLiveActivityPreferences: getLiveActivityPreferencesMock,
+          setLiveActivityPreferences: setLiveActivityPreferencesMock,
+        },
+      },
+    });
+
+    const pushMod = await import('../src/push-notifications.js');
+    const defaultLocalPrefs = [
+      'task_complete',
+      'waiting_input',
+      'session_error',
+      'task_pair_done',
+      'task_pair_paused',
+      'remote_desktop',
+    ];
+    vi.mocked(pushMod.getLocalPushNotificationPreferences).mockReturnValue(defaultLocalPrefs);
+    vi.mocked(pushMod.fetchPushNotificationSettings).mockResolvedValueOnce(null);
+    vi.mocked(pushMod.syncPushNotificationPreferences).mockClear();
+
+    const subEntry = {
+      id: 'sub-custom',
+      serverId: 'srv-1',
+      sessionName: 'custom_worker_sub',
+      parentSession: 'deck_srv1_a',
+      type: 'codex-sdk',
+      runtimeType: 'transport',
+      label: 'Custom Worker',
+      state: 'running',
+      closedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    useSubSessionsState.subSessions = [subEntry];
+    useSubSessionsState.visibleSubSessions = [subEntry];
+    useSubSessionsState.loadedServerId = 'srv-1';
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'permission' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const taskWsInstances: Array<{
+      readyState: number;
+      open: () => void;
+      emitMessage: (data: unknown) => void;
+    }> = [];
+    class MockGlobalTaskWs {
+      static readonly OPEN = 1;
+      readyState = 0;
+      private listeners = new Map<string, Set<(ev: any) => void>>();
+      constructor() {
+        const self = this;
+        taskWsInstances.push({
+          get readyState() { return self.readyState; },
+          open: () => {
+            self.readyState = 1;
+            for (const fn of self.listeners.get('open') ?? []) fn({});
+          },
+          emitMessage: (payload: unknown) => {
+            const ev = { data: JSON.stringify(payload) };
+            for (const fn of self.listeners.get('message') ?? []) fn(ev);
+          },
+        });
+      }
+      addEventListener(type: string, fn: (ev: any) => void) {
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+      }
+      removeEventListener(type: string, fn: (ev: any) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal('WebSocket', MockGlobalTaskWs);
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(taskWsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(nativeListeners.has('liveActivityPreferencesChanged')).toBe(true));
+      await waitFor(() => expect(getLiveActivityPreferencesMock).toHaveBeenCalledTimes(1));
+
+      // User toggles via native event while delayed getter is STILL pending; delayed getter resolving mainSessionsOnly=true MUST be ignored!
+      await act(async () => {
+        nativeListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
+      });
+      await act(async () => {
+        resolveDelayedGetter({ mainSessionsOnly: true });
+      });
+      await Promise.resolve();
+      // Opt-in MUST remain intact (no sync reverting to default without live_activity_subsession)
+      expect(pushMod.syncPushNotificationPreferences).not.toHaveBeenCalledWith(
+        expect.not.arrayContaining(['live_activity_subsession']),
+      );
+
+      // Verify projection counts parity for main permission + blocked task + non-prefix sub
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      ws1.connected = true;
+      const taskWs = taskWsInstances[taskWsInstances.length - 1]!;
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'permission' },
+          ],
+        });
+        taskWs.open();
+        taskWs.emitMessage({
+          type: 'global_tasks.snapshot',
+          tasks: [
+            {
+              serverId: 'srv-1',
+              serverName: 'Server One',
+              serverOnline: true,
+              projectName: 'Alpha',
+              brainSession: 'deck_srv1_a',
+              taskId: 'tsk_blk_1',
+              title: 'Blocked Task',
+              status: 'blocked',
+              round: 1,
+              checklist: { total: 1, implemented: 0, audited: 0 },
+              executorLabel: 'custom_worker_sub',
+              createdAt: 1_700_000_000_000,
+              updatedAt: 1_700_000_000_000,
+              isTerminal: false,
+              needsAttention: true,
+            },
+          ],
+          servers: [{ id: 'srv-1', name: 'Server One', online: true }],
+          ts: Date.now(),
+        });
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.runningCount).toBe(1); // Custom Worker sub opted in
+        expect(lastCall?.waitingCount).toBe(2); // Blocked Task + Alpha main permission
+        expect(lastCall?.totalCount).toBe(3);
+      });
+    } finally {
+      view.unmount();
+      vi.mocked(pushMod.getLocalPushNotificationPreferences).mockReturnValue(defaultLocalPrefs);
+      globalTaskModeStore.clearSessionState();
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
+  it('preserves local live_activity_subsession opt-in when GET fails (null) and older native plugin lacks getLiveActivityPreferences', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+        },
+      },
+    });
+
+    const pushMod = await import('../src/push-notifications.js');
+    const defaultLocalPrefs = [
+      'task_complete',
+      'waiting_input',
+      'session_error',
+      'task_pair_done',
+      'task_pair_paused',
+      'remote_desktop',
+    ];
+    vi.mocked(pushMod.getLocalPushNotificationPreferences).mockReturnValue([
+      ...defaultLocalPrefs,
+      'live_activity_subsession',
+    ]);
+    vi.mocked(pushMod.fetchPushNotificationSettings).mockResolvedValueOnce(null);
+    vi.mocked(pushMod.syncPushNotificationPreferences).mockClear();
+
+    const subEntry = {
+      id: 'sub-keep',
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_keep',
+      parentSession: 'deck_srv1_a',
+      type: 'codex-sdk',
+      runtimeType: 'transport',
+      label: 'Kept Sub',
+      state: 'running',
+      closedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    useSubSessionsState.subSessions = [subEntry];
+    useSubSessionsState.visibleSubSessions = [subEntry];
+    useSubSessionsState.loadedServerId = 'srv-1';
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      ws1.connected = true;
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.runningCount).toBe(1);
+        expect(lastCall?.activeItems).toEqual([
+          { label: 'Kept Sub', badge: 'cx', colorHex: '#d97706', state: 'running', serverId: 'srv-1', sessionName: 'deck_sub_keep' },
+        ]);
+      });
+      expect(pushMod.syncPushNotificationPreferences).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      vi.mocked(pushMod.getLocalPushNotificationPreferences).mockReturnValue(defaultLocalPrefs);
       nativeState.value = false;
       vi.unstubAllGlobals();
     }

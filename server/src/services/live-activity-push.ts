@@ -23,6 +23,8 @@ import {
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+  PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
+  PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   resolveEffectivePushEnabledServerIds,
@@ -605,11 +607,29 @@ async function buildContentStateForUser(
     tokenNotificationTypeLists,
     { type: PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION },
   );
-  const pushEventExcludedBySubFilter = !includeSubSessionsInLiveActivity && isSubSessionPushEvent({
-    type: pushEvent?.type,
-    data: pushEvent?.data,
-    eventType: pushEvent?.data?.type,
-  });
+  const isKnownOrPrefixedSub = (serverId: string | null | undefined, sessionName: string): boolean => {
+    const sid = serverId?.trim() || '';
+    const key = `${sid}\u0000${sessionName}`;
+    return isSubSessionName(sessionName)
+      || (!mainByServerAndName.has(key) && subParentByKey.has(key));
+  };
+  const pushEventSession = pushEvent?.data?.session?.trim() || '';
+  const isTaskOrSecurityPushEvent =
+    pushEvent?.data?.type === 'task_pair.event'
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
+    || pushEvent?.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+  const pushEventExcludedBySubFilter =
+    !includeSubSessionsInLiveActivity
+    && (
+      isSubSessionPushEvent({
+        type: pushEvent?.type,
+        data: pushEvent?.data,
+        eventType: pushEvent?.data?.type,
+      })
+      || (Boolean(pushEventSession) && !isTaskOrSecurityPushEvent && isKnownOrPrefixedSub(pushEvent?.serverId, pushEventSession))
+    );
   const pushEventAllowedInContentState = pushEventMatchesAccess && !pushEventExcludedBySubFilter;
 
   const projection = buildLiveActivityProjection(
@@ -647,17 +667,22 @@ async function buildContentStateForUser(
     isAutoCreatedSubSessionName(sessionName)
     || (serverId ? suppressedAutoSubKeys.has(`${serverId}\u0000${sessionName}`) : false);
 
+  const subAlertSessionRef = (sessionName: string): string =>
+    isSubSessionName(sessionName) ? sessionName : `deck_sub_${sessionName}`;
+
   const isSubRunningStartAllowed = (serverId: string | null | undefined, sessionName: string): boolean =>
-    !isSuppressedAutoSub(serverId, sessionName)
+    includeSubSessionsInLiveActivity
+    && !isSuppressedAutoSub(serverId, sessionName)
     && isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, {
-      session: sessionName,
+      session: subAlertSessionRef(sessionName),
     });
 
   const isSubWaitingAlertAllowed = (serverId: string | null | undefined, sessionName: string): boolean =>
-    !isSuppressedAutoSub(serverId, sessionName)
+    includeSubSessionsInLiveActivity
+    && !isSuppressedAutoSub(serverId, sessionName)
     && isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, {
       type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
-      session: sessionName,
+      session: subAlertSessionRef(sessionName),
     });
 
   const alertSubSessions = subSessions.map((sub) => (
@@ -669,7 +694,10 @@ async function buildContentStateForUser(
     (sub) => !sub.suppressedAuto && isSubRunningStartAllowed(sub.serverId, sub.sessionName),
   );
   const alertPendingQuestions = pendingQuestions.filter(
-    (q) => !q.suppressedAuto && (!isSubSessionName(q.sessionName) || isSubWaitingAlertAllowed(q.serverId, q.sessionName)),
+    (q) =>
+      !q.suppressedAuto
+      && (!isKnownOrPrefixedSub(q.serverId, q.sessionName)
+        || isSubWaitingAlertAllowed(q.serverId, q.sessionName)),
   );
 
   const alertProjection = buildLiveActivityProjection(
@@ -682,26 +710,26 @@ async function buildContentStateForUser(
       activeTasks,
       globalBrains: snapshot?.brains,
     },
-    { includeKey: true, includeSubSessions: true },
+    { includeKey: true, includeSubSessions: includeSubSessionsInLiveActivity },
   );
 
   const alertWaitingCount =
-    pushEventMatchesAccess && attentionAlert && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    pushEventAllowedInContentState && attentionAlert && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
       ? Math.max(1, alertProjection.waitingCount)
       : alertProjection.waitingCount;
   const startActiveLabel = cleanLabel(alertProjection.attentionItem?.label)
     ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
     ?? cleanLabel(alertProjection.activeItems[0]?.label)
-    ?? (pushEventMatchesAccess && attentionAlert ? cleanLabel(pushEvent?.title) : undefined);
+    ?? (pushEventAllowedInContentState && attentionAlert ? cleanLabel(pushEvent?.title) : undefined);
   const startUrgentPrompt =
-    pushEventMatchesAccess && attentionAlert && isUrgentPromptEventType(pushEvent?.type)
+    pushEventAllowedInContentState && attentionAlert && isUrgentPromptEventType(pushEvent?.type)
       ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(alertProjection.attentionDetail))
       : cleanUrgentPrompt(alertProjection.attentionDetail);
   const startEligible =
     alertProjection.runningCount > 0
     || alertWaitingCount > 0
     || alertProjection.nonTerminalTaskCount > 0
-    || (Boolean(attentionAlert) && pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE);
+    || (pushEventAllowedInContentState && Boolean(attentionAlert) && pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE);
 
   return {
     contentState: {

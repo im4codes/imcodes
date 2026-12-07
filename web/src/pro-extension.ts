@@ -62,7 +62,7 @@ export type NativeProEventPayload =
   | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string; label?: string } }
   | { event: 'proOpenTask'; payload?: { taskId?: string; serverId?: string; sessionName?: string } }
   | { event: 'liveActivityToken'; payload?: NativeProLiveActivityTokenPayload }
-  | { event: 'liveActivityPreferencesChanged'; payload?: { mainSessionsOnly?: boolean } };
+  | { event: 'liveActivityPreferencesChanged'; payload: { mainSessionsOnly: boolean } };
 
 export const buildNativeProActiveItems = buildLiveActivityActiveItems;
 
@@ -377,27 +377,113 @@ export async function triggerNativeProHapticSignature(kind: NativeProHapticKind)
   }
 }
 
-export async function getNativeProLiveActivityPreferences(): Promise<{ mainSessionsOnly: boolean }> {
+const PROGRAMMATIC_ECHO_TTL_MS = 2_000;
+let liveActivityPrefSyncedPlugin: NativeProPluginContract | null = null;
+let liveActivityPrefSetterQueue: Promise<void> = Promise.resolve();
+let liveActivityPrefSetterSeq = 0;
+let liveActivityPrefDesired: boolean | null = null;
+let liveActivityPrefConfirmed: boolean | null = null;
+let liveActivityPrefInFlightCount = 0;
+const liveActivityPrefProgrammaticEchoes: Array<{ value: boolean; seq: number; expiresAt: number }> = [];
+
+function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | null): void {
+  if (plugin === liveActivityPrefSyncedPlugin) return;
+  liveActivityPrefSyncedPlugin = plugin;
+  liveActivityPrefSetterSeq += 1;
+  liveActivityPrefDesired = null;
+  liveActivityPrefConfirmed = null;
+  liveActivityPrefInFlightCount = 0;
+  liveActivityPrefProgrammaticEchoes.length = 0;
+}
+
+export function resetNativeProLiveActivitySyncForTesting(): void {
+  liveActivityPrefSyncedPlugin = null;
+  liveActivityPrefSetterQueue = Promise.resolve();
+  liveActivityPrefSetterSeq = 0;
+  liveActivityPrefDesired = null;
+  liveActivityPrefConfirmed = null;
+  liveActivityPrefInFlightCount = 0;
+  liveActivityPrefProgrammaticEchoes.length = 0;
+}
+
+export function noteNativeProLiveActivityPreferenceConfirmed(mainSessionsOnly: boolean): void {
   const plugin = getNativeProPlugin();
+  ensureLiveActivityPrefPluginScope(plugin);
+  liveActivityPrefDesired = mainSessionsOnly;
+  liveActivityPrefConfirmed = mainSessionsOnly;
+}
+
+function consumeProgrammaticEcho(value: boolean): boolean {
+  const now = Date.now();
+  while (liveActivityPrefProgrammaticEchoes.length > 0 && liveActivityPrefProgrammaticEchoes[0]!.expiresAt <= now) {
+    liveActivityPrefProgrammaticEchoes.shift();
+  }
+  const idx = liveActivityPrefProgrammaticEchoes.findIndex((entry) => entry.value === value);
+  if (idx !== -1) {
+    liveActivityPrefProgrammaticEchoes.splice(idx, 1);
+    return true;
+  }
+  // No matching programmatic echo: clear stale entries when native user initiates an opposite event
+  liveActivityPrefProgrammaticEchoes.length = 0;
+  return false;
+}
+
+export async function getNativeProLiveActivityPreferences(): Promise<{ mainSessionsOnly: boolean } | null> {
+  const plugin = getNativeProPlugin();
+  ensureLiveActivityPrefPluginScope(plugin);
   if (!plugin || typeof plugin.getLiveActivityPreferences !== 'function') {
-    return { mainSessionsOnly: true };
+    return null;
   }
   try {
     const res = await plugin.getLiveActivityPreferences();
-    return { mainSessionsOnly: res?.mainSessionsOnly !== false };
+    if (!res || typeof res.mainSessionsOnly !== 'boolean') {
+      return null;
+    }
+    return { mainSessionsOnly: res.mainSessionsOnly };
   } catch {
-    return { mainSessionsOnly: true };
+    return null;
   }
 }
 
 export async function setNativeProLiveActivityPreferences(mainSessionsOnly: boolean): Promise<void> {
   const plugin = getNativeProPlugin();
+  ensureLiveActivityPrefPluginScope(plugin);
   if (!plugin || typeof plugin.setLiveActivityPreferences !== 'function') return;
-  try {
-    await plugin.setLiveActivityPreferences({ mainSessionsOnly });
-  } catch {
-    // Optional extension bridge must fail open.
+
+  if (
+    (liveActivityPrefInFlightCount > 0 && liveActivityPrefDesired === mainSessionsOnly)
+    || (liveActivityPrefInFlightCount === 0 && liveActivityPrefConfirmed === mainSessionsOnly)
+  ) {
+    return liveActivityPrefSetterQueue;
   }
+
+  const mySeq = ++liveActivityPrefSetterSeq;
+  liveActivityPrefDesired = mainSessionsOnly;
+  liveActivityPrefInFlightCount += 1;
+
+  const run = liveActivityPrefSetterQueue.then(async () => {
+    try {
+      if (mySeq !== liveActivityPrefSetterSeq) return;
+      ensureLiveActivityPrefPluginScope(plugin);
+      const echoEntry = { value: mainSessionsOnly, seq: mySeq, expiresAt: Date.now() + PROGRAMMATIC_ECHO_TTL_MS };
+      liveActivityPrefProgrammaticEchoes.push(echoEntry);
+      await plugin.setLiveActivityPreferences!({ mainSessionsOnly });
+      echoEntry.expiresAt = Date.now() + PROGRAMMATIC_ECHO_TTL_MS;
+      liveActivityPrefConfirmed = mainSessionsOnly;
+    } catch {
+      if (mySeq === liveActivityPrefSetterSeq) {
+        liveActivityPrefDesired = liveActivityPrefConfirmed;
+      }
+      const idx = liveActivityPrefProgrammaticEchoes.findIndex((entry) => entry.seq === mySeq);
+      if (idx !== -1) liveActivityPrefProgrammaticEchoes.splice(idx, 1);
+      // Optional extension bridge must fail open.
+    } finally {
+      liveActivityPrefInFlightCount = Math.max(0, liveActivityPrefInFlightCount - 1);
+    }
+  });
+
+  liveActivityPrefSetterQueue = run;
+  return run;
 }
 
 export function subscribeNativeProEvents(
@@ -415,6 +501,15 @@ export function subscribeNativeProEvents(
       const pending = plugin.addListener?.(eventName, (raw) => {
         if (disposed) return;
         const payload = raw && typeof raw === 'object' ? raw : undefined;
+        if (eventName === 'liveActivityPreferencesChanged') {
+          if (typeof payload?.mainSessionsOnly !== 'boolean') return;
+          ensureLiveActivityPrefPluginScope(plugin);
+          if (consumeProgrammaticEcho(payload.mainSessionsOnly)) {
+            return;
+          }
+          handler({ event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: payload.mainSessionsOnly } });
+          return;
+        }
         handler({ event: eventName, payload } as NativeProEventPayload);
       });
       void Promise.resolve(pending).then((handle) => {

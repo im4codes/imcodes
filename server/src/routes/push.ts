@@ -23,6 +23,7 @@ import { loadUserAccess } from '../security/user-status.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
+import { scheduleLiveActivityStateUpdate } from '../services/live-activity-push.js';
 import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
@@ -571,6 +572,10 @@ pushRoutes.post('/preferences', async (c) => {
   } catch (err) {
     logger.error({ err, userId }, 'Failed to update push preferences');
     return c.json({ error: 'failed to update push preferences' }, 500);
+  }
+
+  if (sanitizedTypes !== undefined) {
+    scheduleLiveActivityStateUpdate(c.env.DB, c.env, userId);
   }
 
   return c.json({

@@ -502,6 +502,10 @@ export function buildLiveActivityProjection(
     return subByUnscopedName.get(sessionName);
   };
 
+  const isKnownOrPrefixedSub = (sessionName: string, serverId?: string | null): boolean =>
+    isSubSessionName(sessionName)
+    || (!lookupMain(sessionName, serverId) && Boolean(lookupSub(sessionName, serverId)));
+
   const blockedTasks: NormalizedTaskEntry[] = [];
   const reworkTasks: NormalizedTaskEntry[] = [];
   const auditingTasks: NormalizedTaskEntry[] = [];
@@ -539,21 +543,26 @@ export function buildLiveActivityProjection(
   pushTaskBucket(blockedTasks);
 
   let waitingSessionCount = 0;
+  let firstQuestionDetail: string | undefined;
   for (const q of params.pendingQuestions) {
     if (!q.sessionName) continue;
-    if (!includeSubSessions && isSubSessionName(q.sessionName)) continue;
     const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+    if (!includeSubSessions && isKnownOrPrefixedSub(q.sessionName, scopedServerId)) continue;
     const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, q.sessionName) : q.sessionName;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
     waitingSessionCount += 1;
+    const questionDetail = cleanLiveActivityItemDetail(q.questions?.[0]?.question)
+      ?? cleanLiveActivityItemDetail(q.questions?.[0]?.header);
+    if (!firstQuestionDetail && questionDetail) {
+      firstQuestionDetail = questionDetail;
+    }
     const questionEnrichment = {
       ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
       ...(hasTaskEnrichment || includeKey
         ? {
             stage: LIVE_ACTIVITY_STAGE_WAITING,
-            detail: cleanLiveActivityItemDetail(q.questions?.[0]?.question)
-              ?? cleanLiveActivityItemDetail(q.questions?.[0]?.header),
+            detail: questionDetail,
             isAbnormal: true,
           }
         : {}),
@@ -679,7 +688,8 @@ export function buildLiveActivityProjection(
   const attentionItem = fullItems.find((item) => item.state === 'waiting' || item.isAbnormal);
   const attentionDetail =
     attentionItem?.detail
-    ?? fullItems.find((item) => (item.state === 'waiting' || item.isAbnormal) && Boolean(item.detail))?.detail;
+    ?? fullItems.find((item) => (item.state === 'waiting' || item.isAbnormal) && Boolean(item.detail))?.detail
+    ?? firstQuestionDetail;
 
   return {
     activeItems: fullItems.slice(0, MAX_LIVE_ACTIVITY_ACTIVE_ITEMS),
