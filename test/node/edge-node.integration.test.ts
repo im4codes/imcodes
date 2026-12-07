@@ -773,7 +773,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         const resultRec = JSON.parse(await readFile(join(stateDir, 'last-upgrade-result.json'), 'utf8'));
         expect(resultRec.ok).toBe(true);
         expect(resultRec.rolledBack).toBe(false);
-        expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(true);
+        expect(existsSync(`${stagedExeCopy}.upgrade-old`)).toBe(false);
         expect(existsSync(`${stagedExeCopy.replace(/\.exe$/, '')}.manifest.json`)).toBe(true);
       }
     } finally {
