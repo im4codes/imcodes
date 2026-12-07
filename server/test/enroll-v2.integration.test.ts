@@ -3933,6 +3933,43 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
     const legacyLinux = await enrollLegacyNode({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
     const legacyCompat = await enrollLegacyNode({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217 });
 
+    // Deployed TS `modern` Windows x64 and Linux x64 clients unconditionally download
+    // same-version remote-desktop-worker sidecars during upgrade, so bridge stays gated until
+    // matching `2026.12.1-edge.1` workers exist (macOS & glibc217 skip them).
+    const blockedWin = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${legacyWin.serverId}&os=win&arch=x64`,
+      { headers: { authorization: `Bearer ${legacyWin.nodeToken}`, 'X-Server-Id': legacyWin.serverId } },
+    );
+    expect(blockedWin.status).toBe(503);
+    expect(await blockedWin.json()).toMatchObject({ error: 'remote_desktop_worker_not_built' });
+
+    const blockedLinux = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${legacyLinux.serverId}&os=linux&arch=x64`,
+      { headers: { authorization: `Bearer ${legacyLinux.nodeToken}`, 'X-Server-Id': legacyLinux.serverId } },
+    );
+    expect(blockedLinux.status).toBe(503);
+    expect(await blockedLinux.json()).toMatchObject({ error: 'remote_desktop_worker_not_built' });
+
+    await writeRemoteDesktopRelease('2026.12.1-edge.1');
+    const linuxWorkerDir = join(exeDir, 'remote-desktop-worker', REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);
+    await mkdir(linuxWorkerDir, { recursive: true });
+    const linuxWorkerBytes = Buffer.from('FAKE_LINUX_RD_WORKER_EDGE_BRIDGE');
+    await writeFile(join(linuxWorkerDir, REMOTE_DESKTOP_LINUX_WORKER_FILENAME), linuxWorkerBytes);
+    await writeFile(
+      join(linuxWorkerDir, `${REMOTE_DESKTOP_LINUX_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`),
+      JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          fileName: REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+          os: 'linux',
+          arch: 'x64',
+          size: linuxWorkerBytes.length,
+          sha256: sha256(linuxWorkerBytes),
+        },
+        build: { source: 'test', version: '2026.12.1-edge.1' },
+      }),
+    );
+
     for (const check of [
       {
         node: legacyWin,
@@ -4042,6 +4079,168 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
     expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES)).toBe(String(EDGE_LINUX_X64.length));
     expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('2026.12.1-edge.1');
     expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256)).toBeNull();
+  });
+
+  it('never bridges asset=node to edge for FULL or legacy null node_role daemons across GET, HEAD, or external redirect', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'edge-role-fence-'));
+    const prevExeDir = process.env.IMCODES_NODE_EXE_DIR;
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    try {
+    const EDGE_LINUX = Buffer.from('edge-linux-role-fence');
+    const MODERN_LINUX = Buffer.from('modern-linux-role-fence');
+    const WRITE_EDGE = async () => {
+      await writeFile(join(dir, 'imcodes-edge-linux'), EDGE_LINUX);
+      await writeFile(join(dir, 'imcodes-edge-linux.manifest.json'), JSON.stringify({
+        schemaVersion: 1,
+        artifact: {
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          fileName: 'imcodes-edge-linux',
+          size: EDGE_LINUX.length,
+          sha256: sha256(EDGE_LINUX),
+        },
+        build: { version: '2026.12.1-edge.1' },
+      }));
+    };
+    await WRITE_EDGE();
+
+    const userId = 'u_' + hex(4);
+    await createUser(db, userId);
+
+    const makeRoleServer = async (nodeRole: 'full') => {
+      const serverId = 'srv_' + hex(4);
+      const token = 'tok_' + hex(8);
+      await db.execute(
+        `INSERT INTO servers (id, user_id, name, token_hash, status, node_role, exec_enabled, os, arch, created_at)
+         VALUES ($1, $2, $3, $4, 'online', $5, TRUE, 'linux', 'x64', $6)`,
+        [serverId, userId, `role-${nodeRole}`, sha256(token), nodeRole, Date.now()],
+      );
+      return { serverId, token };
+    };
+
+    const fullDaemon = await makeRoleServer(NODE_ROLE.FULL);
+    const app = buildApp();
+
+    // Only edge exists: FULL role requests for asset=node (modern) MUST fail 503 executable_not_built.
+    for (const method of ['GET', 'HEAD'] as const) {
+      const res = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${fullDaemon.serverId}&os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_MODERN}`,
+        {
+          method,
+          headers: {
+            authorization: `Bearer ${fullDaemon.token}`,
+            'X-Server-Id': fullDaemon.serverId,
+          },
+        },
+      );
+      expect(res.status).toBe(503);
+    }
+
+    // Even once a genuine modern artifact exists alongside edge, FULL role MUST receive modern, never edge.
+    await writeFile(join(dir, 'imcodes-node-linux'), MODERN_LINUX);
+    await writeFile(join(dir, 'imcodes-node-linux.manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        fileName: 'imcodes-node-linux',
+        size: MODERN_LINUX.length,
+        sha256: sha256(MODERN_LINUX),
+      },
+      build: { version: '2026.7.1234-dev.5' },
+    }));
+    artifactCatalog.invalidate(dir, 'linux', 'x64', CONTROLLED_NODE_ABI_MODERN);
+
+    const headRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${fullDaemon.serverId}&os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_MODERN}`,
+      {
+        method: 'HEAD',
+        headers: {
+          authorization: `Bearer ${fullDaemon.token}`,
+          'X-Server-Id': fullDaemon.serverId,
+        },
+      },
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME)).toBe('imcodes-node-linux');
+    expect(headRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(MODERN_LINUX));
+
+    const getRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${fullDaemon.serverId}&os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_MODERN}`,
+      {
+        headers: {
+          authorization: `Bearer ${fullDaemon.token}`,
+          'X-Server-Id': fullDaemon.serverId,
+        },
+      },
+    );
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME)).toBe('imcodes-node-linux');
+    expect(Buffer.from(await getRes.arrayBuffer())).toEqual(MODERN_LINUX);
+
+    // With external artifact distribution enabled, FULL daemon redirect targets modern, never edge.
+    await writeFile(join(dir, CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME), JSON.stringify({
+      schemaVersion: CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+      version: '2026.7.1234-dev.5',
+      generatedAt: new Date().toISOString(),
+      artifacts: {
+        'node:linux:x64': {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          assetFilename: 'imcodes-node-linux',
+          relativePath: 'imcodes-node-linux',
+          sha256: sha256(MODERN_LINUX),
+          sizeBytes: MODERN_LINUX.length,
+          version: '2026.7.1234-dev.5',
+        },
+        'node:linux:x64:edge': {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          assetFilename: 'imcodes-edge-linux',
+          relativePath: 'imcodes-edge-linux',
+          sha256: sha256(EDGE_LINUX),
+          sizeBytes: EDGE_LINUX.length,
+          version: '2026.12.1-edge.1',
+        },
+      },
+    }));
+    const redirectApp = new Hono();
+    redirectApp.use('*', async (c, next) => {
+      (c as unknown as { env: Record<string, unknown> }).env = {
+        DB: db,
+        BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+        JWT_SIGNING_KEY: 'unused',
+        SERVER_URL: 'http://localhost',
+        CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: 'im4codes/imcodes',
+      };
+      await next();
+    });
+    redirectApp.route('/api/enroll', createEnrollRoutes(artifactCatalog));
+    const redirectRes = await redirectApp.request(
+      `/api/enroll/v2/node-artifact?serverId=${fullDaemon.serverId}&os=linux&arch=x64&${CONTROLLED_NODE_ABI_PROFILE_FIELD}=${CONTROLLED_NODE_ABI_MODERN}`,
+      {
+        headers: {
+          authorization: `Bearer ${fullDaemon.token}`,
+          'X-Server-Id': fullDaemon.serverId,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+        },
+      },
+    );
+    expect(redirectRes.status).toBe(302);
+    expect(redirectRes.headers.get('Location')).toContain('imcodes-node-linux');
+    expect(redirectRes.headers.get('Location')).not.toContain('imcodes-edge-linux');
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(MODERN_LINUX));
+    } finally {
+      if (prevExeDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
+      else process.env.IMCODES_NODE_EXE_DIR = prevExeDir;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

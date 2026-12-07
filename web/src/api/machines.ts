@@ -318,7 +318,7 @@ function normalizeArtifact(raw: unknown): ControlledNodeArtifactMetadata | null 
   const abiProfile = normalizeControlledNodeAbiProfile(raw.abiProfile);
   if (!abiProfile || !isCanonicalControlledNodePair(os, arch, abiProfile)) return null;
   return { os, arch, filename, sizeBytes, sha256,
-    ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
+    ...(raw.abiProfile !== undefined ? { abiProfile } : {}),
   };
 }
 
@@ -386,6 +386,45 @@ export function buildControlledNodeDownloadTargets(res: ControlledNodeAvailabili
     .filter((a) => isCanonicalControlledNodePair(a.os, a.arch, a.abiProfile))
     .map((a) => ({ os: a.os, arch: a.arch, ...(a.abiProfile ? { abiProfile: a.abiProfile } : {}) }));
   return [...targets].sort(compareControlledNodeArtifactPairs);
+}
+
+/**
+ * Select UI download targets per canonical `(os, arch)` platform:
+ * - Prefer `edge` whenever that platform has a verified `edge` build.
+ * - Otherwise keep valid legacy fallback(s) (`modern` and optionally
+ *   `linux-glibc217`) with explicit `abiProfile`, so catalog-derived legacy
+ *   selections never silently default to `edge` during ticket minting while
+ *   still not hiding platforms that lack an `edge` build.
+ */
+export function selectPreferredControlledNodeDownloadTargets(
+  res: ControlledNodeAvailability,
+  options?: { includeHeadlessCompat?: boolean },
+): ControlledNodeArtifactSelection[] {
+  const includeHeadlessCompat = options?.includeHeadlessCompat ?? true;
+  const allTargets = buildControlledNodeDownloadTargets(res);
+  const platformsWithEdge = new Set<string>();
+  for (const target of allTargets) {
+    if (normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_EDGE) {
+      platformsWithEdge.add(`${target.os}:${target.arch}`);
+    }
+  }
+  const preferred: ControlledNodeArtifactSelection[] = [];
+  for (const target of allTargets) {
+    const profile = normalizeControlledNodeAbiProfile(target.abiProfile);
+    if (!profile) continue;
+    const hasEdge = platformsWithEdge.has(`${target.os}:${target.arch}`);
+    if (hasEdge) {
+      if (profile === CONTROLLED_NODE_ABI_EDGE) {
+        preferred.push({ os: target.os, arch: target.arch, abiProfile: CONTROLLED_NODE_ABI_EDGE });
+      }
+      continue;
+    }
+    if (!includeHeadlessCompat && profile !== CONTROLLED_NODE_ABI_MODERN) {
+      continue;
+    }
+    preferred.push({ os: target.os, arch: target.arch, abiProfile: profile });
+  }
+  return preferred;
 }
 
 /** Group ids/names, keeping only the strings a caller can actually use. */

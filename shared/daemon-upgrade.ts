@@ -81,6 +81,25 @@ export function isDaemonUpgradeAvailable(
 }
 
 /**
+ * Controlled-node upgrade eligibility. Extends {@link isDaemonUpgradeAvailable}
+ * for legacy TS controlled nodes (`modern` / `linux-glibc217`) bridged to Rust
+ * `edge`, allowing an equal-version migration (`current === latest`) while
+ * still rejecting same-channel downgrades (`current > latest`).
+ */
+export function isControlledNodeUpgradeOrBridgeAvailable(
+  current: string | null | undefined,
+  latest: string | null | undefined,
+  bridgedToEdge: boolean,
+): boolean {
+  if (!current || !latest) return false;
+  if (isDaemonUpgradeAvailable(current, latest)) return true;
+  if (!bridgedToEdge) return false;
+  if (current === latest) return true;
+  const compared = compareImcodesVersions(current, latest);
+  return compared === 0;
+}
+
+/**
  * Whether the SERVER may start an upgrade on its own. Narrower than
  * {@link isDaemonUpgradeAvailable}: only a strictly older daemon on the same
  * release channel qualifies. Moving a daemon across channels (a dev build

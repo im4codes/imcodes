@@ -1,4 +1,3 @@
-import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_MODERN, normalizeControlledNodeAbiProfile } from '@shared/controlled-node-abi.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -15,10 +14,10 @@ import {
 } from '../api.js';
 import {
   artifactSelectionKey,
-  buildControlledNodeDownloadTargets,
   installMachineRemoteDesktopWorker,
   listAvailableExecutables,
   requestMachineRemoteDesktopPermissions,
+  selectPreferredControlledNodeDownloadTargets,
   setMachineExecEnabled,
   setMachineHostServer,
   type ControlledNodeArtifactSelection,
@@ -154,10 +153,7 @@ export function DaemonRemoteDesktopSetup({
     listAvailableExecutables()
       .then((availability) => {
         if (cancelled) return;
-        const allTargets = buildControlledNodeDownloadTargets(availability);
-        const edgeTargets = allTargets.filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_EDGE);
-        const modernTargets = allTargets.filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
-        setTargets(edgeTargets.length > 0 ? edgeTargets : modernTargets);
+        setTargets(selectPreferredControlledNodeDownloadTargets(availability, { includeHeadlessCompat: false }));
       })
       .catch(() => { if (!cancelled) setTargetsFailed(true); })
       .finally(() => { if (!cancelled) setTargetsLoading(false); });

@@ -564,7 +564,7 @@ describe('ControlledNodesPanel (12.3)', () => {
       // No team argument. A machine belongs to whoever installs it; sharing
       // is a separate decision made later about machines that already exist.
       expect(downloadControlledNodeExecutable).toHaveBeenCalledWith(
-        { os: 'win', arch: 'x64' },
+        { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
         '',
         expect.objectContaining({ desktopWindow: expect.anything() }),
       );
@@ -590,7 +590,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     await waitFor(() => {
       // The selected Desk must reach the API from the real UI action.
       expect(createControlledNodeRemoteInstallLink)
-        .toHaveBeenCalledWith({ os: 'win', arch: 'x64' });
+        .toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
       expect(writeText).toHaveBeenCalledWith(
         'https://im.example.test/api/enroll/v2/bootstrap#ticket=remote-raw-ticket',
       );
@@ -752,7 +752,7 @@ describe('ControlledNodesPanel (12.3)', () => {
 
     fireEvent.click(btn);
     await waitFor(() => {
-      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith({ os: 'win', arch: 'x64' });
+      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
       expect(btn.textContent).toContain('controlled_nodes.revoke_install_link_done');
     });
     expect(confirm).toHaveBeenCalledWith('controlled_nodes.revoke_install_link_confirm');
@@ -1643,7 +1643,7 @@ describe('ControlledNodesPanel — copy install command', () => {
 
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     expect(createControlledNodeInstallCommand)
-      .toHaveBeenCalledWith({ os: 'win', arch: 'x64' });
+      .toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
     const copied = String(writeText.mock.calls[0]?.[0] ?? '');
     // Verbatim: the UI must not reformat, wrap or truncate a command that will
     // be executed as root.
@@ -2441,9 +2441,9 @@ it('promotes Rust Edge targets across Linux x64/arm64, macOS universal, and Wind
   });
 });
 
-it('falls back to legacy targets when no edge binaries exist and hides Windows security notice when only Linux Edge exists', async () => {
+it('keeps legacy platform fallbacks per platform alongside edge targets and hides Windows security notice only when Windows is absent', async () => {
   const firstAvailability: ControlledNodeAvailability = {
-    available: ['linux'],
+    available: ['win', 'linux'],
     artifacts: [
       { os: 'win', arch: 'x64', filename: 'imcodes-node.exe', sizeBytes: 12 * 1024 * 1024, sha256: '1'.repeat(64) },
       { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4 * 1024 * 1024, sha256: '2'.repeat(64) },
@@ -2460,19 +2460,31 @@ it('falls back to legacy targets when no edge binaries exist and hides Windows s
   configureExpectedUserId('user-edge-1');
   const view = render(<ControlledNodesPanel initialTab="install" initialTabNonce={1} />);
   await waitFor(() => {
+    expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(2);
+    expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-win')).toHaveLength(1);
     expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
   });
-  // Only Linux Edge target shown -> Win security notice omitted
-  expect(view.queryByTestId('controlled-nodes-win-security-notice')).toBeNull();
+  // Mixed catalog retains Windows modern fallback -> Win security notice stays visible and click passes explicit modern ABI
+  expect(view.queryByTestId('controlled-nodes-win-security-notice')).not.toBeNull();
+  fireEvent.click(view.container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
+  await waitFor(() => {
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+  });
+  fireEvent.click(view.container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+  await waitFor(() => {
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
+  });
 
-  // Switch account where server has only legacy targets -> falls back cleanly
+  // Switch account where server has only legacy Linux target (no Windows) -> falls back and hides Windows security notice
   listAvailableExecutables.mockResolvedValueOnce(secondAvailability);
   await act(async () => {
     configureExpectedUserId('user-edge-2');
   });
   await waitFor(() => {
+    expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(1);
     expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
     expect(view.container.querySelector('.controlled-nodes-platform-copy strong')?.textContent).toBe('Linux');
+    expect(view.queryByTestId('controlled-nodes-win-security-notice')).toBeNull();
   });
 });
 
@@ -3005,22 +3017,22 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
     await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(1));
     expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
-      { os: 'win', arch: 'x64' },
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
       '',
       { desktopWindow: expect.any(Object) },
     );
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
     await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
-    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
     await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(1));
-    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
     await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
-    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
 
     // Select a manageable group -> teamId is forwarded across all four actions
     await act(async () => {
@@ -3031,22 +3043,22 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
     await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(2));
     expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
-      { os: 'win', arch: 'x64' },
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
       '',
       { desktopWindow: expect.any(Object), teamId: 'desk-1' },
     );
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
     await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
-    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, undefined, 'desk-1');
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
     await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(2));
-    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, undefined, 'desk-1');
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
     await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
-    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, undefined, 'desk-1');
   });
 
   it('hides the install auto-assign group selector when the user has no manageable groups', async () => {
@@ -3172,7 +3184,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
     await waitFor(() => {
-      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64' });
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
     });
     expect(createControlledNodeInstallCommand).not.toHaveBeenCalledWith(expect.anything(), undefined, 'desk-1');
 
@@ -3368,7 +3380,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
     await waitFor(() => {
-      expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'x64' });
+      expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
     });
 
     // 3. Reverse direction: clicking enable button inside ControlledNodesPanel syncs open AdminPage toggle back to active

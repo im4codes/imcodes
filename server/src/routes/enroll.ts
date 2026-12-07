@@ -120,22 +120,19 @@ import {
   encodeRemoteDesktopMacosComponentSetPrefix,
   remoteDesktopMacosComponentSetFilename,
   remoteDesktopMacosComponentSetSize,
-  REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
-  REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
-  REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR,
-  REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
   validateRemoteDesktopWorkerReleaseManifest,
   type RemoteDesktopMacosArchitecture,
   type RemoteDesktopMacosWorkerManifest,
-  validateRemoteDesktopLinuxWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import {
   createArtifactCatalog,
   defaultArtifactCatalog,
   openDaemonRuntimeArtifact,
   openDesktopReleaseManifestArtifact,
+  openLinuxRemoteDesktopWorkerArtifact,
   openRemoteDesktopWorkerArtifact,
   resolveControlledNodeArtifactBridge,
+  verifyControlledNodeWorkerCompatibilityForUpgrade,
   verifyDesktopReleaseManifestForNodeArtifact,
   type ArtifactCatalog,
   type ArtifactDescriptor,
@@ -1751,115 +1748,6 @@ async function openAideskLocalUiArtifact(dir: string, asset: AideskLocalUiArtifa
   return await openPinnedArtifactFile(join(dir, aideskLocalUiArtifactRelativeDirectory(os, arch), filename), filename, maxBytes);
 }
 
-/**
- * The Linux equivalent of openRemoteDesktopWorkerArtifact above, much
- * smaller for the same reason downloadControlledNodeLinuxRemoteDesktopWorker
- * (src/node/self-upgrade.ts) is: no code-signing authority to pin, no
- * virtual-display sidecar, no legacy v1 manifest to serve. Same safety
- * property kept: lstat (reject symlinks) -> open -> re-fstat and compare
- * identity to the lstat result, so a swap between the two calls is refused
- * rather than silently served.
- */
-async function openLinuxRemoteDesktopWorkerArtifact(
-  dir: string,
-  asset: typeof CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-    | typeof CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
-): Promise<{
-  handle?: FileHandle;
-  bytes?: Buffer;
-  close: () => Promise<void>;
-  filename: string;
-  sizeBytes: number;
-  sha256: string;
-  version: string;
-} | null> {
-  const workerDir = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);
-  const executablePath = join(workerDir, REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
-  const manifestFilename = `${REMOTE_DESKTOP_LINUX_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`;
-  const manifestPath = join(workerDir, manifestFilename);
-  let executable: FileHandle | null = null;
-  let manifestHandle: FileHandle | null = null;
-  let requested: FileHandle | null = null;
-  try {
-    const [executablePathStat, manifestPathStat] = await Promise.all([
-      lstat(executablePath),
-      lstat(manifestPath),
-    ]);
-    if (!executablePathStat.isFile() || executablePathStat.isSymbolicLink()
-      || !manifestPathStat.isFile() || manifestPathStat.isSymbolicLink()
-      || manifestPathStat.size <= 0 || manifestPathStat.size > 64 * 1024) return null;
-    manifestHandle = await open(manifestPath, 'r');
-    const manifestStat = await manifestHandle.stat();
-    if (!manifestStat.isFile() || manifestStat.size !== manifestPathStat.size
-      || manifestStat.mtimeMs !== manifestPathStat.mtimeMs
-      || manifestStat.ctimeMs !== manifestPathStat.ctimeMs) return null;
-    const rawManifest = await manifestHandle.readFile();
-    await manifestHandle.close();
-    manifestHandle = null;
-    const manifest = validateRemoteDesktopLinuxWorkerManifest(JSON.parse(rawManifest.toString('utf8')));
-    if (!manifest || manifest.artifact.size !== executablePathStat.size) return null;
-
-    executable = await open(executablePath, 'r');
-    const executableStat = await executable.stat();
-    if (!executableStat.isFile() || executableStat.size !== executablePathStat.size
-      || executableStat.mtimeMs !== executablePathStat.mtimeMs
-      || executableStat.ctimeMs !== executablePathStat.ctimeMs) return null;
-    const executableHash = createHash('sha256');
-    const executableBuffer = Buffer.alloc(64 * 1024);
-    let executablePosition = 0;
-    while (executablePosition < executableStat.size) {
-      const { bytesRead } = await executable.read(
-        executableBuffer,
-        0,
-        Math.min(executableBuffer.length, executableStat.size - executablePosition),
-        executablePosition,
-      );
-      if (bytesRead <= 0) return null;
-      executableHash.update(executableBuffer.subarray(0, bytesRead));
-      executablePosition += bytesRead;
-    }
-    if (executableHash.digest('hex') !== manifest.artifact.sha256) return null;
-
-    const requestedPath = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? executablePath : manifestPath;
-    const requestedPathStat = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? executablePathStat : manifestPathStat;
-    requested = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? executable
-      : await open(requestedPath, 'r');
-    if (requested === executable) executable = null;
-    const requestedStat = await requested.stat();
-    if (!requestedStat.isFile() || requestedStat.size !== requestedPathStat.size
-      || requestedStat.mtimeMs !== requestedPathStat.mtimeMs
-      || requestedStat.ctimeMs !== requestedPathStat.ctimeMs) return null;
-    const requestedHash = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-      ? manifest.artifact.sha256
-      : createHash('sha256').update(rawManifest).digest('hex');
-    let closed = false;
-    const pinned = requested;
-    requested = null;
-    return {
-      handle: pinned,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await pinned.close().catch(() => {});
-      },
-      filename: asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
-        ? REMOTE_DESKTOP_LINUX_WORKER_FILENAME : manifestFilename,
-      sizeBytes: requestedStat.size,
-      sha256: requestedHash,
-      version: manifest.build.version,
-    };
-  } catch {
-    return null;
-  } finally {
-    await executable?.close().catch(() => {});
-    await manifestHandle?.close().catch(() => {});
-    await requested?.close().catch(() => {});
-  }
-}
-
 interface OpenedMacosRemoteDesktopComponentSet {
   prefix: Buffer;
   manifestBytes: Buffer;
@@ -2556,35 +2444,30 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     arch: artifactTarget.arch,
     requestedAbiProfile: abiProfile,
     artifactCatalog,
+    allowEdgeBridge: server.node_role === NODE_ROLE.CONTROLLED,
   });
   if (!bridge.ok) return c.json({ error: 'executable_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
   const v = { ok: true as const, descriptor: bridge.descriptor };
   const servedPair = bridge.servedPair;
   const servedAbiProfile = bridge.servedAbiProfile;
   const responseFilename = bridge.bridgedToEdge
-    ? controlledNodeArtifactFilename(artifactTarget.os, artifactTarget.arch, abiProfile)
+    ? (controlledNodeArtifactFilename(artifactTarget.os, artifactTarget.arch, abiProfile) ?? v.descriptor.filename)
     : v.descriptor.filename;
-  if (!bridge.bridgedToEdge
-    && artifactTarget.os === CONTROLLED_NODE_OS_WIN
-    && artifactTarget.arch === 'x64'
-    && abiProfile === CONTROLLED_NODE_ABI_MODERN) {
-    // Old deployed upgraders download the main executable first and used to
-    // treat a missing worker as optional. Refuse to publish the executable
-    // until the complete same-version Windows release unit is available, so
-    // those clients cannot converge the Node version while leaving stale media
-    // sidecars behind.
-    const workerRelease = await openRemoteDesktopWorkerArtifact(
-      dir,
-      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+  const workerCompat = await verifyControlledNodeWorkerCompatibilityForUpgrade({
+    dir,
+    os: servedPair.os,
+    arch: servedPair.arch,
+    requestedAbiProfile: abiProfile,
+    bridgedToEdge: bridge.bridgedToEdge,
+    descriptorVersion: v.descriptor.version,
+  });
+  if (!workerCompat.ok) {
+    return c.json(
+      workerCompat.reason === 'remote_desktop_worker_not_built'
+        ? { error: workerCompat.reason, os: servedPair.os, arch: servedPair.arch }
+        : { error: workerCompat.reason },
+      503,
     );
-    if (!workerRelease) {
-      return c.json({ error: 'remote_desktop_worker_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
-    }
-    const workerVersionMatches = workerRelease.version === v.descriptor.version;
-    await workerRelease.close();
-    if (!workerVersionMatches) {
-      return c.json({ error: 'windows_release_version_mismatch' }, 503);
-    }
   }
   await artifactCatalog.persistDescriptor(c.env.DB as Database, v.descriptor).catch(() => {});
   const isUniversalMacNode = servedPair.os === CONTROLLED_NODE_OS_MAC

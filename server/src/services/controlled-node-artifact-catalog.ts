@@ -25,6 +25,7 @@ import {
   controlledNodeArtifactKey,
   controlledNodeDaemonRuntimeTarget,
   controlledNodeReleaseArtifactEntryKey,
+  isControlledNodeArtifactArch,
   normalizeControlledNodeArtifactPair,
   resolveControlledNodeRuntimeArch,
   type ControlledNodeArch,
@@ -36,9 +37,13 @@ import { loadReleaseArtifactsManifest } from './controlled-node-artifact-distrib
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../../shared/remote-desktop.js';
 import {
   REMOTE_DESKTOP_LEGACY_UPGRADE_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+  REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR,
   REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
   REMOTE_DESKTOP_WORKER_FILENAME,
   REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
+  REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
+  validateRemoteDesktopLinuxWorkerManifest,
   validateRemoteDesktopWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import {
@@ -941,10 +946,111 @@ export async function openRemoteDesktopWorkerArtifact(
   }
 }
 
+export async function openLinuxRemoteDesktopWorkerArtifact(
+  dir: string,
+  asset: typeof CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+    | typeof CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+): Promise<{
+  handle?: FileHandle;
+  bytes?: Buffer;
+  close: () => Promise<void>;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  version: string;
+} | null> {
+  const workerDir = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);
+  const executablePath = join(workerDir, REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+  const manifestFilename = `${REMOTE_DESKTOP_LINUX_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`;
+  const manifestPath = join(workerDir, manifestFilename);
+  let executable: FileHandle | null = null;
+  let manifestHandle: FileHandle | null = null;
+  let requested: FileHandle | null = null;
+  try {
+    const [executablePathStat, manifestPathStat] = await Promise.all([
+      lstat(executablePath),
+      lstat(manifestPath),
+    ]);
+    if (!executablePathStat.isFile() || executablePathStat.isSymbolicLink()
+      || !manifestPathStat.isFile() || manifestPathStat.isSymbolicLink()
+      || manifestPathStat.size <= 0 || manifestPathStat.size > 64 * 1024) return null;
+    manifestHandle = await open(manifestPath, 'r');
+    const manifestStat = await manifestHandle.stat();
+    if (!manifestStat.isFile() || manifestStat.size !== manifestPathStat.size
+      || manifestStat.mtimeMs !== manifestPathStat.mtimeMs
+      || manifestStat.ctimeMs !== manifestPathStat.ctimeMs) return null;
+    const rawManifest = await manifestHandle.readFile();
+    await manifestHandle.close();
+    manifestHandle = null;
+    const manifest = validateRemoteDesktopLinuxWorkerManifest(JSON.parse(rawManifest.toString('utf8')));
+    if (!manifest || manifest.artifact.size !== executablePathStat.size) return null;
+
+    executable = await open(executablePath, 'r');
+    const executableStat = await executable.stat();
+    if (!executableStat.isFile() || executableStat.size !== executablePathStat.size
+      || executableStat.mtimeMs !== executablePathStat.mtimeMs
+      || executableStat.ctimeMs !== executablePathStat.ctimeMs) return null;
+    const executableHash = createHash('sha256');
+    const executableBuffer = Buffer.alloc(64 * 1024);
+    let executablePosition = 0;
+    while (executablePosition < executableStat.size) {
+      const { bytesRead } = await executable.read(
+        executableBuffer,
+        0,
+        Math.min(executableBuffer.length, executableStat.size - executablePosition),
+        executablePosition,
+      );
+      if (bytesRead <= 0) return null;
+      executableHash.update(executableBuffer.subarray(0, bytesRead));
+      executablePosition += bytesRead;
+    }
+    if (executableHash.digest('hex') !== manifest.artifact.sha256) return null;
+
+    const requestedPath = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+      ? executablePath : manifestPath;
+    const requestedPathStat = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+      ? executablePathStat : manifestPathStat;
+    requested = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+      ? executable
+      : await open(requestedPath, 'r');
+    if (requested === executable) executable = null;
+    const requestedStat = await requested.stat();
+    if (!requestedStat.isFile() || requestedStat.size !== requestedPathStat.size
+      || requestedStat.mtimeMs !== requestedPathStat.mtimeMs
+      || requestedStat.ctimeMs !== requestedPathStat.ctimeMs) return null;
+    const requestedHash = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+      ? manifest.artifact.sha256
+      : createHash('sha256').update(rawManifest).digest('hex');
+    let closed = false;
+    const pinned = requested;
+    requested = null;
+    return {
+      handle: pinned,
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await pinned.close().catch(() => {});
+      },
+      filename: asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+        ? REMOTE_DESKTOP_LINUX_WORKER_FILENAME : manifestFilename,
+      sizeBytes: requestedStat.size,
+      sha256: requestedHash,
+      version: manifest.build.version,
+    };
+  } catch {
+    return null;
+  } finally {
+    await executable?.close().catch(() => {});
+    await manifestHandle?.close().catch(() => {});
+    await requested?.close().catch(() => {});
+  }
+}
+
 export type ControlledNodeUpgradeArtifactUnavailableReason =
   | 'executable_not_built'
   | 'remote_desktop_worker_not_built'
   | 'windows_release_version_mismatch'
+  | 'linux_release_version_mismatch'
   | 'desktop_release_manifest_invalid'
   | 'desktop_release_manifest_mismatch';
 
@@ -953,6 +1059,11 @@ export interface ControlledNodeUpgradeArtifactAvailability {
   configured: boolean;
   available: boolean;
   reason?: ControlledNodeUpgradeArtifactUnavailableReason;
+}
+
+export interface ControlledNodeResolvedUpgradeArtifactAvailability extends ControlledNodeUpgradeArtifactAvailability {
+  targetVersion?: string;
+  bridgedToEdge?: boolean;
 }
 
 /**
@@ -1057,6 +1168,7 @@ export async function resolveControlledNodeArtifactBridge(input: {
   arch: SupportedArch;
   requestedAbiProfile: ControlledNodeAbiProfile;
   artifactCatalog?: ArtifactCatalog;
+  allowEdgeBridge?: boolean;
 }): Promise<
   | ControlledNodeArtifactBridgeResolution
   | { ok: false; target: ControlledNodeArtifactPair | null }
@@ -1066,8 +1178,9 @@ export async function resolveControlledNodeArtifactBridge(input: {
   if (!artifactTarget) {
     return { ok: false, target: null };
   }
-  if (input.requestedAbiProfile === CONTROLLED_NODE_ABI_MODERN
-    || input.requestedAbiProfile === CONTROLLED_NODE_ABI_GLIBC217) {
+  if ((input.allowEdgeBridge ?? true)
+    && (input.requestedAbiProfile === CONTROLLED_NODE_ABI_MODERN
+      || input.requestedAbiProfile === CONTROLLED_NODE_ABI_GLIBC217)) {
     const edgeTarget = normalizeControlledNodeArtifactPair(input.os, input.arch, CONTROLLED_NODE_ABI_EDGE);
     if (edgeTarget) {
       const edgeVerified = await catalog.ensureVerified(
@@ -1101,13 +1214,71 @@ export async function resolveControlledNodeArtifactBridge(input: {
   };
 }
 
-export async function checkControlledNodeUpgradeArtifactAvailability(input: {
+/**
+ * Legacy TS `modern` clients on win32-x64 and linux-x64 unconditionally download
+ * same-version remote-desktop worker sidecars during self-upgrade, even when
+ * the server bridges `asset=node` to Rust `edge` (only `linux-glibc217`, `mac`,
+ * `linux-arm64`, and native `edge` clients skip them). Gate both the bridge and
+ * direct `modern` Windows downloads on a matching worker release unit so an
+ * upgrade never aborts mid-flight.
+ */
+export async function verifyControlledNodeWorkerCompatibilityForUpgrade(input: {
+  dir: string;
+  os: SupportedOs;
+  arch: SupportedArch;
+  requestedAbiProfile: ControlledNodeAbiProfile;
+  bridgedToEdge: boolean;
+  descriptorVersion: string;
+}): Promise<
+  | { ok: true }
+  | {
+    ok: false;
+    reason:
+      | 'remote_desktop_worker_not_built'
+      | 'windows_release_version_mismatch'
+      | 'linux_release_version_mismatch';
+  }
+> {
+  if (input.requestedAbiProfile !== CONTROLLED_NODE_ABI_MODERN) {
+    return { ok: true };
+  }
+  if (input.os === CONTROLLED_NODE_OS_WIN && input.arch === CONTROLLED_NODE_ARCH_X64) {
+    const workerRelease = await openRemoteDesktopWorkerArtifact(
+      input.dir,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+    );
+    if (!workerRelease) {
+      return { ok: false, reason: 'remote_desktop_worker_not_built' };
+    }
+    const workerVersionMatches = workerRelease.version === input.descriptorVersion;
+    await workerRelease.close();
+    if (!workerVersionMatches) {
+      return { ok: false, reason: 'windows_release_version_mismatch' };
+    }
+  } else if (input.bridgedToEdge && input.os === CONTROLLED_NODE_OS_LINUX && input.arch === CONTROLLED_NODE_ARCH_X64) {
+    const workerRelease = await openLinuxRemoteDesktopWorkerArtifact(
+      input.dir,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+    );
+    if (!workerRelease) {
+      return { ok: false, reason: 'remote_desktop_worker_not_built' };
+    }
+    const workerVersionMatches = workerRelease.version === input.descriptorVersion;
+    await workerRelease.close();
+    if (!workerVersionMatches) {
+      return { ok: false, reason: 'linux_release_version_mismatch' };
+    }
+  }
+  return { ok: true };
+}
+
+export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
   os?: string | null;
   arch?: string | null;
   abiProfile?: unknown;
   artifactDir?: string | null;
   artifactCatalog?: ArtifactCatalog;
-}): Promise<ControlledNodeUpgradeArtifactAvailability> {
+}): Promise<ControlledNodeResolvedUpgradeArtifactAvailability> {
   const dir = (input.artifactDir ?? process.env.IMCODES_NODE_EXE_DIR)?.trim();
   if (!dir) {
     return { configured: false, available: true };
@@ -1126,9 +1297,15 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
   }
 
   const rawArch = typeof input.arch === 'string' && input.arch.trim() ? input.arch.trim().toLowerCase() : null;
+  const resolvedArchCandidate = rawArch ?? CONTROLLED_NODE_ARCH_X64;
   const resolvedArtifactArch = os === CONTROLLED_NODE_OS_MAC
     ? (resolveControlledNodeRuntimeArch(rawArch) ?? CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL)
-    : (rawArch ?? CONTROLLED_NODE_ARCH_X64);
+    : isControlledNodeArtifactArch(resolvedArchCandidate)
+      ? resolvedArchCandidate
+      : null;
+  if (!resolvedArtifactArch) {
+    return { configured: true, available: false, reason: 'executable_not_built' };
+  }
   const profile = input.abiProfile === undefined || input.abiProfile === null
     ? CONTROLLED_NODE_ABI_MODERN
     : normalizeControlledNodeAbiProfile(input.abiProfile);
@@ -1146,27 +1323,21 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
   if (!resolved.ok) {
     return { configured: true, available: false, reason: 'executable_not_built' };
   }
-  const { servedPair: artifactTarget, servedAbiProfile: targetAbi, descriptor } = resolved;
+  const { servedPair: artifactTarget, servedAbiProfile: targetAbi, descriptor, bridgedToEdge } = resolved;
 
-  if (!resolved.bridgedToEdge
-    && targetAbi === CONTROLLED_NODE_ABI_MODERN
-    && artifactTarget.os === CONTROLLED_NODE_OS_WIN
-    && artifactTarget.arch === CONTROLLED_NODE_ARCH_X64) {
-    const workerRelease = await openRemoteDesktopWorkerArtifact(
-      dir,
-      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
-    );
-    if (!workerRelease) {
-      return { configured: true, available: false, reason: 'remote_desktop_worker_not_built' };
-    }
-    const workerVersionMatches = workerRelease.version === descriptor.version;
-    await workerRelease.close();
-    if (!workerVersionMatches) {
-      return { configured: true, available: false, reason: 'windows_release_version_mismatch' };
-    }
+  const workerCompatibility = await verifyControlledNodeWorkerCompatibilityForUpgrade({
+    dir,
+    os: artifactTarget.os,
+    arch: artifactTarget.arch,
+    requestedAbiProfile: profile,
+    bridgedToEdge,
+    descriptorVersion: descriptor.version,
+  });
+  if (!workerCompatibility.ok) {
+    return { configured: true, available: false, reason: workerCompatibility.reason };
   }
 
-  if (!resolved.bridgedToEdge && targetAbi === CONTROLLED_NODE_ABI_MODERN) {
+  if (!bridgedToEdge && targetAbi === CONTROLLED_NODE_ABI_MODERN) {
     const manifestCheck = await verifyDesktopReleaseManifestForNodeArtifact(
       dir,
       artifactTarget.os,
@@ -1179,5 +1350,25 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
     }
   }
 
-  return { configured: true, available: true };
+  return {
+    configured: true,
+    available: true,
+    targetVersion: descriptor.version,
+    bridgedToEdge,
+  };
+}
+
+export async function checkControlledNodeUpgradeArtifactAvailability(input: {
+  os?: string | null;
+  arch?: string | null;
+  abiProfile?: unknown;
+  artifactDir?: string | null;
+  artifactCatalog?: ArtifactCatalog;
+}): Promise<ControlledNodeUpgradeArtifactAvailability> {
+  const result = await resolveControlledNodeUpgradeArtifactAvailability(input);
+  return {
+    configured: result.configured,
+    available: result.available,
+    ...(result.reason ? { reason: result.reason } : {}),
+  };
 }

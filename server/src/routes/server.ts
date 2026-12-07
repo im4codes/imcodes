@@ -61,7 +61,7 @@ import {
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { normalizeServerRemarkInput, sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
-import { checkControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
+import { resolveControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
 import { sha256Hex, randomHex } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
 import { z } from 'zod';
@@ -1223,13 +1223,14 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
     arch?: string | null;
     abi_profile?: unknown;
   }) | null;
+  let controlledUpgradeTargetVersion: string | undefined;
   if (srv?.node_role === NODE_ROLE.CONTROLLED) {
     const controlledAccess = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now());
     if (!controlledAccess) {
       return c.json({ error: 'not_found' }, 404);
     }
     if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
-      const availability = await checkControlledNodeUpgradeArtifactAvailability({
+      const availability = await resolveControlledNodeUpgradeArtifactAvailability({
         os: srv.os,
         arch: srv.arch,
         abiProfile: srv.abi_profile,
@@ -1238,6 +1239,7 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
       if (!availability.available) {
         return c.json({ error: availability.reason ?? 'executable_not_built' }, 409);
       }
+      controlledUpgradeTargetVersion = availability.targetVersion;
     }
   }
   // `force` is the operator's explicit "interrupt running work" confirmation
@@ -1245,7 +1247,7 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
   // request, which still goes through the daemon's busy gates.
   const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
   const result = WsBridge.get(serverId).requestDaemonUpgrade({
-    targetVersion: process.env.APP_VERSION,
+    targetVersion: controlledUpgradeTargetVersion ?? process.env.APP_VERSION,
     source: DAEMON_UPGRADE_SOURCE.MANUAL,
     ...(body?.[DAEMON_UPGRADE_FORCE_FIELD] === true ? { [DAEMON_UPGRADE_FORCE_FIELD]: true } : {}),
   });

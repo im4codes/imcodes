@@ -28,6 +28,7 @@ vi.mock('../src/api/machines.js', async (importOriginal) => {
   return {
     artifactSelectionKey: actual.artifactSelectionKey,
     buildControlledNodeDownloadTargets: actual.buildControlledNodeDownloadTargets,
+    selectPreferredControlledNodeDownloadTargets: actual.selectPreferredControlledNodeDownloadTargets,
     installMachineRemoteDesktopWorker: installMachineRemoteDesktopWorkerMock,
     listAvailableExecutables: listAvailableExecutablesMock,
     requestMachineRemoteDesktopPermissions: vi.fn(async () => undefined),
@@ -564,10 +565,50 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     fireEvent.click(document.body.querySelector('.daemon-rd-setup-target button')!);
     await waitFor(() => {
       expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
-        { os: 'win', arch: 'x64' },
+        { os: 'win', arch: 'x64', abiProfile: 'modern' },
         'srv-1',
       );
     });
     secondView.unmount();
+  });
+
+  it('retains modern fallback platforms when only some platforms have edge artifacts', async () => {
+    const validSha = 'b'.repeat(64);
+    listAvailableExecutablesMock.mockResolvedValueOnce({
+      available: ['win', 'linux'],
+      artifacts: [
+        { os: 'win', arch: 'x64', abiProfile: 'modern', filename: 'imcodes-node.exe', sizeBytes: 12, sha256: validSha },
+        { os: 'linux', arch: 'x64', abiProfile: 'edge', filename: 'imcodes-edge-linux', sizeBytes: 4, sha256: validSha },
+        { os: 'linux', arch: 'x64', abiProfile: 'linux-glibc217', filename: 'imcodes-node-linux-glibc217', sizeBytes: 10, sha256: validSha },
+      ],
+    });
+    const mixedView = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(2);
+    });
+    const { createControlledNodeInstallCommand } = await import('../src/api.js');
+    fireEvent.click(document.body.querySelectorAll('.daemon-rd-setup-target button')[0]!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
+        { os: 'win', arch: 'x64', abiProfile: 'modern' },
+        'srv-1',
+      );
+    });
+    fireEvent.click(document.body.querySelectorAll('.daemon-rd-setup-target button')[1]!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'x64', abiProfile: 'edge' },
+        'srv-1',
+      );
+    });
+    mixedView.unmount();
   });
 });

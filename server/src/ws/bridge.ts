@@ -547,7 +547,7 @@ import {
   CONTROLLED_NODE_UPGRADE_WAIT_REASON,
   controlledNodeUpgradeRetryDelayMs,
   controlledNodeUpgradeStaggerMs,
-  isDaemonUpgradeAvailable,
+  isControlledNodeUpgradeOrBridgeAvailable,
   isDaemonAutoUpgradeAvailable,
   isDaemonAutoUpgradeDisabledByEnv,
   isRetryableDaemonUpgradeBlockReason,
@@ -577,8 +577,8 @@ import {
 } from '../../../shared/p2p-workflow-constants.js';
 import { DaemonUpgradeCoordinator, type RequestDaemonUpgradeResult } from './daemon-upgrade-coordinator.js';
 import {
-  checkControlledNodeUpgradeArtifactAvailability,
-  type ControlledNodeUpgradeArtifactAvailability,
+  resolveControlledNodeUpgradeArtifactAvailability,
+  type ControlledNodeResolvedUpgradeArtifactAvailability,
 } from '../services/controlled-node-artifact-catalog.js';
 import type { DaemonUpgradeSource } from '../../../shared/daemon-upgrade.js';
 import {
@@ -2440,6 +2440,8 @@ export class WsBridge {
   private daemonControlledArch: string | null = null;
   private controlledNodeArtifactAvailable = true;
   private controlledNodeArtifactUnavailableReason: string | null = null;
+  private controlledNodeArtifactTargetVersion: string | null = null;
+  private controlledNodeBridgedToEdge = false;
   /** The authenticated controlled node's public ID (from `servers.node_id`), sent back in its heartbeat acks. */
   private daemonControlledNodeId: ControlledNodeId | null = null;
   private daemonOwnerUserId: string | null = null;
@@ -3473,11 +3475,15 @@ export class WsBridge {
    * clear any stale failed/deferred/available upgrade state if the running
    * server image intentionally omits that platform's executable bundle.
    */
-  syncControlledNodeArtifactAvailability(availability: ControlledNodeUpgradeArtifactAvailability): void {
+  syncControlledNodeArtifactAvailability(availability: ControlledNodeResolvedUpgradeArtifactAvailability): void {
     this.controlledNodeArtifactAvailable = availability.available;
     this.controlledNodeArtifactUnavailableReason = availability.available
       ? null
       : (availability.reason ?? 'executable_not_built');
+    this.controlledNodeArtifactTargetVersion = availability.available
+      ? (availability.targetVersion ?? null)
+      : null;
+    this.controlledNodeBridgedToEdge = availability.available && Boolean(availability.bridgedToEdge);
     if (!availability.available && this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       this.clearControlledNodeUnavailableUpgradeState();
     }
@@ -6687,7 +6693,15 @@ export class WsBridge {
           return;
         }
 
-        if (server.node_role === NODE_ROLE.CONTROLLED) {
+        const resolvedRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
+        const resolvedControlledCapabilities = resolvedRole === NODE_ROLE.CONTROLLED
+          ? parseAdvertisedControlledNodeCapabilities(msg.capabilities)
+          : { ok: true as const, value: [] as const };
+        if (!resolvedControlledCapabilities.ok && resolvedRole === NODE_ROLE.CONTROLLED) {
+          // Wait until ABI validation runs before emitting capability close if ABI is already invalid.
+        }
+        let resolvedControlledAbiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN;
+        if (resolvedRole === NODE_ROLE.CONTROLLED) {
           const rawStoredProfile = server.abi_profile;
           const storedProfile = rawStoredProfile === null || rawStoredProfile === undefined
             ? CONTROLLED_NODE_ABI_MODERN
@@ -6698,27 +6712,98 @@ export class WsBridge {
             finishLocalAuth();
             return;
           }
-          // Seamless TS -> Rust bridge: a controlled node previously recorded as
-          // modern, linux-glibc217, or legacy null promotes to edge on auth.
-          // Downgrades (edge -> modern/linux-glibc217/omitted) remain rejected.
-          if (advertisedProfile === CONTROLLED_NODE_ABI_EDGE && storedProfile !== CONTROLLED_NODE_ABI_EDGE) {
-            await db.execute('UPDATE servers SET abi_profile = $2 WHERE id = $1', [this.serverId, CONTROLLED_NODE_ABI_EDGE]);
-            server.abi_profile = CONTROLLED_NODE_ABI_EDGE;
-            this.daemonControlledAbiProfile = CONTROLLED_NODE_ABI_EDGE;
-          } else if (advertisedProfile !== storedProfile) {
+          const needsEdgePromotion = advertisedProfile === CONTROLLED_NODE_ABI_EDGE
+            && storedProfile !== CONTROLLED_NODE_ABI_EDGE;
+          if (!needsEdgePromotion && advertisedProfile !== storedProfile) {
             ws.close(4002, 'abi_profile_mismatch');
             finishLocalAuth();
             return;
-          } else {
-            this.daemonControlledAbiProfile = storedProfile;
           }
-        } else {
-          this.daemonControlledAbiProfile = CONTROLLED_NODE_ABI_MODERN;
+          // Validate the entire controlled auth contract before persisting an
+          // ABI profile promotion in DB so rejected frames never mutate state.
+          if (!resolvedControlledCapabilities.ok) {
+            logger.warn({ serverId: this.serverId }, 'Controlled daemon auth rejected: invalid capabilities');
+            ws.close(4002, 'invalid_capabilities');
+            finishLocalAuth();
+            return;
+          }
+          if (needsEdgePromotion) {
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+            let promotionResult: { changes: number };
+            try {
+              promotionResult = await db.execute(
+                `UPDATE servers
+                    SET abi_profile = $2
+                  WHERE id = $1
+                    AND node_role = $3
+                    AND (abi_profile IS NULL OR abi_profile IN ($4, $5))
+                    AND revoked_at IS NULL`,
+                [
+                  this.serverId,
+                  CONTROLLED_NODE_ABI_EDGE,
+                  NODE_ROLE.CONTROLLED,
+                  CONTROLLED_NODE_ABI_MODERN,
+                  CONTROLLED_NODE_ABI_GLIBC217,
+                ],
+              );
+            } catch (err) {
+              if (!isCurrentAuthConnection()) {
+                finishLocalAuth();
+                return;
+              }
+              logger.warn({ err, serverId: this.serverId }, 'Controlled daemon auth aborted: failed to persist edge abi_profile promotion');
+              ws.close(1011, 'auth_error');
+              finishLocalAuth();
+              return;
+            }
+            if (!isCurrentAuthConnection()) {
+              finishLocalAuth();
+              return;
+            }
+            if (promotionResult.changes !== 1) {
+              const freshRow = await db.queryOne<{
+                node_role?: string | null;
+                abi_profile?: unknown;
+                revoked_at?: unknown;
+              }>(
+                'SELECT node_role, abi_profile, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+                [this.serverId],
+              ).catch(() => null);
+              if (!isCurrentAuthConnection()) {
+                finishLocalAuth();
+                return;
+              }
+              if (
+                !freshRow
+                || freshRow.revoked_at != null
+                || freshRow.node_role !== NODE_ROLE.CONTROLLED
+                || normalizeControlledNodeAbiProfile(freshRow.abi_profile) !== CONTROLLED_NODE_ABI_EDGE
+              ) {
+                logger.warn({ serverId: this.serverId }, 'Controlled daemon auth aborted: edge abi_profile promotion rejected by authoritative row');
+                ws.close(4002, 'abi_profile_mismatch');
+                finishLocalAuth();
+                return;
+              }
+            }
+            server.abi_profile = CONTROLLED_NODE_ABI_EDGE;
+            resolvedControlledAbiProfile = CONTROLLED_NODE_ABI_EDGE;
+          } else {
+            resolvedControlledAbiProfile = storedProfile;
+          }
         }
+        if (!isCurrentAuthConnection()) {
+          finishLocalAuth();
+          return;
+        }
+        const validatedControlledCapabilities = resolvedControlledCapabilities.ok ? resolvedControlledCapabilities.value : [];
         // node_role is authoritative from the DB; any client-declared `nodeRole`
         // in the auth frame is IGNORED (10.2). A controlled node's WS is only a
         // presence/heartbeat + MACHINE_EXEC_RESULT surface.
-        this.daemonNodeRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
+        this.daemonNodeRole = resolvedRole;
+        this.daemonControlledAbiProfile = resolvedControlledAbiProfile;
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           this.closeAllTcpTunnels(1008, 'controlled_node_denied');
         }
@@ -6739,6 +6824,8 @@ export class WsBridge {
           : null;
         this.controlledNodeArtifactAvailable = true;
         this.controlledNodeArtifactUnavailableReason = null;
+        this.controlledNodeArtifactTargetVersion = null;
+        this.controlledNodeBridgedToEdge = false;
         this.daemonControlledNodeId = this.daemonNodeRole === NODE_ROLE.CONTROLLED ? parseControlledNodeId(server.node_id) : null;
         const supportsUpgradeBlockedSync = this.daemonNodeRole === NODE_ROLE.FULL
           && msg[DAEMON_UPGRADE_BLOCKED_SYNC_PROTOCOL.AUTH_REVISION_FIELD]
@@ -6753,16 +6840,7 @@ export class WsBridge {
           && msg.supportsSessionRestartResponse === true;
         this.daemonSupportsCloudDocSummaryAck = this.daemonNodeRole === NODE_ROLE.FULL
           && msg.supportsCloudDocSummaryAck === true;
-        const controlledCapabilities = this.daemonNodeRole === NODE_ROLE.CONTROLLED
-          ? parseAdvertisedControlledNodeCapabilities(msg.capabilities)
-          : { ok: true as const, value: [] };
-        if (!controlledCapabilities.ok) {
-          logger.warn({ serverId: this.serverId }, 'Controlled daemon auth rejected: invalid capabilities');
-          ws.close(4002, 'invalid_capabilities');
-          finishLocalAuth();
-          return;
-        }
-        this.controlledNodeCapabilities = new Set(controlledCapabilities.value);
+        this.controlledNodeCapabilities = new Set(validatedControlledCapabilities);
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           const persistedStatus = typeof server.controlled_upgrade_status === 'string'
             && Object.values(CONTROLLED_NODE_UPGRADE_STATUS).includes(
@@ -6914,7 +6992,7 @@ export class WsBridge {
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
             postAuthTasks.push((async () => {
-              const availability = await checkControlledNodeUpgradeArtifactAvailability({
+              const availability = await resolveControlledNodeUpgradeArtifactAvailability({
                 os: this.daemonControlledOs,
                 arch: this.daemonControlledArch,
                 abiProfile: this.daemonControlledAbiProfile,
@@ -7753,6 +7831,8 @@ export class WsBridge {
         this.daemonControlledNodeId = null;
         this.controlledNodeArtifactAvailable = true;
         this.controlledNodeArtifactUnavailableReason = null;
+        this.controlledNodeArtifactTargetVersion = null;
+        this.controlledNodeBridgedToEdge = false;
         this.daemonOwnerUserId = null;
         this.serverName = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
@@ -14548,7 +14628,9 @@ export class WsBridge {
       this.logAutoUpgradeWait(process.env.APP_VERSION ?? null, CONTROLLED_NODE_UPGRADE_WAIT_REASON.DISABLED_BY_ENV);
       return null;
     }
-    const targetVersion = process.env.APP_VERSION;
+    const targetVersion = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      ? (this.controlledNodeArtifactTargetVersion ?? process.env.APP_VERSION)
+      : process.env.APP_VERSION;
     if (!targetVersion || targetVersion === '0.0.0') {
       this.logAutoUpgradeWait(null, CONTROLLED_NODE_UPGRADE_WAIT_REASON.SERVER_VERSION_UNKNOWN);
       return null;
@@ -14575,10 +14657,14 @@ export class WsBridge {
       return null;
     }
     // A full daemon is only moved automatically along its own release channel;
-    // a controlled node keeps converging to the server's exact version.
+    // a controlled node converges to the verified artifact target version,
+    // including equal-version TS -> Rust edge migration when bridged.
+    const isLegacyControlledBridgeEligible = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeBridgedToEdge
+      && this.daemonControlledAbiProfile !== CONTROLLED_NODE_ABI_EDGE;
     const upgradeApplies = this.daemonNodeRole === NODE_ROLE.FULL
       ? isDaemonAutoUpgradeAvailable(this.daemonVersion, targetVersion)
-      : isDaemonUpgradeAvailable(this.daemonVersion, targetVersion);
+      : isControlledNodeUpgradeOrBridgeAvailable(this.daemonVersion, targetVersion, isLegacyControlledBridgeEligible);
     if (!upgradeApplies) {
       this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.CURRENT, null, null);
       this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion);
@@ -14872,9 +14958,12 @@ export class WsBridge {
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);
       this.legacyUpgradeRestartThrottle = null;
     }
+    const targetVersion = input.targetVersion === undefined && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      ? (this.controlledNodeArtifactTargetVersion ?? undefined)
+      : input.targetVersion;
     const preRequestSnapshot = this.daemonUpgradeCoordinator.snapshot();
     const result = this.daemonUpgradeCoordinator.request({
-      targetVersion: input.targetVersion,
+      targetVersion,
       source: requestSource,
       force: input.force === true,
       skipPublicationGate: this.daemonNodeRole === NODE_ROLE.CONTROLLED,

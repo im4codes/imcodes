@@ -33,12 +33,12 @@ import {
 } from '../api.js';
 import {
   artifactSelectionKey,
-  buildControlledNodeDownloadTargets,
   installMachineRemoteDesktopWorker,
   refreshMachineRemoteDesktopWorker,
   requestMachineRemoteDesktopPermissions,
   listAvailableExecutables,
   renameMachine,
+  selectPreferredControlledNodeDownloadTargets,
   updateMachineRemark,
   revokeMachine,
   setMachineAutoUnlock,
@@ -725,16 +725,7 @@ export function ControlledNodesPanel({
     if (machine && machineAccessRole(machine) === 'owner') setSharingMachine(machine);
   }, [initialAction, initialNodeId, initialTab, initialTabNonce, loaded, machines]);
 
-  const sortedTargets = useMemo(() => downloadTargets, [downloadTargets]);
-  const edgeTargets = useMemo(
-    () => sortedTargets.filter((target) => target.abiProfile === CONTROLLED_NODE_ABI_EDGE),
-    [sortedTargets],
-  );
-  const legacyTargets = useMemo(
-    () => sortedTargets.filter((target) => target.abiProfile !== CONTROLLED_NODE_ABI_EDGE),
-    [sortedTargets],
-  );
-  const visibleTargets = edgeTargets.length > 0 ? edgeTargets : legacyTargets;
+  const visibleTargets = downloadTargets;
   const visibleOses = useMemo(
     () => [...new Set(visibleTargets.map((d) => d.os))],
     [visibleTargets],
@@ -751,7 +742,7 @@ export function ControlledNodesPanel({
       .then((res) => {
         if (seq !== availabilitySeqRef.current || getAuthIdentityEpoch() !== authEpoch) return;
         setArtifacts(res.artifacts);
-        setDownloadTargets(buildControlledNodeDownloadTargets(res));
+        setDownloadTargets(selectPreferredControlledNodeDownloadTargets(res));
         const ready = res.targetGroupReady !== false;
         setTargetGroupReady(ready);
         if (ready) setTargetGroupEnableError(null);

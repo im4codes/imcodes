@@ -856,8 +856,14 @@ describe('WsBridge', () => {
           expect(ws.closed).toBe(false);
           expect(bridge.isDaemonConnected()).toBe(true);
           expect(executeSpy).toHaveBeenCalledWith(
-            'UPDATE servers SET abi_profile = $2 WHERE id = $1',
-            [serverId, CONTROLLED_NODE_ABI_EDGE],
+            expect.stringContaining('UPDATE servers'),
+            [
+              serverId,
+              CONTROLLED_NODE_ABI_EDGE,
+              'controlled',
+              CONTROLLED_NODE_ABI_MODERN,
+              CONTROLLED_NODE_ABI_GLIBC217,
+            ],
           );
           ws.emit('message', JSON.stringify({ type: 'heartbeat' }));
           await flushAsync();
@@ -896,6 +902,114 @@ describe('WsBridge', () => {
           expect(ws.closed).toBe(true);
           expect(ws.closeCode).toBe(4002);
           expect(ws.closeReason).toBe('abi_profile_mismatch');
+        });
+
+        it('does not promote DB abi_profile when controlled capabilities validation fails on an edge auth frame', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          const executeSpy = vi.spyOn(mockDb, 'execute');
+          bridge.handleDaemonConnection(ws as never, mockDb, {} as never);
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: 'not-an-array',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(4002);
+          expect(ws.closeReason).toBe('invalid_capabilities');
+          const abiUpdates = executeSpy.mock.calls.filter(([sql]) => String(sql).includes('abi_profile'));
+          expect(abiUpdates).toHaveLength(0);
+        });
+
+        it('rejects edge promotion when guarded DB update matches 0 rows and fresh row is still modern/revoked', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          mockDb.execute = async () => ({ changes: 0 });
+          bridge.handleDaemonConnection(ws as never, mockDb, {} as never);
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(4002);
+          expect(ws.closeReason).toBe('abi_profile_mismatch');
+          expect(bridge.isDaemonConnected()).toBe(false);
+        });
+
+        it('closes cleanly with 1011 auth_error without mutating bridge state when DB edge promotion throws', async () => {
+          const bridge = WsBridge.get(serverId);
+          const ws = new MockWs();
+          const mockDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          mockDb.execute = async () => {
+            throw new Error('pg_connection_lost');
+          };
+          bridge.handleDaemonConnection(ws as never, mockDb, {} as never);
+          ws.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+          expect(ws.closed).toBe(true);
+          expect(ws.closeCode).toBe(1011);
+          expect(ws.closeReason).toBe('auth_error');
+          expect(bridge.isDaemonConnected()).toBe(false);
+        });
+
+        it('does not let a superseded edge auth overwrite a replacement connection after promotion awaits', async () => {
+          const bridge = WsBridge.get(serverId);
+          const staleWs = new MockWs();
+          const freshWs = new MockWs();
+          let resolvePromotion!: (value: { changes: number }) => void;
+          const staleDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_MODERN);
+          staleDb.execute = async () => new Promise<{ changes: number }>((resolve) => {
+            resolvePromotion = resolve;
+          });
+          bridge.handleDaemonConnection(staleWs as never, staleDb, {} as never);
+          staleWs.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+          }));
+          await flushAsync();
+
+          const freshDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX, undefined, undefined, '9909368908', CONTROLLED_NODE_ABI_GLIBC217);
+          bridge.handleDaemonConnection(freshWs as never, freshDb, {} as never);
+          freshWs.emit('message', JSON.stringify({
+            type: 'auth',
+            serverId,
+            token: 'my-token',
+            capabilities: [],
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_GLIBC217,
+          }));
+          await flushAsync();
+          expect(bridge.isDaemonConnected()).toBe(true);
+
+          resolvePromotion({ changes: 1 });
+          await flushAsync();
+
+          freshWs.emit('message', JSON.stringify({ type: 'heartbeat' }));
+          await flushAsync();
+          const acks = freshWs.sentStrings.map((value) => JSON.parse(value)).filter((frame) => frame.type === 'heartbeat_ack');
+          expect(acks[acks.length - 1]).toMatchObject({
+            type: 'heartbeat_ack',
+            [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_GLIBC217,
+            nodeId: '9909368908',
+            serverId,
+          });
         });
       });
     });

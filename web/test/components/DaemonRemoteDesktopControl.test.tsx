@@ -284,7 +284,7 @@ describe('DaemonRemoteDesktopControl', () => {
       const { view } = mount([]);
       fireEvent.click(view.container.querySelector('button')!);
       fireEvent.click(await screen.findByText('controlled_nodes.copy_install_command'));
-      await waitFor(() => expect(createInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64' }, 'server_1'));
+      await waitFor(() => expect(createInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64', abiProfile: 'modern' }, 'server_1'));
       // Then says how to run it on that system.
       await screen.findByText('controlled_nodes.usage_linux_command');
     });

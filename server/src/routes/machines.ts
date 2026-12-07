@@ -40,6 +40,7 @@ import {
 } from '../share/host-cli-control.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import {
+  compareImcodesVersions,
   isImcodesVersionOutdated,
   parseImcodesVersion,
 } from '../../../shared/imcodes-version.js';
@@ -101,7 +102,14 @@ import {
   pickLatestControlledNodeWorkerRefresh,
   type ControlledNodeWorkerRefreshPhase,
 } from '../../../shared/controlled-node-worker-refresh.js';
-import { checkControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
+import {
+  CONTROLLED_NODE_ABI_EDGE,
+  normalizeControlledNodeAbiProfile,
+} from '../../../shared/controlled-node-abi.js';
+import {
+  resolveControlledNodeUpgradeArtifactAvailability,
+  type ControlledNodeResolvedUpgradeArtifactAvailability,
+} from '../services/controlled-node-artifact-catalog.js';
 
 /** A node only has to reach its own disk, so this stays short. */
 const AUTO_UNLOCK_TIMEOUT_MS = 15_000;
@@ -231,7 +239,7 @@ export async function listControlledMachines(
   // The bound is on the authenticated actual actor's fleet, not the source owner's.
   const overLimit = rows.length > MACHINE_LIST_MAX_ITEMS;
   const page = rows.slice(0, MACHINE_LIST_MAX_ITEMS);
-  const availabilityByPlatformKey = new Map<string, boolean>();
+  const availabilityByPlatformKey = new Map<string, ControlledNodeResolvedUpgradeArtifactAvailability>();
   if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
     const uniquePlatforms = new Map<string, { os: string | null; arch: string | null; abiProfile: unknown }>();
     for (const r of page) {
@@ -248,8 +256,8 @@ export async function listControlledMachines(
       }
     }
     await Promise.all([...uniquePlatforms.entries()].map(async ([key, target]) => {
-      const availability = await checkControlledNodeUpgradeArtifactAvailability(target);
-      availabilityByPlatformKey.set(key, availability.available);
+      const availability = await resolveControlledNodeUpgradeArtifactAvailability(target);
+      availabilityByPlatformKey.set(key, availability);
     }));
   }
   const machines = page.map((r) => {
@@ -298,7 +306,8 @@ export async function listControlledMachines(
       : undefined;
     const workerRefresh = pickLatestControlledNodeWorkerRefresh(persistedWorkerRefresh, liveWorkerRefresh);
     const platformKey = `${typeof r.os === 'string' ? r.os.trim().toLowerCase() : ''}|${typeof r.arch === 'string' ? r.arch.trim().toLowerCase() : ''}|${typeof r.abi_profile === 'string' ? r.abi_profile.trim().toLowerCase() : ''}`;
-    const artifactAvailable = availabilityByPlatformKey.get(platformKey) ?? true;
+    const platformAvailability = availabilityByPlatformKey.get(platformKey);
+    const artifactAvailable = platformAvailability?.available ?? true;
     const persistedUpgradeStatus = Object.values(CONTROLLED_NODE_UPGRADE_STATUS)
       .includes(r.controlled_upgrade_status as ControlledNodeUpgradeStatus)
       ? r.controlled_upgrade_status as ControlledNodeUpgradeStatus
@@ -370,7 +379,15 @@ export async function listControlledMachines(
       ...(daemonVersion ? { daemonVersion } : {}),
       // The comparison stays here: only the Server knows its release target,
       // and a browser must not have to guess what "current" means.
-      ...(artifactAvailable && isImcodesVersionOutdated(daemonVersion, process.env.APP_VERSION)
+      ...(artifactAvailable && (() => {
+        const targetVersion = platformAvailability?.targetVersion ?? process.env.APP_VERSION;
+        const isBridgedMigration = Boolean(
+          platformAvailability?.bridgedToEdge
+          && normalizeControlledNodeAbiProfile(r.abi_profile) !== CONTROLLED_NODE_ABI_EDGE,
+        );
+        return isImcodesVersionOutdated(daemonVersion, targetVersion)
+          || (isBridgedMigration && Boolean(daemonVersion && targetVersion && compareImcodesVersions(daemonVersion, targetVersion) === 0));
+      })()
         ? { updateAvailable: true }
         : {}),
       // Upgrade lifecycle is process-local to the authenticated WS bridge. It
@@ -579,7 +596,7 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
   if (!row || row.revoked_at !== null || row.node_role !== NODE_ROLE.CONTROLLED) {
     return c.json({ error: 'not_found' }, 404);
   }
-  const availability = await checkControlledNodeUpgradeArtifactAvailability({
+  const availability = await resolveControlledNodeUpgradeArtifactAvailability({
     os: row.os,
     arch: row.arch,
     abiProfile: row.abi_profile,
@@ -590,7 +607,7 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
   }
   const bridge = WsBridge.get(serverId);
   const result = bridge.requestDaemonUpgrade({
-    targetVersion: process.env.APP_VERSION,
+    targetVersion: availability.targetVersion ?? process.env.APP_VERSION,
     source: DAEMON_UPGRADE_SOURCE.MANUAL,
   });
   if (result.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE || !bridge.isDaemonConnected()) {
