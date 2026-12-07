@@ -2468,6 +2468,8 @@ interface VirtualizedViewItemsProps {
   onProgrammaticScroll?: () => void;
   /** Called after virtual rows commit so observers can re-bind replaced DOM nodes. */
   onRowsRendered?: () => void;
+  /** Optional ref filled with a fast scroll-position sync trigger when ChatView updates scrollTop programmatically. */
+  syncScrollPositionRef?: { current: (() => void) | null };
   renderItem: (item: ViewItem) => h.JSX.Element;
 }
 
@@ -2489,7 +2491,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, syncScrollPositionRef, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -2514,6 +2516,10 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   const topSpacerElRef = useRef<HTMLDivElement | null>(null);
   const topSpacerBaseRef = useRef(0);
   const atTopRef = useRef(false);
+  const projectedBottomFromTopRef = useRef(false);
+  const suppressBottomProjectionForZeroScrollRef = useRef(false);
+  const lastRenderScrollVersionRef = useRef(0);
+  const lastRenderNonScrollKeyRef = useRef('');
   // Which mounted row sits at the viewport top, and where. The mounted range is
   // derived from THIS (DOM truth) rather than from scrollTop, so absorbing a layout
   // shift into `biasRef` can never move the range and flip a boundary row in and
@@ -2545,6 +2551,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     resumeSnapshotRef.current = null;
     wasAtBottomRef.current = true;
     wasVirtualizedRef.current = false;
+    projectedBottomFromTopRef.current = false;
+    suppressBottomProjectionForZeroScrollRef.current = false;
     lastCommitSignatureRef.current = '';
     lastExternalSignatureRef.current = '';
     if (resetScrollTop) scrollTopRef.current = 0;
@@ -2641,9 +2649,16 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const root = scrollRef.current;
     if (!root) return;
     if (touchingRef.current) { scheduleIdleReconcile(); return; }
-    // A follower's scrollTop belongs to the pin (rows keep growing at the tail); the
-    // offset is reconciled when the reader next scrolls and comes to rest.
-    if (isFollowingRef.current?.()) return;
+    // A follower's scrollTop belongs to the pin (rows keep growing at the tail); clear
+    // any leftover reader bias so following never renders with a stale offset.
+    if (isFollowingRef.current?.()) {
+      if (biasRef.current !== 0) {
+        biasRef.current = 0;
+        patchTopSpacer(topSpacerBaseRef.current);
+        setLayoutVersion((v) => v + 1);
+      }
+      return;
+    }
     const x = topSpacerBaseRef.current + biasRef.current;
     const result = reconcileTopOffset(x, atTopRef.current, root.scrollTop);
     if (!result) return;
@@ -2662,6 +2677,21 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (idleTimerRef.current !== null) clearTimeout(idleTimerRef.current);
     idleTimerRef.current = setTimeout(reconcileIdle, VIRTUAL_IDLE_RECONCILE_MS);
   };
+
+  useEffect(() => {
+    if (!syncScrollPositionRef || !enabled) return undefined;
+    syncScrollPositionRef.current = () => {
+      const root = scrollRef.current;
+      if (!root) return;
+      if (Math.abs(root.scrollTop - scrollTopRef.current) > 1) {
+        scrollTopRef.current = root.scrollTop;
+        viewportRef.current = root.clientHeight;
+        wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
+        setScrollRenderVersion((v) => v + 1);
+      }
+    };
+    return () => { syncScrollPositionRef.current = null; };
+  }, [enabled, scrollRef, syncScrollPositionRef]);
 
   useEffect(() => {
     if (!absorbTopShiftRef || !enabled) return undefined;
@@ -2737,15 +2767,20 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     if (scopeChanged) {
       resetVirtualizerStateForScope(false);
     }
-    if (!scopeChanged && itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items)) return;
+    const becameMeasurable = root.clientHeight > 0 && viewportRef.current <= 0;
+    if (!scopeChanged && !becameMeasurable && itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items)) return;
     itemKeysRef.current = snapshotItemKeys(resumeGeneration, items);
     const maxScrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
     const resumeSnapshot = resumeSnapshotRef.current;
     const allowPassivePin = canPassivePinRef.current?.() ?? true;
+    if (scopeChanged || becameMeasurable || root.scrollTop > 0 || resumeSnapshot) {
+      suppressBottomProjectionForZeroScrollRef.current = false;
+    }
     if (scopeChanged) {
       onProgrammaticScrollRef.current?.();
       root.scrollTop = root.scrollHeight;
       wasAtBottomRef.current = true;
+      biasRef.current = 0;
     } else if (resumeSnapshot?.atBottom || (!resumeSnapshot && readEffectiveFollowing())) {
       if (allowPassivePin && (resumeSnapshot?.atBottom || root.scrollTop <= maxScrollTop + 1)) {
         onProgrammaticScrollRef.current?.();
@@ -2754,6 +2789,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       } else {
         wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
       }
+      if (isFollowingRef.current?.()) biasRef.current = 0;
     } else {
       const preferredTop = resumeSnapshot?.scrollTop ?? root.scrollTop;
       if (preferredTop > maxScrollTop && !touchingRef.current && allowPassivePin) {
@@ -2948,7 +2984,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // establishes its baseline signature before any non-rendered update arrives.
     if (isDocumentHidden || (clientHeight <= 0 && (lastCommitClientHeightRef.current > 0 || heightsRef.current.size > 0))) {
       if (clientHeight <= 0) {
-        lastCommitClientHeightRef.current = clientHeight;
+        const hadViewport = viewportRef.current > 0;
+        lastCommitClientHeightRef.current = 0;
+        viewportRef.current = 0;
+        scrollTopRef.current = root.scrollTop;
+        projectedBottomFromTopRef.current = false;
+        suppressBottomProjectionForZeroScrollRef.current = false;
+        if (hadViewport) {
+          setLayoutVersion((v) => v + 1);
+        }
       }
       return;
     }
@@ -2956,16 +3000,35 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const changed = commitMeasuredRows(root.querySelectorAll<HTMLElement>('[data-virtual-key]'));
     // Only a commit that can have changed the scroll range acts: a row height
     // changed, the row set changed (first/last key, length), the viewport itself
-    // resized (a banner/composer mounting beside the list in the same commit), or
-    // this render was our own layout re-render. A render that changed nothing
-    // visible (a non-rendered status/usage update) must leave the viewport alone.
-    // (A 0 -> N height is a pane becoming measurable, not a resize.)
-    const viewportResized = lastCommitClientHeightRef.current > 0 && clientHeight !== lastCommitClientHeightRef.current;
+    // resized (or became measurable again after display:none -> visible), a bottom
+    // projection needs scrollTop pinned synchronously, or this render was our own
+    // layout re-render. A pure scroll commit above y=0 leaves the viewport alone.
+    const prevCommitClientHeight = lastCommitClientHeightRef.current;
+    const prevViewport = viewportRef.current;
+    const viewportBecameMeasurable = clientHeight > 0 && (prevViewport <= 0 || prevCommitClientHeight <= 0);
+    const viewportResized = prevCommitClientHeight > 0 && clientHeight !== prevCommitClientHeight;
+    if (clientHeight > 0 && viewportRef.current !== clientHeight) {
+      viewportRef.current = clientHeight;
+      suppressBottomProjectionForZeroScrollRef.current = false;
+    }
+    if (root.scrollTop > 0) {
+      suppressBottomProjectionForZeroScrollRef.current = false;
+    }
     lastCommitClientHeightRef.current = clientHeight;
+    const canPinNow = canPassivePinRef.current?.() ?? true;
+    const needsFollowTopPinRecovery = (
+      clientHeight > 0
+      && readEffectiveFollowing()
+      && canPinNow
+      && root.scrollHeight > clientHeight
+      && root.scrollTop === 0
+      && (projectedBottomFromTopRef.current || topSpacerBaseRef.current + biasRef.current > 0)
+    );
+    const didRestoreViewport = clientHeight > 0 && prevViewport <= 0 && items.length > 24 && !wasVirtualizedRef.current;
     const signature = `${layoutVersion}:${items.length}:${items[0]?.key ?? ''}:${items[items.length - 1]?.key ?? ''}`;
-    const layoutMayHaveChanged = changed || viewportResized || Boolean(pendingScaleAnchorRef.current) || signature !== lastCommitSignatureRef.current;
+    const layoutMayHaveChanged = changed || viewportResized || viewportBecameMeasurable || Boolean(pendingScaleAnchorRef.current) || signature !== lastCommitSignatureRef.current;
     lastCommitSignatureRef.current = signature;
-    if (!layoutMayHaveChanged) {
+    if (!layoutMayHaveChanged && !needsFollowTopPinRecovery && !didRestoreViewport) {
       syncLayoutPassCountRef.current = 0;
       rafRetryCountRef.current = 0;
       if (!isFollowingRef.current?.()) {
@@ -2977,10 +3040,27 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     inSyncLayoutEffectRef.current = true;
     didAbsorbThisPassRef.current = false;
     try {
-      onMeasuredLayout?.(root, wasAtBottom);
+      onMeasuredLayout?.(root, wasAtBottom || projectedBottomFromTopRef.current || needsFollowTopPinRecovery);
     } finally {
       inSyncLayoutEffectRef.current = false;
     }
+    if (
+      projectedBottomFromTopRef.current
+      && root.scrollTop === 0
+      && topSpacerBaseRef.current + biasRef.current > 0
+    ) {
+      // Never leave the DOM with a tall bottom-projected topSpacer while scrollTop stays at 0.
+      projectedBottomFromTopRef.current = false;
+      suppressBottomProjectionForZeroScrollRef.current = true;
+      scrollTopRef.current = 0;
+      biasRef.current = 0;
+      if (syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES) {
+        syncLayoutPassCountRef.current += 1;
+        setLayoutVersion((v) => v + 1);
+      }
+      return;
+    }
+    projectedBottomFromTopRef.current = false;
     scrollTopRef.current = root.scrollTop;
     const pendingScaleAnchor = pendingScaleAnchorRef.current;
     if (pendingScaleAnchor && (!changed || syncLayoutPassCountRef.current >= MAX_VIRTUAL_SYNC_LAYOUT_PASSES)) {
@@ -3013,7 +3093,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     } else if (!pendingScaleAnchor) {
       captureViewportAnchor();
     }
-    if (!changed && !didAbsorbThisPassRef.current) {
+    if (!changed && !didAbsorbThisPassRef.current && !didRestoreViewport) {
       syncLayoutPassCountRef.current = 0;
       rafRetryCountRef.current = 0;
       return;
@@ -3045,7 +3125,17 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const observed = observedNodesRef.current;
     observed.clear();
     const observer = new ResizeObserver((entries) => {
-      if (root.clientHeight <= 0) return;
+      if (root.clientHeight <= 0) {
+        const hadViewport = viewportRef.current > 0;
+        lastCommitClientHeightRef.current = 0;
+        viewportRef.current = 0;
+        projectedBottomFromTopRef.current = false;
+        suppressBottomProjectionForZeroScrollRef.current = false;
+        if (hadViewport) {
+          setLayoutVersion((v) => v + 1);
+        }
+        return;
+      }
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       // Bound ResizeObserver-driven re-layout per external signature/items epoch so
       // oscillating row heights (CSS zoom, subpixel rounding, scrollbar toggles)
@@ -3055,14 +3145,25 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         latestLayoutHandlersRef.current;
       const wasAtBottom = wasAtBottomRef.current;
       const changed = commitRows(entries.map((entry) => entry.target as HTMLElement));
+      const viewportChanged = root.clientHeight !== viewportRef.current || lastCommitClientHeightRef.current <= 0;
+      const needsTopRecovery = (
+        readEffectiveFollowing()
+        && (canPassivePinRef.current?.() ?? true)
+        && root.scrollTop === 0
+        && root.scrollHeight > root.clientHeight
+      );
       // Do not infer pin state from the post-growth geometry: with
       // `overflow-anchor: none`, a row growing at the bottom makes the current
       // distance non-zero even though the user was pinned immediately before
       // the measurement. That used to classify a pinned stream as a reader
       // anchor, then fight ChatView's follow pass on the next frame.
-      if (!changed) return;
+      if (!changed && !viewportChanged && !needsTopRecovery) return;
+      if (viewportChanged) {
+        viewportRef.current = root.clientHeight;
+        suppressBottomProjectionForZeroScrollRef.current = false;
+      }
       resizeObserverPassCountRef.current += 1;
-      handleMeasured?.(root, wasAtBottom);
+      handleMeasured?.(root, wasAtBottom || needsTopRecovery);
       scrollTopRef.current = root.scrollTop;
       if (isFollowingRef.current?.()) {
         viewportAnchorRef.current = null;
@@ -3071,6 +3172,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       }
       setLayoutVersion((v) => v + 1);
     });
+    observer.observe(root);
     resizeObserverRef.current = observer;
     return () => {
       observer.disconnect();
@@ -3113,19 +3215,38 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   if (!enabled || items.length <= 24 || viewportRef.current <= 0) {
     // Not virtualized (short list, hidden pane): there is no spacer to carry an offset.
     wasVirtualizedRef.current = false;
+    projectedBottomFromTopRef.current = false;
     biasRef.current = 0;
     viewportAnchorRef.current = null;
     return <>{items.map(renderItem)}</>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
+  const nonScrollKey = `${items.length}:${items[0]?.key ?? ''}:${items[items.length - 1]?.key ?? ''}:${viewportRef.current}:${layoutVersion}:${scaleGeneration}:${resetKey ?? ''}:${resumeGeneration}:${revealKey ?? ''}:${contentRevision ?? ''}`;
+  const isPureScrollCommit = (
+    scrollRenderVersion !== lastRenderScrollVersionRef.current
+    && nonScrollKey === lastRenderNonScrollKeyRef.current
+  );
+  lastRenderScrollVersionRef.current = scrollRenderVersion;
+  lastRenderNonScrollKeyRef.current = nonScrollKey;
   const heights = items.map(getHeight);
   const followingNow = Boolean(isFollowingRef.current?.());
+  const canPinNow = canPassivePinRef.current?.() ?? true;
+  const domScrollTop = scrollRef.current?.scrollTop ?? 0;
+  if (scrollTopRef.current === 0 && domScrollTop > 0 && readEffectiveFollowing()) {
+    scrollTopRef.current = domScrollTop;
+  }
+  if (followingNow) {
+    // Follow mode belongs to the bottom pin; never retain stale reader shift bias.
+    biasRef.current = 0;
+  }
+  let projectedBottom = false;
   if (!wasVirtualizedRef.current) {
     wasVirtualizedRef.current = true;
-    if (scrollTopRef.current === 0 && readEffectiveFollowing()) {
+    if (scrollTopRef.current === 0 && domScrollTop === 0 && readEffectiveFollowing() && canPinNow && !isPureScrollCommit && !suppressBottomProjectionForZeroScrollRef.current) {
       const totalHeight = heights.reduce((sum, height) => sum + height, 0);
       scrollTopRef.current = Math.max(0, totalHeight - viewportRef.current);
       viewportAnchorRef.current = null;
+      projectedBottom = scrollTopRef.current > 0;
     }
   }
   // Viewport top in offset space: from the anchor row when it is still in the list
@@ -3140,14 +3261,16 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       for (let i = 0; i < anchorIndex; i += 1) offset += Math.max(1, heights[i] || 0);
       viewportTop = offset - viewportAnchor.top;
     }
-  } else if (followingNow && scrollTopRef.current === 0) {
-    // Follow-mode browser reset to scrollTop=0: project to the bottom slice instead
-    // of mounting row 0 until the pin effect writes the real scrollTop.
+  } else if (followingNow && scrollTopRef.current === 0 && domScrollTop === 0 && canPinNow && !isPureScrollCommit && !suppressBottomProjectionForZeroScrollRef.current) {
+    // Non-scroll commit while following with scrollTop=0: project to the bottom slice
+    // so the matching layout effect can pin the real scrollTop before paint.
     const totalHeight = heights.reduce((sum, height) => sum + height, 0);
     const bottomTop = Math.max(0, totalHeight - viewportRef.current);
     scrollTopRef.current = bottomTop;
     viewportTop = bottomTop - biasRef.current;
+    projectedBottom = bottomTop > 0;
   }
+  projectedBottomFromTopRef.current = projectedBottom;
   const range = __computeVirtualChatRangeForTests(heights, viewportTop, viewportRef.current);
   topSpacerBaseRef.current = range.topSpacer;
   atTopRef.current = range.start === 0;
@@ -4606,6 +4729,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!loadingRef.current && lastVisibleTsRef.current > 0 && el.clientHeight > 0 && el.scrollHeight > el.clientHeight) {
       hasInitialPinCompletedRef.current = true;
     }
+    syncVirtualScrollPositionRef.current?.();
   };
 
   const scrollToBottom = (engageFollow: boolean = true) => {
@@ -4696,6 +4820,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // made. Only a list that is not virtualized falls back to scrollTop.
   const readerAnchorRef = useRef<ReaderAnchor | null>(null);
   const absorbTopShiftRef = useRef<((delta: number) => number) | null>(null);
+  const syncVirtualScrollPositionRef = useRef<(() => void) | null>(null);
   const isVirtualizedChatRef = useRef(false);
   isVirtualizedChatRef.current = !preview && displayViewItems.length > 24;
   useEffect(() => {
@@ -4806,7 +4931,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     const correction = computeMeasuredScrollCorrection({
-      wasAtBottom,
+      wasAtBottom: wasAtBottom || (root.scrollTop === 0 && root.scrollHeight > root.clientHeight),
       autoFollow: true,
       currentTop: root.scrollTop,
       scrollHeight: root.scrollHeight,
@@ -6771,6 +6896,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             revealKey={virtualRevealKey}
             onMeasuredLayout={applyMeasuredLayoutScroll}
             absorbTopShiftRef={absorbTopShiftRef}
+            syncScrollPositionRef={syncVirtualScrollPositionRef}
             resetKey={scrollScopeKey || undefined}
             isFollowing={() => autoScrollRef.current}
             canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent() && !hasActiveScrollAnchorLock()}
