@@ -464,9 +464,7 @@ async fn finalize_taken_worker_cleanup(
 ) -> bool {
     let gen_id = handle.connection_generation;
     handle.close_outbound();
-    if let Some(pid) = handle.worker_pid {
-        terminate_pid(pid);
-    }
+    terminate_worker_handle(&handle);
     let grace = if upgrade_teardown {
         inner.upgrade_grace_timeout
     } else {
@@ -480,9 +478,7 @@ async fn finalize_taken_worker_cleanup(
     }
 
     if upgrade_teardown || inner.shutting_down.load(Ordering::Acquire) {
-        if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
-            force_terminate_pid(pid);
-        }
+        force_terminate_worker_handle(&handle);
         if handle.wait_fully_closed(inner.upgrade_force_timeout).await {
             let mut state = inner.fence.lock().unwrap();
             state.pending_cleanups.remove(&gen_id);
@@ -671,6 +667,28 @@ fn enqueue_session_command_with_timeout(
             process_session_command(&inner_loop, next_item).await;
         }
     });
+}
+
+fn terminate_worker_handle(handle: &WorkerSessionHandle) {
+    #[cfg(unix)]
+    if let Some(ref identity) = handle.worker_identity {
+        let _ = crate::remote_desktop::ipc::signal_verified_unix_process(identity, libc::SIGTERM);
+        return;
+    }
+    if let Some(pid) = handle.worker_pid {
+        terminate_pid(pid);
+    }
+}
+
+fn force_terminate_worker_handle(handle: &WorkerSessionHandle) {
+    #[cfg(unix)]
+    if let Some(ref identity) = handle.worker_identity {
+        let _ = crate::remote_desktop::ipc::signal_verified_unix_process(identity, libc::SIGKILL);
+        return;
+    }
+    if let Some(pid) = handle.worker_pid.filter(|&p| p > 0) {
+        force_terminate_pid(pid);
+    }
 }
 
 fn terminate_pid(pid: u32) {

@@ -1573,10 +1573,33 @@ pub enum IpcMode {
 type RuntimeSessionCheckFn = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 type RuntimeRevokeFn = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedUnixProcessIdentity {
+    pub pid: u32,
+    pub uid: u32,
+    #[cfg(target_os = "macos")]
+    pub start_tvsec: u64,
+    #[cfg(target_os = "macos")]
+    pub start_tvusec: u64,
+    #[cfg(target_os = "macos")]
+    pub pid_version: Option<u32>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessProbeState {
+    AliveSameIdentity,
+    GoneOrIdentityChanged,
+    Unverifiable,
+}
+
 #[derive(Clone)]
 pub struct WorkerSessionHandle {
     outbound_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>,
     pub worker_pid: Option<u32>,
+    #[cfg(unix)]
+    pub worker_identity: Option<VerifiedUnixProcessIdentity>,
     pub connection_generation: u64,
     closed: Arc<StdMutex<bool>>,
     closed_rx: watch::Receiver<bool>,
@@ -1680,6 +1703,8 @@ impl WorkerSessionHandle {
         Self {
             outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
             worker_pid,
+            #[cfg(unix)]
+            worker_identity: None,
             connection_generation,
             closed,
             closed_rx,
@@ -2029,49 +2054,171 @@ async fn pump_framed_stream<R, W>(
 }
 
 #[cfg(unix)]
-fn query_unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+pub(crate) fn probe_verified_unix_process(
+    identity: &VerifiedUnixProcessIdentity,
+) -> ProcessProbeState {
+    if identity.pid == 0 {
+        return ProcessProbeState::Unverifiable;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pbsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                identity.pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut pbsd as *mut libc::proc_bsdinfo as *mut libc::c_void,
+                size,
+            )
+        };
+        if rc <= 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::ESRCH {
+                return ProcessProbeState::GoneOrIdentityChanged;
+            }
+            let krc = unsafe { libc::kill(identity.pid as libc::pid_t, 0) };
+            let kerr = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return if krc != 0 && kerr == libc::ESRCH {
+                ProcessProbeState::GoneOrIdentityChanged
+            } else {
+                ProcessProbeState::Unverifiable
+            };
+        }
+        if rc != size {
+            return ProcessProbeState::Unverifiable;
+        }
+        if pbsd.pbi_pid == identity.pid
+            && pbsd.pbi_uid == identity.uid
+            && pbsd.pbi_start_tvsec == identity.start_tvsec
+            && pbsd.pbi_start_tvusec == identity.start_tvusec
+        {
+            ProcessProbeState::AliveSameIdentity
+        } else {
+            ProcessProbeState::GoneOrIdentityChanged
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rc = unsafe { libc::kill(identity.pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return ProcessProbeState::AliveSameIdentity;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::ESRCH {
+            ProcessProbeState::GoneOrIdentityChanged
+        } else {
+            ProcessProbeState::Unverifiable
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn signal_verified_unix_process(
+    identity: &VerifiedUnixProcessIdentity,
+    signal: libc::c_int,
+) -> bool {
+    if probe_verified_unix_process(identity) != ProcessProbeState::AliveSameIdentity {
+        return false;
+    }
+    unsafe { libc::kill(identity.pid as libc::pid_t, signal) == 0 }
+}
+
+#[cfg(unix)]
+pub(crate) fn read_verified_unix_peer_identity(
+    stream: &tokio::net::UnixStream,
+    expected_uid: u32,
+) -> Result<VerifiedUnixProcessIdentity, String> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
         let mut pid: libc::pid_t = 0;
         let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(
-                stream.as_raw_fd(),
+                fd,
                 libc::SOL_LOCAL,
                 libc::LOCAL_PEERPID,
                 &mut pid as *mut libc::pid_t as *mut libc::c_void,
                 &mut len,
             )
         };
-        if rc == 0 && pid > 0 {
-            u32::try_from(pid).ok()
-        } else {
-            None
+        if rc != 0 || pid <= 0 {
+            return Err(format!("uds_peer_pid_unavailable:rc={rc},pid={pid}"));
         }
+        let pid_u32 = pid as u32;
+
+        let mut audit_token = [0u32; 8];
+        let mut token_len = std::mem::size_of_val(&audit_token) as libc::socklen_t;
+        let tok_rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                audit_token.as_mut_ptr() as *mut libc::c_void,
+                &mut token_len,
+            )
+        };
+        if tok_rc != 0 || token_len as usize != std::mem::size_of_val(&audit_token) {
+            return Err("uds_peer_token_unavailable".to_string());
+        }
+        // Darwin audit_token_t layout: [auid, euid, egid, ruid, rgid, pid, asid, pidversion].
+        if audit_token[1] != expected_uid || audit_token[5] != pid_u32 {
+            return Err("uds_peer_token_mismatch".to_string());
+        }
+        let pid_version = Some(audit_token[7]);
+
+        let mut pbsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let proc_rc = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut pbsd as *mut libc::proc_bsdinfo as *mut libc::c_void,
+                size,
+            )
+        };
+        if proc_rc != size || pbsd.pbi_pid != pid_u32 || pbsd.pbi_uid != expected_uid {
+            return Err("uds_peer_proc_info_mismatch".to_string());
+        }
+
+        Ok(VerifiedUnixProcessIdentity {
+            pid: pid_u32,
+            uid: expected_uid,
+            start_tvsec: pbsd.pbi_start_tvsec,
+            start_tvusec: pbsd.pbi_start_tvusec,
+            pid_version,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        stream
+        let pid = stream
             .peer_cred()
             .ok()
             .and_then(|c| c.pid())
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 0)
+            .ok_or_else(|| "uds_peer_pid_unavailable".to_string())?;
+        Ok(VerifiedUnixProcessIdentity {
+            pid,
+            uid: expected_uid,
+        })
     }
 }
 
-/// Connects and authenticates over a bound Unix Domain Socket listener, recording
-/// the kernel-verified peer PID as soon as the UDS peer connects.
+/// Connects and authenticates over a bound Unix Domain Socket listener.
+/// Peer process identity is NOT exposed until `HELLO` challenge/generation succeeds.
 #[cfg(unix)]
-pub async fn accept_uds_worker_with_observer(
+pub async fn accept_uds_worker(
     listener: tokio::net::UnixListener,
     mode: IpcMode,
     connection_generation: u64,
     connect_timeout: Duration,
     hello_timeout: Duration,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
-    peer_pid_observer: Option<Arc<StdMutex<Option<u32>>>>,
 ) -> Result<WorkerSessionHandle, String> {
     let (stream, _) = tokio::time::timeout(connect_timeout, listener.accept())
         .await
@@ -2082,10 +2229,7 @@ pub async fn accept_uds_worker_with_observer(
         IpcMode::RawWorkerJsonl { .. } => unsafe { libc::geteuid() },
     };
     verify_unix_peer_uid(&stream, expected_uid)?;
-    let peer_pid = query_unix_peer_pid(&stream);
-    if let (Some(pid), Some(obs)) = (peer_pid, peer_pid_observer) {
-        *obs.lock().unwrap() = Some(pid);
-    }
+    let peer_identity = read_verified_unix_peer_identity(&stream, expected_uid).ok();
     let (reader, writer) = stream.into_split();
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(StdMutex::new(false));
@@ -2113,7 +2257,8 @@ pub async fn accept_uds_worker_with_observer(
         .map_err(|_| "uds_handshake_dropped".to_string())??;
     Ok(WorkerSessionHandle {
         outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
-        worker_pid: pid.or(peer_pid),
+        worker_pid: pid.or_else(|| peer_identity.as_ref().map(|id| id.pid)),
+        worker_identity: peer_identity,
         connection_generation,
         closed,
         closed_rx,
@@ -2121,28 +2266,6 @@ pub async fn accept_uds_worker_with_observer(
         session_check: None,
         revoke_action: None,
     })
-}
-
-/// Connects and authenticates over a bound Unix Domain Socket listener.
-#[cfg(unix)]
-pub async fn accept_uds_worker(
-    listener: tokio::net::UnixListener,
-    mode: IpcMode,
-    connection_generation: u64,
-    connect_timeout: Duration,
-    hello_timeout: Duration,
-    event_tx: mpsc::UnboundedSender<WorkerEvent>,
-) -> Result<WorkerSessionHandle, String> {
-    accept_uds_worker_with_observer(
-        listener,
-        mode,
-        connection_generation,
-        connect_timeout,
-        hello_timeout,
-        event_tx,
-        None,
-    )
-    .await
 }
 
     #[allow(dead_code)]
@@ -2692,6 +2815,8 @@ pub async fn spawn_linux_stdio_worker_with_env(
     Ok(WorkerSessionHandle {
         outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),
         worker_pid: pid,
+        #[cfg(unix)]
+        worker_identity: None,
         connection_generation,
         closed,
         closed_rx,
@@ -3004,22 +3129,15 @@ pub type LaunchTrustVerifier = Arc<dyn Fn() -> Result<PathBuf, String> + Send + 
 
 #[cfg(unix)]
 #[allow(dead_code)]
-async fn wait_for_pid_exit(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
+async fn wait_for_verified_process_exit(identity: &VerifiedUnixProcessIdentity) -> bool {
     loop {
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            continue;
+        match probe_verified_unix_process(identity) {
+            ProcessProbeState::AliveSameIdentity => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            ProcessProbeState::GoneOrIdentityChanged => return true,
+            ProcessProbeState::Unverifiable => return false,
         }
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if err == libc::ESRCH {
-            return true;
-        }
-        // EPERM or other error prevents confirming worker exit; fail closed.
-        return false;
     }
 }
 
@@ -3028,7 +3146,6 @@ async fn wait_for_pid_exit(pid: u32) -> bool {
 struct MacosLaunchLifecycleGuard {
     uds_guard: Option<UdsCleanupGuard>,
     child: Option<tokio::process::Child>,
-    observed_peer_pid: Arc<StdMutex<Option<u32>>>,
     disarmed: bool,
 }
 
@@ -3039,7 +3156,6 @@ impl MacosLaunchLifecycleGuard {
         Self {
             uds_guard: Some(uds_guard),
             child: None,
-            observed_peer_pid: Arc::new(StdMutex::new(None)),
             disarmed: false,
         }
     }
@@ -3060,6 +3176,8 @@ impl Drop for MacosLaunchLifecycleGuard {
         if self.disarmed {
             return;
         }
+        // Close/remove our UDS resources first so any unauthenticated peer fails IPC
+        // without granting termination authority over arbitrary peer PIDs.
         if let Some(mut g) = self.uds_guard.take() {
             g.cleanup_now();
         }
@@ -3068,22 +3186,6 @@ impl Drop for MacosLaunchLifecycleGuard {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                });
-            }
-        }
-        if let Some(pid) = self.observed_peer_pid.lock().unwrap().take().filter(|&p| p > 0) {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-                    if alive {
-                        unsafe {
-                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                        }
-                    }
                 });
             }
         }
@@ -3278,8 +3380,7 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                 let child_pid = child.id();
                 launch_guard.set_child(child);
 
-                let observer = Arc::clone(&launch_guard.observed_peer_pid);
-                let mut h = accept_uds_worker_with_observer(
+                let mut h = accept_uds_worker(
                     listener,
                     IpcMode::MacosEnvelope {
                         uid: target_uid,
@@ -3291,48 +3392,43 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                     Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
                     Duration::from_millis(15_000),
                     event_tx,
-                    Some(observer),
                 )
                 .await?;
 
-                if launch_spec.wrapper_mode {
-                    if h.worker_pid.is_none() {
-                        return Err("macos_worker_peer_pid_unavailable".to_string());
-                    }
+                let tracked_identity = if launch_spec.wrapper_mode {
+                    let Some(ref id) = h.worker_identity else {
+                        return Err("macos_worker_peer_identity_unavailable".to_string());
+                    };
+                    id.clone()
                 } else {
-                    h.worker_pid = h.worker_pid.or(child_pid);
-                }
+                    if h.worker_identity.is_none() {
+                        h.worker_pid = h.worker_pid.or(child_pid);
+                    }
+                    match h.worker_identity.clone() {
+                        Some(id) => id,
+                        None => return Err("macos_worker_peer_identity_unavailable".to_string()),
+                    }
+                };
 
-                let tracked_worker_pid = h.worker_pid;
                 let wrapper_mode = launch_spec.wrapper_mode;
                 let (exit_tx, exit_rx) = watch::channel(false);
                 h.exit_rx = Some(exit_rx);
                 let (child_opt, mut uds_guard_opt) = launch_guard.into_active_parts();
                 tokio::spawn(async move {
                     let confirmed_exit = if wrapper_mode {
-                        let peer_dead = match tracked_worker_pid {
-                            Some(wpid) => wait_for_pid_exit(wpid).await,
-                            None => false,
-                        };
+                        let peer_dead = wait_for_verified_process_exit(&tracked_identity).await;
                         if let Some(mut c) = child_opt {
                             let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
                         }
                         peer_dead
                     } else {
-                        let child_ok = match child_opt {
+                        match child_opt {
                             Some(mut c) => {
-                                let c_id = c.id();
                                 c.wait().await.is_ok()
-                                    && match tracked_worker_pid {
-                                        Some(wpid) if Some(wpid) != c_id => {
-                                            wait_for_pid_exit(wpid).await
-                                        }
-                                        _ => true,
-                                    }
+                                    && wait_for_verified_process_exit(&tracked_identity).await
                             }
                             None => false,
-                        };
-                        child_ok
+                        }
                     };
                     if confirmed_exit {
                         let _ = exit_tx.send(true);
@@ -4725,6 +4821,8 @@ sock.sendall((json.dumps(reply) + "\n").encode())
         let handle = WorkerSessionHandle {
             outbound_tx: outbound_tx_arc,
             worker_pid: Some(777),
+            #[cfg(unix)]
+            worker_identity: None,
             connection_generation: 1,
             closed: Arc::clone(&closed),
             closed_rx: closed_rx.clone(),
@@ -4786,6 +4884,8 @@ sock.sendall((json.dumps(reply) + "\n").encode())
         let handle2 = WorkerSessionHandle {
             outbound_tx: outbound2_arc,
             worker_pid: Some(778),
+            #[cfg(unix)]
+            worker_identity: None,
             connection_generation: 2,
             closed: Arc::clone(&closed2),
             closed_rx: closed2_rx,
@@ -5382,7 +5482,7 @@ exit 0
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn macos_start_worker_cancellation_cleans_socket_dir_and_observed_peer() {
+    async fn macos_start_worker_cancellation_cleans_socket_dir_and_direct_child() {
         let base = std::env::temp_dir().join(format!("rd_cancel_{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&base).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -5467,6 +5567,227 @@ time.sleep(30)
         .await
         .expect("cancelled start_worker must kill observed peer process");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_unauthenticated_uds_peer_never_signalled_on_invalid_hello_or_cancel() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("rd_no_sig_{short_id}"));
+        fs::create_dir_all(&base).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        // Spawn a slow wrapper child whose PID is NOT the independent unauthenticated UDS peer.
+        let wrapper_sh = base.join("noop_wrapper.sh");
+        let captured_sock = base.join("sock_path.txt");
+        fs::write(
+            &wrapper_sh,
+            format!(
+                r#"#!/bin/sh
+printf '%s' "$IMCODES_REMOTE_DESKTOP_SOCKET" > {sock:?}
+sleep 30
+"#,
+                sock = captured_sock.to_string_lossy().into_owned(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper_sh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper_for_verifier = wrapper_sh.clone();
+        let wrapper_for_hook = wrapper_sh.clone();
+        let launcher = PlatformWorkerLauncher::with_macos_launch_plan_hook_for_test(
+            base.clone(),
+            Arc::new(move || Ok(wrapper_for_verifier.clone())),
+            Arc::new(Vec::new),
+            Arc::new(move |_exe, _envs| {
+                Ok(MacosWorkerLaunchSpec {
+                    program: wrapper_for_hook.as_os_str().to_os_string(),
+                    args: Vec::new(),
+                    pass_env_to_command: true,
+                    wrapper_mode: true,
+                })
+            }),
+        );
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sock_wait = captured_sock.clone();
+        let peer_pid_file = base.join("unauth_peer.pid");
+        let peer_ready = base.join("unauth_ready");
+        let peer_pid_copy = peer_pid_file.clone();
+        let peer_ready_copy = peer_ready.clone();
+        let trigger_cancel = tokio::spawn(async move {
+            for _ in 0..100 {
+                if sock_wait.exists() {
+                    if let Ok(path) = fs::read_to_string(&sock_wait) {
+                        let sock_str = path.trim().to_string();
+                        if !sock_str.is_empty() && Path::new(&sock_str).exists() {
+                            let spoof = std::process::Command::new("python3")
+                                .arg("-c")
+                                .arg(format!(
+                                    r#"import os, socket, time
+with open({pid_f:?}, "w") as f:
+    f.write(str(os.getpid()))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect({sock:?})
+with open({ready_f:?}, "w") as f:
+    f.write("1")
+time.sleep(30)
+"#,
+                                    pid_f = peer_pid_copy.to_string_lossy().into_owned(),
+                                    sock = sock_str,
+                                    ready_f = peer_ready_copy.to_string_lossy().into_owned(),
+                                ))
+                                .spawn()
+                                .unwrap();
+                            // Wait until accept_uds_worker has accepted the silent unauthenticated peer,
+                            // then resolve so tokio::select! drops start_worker mid-handshake.
+                            for _ in 0..100 {
+                                if peer_ready_copy.exists() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            return spoof;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            panic!("socket never appeared");
+        });
+
+        let mut spoof_child = tokio::select! {
+            _ = launcher.start_worker(1, ev_tx) => panic!("silent unauthenticated peer must not complete start_worker"),
+            child = trigger_cancel => child.unwrap(),
+        };
+
+        // Wait past delayed-kill grace (250ms) and assert unauthenticated peer was NEVER signalled.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            spoof_child.try_wait().unwrap().is_none(),
+            "unauthenticated UDS peer must NEVER be signalled when start_worker cancels pre-HELLO"
+        );
+        let _ = spoof_child.kill();
+        let _ = spoof_child.wait();
+        let _ = peer_pid_file;
+
+        // Also test invalid HELLO challenge fails closed without signalling peer.
+        let (bad_sock, bad_listener) = create_secure_uds_listener(&base, "bad.sock").unwrap();
+        let mut bad_peer = tokio::process::Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                r#"import json, socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect({sock:?})
+s.sendall((json.dumps({{"type":"remote_desktop.macos_ipc.hello","ipcVersion":1,"workerGeneration":1,"challenge":"wrong"}}) + "\n").encode())
+time.sleep(30)
+"#,
+                sock = bad_sock.to_string_lossy().into_owned(),
+            ))
+            .spawn()
+            .unwrap();
+        let (bad_tx, _bad_rx) = mpsc::unbounded_channel();
+        let bad_res = accept_uds_worker(
+            bad_listener,
+            IpcMode::MacosEnvelope {
+                uid: unsafe { libc::geteuid() },
+                expected_generation: Some(1),
+                expected_challenge: Some("expected_secret_challenge".to_string()),
+                send_authenticated: false,
+            },
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            bad_tx,
+        )
+        .await;
+        assert_eq!(bad_res.unwrap_err(), "macos_hello_invalid_fields");
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            bad_peer.try_wait().unwrap().is_none(),
+            "invalid HELLO must only close IPC, never signal peer process"
+        );
+        let _ = bad_peer.kill().await;
+        let _ = bad_peer.wait().await;
+
+        // Socket and dir must be cleaned when cancelled before valid HELLO.
+        let sock_path = PathBuf::from(fs::read_to_string(&captured_sock).unwrap().trim());
+        assert!(!sock_path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_verified_process_identity_refuses_signal_on_pid_reuse_or_uid_drift() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("rd_pidid_{short_id}"));
+        let (sock_path, listener) = create_secure_uds_listener(&base, "id.sock").unwrap();
+        let my_uid = unsafe { libc::geteuid() };
+
+        let mut peer_child = tokio::process::Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                r#"import socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect({sock:?})
+time.sleep(30)
+"#,
+                sock = sock_path.to_string_lossy().into_owned(),
+            ))
+            .spawn()
+            .unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let real_id = read_verified_unix_peer_identity(&stream, my_uid).unwrap();
+        assert_eq!(real_id.pid, peer_child.id().unwrap());
+        assert_eq!(
+            probe_verified_unix_process(&real_id),
+            ProcessProbeState::AliveSameIdentity
+        );
+
+        // Simulate PID reuse (different start_tvusec) -> must refuse SIGKILL and report GoneOrIdentityChanged.
+        let mut reused_id = real_id.clone();
+        reused_id.start_tvusec = reused_id.start_tvusec.wrapping_add(1);
+        assert_eq!(
+            probe_verified_unix_process(&reused_id),
+            ProcessProbeState::GoneOrIdentityChanged
+        );
+        assert!(
+            !signal_verified_unix_process(&reused_id, libc::SIGKILL),
+            "must refuse delayed SIGKILL when start timestamp drifted (PID reused)"
+        );
+        assert!(
+            wait_for_verified_process_exit(&reused_id).await,
+            "exit probe must treat PID reuse as original process exited without polling new owner"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            peer_child.try_wait().unwrap().is_none(),
+            "unrelated/reused process must stay alive when identity drifted"
+        );
+
+        // Simulate UID drift -> must also refuse SIGKILL.
+        let mut uid_drifted = real_id.clone();
+        uid_drifted.uid = my_uid.saturating_add(1);
+        assert_eq!(
+            probe_verified_unix_process(&uid_drifted),
+            ProcessProbeState::GoneOrIdentityChanged
+        );
+        assert!(!signal_verified_unix_process(&uid_drifted, libc::SIGKILL));
+        assert!(peer_child.try_wait().unwrap().is_none());
+
+        // Matching verified identity cleanly signals and confirms exit.
+        assert!(signal_verified_unix_process(&real_id, libc::SIGKILL));
+        let _ = peer_child.wait().await;
+        assert!(wait_for_verified_process_exit(&real_id).await);
+
+        drop(stream);
+        drop(listener);
         let _ = fs::remove_dir_all(&base);
     }
 }
