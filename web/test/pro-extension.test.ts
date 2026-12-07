@@ -1562,5 +1562,9 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(emojiMerged.length).toBeLessThanOrEqual(120);
     expect(emojiMerged).toContain(' · ');
     expect(hasLoneSurrogate(emojiMerged)).toBe(false);
+
+    // Defensive version-skew guard: legacy/stale callers emitting detailKind: 'tool' drop rawDetail while preserving task status
+    expect(formatLiveActivityMainDetail('Bash: npm test', 'tool', undefined, 'en')).toBeUndefined();
+    expect(formatLiveActivityMainDetail('Edit: src/app.tsx', 'tool', 'Fix crash (working)', 'en')).toBe('Fix crash (working)');
   });
 });

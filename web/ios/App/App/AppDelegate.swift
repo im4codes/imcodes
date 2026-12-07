@@ -81,6 +81,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
+        self.ensureNotificationCenterDelegate()
         #if canImport(IMCodesProKit)
         IMCodesProLifecycle.shared.didBecomeActive(window: window)
         #endif
@@ -90,7 +91,36 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         DispatchQueue.main.async {
             self.configureMacHostAppearance()
             self.registerLocalPluginsIfNeeded()
+            self.ensureNotificationCenterDelegate()
             ShareReceiverPlugin.shared.flushToWebView()
+        }
+    }
+
+    private func currentCapacitorNotificationRouter() -> NotificationRouter? {
+        return (window?.rootViewController as? CAPBridgeViewController)?.bridge?.notificationRouter
+    }
+
+    private func ensureNotificationCenterDelegate() {
+        let center = UNUserNotificationCenter.current()
+        if center.delegate !== self {
+            center.delegate = self
+        }
+    }
+
+    private func forwardCapacitorWillPresent(_ notification: UNNotification) -> UNNotificationPresentationOptions? {
+        guard let router = currentCapacitorNotificationRouter() else { return nil }
+        if notification.request.trigger?.isKind(of: UNPushNotificationTrigger.self) == true {
+            return router.pushNotificationHandler?.willPresent(notification: notification)
+        }
+        return router.localNotificationHandler?.willPresent(notification: notification)
+    }
+
+    private func forwardCapacitorDidReceive(_ response: UNNotificationResponse) {
+        guard let router = currentCapacitorNotificationRouter() else { return }
+        if response.notification.request.trigger?.isKind(of: UNPushNotificationTrigger.self) == true {
+            router.pushNotificationHandler?.didReceive(response: response)
+        } else {
+            router.localNotificationHandler?.didReceive(response: response)
         }
     }
 
@@ -101,6 +131,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         if Self.isShareInboxNotification(notification.request) {
             self.handleShareInboxNotification()
         }
+        let capacitorOptions = self.forwardCapacitorWillPresent(notification)
         #if canImport(IMCodesProKit)
         let content = notification.request.content
         if ProLiveActivityManager.shared.handleForegroundPushPresentation(
@@ -113,6 +144,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             return
         }
         #endif
+        if let capacitorOptions, !capacitorOptions.isEmpty {
+            completionHandler(capacitorOptions)
+            return
+        }
         completionHandler([.banner, .sound, .badge])
     }
 
@@ -131,6 +166,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             self.registerLocalPluginsIfNeeded()
             ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
             ShareReceiverPlugin.shared.flushToWebView()
+            self.forwardCapacitorDidReceive(response)
         }
         completionHandler()
     }
@@ -209,6 +245,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         self.configureMacHostAppearance()
         self.registerLocalPluginsIfNeeded()
+        self.ensureNotificationCenterDelegate()
         #if canImport(IMCodesProKit)
         IMCodesProLifecycle.shared.didBecomeActive(window: window)
         #endif
@@ -217,6 +254,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         DispatchQueue.main.async {
             self.configureMacHostAppearance()
             self.registerLocalPluginsIfNeeded()
+            self.ensureNotificationCenterDelegate()
             ShareReceiverPlugin.shared.flushToWebView()
         }
 
@@ -319,6 +357,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
               let bridge = vc.bridge else {
             return
         }
+
+        ensureNotificationCenterDelegate()
 
         if !didRegisterLocalPlugins {
             bridge.registerPluginInstance(AuthSessionPlugin())

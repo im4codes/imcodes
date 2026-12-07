@@ -297,7 +297,7 @@ export function formatLiveActivityMainDetail(
   mergedTaskProgress?: string,
   locale?: string,
 ): string | undefined {
-  const cleanedMain = cleanStrictLiveActivityDetail(rawDetail);
+  const cleanedMain = detailKind === 'tool' ? undefined : cleanStrictLiveActivityDetail(rawDetail);
   const cleanedTask = cleanStrictLiveActivityDetail(mergedTaskProgress);
   if (!cleanedMain && !cleanedTask) return undefined;
   if (!cleanedMain) return cleanedTask;

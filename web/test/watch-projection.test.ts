@@ -1232,7 +1232,7 @@ describe('watch projection store', () => {
     });
     expect(listener.mock.calls.length).toBe(callsBeforeExcluded + 2);
 
-    // Active tool.call scrubs paths and takes precedence while running
+    // tool.call keeps active/working tracking intact, without overriding Live Activity message detail
     setNow(20_000);
     store.handleTimelineEvent({
       eventId: 'evt-tool-1',
@@ -1243,17 +1243,31 @@ describe('watch projection store', () => {
       type: 'tool.call',
       payload: {
         tool: 'Edit',
+        callId: 'call-edit-1',
         input: { description: 'Patch /home/k/codedeck/repo/file.ts and verify' },
       },
     });
     expect(store.getLiveActivityMainSessionHint('deck_m1_brain', 'srv-1')).toEqual({
-      detail: 'Edit: Patch and verify',
-      detailKind: 'tool',
+      detail: 'Streaming draft reply after throttle window',
+      detailKind: 'reply',
       startedAt: 10_000,
-      updatedAt: 20_000,
+      updatedAt: 19_100,
+    });
+    expect(store.getSnapshot().sessions[0]?.state).toBe('working');
+    store.handleTimelineEvent({
+      eventId: 'evt-tool-1-res',
+      sessionId: 'deck_m1_brain',
+      ts: 20_500,
+      seq: 9.5,
+      epoch: 1,
+      type: 'tool.result',
+      payload: {
+        tool: 'Edit',
+        callId: 'call-edit-1',
+      },
     });
 
-    // Finalized assistant.text clears tool summary and short concise reply is kept
+    // Finalized assistant.text updates hint with concise reply
     store.handleTimelineEvent({
       eventId: 'evt-final-1',
       sessionId: 'deck_m1_brain',
@@ -1437,6 +1451,7 @@ describe('watch projection store', () => {
       type: 'user.message',
       payload: { text: 'Check sync' },
     });
+    // tool.call neither overrides user_prompt nor blocks subsequent assistant.text updates; older timestamps still lose cleanly
     store.handleTimelineEvent({
       eventId: 'evt-o-tool',
       sessionId: 'deck_idle_main',
@@ -1449,30 +1464,30 @@ describe('watch projection store', () => {
     store.handleTimelineEvent({
       eventId: 'evt-o-late-stream',
       sessionId: 'deck_idle_main',
-      ts: 62_000,
+      ts: 59_000,
       seq: 8,
       epoch: 1,
       type: 'assistant.text',
-      payload: { text: 'Late stale streaming draft must lose to tool', streaming: true },
+      payload: { text: 'Late stale streaming draft older than prompt', streaming: true },
     });
     expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
-      detail: 'Bash: Running vitest',
-      detailKind: 'tool',
-      updatedAt: 63_000,
+      detail: 'Check sync',
+      detailKind: 'user_prompt',
+      updatedAt: 60_000,
     });
     store.handleTimelineEvent({
       eventId: 'evt-o-late-final',
       sessionId: 'deck_idle_main',
-      ts: 62_500,
+      ts: 59_500,
       seq: 9,
       epoch: 1,
       type: 'assistant.text',
-      payload: { text: 'Late finalized text older than tool', streaming: false },
+      payload: { text: 'Late finalized text older than prompt', streaming: false },
     });
     expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
-      detail: 'Bash: Running vitest',
-      detailKind: 'tool',
-      updatedAt: 63_000,
+      detail: 'Check sync',
+      detailKind: 'user_prompt',
+      updatedAt: 60_000,
     });
 
     // Repeated same user.message text at a newer timestamp updates updatedAt and notifies listeners

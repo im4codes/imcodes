@@ -3493,7 +3493,7 @@ describe('Live Activity remote push & registration', () => {
       }));
       expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.startedAt).toBe(initialStartedAt);
 
-      // 3) Active tool.call overrides detail cleanly (scrubbing paths/oversized payloads <= 120 chars) and schedules push.
+      // 3) tool.call events are ignored for Live Activity detail (must not displace user_prompt or schedule push).
       const beforeToolCount = relayedPayloads.length;
       const tTool = Date.now();
       daemonWs.emit('message', JSON.stringify({
@@ -3514,10 +3514,6 @@ describe('Live Activity remote push & registration', () => {
           },
         },
       }));
-      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Bash: Run live activity suite');
-      await vi.waitFor(() => expect(relayedPayloads.length).toBeGreaterThan(beforeToolCount));
-
-      // Raw local path-only Read tool.call must strip path and keep <=120-char tool name (no /home/k/ leak).
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
@@ -3533,9 +3529,11 @@ describe('Live Activity remote push & registration', () => {
           },
         },
       }));
-      const scrubbedToolDetail = bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail;
-      expect(scrubbedToolDetail).toBe('Read');
-      expect(scrubbedToolDetail).not.toContain('/home/k/');
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Investigate remote push regression',
+        detailKind: 'user_prompt',
+      });
+      expect(relayedPayloads.length).toBe(beforeToolCount);
 
       // 4) Automation / streaming / incognito tool.call and messages must be ignored strictly.
       daemonWs.emit('message', JSON.stringify({
@@ -3563,9 +3561,12 @@ describe('Live Activity remote push & registration', () => {
         },
       }));
       expect(bridge.getLiveActivitySessionsSnapshot().mainSessions.map((s) => s.name)).toEqual(['deck_tool_brain']);
-      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.detail).toBe('Read');
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Investigate remote push regression',
+        detailKind: 'user_prompt',
+      });
 
-      // 5) Newer non-streaming assistant.text supersedes and clears transient tool summary; idle clears startedAt.
+      // 5) Newer non-streaming assistant.text supersedes user_prompt; idle clears startedAt.
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
@@ -3942,7 +3943,7 @@ describe('Live Activity remote push & registration', () => {
         detailKind: 'reply',
       });
 
-      // tool(base+4000) -> late stream(base+3500) keeps tool; final(base+5000) -> late tool(base+4500) keeps final
+      // tool.call events are ignored for Live Activity detail (must not displace streaming/completed user or assistant text)
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
@@ -3960,16 +3961,16 @@ describe('Live Activity remote push & registration', () => {
         event: {
           eventId: 'evt-ord-s35-late',
           sessionId: 'deck_hard_brain',
-          ts: base + 3500,
+          ts: base + 2500,
           seq: 14,
           epoch: 1,
           type: 'assistant.text',
-          payload: { text: 'Stale streaming fragment must not displace tool', streaming: true },
+          payload: { text: 'Stale streaming fragment behind newer stream must still lose', streaming: true },
         },
       }));
       expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
-        detail: 'Bash: Running migration script',
-        detailKind: 'tool',
+        detail: 'Newer streaming response chunk already arrived',
+        detailKind: 'reply',
       });
 
       daemonWs.emit('message', JSON.stringify({

@@ -9,10 +9,8 @@ import {
 } from '../services/live-activity-push.js';
 import {
   cleanStrictLiveActivityDetail,
-  extractLiveActivityToolSummary,
   type LiveActivityDetailKind,
 } from '../../../shared/live-activity.js';
-import { isAskQuestionToolName } from '../../../shared/ask-question-normalize.js';
 import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
 import { R2_RELAY_MSG } from '../../../shared/r2-relay.js';
 import {
@@ -3234,8 +3232,6 @@ export class WsBridge {
   private liveActivityStreamingTextBySession = new Map<string, { eventId: string; text: string; ts: number }>();
   /** Epoch ms of last Live Activity push triggered by a streaming reply chunk per main session. */
   private liveActivityLastStreamingPushAtBySession = new Map<string, number>();
-  /** Latest active tool.call summary per non-incognito main session for Live Activity detail. */
-  private liveActivityToolSummaryBySession = new Map<string, { eventId: string; text: string; ts: number }>();
   /** Start timestamp (epoch ms) per currently working/waiting non-incognito main session. */
   private liveActivityStartedAtBySession = new Map<string, number>();
   /** Streaming/automation eventIds stored in recentTextBySession that must never leak to Live Activity. */
@@ -6800,7 +6796,6 @@ export class WsBridge {
         this.liveActivityCompletedTextBySession.clear();
         this.liveActivityStreamingTextBySession.clear();
         this.liveActivityLastStreamingPushAtBySession.clear();
-        this.liveActivityToolSummaryBySession.clear();
         this.liveActivityStartedAtBySession.clear();
         this.liveActivityExcludedRecentEventIds.clear();
         this.liveActivityLastTerminalTsBySession.clear();
@@ -7692,7 +7687,6 @@ export class WsBridge {
         this.liveActivityCompletedTextBySession.clear();
         this.liveActivityStreamingTextBySession.clear();
         this.liveActivityLastStreamingPushAtBySession.clear();
-        this.liveActivityToolSummaryBySession.clear();
         this.liveActivityStartedAtBySession.clear();
         this.liveActivityExcludedRecentEventIds.clear();
         this.liveActivityLastTerminalTsBySession.clear();
@@ -10135,7 +10129,6 @@ export class WsBridge {
 
   private clearLiveActivitySessionTracking(sessionName: string, clearCompleted = false): void {
     this.liveActivityStartedAtBySession.delete(sessionName);
-    this.liveActivityToolSummaryBySession.delete(sessionName);
     this.liveActivityStreamingTextBySession.delete(sessionName);
     this.liveActivityLastStreamingPushAtBySession.delete(sessionName);
     if (clearCompleted) {
@@ -10151,10 +10144,6 @@ export class WsBridge {
   ): { detail: string; detailKind?: LiveActivityDetailKind } | undefined {
     const completed = this.liveActivityCompletedTextBySession.get(sessionName);
     const stream = this.liveActivityStreamingTextBySession.get(sessionName);
-    const tool = this.liveActivityToolSummaryBySession.get(sessionName);
-    if (tool && (!completed || tool.ts >= completed.ts) && (!stream || tool.ts > stream.ts)) {
-      return { detail: tool.text, detailKind: 'tool' };
-    }
     if (stream && (!completed || stream.ts >= completed.ts)) {
       return { detail: stream.text, detailKind: 'reply' };
     }
@@ -12143,7 +12132,6 @@ export class WsBridge {
       this.invalidateSessionOwnershipCache();
       this.syncCoveredProjectDirsAcrossShareSockets();
       this.liveActivityStartedAtBySession.clear();
-      this.liveActivityToolSummaryBySession.clear();
       this.liveActivityStreamingTextBySession.clear();
       this.liveActivityLastStreamingPushAtBySession.clear();
       this.scheduleAutoUpgradeFlushAtIdleBoundary();
@@ -12184,11 +12172,6 @@ export class WsBridge {
     for (const sessionName of [...this.liveActivityStartedAtBySession.keys()]) {
       if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
         this.liveActivityStartedAtBySession.delete(sessionName);
-      }
-    }
-    for (const sessionName of [...this.liveActivityToolSummaryBySession.keys()]) {
-      if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {
-        this.liveActivityToolSummaryBySession.delete(sessionName);
       }
     }
     for (const sessionName of [...this.liveActivityStreamingTextBySession.keys()]) {
@@ -12275,7 +12258,6 @@ export class WsBridge {
 
     const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
     const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
-    const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
 
     if (eventType === 'assistant.text' && isStreaming) {
       const mainSession = this.activeMainSessions.get(sessionId);
@@ -12288,24 +12270,20 @@ export class WsBridge {
         if (rawTs < prevCompleted.ts) return false;
         if (prevCompleted.detailKind === 'reply' && rawTs <= prevCompleted.ts) return false;
       }
-      if (prevTool && rawTs < prevTool.ts) return false;
       if (prevStream) {
         if (rawTs < prevStream.ts) return false;
         if (prevStream.text === detail && rawTs <= prevStream.ts) return false;
       }
       const prevResolved = this.resolveLiveActivityMainSessionDetail(sessionId);
-      const transitionedFromPromptOrTool = !prevResolved || prevResolved.detailKind !== 'reply';
+      const transitionedFromPrompt = !prevResolved || prevResolved.detailKind !== 'reply';
       this.liveActivityStreamingTextBySession.set(sessionId, {
         eventId: rawEventId,
         text: detail,
         ts: rawTs,
       });
-      if (prevTool) {
-        this.liveActivityToolSummaryBySession.delete(sessionId);
-      }
       if (!isWithinPushWindow) return false;
       const nowMs = Date.now();
-      if (transitionedFromPromptOrTool) {
+      if (transitionedFromPrompt) {
         this.liveActivityLastStreamingPushAtBySession.set(sessionId, nowMs);
         return true;
       }
@@ -12325,7 +12303,6 @@ export class WsBridge {
       const detailKind: 'user_prompt' | 'reply' = eventType === 'user.message' ? 'user_prompt' : 'reply';
       if (prevCompleted && rawTs < prevCompleted.ts) return false;
       if (prevStream && rawTs < prevStream.ts) return false;
-      if (prevTool && rawTs < prevTool.ts) return false;
       if (
         prevCompleted
         && prevCompleted.eventId === rawEventId
@@ -12333,7 +12310,6 @@ export class WsBridge {
         && prevCompleted.detailKind === detailKind
         && prevCompleted.ts === rawTs
         && !prevStream
-        && !prevTool
       ) {
         return false;
       }
@@ -12345,28 +12321,6 @@ export class WsBridge {
       });
       this.liveActivityStreamingTextBySession.delete(sessionId);
       this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
-      this.liveActivityToolSummaryBySession.delete(sessionId);
-      return isWithinPushWindow;
-    }
-
-    if (eventType === 'tool.call') {
-      if (isAskQuestionToolName(payload?.tool)) return false;
-      const summary = extractLiveActivityToolSummary(payload);
-      if (!summary) return false;
-      if (prevCompleted && rawTs < prevCompleted.ts) return false;
-      if (prevStream && rawTs < prevStream.ts) return false;
-      if (prevTool) {
-        if (rawTs < prevTool.ts) return false;
-        if (prevTool.eventId === rawEventId && prevTool.text === summary && prevTool.ts === rawTs && !prevStream) {
-          return false;
-        }
-      }
-      this.liveActivityStreamingTextBySession.delete(sessionId);
-      this.liveActivityToolSummaryBySession.set(sessionId, {
-        eventId: rawEventId,
-        text: summary,
-        ts: rawTs,
-      });
       return isWithinPushWindow;
     }
 

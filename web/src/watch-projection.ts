@@ -36,10 +36,8 @@ import {
 } from '../../shared/session-activity-types.js';
 import {
   cleanStrictLiveActivityDetail,
-  extractLiveActivityToolSummary,
   type LiveActivityDetailKind,
 } from '@shared/live-activity.js';
-import { isAskQuestionToolName } from '@shared/ask-question-normalize.js';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
 
 export type WatchSnapshotStatus = 'fresh' | 'stale' | 'switching';
@@ -448,7 +446,6 @@ export class WatchProjectionStore {
   private incognitoSessions = new Set<string>();
   private liveActivityStartedAtBySession = new Map<string, number>();
   private liveActivityDetailBySession = new Map<string, { detail: string; detailKind: 'user_prompt' | 'reply'; updatedAt: number }>();
-  private liveActivityToolSummaryBySession = new Map<string, { detail: string; updatedAt: number }>();
   private liveActivityStreamingDetailBySession = new Map<string, { detail: string; updatedAt: number }>();
   private liveActivityLastStreamingNotifyAtBySession = new Map<string, number>();
   private liveActivityLastTerminalTsBySession = new Map<string, number>();
@@ -481,10 +478,6 @@ export class WatchProjectionStore {
   ): { detail: string; detailKind: LiveActivityDetailKind; updatedAt: number } | undefined {
     const completed = this.liveActivityDetailBySession.get(sessionName);
     const stream = this.liveActivityStreamingDetailBySession.get(sessionName);
-    const tool = this.liveActivityToolSummaryBySession.get(sessionName);
-    if (tool && (!completed || tool.updatedAt >= completed.updatedAt) && (!stream || tool.updatedAt > stream.updatedAt)) {
-      return { detail: tool.detail, detailKind: 'tool', updatedAt: tool.updatedAt };
-    }
     if (stream && (!completed || stream.updatedAt >= completed.updatedAt)) {
       return { detail: stream.detail, detailKind: 'reply', updatedAt: stream.updatedAt };
     }
@@ -540,10 +533,9 @@ export class WatchProjectionStore {
     }
     if (this.isLiveActivityTerminalState(rawState)) {
       const deletedStart = this.liveActivityStartedAtBySession.delete(sessionName);
-      const deletedTool = this.liveActivityToolSummaryBySession.delete(sessionName);
       const deletedStream = this.liveActivityStreamingDetailBySession.delete(sessionName);
       this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
-      return deletedStart || deletedTool || deletedStream;
+      return deletedStart || deletedStream;
     }
     return false;
   }
@@ -551,10 +543,9 @@ export class WatchProjectionStore {
   private clearLiveActivityHintsForSession(sessionName: string): boolean {
     const a = this.liveActivityStartedAtBySession.delete(sessionName);
     const b = this.liveActivityDetailBySession.delete(sessionName);
-    const c = this.liveActivityToolSummaryBySession.delete(sessionName);
     const d = this.liveActivityStreamingDetailBySession.delete(sessionName);
     this.liveActivityLastStreamingNotifyAtBySession.delete(sessionName);
-    return a || b || c || d;
+    return a || b || d;
   }
 
   getSnapshot(): WatchApplicationContext {
@@ -608,7 +599,6 @@ export class WatchProjectionStore {
       this.incognitoSessions.clear();
       this.liveActivityStartedAtBySession.clear();
       this.liveActivityDetailBySession.clear();
-      this.liveActivityToolSummaryBySession.clear();
       this.liveActivityStreamingDetailBySession.clear();
       this.liveActivityLastStreamingNotifyAtBySession.clear();
       this.liveActivityLastTerminalTsBySession.clear();
@@ -814,18 +804,15 @@ export class WatchProjectionStore {
         if (detail) {
           const prev = this.liveActivityDetailBySession.get(event.sessionId);
           const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
-          const prevTool = this.liveActivityToolSummaryBySession.get(event.sessionId);
           const isStale =
             (prev && eventTs < prev.updatedAt)
-            || (prevStream && eventTs < prevStream.updatedAt)
-            || (prevTool && eventTs < prevTool.updatedAt);
+            || (prevStream && eventTs < prevStream.updatedAt);
           if (!isStale) {
             if (
               !prev
               || prev.detail !== detail
               || prev.detailKind !== 'user_prompt'
               || eventTs > prev.updatedAt
-              || prevTool !== undefined
               || prevStream !== undefined
             ) {
               liveHintChanged = true;
@@ -835,7 +822,6 @@ export class WatchProjectionStore {
               detailKind: 'user_prompt',
               updatedAt: eventTs,
             });
-            this.liveActivityToolSummaryBySession.delete(event.sessionId);
             this.liveActivityStreamingDetailBySession.delete(event.sessionId);
             this.liveActivityLastStreamingNotifyAtBySession.delete(event.sessionId);
           }
@@ -854,25 +840,6 @@ export class WatchProjectionStore {
         this.openToolKeysBySession.set(event.sessionId, keys);
       } else {
         this.openToolCountBySession.set(event.sessionId, (this.openToolCountBySession.get(event.sessionId) ?? 0) + 1);
-      }
-      if (!isPrivate && !isAutomation && !isStreaming && !beforeTerminalFence && !isAskQuestionToolName(event.payload?.tool)) {
-        const summary = extractLiveActivityToolSummary(event.payload);
-        if (summary) {
-          const prevCompleted = this.liveActivityDetailBySession.get(event.sessionId);
-          const prevTool = this.liveActivityToolSummaryBySession.get(event.sessionId);
-          const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
-          const isStale =
-            (prevCompleted && eventTs < prevCompleted.updatedAt)
-            || (prevStream && eventTs < prevStream.updatedAt)
-            || (prevTool && eventTs < prevTool.updatedAt);
-          if (!isStale) {
-            if (!prevTool || prevTool.detail !== summary || eventTs > prevTool.updatedAt || prevStream !== undefined) {
-              liveHintChanged = true;
-            }
-            this.liveActivityToolSummaryBySession.set(event.sessionId, { detail: summary, updatedAt: eventTs });
-            this.liveActivityStreamingDetailBySession.delete(event.sessionId);
-          }
-        }
       }
     } else if (event.type === 'tool.result') {
       if (isSdkSubagentTimelineEvent(event)) {
@@ -944,20 +911,15 @@ export class WatchProjectionStore {
         const cleaned = cleanStrictLiveActivityDetail(text);
         if (isActive && cleaned && cleaned.length >= 12) {
           const prevCompleted = this.liveActivityDetailBySession.get(event.sessionId);
-          const prevTool = this.liveActivityToolSummaryBySession.get(event.sessionId);
           const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
           const isStale =
             (prevCompleted && (eventTs < prevCompleted.updatedAt || (prevCompleted.detailKind === 'reply' && eventTs <= prevCompleted.updatedAt)))
-            || (prevTool && eventTs < prevTool.updatedAt)
             || (prevStream && eventTs < prevStream.updatedAt);
           const duplicateStream = Boolean(prevStream && prevStream.detail === cleaned && eventTs <= prevStream.updatedAt);
           if (!isStale && !duplicateStream) {
             const prevEntry = this.resolveLiveActivityMainDetailEntry(event.sessionId);
             const isTransition = !prevEntry || prevEntry.detailKind !== 'reply';
             this.liveActivityStreamingDetailBySession.set(event.sessionId, { detail: cleaned, updatedAt: eventTs });
-            if (prevTool) {
-              this.liveActivityToolSummaryBySession.delete(event.sessionId);
-            }
             const nowMs = this.now();
             const lastNotifyAt = this.liveActivityLastStreamingNotifyAtBySession.get(event.sessionId) ?? 0;
             if (isTransition || nowMs - lastNotifyAt >= 800) {
@@ -975,18 +937,15 @@ export class WatchProjectionStore {
       if (cleaned) {
         const prev = this.liveActivityDetailBySession.get(event.sessionId);
         const prevStream = this.liveActivityStreamingDetailBySession.get(event.sessionId);
-        const prevTool = this.liveActivityToolSummaryBySession.get(event.sessionId);
         const isStale =
           (prev && eventTs < prev.updatedAt)
-          || (prevStream && eventTs < prevStream.updatedAt)
-          || (prevTool && eventTs < prevTool.updatedAt);
+          || (prevStream && eventTs < prevStream.updatedAt);
         if (!isStale) {
           if (
             !prev
             || prev.detail !== cleaned
             || prev.detailKind !== 'reply'
             || eventTs > prev.updatedAt
-            || prevTool !== undefined
             || prevStream !== undefined
           ) {
             liveHintChanged = true;
@@ -996,7 +955,6 @@ export class WatchProjectionStore {
             detailKind: 'reply',
             updatedAt: eventTs,
           });
-          this.liveActivityToolSummaryBySession.delete(event.sessionId);
           this.liveActivityStreamingDetailBySession.delete(event.sessionId);
           this.liveActivityLastStreamingNotifyAtBySession.delete(event.sessionId);
         }
@@ -1227,12 +1185,6 @@ export class WatchProjectionStore {
     for (const key of [...this.liveActivityDetailBySession.keys()]) {
       if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
         this.liveActivityDetailBySession.delete(key);
-        hintsPruned = true;
-      }
-    }
-    for (const key of [...this.liveActivityToolSummaryBySession.keys()]) {
-      if (!nextSessions.has(key) || this.incognitoSessions.has(key)) {
-        this.liveActivityToolSummaryBySession.delete(key);
         hintsPruned = true;
       }
     }
