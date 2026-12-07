@@ -7,9 +7,10 @@ import type { MachineListItem } from '../api/machines.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import {
+  formatOtherGroupBadge,
   machineGroupsOf,
-  machinesInGroup,
   resolveMachineGroup,
+  searchMachinesAcrossGroups,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 import { isControlledNodeId } from '@shared/controlled-node-identity.js';
@@ -105,9 +106,15 @@ function MachineMenuBody({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
-  const groupFiltered = machinesInGroup(machines, group);
   const trimmedSearch = searchQuery.trim();
-  const visible = filterMachines(groupFiltered, searchQuery);
+  const visible = searchMachinesAcrossGroups(
+    machines,
+    group,
+    searchQuery,
+    filterMachines,
+    t('controlled_nodes.group_direct'),
+  );
+  const hasSearchNoMatch = Boolean(trimmedSearch && machines.length > 0);
   const title = label ?? t('controlled_nodes.machines_title');
 
   const updatePosition = useCallback(() => {
@@ -244,22 +251,23 @@ function MachineMenuBody({
       {error != null && machines.length === 0 && (
         <div class="controlled-node-quick-state is-error" role="alert">{errorText ?? t('controlled_nodes.refresh_error')}</div>
       )}
-      {loaded && visible.length === 0 && Boolean(trimmedSearch && groupFiltered.length > 0) && (
+      {loaded && visible.length === 0 && hasSearchNoMatch && (
         <div class="controlled-node-quick-state">{t('controlled_nodes.no_matching_machines')}</div>
       )}
-      {loaded && visible.length === 0 && error == null && !(trimmedSearch && groupFiltered.length > 0) && (
+      {loaded && visible.length === 0 && error == null && !hasSearchNoMatch && (
         <div class="controlled-node-quick-state">{emptyText ?? t('controlled_nodes.empty')}</div>
       )}
       {visible.length > 0 && (
         <ul class="controlled-node-quick-list" role="none">
-          {visible.map((machine) => {
+          {visible.map(({ machine, isOtherGroup, groupLabels }) => {
             const selectable = isSelectable(machine);
+            const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
             return (
               <li key={machine.serverId} role="none" class="controlled-node-quick-item">
                 <button
                   type="button"
                   role="menuitem"
-                  class={`controlled-node-quick-row${selectable ? '' : ' is-disabled'}`}
+                  class={`controlled-node-quick-row${selectable ? '' : ' is-disabled'}${isOtherGroup ? ' is-other-group' : ''}`}
                   aria-disabled={selectable ? undefined : 'true'}
                   title={selectable ? undefined : reasonFor(machine)}
                   onClick={() => {
@@ -273,7 +281,18 @@ function MachineMenuBody({
                     aria-hidden="true"
                   />
                   <span class="controlled-node-quick-identity">
-                    <strong>{machine.displayName}</strong>
+                    <span class="controlled-node-quick-title-row">
+                      <strong>{machine.displayName}</strong>
+                      {otherGroupLabel && (
+                        <span
+                          class="controlled-node-quick-other-group"
+                          data-testid={`controlled-node-quick-other-group-${machine.serverId}`}
+                          title={otherGroupLabel}
+                        >
+                          {otherGroupLabel}
+                        </span>
+                      )}
+                    </span>
                     {machine.remark && (
                       <span class="controlled-node-quick-remark server-remark-subtitle" title={machine.remark}>
                         {machine.remark}

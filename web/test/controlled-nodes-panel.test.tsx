@@ -4440,6 +4440,8 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       'manage_groups_hint',
       'no_groups_yet',
       'manage_groups_open_tab',
+      'other_group_badge',
+      'other_group_badge_named',
     ];
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru']) {
       const messages = JSON.parse(readFileSync(resolve(webRoot, `src/i18n/locales/${locale}.json`), 'utf8')) as {
@@ -4450,5 +4452,49 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         expect(messages.controlled_nodes![key]!.trim().length, `${locale} empty controlled_nodes.${key}`).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('searches across all groups in ControlledNodesPanel (even from an empty group) and badges other-group rows', async () => {
+    machines = [
+      machine({ serverId: 'srv-ops', nodeId: '1000000001', displayName: 'Alpha Ops', accessRole: 'viewer', teamIds: ['team-ops'], teamNames: ['Ops Team'] }),
+      machine({ serverId: 'srv-lab', nodeId: '1000000002', displayName: 'Alpha Lab', accessRole: 'viewer', teamIds: ['team-lab'], teamNames: ['Lab Team'] }),
+      machine({ serverId: 'srv-beta', nodeId: '1000000003', displayName: 'Gamma Lab', accessRole: 'viewer', teamIds: ['team-lab'], teamNames: ['Lab Team'] }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelector('[data-testid="controlled-nodes-group-team-ops"]')).not.toBeNull());
+
+    // Start on Direct tab (which has 0 machines here, since all are viewer team machines): search bar stays accessible!
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+    const search = container.querySelector('.controlled-nodes-search-input') as HTMLInputElement;
+    expect(search).not.toBeNull();
+
+    // Searching from empty Direct group shows matching rows across all groups, clearly badged as other-group.
+    fireEvent.input(search, { target: { value: 'alpha' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2);
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-lab"]')).not.toBeNull();
+
+    // Switch to Ops Team: Alpha Ops is unbadged and comes first; Alpha Lab stays visible with other-group badge.
+    fireEvent.click(container.querySelector('[data-testid="controlled-nodes-group-team-ops"]')!);
+    const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.textContent).toContain('Alpha Ops');
+    expect(rows[0]?.classList.contains('is-other-group')).toBe(false);
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).toBeNull();
+    expect(rows[1]?.textContent).toContain('Alpha Lab');
+    expect(rows[1]?.classList.contains('is-other-group')).toBe(true);
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-lab"]')?.textContent).toBe('controlled_nodes.other_group_badge_named');
+
+    // Query matching only Lab Team while Ops Team is selected shows Gamma Lab with badge.
+    fireEvent.input(search, { target: { value: 'gamma' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-beta"]')).not.toBeNull();
+
+    // Clear query returns strictly to Ops Team (Alpha Ops only, no badge).
+    fireEvent.click(container.querySelector('.controlled-nodes-search-clear')!);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('Alpha Ops');
+    expect(container.textContent).not.toContain('Alpha Lab');
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).toBeNull();
   });
 });

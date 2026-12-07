@@ -16,10 +16,11 @@ import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import {
+  formatOtherGroupBadge,
   MACHINE_GROUP_ALL,
   machineGroupsOf,
-  machinesInGroup,
   resolveMachineGroup,
+  searchMachinesAcrossGroups,
   stepMachineGroupTab,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
@@ -219,13 +220,17 @@ export function AtPicker({
     () => (machineGroups.length > 0 ? resolveMachineGroup(rememberedMachineGroup, machineAll) : MACHINE_GROUP_ALL),
     [machineAll, machineGroups.length, rememberedMachineGroup],
   );
-  const machineGroupFiltered = useMemo(
-    () => (machineGroups.length > 0 ? machinesInGroup(machineAll, activeMachineGroup) : machineAll),
-    [activeMachineGroup, machineAll, machineGroups.length],
-  );
   const machineResults = useMemo(
-    () => (category === 'machines' ? filterMachines(machineGroupFiltered, query) : []),
-    [category, machineGroupFiltered, query],
+    () => (category === 'machines'
+      ? searchMachinesAcrossGroups(
+          machineAll,
+          activeMachineGroup,
+          query,
+          filterMachines,
+          t('controlled_nodes.group_direct'),
+        )
+      : []),
+    [activeMachineGroup, category, machineAll, query, t],
   );
   const [fileResults, setFileResults] = useState<Array<{ path: string; basename: string; dir: string }>>([]);
   const [skillResults, setSkillResults] = useState<AgentSkillEntry[]>([]);
@@ -470,8 +475,8 @@ export function AtPicker({
         }
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
-          const m = machineResults[activeNavigationIndex];
-          if (m?.nodeId) onSelectMachine?.(m.nodeId, m.displayName);
+          const entry = machineResults[activeNavigationIndex];
+          if (entry?.machine.nodeId) onSelectMachine?.(entry.machine.nodeId, entry.machine.displayName);
           return;
         }
         return;
@@ -627,12 +632,14 @@ export function AtPicker({
             {query ? t('machine.no_results') : (machineAll.length > 0 ? t('controlled_nodes.team_machines_empty') : t('machine.empty'))}
           </div>
         )}
-        {machineResults.map((m, idx) => {
+        {machineResults.map(({ machine: m, isOtherGroup, groupLabels }, idx) => {
           const hl = idx === activeNavigationIndex;
+          const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
           return (
             <div
               key={m.serverId}
               data-hl={hl ? 'true' : undefined}
+              data-other-group={isOtherGroup ? 'true' : undefined}
               style={hl ? itemHighlightStyle : itemStyle}
               onClick={() => { if (m.nodeId) onSelectMachine?.(m.nodeId, m.displayName); }}
               onMouseEnter={() => setHighlightIdx(idx)}
@@ -652,6 +659,15 @@ export function AtPicker({
                   <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
                   <span style={dimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
                   {!m.online && <span style={dimStyle}>{t('machine.offline_hint')}</span>}
+                  {otherGroupLabel && (
+                    <span
+                      class="controlled-node-other-group-badge"
+                      data-testid={`at-picker-other-group-${m.serverId}`}
+                      title={otherGroupLabel}
+                    >
+                      {otherGroupLabel}
+                    </span>
+                  )}
                 </span>
                 {m.remark && (
                   <span

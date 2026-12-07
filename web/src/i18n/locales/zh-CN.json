@@ -4751,6 +4751,8 @@
     "group_filter_label": "机器分组",
     "group_direct": "我的设备与受邀协作",
     "group_all": "全部",
+    "other_group_badge": "其他分组",
+    "other_group_badge_named": "其他分组 · {{groups}}",
     "team_machines_empty": "这个分组里还没有机器。",
     "team_machine_pick": "选择要加入的机器",
     "team_machine_not_yours": "不是你的机器",

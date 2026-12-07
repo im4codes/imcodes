@@ -37,6 +37,20 @@ export function machineIsInGroup(machine: MachineListItem, group: string): boole
   return (machine.teamIds ?? []).includes(group);
 }
 
+/**
+ * Does this machine belong to the selected group view (`all`, `direct`, or a team id)?
+ *
+ * Uses the exact same ownership/direct-share semantics as `machinesInGroup` so
+ * cross-group search partitioning and badge attribution never drift from tabs.
+ */
+export function isMachineInSelectedGroup(machine: MachineListItem, group: string): boolean {
+  if (group === MACHINE_GROUP_ALL) return true;
+  if (group === MACHINE_GROUP_DIRECT) {
+    return machine.accessRole === 'owner' || (machine.teamIds ?? []).length === 0;
+  }
+  return machineIsInGroup(machine, group);
+}
+
 export function machinesInGroup(
   machines: readonly MachineListItem[],
   group: string,
@@ -44,21 +58,105 @@ export function machinesInGroup(
   if (group === MACHINE_GROUP_ALL) return [...machines];
   // "Mine and shared with me" means in no group at all, not "in some other
   // group": a machine in two groups is in neither of those places.
-  if (group === MACHINE_GROUP_DIRECT) {
-    // A machine you own stays here whatever groups it is also in. Filing your
-    // own device in a group is a sharing decision, not a decision to hide it
-    // from your own default view -- and the default view is the one people
-    // land on, so a device that vanishes from it has, as far as anyone can
-    // tell, been lost.
-    //
-    // What this arm does exclude is a machine reachable ONLY through a group:
-    // that one belongs under its group's chip, and putting it here as well
-    // would make "direct" mean nothing.
-    return machines.filter(
-      (machine) => machine.accessRole === 'owner' || (machine.teamIds ?? []).length === 0,
-    );
+  //
+  // A machine you own stays in `direct` whatever groups it is also in. Filing
+  // your own device in a group is a sharing decision, not a decision to hide it
+  // from your own default view -- and the default view is the one people land
+  // on, so a device that vanishes from it has, as far as anyone can tell,
+  // been lost. What `direct` excludes is a machine reachable ONLY through a
+  // group: that one belongs under its group's chip.
+  return machines.filter((machine) => isMachineInSelectedGroup(machine, group));
+}
+
+export interface GroupedMachineSearchResult {
+  machine: MachineListItem;
+  isOtherGroup: boolean;
+  groupLabels: string[];
+}
+
+/**
+ * Human-readable group labels for a search result that sits outside `activeGroup`.
+ * Returns `[]` when `activeGroup` is `all` or the machine already belongs to `activeGroup`.
+ */
+export function machineOtherGroupLabels(
+  machine: MachineListItem,
+  activeGroup: string,
+  directLabel: string,
+): string[] {
+  if (activeGroup === MACHINE_GROUP_ALL || isMachineInSelectedGroup(machine, activeGroup)) {
+    return [];
   }
-  return machines.filter((machine) => machineIsInGroup(machine, group));
+  const teamIds = machine.teamIds ?? [];
+  if (teamIds.length > 0) {
+    const names = machine.teamNames?.length === teamIds.length
+      ? teamIds.map((id, idx) => machine.teamNames?.[idx] || id)
+      : teamIds;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of names) {
+      const label = raw.trim();
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        out.push(label);
+      }
+    }
+    return out;
+  }
+  const fallback = directLabel.trim();
+  return fallback ? [fallback] : [];
+}
+
+/**
+ * Search controlled nodes: when `query` is blank, stay strictly within
+ * `activeGroup`; when `query` is non-empty, search across ALL groups with
+ * active-group matches first followed by matches from other groups badged with
+ * `isOtherGroup: true` and readable `groupLabels`.
+ */
+export function searchMachinesAcrossGroups(
+  machines: readonly MachineListItem[],
+  activeGroup: string,
+  query: string,
+  filterFn: (list: readonly MachineListItem[], q: string) => MachineListItem[],
+  directLabel: string,
+): GroupedMachineSearchResult[] {
+  if (query.trim().length === 0) {
+    return machinesInGroup(machines, activeGroup).map((machine) => ({
+      machine,
+      isOtherGroup: false,
+      groupLabels: [],
+    }));
+  }
+  const matched = filterFn(machines, query);
+  if (activeGroup === MACHINE_GROUP_ALL || machineGroupsOf(machines).length === 0) {
+    return matched.map((machine) => ({
+      machine,
+      isOtherGroup: false,
+      groupLabels: [],
+    }));
+  }
+  const inGroup: GroupedMachineSearchResult[] = [];
+  const outOfGroup: GroupedMachineSearchResult[] = [];
+  for (const machine of matched) {
+    if (isMachineInSelectedGroup(machine, activeGroup)) {
+      inGroup.push({ machine, isOtherGroup: false, groupLabels: [] });
+    } else {
+      outOfGroup.push({
+        machine,
+        isOtherGroup: true,
+        groupLabels: machineOtherGroupLabels(machine, activeGroup, directLabel),
+      });
+    }
+  }
+  return [...inGroup, ...outOfGroup];
+}
+
+export function formatOtherGroupBadge(
+  groupLabels: readonly string[],
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string {
+  return groupLabels.length > 0
+    ? t('controlled_nodes.other_group_badge_named', { groups: groupLabels.join(' · ') })
+    : t('controlled_nodes.other_group_badge');
 }
 
 /** One filter tab: which group, and how many machines are behind it. */

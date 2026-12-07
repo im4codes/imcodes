@@ -6519,6 +6519,45 @@ html.native-ios-mac .chat-dl-btn {
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.36);
 }
 .controlled-nodes-machine-row.is-offline { filter: saturate(0.7); }
+.controlled-nodes-machine-row.is-other-group {
+  border-color: rgba(251, 191, 36, 0.36);
+  background: linear-gradient(108deg, rgba(44, 30, 12, 0.42), rgba(15, 23, 42, 0.88));
+}
+.controlled-nodes-other-group-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: min(260px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  padding: 2px 8px;
+  border: 1px solid rgba(251, 191, 36, 0.44);
+  border-radius: 999px;
+  background: rgba(180, 83, 9, 0.24);
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.controlled-node-other-group-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: min(200px, 48%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid rgba(251, 191, 36, 0.44);
+  border-radius: 999px;
+  background: rgba(180, 83, 9, 0.24);
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+}
 
 .controlled-nodes-control-toggle,
 .controlled-nodes-control-panel button {
@@ -13768,11 +13807,15 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .controlled-node-quick-row:active:not(.is-disabled) { border-color: #67e8f9; background: rgba(8,47,73,0.86); box-shadow: 0 0 18px rgba(34,211,238,0.32); }
 .controlled-node-quick-row.is-disabled { cursor: not-allowed; opacity: 0.5; background: rgba(30,41,59,0.32); }
 .controlled-node-quick-row.is-disabled:focus-visible { outline: 1px dashed rgba(148,163,184,0.5); outline-offset: 1px; }
+.controlled-node-quick-row.is-other-group { border-color: rgba(251,191,36,0.38); background: rgba(69,39,10,0.28); }
 .controlled-node-quick-notice { margin: 0 0 6px; padding: 6px 9px; border: 1px solid rgba(251,191,36,0.3); border-radius: 7px; background: rgba(120,53,15,0.24); color: #fcd34d; font-size: 11px; }
 .controlled-node-quick-presence { width: 7px; height: 7px; border-radius: 50%; background: #475569; box-shadow: 0 0 0 2px rgba(71,85,105,0.16); }
 .controlled-node-quick-presence.is-online { background: #4ade80; box-shadow: 0 0 8px rgba(74,222,128,0.62); }
 .controlled-node-quick-identity { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.controlled-node-quick-identity strong { overflow: hidden; color: #e2e8f0; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.controlled-node-quick-title-row { min-width: 0; display: flex; align-items: center; gap: 6px; }
+.controlled-node-quick-title-row strong { flex: 1 1 auto; min-width: 0; overflow: hidden; color: #e2e8f0; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.controlled-node-quick-other-group { flex: 0 1 auto; max-width: 56%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 6px; border: 1px solid rgba(251,191,36,0.44); border-radius: 999px; background: rgba(180,83,9,0.24); color: #fde68a; font-size: 9.5px; font-weight: 700; line-height: 1.35; }
+.controlled-node-quick-identity > strong { overflow: hidden; color: #e2e8f0; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .controlled-node-quick-remark { font-size: 10px; line-height: 1.3; color: #94a3b8; }
 .controlled-node-quick-identity code { overflow: hidden; color: #64748b; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .controlled-node-quick-state { padding: 18px 10px; color: #64748b; font-size: 11px; text-align: center; }

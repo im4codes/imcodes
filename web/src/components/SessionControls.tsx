@@ -90,10 +90,13 @@ import { insertAliasMarkerAtCaret } from '../util/alias-insert.js';
 import { buildAliasSendExtra } from '../util/alias-send.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import {
+  formatOtherGroupBadge,
+  type GroupedMachineSearchResult,
   MACHINE_GROUP_ALL,
   machineGroupsOf,
   machinesInGroup,
   resolveMachineGroup,
+  searchMachinesAcrossGroups,
   stepMachineGroupTab,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
@@ -4552,14 +4555,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }),
     [isPcAppRuntime, localNodeStatus, machineAll, machineQuery, resolvedAgentServerName, serverId],
   );
-  const visibleMachines = useMemo(
-    () => {
-      const filtered = filterMachines(machineGroupFiltered, machineQuery);
+  const selectInlineVisibleMachines = useCallback(
+    (groupId: string): GroupedMachineSearchResult[] => {
+      const grouped = searchMachinesAcrossGroups(
+        machineAll,
+        groupId,
+        machineQuery,
+        filterMachines,
+        t('controlled_nodes.group_direct'),
+      );
       return machineQuery.trim()
-        ? filtered
-        : filtered.filter((m) => !inlineMachinePinned.pinnedServerIds.has(m.serverId));
+        ? grouped
+        : grouped.filter((entry) => !inlineMachinePinned.pinnedServerIds.has(entry.machine.serverId));
     },
-    [inlineMachinePinned.pinnedServerIds, machineGroupFiltered, machineQuery],
+    [inlineMachinePinned.pinnedServerIds, machineAll, machineQuery, t],
+  );
+  const visibleMachines = useMemo(
+    () => selectInlineVisibleMachines(activeMachineGroup),
+    [activeMachineGroup, selectInlineVisibleMachines],
   );
   const inlinePinnedCount = inlineMachinePinned.pinned.length;
   const totalInlineMachineItems = inlinePinnedCount + visibleMachines.length;
@@ -10919,10 +10932,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.stopPropagation();
         const delta = e.key === 'ArrowLeft' ? -1 : 1;
         const nextGroup = stepMachineGroupTab(machineAll, activeMachineGroup, delta);
-        const nextGroupVisibleCount = filterMachines(
-          machinesInGroup(machineAll, nextGroup),
-          machineQuery,
-        ).filter((m) => !inlineMachinePinned.pinnedServerIds.has(m.serverId)).length;
+        const nextGroupVisibleCount = selectInlineVisibleMachines(nextGroup).length;
         setMachineGroup(nextGroup);
         setMachineHighlightIdx(nextGroupVisibleCount > 0 ? inlinePinnedCount : 0);
         return;
@@ -10942,7 +10952,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const pinnedEntry = inlineMachinePinned.pinned[activeMachineIndex];
           if (pinnedEntry) activateInlinePinnedEntry(pinnedEntry);
         } else {
-          const chosen = visibleMachines[activeMachineIndex - inlinePinnedCount];
+          const chosen = visibleMachines[activeMachineIndex - inlinePinnedCount]?.machine;
           setMachinePickerOpen(false);
           setMachineQuery('');
           if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName);
@@ -14964,10 +14974,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     machines={machineAll}
                     group={activeMachineGroup}
                     onSelect={(nextGroup) => {
-                      const nextGroupVisibleCount = filterMachines(
-                        machinesInGroup(machineAll, nextGroup),
-                        machineQuery,
-                      ).filter((m) => !inlineMachinePinned.pinnedServerIds.has(m.serverId)).length;
+                      const nextGroupVisibleCount = selectInlineVisibleMachines(nextGroup).length;
                       setMachineGroup(nextGroup);
                       setMachineHighlightIdx(nextGroupVisibleCount > 0 ? inlinePinnedCount : 0);
                     }}
@@ -14981,9 +14988,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   {machineQuery ? t('machine.no_results') : (machineAll.length > 0 ? t('controlled_nodes.team_machines_empty') : t('machine.empty'))}
                 </div>
               )}
-              {visibleMachines.map((m, idx) => {
+              {visibleMachines.map(({ machine: m, isOtherGroup, groupLabels }, idx) => {
                 const itemIdx = inlinePinnedCount + idx;
                 const hl = itemIdx === activeMachineIndex;
+                const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
                 return (
                   <div
                     key={m.serverId}
@@ -14991,6 +14999,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     aria-selected={hl ? 'true' : 'false'}
                     data-machine-node-id={m.nodeId}
                     data-machine-online={m.online ? 'true' : 'false'}
+                    data-other-group={isOtherGroup ? 'true' : undefined}
                     data-hl={hl ? 'true' : undefined}
                     style={hl ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
                     // Use mousedown so selecting doesn't blur the composer first.
@@ -15017,6 +15026,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                         <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
                         <span style={aliasPickerDimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
                         {!m.online && <span style={aliasPickerDimStyle}>{t('machine.offline_hint')}</span>}
+                        {otherGroupLabel && (
+                          <span
+                            class="controlled-node-other-group-badge"
+                            data-testid={`controls-machine-other-group-${m.serverId}`}
+                            title={otherGroupLabel}
+                          >
+                            {otherGroupLabel}
+                          </span>
+                        )}
                       </span>
                       {m.remark && (
                         <span

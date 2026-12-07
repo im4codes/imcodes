@@ -4751,6 +4751,8 @@
     "group_filter_label": "Grupos de máquinas",
     "group_direct": "Mis dispositivos e invitaciones",
     "group_all": "Todas",
+    "other_group_badge": "Otro grupo",
+    "other_group_badge_named": "Otro grupo · {{groups}}",
     "team_machines_empty": "Aún no hay máquinas en este grupo.",
     "team_machine_pick": "Elige una máquina para añadir",
     "team_machine_not_yours": "No es tuya",

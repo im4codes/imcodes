@@ -4751,6 +4751,8 @@
     "group_filter_label": "マシングループ",
     "group_direct": "自分のデバイスと招待",
     "group_all": "すべて",
+    "other_group_badge": "別グループ",
+    "other_group_badge_named": "別グループ · {{groups}}",
     "team_machines_empty": "このグループにはまだマシンがありません。",
     "team_machine_pick": "追加するマシンを選ぶ",
     "team_machine_not_yours": "自分のものではない",

@@ -2,10 +2,14 @@ import { describe, it, expect } from 'vitest';
 import {
   MACHINE_GROUP_ALL,
   MACHINE_GROUP_DIRECT,
+  formatOtherGroupBadge,
+  isMachineInSelectedGroup,
   machineGroupTabs,
   machineGroupsOf,
   machineIsInGroup,
+  machineOtherGroupLabels,
   machinesInGroup,
+  searchMachinesAcrossGroups,
   stepMachineGroupTab,
 } from '../src/machine-grouping.js';
 import type { MachineListItem } from '../src/api/machines.js';
@@ -202,5 +206,98 @@ describe('stepMachineGroupTab', () => {
   it('handles ungrouped and empty lists cleanly', () => {
     expect(stepMachineGroupTab([mine], MACHINE_GROUP_DIRECT, 1)).toBe(MACHINE_GROUP_ALL);
     expect(stepMachineGroupTab([], MACHINE_GROUP_DIRECT, 1)).toBe(MACHINE_GROUP_ALL);
+  });
+});
+
+describe('searchMachinesAcrossGroups', () => {
+  const simpleFilter = (list: readonly MachineListItem[], q: string): MachineListItem[] => {
+    const needle = q.trim().toLowerCase();
+    return list.filter((m) => m.displayName.toLowerCase().includes(needle));
+  };
+
+  const ownDirect = machine({ serverId: 's-own', displayName: 'Alpha Own Direct', accessRole: 'owner' });
+  const opsOnly = machine({
+    serverId: 's-ops',
+    displayName: 'Alpha Ops Shared',
+    accessRole: 'viewer',
+    teamIds: ['team-ops'],
+    teamNames: ['Ops'],
+  });
+  const labOnly = machine({
+    serverId: 's-lab',
+    displayName: 'Alpha Lab Shared',
+    accessRole: 'viewer',
+    teamIds: ['team-lab'],
+    teamNames: ['Lab'],
+  });
+  const multiTeam = machine({
+    serverId: 's-multi',
+    displayName: 'Alpha Multi',
+    accessRole: 'viewer',
+    teamIds: ['team-ops', 'team-lab'],
+    teamNames: ['Ops', 'Lab'],
+  });
+
+  const pool = [opsOnly, ownDirect, labOnly, multiTeam];
+
+  it('keeps blank or whitespace queries strictly inside the selected group', () => {
+    expect(searchMachinesAcrossGroups(pool, 'team-lab', '   ', simpleFilter, 'Direct')).toEqual([
+      { machine: labOnly, isOtherGroup: false, groupLabels: [] },
+      { machine: multiTeam, isOtherGroup: false, groupLabels: [] },
+    ]);
+    expect(searchMachinesAcrossGroups(pool, MACHINE_GROUP_DIRECT, '', simpleFilter, 'Direct')).toEqual([
+      { machine: ownDirect, isOtherGroup: false, groupLabels: [] },
+    ]);
+  });
+
+  it('searches all groups when query is non-empty, putting active-group matches first and badging others', () => {
+    const results = searchMachinesAcrossGroups(pool, 'team-ops', 'alpha', simpleFilter, 'Direct');
+    expect(results.map((r) => [r.machine.serverId, r.isOtherGroup, r.groupLabels])).toEqual([
+      ['s-ops', false, []],
+      ['s-multi', false, []], // belongs to team-ops AND team-lab -> in active group, no false badge
+      ['s-own', true, ['Direct']], // direct/ungrouped machine matched while viewing team-ops
+      ['s-lab', true, ['Lab']],
+    ]);
+  });
+
+  it('shows other-group matches badged when active group has zero matches', () => {
+    const onlyOtherMatch = machine({
+      serverId: 's-other',
+      displayName: 'Zebra Lab',
+      accessRole: 'viewer',
+      teamIds: ['team-lab'],
+      teamNames: ['Lab'],
+    });
+    const results = searchMachinesAcrossGroups([ownDirect, opsOnly, onlyOtherMatch], 'team-ops', 'zebra', simpleFilter, 'Direct');
+    expect(results).toEqual([
+      { machine: onlyOtherMatch, isOtherGroup: true, groupLabels: ['Lab'] },
+    ]);
+  });
+
+  it('never shows other-group badges on All tab or when there are no team groups', () => {
+    const allResults = searchMachinesAcrossGroups(pool, MACHINE_GROUP_ALL, 'alpha', simpleFilter, 'Direct');
+    expect(allResults.every((r) => !r.isOtherGroup && r.groupLabels.length === 0)).toBe(true);
+
+    const ungroupedResults = searchMachinesAcrossGroups([ownDirect], MACHINE_GROUP_DIRECT, 'alpha', simpleFilter, 'Direct');
+    expect(ungroupedResults).toEqual([{ machine: ownDirect, isOtherGroup: false, groupLabels: [] }]);
+  });
+
+  it('reports all team labels for multi-group machine outside active group and avoids duplicate labels', () => {
+    expect(isMachineInSelectedGroup(multiTeam, 'team-ops')).toBe(true);
+    expect(isMachineInSelectedGroup(multiTeam, 'team-missing')).toBe(false);
+    expect(machineOtherGroupLabels(multiTeam, 'team-missing', 'Direct')).toEqual(['Ops', 'Lab']);
+
+    const dupNames = machine({
+      serverId: 's-dup',
+      displayName: 'Dup',
+      accessRole: 'viewer',
+      teamIds: ['a', 'b'],
+      teamNames: ['Shared', 'Shared'],
+    });
+    expect(machineOtherGroupLabels(dupNames, 'c', 'Direct')).toEqual(['Shared']);
+    const t = (key: string, opts?: Record<string, unknown>) =>
+      opts?.groups ? `${key}:${String(opts.groups)}` : key;
+    expect(formatOtherGroupBadge(['Ops', 'Lab'], t)).toBe('controlled_nodes.other_group_badge_named:Ops · Lab');
+    expect(formatOtherGroupBadge([], t)).toBe('controlled_nodes.other_group_badge');
   });
 });

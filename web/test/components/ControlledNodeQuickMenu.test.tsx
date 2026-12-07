@@ -629,17 +629,32 @@ describe('ControlledNodeQuickMenu search box', () => {
     const menu = await screen.findByRole('menu');
     const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
 
-    // Default group is "direct" (own-1 + own-2); typing "alpha" shows only Alpha Own
+    // Default group is "direct" (own-1 + own-2); typing "alpha" searches across groups:
+    // Alpha Own (in direct, first, unbadged) + Alpha Shared (in Ops, second, badged).
     fireEvent.input(searchInput, { target: { value: 'alpha' } });
-    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('1'));
-    expect(screen.getByText('Alpha Own')).toBeTruthy();
-    expect(screen.queryByText('Alpha Shared')).toBeNull();
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('2'));
+    const directRows = Array.from(menu.querySelectorAll('.controlled-node-quick-list .controlled-node-quick-row'));
+    expect(directRows[0]?.textContent).toContain('Alpha Own');
+    expect(directRows[0]?.classList.contains('is-other-group')).toBe(false);
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-1"]')).toBeNull();
+    expect(directRows[1]?.textContent).toContain('Alpha Shared');
+    expect(directRows[1]?.classList.contains('is-other-group')).toBe(true);
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-shared-1"]')).not.toBeNull();
 
-    // Switching to Ops group keeps "alpha" query and shows Alpha Own + Alpha Shared
+    // Searching "beta" from Ops group (where own-2 does not live) still surfaces Beta Own badged as other-group.
     fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-t-ops"]') as HTMLButtonElement);
+    fireEvent.input(searchInput, { target: { value: 'beta' } });
+    await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('1'));
+    expect(screen.getByText('Beta Own')).toBeTruthy();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-2"]')).not.toBeNull();
+
+    // Switching back to "alpha" under Ops group shows Alpha Own + Alpha Shared with NO other-group badges.
+    fireEvent.input(searchInput, { target: { value: 'alpha' } });
     await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('2'));
     expect(screen.getByText('Alpha Own')).toBeTruthy();
     expect(screen.getByText('Alpha Shared')).toBeTruthy();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-1"]')).toBeNull();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-shared-1"]')).toBeNull();
 
     // ArrowDown from search input focuses first machine row in .controlled-node-quick-list (not header titleAction!)
     searchInput.focus();

@@ -215,16 +215,30 @@ describe('AtPicker — machine group tabs, arrow switching & remembered group', 
     fireEvent.click(opsChip);
     await waitFor(() => expect(container.textContent).toContain('Ops Box'));
 
-    // Query that matches Lab Box only yields empty state under Ops Team, and Enter does not insert.
+    // Query that matches Lab Box only still surfaces Lab Box from other group with a prominent badge under Ops Team.
     rerender(<AtPicker {...baseProps({ onSelectMachine, query: 'lab' })} />);
+    await waitFor(() => expect(container.textContent).toContain('Lab Box'));
+    const labBadge = container.querySelector('[data-testid="at-picker-other-group-srv-lab"]');
+    expect(labBadge).not.toBeNull();
+
+    // Query matching both in-group and other-group rows places current-group match first (unbadged), other-group second (badged).
+    rerender(<AtPicker {...baseProps({ onSelectMachine, query: 'box' })} />);
+    await waitFor(() => expect(container.textContent).toContain('Ops Box'));
+    expect(container.querySelector('[data-testid="at-picker-other-group-srv-ops"]')).toBeNull();
+    expect(container.querySelector('[data-testid="at-picker-other-group-srv-lab"]')).not.toBeNull();
+
+    // Non-matching query yields empty state and Enter/Tab insert nothing.
+    rerender(<AtPicker {...baseProps({ onSelectMachine, query: 'zzz-missing' })} />);
     await waitFor(() => expect(container.textContent).toContain('machine.no_results'));
     fireEvent.keyDown(document, { key: 'Enter' });
     fireEvent.keyDown(document, { key: 'Tab' });
     expect(onSelectMachine).not.toHaveBeenCalled();
 
-    // Switching to Lab Team restores the matching row and allows Enter selection.
+    // Switching to Lab Team and restoring 'lab' query shows Lab Box unbadged and allows Enter selection.
     fireEvent.keyDown(document, { key: 'ArrowRight' });
+    rerender(<AtPicker {...baseProps({ onSelectMachine, query: 'lab' })} />);
     await waitFor(() => expect(container.textContent).toContain('Lab Box'));
+    expect(container.querySelector('[data-testid="at-picker-other-group-srv-lab"]')).toBeNull();
     fireEvent.keyDown(document, { key: 'Enter' });
     expect(onSelectMachine).toHaveBeenCalledWith('1000000003', 'Lab Box');
   });

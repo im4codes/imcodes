@@ -206,17 +206,31 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
     await waitFor(() => expect(picker.textContent).toContain('Ops Alpha'));
     expect(container.querySelector('.controls-machine-picker')).not.toBeNull();
 
-    // Query for Lab Box while inside Ops Team -> empty state; Tab inserts nothing.
+    // Query for Lab Box while inside Ops Team still surfaces Lab Box from another group with badge!
     typeInto(editor, '^lab');
+    await waitFor(() => expect(picker.textContent).toContain('Lab Box'));
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')).not.toBeNull();
+
+    // Non-matching query shows empty state; Tab inserts nothing.
+    typeInto(editor, '^zzz-missing');
     await waitFor(() => expect(picker.textContent).toContain('machine.no_results'));
     fireEvent.keyDown(editor, { key: 'Tab' });
-    expect(editor.textContent).toBe('^lab');
+    expect(editor.textContent).toBe('^zzz-missing');
+
+    // Query matching across Ops + Lab shows Ops Alpha first (unbadged) and Lab Box second (badged).
+    typeInto(editor, '^a');
+    await waitFor(() => expect(picker.textContent).toContain('Ops Alpha'));
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-ops-1"]')).toBeNull();
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-ops-2"]')).toBeNull();
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')).not.toBeNull();
 
     // Filtering and changing tabs stay within the same opening.
     expect(refetchMachinesSpy).toHaveBeenCalledTimes(1);
-    // Switch to Lab Team -> Lab Box appears and Tab inserts its canonical reference.
+    // Switch to Lab Team with ^lab -> Lab Box appears unbadged and Tab inserts its canonical reference.
+    typeInto(editor, '^lab');
     fireEvent.keyDown(editor, { key: 'ArrowRight' });
     await waitFor(() => expect(picker.textContent).toContain('Lab Box'));
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')).toBeNull();
     expect(refetchMachinesSpy).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(editor, { key: 'Tab' });
     expect(editor.textContent).toContain('^^(1000000004)-(Lab Box)');

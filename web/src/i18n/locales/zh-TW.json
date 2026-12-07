@@ -4751,6 +4751,8 @@
     "group_filter_label": "機器分組",
     "group_direct": "我的裝置與受邀協作",
     "group_all": "全部",
+    "other_group_badge": "其他分組",
+    "other_group_badge_named": "其他分組 · {{groups}}",
     "team_machines_empty": "這個群組裡還沒有機器。",
     "team_machine_pick": "選擇要加入的機器",
     "team_machine_not_yours": "不是你的機器",

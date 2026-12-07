@@ -103,11 +103,13 @@ import { RemoteDesktopReadiness } from './RemoteDesktopReadiness.js';
 import { RemoteDesktopGlyphIcon } from './DaemonRemoteDesktopControl.js';
 import { TeamManagementPanel } from './TeamManagementPanel.js';
 import {
+  formatOtherGroupBadge,
   formatTeamApiError,
   machineGroupsOf,
   machineIsInGroup,
   machinesInGroup,
   resolveMachineGroup,
+  searchMachinesAcrossGroups,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 
@@ -1484,22 +1486,35 @@ export function ControlledNodesPanel({
   const machineTeams = machineGroupsOf(machines);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   const visibleMachines = machinesInGroup(machines, machineGroup);
+  const trimmedSearchQuery = searchQuery.trim();
   const filteredMachines = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return visibleMachines.filter((machine) => {
-      if (onlineOnly && !machine.online) return false;
-      if (!query) return true;
-      return (
-        machine.displayName.toLowerCase().includes(query)
-        || (machine.remark ?? '').toLowerCase().includes(query)
-        || (machine.nodeId ?? '').toLowerCase().includes(query)
-        || (machine.os ?? '').toLowerCase().includes(query)
-        || (machine.daemonVersion ?? '').toLowerCase().includes(query)
-        || (machine.teamNames ?? []).some((name) => name.toLowerCase().includes(query))
-      );
-    });
-  }, [onlineOnly, searchQuery, visibleMachines]);
-  const hasActiveFilter = searchQuery.trim().length > 0 || onlineOnly;
+    const filterPanelMachines = (list: readonly MachineListItem[], q: string): MachineListItem[] => {
+      const needle = q.trim().toLowerCase();
+      return list.filter((machine) => {
+        if (onlineOnly && !machine.online) return false;
+        if (!needle) return true;
+        return (
+          machine.displayName.toLowerCase().includes(needle)
+          || (machine.remark ?? '').toLowerCase().includes(needle)
+          || (machine.nodeId ?? '').toLowerCase().includes(needle)
+          || (machine.os ?? '').toLowerCase().includes(needle)
+          || (machine.daemonVersion ?? '').toLowerCase().includes(needle)
+          || (machine.teamNames ?? []).some((name) => name.toLowerCase().includes(needle))
+        );
+      });
+    };
+    const grouped = searchMachinesAcrossGroups(
+      machines,
+      machineGroup,
+      searchQuery,
+      filterPanelMachines,
+      t('controlled_nodes.group_direct'),
+    );
+    return trimmedSearchQuery.length === 0 && onlineOnly
+      ? grouped.filter((entry) => entry.machine.online)
+      : grouped;
+  }, [machineGroup, machines, onlineOnly, searchQuery, t, trimmedSearchQuery.length]);
+  const hasActiveFilter = trimmedSearchQuery.length > 0 || onlineOnly;
   const serverUpgradeSnapshots = useMemo(() => {
     const out: Record<string, { status?: string | null; updatedAt?: number | null }> = {};
     for (const [id, entry] of Object.entries(upgradeStatusByServerId)) {
@@ -1507,7 +1522,7 @@ export function ControlledNodesPanel({
     }
     return out;
   }, [upgradeStatusByServerId]);
-  useControlledNodeUpgradingExpiryTick(visibleMachines, {
+  useControlledNodeUpgradingExpiryTick(filteredMachines.map((entry) => entry.machine), {
     pushedWorkerRefreshByServerId: workerRefreshByServerId,
     serverUpgradeByServerId: serverUpgradeSnapshots,
   });
@@ -1979,7 +1994,7 @@ export function ControlledNodesPanel({
             <MachineGroupTabs machines={machines} group={machineGroup} onSelect={setMachineGroup} testIdPrefix="controlled-nodes-group" />
           </div>
         )}
-        {visibleMachines.length > 0 && (
+        {machines.length > 0 && (
           <div class="controlled-nodes-filter-bar">
             <div class="controlled-nodes-search-wrap">
               <span class="controlled-nodes-search-icon" aria-hidden="true">⌕</span>
@@ -2023,20 +2038,20 @@ export function ControlledNodesPanel({
             </div>
           </div>
         )}
-        {loaded && visibleMachines.length === 0 && (
+        {loaded && !hasActiveFilter && visibleMachines.length === 0 && (
           <div class="controlled-nodes-empty">
             <span class="controlled-nodes-empty-radar" aria-hidden="true"><i /></span>
             <p>{t('controlled_nodes.empty')}</p>
           </div>
         )}
-        {loaded && visibleMachines.length > 0 && filteredMachines.length === 0 && hasActiveFilter && (
+        {loaded && hasActiveFilter && filteredMachines.length === 0 && (
           <div class="controlled-nodes-empty controlled-nodes-empty-filtered">
             <span class="controlled-nodes-empty-radar" aria-hidden="true"><i /></span>
             <p>{t('controlled_nodes.no_matching_machines')}</p>
           </div>
         )}
         <ul class="controlled-nodes-machine-list">
-          {filteredMachines.map((m) => {
+          {filteredMachines.map(({ machine: m, isOtherGroup, groupLabels }) => {
             const isUpgradingRestart = isControlledNodeUpgradingRestart(m, {
               pushedWorkerRefresh: workerRefreshByServerId[m.serverId],
               serverUpgrade: upgradeStatusByServerId[m.serverId]?.upgrade,
@@ -2047,10 +2062,11 @@ export function ControlledNodesPanel({
             const upgradeMeta = resolveUpgradeMeta(m);
             const role = machineAccessRole(m);
             const canEditMachine = role === 'owner' || (role === 'participant' && m.canRename === true);
+            const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
             return (
             <li
               key={m.serverId}
-              class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}${isUpgradingRestart ? ' is-upgrading' : ''}${isMenuOpen ? ' is-menu-open' : ''}${isExpanded ? ' is-expanded' : ''}`}
+              class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}${isUpgradingRestart ? ' is-upgrading' : ''}${isMenuOpen ? ' is-menu-open' : ''}${isExpanded ? ' is-expanded' : ''}${isOtherGroup ? ' is-other-group' : ''}`}
             >
               <span class="controlled-nodes-machine-rail" aria-hidden="true" />
               <div class="controlled-nodes-machine-info">
@@ -2105,6 +2121,15 @@ export function ControlledNodesPanel({
                   {m.accountBadge && (
                     <span class="account-origin-badge" data-testid={`controlled-node-account-badge-${m.serverId}`}>
                       {m.accountBadge}
+                    </span>
+                  )}
+                  {otherGroupLabel && (
+                    <span
+                      class="controlled-nodes-other-group-badge"
+                      data-testid={`controlled-node-other-group-${m.serverId}`}
+                      title={otherGroupLabel}
+                    >
+                      {otherGroupLabel}
                     </span>
                   )}
                   <span class={`controlled-nodes-status ${m.online ? 'online' : isUpgradingRestart ? 'upgrading' : 'offline'}`}>

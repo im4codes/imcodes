@@ -4751,6 +4751,8 @@
     "group_filter_label": "Группы машин",
     "group_direct": "Мои устройства и приглашения",
     "group_all": "Все",
+    "other_group_badge": "Другая группа",
+    "other_group_badge_named": "Другая группа · {{groups}}",
     "team_machines_empty": "В этой группе пока нет машин.",
     "team_machine_pick": "Выберите машину",
     "team_machine_not_yours": "Не ваша",

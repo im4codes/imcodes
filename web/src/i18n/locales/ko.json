@@ -4751,6 +4751,8 @@
     "group_filter_label": "머신 그룹",
     "group_direct": "내 기기 및 초대",
     "group_all": "전체",
+    "other_group_badge": "다른 그룹",
+    "other_group_badge_named": "다른 그룹 · {{groups}}",
     "team_machines_empty": "이 그룹에 아직 머신이 없습니다.",
     "team_machine_pick": "추가할 머신 선택",
     "team_machine_not_yours": "내 것이 아님",
