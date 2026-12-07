@@ -7,7 +7,7 @@ import { describe, it, expect } from 'vitest';
 import { readdir } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isMigrationFile, sortMigrations } from '../src/db/migrate.js';
+import { isAcceptedEquivalentChecksum, isMigrationFile, sortMigrations } from '../src/db/migrate.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = join(__dirname, '../src/db/migrations');
@@ -75,5 +75,16 @@ describe('migration sort', () => {
       expect(num, `${file} should start with a number`).not.toBeNaN();
       expect(num, `${file} should have a positive prefix`).toBeGreaterThan(0);
     }
+  });
+
+  it('allows only the exact verified DDL-equivalent reverted checksum pair for 141_live_activity_tokens.sql', () => {
+    const db050761f6d = '5e6a27e4010d5e38d67a41d62815ad8f18de7d8d9a28ad9e037322f50fc63a53';
+    const disk27af50f27 = '009ab1fdb28089ccbde55b522b6ffe570c1c982d736d6b047945aea401087e6d';
+
+    expect(isAcceptedEquivalentChecksum('141_live_activity_tokens.sql', db050761f6d, disk27af50f27)).toBe(true);
+    expect(isAcceptedEquivalentChecksum('141_live_activity_tokens.sql', 'deadbeef'.repeat(8), disk27af50f27)).toBe(false);
+    expect(isAcceptedEquivalentChecksum('141_live_activity_tokens.sql', db050761f6d, 'cafebabe'.repeat(8))).toBe(false);
+    expect(isAcceptedEquivalentChecksum('140_other.sql', db050761f6d, disk27af50f27)).toBe(false);
+    expect(isAcceptedEquivalentChecksum('141_live_activity_tokens.sql', null, disk27af50f27)).toBe(false);
   });
 });

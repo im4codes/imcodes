@@ -59,6 +59,34 @@ export const HISTORICAL_DUPLICATE_MIGRATION_ALLOWLIST = new Set<string>([
   '100_user_sessions_valid_after.sql',
 ]);
 
+/**
+ * Verified DDL-equivalent historical checksums from reverted migration commits.
+ * A DB recording an accepted historical checksum when disk matches `targetChecksum`
+ * is safe to normalize on `runMigrationsDetailed` without throwing checksum drift.
+ */
+const ACCEPTED_EQUIVALENT_MIGRATION_CHECKSUMS: Readonly<
+  Record<string, { targetChecksum: string; acceptedDbChecksums: ReadonlySet<string> }>
+> = {
+  '141_live_activity_tokens.sql': {
+    // Reverted in commit 27af50f27 from commit 050761f6d (`-- imcodes:no-transaction` + CONCURRENTLY); identical tables & indexes.
+    targetChecksum: '009ab1fdb28089ccbde55b522b6ffe570c1c982d736d6b047945aea401087e6d',
+    acceptedDbChecksums: new Set([
+      '5e6a27e4010d5e38d67a41d62815ad8f18de7d8d9a28ad9e037322f50fc63a53',
+    ]),
+  },
+};
+
+export function isAcceptedEquivalentChecksum(
+  file: string,
+  dbChecksum: string | null | undefined,
+  diskChecksum: string,
+): boolean {
+  if (typeof dbChecksum !== 'string' || dbChecksum.length === 0) return false;
+  const rule = ACCEPTED_EQUIVALENT_MIGRATION_CHECKSUMS[file];
+  if (!rule) return false;
+  return diskChecksum === rule.targetChecksum && rule.acceptedDbChecksums.has(dbChecksum);
+}
+
 export type MigrationStatus = 'running' | 'applied' | 'failed';
 
 export interface RunMigrationsOptions {
@@ -717,7 +745,11 @@ function buildInspectionReport(
     const hasStoredChecksum = row ? row.checksum !== null && row.checksum !== undefined : false;
     const dbChecksum = hasStoredChecksum ? (row!.checksum ?? '') : null;
     const drifted = Boolean(
-      row && classified.status === 'applied' && hasStoredChecksum && dbChecksum !== mig.checksum,
+      row
+      && classified.status === 'applied'
+      && hasStoredChecksum
+      && dbChecksum !== mig.checksum
+      && !isAcceptedEquivalentChecksum(mig.file, dbChecksum, mig.checksum),
     );
     entries.push({
       name: mig.file,
@@ -1028,14 +1060,24 @@ export async function runMigrationsDetailed(
     const backfilledChecksums: string[] = [];
     for (const row of rows) {
       if ((row.status ?? 'applied') !== 'applied') continue;
-      if (row.checksum !== null && row.checksum !== undefined) continue;
       const mig = discoveredByName.get(row.name);
       if (!mig) continue;
-      await conn.execute(
-        'UPDATE _migrations SET checksum = $2 WHERE name = $1 AND checksum IS NULL',
-        [row.name, mig.checksum],
-      );
-      backfilledChecksums.push(row.name);
+      if (row.checksum === null || row.checksum === undefined) {
+        await conn.execute(
+          'UPDATE _migrations SET checksum = $2 WHERE name = $1 AND checksum IS NULL',
+          [row.name, mig.checksum],
+        );
+        backfilledChecksums.push(row.name);
+      } else if (
+        row.checksum !== mig.checksum
+        && isAcceptedEquivalentChecksum(row.name, row.checksum, mig.checksum)
+      ) {
+        await conn.execute(
+          'UPDATE _migrations SET checksum = $2 WHERE name = $1 AND checksum = $3',
+          [row.name, mig.checksum, row.checksum],
+        );
+        backfilledChecksums.push(row.name);
+      }
     }
 
     const log = (msg: string) => {
