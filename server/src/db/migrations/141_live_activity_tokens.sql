@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- ActivityKit Live Activity remote push-to-update and push-to-start tokens
 CREATE TABLE IF NOT EXISTS live_activity_tokens (
   id BIGSERIAL PRIMARY KEY,
@@ -11,7 +12,7 @@ CREATE TABLE IF NOT EXISTS live_activity_tokens (
   UNIQUE (user_id, token)
 );
 
-CREATE INDEX IF NOT EXISTS idx_live_activity_tokens_user ON live_activity_tokens(user_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_live_activity_tokens_user ON live_activity_tokens(user_id);
 
 -- Monotonic registration operation fences so delayed in-flight POSTs cannot resurrect a token after DELETE
 CREATE TABLE IF NOT EXISTS live_activity_token_fences (
@@ -22,4 +23,4 @@ CREATE TABLE IF NOT EXISTS live_activity_token_fences (
   PRIMARY KEY (user_id, token, op_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_live_activity_token_fences_fenced_at ON live_activity_token_fences(fenced_at);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_live_activity_token_fences_fenced_at ON live_activity_token_fences(fenced_at);
