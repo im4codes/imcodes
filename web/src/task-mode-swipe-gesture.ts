@@ -1,0 +1,351 @@
+import { useEffect, useRef } from 'preact/hooks';
+import {
+  collectTouchTargets,
+  hasPinchBlockingOverlay,
+  isPinchTaskModeEligibleTarget,
+  resolveTouchElement,
+} from './task-mode-pinch-gesture.js';
+import { triggerHaptic } from './util/haptics.js';
+
+export const SWIPE_LEFT_EDGE_ZONE_PX = 28;
+export const SWIPE_LOCK_DEADZONE_PX = 14;
+export const SWIPE_HORIZONTAL_INTENT_RATIO = 1.25;
+export const SWIPE_DISARM_RATIO = 0.72;
+export const SWIPE_MIN_TRIGGER_DISTANCE_PX = 84;
+export const SWIPE_MAX_TRIGGER_DISTANCE_PX = 140;
+export const SWIPE_VIEWPORT_DISTANCE_RATIO = 0.28;
+
+export interface SwipeGestureProgress {
+  active: boolean;
+  direction: 'enter' | 'exit';
+  progress: number;
+  armed: boolean;
+  triggered: boolean;
+}
+
+/**
+ * Compute bounded horizontal drag distance required to arm a Task Mode swipe toggle.
+ */
+export function computeSwipeTriggerDistance(viewportWidth?: number): number {
+  const width = viewportWidth === undefined
+    ? (typeof window !== 'undefined' ? window.innerWidth : 390)
+    : viewportWidth;
+  if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) {
+    return SWIPE_MIN_TRIGGER_DISTANCE_PX;
+  }
+  return Math.min(
+    SWIPE_MAX_TRIGGER_DISTANCE_PX,
+    Math.max(SWIPE_MIN_TRIGGER_DISTANCE_PX, width * SWIPE_VIEWPORT_DISTANCE_RATIO),
+  );
+}
+
+/**
+ * Return true when an ancestor between `target` and `boundary` (exclusive) can scroll horizontally.
+ */
+export function hasHorizontallyScrollableAncestor(
+  target: EventTarget | null,
+  boundary: Element | null = null,
+): boolean {
+  let current = resolveTouchElement(target);
+  while (current && current !== boundary) {
+    const style = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(current)
+      : null;
+    const overflowX = style?.overflowX;
+    if (
+      (overflowX === 'auto' || overflowX === 'scroll')
+      && current.clientWidth > 0
+      && current.scrollWidth > current.clientWidth + 1
+    ) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
+
+interface TouchPointLike {
+  identifier?: number;
+  clientX: number;
+  clientY: number;
+  target: EventTarget | null;
+}
+
+function findTrackedTouch(
+  touches: TouchList,
+  identifier: number | undefined,
+): TouchPointLike | null {
+  if (touches.length === 0) return null;
+  if (typeof identifier === 'number') {
+    for (let i = 0; i < touches.length; i += 1) {
+      const candidate = touches[i];
+      if (candidate && candidate.identifier === identifier) return candidate;
+    }
+  }
+  return touches[0] ?? null;
+}
+
+export interface UseTaskModeSwipeGestureOptions {
+  enabled: boolean;
+  showTaskMode: boolean;
+  onToggleTaskMode: () => void;
+  onSwipeProgress?: (state: SwipeGestureProgress | null) => void;
+}
+
+/**
+ * Listen for single-finger Task Mode edge-swipe gestures on `document`:
+ * - When outside Task Mode: rightward drag starting inside the left edge zone (<= 28px).
+ * - When inside Task Mode: leftward drag inside `.global-task-mode-overlay` (yielding to horizontal scrollers).
+ * Vertical scrolling is never prevented (`preventDefault` is called only after horizontal intent locks).
+ */
+export function useTaskModeSwipeGesture({
+  enabled,
+  showTaskMode,
+  onToggleTaskMode,
+  onSwipeProgress,
+}: UseTaskModeSwipeGestureOptions): void {
+  const enabledRef = useRef(enabled);
+  const showTaskModeRef = useRef(showTaskMode);
+  const onToggleRef = useRef(onToggleTaskMode);
+  const onSwipeProgressRef = useRef(onSwipeProgress);
+  const hasActiveProgressRef = useRef(false);
+
+  enabledRef.current = enabled;
+  showTaskModeRef.current = showTaskMode;
+  onToggleRef.current = onToggleTaskMode;
+  onSwipeProgressRef.current = onSwipeProgress;
+
+  const gestureRef = useRef<{
+    identifier: number | undefined;
+    direction: 'enter' | 'exit';
+    startX: number;
+    startY: number;
+    triggerDistance: number;
+    locked: boolean;
+    canceled: boolean;
+    armed: boolean;
+    triggered: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!enabled) {
+      gestureRef.current = null;
+      if (hasActiveProgressRef.current) {
+        hasActiveProgressRef.current = false;
+        onSwipeProgressRef.current?.(null);
+      }
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+
+    const trackedTargets = new Set<EventTarget>();
+
+    const clearProgress = () => {
+      if (!hasActiveProgressRef.current) return;
+      hasActiveProgressRef.current = false;
+      onSwipeProgressRef.current?.(null);
+    };
+
+    const emitProgress = (state: SwipeGestureProgress) => {
+      hasActiveProgressRef.current = true;
+      onSwipeProgressRef.current?.(state);
+    };
+
+    const clearTrackedTargets = () => {
+      for (const target of trackedTargets) {
+        target.removeEventListener('touchend', handleTouchEnd as EventListener);
+        target.removeEventListener('touchcancel', handleTouchCancel as EventListener);
+      }
+      trackedTargets.clear();
+    };
+
+    const trackTargetReleases = (e: TouchEvent) => {
+      for (const target of collectTouchTargets(e)) {
+        if (trackedTargets.has(target)) continue;
+        trackedTargets.add(target);
+        target.addEventListener('touchend', handleTouchEnd as EventListener, { passive: true });
+        target.addEventListener('touchcancel', handleTouchCancel as EventListener, { passive: true });
+      }
+    };
+
+    const resetSequence = () => {
+      gestureRef.current = null;
+      clearTrackedTargets();
+      clearProgress();
+    };
+
+    const commitArmedSwipe = (gesture: NonNullable<typeof gestureRef.current>) => {
+      gesture.triggered = true;
+      gesture.armed = false;
+      hasActiveProgressRef.current = false;
+      triggerHaptic('success', 18);
+      onSwipeProgressRef.current?.({
+        active: false,
+        direction: gesture.direction,
+        progress: 1,
+        armed: true,
+        triggered: true,
+      });
+      onToggleRef.current();
+    };
+
+    const handleTouchCancel = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
+        resetSequence();
+        return;
+      }
+      if (e.touches.length !== 1) {
+        resetSequence();
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      const gesture = gestureRef.current;
+      if (e.touches.length === 0) {
+        if (
+          gesture
+          && gesture.locked
+          && !gesture.canceled
+          && !gesture.triggered
+          && gesture.armed
+          && enabledRef.current
+          && !hasPinchBlockingOverlay(document)
+        ) {
+          commitArmedSwipe(gesture);
+          gestureRef.current = null;
+          clearTrackedTargets();
+          return;
+        }
+        resetSequence();
+      }
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      const hadZeroPriorTouches = e.touches.length === 1
+        || (e.changedTouches && e.changedTouches.length >= e.touches.length);
+      if (hadZeroPriorTouches) {
+        resetSequence();
+      }
+
+      if (!enabledRef.current || hasPinchBlockingOverlay(document)) {
+        resetSequence();
+        return;
+      }
+
+      if (e.touches.length !== 1) {
+        // Multi-touch belongs to two-finger pinch or native zoom; abort any active swipe cleanly.
+        resetSequence();
+        return;
+      }
+
+      const touch = e.touches[0];
+      if (!touch) return;
+      const inTaskMode = showTaskModeRef.current;
+      const touchTarget = touch.target ?? e.target;
+
+      if (
+        !isPinchTaskModeEligibleTarget(e.target, { inTaskMode })
+        || !isPinchTaskModeEligibleTarget(touchTarget, { inTaskMode })
+      ) {
+        return;
+      }
+
+      if (!inTaskMode) {
+        if (!Number.isFinite(touch.clientX) || touch.clientX < 0 || touch.clientX > SWIPE_LEFT_EDGE_ZONE_PX) {
+          return;
+        }
+      } else {
+        const el = resolveTouchElement(touchTarget) ?? resolveTouchElement(e.target);
+        const overlayEl = el?.closest('.global-task-mode-overlay') ?? null;
+        if (!overlayEl) return;
+        if (hasHorizontallyScrollableAncestor(touchTarget, overlayEl)) return;
+      }
+
+      trackTargetReleases(e);
+      gestureRef.current = {
+        identifier: touch.identifier,
+        direction: inTaskMode ? 'exit' : 'enter',
+        startX: touch.clientX,
+        startY: touch.clientY,
+        triggerDistance: computeSwipeTriggerDistance(),
+        locked: false,
+        canceled: false,
+        armed: false,
+        triggered: false,
+      };
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      const gesture = gestureRef.current;
+      if (!gesture || gesture.canceled || gesture.triggered) return;
+      if (!enabledRef.current || hasPinchBlockingOverlay(document) || e.touches.length !== 1) {
+        resetSequence();
+        return;
+      }
+
+      const touch = findTrackedTouch(e.touches, gesture.identifier);
+      if (!touch) return;
+
+      const dx = touch.clientX - gesture.startX;
+      const dy = touch.clientY - gesture.startY;
+      const absDy = Math.abs(dy);
+      const signedDx = gesture.direction === 'enter' ? dx : -dx;
+
+      if (!gesture.locked) {
+        if (absDy >= SWIPE_LOCK_DEADZONE_PX && absDy * SWIPE_HORIZONTAL_INTENT_RATIO >= Math.abs(dx)) {
+          gesture.canceled = true;
+          clearProgress();
+          return;
+        }
+        if (signedDx < -SWIPE_LOCK_DEADZONE_PX) {
+          gesture.canceled = true;
+          clearProgress();
+          return;
+        }
+        if (signedDx > SWIPE_LOCK_DEADZONE_PX && signedDx > absDy * SWIPE_HORIZONTAL_INTENT_RATIO) {
+          gesture.locked = true;
+        } else {
+          return;
+        }
+      }
+
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+
+      const effectiveRange = Math.max(1, gesture.triggerDistance - SWIPE_LOCK_DEADZONE_PX);
+      const rawProgress = Math.min(1, Math.max(0, (signedDx - SWIPE_LOCK_DEADZONE_PX) / effectiveRange));
+
+      if (!gesture.armed && rawProgress >= 1) {
+        gesture.armed = true;
+        triggerHaptic('medium', 20);
+      } else if (gesture.armed && rawProgress < SWIPE_DISARM_RATIO) {
+        gesture.armed = false;
+        triggerHaptic('light', 10);
+      }
+
+      emitProgress({
+        active: true,
+        direction: gesture.direction,
+        progress: gesture.armed ? 1 : rawProgress,
+        armed: gesture.armed,
+        triggered: false,
+      });
+    };
+
+    document.addEventListener('touchstart', handleTouchStart, { passive: true });
+    document.addEventListener('touchmove', handleTouchMove, { passive: false });
+    document.addEventListener('touchend', handleTouchEnd, { passive: true });
+    document.addEventListener('touchcancel', handleTouchCancel, { passive: true });
+
+    return () => {
+      resetSequence();
+      document.removeEventListener('touchstart', handleTouchStart);
+      document.removeEventListener('touchmove', handleTouchMove);
+      document.removeEventListener('touchend', handleTouchEnd);
+      document.removeEventListener('touchcancel', handleTouchCancel);
+    };
+  }, []);
+}

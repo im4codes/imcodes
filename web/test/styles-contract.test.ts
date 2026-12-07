@@ -2702,17 +2702,38 @@ describe('styles.css regression contracts', () => {
     expect(overlayRule).toMatch(/transform-origin:\s*var\(--task-mode-pinch-origin-x,\s*50%\)\s+var\(--task-mode-pinch-origin-y,\s*50%\)/);
 
     expect(cssWithoutComments).toMatch(/@keyframes\s+global-task-mode-pinch-in\s*\{/);
+    expect(cssWithoutComments).toMatch(/@keyframes\s+global-task-mode-swipe-in\s*\{/);
     expect(cssWithoutComments).toMatch(/@keyframes\s+pinch-task-mode-return\s*\{/);
+    expect(cssWithoutComments).toMatch(/@keyframes\s+swipe-task-mode-return\s*\{/);
 
     const pinchingMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s*>\s*\.main,\s*\.layout\.is-pinching-task-mode\s*>\s*\.sidebar,\s*\.layout\.is-pinching-task-mode\s*>\s*\.server-icon-bar\s*/) ?? '';
     expect(pinchingMainRule).toMatch(/transition:\s*none/);
-    expect(pinchingMainRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.16\)\)/);
+    expect(pinchingMainRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.56\)\)/);
+
+    const pinchingBackdropRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode::after\s*/) ?? '';
+    expect(pinchingBackdropRule).toMatch(/pointer-events:\s*none/);
+    expect(pinchingBackdropRule).toMatch(/radial-gradient\(/);
 
     const returningMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinch-returning-task-mode\s*>\s*\.main\s*/) ?? '';
     expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return\s+360ms/);
 
     const pinchingOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay\s*/) ?? '';
-    expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.16\)\)/);
+    expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.56\)\)/);
+
+    const swipingMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-enter\s*>\s*\.main,\s*\.layout\.is-swiping-task-mode-enter\s*>\s*\.sidebar,\s*\.layout\.is-swiping-task-mode-enter\s*>\s*\.server-icon-bar\s*/) ?? '';
+    expect(swipingMainRule).toMatch(/transition:\s*none/);
+    expect(swipingMainRule).toMatch(/--swipe-task-progress/);
+
+    const swipingExitOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay\s*/) ?? '';
+    expect(swipingExitOverlayRule).toMatch(/--swipe-task-progress/);
+
+    const swipeScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(swipeScrimRule).toMatch(/pointer-events:\s*none/);
+    expect(swipeScrimRule).toMatch(/--swipe-task-progress/);
+
+    const swipePreviewRule = extractDirectStyleRule(topLevelCss, /\.task-mode-swipe-preview\s*/) ?? '';
+    expect(swipePreviewRule).toMatch(/pointer-events:\s*none/);
+    expect(swipePreviewRule).toMatch(/--swipe-task-progress/);
 
     const indicatorRule = cssWithoutComments.match(/^\.pinch-task-mode-indicator\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(indicatorRule).toMatch(/pointer-events:\s*none/);
@@ -2722,6 +2743,6 @@ describe('styles.css regression contracts', () => {
     expect(armedIndicatorRule).toMatch(/border-color:/);
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
-    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
+    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
   });
 });

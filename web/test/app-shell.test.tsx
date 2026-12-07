@@ -21356,6 +21356,100 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
   }, 20000);
 
+  it('toggles Task Mode via single-finger left-edge swipe in and leftward swipe out with scrim, preview, and transition classes', async () => {
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true, writable: true });
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      const workspaceTarget = view.container.firstElementChild ?? view.container;
+      const layoutEl = view.container.querySelector('.layout') as HTMLElement;
+      expect(layoutEl).toBeTruthy();
+
+      const dispatchSingleSwipe = async (
+        target: Element,
+        points: Array<{ x: number; y: number }>,
+        release: boolean,
+      ) => {
+        await act(async () => {
+          const first = points[0];
+          const s = new Event('touchstart', { bubbles: true, cancelable: true });
+          Object.defineProperty(s, 'touches', { configurable: true, value: [{ identifier: 1, clientX: first.x, clientY: first.y, target }] });
+          Object.defineProperty(s, 'changedTouches', { configurable: true, value: [{ identifier: 1, clientX: first.x, clientY: first.y, target }] });
+          target.dispatchEvent(s);
+
+          for (let i = 1; i < points.length; i += 1) {
+            const pt = points[i];
+            const m = new Event('touchmove', { bubbles: true, cancelable: true });
+            Object.defineProperty(m, 'touches', { configurable: true, value: [{ identifier: 1, clientX: pt.x, clientY: pt.y, target }] });
+            target.dispatchEvent(m);
+          }
+
+          if (release) {
+            const end = new Event('touchend', { bubbles: true, cancelable: true });
+            Object.defineProperty(end, 'touches', { configurable: true, value: [] });
+            target.dispatchEvent(end);
+          }
+        });
+      };
+
+      // Partial left-edge drag renders swipe scrim, preview, enter classes, and unarmed swipe HUD without opening Task Mode
+      await dispatchSingleSwipe(workspaceTarget, [{ x: 14, y: 200 }, { x: 60, y: 202 }], false);
+      expect(layoutEl.classList.contains('is-swiping-task-mode')).toBe(true);
+      expect(layoutEl.classList.contains('is-swiping-task-mode-enter')).toBe(true);
+      expect(Number(layoutEl.style.getPropertyValue('--swipe-task-progress'))).toBeGreaterThan(0);
+      expect(screen.getByTestId('task-mode-swipe-scrim').classList.contains('is-enter')).toBe(true);
+      expect(screen.getByTestId('task-mode-swipe-preview')).toBeTruthy();
+      const swipeHud = screen.getByTestId('pinch-task-mode-indicator');
+      expect(swipeHud.getAttribute('data-gesture')).toBe('swipe');
+      expect(swipeHud.getAttribute('data-armed')).toBe('false');
+      expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+
+      await act(async () => {
+        const end = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(end, 'touches', { configurable: true, value: [] });
+        workspaceTarget.dispatchEvent(end);
+      });
+      expect(layoutEl.classList.contains('is-swiping-task-mode')).toBe(false);
+      expect(screen.queryByTestId('task-mode-swipe-scrim')).toBeNull();
+      expect(screen.queryByTestId('task-mode-swipe-preview')).toBeNull();
+
+      // Deliberate left-edge swipe arms and opens Task Mode with is-swipe-enter class
+      await dispatchSingleSwipe(workspaceTarget, [{ x: 12, y: 200 }, { x: 140, y: 202 }], true);
+      const overlay = await screen.findByTestId('global-task-mode-overlay');
+      expect(overlay.classList.contains('is-swipe-enter')).toBe(true);
+      expect(screen.queryByTestId('task-mode-swipe-scrim')).toBeNull();
+
+      // Leftward swipe inside Task Mode overlay shows exit scrim, then release returns with is-swipe-returning-task-mode
+      await dispatchSingleSwipe(overlay, [{ x: 280, y: 200 }, { x: 200, y: 202 }], false);
+      expect(layoutEl.classList.contains('is-swiping-task-mode-exit')).toBe(true);
+      expect(screen.getByTestId('task-mode-swipe-scrim').classList.contains('is-exit')).toBe(true);
+
+      await act(async () => {
+        const moveOut = new Event('touchmove', { bubbles: true, cancelable: true });
+        Object.defineProperty(moveOut, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 120, clientY: 202, target: overlay }] });
+        overlay.dispatchEvent(moveOut);
+        const end = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(end, 'touches', { configurable: true, value: [] });
+        overlay.dispatchEvent(end);
+      });
+      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+      expect(layoutEl.classList.contains('is-swipe-returning-task-mode')).toBe(true);
+      await waitFor(() => expect(layoutEl.classList.contains('is-swipe-returning-task-mode')).toBe(false));
+    } finally {
+      view.unmount();
+      globalTaskModeStore.clearSessionState();
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true, writable: true });
+    }
+  }, 20000);
+
   it('buffers cold-launch App.getLaunchUrl until authenticated & ready, applies raw prefill with citations + mounts Remote Desktop without auto-send, and handles warm appUrlOpen', async () => {
     nativeState.value = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));

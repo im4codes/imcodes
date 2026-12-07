@@ -491,6 +491,7 @@ import {
   type PinchGestureProgress,
   useTaskModePinchGesture,
 } from './task-mode-pinch-gesture.js';
+import { type SwipeGestureProgress, useTaskModeSwipeGesture } from './task-mode-swipe-gesture.js';
 import {
   getAuthKey,
   clearAuthKey,
@@ -15424,7 +15425,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const layoutRef = useRef<HTMLDivElement | null>(null);
   const prevShowTaskModeRef = useRef(showTaskMode);
   const taskModeReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTaskModeTransitionRef = useRef<'pinch' | 'swipe'>('pinch');
+  const [taskModeEntryKind, setTaskModeEntryKind] = useState<'pinch' | 'swipe'>('pinch');
   const [pinchProgressState, setPinchProgressState] = useState<PinchGestureProgress | null>(null);
+  const [swipeProgressState, setSwipeProgressState] = useState<SwipeGestureProgress | null>(null);
+  const clearTaskModeReturnClasses = useCallback((el: HTMLDivElement) => {
+    el.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
+    if (taskModeReturnTimerRef.current) {
+      clearTimeout(taskModeReturnTimerRef.current);
+      taskModeReturnTimerRef.current = null;
+    }
+  }, []);
   const handleTaskModePinchProgress = useCallback((state: PinchGestureProgress | null) => {
     setPinchProgressState(state && state.active ? state : null);
     const el = layoutRef.current;
@@ -15443,18 +15454,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     el.style.setProperty('--task-mode-pinch-origin-x', ox);
     el.style.setProperty('--task-mode-pinch-origin-y', oy);
     if (state.triggered) {
+      lastTaskModeTransitionRef.current = 'pinch';
+      setTaskModeEntryKind('pinch');
       el.classList.remove('is-pinching-task-mode');
       el.style.removeProperty('--pinch-task-progress');
       return;
     }
-    el.classList.remove('is-pinch-returning-task-mode');
-    if (taskModeReturnTimerRef.current) {
-      clearTimeout(taskModeReturnTimerRef.current);
-      taskModeReturnTimerRef.current = null;
-    }
+    clearTaskModeReturnClasses(el);
     el.classList.add('is-pinching-task-mode');
     el.style.setProperty('--pinch-task-progress', state.progress.toFixed(4));
-  }, []);
+  }, [clearTaskModeReturnClasses]);
+
+  const handleTaskModeSwipeProgress = useCallback((state: SwipeGestureProgress | null) => {
+    setSwipeProgressState(state && state.active ? state : null);
+    const el = layoutRef.current;
+    if (!el) return;
+    if (!state || (!state.active && !state.triggered)) {
+      el.classList.remove('is-swiping-task-mode', 'is-swiping-task-mode-enter', 'is-swiping-task-mode-exit');
+      el.style.removeProperty('--swipe-task-progress');
+      return;
+    }
+    if (state.triggered) {
+      lastTaskModeTransitionRef.current = 'swipe';
+      if (state.direction === 'enter') setTaskModeEntryKind('swipe');
+      el.classList.remove('is-swiping-task-mode', 'is-swiping-task-mode-enter', 'is-swiping-task-mode-exit');
+      el.style.removeProperty('--swipe-task-progress');
+      return;
+    }
+    clearTaskModeReturnClasses(el);
+    el.classList.add('is-swiping-task-mode');
+    el.classList.toggle('is-swiping-task-mode-enter', state.direction === 'enter');
+    el.classList.toggle('is-swiping-task-mode-exit', state.direction === 'exit');
+    el.style.setProperty('--swipe-task-progress', state.progress.toFixed(4));
+  }, [clearTaskModeReturnClasses]);
 
   useEffect(() => {
     const prev = prevShowTaskModeRef.current;
@@ -15462,24 +15494,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const el = layoutRef.current;
     if (!el) return;
     if (showTaskMode) {
-      el.classList.remove('is-pinch-returning-task-mode');
-      if (taskModeReturnTimerRef.current) {
-        clearTimeout(taskModeReturnTimerRef.current);
-        taskModeReturnTimerRef.current = null;
-      }
+      clearTaskModeReturnClasses(el);
       return;
     }
     if (prev && !showTaskMode) {
-      el.classList.remove('is-pinching-task-mode');
+      el.classList.remove(
+        'is-pinching-task-mode',
+        'is-swiping-task-mode',
+        'is-swiping-task-mode-enter',
+        'is-swiping-task-mode-exit',
+      );
       el.style.removeProperty('--pinch-task-progress');
-      el.classList.add('is-pinch-returning-task-mode');
+      el.style.removeProperty('--swipe-task-progress');
+      const returnClass = lastTaskModeTransitionRef.current === 'swipe'
+        ? 'is-swipe-returning-task-mode'
+        : 'is-pinch-returning-task-mode';
+      lastTaskModeTransitionRef.current = 'pinch';
+      setTaskModeEntryKind('pinch');
+      el.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
+      el.classList.add(returnClass);
       if (taskModeReturnTimerRef.current) clearTimeout(taskModeReturnTimerRef.current);
       taskModeReturnTimerRef.current = setTimeout(() => {
         taskModeReturnTimerRef.current = null;
-        layoutRef.current?.classList.remove('is-pinch-returning-task-mode');
+        layoutRef.current?.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
       }, 360);
     }
-  }, [showTaskMode]);
+  }, [showTaskMode, clearTaskModeReturnClasses]);
 
   useEffect(() => () => {
     if (taskModeReturnTimerRef.current) {
@@ -15494,6 +15534,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     onToggleTaskMode: () => setShowTaskMode((prev) => !prev),
     onPinchUsed: markPinchHintUsed,
     onPinchProgress: handleTaskModePinchProgress,
+  });
+
+  useTaskModeSwipeGesture({
+    enabled: Boolean(auth) && !hasBlockingTaskModePinchOverlay && !mobileSidebarOpen,
+    showTaskMode,
+    onToggleTaskMode: () => setShowTaskMode((prev) => !prev),
+    onSwipeProgress: handleTaskModeSwipeProgress,
   });
 
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
@@ -18085,39 +18132,63 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </button>
       )}
 
-      {pinchProgressState?.active && (
+      {swipeProgressState?.active && (
         <div
-          class={`pinch-task-mode-indicator${pinchProgressState.armed ? ' is-armed' : ''}`}
-          data-testid="pinch-task-mode-indicator"
-          data-armed={pinchProgressState.armed ? 'true' : 'false'}
-          role="status"
-          aria-live="polite"
-        >
-          <span class="pinch-task-mode-indicator-ring" aria-hidden="true">
-            <svg viewBox="0 0 44 44" width="44" height="44">
-              <circle class="pinch-task-mode-ring-track" cx="22" cy="22" r="18" />
-              <circle
-                class="pinch-task-mode-ring-fill"
-                cx="22"
-                cy="22"
-                r="18"
-                stroke-dasharray="113.097"
-                stroke-dashoffset={(113.097 * (1 - Math.min(1, Math.max(0, pinchProgressState.progress)))).toFixed(2)}
-              />
-            </svg>
-            <span class="pinch-task-mode-indicator-dot" />
-          </span>
-          <span class="pinch-task-mode-indicator-label">
-            {showTaskMode
-              ? trans(pinchProgressState.armed ? 'taskMode.pinch_exit_release' : 'taskMode.pinch_exit_keep')
-              : trans(pinchProgressState.armed ? 'taskMode.pinch_release_to_switch' : 'taskMode.pinch_keep_pinching')}
-          </span>
-        </div>
+          class={`task-mode-swipe-scrim is-${swipeProgressState.direction}${swipeProgressState.armed ? ' is-armed' : ''}`}
+          data-testid="task-mode-swipe-scrim"
+          aria-hidden="true"
+        />
       )}
+
+      {!showTaskMode && swipeProgressState?.active && swipeProgressState.direction === 'enter' && (
+        <div
+          class={`task-mode-swipe-preview${swipeProgressState.armed ? ' is-armed' : ''}`}
+          data-testid="task-mode-swipe-preview"
+          aria-hidden="true"
+        />
+      )}
+
+      {(pinchProgressState?.active || swipeProgressState?.active) && (() => {
+        const activeProgress = pinchProgressState?.active ? pinchProgressState : swipeProgressState!;
+        const isSwipe = !pinchProgressState?.active;
+        const label = isSwipe
+          ? (showTaskMode
+            ? trans(activeProgress.armed ? 'taskMode.swipe_exit_release' : 'taskMode.swipe_exit_keep')
+            : trans(activeProgress.armed ? 'taskMode.swipe_release_to_switch' : 'taskMode.swipe_keep_swiping'))
+          : (showTaskMode
+            ? trans(activeProgress.armed ? 'taskMode.pinch_exit_release' : 'taskMode.pinch_exit_keep')
+            : trans(activeProgress.armed ? 'taskMode.pinch_release_to_switch' : 'taskMode.pinch_keep_pinching'));
+        return (
+          <div
+            class={`pinch-task-mode-indicator${activeProgress.armed ? ' is-armed' : ''}${isSwipe ? ' is-swipe-mode' : ''}`}
+            data-testid="pinch-task-mode-indicator"
+            data-gesture={isSwipe ? 'swipe' : 'pinch'}
+            data-armed={activeProgress.armed ? 'true' : 'false'}
+            role="status"
+            aria-live="polite"
+          >
+            <span class="pinch-task-mode-indicator-ring" aria-hidden="true">
+              <svg viewBox="0 0 44 44" width="44" height="44">
+                <circle class="pinch-task-mode-ring-track" cx="22" cy="22" r="18" />
+                <circle
+                  class="pinch-task-mode-ring-fill"
+                  cx="22"
+                  cy="22"
+                  r="18"
+                  stroke-dasharray="113.097"
+                  stroke-dashoffset={(113.097 * (1 - Math.min(1, Math.max(0, activeProgress.progress)))).toFixed(2)}
+                />
+              </svg>
+              <span class="pinch-task-mode-indicator-dot" />
+            </span>
+            <span class="pinch-task-mode-indicator-label">{label}</span>
+          </div>
+        );
+      })()}
 
       {showTaskMode && (
         <div
-          class="global-task-mode-overlay"
+          class={`global-task-mode-overlay${taskModeEntryKind === 'swipe' ? ' is-swipe-enter' : ''}`}
           data-testid="global-task-mode-overlay"
         >
           <GlobalTaskModeView

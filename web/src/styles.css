@@ -28679,7 +28679,8 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .controlled-nodes-mobile-menu-panel.is-desktop,
 :is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint,
-:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-indicator {
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-indicator,
+:is(html.native-ios-mac, html.native-mac-desktop) .task-mode-swipe-scrim {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -29793,7 +29794,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 @keyframes global-task-mode-pinch-in {
   from {
     opacity: 0;
-    transform: scale(1.14);
+    transform: scale(1.18);
   }
   to {
     opacity: 1;
@@ -29801,15 +29802,39 @@ html.native-ios-mac .global-task-mode-entry-btn {
   }
 }
 
-@keyframes pinch-task-mode-return {
+@keyframes global-task-mode-swipe-in {
   from {
     opacity: 0.72;
-    transform: scale(0.84);
-    border-radius: 18px;
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pinch-task-mode-return {
+  from {
+    opacity: 0.42;
+    transform: scale(0.44);
+    border-radius: 28px;
   }
   to {
     opacity: 1;
     transform: scale(1);
+    border-radius: 0;
+  }
+}
+
+@keyframes swipe-task-mode-return {
+  from {
+    opacity: 0.65;
+    transform: translate3d(28px, 0, 0) scale(0.95);
+    border-radius: 16px;
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
     border-radius: 0;
   }
 }
@@ -29836,17 +29861,49 @@ html.native-ios-mac .global-task-mode-entry-btn {
 .layout.is-pinching-task-mode > .sidebar,
 .layout.is-pinching-task-mode > .server-icon-bar {
   transition: none;
-  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.16));
-  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.28);
+  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.56));
+  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.58);
   will-change: transform, opacity;
 }
 
 .layout.is-pinching-task-mode > .main {
-  border-radius: calc(var(--pinch-task-progress, 0) * 18px);
+  border-radius: calc(var(--pinch-task-progress, 0) * 28px);
+}
+
+.layout.is-pinching-task-mode::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 10010;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%),
+    rgba(2, 6, 23, 0.08) 0%,
+    rgba(2, 6, 23, 0.68) 65%,
+    rgba(2, 6, 23, 0.9) 100%
+  );
+  opacity: calc(var(--pinch-task-progress, 0) * 0.92);
 }
 
 .layout.is-pinch-returning-task-mode > .main {
   animation: pinch-task-mode-return 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.layout.is-swiping-task-mode-enter > .main,
+.layout.is-swiping-task-mode-enter > .sidebar,
+.layout.is-swiping-task-mode-enter > .server-icon-bar {
+  transition: none;
+  transform: translate3d(calc(var(--swipe-task-progress, 0) * 28px), 0, 0) scale(calc(1 - var(--swipe-task-progress, 0) * 0.05));
+  opacity: calc(1 - var(--swipe-task-progress, 0) * 0.35);
+  will-change: transform, opacity;
+}
+
+.layout.is-swiping-task-mode-enter > .main {
+  border-radius: calc(var(--swipe-task-progress, 0) * 16px);
+}
+
+.layout.is-swipe-returning-task-mode > .main {
+  animation: swipe-task-mode-return 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .global-task-mode-overlay {
@@ -29870,13 +29927,63 @@ html.native-ios-mac .global-task-mode-entry-btn {
   animation: global-task-mode-pinch-in 380ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
+.global-task-mode-overlay.is-swipe-enter {
+  animation: global-task-mode-swipe-in 320ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
 .layout.is-pinching-task-mode .global-task-mode-overlay {
   transition: none;
   transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
-  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.16));
-  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.28);
-  border-radius: calc(var(--pinch-task-progress, 0) * 18px);
+  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.56));
+  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.58);
+  border-radius: calc(var(--pinch-task-progress, 0) * 28px);
   will-change: transform, opacity;
+}
+
+.layout.is-swiping-task-mode-exit .global-task-mode-overlay {
+  transition: none;
+  transform: translate3d(calc(var(--swipe-task-progress, 0) * -42vw), 0, 0) scale(calc(1 - var(--swipe-task-progress, 0) * 0.06));
+  opacity: calc(1 - var(--swipe-task-progress, 0) * 0.32);
+  border-radius: calc(var(--swipe-task-progress, 0) * 18px);
+  will-change: transform, opacity;
+}
+
+.task-mode-swipe-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 9988;
+  pointer-events: none;
+  background: rgba(2, 6, 23, 0.72);
+  opacity: calc(0.18 + var(--swipe-task-progress, 0) * 0.82);
+  backdrop-filter: blur(calc(var(--swipe-task-progress, 0) * 8px));
+  -webkit-backdrop-filter: blur(calc(var(--swipe-task-progress, 0) * 8px));
+  transition: background 180ms ease;
+}
+
+.task-mode-swipe-scrim.is-exit {
+  z-index: 9992;
+  background: rgba(2, 6, 23, 0.56);
+}
+
+.task-mode-swipe-scrim.is-armed {
+  background: rgba(4, 24, 28, 0.78);
+}
+
+.task-mode-swipe-preview {
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(8, 13, 22, 0.96) 0%, rgba(15, 23, 42, 0.9) 76%, rgba(15, 23, 42, 0.2) 100%);
+  border-right: 1px solid rgba(56, 189, 248, 0.34);
+  box-shadow: 18px 0 44px rgba(2, 6, 23, 0.58);
+  transform: translate3d(calc(-100% + var(--swipe-task-progress, 0) * 100%), 0, 0);
+  opacity: calc(0.35 + var(--swipe-task-progress, 0) * 0.65);
+  will-change: transform, opacity;
+}
+
+.task-mode-swipe-preview.is-armed {
+  border-right-color: rgba(52, 211, 153, 0.72);
 }
 
 .pinch-task-mode-indicator {
@@ -29968,14 +30075,23 @@ html.native-ios-mac .global-task-mode-entry-btn {
 
 @media (prefers-reduced-motion: reduce) {
   .global-task-mode-overlay,
+  .global-task-mode-overlay.is-swipe-enter,
   .layout > .main,
   .layout > .sidebar,
   .layout > .server-icon-bar,
   .layout.is-pinching-task-mode > .main,
   .layout.is-pinching-task-mode > .sidebar,
   .layout.is-pinching-task-mode > .server-icon-bar,
+  .layout.is-pinching-task-mode::after,
   .layout.is-pinch-returning-task-mode > .main,
+  .layout.is-swiping-task-mode-enter > .main,
+  .layout.is-swiping-task-mode-enter > .sidebar,
+  .layout.is-swiping-task-mode-enter > .server-icon-bar,
+  .layout.is-swipe-returning-task-mode > .main,
   .layout.is-pinching-task-mode .global-task-mode-overlay,
+  .layout.is-swiping-task-mode-exit .global-task-mode-overlay,
+  .task-mode-swipe-scrim,
+  .task-mode-swipe-preview,
   .pinch-task-mode-indicator,
   .pinch-task-mode-indicator.is-armed,
   .pinch-task-mode-indicator-dot,
@@ -29986,6 +30102,8 @@ html.native-ios-mac .global-task-mode-entry-btn {
     transform: none;
     border-radius: 0;
     opacity: 1;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     will-change: auto;
   }
 

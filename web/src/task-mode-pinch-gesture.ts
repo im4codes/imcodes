@@ -67,7 +67,7 @@ export interface PinchTargetEligibilityOptions {
   inTaskMode: boolean;
 }
 
-function resolveTouchElement(value: EventTarget | null | undefined): Element | null {
+export function resolveTouchElement(value: EventTarget | null | undefined): Element | null {
   if (!value) return null;
   if (typeof (value as Element).closest === 'function') return value as Element;
   if (typeof (value as Node).parentElement === 'object') {
@@ -223,7 +223,7 @@ function isTargetEventTarget(value: unknown): value is EventTarget {
   );
 }
 
-function collectTouchTargets(e: TouchEvent): EventTarget[] {
+export function collectTouchTargets(e: TouchEvent): EventTarget[] {
   const targets = new Set<EventTarget>();
   if (isTargetEventTarget(e.target)) targets.add(e.target);
   for (let i = 0; i < e.touches.length; i += 1) {
