@@ -21,6 +21,7 @@ import {
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
   subscribeNativeProLiveActivityToken,
+  syncNativeProPreferredLocale,
   syncCustomServersToNativePro,
   triggerNativeProHapticSignature,
   updateNativeProLiveActivity,
@@ -1015,6 +1016,75 @@ describe('pro-extension thin Capacitor bridge', () => {
       expect(resolveAppPreferredLiveActivityLocale({ osFallbackLocale: 'zh-CN', i18nLocale: 'en' })).toBe('ja');
       localStorage.setItem('imcodes_lang', '   ');
       expect(resolveAppPreferredLiveActivityLocale({ osFallbackLocale: 'ko', i18nLocale: 'en' })).toBe('ko');
+    } finally {
+      localStorage.removeItem('imcodes_lang');
+    }
+  });
+
+  it('forwards optional locale in setNativeProLiveActivityPreferences and syncNativeProPreferredLocale while keeping single-arg calls unchanged', async () => {
+    const setMock = vi.fn(async () => undefined);
+    let currentMainOnly = false;
+    const getMock = vi.fn(async () => ({ mainSessionsOnly: currentMainOnly }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPreferences: getMock,
+          setLiveActivityPreferences: setMock,
+        },
+      },
+    });
+
+    // Single-arg caller keeps exact `{ mainSessionsOnly }` payload with no extra `locale` field.
+    await setNativeProLiveActivityPreferences(false);
+    expect(setMock).toHaveBeenCalledTimes(1);
+    expect(setMock).toHaveBeenNthCalledWith(1, { mainSessionsOnly: false });
+
+    // syncNativeProPreferredLocale reads current native mainSessionsOnly and forwards explicit locale.
+    await syncNativeProPreferredLocale('zh-CN');
+    expect(setMock).toHaveBeenCalledTimes(2);
+    expect(setMock).toHaveBeenNthCalledWith(2, { mainSessionsOnly: false, locale: 'zh-CN' });
+
+    // Repeating same (mainSessionsOnly, locale) dedups; switching locale forwards immediately.
+    await syncNativeProPreferredLocale('zh-CN');
+    expect(setMock).toHaveBeenCalledTimes(2);
+
+    await setNativeProLiveActivityPreferences(false, { locale: 'ja' });
+    expect(setMock).toHaveBeenCalledTimes(3);
+    expect(setMock).toHaveBeenNthCalledWith(3, { mainSessionsOnly: false, locale: 'ja' });
+
+    // When plugin lacks getLiveActivityPreferences and no local preference is confirmed yet, syncNativeProPreferredLocale does not guess mainSessionsOnly.
+    resetNativeProLiveActivitySyncForTesting();
+    const setOnlyMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          setLiveActivityPreferences: setOnlyMock,
+        },
+      },
+    });
+    await syncNativeProPreferredLocale('ko');
+    expect(setOnlyMock).not.toHaveBeenCalled();
+
+    // When getter IS present at cold start, syncNativeProPreferredLocale uses getter's value (even false) rather than defaulting to true.
+    resetNativeProLiveActivitySyncForTesting();
+    currentMainOnly = false;
+    setMock.mockClear();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPreferences: getMock,
+          setLiveActivityPreferences: setMock,
+        },
+      },
+    });
+    try {
+      localStorage.setItem('imcodes_lang', 'ko');
+      await syncNativeProPreferredLocale();
+      expect(setMock).toHaveBeenCalledTimes(1);
+      expect(setMock).toHaveBeenCalledWith({ mainSessionsOnly: false, locale: 'ko' });
     } finally {
       localStorage.removeItem('imcodes_lang');
     }

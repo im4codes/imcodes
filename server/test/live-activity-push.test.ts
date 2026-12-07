@@ -3263,4 +3263,75 @@ describe('Live Activity remote push & registration', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('orders live_activity_tokens by updated_at DESC so newest token locale wins, while falling back if newest locale is null/blank', async () => {
+    const sentLocales: Array<string | undefined> = [];
+    const recordLocale = (payload: { aps: { 'content-state': { locale?: string } } }) => {
+      sentLocales.push(payload.aps['content-state'].locale);
+    };
+    const transport = {
+      sendApnsLiveActivity: async (_tok: string, _bundle: string, payload: { aps: { 'content-state': { locale?: string } } }) => {
+        recordLocale(payload);
+      },
+      relayLiveActivityPush: async (_url: string, _tok: string, _bundle: string, payload: { aps: { 'content-state': { locale?: string } } }) => {
+        recordLocale(payload);
+      },
+    };
+
+    // Query includes ORDER BY la.updated_at DESC and prefers the newest row's locale over older rows.
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'zh-CN',
+      },
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        token: 'b'.repeat(64),
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      },
+    ]);
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, { DB: mockDb } as any, {
+      userId: 'user-locale-order-1',
+      transport,
+    });
+    const sql = mockDb.query.mock.calls[0]?.[0] as string;
+    expect(sql).toMatch(/ORDER BY\s+la\.updated_at\s+DESC/i);
+    expect(sentLocales).toEqual(['zh-CN']);
+
+    // If the newest row has null/whitespace locale, fall back to the next newest non-empty locale.
+    mockDb.query.mockResolvedValueOnce([
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        token: 'c'.repeat(64),
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: null,
+      },
+      {
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        token: 'd'.repeat(64),
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'ja',
+      },
+    ]);
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, { DB: mockDb } as any, {
+      userId: 'user-locale-order-2',
+      transport,
+    });
+    expect(sentLocales).toEqual(['zh-CN', 'ja']);
+  });
 });

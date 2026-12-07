@@ -1726,6 +1726,55 @@ describe('push device token registration', () => {
     }
   });
 
+  it('forwards preferred locale to native Pro preferences on startup and languageChanged without overwriting mainSessionsOnly', async () => {
+    const { resetNativeProLiveActivitySyncForTesting } = await import('../src/pro-extension.js');
+    resetNativeProLiveActivitySyncForTesting();
+
+    const setPrefMock = vi.fn(async () => undefined);
+    const getPrefMock = vi.fn(async () => ({ mainSessionsOnly: false }));
+    localStorage.setItem('imcodes_lang', 'ja');
+
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(async () => ({
+            bundleId: 'com.im.codes',
+            locale: 'zh-CN',
+          })),
+          getLiveActivityPreferences: getPrefMock,
+          setLiveActivityPreferences: setPrefMock,
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+        },
+      },
+    };
+
+    try {
+      const { initPushNotifications, stopAndroidBackgroundPushOnLogout } = await import('../src/push-notifications.js');
+      await initPushNotifications('key-pref-locale', 'https://pref-locale.im.codes', 'user-pref-locale');
+
+      await vi.waitFor(() => {
+        expect(setPrefMock).toHaveBeenCalledWith({ mainSessionsOnly: false, locale: 'ja' });
+      });
+
+      setPrefMock.mockClear();
+      localStorage.setItem('imcodes_lang', 'ko');
+      window.dispatchEvent(new CustomEvent('imcodes:languageChanged', { detail: 'ko' }));
+
+      await vi.waitFor(() => {
+        expect(setPrefMock).toHaveBeenCalledWith({ mainSessionsOnly: false, locale: 'ko' });
+      });
+      await stopAndroidBackgroundPushOnLogout();
+    } finally {
+      localStorage.removeItem('imcodes_lang');
+      resetNativeProLiveActivitySyncForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('honors explicit clear and per-kind token rotation/invalidation races during language resync without resurrecting stale tokens from ledger', async () => {
     const initialUpdateTok = '1'.repeat(64);
     const rotatedUpdateTok = '2'.repeat(64);

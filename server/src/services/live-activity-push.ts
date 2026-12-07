@@ -872,7 +872,8 @@ async function dispatchLiveActivityForUserSerialized(
               la.locale
          FROM live_activity_tokens la
          JOIN users usr ON usr.id = la.user_id
-        WHERE la.user_id = $1`,
+        WHERE la.user_id = $1
+        ORDER BY la.updated_at DESC, la.id DESC`,
       [userId],
     );
   } catch (err) {

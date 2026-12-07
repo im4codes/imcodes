@@ -147,6 +147,7 @@ import {
   hasNativeProPlugin,
   resolveAppPreferredLiveActivityLocale,
   subscribeNativeProLiveActivityToken,
+  syncNativeProPreferredLocale,
   type NormalizedNativeProLiveActivityTokens,
 } from './pro-extension.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1549,7 +1550,15 @@ async function initNativeProLiveActivityTokenSync(
     const reqSeq = ++latestGetterReqSeq;
     const getterStartSeq = ++observedSeq;
     const snapshotTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
-    if (generation !== nativePushGeneration || reqSeq !== latestGetterReqSeq || !snapshotTokens) return;
+    if (generation !== nativePushGeneration || reqSeq !== latestGetterReqSeq) return;
+
+    const preferredLocale = resolveAppPreferredLiveActivityLocale({
+      osFallbackLocale: snapshotTokens?.locale,
+    });
+    if (preferredLocale) {
+      void syncNativeProPreferredLocale(preferredLocale);
+    }
+    if (!snapshotTokens) return;
 
     const filtered: NormalizedNativeProLiveActivityTokens = {
       ...(latestUpdateSeq <= getterStartSeq && snapshotTokens.updateToken ? { updateToken: snapshotTokens.updateToken } : {}),
@@ -1580,9 +1589,15 @@ async function initNativeProLiveActivityTokenSync(
     void syncNativeProLiveActivityTokenPayload(tokens, apiKey, serverUrl, generation, explicitUserId);
   });
   const LANGUAGE_CHANGED_HANDLER_KEY = '__imcodesLiveActivityLanguageChangedHandler';
-  const onLanguageChanged = () => {
+  const onLanguageChanged = (event?: Event) => {
     if (generation !== nativePushGeneration) return;
     void syncAuthoritativeGetterSnapshot();
+    const detail = (event as CustomEvent<unknown> | undefined)?.detail;
+    const eventLocale = typeof detail === 'string' && detail.trim() ? detail.trim() : undefined;
+    const preferredLocale = resolveAppPreferredLiveActivityLocale({ i18nLocale: eventLocale });
+    if (preferredLocale) {
+      void syncNativeProPreferredLocale(preferredLocale);
+    }
   };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const prevHandler = (globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY];

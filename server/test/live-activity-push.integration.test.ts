@@ -545,4 +545,74 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
 
     await deleteUser(db, userId);
   });
+
+  it('orders live_activity_tokens by updated_at DESC in real PG18 so newest token locale wins and falls back cleanly on null', async () => {
+    const tag = randomHex(4);
+    const userId = `la-locale-pg-${tag}`;
+    const serverId = `srv-locale-${tag}`;
+    await createUser(db, userId, userId);
+    await createServer(db, serverId, userId, 'Locale Server', randomHex(16));
+    await db.execute(
+      `UPDATE users SET push_enabled_server_ids = $1 WHERE id = $2`,
+      [[serverId], userId],
+    );
+
+    const setBridge = () => {
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [
+          {
+            serverId,
+            mainSessions: [{ name: `deck_main_${tag}`, label: 'Main', agentType: 'claude-code-sdk', state: 'running' }],
+            subSessions: [],
+          },
+        ],
+        hasActiveMobileSocketForUser: () => false,
+      });
+    };
+    setBridge();
+
+    const olderToken = '1'.repeat(64);
+    const newerToken = '2'.repeat(64);
+    const now = Date.now();
+    await db.execute(
+      `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6), ($1, $7, $8, $4, $9, $10, $10)`,
+      [
+        userId,
+        olderToken,
+        LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
+        'com.im.codes',
+        'en',
+        now - 10_000,
+        newerToken,
+        LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+        'zh-CN',
+        now,
+      ],
+    );
+
+    const sent: Array<Record<string, unknown>> = [];
+    const transport = {
+      sendApnsLiveActivity: async (_tok: string, _bundle: string, payload: any) => { sent.push(payload); },
+      relayLiveActivityPush: async (_url: string, _tok: string, _bundle: string, payload: any) => { sent.push(payload); },
+    };
+
+    await dispatchLiveActivityForUser(db, { DB: db } as any, { userId, transport });
+    expect(sent).toHaveLength(1);
+    expect((sent[0]!.aps as Record<string, any>)['content-state'].locale).toBe('zh-CN');
+
+    // Make the older row even newer with NULL locale -> must fall back to 'zh-CN'.
+    resetLiveActivityPushForTesting();
+    setBridge();
+    await db.execute(
+      `UPDATE live_activity_tokens SET locale = NULL, updated_at = $1 WHERE user_id = $2 AND token = $3`,
+      [now + 10_000, userId, olderToken],
+    );
+    await dispatchLiveActivityForUser(db, { DB: db } as any, { userId, nowMs: now + 60_000, transport });
+    expect(sent).toHaveLength(2);
+    expect((sent[1]!.aps as Record<string, any>)['content-state'].locale).toBe('zh-CN');
+
+    registerLiveActivityBridgeProvider(null);
+    await deleteUser(db, userId);
+  });
 });
