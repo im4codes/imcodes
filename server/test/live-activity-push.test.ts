@@ -3817,4 +3817,266 @@ describe('Live Activity remote push & registration', () => {
       resetLiveActivityPushForTesting();
     }
   });
+
+  it('rejects out-of-order late events, automation/incognito fallbacks, and massive historical exclusion eviction', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const serverToken = 'tok-bridge-hardening';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { liveActivityPayload?: Record<string, unknown> };
+      if (parsed.liveActivityPayload) relayedPayloads.push(parsed.liveActivityPayload);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const bridgeDb = {
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-bridge-hard',
+            user_id: 'user-bridge-hard',
+            name: 'Mac Studio',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get('srv-bridge-hard');
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-bridge-hard', token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      const base = Date.now();
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_hard_brain', project: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+          { name: 'deck_priv_flip', project: 'Flip', state: 'idle', agentType: 'codex-sdk', incognito: true },
+        ],
+      }));
+
+      // Private session gets messages while incognito, then flips back to public -> zero leaked detail!
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-priv-msg',
+          sessionId: 'deck_priv_flip',
+          ts: base,
+          seq: 1,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Top secret text before flip', incognito: true },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_hard_brain', project: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+          { name: 'deck_priv_flip', project: 'Flip', state: 'running', agentType: 'codex-sdk' },
+        ],
+      }));
+      const flipped = bridge.getLiveActivitySessionsSnapshot().mainSessions.find((s) => s.name === 'deck_priv_flip');
+      expect(flipped?.detail).toBeUndefined();
+
+      // Out-of-order late events must never overwrite or delete newer active-turn details:
+      // prompt(base+1000) -> stream(base+3000) -> late user.message(base+2000) keeps stream
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-p1',
+          sessionId: 'deck_hard_brain',
+          ts: base + 1000,
+          seq: 10,
+          epoch: 1,
+          type: 'user.message',
+          payload: { text: 'Initial prompt message' },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-s3',
+          sessionId: 'deck_hard_brain',
+          ts: base + 3000,
+          seq: 11,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Newer streaming response chunk already arrived', streaming: true },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-p2-late',
+          sessionId: 'deck_hard_brain',
+          ts: base + 2000,
+          seq: 12,
+          epoch: 1,
+          type: 'user.message',
+          payload: { text: 'Late stale prompt that must not win' },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Newer streaming response chunk already arrived',
+        detailKind: 'reply',
+      });
+
+      // tool(base+4000) -> late stream(base+3500) keeps tool; final(base+5000) -> late tool(base+4500) keeps final
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-t4',
+          sessionId: 'deck_hard_brain',
+          ts: base + 4000,
+          seq: 13,
+          epoch: 1,
+          type: 'tool.call',
+          payload: { tool: 'Bash', toolSummary: 'Running migration script' },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-s35-late',
+          sessionId: 'deck_hard_brain',
+          ts: base + 3500,
+          seq: 14,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Stale streaming fragment must not displace tool', streaming: true },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Bash: Running migration script',
+        detailKind: 'tool',
+      });
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-f5',
+          sessionId: 'deck_hard_brain',
+          ts: base + 5000,
+          seq: 15,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Final verified answer at 5000', streaming: false },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ord-t45-late',
+          sessionId: 'deck_hard_brain',
+          ts: base + 4500,
+          seq: 16,
+          epoch: 1,
+          type: 'tool.call',
+          payload: { tool: 'Edit', toolSummary: 'Late stale tool' },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Final verified answer at 5000',
+        detailKind: 'reply',
+      });
+
+      // Massive late historical automation events (>10) on another session with a streaming-only recent row
+      // must NEVER evict the streaming chunk's exclusion marker from recentTextBySession fallback!
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_evict_brain', project: 'Evict', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-eligible-base',
+          sessionId: 'deck_evict_brain',
+          ts: base + 6000,
+          seq: 1,
+          epoch: 1,
+          type: 'user.message',
+          payload: { text: 'Eligible user prompt before streaming' },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-retained-stream',
+          sessionId: 'deck_evict_brain',
+          ts: base + 7000,
+          seq: 2,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Streaming chunk sitting inside retained recent rows', streaming: true },
+        },
+      }));
+      for (let i = 0; i < 20; i++) {
+        daemonWs.emit('message', JSON.stringify({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: {
+            eventId: `evt-old-auto-${i}`,
+            sessionId: 'deck_evict_brain',
+            ts: base + i,
+            seq: 10 + i,
+            epoch: 1,
+            type: 'assistant.text',
+            payload: { text: `Old automation line ${i}`, automation: true },
+          },
+        }));
+      }
+      // Evict nothing from recentTextBySession provenance: drop in-memory liveActivityCompletedTextBySession
+      // to force resolveLiveActivityMainSessionDetail() onto recentTextBySession fallback!
+      (bridge as any).liveActivityCompletedTextBySession.delete('deck_evict_brain');
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Eligible user prompt before streaming',
+        detailKind: 'user_prompt',
+      });
+      // History backfill (getRecentTextForWatch) must preserve excluded provenance for streaming/automation rows
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_backfill_brain', project: 'Backfill', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+      }));
+      const backfillSpy = vi.spyOn(bridge as any, 'requestTimelineHistory').mockResolvedValueOnce({
+        events: [
+          { eventId: 'evt-bf-1', sessionId: 'deck_backfill_brain', ts: base + 100, type: 'user.message', payload: { text: 'Original prompt from history' } },
+          { eventId: 'evt-bf-auto', sessionId: 'deck_backfill_brain', ts: base + 200, type: 'assistant.text', payload: { text: 'Automation text from history', automation: true } },
+          { eventId: 'evt-bf-stream', sessionId: 'deck_backfill_brain', ts: base + 300, type: 'assistant.text', payload: { text: 'Streaming fragment from history', streaming: true } },
+        ],
+      });
+      await bridge.getRecentTextForWatch('deck_backfill_brain');
+      backfillSpy.mockRestore();
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]).toMatchObject({
+        detail: 'Original prompt from history',
+        detailKind: 'user_prompt',
+      });
+    } finally {
+      daemonWs.close();
+      fetchSpy.mockRestore();
+      resetLiveActivityPushForTesting();
+    }
+  });
 });

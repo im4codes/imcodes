@@ -8,7 +8,7 @@ import {
   type BridgeLiveActivityServerSnapshot,
 } from '../services/live-activity-push.js';
 import {
-  cleanLiveActivityItemDetail,
+  cleanStrictLiveActivityDetail,
   extractLiveActivityToolSummary,
   type LiveActivityDetailKind,
 } from '../../../shared/live-activity.js';
@@ -10137,6 +10137,7 @@ export class WsBridge {
     if (clearCompleted) {
       this.liveActivityCompletedTextBySession.delete(sessionName);
       this.liveActivityExcludedRecentEventIds.delete(sessionName);
+      this.recentTextBySession.delete(sessionName);
     }
   }
 
@@ -10161,7 +10162,7 @@ export class WsBridge {
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i]!;
       if (excluded?.has(row.eventId)) continue;
-      const cleaned = cleanLiveActivityItemDetail(row.text);
+      const cleaned = cleanStrictLiveActivityDetail(row.text);
       if (cleaned) {
         return {
           detail: cleaned,
@@ -11232,14 +11233,15 @@ export class WsBridge {
               && (payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error')
               ? this.clearPendingLiveActivityQuestionState(sessionId)
               : false;
-            this.updateAuthoritativeSessionState(sessionId, payload.state);
+            if (payload.automation !== true) {
+              this.updateAuthoritativeSessionState(sessionId, payload.state);
+            }
             if (hadPendingQuestion) {
               this.maybeScheduleLiveActivityUpdate();
             }
           }
         }
         this.ingestRecentTextFromTimelineEvent(rawEvent);
-        this.trackLiveActivityExcludedRecentEvent(rawEvent, isPrivate);
         const liveDetailUpdated = !isPrivate && this.ingestLiveActivityDetailFromTimelineEvent(rawEvent);
         const mainSession = this.activeMainSessions.get(sessionId);
         if (
@@ -12204,31 +12206,31 @@ export class WsBridge {
     }
   }
 
-  private trackLiveActivityExcludedRecentEvent(rawEvent: Record<string, unknown>, isPrivate: boolean): void {
-    const sessionId = rawEvent.sessionId;
-    if (typeof sessionId !== 'string' || !sessionId || sessionId.startsWith(SUBSESSION_NAME_PREFIX)) return;
-    if (isPrivate) {
-      this.liveActivityExcludedRecentEventIds.delete(sessionId);
+  private syncLiveActivityExcludedRecentIdsForSession(
+    sessionName: string,
+    updates?: ReadonlyArray<{ eventId: string; excluded: boolean }>,
+  ): void {
+    if (!sessionName || sessionName.startsWith(SUBSESSION_NAME_PREFIX)) return;
+    const retainedRows = this.recentTextBySession.get(sessionName);
+    if (!retainedRows || retainedRows.length === 0) {
+      this.liveActivityExcludedRecentEventIds.delete(sessionName);
       return;
     }
-    const eventType = rawEvent.type;
-    if (eventType !== 'user.message' && eventType !== 'assistant.text') return;
-    const eventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim() ? rawEvent.eventId.trim() : '';
-    if (!eventId) return;
-    const payload = rawEvent.payload as Record<string, unknown> | undefined;
-    if (payload?.streaming === true || payload?.automation === true) {
-      let excluded = this.liveActivityExcludedRecentEventIds.get(sessionId);
-      if (!excluded) {
-        excluded = new Set();
-        this.liveActivityExcludedRecentEventIds.set(sessionId, excluded);
+    const retainedIds = new Set(retainedRows.map((row) => row.eventId));
+    const excludedSet = new Set(
+      [...(this.liveActivityExcludedRecentEventIds.get(sessionName) ?? [])].filter((id) => retainedIds.has(id)),
+    );
+    if (updates) {
+      for (const entry of updates) {
+        if (!entry.eventId || !retainedIds.has(entry.eventId)) continue;
+        if (entry.excluded) excludedSet.add(entry.eventId);
+        else excludedSet.delete(entry.eventId);
       }
-      excluded.add(eventId);
-      if (excluded.size > WATCH_RECENT_TEXT_CAP * 2) {
-        const oldest = excluded.values().next().value;
-        if (oldest !== undefined) excluded.delete(oldest);
-      }
+    }
+    if (excludedSet.size > 0) {
+      this.liveActivityExcludedRecentEventIds.set(sessionName, excludedSet);
     } else {
-      this.liveActivityExcludedRecentEventIds.get(sessionId)?.delete(eventId);
+      this.liveActivityExcludedRecentEventIds.delete(sessionName);
     }
   }
 
@@ -12247,22 +12249,25 @@ export class WsBridge {
       ? rawEvent.eventId.trim()
       : `${String(eventType)}:${rawTs}`;
 
+    const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
+    const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
+    const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
+
     if (eventType === 'assistant.text' && isStreaming) {
       const mainSession = this.activeMainSessions.get(sessionId);
       if (!mainSession || (!isWorkingSessionState(mainSession.state) && mainSession.state !== 'permission')) {
         return false;
       }
-      const detail = cleanLiveActivityItemDetail(payload?.text);
+      const detail = cleanStrictLiveActivityDetail(payload?.text);
       if (!detail || detail.length < 12) return false;
-      const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
       if (prevCompleted) {
         if (rawTs < prevCompleted.ts) return false;
         if (prevCompleted.detailKind === 'reply' && rawTs <= prevCompleted.ts) return false;
       }
-      const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
+      if (prevTool && rawTs < prevTool.ts) return false;
       if (prevStream) {
-        if (prevStream.text === detail) return false;
         if (rawTs < prevStream.ts) return false;
+        if (prevStream.text === detail && rawTs <= prevStream.ts) return false;
       }
       const prevResolved = this.resolveLiveActivityMainSessionDetail(sessionId);
       const transitionedFromPromptOrTool = !prevResolved || prevResolved.detailKind !== 'reply';
@@ -12271,8 +12276,7 @@ export class WsBridge {
         text: detail,
         ts: rawTs,
       });
-      const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
-      if (prevTool && prevTool.ts <= rawTs) {
+      if (prevTool) {
         this.liveActivityToolSummaryBySession.delete(sessionId);
       }
       if (!isWithinPushWindow) return false;
@@ -12292,13 +12296,22 @@ export class WsBridge {
     if (isStreaming) return false;
 
     if (eventType === 'user.message' || eventType === 'assistant.text') {
-      const detail = cleanLiveActivityItemDetail(payload?.text);
+      const detail = cleanStrictLiveActivityDetail(payload?.text);
       if (!detail) return false;
       const detailKind: 'user_prompt' | 'reply' = eventType === 'user.message' ? 'user_prompt' : 'reply';
-      const prev = this.liveActivityCompletedTextBySession.get(sessionId);
-      if (prev) {
-        if (prev.eventId === rawEventId && prev.text === detail && prev.detailKind === detailKind) return false;
-        if (rawTs < prev.ts) return false;
+      if (prevCompleted && rawTs < prevCompleted.ts) return false;
+      if (prevStream && rawTs < prevStream.ts) return false;
+      if (prevTool && rawTs < prevTool.ts) return false;
+      if (
+        prevCompleted
+        && prevCompleted.eventId === rawEventId
+        && prevCompleted.text === detail
+        && prevCompleted.detailKind === detailKind
+        && prevCompleted.ts === rawTs
+        && !prevStream
+        && !prevTool
+      ) {
+        return false;
       }
       this.liveActivityCompletedTextBySession.set(sessionId, {
         eventId: rawEventId,
@@ -12306,20 +12319,9 @@ export class WsBridge {
         ts: rawTs,
         detailKind,
       });
-      if (detailKind === 'user_prompt') {
-        this.liveActivityStreamingTextBySession.delete(sessionId);
-        this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
-      } else {
-        const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
-        if (prevStream && prevStream.ts <= rawTs) {
-          this.liveActivityStreamingTextBySession.delete(sessionId);
-        }
-        this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
-      }
-      const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
-      if (prevTool && prevTool.ts <= rawTs) {
-        this.liveActivityToolSummaryBySession.delete(sessionId);
-      }
+      this.liveActivityStreamingTextBySession.delete(sessionId);
+      this.liveActivityLastStreamingPushAtBySession.delete(sessionId);
+      this.liveActivityToolSummaryBySession.delete(sessionId);
       return isWithinPushWindow;
     }
 
@@ -12327,18 +12329,15 @@ export class WsBridge {
       if (isAskQuestionToolName(payload?.tool)) return false;
       const summary = extractLiveActivityToolSummary(payload);
       if (!summary) return false;
-      const prevTool = this.liveActivityToolSummaryBySession.get(sessionId);
-      if (prevTool) {
-        if (prevTool.eventId === rawEventId && prevTool.text === summary) return false;
-        if (rawTs < prevTool.ts) return false;
-      }
-      const prevCompleted = this.liveActivityCompletedTextBySession.get(sessionId);
       if (prevCompleted && rawTs < prevCompleted.ts) return false;
-      const prevStream = this.liveActivityStreamingTextBySession.get(sessionId);
-      if (prevStream) {
-        if (rawTs < prevStream.ts) return false;
-        this.liveActivityStreamingTextBySession.delete(sessionId);
+      if (prevStream && rawTs < prevStream.ts) return false;
+      if (prevTool) {
+        if (rawTs < prevTool.ts) return false;
+        if (prevTool.eventId === rawEventId && prevTool.text === summary && prevTool.ts === rawTs && !prevStream) {
+          return false;
+        }
       }
+      this.liveActivityStreamingTextBySession.delete(sessionId);
       this.liveActivityToolSummaryBySession.set(sessionId, {
         eventId: rawEventId,
         text: summary,
@@ -12356,9 +12355,12 @@ export class WsBridge {
     if (isIncognitoSession(rawEvent.payload) || this.incognitoSessions.has(sessionId)) return;
     const row = recentTextRowFromTimelineEvent(rawEvent);
     if (!row) return;
+    const payload = rawEvent.payload as Record<string, unknown> | undefined;
+    const excluded = payload?.streaming === true || payload?.automation === true;
     const rows = this.recentTextBySession.get(sessionId);
     if (!rows || rows.length === 0) {
       this.recentTextBySession.set(sessionId, [row]);
+      this.syncLiveActivityExcludedRecentIdsForSession(sessionId, [{ eventId: row.eventId, excluded }]);
       return;
     }
     const last = rows[rows.length - 1]!;
@@ -12375,10 +12377,12 @@ export class WsBridge {
           ? [...rows.slice(rows.length - WATCH_RECENT_TEXT_CAP + 1), row]
           : [...rows, row];
         this.recentTextBySession.set(sessionId, next);
+        this.syncLiveActivityExcludedRecentIdsForSession(sessionId, [{ eventId: row.eventId, excluded }]);
         return;
       }
     }
     this.recentTextBySession.set(sessionId, mergeRecentTextRows([...rows, row]));
+    this.syncLiveActivityExcludedRecentIdsForSession(sessionId, [{ eventId: row.eventId, excluded }]);
   }
 
   private sendToSessionSubscribers(sessionName: string, data: string | Buffer): void {
@@ -17188,18 +17192,25 @@ export class WsBridge {
       timeoutMs,
     }).then((response) => {
       const events = Array.isArray(response.events) ? response.events : [];
+      const provenanceUpdates: Array<{ eventId: string; excluded: boolean; ts: number }> = [];
       const rows = mergeRecentTextRows(
         events
           .filter((event): event is Record<string, unknown> => !!event && typeof event === 'object')
           .map((event) => {
             if (isIncognitoSession(event.payload)) return null;
-            this.trackLiveActivityExcludedRecentEvent(event, false);
-            return recentTextRowFromTimelineEvent(event);
+            const row = recentTextRowFromTimelineEvent(event);
+            if (!row) return null;
+            const payload = event.payload as Record<string, unknown> | undefined;
+            const excluded = payload?.streaming === true || payload?.automation === true;
+            provenanceUpdates.push({ eventId: row.eventId, excluded, ts: row.ts });
+            return row;
           })
           .filter((row): row is WatchRecentTextRow => row !== null),
       );
       if (rows.length > 0) {
         this.recentTextBySession.set(sessionName, rows);
+        provenanceUpdates.sort((a, b) => a.ts - b.ts);
+        this.syncLiveActivityExcludedRecentIdsForSession(sessionName, provenanceUpdates);
       }
       return rows.map((row) => ({ ...row }));
     }).catch(() => []).finally(() => {

@@ -20396,7 +20396,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.totalCount).toBe(5);
       expect(lastCall?.waitingCount).toBe(1);
       expect(lastCall?.activeItems).toEqual([
-        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting', serverId: 'srv-1', sessionName: 'deck_srv1_b' },
+        { label: 'Beta', badge: 'cx', colorHex: '#d97706', state: 'waiting', detail: 'Approve Beta?', serverId: 'srv-1', sessionName: 'deck_srv1_b' },
         { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_a' },
         { label: 'Gamma', badge: 'ag', colorHex: '#2563eb', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_c' },
         { label: 'Delta', badge: 'sh', colorHex: '#475569', state: 'running', serverId: 'srv-1', sessionName: 'deck_srv1_d' },

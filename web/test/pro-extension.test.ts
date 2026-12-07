@@ -1363,4 +1363,148 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(boundedDetail).toContain(' · ');
     expect(boundedDetail.length).toBeLessThanOrEqual(120);
   });
+
+  it('preserves startedAt, question detail, and linked task progress on pendingQuestions main sessions (including foreground without tasks)', async () => {
+    const { buildLiveActivityProjection } = await import('../../shared/live-activity.js');
+
+    // Foreground (no activeTasks, includeKey=false): main pendingQuestion preserves startedAt and shows real question detail
+    const fgProjection = buildLiveActivityProjection({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        {
+          serverId: 'srv-1',
+          name: 'deck_wait_main',
+          label: 'Alpha',
+          agentType: 'claude-code-sdk',
+          state: 'permission',
+          startedAt: 1_700_000_123_000,
+          detail: 'Running tests',
+          detailKind: 'reply',
+        },
+      ],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [
+        {
+          serverId: 'srv-1',
+          sessionName: 'deck_wait_main',
+          questions: [{ question: 'Approve production deployment?' }],
+        },
+      ],
+    });
+    expect(fgProjection.activeItems).toEqual([
+      {
+        label: 'Alpha',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'waiting',
+        startedAt: 1_700_000_123_000,
+        detail: 'Approve production deployment?',
+        serverId: 'srv-1',
+        sessionName: 'deck_wait_main',
+      },
+    ]);
+
+    // When question text is blank, falls back to eligible main session detail and merges same-server activeTasks only
+    const fallbackWithTask = buildLiveActivityProjection({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        {
+          serverId: 'srv-1',
+          name: 'deck_wait_main',
+          label: 'Alpha',
+          agentType: 'claude-code-sdk',
+          state: 'running',
+          startedAt: 1_700_000_555_000,
+          detail: '排查为什么推送未触达',
+          detailKind: 'user_prompt',
+        },
+      ],
+      subSessions: [],
+      runningMain: [
+        {
+          serverId: 'srv-1',
+          name: 'deck_wait_main',
+          label: 'Alpha',
+          agentType: 'claude-code-sdk',
+          state: 'running',
+          startedAt: 1_700_000_555_000,
+          detail: '排查为什么推送未触达',
+          detailKind: 'user_prompt',
+        },
+      ],
+      runningSubs: [],
+      pendingQuestions: [
+        { serverId: 'srv-1', sessionName: 'deck_wait_main', questions: [] },
+      ],
+      activeTasks: [
+        { serverId: 'srv-2', taskId: 'tsk_other', title: 'Wrong server task', status: 'working', liveSummary: 'Ignore', brainSession: 'deck_wait_main' },
+        { serverId: 'srv-1', taskId: 'tsk_local', title: 'Push Sync', status: 'working', liveSummary: 'Verifying APNs', brainSession: 'deck_wait_main' },
+      ],
+    }, { includeKey: true, locale: 'zh-CN' });
+
+    const waitingMainItem = fallbackWithTask.activeItems.find((i) => !i.taskId && i.sessionName === 'deck_wait_main');
+    expect(waitingMainItem).toMatchObject({
+      state: 'waiting',
+      startedAt: 1_700_000_555_000,
+      detail: '正在处理「排查为什么推送未触达」 · Push Sync: Verifying APNs',
+      serverId: 'srv-1',
+      sessionName: 'deck_wait_main',
+    });
+  });
+
+  it('strictly scrubs pure paths/hashes/oversized JSON in tools and avoids lone UTF-16 surrogates across truncation boundaries', async () => {
+    const {
+      cleanStrictLiveActivityDetail,
+      extractLiveActivityToolSummary,
+      formatLiveActivityMainDetail,
+    } = await import('../../shared/live-activity.js');
+
+    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+    expect(cleanStrictLiveActivityDetail('/home/k/.imcodes/worktrees/imcodes/repo/secret.ts')).toBeUndefined();
+    expect(cleanStrictLiveActivityDetail('960cdeafdf61f4c67d87b34b6c8fbca533166b62')).toBeUndefined();
+    expect(cleanStrictLiveActivityDetail('HEAD: abc1234567')).toBeUndefined();
+
+    // Pure-path or hash candidate falls back cleanly to toolName (or undefined without toolName)
+    expect(extractLiveActivityToolSummary({
+      tool: 'Read',
+      input: { file_path: '/home/k/.imcodes/secret.ts' },
+    })).toBe('Read');
+    expect(extractLiveActivityToolSummary({
+      tool: 'Bash',
+      input: { command: '960cdeafdf61f4c67d87b34b6c8fbca533166b62' },
+    })).toBe('Bash');
+    expect(extractLiveActivityToolSummary({
+      detail: '/home/k/.imcodes/only-path.ts',
+    })).toBeUndefined();
+
+    // Oversized (>8192) or malformed JSON must NEVER leak raw JSON slices
+    const hugeJson = `{"payload":"${'x'.repeat(9000)}"}`;
+    expect(extractLiveActivityToolSummary({ tool: 'WebFetch', input: hugeJson })).toBe('WebFetch');
+    expect(extractLiveActivityToolSummary({ input: '{"broken_json_no_closing": 123' })).toBeUndefined();
+    expect(extractLiveActivityToolSummary({ tool: 'Bash', input: `["${'y'.repeat(9000)}"]` })).toBe('Bash');
+
+    // Emoji ('🚀' is 2 UTF-16 code units) spanning exact boundary offsets (119/120, user_prompt quotes, merged separator)
+    const exact119 = `${'a'.repeat(119)}🚀tail`;
+    const cleanBounded = cleanStrictLiveActivityDetail(exact119)!;
+    expect(cleanBounded.length).toBeLessThanOrEqual(120);
+    expect(hasLoneSurrogate(cleanBounded)).toBe(false);
+
+    const emojiPrompt = formatLiveActivityMainDetail(`${'x'.repeat(100)}🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀`, 'user_prompt', undefined, 'en')!;
+    expect(emojiPrompt.length).toBeLessThanOrEqual(120);
+    expect(emojiPrompt.endsWith('"')).toBe(true);
+    expect(hasLoneSurrogate(emojiPrompt)).toBe(false);
+
+    const emojiMerged = formatLiveActivityMainDetail(
+      `${'x'.repeat(70)}🚀🚀🚀🚀🚀🚀🚀`,
+      'reply',
+      `${'T'.repeat(55)}🚀🚀🚀🚀🚀🚀`,
+      'zh-CN',
+    )!;
+    expect(emojiMerged.length).toBeLessThanOrEqual(120);
+    expect(emojiMerged).toContain(' · ');
+    expect(hasLoneSurrogate(emojiMerged)).toBe(false);
+  });
 });

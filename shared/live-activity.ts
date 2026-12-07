@@ -174,7 +174,7 @@ export interface LiveActivityActiveTaskLike {
 
 export function cleanLiveActivityItemLabel(raw: string): string {
   const trimmed = raw.trim();
-  return trimmed.slice(0, MAX_LIVE_ACTIVITY_ITEM_LABEL_LENGTH);
+  return sliceUtf16Safe(trimmed, MAX_LIVE_ACTIVITY_ITEM_LABEL_LENGTH);
 }
 
 function stripLiveActivityNoise(input: string): string {
@@ -204,20 +204,44 @@ function stripLiveActivityNoise(input: string): string {
   return text;
 }
 
+function sliceUtf16Safe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Strict cleaner for newly extracted live-activity details: never resurrects raw
+ * paths, hashes, UUIDs, internal IDs, or boilerplate if noise scrubbing emptied the string.
+ */
+export function cleanStrictLiveActivityDetail(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = stripLiveActivityNoise(raw);
+  if (!cleaned) return undefined;
+  return sliceUtf16Safe(cleaned, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH) || undefined;
+}
+
 export function cleanLiveActivityItemDetail(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const cleaned = stripLiveActivityNoise(raw);
   const compact = (cleaned || raw.replace(/\s+/g, ' ').trim());
   if (!compact) return undefined;
-  return compact.slice(0, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH);
+  return sliceUtf16Safe(compact, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH) || undefined;
 }
 
 const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 function truncateLiveActivityText(text: string, maxLength: number): string {
+  if (maxLength <= 0) return '';
   if (text.length <= maxLength) return text;
-  if (maxLength <= 1) return text.slice(0, Math.max(0, maxLength));
-  return `${text.slice(0, maxLength - 1).trimEnd()}…`;
+  if (maxLength <= 1) return sliceUtf16Safe(text, maxLength);
+  const prefix = sliceUtf16Safe(text, maxLength - 1).trimEnd();
+  return prefix ? `${prefix}…` : sliceUtf16Safe(text, maxLength);
 }
 
 function wrapUserPromptForLiveActivity(
@@ -225,6 +249,7 @@ function wrapUserPromptForLiveActivity(
   locale?: string,
   maxLength = MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH,
 ): string {
+  if (maxLength <= 0) return '';
   if (
     detail.startsWith('正在处理「')
     || detail.startsWith('処理中「')
@@ -242,17 +267,21 @@ function wrapUserPromptForLiveActivity(
     prefix = '正在处理「';
     suffix = '」';
   }
-  const innerBudget = Math.max(1, maxLength - prefix.length - suffix.length);
+  const minBudget = prefix.length + suffix.length + 1;
+  if (maxLength < minBudget) {
+    return sliceUtf16Safe(detail, maxLength);
+  }
+  const innerBudget = maxLength - prefix.length - suffix.length;
   const inner = truncateLiveActivityText(detail, innerBudget);
-  return `${prefix}${inner}${suffix}`.slice(0, maxLength);
+  return sliceUtf16Safe(`${prefix}${inner}${suffix}`, maxLength);
 }
 
 function formatLiveActivityTaskProgress(
   task: LiveActivityActiveTaskLike,
   stage: LiveActivityStage,
 ): string | undefined {
-  const title = cleanLiveActivityItemDetail(task.title?.trim() || task.projectName?.trim() || task.taskId?.trim());
-  const summary = cleanLiveActivityItemDetail(task.liveSummary) ?? cleanLiveActivityItemDetail(task.lastAudit?.summary);
+  const title = cleanStrictLiveActivityDetail(task.title?.trim() || task.projectName?.trim() || task.taskId?.trim());
+  const summary = cleanStrictLiveActivityDetail(task.liveSummary) ?? cleanStrictLiveActivityDetail(task.lastAudit?.summary);
   if (title && summary) return `${title}: ${summary}`;
   if (title) return `${title} (${stage})`;
   return summary;
@@ -268,13 +297,13 @@ export function formatLiveActivityMainDetail(
   mergedTaskProgress?: string,
   locale?: string,
 ): string | undefined {
-  const cleanedMain = cleanLiveActivityItemDetail(rawDetail);
-  const cleanedTask = cleanLiveActivityItemDetail(mergedTaskProgress);
+  const cleanedMain = cleanStrictLiveActivityDetail(rawDetail);
+  const cleanedTask = cleanStrictLiveActivityDetail(mergedTaskProgress);
   if (!cleanedMain && !cleanedTask) return undefined;
   if (!cleanedMain) return cleanedTask;
   if (!cleanedTask) {
     return detailKind === 'user_prompt'
-      ? cleanLiveActivityItemDetail(wrapUserPromptForLiveActivity(cleanedMain, locale, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH))
+      ? cleanStrictLiveActivityDetail(wrapUserPromptForLiveActivity(cleanedMain, locale, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH))
       : cleanedMain;
   }
 
@@ -286,7 +315,7 @@ export function formatLiveActivityMainDetail(
   const separator = ' · ';
   const combined = `${formattedMain}${separator}${cleanedTask}`;
   if (combined.length <= MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH) {
-    return cleanLiveActivityItemDetail(combined);
+    return cleanStrictLiveActivityDetail(combined);
   }
 
   const budget = MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH - separator.length;
@@ -297,7 +326,7 @@ export function formatLiveActivityMainDetail(
     : truncateLiveActivityText(formattedMain, mainBudget);
   const taskBudget = Math.max(20, budget - mainPart.length);
   const taskPart = truncateLiveActivityText(cleanedTask, taskBudget);
-  return cleanLiveActivityItemDetail(`${mainPart}${separator}${taskPart}`);
+  return cleanStrictLiveActivityDetail(`${mainPart}${separator}${taskPart}`);
 }
 
 const TOOL_SUMMARY_INPUT_KEYS = [
@@ -312,35 +341,49 @@ const TOOL_SUMMARY_INPUT_KEYS = [
   'path',
 ] as const;
 
+function looksLikeRawJsonPayload(trimmed: string): boolean {
+  if (trimmed.startsWith('{')) return true;
+  if (!trimmed.startsWith('[')) return false;
+  return trimmed.length > 512 || /^\[\s*(?:$|\{|\[|"|\d|-|true\b|false\b|null\b|\])/.test(trimmed);
+}
+
 function readConciseToolText(raw: unknown, depth = 0): string | undefined {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (!trimmed) return undefined;
-    if (depth === 0 && trimmed.length <= 8192 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        const fromJson = readConciseToolText(parsed, depth + 1);
-        if (fromJson) return fromJson;
-      } catch {
-        // Skip malformed large raw JSON strings instead of leaking JSON fragments.
+    if (looksLikeRawJsonPayload(trimmed)) {
+      if (depth === 0 && trimmed.length <= 8192) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          const fromJson = readConciseToolText(parsed, depth + 1);
+          if (fromJson) return fromJson;
+        } catch {
+          // Skip malformed raw JSON strings instead of leaking JSON fragments.
+        }
       }
       return undefined;
     }
-    return trimmed.slice(0, 512);
+    return sliceUtf16Safe(trimmed, 512);
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   for (const key of TOOL_SUMMARY_INPUT_KEYS) {
     const value = obj[key];
     if (typeof value === 'string' && value.trim()) {
-      return value.trim().slice(0, 512);
+      const candidate = value.trim();
+      if (looksLikeRawJsonPayload(candidate)) {
+        const nested = depth < 2 ? readConciseToolText(candidate, depth + 1) : undefined;
+        if (nested) return nested;
+        continue;
+      }
+      return sliceUtf16Safe(candidate, 512);
     }
   }
   return undefined;
 }
 
 /**
- * Extract a concise, path/hash-scrubbed <=120-char activity summary from a `tool.call` payload.
+ * Extract a concise, path/hash/JSON-scrubbed <=120-char UTF-16-safe summary from a `tool.call` payload.
  */
 export function extractLiveActivityToolSummary(payload: unknown): string | undefined {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
@@ -348,20 +391,21 @@ export function extractLiveActivityToolSummary(payload: unknown): string | undef
   const rawTool = typeof record.tool === 'string'
     ? record.tool.trim()
     : (typeof record.toolName === 'string' ? record.toolName.trim() : '');
-  const toolName = cleanLiveActivityItemDetail(rawTool) ?? '';
+  const toolName = cleanStrictLiveActivityDetail(rawTool) ?? '';
 
   const rawCandidate =
     readConciseToolText(record.toolSummary)
     ?? readConciseToolText(record.description)
     ?? readConciseToolText(record.input)
     ?? readConciseToolText(record.detail);
+  const candidate = rawCandidate ? cleanStrictLiveActivityDetail(rawCandidate) : undefined;
 
-  if (rawCandidate) {
+  if (candidate) {
     const combined = toolName
-      ? (rawCandidate.toLowerCase().startsWith(toolName.toLowerCase()) ? rawCandidate : `${toolName}: ${rawCandidate}`)
-      : rawCandidate;
-    const cleaned = cleanLiveActivityItemDetail(combined)?.replace(/[:：]\s*$/, '').trim();
-    if (cleaned) return cleaned.slice(0, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH);
+      ? (candidate.toLowerCase().startsWith(toolName.toLowerCase()) ? candidate : `${toolName}: ${candidate}`)
+      : candidate;
+    const cleaned = cleanStrictLiveActivityDetail(combined)?.replace(/[:：]\s*$/, '').trim();
+    if (cleaned) return sliceUtf16Safe(cleaned, MAX_LIVE_ACTIVITY_ITEM_DETAIL_LENGTH) || undefined;
   }
 
   return toolName || undefined;
@@ -371,7 +415,7 @@ export function cleanLiveActivityItemId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  return trimmed.slice(0, MAX_LIVE_ACTIVITY_ID_LENGTH);
+  return sliceUtf16Safe(trimmed, MAX_LIVE_ACTIVITY_ID_LENGTH) || undefined;
 }
 
 export function normalizeLiveActivityEpochMs(raw: unknown): number | undefined {
@@ -784,7 +828,23 @@ export function buildLiveActivityProjection(
     const main = lookupMain(q.sessionName, scopedServerId);
     if (main) {
       const label = main.label?.trim() || main.project?.trim() || main.name;
-      fullItems.push(toLiveActivityItem(label, main.agentType, 'waiting', questionEnrichment));
+      const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', main.name));
+      const mainStartedAt = normalizeLiveActivityEpochMs(main.startedAt);
+      const effectiveRawDetail = questionDetail ?? main.detail;
+      const effectiveDetailKind = questionDetail ? undefined : main.detailKind;
+      const mainDetail = formatLiveActivityMainDetail(
+        effectiveRawDetail,
+        effectiveDetailKind,
+        linkedTask?.progress,
+        options?.locale,
+      );
+      fullItems.push(
+        toLiveActivityItem(label, main.agentType, 'waiting', {
+          ...questionEnrichment,
+          ...(mainStartedAt !== undefined ? { startedAt: mainStartedAt } : {}),
+          ...(mainDetail ? { detail: mainDetail } : {}),
+        }),
+      );
       continue;
     }
     const sub = lookupSub(q.sessionName, scopedServerId);

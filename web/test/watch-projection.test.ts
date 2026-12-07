@@ -1283,4 +1283,163 @@ describe('watch projection store', () => {
     expect(store.getLiveActivityMainSessionHint('deck_m1_brain')).toBeUndefined();
     dispose();
   });
+
+  it('prevents automation/stream-only/incognito leaks, false timer starts, and late out-of-order overwrites in watchProjectionStore', () => {
+    const { store, setNow } = makeSnapshotStore(50_000);
+    const server1 = { id: 'srv-1', name: 'Main', baseUrl: 'https://main.test' };
+    const listener = vi.fn();
+    const dispose = store.subscribeLiveActivityHints(listener);
+
+    store.updateFromSessionListWithSubs(
+      server1,
+      [
+        { name: 'deck_idle_main', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'idle' },
+        { name: 'deck_priv_main', project: 'Secret', role: 'brain', agentType: 'codex-sdk', state: 'idle', incognito: true },
+      ],
+      [],
+    );
+    const callsInitial = listener.mock.calls.length;
+
+    // Automation tool.call & streaming must NOT start startedAt or notify Live Activity hints
+    setNow(51_000);
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-tool',
+      sessionId: 'deck_idle_main',
+      ts: 51_000,
+      seq: 1,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Automation cron job', automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-stream',
+      sessionId: 'deck_idle_main',
+      ts: 51_100,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Automation background reply must not start timer', streaming: true, automation: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-final',
+      sessionId: 'deck_idle_main',
+      ts: 51_200,
+      seq: 3,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Automation finished text must not become hint', streaming: false, automation: true },
+    });
+    expect(listener.mock.calls.length).toBe(callsInitial);
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
+
+    // Stream-only turn followed by idle: Watch idle preview still works, but Live Activity hint does NOT leak streaming text post-idle
+    setNow(52_000);
+    store.onSessionIdle('deck_idle_main', 52_000);
+    store.handleTimelineEvent({
+      eventId: 'evt-real-stream-only',
+      sessionId: 'deck_idle_main',
+      ts: 53_000,
+      seq: 4,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming reply active during turn only', streaming: true },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Streaming reply active during turn only',
+      detailKind: 'reply',
+      startedAt: 53_000,
+    });
+    store.onSessionIdle('deck_idle_main', 54_000);
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
+    expect(store.getSnapshot().sessions.find((s) => s.sessionName === 'deck_idle_main')?.previewText).toBe(
+      'Streaming reply active during turn only',
+    );
+
+    // Incognito -> public switch: private assistant text must not leak via preview/hint
+    store.handleTimelineEvent({
+      eventId: 'evt-priv-turn',
+      sessionId: 'deck_priv_main',
+      ts: 55_000,
+      seq: 5,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Private answer that must never leak', incognito: true },
+    });
+    store.updateFromSessionListWithSubs(
+      server1,
+      [
+        { name: 'deck_idle_main', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'running' },
+        { name: 'deck_priv_main', project: 'Secret', role: 'brain', agentType: 'codex-sdk', state: 'running' },
+      ],
+      [],
+    );
+    expect(store.getLiveActivityMainSessionHint('deck_priv_main', 'srv-1')?.detail).toBeUndefined();
+
+    // Out-of-order late events must not override or delete newer active-turn winners
+    store.handleTimelineEvent({
+      eventId: 'evt-o-prompt',
+      sessionId: 'deck_idle_main',
+      ts: 60_000,
+      seq: 6,
+      epoch: 1,
+      type: 'user.message',
+      payload: { text: 'Check sync' },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-o-tool',
+      sessionId: 'deck_idle_main',
+      ts: 63_000,
+      seq: 7,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Running vitest' },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-o-late-stream',
+      sessionId: 'deck_idle_main',
+      ts: 62_000,
+      seq: 8,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Late stale streaming draft must lose to tool', streaming: true },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Bash: Running vitest',
+      detailKind: 'tool',
+      updatedAt: 63_000,
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-o-late-final',
+      sessionId: 'deck_idle_main',
+      ts: 62_500,
+      seq: 9,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Late finalized text older than tool', streaming: false },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Bash: Running vitest',
+      detailKind: 'tool',
+      updatedAt: 63_000,
+    });
+
+    // Repeated same user.message text at a newer timestamp updates updatedAt and notifies listeners
+    const callsBeforeRepeat = listener.mock.calls.length;
+    store.handleTimelineEvent({
+      eventId: 'evt-o-repeat-prompt',
+      sessionId: 'deck_idle_main',
+      ts: 64_000,
+      seq: 10,
+      epoch: 1,
+      type: 'user.message',
+      payload: { text: 'Check sync' },
+    });
+    expect(listener.mock.calls.length).toBe(callsBeforeRepeat + 1);
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Check sync',
+      detailKind: 'user_prompt',
+      updatedAt: 64_000,
+    });
+    dispose();
+  });
 });
