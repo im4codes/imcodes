@@ -551,12 +551,17 @@ export function captureTaskPairCallerAuthority(
   if (!project || !taskId || taskId.startsWith('__')) return;
   const store = getTaskPairStore();
   if (options?.caller?.isParticipantTurn) {
+    const rawUserId = options.caller.userId?.trim() || '';
+    const participantAuthority = typeof options.caller.participantAuthority === 'string' && options.caller.participantAuthority.trim()
+      ? options.caller.participantAuthority.trim()
+      : null;
+    const isAmbiguousNonHumanCaller = (!rawUserId || rawUserId === AMBIGUOUS_PARTICIPANT_ACTOR)
+      && !participantAuthority
+      && readSenderParticipantTurn(callerSessionName)?.hasHumanParticipant === false;
     store.recordPrivateAuthority(project, taskId, {
       kind: 'participant',
-      actorUserId: options.caller.userId?.trim() || AMBIGUOUS_PARTICIPANT_ACTOR,
-      authority: typeof options.caller.participantAuthority === 'string' && options.caller.participantAuthority.trim()
-        ? options.caller.participantAuthority.trim()
-        : null,
+      actorUserId: isAmbiguousNonHumanCaller ? IMCODES_EXTERNAL_CLI_SENDER : (rawUserId || AMBIGUOUS_PARTICIPANT_ACTOR),
+      authority: participantAuthority,
     });
     return;
   }

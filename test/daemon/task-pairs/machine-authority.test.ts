@@ -1242,4 +1242,50 @@ describe('task-pairs machine authority capture, private persistence, and deliver
     expect(capturedSends[0]?.metadata.sharedActor).toBeUndefined();
     expect(capturedSends[1]?.metadata.sharedActor).toBeUndefined();
   });
+
+  it('coerces ambiguous caller.isParticipantTurn without authority to external CLI when live tree proves zero human participants', async () => {
+    const { bindTreeTurnAuthority } = await import('../../../src/daemon/shared-machine-authority-context.js');
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+    clearProcessSharedMachineAuthoritiesForTests();
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'running' }));
+    mocks.sessions.set(EXEC, sessionRecord(EXEC, 'w1', { parentSession: BRAIN, state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    mocks.runtimes.set(EXEC, makeMockTransportRuntime(EXEC, capturedSends));
+    const store = getTaskPairStore();
+    store.savePair(PROJECT, {
+      taskId: 'tsk_nonhuman_ambig_caller',
+      title: 'Non-human ambiguous caller guard',
+      brain: BRAIN,
+      executor: EXEC,
+      auditor: 'none',
+      status: 'working',
+      round: 1,
+      flags: [],
+      flagSides: {},
+      blocking: [],
+      previousAuditors: [],
+      capCounts: {},
+      resourceClaims: [],
+      createdAt: 101,
+      updatedAt: 101,
+    });
+
+    // Mix owner + external CLI on BRAIN so live tree resolves actorUserId='participant' with hasHumanParticipant=false.
+    bindTreeTurnAuthority(BRAIN, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: 'owner-jwt-am' });
+    bindTreeTurnAuthority(EXEC, { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER });
+
+    captureTaskPairCallerAuthority(PROJECT, 'tsk_nonhuman_ambig_caller', BRAIN, {
+      caller: {
+        isParticipantTurn: true,
+        userId: 'participant',
+        participantAuthority: null,
+      },
+    });
+
+    expect(store.getPrivateAuthority(PROJECT, 'tsk_nonhuman_ambig_caller')).toMatchObject({
+      kind: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+    });
+  });
 });
