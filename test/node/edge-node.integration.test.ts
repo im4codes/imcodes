@@ -315,7 +315,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       }
       if (process.platform === 'win32') {
         expect(caps.some((c) => c.startsWith('file.transfer.'))).toBe(false);
-        expect(caps).not.toContain('controlled-node.safe-self-upgrade.v2');
+        expect(caps).toContain('controlled-node.safe-self-upgrade.v2');
       } else {
         expect(caps).toContain('file.transfer.directory.v1');
         expect(caps).toContain('file.transfer.upload_fetch.v1');

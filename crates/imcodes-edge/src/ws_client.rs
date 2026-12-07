@@ -292,7 +292,7 @@ pub fn build_advertised_capabilities_for(
     bridge: &dyn RemoteDesktopBridge,
     posix_edge_supported: bool,
 ) -> Vec<String> {
-    let mut caps = Vec::new();
+    let mut caps = vec!["controlled-node.safe-self-upgrade.v2".to_string()];
     if posix_edge_supported {
         caps.extend([
             "file.transfer.upload_fetch.v1".to_string(),
@@ -302,7 +302,6 @@ pub fn build_advertised_capabilities_for(
             "file.transfer.directory.query.v1".to_string(),
             "file.transfer.machine_direct.v1".to_string(),
             "file.transfer.machine_direct_fetch.v1".to_string(),
-            "controlled-node.safe-self-upgrade.v2".to_string(),
         ]);
     }
     for extra in bridge.capabilities() {
@@ -665,18 +664,29 @@ mod tests {
         assert_eq!(auth["abiProfile"], "edge");
         let caps = auth["capabilities"].as_array().unwrap();
         assert!(caps.len() <= MAX_AUTH_CAPABILITIES);
+        assert!(caps.iter().any(|c| c == "controlled-node.safe-self-upgrade.v2"));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(caps.iter().any(|c| c == "file.transfer.directory.v1"));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            assert!(!caps.iter().any(|c| c.as_str().is_some_and(|s| s.starts_with("file.transfer."))));
-            assert!(!caps.iter().any(|c| c == "controlled-node.safe-self-upgrade.v2"));
-        }
+        assert!(!caps.iter().any(|c| c.as_str().is_some_and(|s| s.starts_with("file.transfer."))));
+
         let non_posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, false);
+        assert_eq!(non_posix_caps, vec!["controlled-node.safe-self-upgrade.v2"]);
         assert!(
-            non_posix_caps.is_empty(),
-            "non-POSIX auth must not advertise unimplemented file or self-upgrade capabilities"
+            !non_posix_caps.iter().any(|c| c.starts_with("file.transfer.")),
+            "non-POSIX auth must not advertise unimplemented file capabilities"
         );
+
+        let posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, true);
+        assert!(posix_caps.contains(&"controlled-node.safe-self-upgrade.v2".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.upload_fetch.v1".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.download_stream.v1".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.path_handle.v1".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.directory.v1".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.directory.query.v1".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.machine_direct.v1".to_string()));
+        assert!(posix_caps.contains(&"file.transfer.machine_direct_fetch.v1".to_string()));
+        assert_eq!(posix_caps.len(), 8);
     }
 
     #[tokio::test]
@@ -867,19 +877,27 @@ mod tests {
 
     #[test]
     fn enforces_max_auth_capabilities_cap_of_32_and_privileged_refresh_command() {
-        struct ManyCapsBridge;
-        impl RemoteDesktopBridge for ManyCapsBridge {
+        struct DupAndManyCapsBridge;
+        impl RemoteDesktopBridge for DupAndManyCapsBridge {
             fn capabilities(&self) -> Vec<String> {
-                (0..40).map(|i| format!("remote.desktop.cap.{i}")).collect()
+                let mut v = vec![
+                    "controlled-node.safe-self-upgrade.v2".to_string(),
+                    "remote.desktop.dup".to_string(),
+                    "remote.desktop.dup".to_string(),
+                ];
+                v.extend((0..40).map(|i| format!("remote.desktop.cap.{i}")));
+                v
             }
         }
         assert!(is_privileged_command("controlled_node.worker_refresh_request"));
-        let caps = build_advertised_capabilities_for(&ManyCapsBridge, true);
-        assert_eq!(caps.len(), MAX_AUTH_CAPABILITIES);
-        assert_eq!(
-            build_advertised_capabilities_for(&ManyCapsBridge, false).len(),
-            MAX_AUTH_CAPABILITIES
-        );
+        for posix in [true, false] {
+            let caps = build_advertised_capabilities_for(&DupAndManyCapsBridge, posix);
+            assert_eq!(caps.len(), MAX_AUTH_CAPABILITIES);
+            let unique: std::collections::HashSet<&str> = caps.iter().map(|s| s.as_str()).collect();
+            assert_eq!(unique.len(), caps.len(), "capabilities must be deduplicated");
+            assert!(caps.iter().any(|c| c == "controlled-node.safe-self-upgrade.v2"));
+            assert_eq!(caps.iter().filter(|c| *c == "remote.desktop.dup").count(), 1);
+        }
     }
 
     #[tokio::test]
