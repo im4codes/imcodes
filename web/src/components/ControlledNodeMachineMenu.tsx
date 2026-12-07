@@ -4,7 +4,7 @@ import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { MachineListItem } from '../api/machines.js';
-import { useMachines } from '../hooks/useMachines.js';
+import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import {
   machineGroupsOf,
@@ -100,10 +100,14 @@ function MachineMenuBody({
   const [position, setPosition] = useState<MenuPosition | null>(null);
   const [container, setContainer] = useState<Element>(() => portalTarget(anchorRef.current));
   const [copiedLinkServerId, setCopiedLinkServerId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
-  const visible = machinesInGroup(machines, group);
+  const groupFiltered = machinesInGroup(machines, group);
+  const trimmedSearch = searchQuery.trim();
+  const visible = filterMachines(groupFiltered, searchQuery);
   const title = label ?? t('controlled_nodes.machines_title');
 
   const updatePosition = useCallback(() => {
@@ -165,6 +169,15 @@ function MachineMenuBody({
     const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR) ?? []);
     if (items.length === 0) return;
     event.preventDefault();
+    if (document.activeElement === searchInputRef.current) {
+      if (event.key === 'ArrowDown') {
+        const firstListItem = menuRef.current?.querySelector<HTMLElement>(`.controlled-node-quick-list ${MENU_ITEM_SELECTOR}`);
+        (firstListItem ?? items[0])?.focus();
+      } else {
+        items[items.length - 1]?.focus();
+      }
+      return;
+    }
     const index = items.indexOf(document.activeElement as HTMLElement);
     const step = event.key === 'ArrowDown' ? 1 : -1;
     const next = index < 0 ? (step > 0 ? 0 : items.length - 1) : (index + step + items.length) % items.length;
@@ -202,13 +215,41 @@ function MachineMenuBody({
           <MachineGroupTabs machines={machines} group={group} onSelect={setGroup} testIdPrefix="controlled-node-quick-group" menu />
         </div>
       )}
+      <div class="controlled-node-quick-search" role="none">
+        <span class="controlled-node-quick-search-icon" aria-hidden="true">⌕</span>
+        <input
+          ref={searchInputRef}
+          type="search"
+          class="controlled-node-quick-search-input"
+          value={searchQuery}
+          placeholder={t('controlled_nodes.search_placeholder')}
+          aria-label={t('controlled_nodes.search_placeholder')}
+          onInput={(event) => setSearchQuery((event.target as HTMLInputElement).value)}
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            class="controlled-node-quick-search-clear"
+            aria-label={t('controlled_nodes.search_clear')}
+            title={t('controlled_nodes.search_clear')}
+            onClick={() => {
+              setSearchQuery('');
+              searchInputRef.current?.focus();
+            }}
+          >×</button>
+        )}
+      </div>
       {notice && <div class="controlled-node-quick-notice" role="status">{notice}</div>}
       {!loaded && !error && <div class="controlled-node-quick-state">{t('common.loading')}</div>}
       {error != null && machines.length === 0 && (
         <div class="controlled-node-quick-state is-error" role="alert">{errorText ?? t('controlled_nodes.refresh_error')}</div>
       )}
       {loaded && visible.length === 0 && error == null && (
-        <div class="controlled-node-quick-state">{emptyText ?? t('controlled_nodes.empty')}</div>
+        <div class="controlled-node-quick-state">
+          {trimmedSearch && groupFiltered.length > 0
+            ? t('controlled_nodes.no_matching_machines')
+            : (emptyText ?? t('controlled_nodes.empty'))}
+        </div>
       )}
       {visible.length > 0 && (
         <ul class="controlled-node-quick-list" role="none">
