@@ -9,7 +9,8 @@ import {
 import { triggerHaptic } from './util/haptics.js';
 
 export const SWIPE_LEFT_EDGE_ZONE_PX = 44;
-export const SWIPE_RIGHT_EXIT_EDGE_ZONE_PX = 44;
+export const SWIPE_RIGHT_EDGE_ZONE_PX = 44;
+export const SWIPE_RIGHT_EXIT_EDGE_ZONE_PX = SWIPE_RIGHT_EDGE_ZONE_PX;
 export const SWIPE_LOCK_DEADZONE_PX = 8;
 export const SWIPE_HORIZONTAL_INTENT_RATIO = 1.2;
 export const SWIPE_EARLY_PREVENT_DRIFT_PX = 4;
@@ -21,6 +22,7 @@ export const SWIPE_VIEWPORT_DISTANCE_RATIO = 0.28;
 export interface SwipeGestureProgress {
   active: boolean;
   direction: 'enter' | 'exit';
+  swipeSign?: 1 | -1;
   progress: number;
   armed: boolean;
   triggered: boolean;
@@ -124,8 +126,16 @@ export function canReserveTaskModeSwipeStart(
   if (!touch) return false;
   const touchTarget = touch.target ?? target ?? null;
 
+  const viewportWidth = resolveSwipeViewportWidth(doc, options.viewportWidth);
+
   if (!options.inTaskMode) {
-    if (!Number.isFinite(touch.clientX) || touch.clientX < 0 || touch.clientX > SWIPE_LEFT_EDGE_ZONE_PX) {
+    const inLeftEdge = Number.isFinite(touch.clientX)
+      && touch.clientX >= 0
+      && touch.clientX <= SWIPE_LEFT_EDGE_ZONE_PX;
+    const inRightEdge = Number.isFinite(touch.clientX)
+      && touch.clientX <= viewportWidth
+      && touch.clientX >= Math.max(0, viewportWidth - SWIPE_RIGHT_EDGE_ZONE_PX);
+    if (!inLeftEdge && !inRightEdge) {
       return false;
     }
     if (
@@ -152,14 +162,17 @@ export function canReserveTaskModeSwipeStart(
   if (!overlayEl) return false;
   if (hasHorizontallyScrollableAncestor(touchTarget, overlayEl)) return false;
 
-  const viewportWidth = resolveSwipeViewportWidth(doc, options.viewportWidth);
+  const inLeftExitEdge = Number.isFinite(touch.clientX)
+    && touch.clientX >= 0
+    && touch.clientX <= SWIPE_LEFT_EDGE_ZONE_PX;
   const inRightExitEdge = Number.isFinite(touch.clientX)
+    && touch.clientX <= viewportWidth
     && touch.clientX >= Math.max(0, viewportWidth - SWIPE_RIGHT_EXIT_EDGE_ZONE_PX);
   const onSwipeableCard = Boolean(
     resolveTouchElement(touchTarget)?.closest('[data-task-card-swipeable="true"]')
     ?? resolveTouchElement(target)?.closest('[data-task-card-swipeable="true"]'),
   );
-  if (onSwipeableCard && !inRightExitEdge) return false;
+  if (onSwipeableCard && !inLeftExitEdge && !inRightExitEdge) return false;
   return true;
 }
 
@@ -171,9 +184,10 @@ export interface UseTaskModeSwipeGestureOptions {
 }
 
 /**
- * Listen for single-finger Task Mode edge-swipe gestures on `document`:
- * - When outside Task Mode: rightward drag starting inside the left edge zone (<= 28px).
- * - When inside Task Mode: leftward drag inside `.global-task-mode-overlay` (yielding to horizontal scrollers).
+ * Listen for single-finger Task Mode circular swipe gestures on `document`:
+ * - When outside Task Mode: inward drag starting inside either horizontal edge zone (<= 44px from left or right edge).
+ * - When inside Task Mode: horizontal drag in either direction (left or right) inside `.global-task-mode-overlay`
+ *   (yielding to horizontal scrollers and non-edge swipeable card swipes).
  * Vertical scrolling is never prevented (`preventDefault` is called only after horizontal intent locks).
  */
 export function useTaskModeSwipeGesture({
@@ -196,6 +210,7 @@ export function useTaskModeSwipeGesture({
   const gestureRef = useRef<{
     identifier: number | undefined;
     direction: 'enter' | 'exit';
+    swipeSign: 1 | -1 | null;
     startX: number;
     startY: number;
     triggerDistance: number;
@@ -259,9 +274,11 @@ export function useTaskModeSwipeGesture({
       gesture.armed = false;
       hasActiveProgressRef.current = false;
       triggerHaptic('success', 18);
+      const swipeSign: 1 | -1 = gesture.swipeSign ?? (gesture.direction === 'enter' ? 1 : -1);
       onSwipeProgressRef.current?.({
         active: false,
         direction: gesture.direction,
+        swipeSign,
         progress: 1,
         armed: true,
         triggered: true,
@@ -323,14 +340,22 @@ export function useTaskModeSwipeGesture({
       const touch = e.touches[0];
       if (!touch) return;
       const inTaskMode = showTaskModeRef.current;
+      const viewportWidth = resolveSwipeViewportWidth(document);
+      let initialSwipeSign: 1 | -1 | null = null;
+      if (!inTaskMode) {
+        const inLeftEdge = touch.clientX <= SWIPE_LEFT_EDGE_ZONE_PX;
+        const inRightEdge = touch.clientX >= Math.max(0, viewportWidth - SWIPE_RIGHT_EDGE_ZONE_PX);
+        initialSwipeSign = inLeftEdge && (!inRightEdge || touch.clientX <= viewportWidth / 2) ? 1 : -1;
+      }
 
       trackTargetReleases(e);
       gestureRef.current = {
         identifier: touch.identifier,
         direction: inTaskMode ? 'exit' : 'enter',
+        swipeSign: initialSwipeSign,
         startX: touch.clientX,
         startY: touch.clientY,
-        triggerDistance: computeSwipeTriggerDistance(),
+        triggerDistance: computeSwipeTriggerDistance(viewportWidth),
         locked: false,
         canceled: false,
         armed: false,
@@ -351,29 +376,37 @@ export function useTaskModeSwipeGesture({
 
       const dx = touch.clientX - gesture.startX;
       const dy = touch.clientY - gesture.startY;
+      const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
-      const signedDx = gesture.direction === 'enter' ? dx : -dx;
 
       if (!gesture.locked) {
-        if (absDy >= SWIPE_LOCK_DEADZONE_PX && absDy * SWIPE_HORIZONTAL_INTENT_RATIO >= Math.abs(dx)) {
+        if (absDy >= SWIPE_LOCK_DEADZONE_PX && absDy * SWIPE_HORIZONTAL_INTENT_RATIO >= absDx) {
           gesture.canceled = true;
           clearProgress();
           return;
         }
-        if (signedDx < -SWIPE_LOCK_DEADZONE_PX) {
-          gesture.canceled = true;
-          clearProgress();
-          return;
-        }
-        if (
-          gesture.direction === 'enter'
-          && signedDx >= SWIPE_EARLY_PREVENT_DRIFT_PX
-          && signedDx > absDy
-          && e.cancelable
-        ) {
-          e.preventDefault();
-        }
-        if (signedDx > SWIPE_LOCK_DEADZONE_PX && signedDx > absDy * SWIPE_HORIZONTAL_INTENT_RATIO) {
+        if (gesture.swipeSign !== null) {
+          const signedDx = dx * gesture.swipeSign;
+          if (signedDx < -SWIPE_LOCK_DEADZONE_PX) {
+            gesture.canceled = true;
+            clearProgress();
+            return;
+          }
+          if (
+            gesture.direction === 'enter'
+            && signedDx >= SWIPE_EARLY_PREVENT_DRIFT_PX
+            && signedDx > absDy
+            && e.cancelable
+          ) {
+            e.preventDefault();
+          }
+          if (signedDx > SWIPE_LOCK_DEADZONE_PX && signedDx > absDy * SWIPE_HORIZONTAL_INTENT_RATIO) {
+            gesture.locked = true;
+          } else {
+            return;
+          }
+        } else if (absDx > SWIPE_LOCK_DEADZONE_PX && absDx > absDy * SWIPE_HORIZONTAL_INTENT_RATIO) {
+          gesture.swipeSign = dx >= 0 ? 1 : -1;
           gesture.locked = true;
         } else {
           return;
@@ -384,6 +417,8 @@ export function useTaskModeSwipeGesture({
         e.preventDefault();
       }
 
+      const swipeSign: 1 | -1 = gesture.swipeSign ?? (gesture.direction === 'enter' ? 1 : -1);
+      const signedDx = dx * swipeSign;
       const effectiveRange = Math.max(1, gesture.triggerDistance - SWIPE_LOCK_DEADZONE_PX);
       const rawProgress = Math.min(1, Math.max(0, (signedDx - SWIPE_LOCK_DEADZONE_PX) / effectiveRange));
 
@@ -398,6 +433,7 @@ export function useTaskModeSwipeGesture({
       emitProgress({
         active: true,
         direction: gesture.direction,
+        swipeSign,
         progress: gesture.armed ? 1 : rawProgress,
         armed: gesture.armed,
         triggered: false,

@@ -2716,29 +2716,42 @@ describe('styles.css regression contracts', () => {
     expect(pinchingMainRule).toMatch(/transition:\s*none/);
     expect(pinchingMainRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.56\)\)/);
 
+    const pinchingMainElRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s*>\s*\.main\s*/) ?? '';
+    expect(pinchingMainElRule).not.toMatch(/border-radius:/);
+
     const pinchingBackdropRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode::after\s*/) ?? '';
     expect(pinchingBackdropRule).toMatch(/pointer-events:\s*none/);
     expect(pinchingBackdropRule).toMatch(/radial-gradient\(/);
+    expect(pinchingBackdropRule).toMatch(/will-change:\s*opacity/);
 
     const returningMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinch-returning-task-mode\s*>\s*\.main\s*/) ?? '';
     expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return\s+360ms/);
 
     const pinchingOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay\s*/) ?? '';
     expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.56\)\)/);
+    expect(pinchingOverlayRule).not.toMatch(/border-radius:/);
 
     const swipingMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-enter\s*>\s*\.main,\s*\.layout\.is-swiping-task-mode-enter\s*>\s*\.sidebar,\s*\.layout\.is-swiping-task-mode-enter\s*>\s*\.server-icon-bar\s*/) ?? '';
     expect(swipingMainRule).toMatch(/transition:\s*none/);
     expect(swipingMainRule).toMatch(/--swipe-task-progress/);
+    expect(swipingMainRule).toMatch(/--swipe-task-sign/);
+
+    const swipingEnterMainElRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-enter\s*>\s*\.main\s*/) ?? '';
+    expect(swipingEnterMainElRule).toBe('');
+    const swipingExitMainElRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s*>\s*\.main\s*/) ?? '';
+    expect(swipingExitMainElRule).toBe('');
 
     const swipingExitOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay\s*/) ?? '';
     expect(swipingExitOverlayRule).toMatch(/animation:\s*none/);
-    expect(swipingExitOverlayRule).toMatch(/translate3d\(calc\(var\(--swipe-task-progress,\s*0\)\s*\*\s*-100%\)/);
+    expect(swipingExitOverlayRule).toMatch(/translate3d\(calc\(var\(--swipe-task-progress,\s*0\)\s*\*\s*var\(--swipe-task-sign,\s*-1\)\s*\*\s*100%\)/);
+    expect(swipingExitOverlayRule).not.toMatch(/border-radius:/);
 
     const swipeExitingOverlayRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-swipe-exiting\s*/) ?? '';
     expect(swipeExitingOverlayRule).toMatch(/animation:\s*none/);
     expect(swipeExitingOverlayRule).toMatch(/pointer-events:\s*none/);
-    expect(swipeExitingOverlayRule).toMatch(/translate3d\(-100%,\s*0,\s*0\)/);
+    expect(swipeExitingOverlayRule).toMatch(/translate3d\(calc\(var\(--task-mode-swipe-exit-sign,\s*-1\)\s*\*\s*100%\),\s*0,\s*0\)/);
     expect(swipeExitingOverlayRule).toMatch(/opacity:\s*0/);
+    expect(swipeExitingOverlayRule).not.toMatch(/border-radius:/);
 
     const swipeSettledRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-transition-settled\s*/) ?? '';
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
@@ -2747,18 +2760,25 @@ describe('styles.css regression contracts', () => {
     expect(swipeScrimRule).toMatch(/pointer-events:\s*none/);
     expect(swipeScrimRule).toMatch(/z-index:\s*9988/);
     expect(swipeScrimRule).toMatch(/--swipe-task-progress/);
+    expect(swipeScrimRule).not.toMatch(/backdrop-filter:/);
 
     const swipeExitScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\.is-exit\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(swipeExitScrimRule).toMatch(/z-index:\s*9988/);
     expect(swipeExitScrimRule).toMatch(/opacity:\s*calc\(\(1\s*-\s*var\(--swipe-task-progress,\s*0\)\)/);
+    expect(swipeExitScrimRule).not.toMatch(/backdrop-filter:/);
 
     const swipePreviewRule = extractDirectStyleRule(topLevelCss, /\.task-mode-swipe-preview\s*/) ?? '';
     expect(swipePreviewRule).toMatch(/pointer-events:\s*none/);
     expect(swipePreviewRule).toMatch(/--swipe-task-progress/);
+    expect(swipePreviewRule).toMatch(/--swipe-task-sign/);
+
+    const swipePreviewRightRule = extractDirectStyleRule(topLevelCss, /\.task-mode-swipe-preview\.is-from-right\s*/) ?? '';
+    expect(swipePreviewRightRule).toMatch(/border-left:/);
 
     const indicatorRule = cssWithoutComments.match(/^\.pinch-task-mode-indicator\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(indicatorRule).toMatch(/pointer-events:\s*none/);
     expect(indicatorRule).toMatch(/z-index:\s*10020/);
+    expect(indicatorRule).not.toMatch(/backdrop-filter:/);
 
     const armedIndicatorRule = extractDirectStyleRule(topLevelCss, /\.pinch-task-mode-indicator\.is-armed\s*/) ?? '';
     expect(armedIndicatorRule).toMatch(/border-color:/);

@@ -29806,7 +29806,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 @keyframes global-task-mode-swipe-in {
   from {
     opacity: 0.72;
-    transform: translate3d(-100%, 0, 0);
+    transform: translate3d(calc(var(--task-mode-swipe-enter-sign, 1) * -100%), 0, 0);
   }
   to {
     opacity: 1;
@@ -29818,12 +29818,10 @@ html.native-ios-mac .global-task-mode-entry-btn {
   from {
     opacity: 0.42;
     transform: scale(0.44);
-    border-radius: 28px;
   }
   to {
     opacity: 1;
     transform: scale(1);
-    border-radius: 0;
   }
 }
 
@@ -29831,12 +29829,10 @@ html.native-ios-mac .global-task-mode-entry-btn {
   from {
     opacity: 0.96;
     transform: translate3d(0, 0, 0) scale(0.995);
-    border-radius: 0;
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
-    border-radius: 0;
   }
 }
 
@@ -29855,7 +29851,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 .layout > .sidebar,
 .layout > .server-icon-bar {
   transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
-  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease, border-radius 280ms ease;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease;
 }
 
 .layout.is-pinching-task-mode > .main,
@@ -29867,10 +29863,6 @@ html.native-ios-mac .global-task-mode-entry-btn {
   will-change: transform, opacity;
 }
 
-.layout.is-pinching-task-mode > .main {
-  border-radius: calc(var(--pinch-task-progress, 0) * 28px);
-}
-
 .layout.is-pinching-task-mode::after {
   content: '';
   position: fixed;
@@ -29878,46 +29870,41 @@ html.native-ios-mac .global-task-mode-entry-btn {
   z-index: 10010;
   pointer-events: none;
   background: radial-gradient(
-    circle at var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%),
+    circle at 50% 50%,
     rgba(2, 6, 23, 0.08) 0%,
     rgba(2, 6, 23, 0.68) 65%,
     rgba(2, 6, 23, 0.9) 100%
   );
   opacity: calc(var(--pinch-task-progress, 0) * 0.92);
+  will-change: opacity;
 }
 
 .layout.is-pinch-returning-task-mode > .main {
   animation: pinch-task-mode-return 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  will-change: transform, opacity;
 }
 
 .layout.is-swiping-task-mode-enter > .main,
 .layout.is-swiping-task-mode-enter > .sidebar,
 .layout.is-swiping-task-mode-enter > .server-icon-bar {
   transition: none;
-  transform: translate3d(calc(var(--swipe-task-progress, 0) * 28px), 0, 0) scale(calc(1 - var(--swipe-task-progress, 0) * 0.05));
+  transform: translate3d(calc(var(--swipe-task-progress, 0) * var(--swipe-task-sign, 1) * 28px), 0, 0) scale(calc(1 - var(--swipe-task-progress, 0) * 0.05));
   opacity: calc(1 - var(--swipe-task-progress, 0) * 0.35);
   will-change: transform, opacity;
-}
-
-.layout.is-swiping-task-mode-enter > .main {
-  border-radius: calc(var(--swipe-task-progress, 0) * 16px);
 }
 
 .layout.is-swiping-task-mode-exit > .main,
 .layout.is-swiping-task-mode-exit > .sidebar,
 .layout.is-swiping-task-mode-exit > .server-icon-bar {
   transition: none;
-  transform: translate3d(calc((1 - var(--swipe-task-progress, 0)) * 28px), 0, 0) scale(calc(0.95 + var(--swipe-task-progress, 0) * 0.05));
+  transform: translate3d(calc((1 - var(--swipe-task-progress, 0)) * var(--swipe-task-sign, -1) * -28px), 0, 0) scale(calc(0.95 + var(--swipe-task-progress, 0) * 0.05));
   opacity: calc(0.72 + var(--swipe-task-progress, 0) * 0.28);
   will-change: transform, opacity;
 }
 
-.layout.is-swiping-task-mode-exit > .main {
-  border-radius: calc((1 - var(--swipe-task-progress, 0)) * 16px);
-}
-
 .layout.is-swipe-returning-task-mode > .main {
   animation: swipe-task-mode-return 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  will-change: transform, opacity;
 }
 
 .global-task-mode-overlay {
@@ -29937,8 +29924,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
   color: #e2e8f0;
   overflow: hidden;
   transform-origin: var(--task-mode-pinch-origin-x, 50%) var(--task-mode-pinch-origin-y, 50%);
-  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease, border-radius 280ms ease;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease;
   animation: global-task-mode-pinch-in 380ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  will-change: transform, opacity;
 }
 
 .global-task-mode-overlay.is-swipe-enter {
@@ -29954,25 +29942,23 @@ html.native-ios-mac .global-task-mode-entry-btn {
   transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
   transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.56));
   opacity: calc(1 - var(--pinch-task-progress, 0) * 0.58);
-  border-radius: calc(var(--pinch-task-progress, 0) * 28px);
   will-change: transform, opacity;
 }
 
 .layout.is-swiping-task-mode-exit .global-task-mode-overlay {
   animation: none;
   transition: none;
-  transform: translate3d(calc(var(--swipe-task-progress, 0) * -100%), 0, 0);
+  transform: translate3d(calc(var(--swipe-task-progress, 0) * var(--swipe-task-sign, -1) * 100%), 0, 0);
   opacity: calc(1 - var(--swipe-task-progress, 0) * 0.28);
-  border-radius: calc(var(--swipe-task-progress, 0) * 18px);
   will-change: transform, opacity;
 }
 
 .global-task-mode-overlay.is-swipe-exiting {
   animation: none;
   pointer-events: none;
-  transform: translate3d(-100%, 0, 0);
+  transform: translate3d(calc(var(--task-mode-swipe-exit-sign, -1) * 100%), 0, 0);
   opacity: 0;
-  border-radius: 18px;
+  will-change: transform, opacity;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
 }
 
@@ -29983,8 +29969,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
   pointer-events: none;
   background: rgba(2, 6, 23, 0.72);
   opacity: calc(0.18 + var(--swipe-task-progress, 0) * 0.82);
-  backdrop-filter: blur(calc(var(--swipe-task-progress, 0) * 8px));
-  -webkit-backdrop-filter: blur(calc(var(--swipe-task-progress, 0) * 8px));
+  will-change: opacity;
   transition: background 180ms ease;
 }
 
@@ -29996,8 +29981,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
   z-index: 9988;
   background: rgba(2, 6, 23, 0.72);
   opacity: calc((1 - var(--swipe-task-progress, 0)) * 0.84);
-  backdrop-filter: blur(calc((1 - var(--swipe-task-progress, 0)) * 8px));
-  -webkit-backdrop-filter: blur(calc((1 - var(--swipe-task-progress, 0)) * 8px));
+  will-change: opacity;
 }
 
 .task-mode-swipe-preview {
@@ -30008,13 +29992,24 @@ html.native-ios-mac .global-task-mode-entry-btn {
   background: linear-gradient(90deg, rgba(8, 13, 22, 0.96) 0%, rgba(15, 23, 42, 0.9) 76%, rgba(15, 23, 42, 0.2) 100%);
   border-right: 1px solid rgba(56, 189, 248, 0.34);
   box-shadow: 18px 0 44px rgba(2, 6, 23, 0.58);
-  transform: translate3d(calc(-100% + var(--swipe-task-progress, 0) * 100%), 0, 0);
+  transform: translate3d(calc((var(--swipe-task-progress, 0) - 1) * var(--swipe-task-sign, 1) * 100%), 0, 0);
   opacity: calc(0.35 + var(--swipe-task-progress, 0) * 0.65);
   will-change: transform, opacity;
 }
 
+.task-mode-swipe-preview.is-from-right {
+  background: linear-gradient(270deg, rgba(8, 13, 22, 0.96) 0%, rgba(15, 23, 42, 0.9) 76%, rgba(15, 23, 42, 0.2) 100%);
+  border-right: none;
+  border-left: 1px solid rgba(56, 189, 248, 0.34);
+  box-shadow: -18px 0 44px rgba(2, 6, 23, 0.58);
+}
+
 .task-mode-swipe-preview.is-armed {
   border-right-color: rgba(52, 211, 153, 0.72);
+}
+
+.task-mode-swipe-preview.is-from-right.is-armed {
+  border-left-color: rgba(52, 211, 153, 0.72);
 }
 
 .pinch-task-mode-indicator {
@@ -30030,11 +30025,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
   max-width: calc(100vw - 32px);
   padding: 8px 14px 8px 10px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.88);
+  background: rgba(15, 23, 42, 0.94);
   border: 1px solid rgba(148, 163, 184, 0.3);
   box-shadow: 0 14px 32px rgba(2, 6, 23, 0.55);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   color: #e2e8f0;
   font-size: 13px;
   font-weight: 600;
@@ -30043,7 +30036,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 }
 
 .pinch-task-mode-indicator.is-armed {
-  background: rgba(6, 36, 34, 0.92);
+  background: rgba(6, 36, 34, 0.95);
   border-color: rgba(52, 211, 153, 0.72);
   box-shadow: 0 14px 36px rgba(16, 185, 129, 0.26);
   transform: translateX(-50%) scale(1.03);

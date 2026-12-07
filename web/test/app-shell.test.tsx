@@ -21514,6 +21514,28 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await dispatchSingleSwipe(chatView, [{ x: 240, y: 200 }, { x: 80, y: 202 }], true);
       await waitFor(() => expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true'));
       expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+
+      // Right-edge leftward swipe (x = 375 >= 390 - 44) enters Task Mode with right-edge preview, and rightward swipe exits circularly
+      await dispatchSingleSwipe(chatView, [{ x: 375, y: 200 }, { x: 310, y: 202 }], false);
+      expect(layoutEl.classList.contains('is-swiping-task-mode-enter')).toBe(true);
+      expect(layoutEl.style.getPropertyValue('--swipe-task-sign')).toBe('-1');
+      expect(screen.getByTestId('task-mode-swipe-preview').classList.contains('is-from-right')).toBe(true);
+      await act(async () => {
+        const moveIn = new Event('touchmove', { bubbles: true, cancelable: true });
+        Object.defineProperty(moveIn, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 200, clientY: 202, target: chatView }] });
+        chatView.dispatchEvent(moveIn);
+        const end = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(end, 'touches', { configurable: true, value: [] });
+        chatView.dispatchEvent(end);
+      });
+      const rightOverlay = await screen.findByTestId('global-task-mode-overlay');
+      expect(rightOverlay.classList.contains('is-swipe-enter')).toBe(true);
+      expect(layoutEl.style.getPropertyValue('--task-mode-swipe-enter-sign')).toBe('-1');
+
+      await dispatchSingleSwipe(rightOverlay, [{ x: 60, y: 200 }, { x: 240, y: 202 }], true);
+      expect(rightOverlay.classList.contains('is-swipe-exiting')).toBe(true);
+      expect(layoutEl.style.getPropertyValue('--task-mode-swipe-exit-sign')).toBe('1');
+      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
     } finally {
       view.unmount();
       globalTaskModeStore.clearSessionState();

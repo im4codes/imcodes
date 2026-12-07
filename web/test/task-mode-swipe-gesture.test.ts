@@ -22,6 +22,7 @@ import {
   SWIPE_LOCK_DEADZONE_PX,
   SWIPE_MAX_TRIGGER_DISTANCE_PX,
   SWIPE_MIN_TRIGGER_DISTANCE_PX,
+  SWIPE_RIGHT_EDGE_ZONE_PX,
   type SwipeGestureProgress,
   useTaskModeSwipeGesture,
 } from '../src/task-mode-swipe-gesture.js';
@@ -164,6 +165,7 @@ describe('task-mode-swipe-gesture', () => {
     expect(onProgress).toHaveBeenLastCalledWith({
       active: true,
       direction: 'enter',
+      swipeSign: 1,
       progress: 1,
       armed: true,
       triggered: false,
@@ -177,6 +179,55 @@ describe('task-mode-swipe-gesture', () => {
     expect(onProgress).toHaveBeenLastCalledWith({
       active: false,
       direction: 'enter',
+      swipeSign: 1,
+      progress: 1,
+      armed: true,
+      triggered: true,
+    });
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it('enters Task Mode on right-edge leftward swipe with swipeSign=-1 and rejects outward right-edge drag', () => {
+    const onToggle = vi.fn();
+    const onProgress = vi.fn();
+    const view = render(h(SwipeHarness, { enabled: true, showTaskMode: false, onToggle, onSwipeProgress: onProgress }));
+    const workspace = view.getByTestId('workspace-surface');
+
+    // Start inside right edge zone (390 - 44 = 346; x = 370) and drag RIGHT (outward) -> canceled
+    act(() => {
+      dispatchTouch(workspace, 'touchstart', [{ identifier: 10, clientX: 370, clientY: 220, target: workspace }]);
+      dispatchTouch(workspace, 'touchmove', [{ identifier: 10, clientX: 385, clientY: 220, target: workspace }]);
+      dispatchTouch(workspace, 'touchend', []);
+    });
+    expect(onToggle).not.toHaveBeenCalled();
+    expect(onProgress).not.toHaveBeenCalled();
+
+    // Start inside right edge zone (x = 370) and drag LEFT -> enters with swipeSign=-1
+    act(() => {
+      dispatchTouch(workspace, 'touchstart', [{ identifier: 11, clientX: 370, clientY: 220, target: workspace }]);
+      const earlyDrift = dispatchTouch(workspace, 'touchmove', [
+        { identifier: 11, clientX: 370 - SWIPE_EARLY_PREVENT_DRIFT_PX - 1, clientY: 221, target: workspace },
+      ]);
+      expect(earlyDrift.defaultPrevented).toBe(true);
+      dispatchTouch(workspace, 'touchmove', [{ identifier: 11, clientX: 240, clientY: 222, target: workspace }]);
+    });
+
+    expect(onProgress).toHaveBeenLastCalledWith({
+      active: true,
+      direction: 'enter',
+      swipeSign: -1,
+      progress: 1,
+      armed: true,
+      triggered: false,
+    });
+
+    act(() => {
+      dispatchTouch(workspace, 'touchend', []);
+    });
+    expect(onProgress).toHaveBeenLastCalledWith({
+      active: false,
+      direction: 'enter',
+      swipeSign: -1,
       progress: 1,
       armed: true,
       triggered: true,
@@ -229,7 +280,7 @@ describe('task-mode-swipe-gesture', () => {
     expect(onToggle).not.toHaveBeenCalled();
     expect(onProgress).not.toHaveBeenCalled();
 
-    // Drag leftward inside non-scrollable Task Mode surface exits
+    // Drag leftward inside non-scrollable Task Mode surface exits with swipeSign=-1
     act(() => {
       dispatchTouch(body, 'touchstart', [{ identifier: 2, clientX: 280, clientY: 200, target: body }]);
       dispatchTouch(body, 'touchmove', [{ identifier: 2, clientX: 140, clientY: 202, target: body }]);
@@ -238,11 +289,48 @@ describe('task-mode-swipe-gesture', () => {
     expect(onProgress).toHaveBeenLastCalledWith({
       active: false,
       direction: 'exit',
+      swipeSign: -1,
       progress: 1,
       armed: true,
       triggered: true,
     });
     expect(onToggle).toHaveBeenCalledTimes(1);
+
+    // Drag rightward inside non-scrollable Task Mode surface ALSO exits circularly with swipeSign=1
+    act(() => {
+      dispatchTouch(body, 'touchstart', [{ identifier: 3, clientX: 80, clientY: 200, target: body }]);
+      dispatchTouch(body, 'touchmove', [{ identifier: 3, clientX: 230, clientY: 202, target: body }]);
+      dispatchTouch(body, 'touchend', []);
+    });
+    expect(onProgress).toHaveBeenLastCalledWith({
+      active: false,
+      direction: 'exit',
+      swipeSign: 1,
+      progress: 1,
+      armed: true,
+      triggered: true,
+    });
+    expect(onToggle).toHaveBeenCalledTimes(2);
+
+    // Pullback after locking rightward exit disarms cleanly instead of flipping polarity on touchcancel
+    act(() => {
+      dispatchTouch(body, 'touchstart', [{ identifier: 4, clientX: 100, clientY: 200, target: body }]);
+      dispatchTouch(body, 'touchmove', [{ identifier: 4, clientX: 230, clientY: 200, target: body }]);
+      dispatchTouch(body, 'touchmove', [{ identifier: 4, clientX: 90, clientY: 200, target: body }]);
+    });
+    expect(onProgress).toHaveBeenLastCalledWith({
+      active: true,
+      direction: 'exit',
+      swipeSign: 1,
+      progress: 0,
+      armed: false,
+      triggered: false,
+    });
+    act(() => {
+      dispatchTouch(body, 'touchcancel', []);
+    });
+    expect(onProgress).toHaveBeenLastCalledWith(null);
+    expect(onToggle).toHaveBeenCalledTimes(2);
   });
 
   it('handles hysteresis disarm without toggling on early lift, and blocks excluded/modal/multi-touch/disabled states', () => {
@@ -353,9 +441,39 @@ describe('task-mode-swipe-gesture', () => {
       canReserveTaskModeSwipeStart(
         workspace,
         [{ identifier: 1, clientX: SWIPE_LEFT_EDGE_ZONE_PX + 1, clientY: 200, target: workspace }],
-        { enabled: true, inTaskMode: false, document },
+        { enabled: true, inTaskMode: false, document, viewportWidth: 390 },
       ),
     ).toBe(false);
+
+    // Right edge (within SWIPE_RIGHT_EDGE_ZONE_PX = 44px) also reserves Task Mode enter, across narrow & wide viewports
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 390 - SWIPE_RIGHT_EDGE_ZONE_PX, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document, viewportWidth: 390 },
+      ),
+    ).toBe(true);
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 390 - SWIPE_RIGHT_EDGE_ZONE_PX - 1, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document, viewportWidth: 390 },
+      ),
+    ).toBe(false);
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 320 - SWIPE_RIGHT_EDGE_ZONE_PX, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document, viewportWidth: 320 },
+      ),
+    ).toBe(true);
+    expect(
+      canReserveTaskModeSwipeStart(
+        workspace,
+        [{ identifier: 1, clientX: 1024 - SWIPE_RIGHT_EDGE_ZONE_PX, clientY: 200, target: workspace }],
+        { enabled: true, inTaskMode: false, document, viewportWidth: 1024 },
+      ),
+    ).toBe(true);
 
     expect(
       canReserveTaskModeSwipeStart(
@@ -375,7 +493,7 @@ describe('task-mode-swipe-gesture', () => {
     ).toBe(false);
     document.documentElement.classList.remove('mobile-nav-gesture-active');
 
-    // Inside Task Mode: middle of swipeable card yields to card cancel; right-edge zone (<= 44px from right edge) reserves Task Mode exit
+    // Inside Task Mode: middle of swipeable card yields to card cancel; either left or right edge zone (<= 44px) reserves Task Mode exit
     view.rerender(h(SwipeHarness, { enabled: true, showTaskMode: true, onToggle: vi.fn() }));
     const swipeableCard = view.getByTestId('task-mode-swipeable-card');
     expect(
@@ -385,6 +503,13 @@ describe('task-mode-swipe-gesture', () => {
         { enabled: true, inTaskMode: true, document, viewportWidth: 390 },
       ),
     ).toBe(false);
+    expect(
+      canReserveTaskModeSwipeStart(
+        swipeableCard,
+        [{ identifier: 1, clientX: 20, clientY: 200, target: swipeableCard }],
+        { enabled: true, inTaskMode: true, document, viewportWidth: 390 },
+      ),
+    ).toBe(true);
     expect(
       canReserveTaskModeSwipeStart(
         swipeableCard,
