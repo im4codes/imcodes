@@ -1426,7 +1426,15 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             return false;
         }
 
-        if validate_daemon_command(payload).is_err() {
+        if let Err(reason) = validate_daemon_command(payload) {
+            let safe_type: String = msg_type
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            eprintln!(
+                "imcodes-edge: rejected malformed remote_desktop command type={safe_type} reason={reason}"
+            );
             if let Some(term) = protocol_error_terminal(payload) {
                 send_to_origin_if_active(&self.inner, origin_epoch, auth_rx, out_tx, term);
             }
@@ -2841,6 +2849,85 @@ mod tests {
             &auth_rx,
         ));
         assert!(out_rx.try_recv().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_with_real_server_string_stun_and_turn_ice_servers_launches_worker() {
+        let dir = std::env::temp_dir().join(format!("imcodes_rd_ice_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let capabilities = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::clone(&capabilities),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Invalid ICE server entry fails validation without launching the worker.
+        let mut bad_prepare = make_prepare("sid_ice_bad");
+        bad_prepare["iceServers"] = json!(["http:invalid.example:3478"]);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &bad_prepare,
+            &out_tx,
+            &auth_rx
+        ));
+        let bad_term = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("expected protocol_error terminal within timeout")
+            .unwrap();
+        assert_eq!(bad_term["reason"], "protocol_error");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 0);
+
+        let mut prepare = make_prepare("sid_ice_live");
+        prepare["iceServers"] = json!([
+            "stun:stun.cloudflare.com:3478",
+            {
+                "urls": ["turn:turn.example.com:3478?transport=udp"],
+                "username": "turn_user",
+                "credential": "turn_cred",
+            }
+        ]);
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &prepare, &out_tx, &auth_rx));
+
+        let deadline_wait = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if seen_order
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "remote_desktop.prepare:sid_ice_live")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(deadline_wait.is_ok(), "worker should receive real-server PREPARE");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        let worker_msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .expect("expected mode_state from worker")
+            .unwrap();
+        assert_eq!(worker_msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(worker_msg["sessionId"], "sid_ice_live");
 
         let _ = fs::remove_dir_all(&dir);
     }

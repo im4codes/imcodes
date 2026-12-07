@@ -111,6 +111,10 @@ pub const REMOTE_DESKTOP_LIMIT_ICE_MID_BYTES: usize = 256;
 pub const REMOTE_DESKTOP_LIMIT_ERROR_DETAIL_BYTES: usize = 512;
 pub const REMOTE_DESKTOP_LIMIT_DISPLAY_ID_BYTES: usize = 256;
 pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_ENTRIES: usize = 8;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES: usize = 2048;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_URLS_PER_ENTRY: usize = 8;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_USERNAME_BYTES: usize = 256;
+pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES: usize = 512;
 pub const REMOTE_DESKTOP_LIMIT_MAX_RECONNECT_ATTEMPTS: u64 = 4;
 pub const REMOTE_DESKTOP_LIMIT_MAX_PER_MACHINE: u64 = 4;
 pub const REMOTE_DESKTOP_LIMIT_MIN_BITRATE_CAP_BPS: u64 = 250_000;
@@ -265,22 +269,78 @@ fn is_valid_terminal_reason(val: Option<&Value>) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IceUrlKind {
+    Stun,
+    Turn,
+}
+
+fn parse_ice_url_kind(url: &str) -> Option<IceUrlKind> {
+    if url.is_empty()
+        || url.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES
+        || url.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once(':')?;
+    if rest.is_empty() || rest.starts_with(':') {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("stun") || scheme.eq_ignore_ascii_case("stuns") {
+        Some(IceUrlKind::Stun)
+    } else if scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns") {
+        Some(IceUrlKind::Turn)
+    } else {
+        None
+    }
+}
+
 fn is_valid_ice_server_entry(val: &Value) -> bool {
+    if let Some(s) = val.as_str() {
+        return parse_ice_url_kind(s).is_some();
+    }
     let Some(obj) = val.as_object() else {
         return false;
     };
-    let urls_ok = match obj.get("urls") {
-        Some(Value::String(s)) => !s.is_empty() && s.len() <= 512,
+    if !has_exact_keys(obj, &["urls"], &["username", "credential"]) {
+        return false;
+    }
+    let url_strs: Vec<&str> = match obj.get("urls") {
+        Some(Value::String(s)) => vec![s.as_str()],
         Some(Value::Array(arr)) => {
-            !arr.is_empty()
-                && arr.len() <= 8
-                && arr
-                    .iter()
-                    .all(|u| u.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512))
+            if arr.is_empty() || arr.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_URLS_PER_ENTRY {
+                return false;
+            }
+            let Some(strs) = arr.iter().map(|u| u.as_str()).collect::<Option<Vec<_>>>() else {
+                return false;
+            };
+            strs
         }
-        _ => false,
+        _ => return false,
     };
-    urls_ok
+    let mut has_stun = false;
+    let mut has_turn = false;
+    for url in url_strs {
+        match parse_ice_url_kind(url) {
+            Some(IceUrlKind::Stun) => has_stun = true,
+            Some(IceUrlKind::Turn) => has_turn = true,
+            None => return false,
+        }
+    }
+    if has_stun && has_turn {
+        return false;
+    }
+    if has_turn {
+        is_bounded_str(
+            obj.get("username"),
+            REMOTE_DESKTOP_LIMIT_ICE_SERVER_USERNAME_BYTES,
+        ) && is_bounded_str(
+            obj.get("credential"),
+            REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES,
+        )
+    } else {
+        !obj.contains_key("username") && !obj.contains_key("credential")
+    }
 }
 
 fn has_session_correlation(obj: &serde_json::Map<String, Value>) -> bool {
@@ -763,5 +823,78 @@ pub fn validate_daemon_message(value: &Value) -> Result<(), &'static str> {
             Ok(())
         }
         _ => Err("unsupported_daemon_message"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_prepare(ice_servers: Value) -> Value {
+        json!({
+            "type": REMOTE_DESKTOP_MSG_PREPARE,
+            "requestId": "req_ice_1",
+            "sessionId": "sid_ice_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "expiresAt": 9_999_999_999_999u64,
+            "leaseExpiresAt": 9_999_999_999_999u64,
+            "daemonGeneration": 1,
+            "mode": "control",
+            "inputEpoch": 1,
+            "iceServers": ice_servers,
+        })
+    }
+
+    #[test]
+    fn validate_daemon_command_accepts_server_string_stun_and_turn_ice_servers() {
+        let max_turn_url = format!("turns:{}", "a".repeat(2048 - 6));
+        assert_eq!(max_turn_url.len(), 2048);
+        let payload = sample_prepare(json!([
+            "stun:stun.cloudflare.com:3478",
+            "stuns:stun.example.com:5349",
+            {
+                "urls": ["turn:turn.example.com:3478?transport=udp", max_turn_url],
+                "username": "u".repeat(256),
+                "credential": "c".repeat(512),
+            },
+            {
+                "urls": "stun:stun-single.example.com:3478",
+            }
+        ]));
+        assert_eq!(validate_daemon_command(&payload), Ok(()));
+    }
+
+    #[test]
+    fn validate_daemon_command_rejects_malformed_ice_server_boundaries() {
+        let oversized_url = format!("stun:{}", "a".repeat(2049 - 5));
+        assert_eq!(oversized_url.len(), 2049);
+        let invalid_cases = vec![
+            json!(["stun:stun.example.com:3478 "]),
+            json!(["stun:stun.example.com\n:3478"]),
+            json!(["stun:"]),
+            json!(["stun::3478"]),
+            json!(["http:stun.example.com:3478"]),
+            json!([oversized_url]),
+            json!([{ "urls": [] }]),
+            json!([{ "urls": ["stun:a.example:3478"], "extra": 1 }]),
+            json!([{ "urls": ["stun:a.example:3478"], "username": "u", "credential": "c" }]),
+            json!([{ "urls": ["stun:a.example:3478"], "username": Value::Null }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "u" }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "", "credential": "c" }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "u".repeat(257), "credential": "c" }]),
+            json!([{ "urls": ["turn:b.example:3478"], "username": "u", "credential": "c".repeat(513) }]),
+            json!([{ "urls": ["stun:a.example:3478", "turn:b.example:3478"], "username": "u", "credential": "c" }]),
+            json!((0..9).map(|i| format!("stun:s{i}.example.com:3478")).collect::<Vec<_>>()),
+        ];
+
+        for bad_ice in invalid_cases {
+            let payload = sample_prepare(bad_ice.clone());
+            assert_eq!(
+                validate_daemon_command(&payload),
+                Err("prepare_ice_server_entry"),
+                "expected rejection for {bad_ice}"
+            );
+        }
     }
 }

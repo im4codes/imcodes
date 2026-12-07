@@ -339,9 +339,14 @@ fn validate_candidate_value(raw: &Value) -> Option<PortForwardCandidate> {
     })
 }
 
+use crate::remote_desktop::{
+    REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES, REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES,
+    REMOTE_DESKTOP_LIMIT_ICE_SERVER_USERNAME_BYTES,
+};
+
 fn validate_ice_server_value(raw: &Value) -> Option<IceServerConfig> {
     if let Some(s) = raw.as_str() {
-        if !s.is_empty() && s.len() <= 256 {
+        if !s.is_empty() && s.len() <= REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES {
             return Some(IceServerConfig::Url(s.to_string()));
         }
         return None;
@@ -351,12 +356,16 @@ fn validate_ice_server_value(raw: &Value) -> Option<IceServerConfig> {
         return None;
     }
     let urls = match obj.get("urls")? {
-        Value::String(s) if !s.is_empty() && s.len() <= 256 => vec![s.clone()],
+        Value::String(s)
+            if !s.is_empty() && s.len() <= REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES =>
+        {
+            vec![s.clone()]
+        }
         Value::Array(arr) => {
             let valid: Vec<String> = arr
                 .iter()
                 .filter_map(|v| v.as_str())
-                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .filter(|s| !s.is_empty() && s.len() <= REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES)
                 .map(String::from)
                 .collect();
             if valid.is_empty() {
@@ -370,7 +379,7 @@ fn validate_ice_server_value(raw: &Value) -> Option<IceServerConfig> {
         None => None,
         Some(v) => {
             let s = v.as_str()?;
-            if s.len() > 256 {
+            if s.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_USERNAME_BYTES {
                 return None;
             }
             Some(s.to_string())
@@ -380,7 +389,7 @@ fn validate_ice_server_value(raw: &Value) -> Option<IceServerConfig> {
         None => None,
         Some(v) => {
             let s = v.as_str()?;
-            if s.len() > 256 {
+            if s.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES {
                 return None;
             }
             Some(s.to_string())
@@ -693,4 +702,31 @@ pub fn deduplicate_candidates(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validate_ice_server_value_accepts_2048_url_and_512_credential() {
+        let max_url = format!("turns:{}", "x".repeat(2048 - 6));
+        let obj = json!({
+            "urls": ["stun:stun.cloudflare.com:3478", max_url],
+            "username": "u".repeat(256),
+            "credential": "c".repeat(512),
+        });
+        assert!(validate_ice_server_value(&json!(max_url)).is_some());
+        assert!(validate_ice_server_value(&obj).is_some());
+
+        let too_long_url = format!("turns:{}", "x".repeat(2049 - 6));
+        assert!(validate_ice_server_value(&json!(too_long_url)).is_none());
+        let too_long_cred = json!({
+            "urls": ["turn:t.example.com:3478"],
+            "username": "u",
+            "credential": "c".repeat(513),
+        });
+        assert!(validate_ice_server_value(&too_long_cred).is_none());
+    }
 }
