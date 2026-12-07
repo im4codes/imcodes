@@ -56,6 +56,8 @@ export interface RegisteredLiveActivityTarget {
   serverUrl: string;
   userId?: string | null;
   generation: number;
+  confirmed?: boolean;
+  registerUnsettled?: boolean;
 }
 
 const PUSH_TARGET_STORAGE_PREFIX = 'deck_push_target_v1:';
@@ -600,7 +602,18 @@ export async function recordRegisteredLiveActivityTarget(target: RegisteredLiveA
   const normalized = normalizeCredentialServerUrl(target.serverUrl) ?? target.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
   const memKey = `${normalized}|${cleanUserId ?? ''}|${target.token}`;
-  inMemoryLiveActivityTargets.set(memKey, { ...target, serverUrl: normalized, userId: cleanUserId });
+  const prevMem = inMemoryLiveActivityTargets.get(memKey);
+  const resolvedConfirmed = target.confirmed !== undefined ? target.confirmed : prevMem?.confirmed;
+  const resolvedUnsettled = target.registerUnsettled !== undefined ? target.registerUnsettled : prevMem?.registerUnsettled;
+  const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
+  inMemoryLiveActivityTargets.set(memKey, {
+    ...target,
+    serverUrl: normalized,
+    userId: cleanUserId,
+    ...(resolvedApiKey !== undefined ? { apiKey: resolvedApiKey } : {}),
+    ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
+    ...(resolvedUnsettled !== undefined ? { registerUnsettled: resolvedUnsettled } : {}),
+  });
   await addKnownPushUser(normalized, cleanUserId);
   const storageKey = liveActivityBucketKey(normalized, cleanUserId);
   if (!storageKey) return;
@@ -608,9 +621,24 @@ export async function recordRegisteredLiveActivityTarget(target: RegisteredLiveA
     try {
       const existingRaw = await readStoredValue(storageKey);
       const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
+      let prevStored: Partial<RegisteredLiveActivityTarget> | undefined;
       const list = Array.isArray(parsed)
-        ? parsed.filter((item): item is RegisteredLiveActivityTarget => Boolean(item && typeof item === 'object' && (item as RegisteredLiveActivityTarget).token !== target.token))
+        ? parsed.filter((item): item is RegisteredLiveActivityTarget => {
+            if (!item || typeof item !== 'object') return false;
+            const rec = item as Partial<RegisteredLiveActivityTarget>;
+            if (rec.token === target.token) {
+              prevStored = rec;
+              return false;
+            }
+            return true;
+          })
         : [];
+      const persistedConfirmed = target.confirmed !== undefined
+        ? target.confirmed
+        : (prevStored?.confirmed ?? resolvedConfirmed);
+      const persistedUnsettled = target.registerUnsettled !== undefined
+        ? target.registerUnsettled
+        : (prevStored?.registerUnsettled ?? resolvedUnsettled);
       list.push({
         token: target.token,
         tokenKind: target.tokenKind,
@@ -618,6 +646,8 @@ export async function recordRegisteredLiveActivityTarget(target: RegisteredLiveA
         serverUrl: normalized,
         userId: cleanUserId,
         generation: target.generation,
+        ...(persistedConfirmed !== undefined ? { confirmed: persistedConfirmed } : {}),
+        ...(persistedUnsettled ? { registerUnsettled: true } : {}),
       });
       await writeStoredValue(storageKey, JSON.stringify(list));
     } catch {
@@ -678,6 +708,8 @@ export async function getRegisteredLiveActivityTargets(
               serverUrl: srv,
               userId: entryUserId,
               generation: 0,
+              ...(typeof rec.confirmed === 'boolean' ? { confirmed: rec.confirmed } : {}),
+              ...(rec.registerUnsettled === true ? { registerUnsettled: true } : {}),
             });
           }
         }

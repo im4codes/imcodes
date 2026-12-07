@@ -511,14 +511,6 @@ async function removeApnsFcmListeners(): Promise<void> {
   } catch {
     // Ignore cleanup errors
   }
-  for (const controller of [...liveActivityInFlightControllers]) {
-    try {
-      controller.abort();
-    } catch {
-      // Ignore abort errors
-    }
-  }
-  liveActivityInFlightControllers.clear();
   const handles = apnsFcmListenerHandles;
   apnsFcmListenerHandles = [];
   await Promise.allSettled(handles.map((h) => h.remove?.().catch(() => {})));
@@ -1107,8 +1099,9 @@ async function fetchWithBoundedLiveActivityTimeout(
   url: string,
   init: RequestInit,
   generation: number,
+  allowAfterGenerationChange = false,
 ): Promise<Response | null> {
-  if (generation !== nativePushGeneration) return null;
+  if (!allowAfterGenerationChange && generation !== nativePushGeneration) return null;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   if (controller) liveActivityInFlightControllers.add(controller);
   const timer = controller ? setTimeout(() => controller.abort(), liveActivitySyncTimeoutMs) : null;
@@ -1168,11 +1161,19 @@ async function registerSingleLiveActivityToken(
 ): Promise<void> {
   if (!isValidLiveActivityToken(token)) return;
   const run = async (): Promise<void> => {
+    const normalizedUrl = serverUrl.replace(/\/+$/, '');
+    let activeUserId: string | null = null;
+    let wasConfirmed = false;
+    let fetchAttempted = false;
     try {
       if (generation !== nativePushGeneration) return;
-      const normalizedUrl = serverUrl.replace(/\/+$/, '');
-      const activeUserId = await resolveLiveActivityUserId(normalizedUrl, explicitUserId);
+      activeUserId = await resolveLiveActivityUserId(normalizedUrl, explicitUserId);
       if (generation !== nativePushGeneration) return;
+      const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId).catch(() => []);
+      if (generation !== nativePushGeneration) return;
+      const lowerTok = token.toLowerCase();
+      wasConfirmed = existingTargets.some((t) => t.token.toLowerCase() === lowerTok && t.confirmed === true);
+
       await recordRegisteredLiveActivityTarget({
         token,
         tokenKind,
@@ -1181,8 +1182,12 @@ async function registerSingleLiveActivityToken(
         serverUrl: normalizedUrl,
         userId: activeUserId,
         generation,
+        confirmed: wasConfirmed,
+        registerUnsettled: false,
       });
       if (generation !== nativePushGeneration) return;
+
+      fetchAttempted = true;
       const res = await fetchWithBoundedLiveActivityTimeout(
         `${normalizedUrl}${LIVE_ACTIVITY_REGISTER_PATH}`,
         {
@@ -1200,11 +1205,53 @@ async function registerSingleLiveActivityToken(
         },
         generation,
       );
-      if (!res?.ok && res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-        await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
+      if (res?.ok) {
+        await recordRegisteredLiveActivityTarget({
+          token,
+          tokenKind,
+          bundleId: bundleId ?? null,
+          apiKey,
+          serverUrl: normalizedUrl,
+          userId: activeUserId,
+          generation,
+          confirmed: true,
+          registerUnsettled: false,
+        });
+        return;
       }
+      if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        // Older servers return 404 (no endpoint); for previously confirmed targets keep target on other 4xx (e.g. 401/403).
+        if (!wasConfirmed || res.status === 404) {
+          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
+        }
+        return;
+      }
+      // Transient 5xx / 408 / 429 / null response leaves server state uncertain.
+      await recordRegisteredLiveActivityTarget({
+        token,
+        tokenKind,
+        bundleId: bundleId ?? null,
+        apiKey,
+        serverUrl: normalizedUrl,
+        userId: activeUserId,
+        generation,
+        confirmed: wasConfirmed,
+        registerUnsettled: true,
+      });
     } catch {
-      // Optional Live Activity push sync must fail silently for older servers/offline/aborted states.
+      if (fetchAttempted) {
+        await recordRegisteredLiveActivityTarget({
+          token,
+          tokenKind,
+          bundleId: bundleId ?? null,
+          apiKey,
+          serverUrl: normalizedUrl,
+          userId: activeUserId,
+          generation,
+          confirmed: wasConfirmed,
+          registerUnsettled: true,
+        }).catch(() => {});
+      }
     }
   };
   return trackInFlightPushRegistration(run());
@@ -1341,8 +1388,15 @@ async function initNativeProLiveActivityTokenSync(
   explicitUserId?: string | null,
 ): Promise<void> {
   if (getPlatform() !== 'ios' || !hasNativeProPlugin() || generation !== nativePushGeneration) return;
+  let observedSeq = 0;
+  let latestUpdateSeq = 0;
+  let latestPushToStartSeq = 0;
+
   const dispose = subscribeNativeProLiveActivityToken((tokens) => {
     if (generation !== nativePushGeneration) return;
+    const seq = ++observedSeq;
+    if (tokens.updateToken || tokens.updateTokenCleared) latestUpdateSeq = seq;
+    if (tokens.pushToStartToken || tokens.pushToStartTokenCleared) latestPushToStartSeq = seq;
     void syncNativeProLiveActivityTokenPayload(tokens, apiKey, serverUrl, generation, explicitUserId);
   });
   if (generation !== nativePushGeneration) {
@@ -1350,9 +1404,27 @@ async function initNativeProLiveActivityTokenSync(
     return;
   }
   liveActivityTokenDispose = dispose;
+  const getterStartSeq = ++observedSeq;
   const initialTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
-  if (generation !== nativePushGeneration) return;
-  await syncNativeProLiveActivityTokenPayload(initialTokens, apiKey, serverUrl, generation, explicitUserId);
+  if (generation !== nativePushGeneration || !initialTokens) return;
+
+  const filteredInitial: NormalizedNativeProLiveActivityTokens = {
+    ...(latestUpdateSeq <= getterStartSeq && initialTokens.updateToken ? { updateToken: initialTokens.updateToken } : {}),
+    ...(latestUpdateSeq <= getterStartSeq && initialTokens.updateTokenCleared ? { updateTokenCleared: true } : {}),
+    ...(latestPushToStartSeq <= getterStartSeq && initialTokens.pushToStartToken ? { pushToStartToken: initialTokens.pushToStartToken } : {}),
+    ...(latestPushToStartSeq <= getterStartSeq && initialTokens.pushToStartTokenCleared ? { pushToStartTokenCleared: true } : {}),
+    ...(initialTokens.bundleId ? { bundleId: initialTokens.bundleId } : {}),
+    ...(initialTokens.locale ? { locale: initialTokens.locale } : {}),
+  };
+  if (
+    !filteredInitial.updateToken
+    && !filteredInitial.pushToStartToken
+    && !filteredInitial.updateTokenCleared
+    && !filteredInitial.pushToStartTokenCleared
+  ) {
+    return;
+  }
+  await syncNativeProLiveActivityTokenPayload(filteredInitial, apiKey, serverUrl, generation, explicitUserId);
 }
 
 export function isPushSupported(): boolean {

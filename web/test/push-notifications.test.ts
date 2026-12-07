@@ -973,7 +973,7 @@ describe('push device token registration', () => {
       };
 
       const mod2 = await import('../src/push-notifications.js');
-      mod2.setLiveActivitySyncTimeoutMsForTesting(5000);
+      mod2.setLiveActivitySyncTimeoutMsForTesting(30);
       await mod2.initPushNotifications('key-abort', 'https://abort.im.codes/', 'user-abort');
       expect(pushRegisterMock).toHaveBeenCalledTimes(1);
 
@@ -1079,6 +1079,313 @@ describe('push device token registration', () => {
       expect(unregTokens).toEqual([updateTok, ptsTok].sort());
     } finally {
       vi.doUnmock('@capacitor/preferences');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ignores stale getNativeProLiveActivityPushTokens responses that resolve after newer liveActivityToken listener rotations', async () => {
+    const oldUpdate = '1'.repeat(64);
+    const newUpdate = '2'.repeat(64);
+    const ptsTok = '3'.repeat(64);
+    let resolveGetter: ((val: { bundleId: string; updateToken?: string; pushToStartToken?: string }) => void) | null = null;
+    let listenerCb: ((payload: Record<string, unknown>) => void) | null = null;
+    const postTokens: Array<{ token: string; tokenKind: string }> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/push/live-activity/register')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token: string; tokenKind: string };
+        postTokens.push(body);
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }));
+    vi.resetModules();
+    pushRegisterMock.mockClear();
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(() => new Promise((resolve) => {
+            resolveGetter = resolve as typeof resolveGetter;
+          })),
+          addListener: vi.fn(async (eventName: string, cb: (payload: Record<string, unknown>) => void) => {
+            if (eventName === 'liveActivityToken') listenerCb = cb;
+            return { remove: vi.fn(async () => {}) };
+          }),
+        },
+      },
+    };
+
+    try {
+      const mod = await import('../src/push-notifications.js');
+      const registry = await import('../src/push-token-registry.js');
+      registry.resetPushTokenRegistryForTests();
+
+      await mod.initPushNotifications('key-seq', 'https://seq.im.codes', 'user-seq');
+      await vi.waitFor(() => {
+        expect(listenerCb).not.toBeNull();
+        expect(resolveGetter).not.toBeNull();
+      });
+
+      // Listener emits newer rotated update token before delayed getter resolves
+      listenerCb!({ token: newUpdate, tokenKind: 'update', bundleId: 'com.im.codes', valid: true });
+      await vi.waitFor(() => {
+        expect(postTokens.some((p) => p.token === newUpdate && p.tokenKind === 'update')).toBe(true);
+      });
+
+      // Stale getter resolves with old updateToken + valid pushToStartToken
+      resolveGetter!({ bundleId: 'com.im.codes', updateToken: oldUpdate, pushToStartToken: ptsTok });
+      await vi.waitFor(() => {
+        expect(postTokens.some((p) => p.token === ptsTok && p.tokenKind === 'push_to_start')).toBe(true);
+      });
+
+      expect(postTokens.some((p) => p.token === oldUpdate)).toBe(false);
+      const stored = await registry.getRegisteredLiveActivityTargets('https://seq.im.codes', 'user-seq');
+      expect(stored.map((t) => t.token).sort()).toEqual([newUpdate, ptsTok].sort());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('unregisters all Live Activity and push tokens before revoking scope API keys and retains credentials across retryable DELETE failures', async () => {
+    const laTok = '4'.repeat(64);
+    const pushTok = 'fcm-tok-order';
+    const asyncPrefs = new Map<string, string>();
+    vi.doMock('@capacitor/preferences', () => ({
+      Preferences: {
+        get: vi.fn(async ({ key }: { key: string }) => ({ value: asyncPrefs.get(key) ?? null })),
+        set: vi.fn(async ({ key, value }: { key: string; value: string }) => { asyncPrefs.set(key, value); }),
+        remove: vi.fn(async ({ key }: { key: string }) => { asyncPrefs.delete(key); }),
+      },
+    }));
+
+    const callOrder: string[] = [];
+    let failLaDelete = true;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/push/live-activity/unregister')) {
+        callOrder.push('la_delete');
+        if (failLaDelete) return new Response('Server Error', { status: 500 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes('/api/push/unregister')) {
+        callOrder.push('push_delete');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes('/api/auth/user/me/keys/key-order-1')) {
+        callOrder.push('key_revoke');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }));
+
+    try {
+      vi.resetModules();
+      delete (globalThis as Record<string, unknown>).Capacitor;
+      const mod = await import('../src/push-notifications.js');
+      const registry = await import('../src/push-token-registry.js');
+      registry.resetPushTokenRegistryForTests();
+
+      await registry.recordRegisteredLiveActivityTarget({
+        token: laTok,
+        tokenKind: 'update',
+        bundleId: 'com.im.codes',
+        serverUrl: 'https://order.im.codes',
+        userId: 'user-order',
+        generation: 1,
+        confirmed: true,
+      });
+      await registry.recordRegisteredPushTarget({
+        token: pushTok,
+        platform: 'ios',
+        serverUrl: 'https://order.im.codes',
+        userId: 'user-order',
+        generation: 1,
+        revokeKeyId: 'key-order-1',
+      });
+
+      // Retry #1: LA DELETE fails (500), push DELETE succeeds -> scope API key MUST NOT be revoked yet
+      const first = await mod.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://order.im.codes',
+        fromUserId: 'user-order',
+        fromApiKey: 'secret-key-order',
+        requireConfirmed: true,
+      });
+      expect(first).toEqual({ ok: false, status: 500, error: 'live_activity_unregister_failed' });
+      expect(callOrder).toEqual(['la_delete', 'push_delete']);
+      expect(callOrder).not.toContain('key_revoke');
+
+      // Retry #2: LA DELETE succeeds (200) -> key revocation proceeds ONLY AFTER LA DELETE succeeds
+      callOrder.length = 0;
+      failLaDelete = false;
+      const second = await mod.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://order.im.codes',
+        fromUserId: 'user-order',
+        fromApiKey: 'secret-key-order',
+        requireConfirmed: true,
+      });
+      expect(second).toEqual({ ok: true });
+      expect(callOrder).toEqual(['la_delete', 'key_revoke']);
+    } finally {
+      vi.doUnmock('@capacitor/preferences');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('waits boundedly for delayed POST /register before DELETE, rejects confirmed teardown if POST timed out before DELETE 200, and preserves confirmed targets across non-404 4xx errors', async () => {
+    const slowTok = '5'.repeat(64);
+    const hungTok = '6'.repeat(64);
+    const rejectedTok = '7'.repeat(64);
+    const events: string[] = [];
+
+    try {
+      // 1. Delayed 40ms POST finishes cleanly before DELETE when within bounded timeout
+      vi.resetModules();
+      let activeTok = slowTok;
+      pushRegisterMock.mockClear();
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getLiveActivityPushTokens: vi.fn(async () => ({
+              bundleId: 'com.im.codes',
+              updateToken: activeTok,
+            })),
+          },
+        },
+      };
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/push/live-activity/register')) {
+          await new Promise((r) => setTimeout(r, 40));
+          events.push('slow_post_200');
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.includes('/api/push/live-activity/unregister')) {
+          events.push('slow_delete_200');
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }));
+
+      const mod = await import('../src/push-notifications.js');
+      const registry = await import('../src/push-token-registry.js');
+      registry.resetPushTokenRegistryForTests();
+      mod.setLiveActivitySyncTimeoutMsForTesting(300);
+
+      await mod.initPushNotifications('key-delay', 'https://delay.im.codes', 'user-delay');
+      await vi.waitFor(() => expect(events.length).toBe(0));
+      const cleanSwitch = await mod.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://delay.im.codes',
+        fromUserId: 'user-delay',
+        fromApiKey: 'key-delay',
+        requireConfirmed: true,
+      });
+      expect(cleanSwitch).toEqual({ ok: true });
+      expect(events).toEqual(['slow_post_200', 'slow_delete_200']);
+
+      // 2. Hung POST times out (registerUnsettled=true) -> DELETE 200 MUST fail requireConfirmed once, then retry succeeds
+      vi.resetModules();
+      events.length = 0;
+      activeTok = hungTok;
+      let allowNextPost = true;
+      vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/push/live-activity/register')) {
+          events.push('hung_post_started');
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              events.push('hung_post_aborted');
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        if (u.includes('/api/push/live-activity/unregister')) {
+          events.push('delete_200');
+          return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }));
+
+      const modUnsettled = await import('../src/push-notifications.js');
+      const regUnsettled = await import('../src/push-token-registry.js');
+      regUnsettled.resetPushTokenRegistryForTests();
+      modUnsettled.setLiveActivitySyncTimeoutMsForTesting(30);
+
+      await modUnsettled.initPushNotifications('key-unsettled', 'https://unsettled.im.codes', 'user-unsettled');
+      await vi.waitFor(() => expect(events).toContain('hung_post_started'));
+
+      const firstAttempt = await modUnsettled.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://unsettled.im.codes',
+        fromUserId: 'user-unsettled',
+        fromApiKey: 'key-unsettled',
+        requireConfirmed: true,
+      });
+      expect(firstAttempt).toEqual({ ok: false, error: 'live_activity_register_unconfirmed' });
+      expect(events).toContain('hung_post_aborted');
+      expect(events).toContain('delete_200');
+      expect((await regUnsettled.getRegisteredLiveActivityTargets('https://unsettled.im.codes', 'user-unsettled')).length).toBe(1);
+
+      // Next cleanup pass (no late commit window) completes cleanly
+      const secondAttempt = await modUnsettled.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://unsettled.im.codes',
+        fromUserId: 'user-unsettled',
+        fromApiKey: 'key-unsettled',
+        requireConfirmed: true,
+      });
+      expect(secondAttempt).toEqual({ ok: true });
+      expect(await regUnsettled.getRegisteredLiveActivityTargets('https://unsettled.im.codes', 'user-unsettled')).toEqual([]);
+
+      // 3. Previously confirmed token receiving subsequent 403 MUST remain registered locally; unconfirmed 400 IS dropped
+      vi.resetModules();
+      regUnsettled.resetPushTokenRegistryForTests();
+      let postStatus = 200;
+      activeTok = slowTok;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getLiveActivityPushTokens: vi.fn(async () => ({
+              bundleId: 'com.im.codes',
+              updateToken: activeTok,
+            })),
+          },
+        },
+      };
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(allowNextPost ? JSON.stringify({ ok: true }) : 'forbidden', { status: postStatus })));
+
+      const mod4xx = await import('../src/push-notifications.js');
+      const reg4xx = await import('../src/push-token-registry.js');
+      reg4xx.resetPushTokenRegistryForTests();
+      mod4xx.setLiveActivitySyncTimeoutMsForTesting(300);
+
+      // Confirm slowTok (200)
+      await mod4xx.initPushNotifications('key-4xx', 'https://4xx.im.codes', 'user-4xx');
+      await vi.waitFor(async () => {
+        const list = await reg4xx.getRegisteredLiveActivityTargets('https://4xx.im.codes', 'user-4xx');
+        expect(list.some((t) => t.token === slowTok && t.confirmed === true)).toBe(true);
+      });
+
+      // Re-init returns 403 -> slowTok MUST stay preserved locally because it was previously confirmed
+      allowNextPost = false;
+      postStatus = 403;
+      await mod4xx.initPushNotifications('key-4xx', 'https://4xx.im.codes', 'user-4xx');
+      await new Promise((r) => setTimeout(r, 30));
+      const after403 = await reg4xx.getRegisteredLiveActivityTargets('https://4xx.im.codes', 'user-4xx');
+      expect(after403.some((t) => t.token === slowTok && t.confirmed === true)).toBe(true);
+
+      // Fresh never-confirmed rejectedTok receiving 400 IS dropped
+      activeTok = rejectedTok;
+      postStatus = 400;
+      await mod4xx.initPushNotifications('key-4xx', 'https://4xx.im.codes', 'user-4xx');
+      await new Promise((r) => setTimeout(r, 30));
+      const after400 = await reg4xx.getRegisteredLiveActivityTargets('https://4xx.im.codes', 'user-4xx');
+      expect(after400.some((t) => t.token === rejectedTok)).toBe(false);
+    } finally {
+      const modReset = await import('../src/push-notifications.js').catch(() => null);
+      modReset?.setLiveActivitySyncTimeoutMsForTesting(10_000);
       vi.unstubAllGlobals();
     }
   });

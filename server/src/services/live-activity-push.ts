@@ -81,6 +81,7 @@ export interface LiveActivityPushEventInput {
 }
 
 const DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS = 400;
+const DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS = 15_000;
 const DIGEST_TTL_MS = 5 * 60 * 1000;
 const PENDING_WAIT_TTL_MS = 24 * 60 * 60 * 1000;
 const START_FLIGHT_TTL_MS = LIVE_ACTIVITY_STALE_SECONDS * 1000;
@@ -95,6 +96,7 @@ interface UnresolvedWaitEntry {
 }
 
 let liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
+let liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastDispatchedDigests = new Map<string, { digest: string; at: number }>();
@@ -110,8 +112,13 @@ export function setLiveActivityDebounceMsForTesting(ms: number): void {
   liveActivityDebounceMs = Math.max(0, ms);
 }
 
+export function setLiveActivityTransportTimeoutMsForTesting(ms: number): void {
+  liveActivityTransportTimeoutMs = Math.max(5, ms);
+}
+
 export function resetLiveActivityPushForTesting(): void {
   liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
+  liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
   for (const timer of pendingDebounceTimers.values()) {
     clearTimeout(timer);
   }
@@ -134,6 +141,22 @@ export function clearLiveActivityPendingStartForUser(userId: string): void {
   if (cleanUserId) {
     pendingStartFlightByUser.delete(cleanUserId);
   }
+}
+
+/** Catch up newly registered Live Activity update tokens with the latest snapshot while honoring suppression policies. */
+export function onLiveActivityUpdateTokenRegistered(
+  db: Database,
+  env: Env,
+  userId: string,
+  options?: { transport?: LiveActivityTransport },
+): void {
+  const cleanUserId = userId.trim();
+  if (!cleanUserId) return;
+  pendingStartFlightByUser.delete(cleanUserId);
+  if (bridgeProvider?.hasActiveMobileSocketForUser(cleanUserId)) {
+    return;
+  }
+  scheduleLiveActivityStateUpdate(db, env, cleanUserId, options);
 }
 
 export function recordPendingLiveActivityWait(
@@ -176,6 +199,18 @@ export function clearPendingLiveActivityWaitsForServer(serverId: string): void {
       unresolvedWaitByServerSession.delete(key);
     }
   }
+}
+
+function runWithTransportDeadline(promise: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Live Activity transport timed out after ${liveActivityTransportTimeoutMs}ms`));
+    }, liveActivityTransportTimeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }
 
 function enqueueUserDispatch<T>(userId: string, task: () => Promise<T>): Promise<T> {
@@ -726,9 +761,9 @@ async function dispatchLiveActivityForUserSerialized(
     for (const target of targets) {
       try {
         if (hasApns) {
-          await transport.sendApnsLiveActivity(target.token, target.bundle_id, livePayload, env);
+          await runWithTransportDeadline(transport.sendApnsLiveActivity(target.token, target.bundle_id, livePayload, env));
         } else if (relayUrl) {
-          await transport.relayLiveActivityPush(relayUrl, target.token, target.bundle_id, livePayload, relayClientSecret);
+          await runWithTransportDeadline(transport.relayLiveActivityPush(relayUrl, target.token, target.bundle_id, livePayload, relayClientSecret));
         }
         dispatched += 1;
         if (eventKind === 'end' && target.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {

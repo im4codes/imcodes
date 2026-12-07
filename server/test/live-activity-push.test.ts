@@ -71,6 +71,7 @@ import {
   dispatchPush,
   pushRoutes,
   sendApnsLiveActivity,
+  setApnsHttp2TimeoutMsForTesting,
 } from '../src/routes/push.js';
 import { dispatchLiveActivityForUser,
   dispatchLiveActivityForPushEvent,
@@ -78,10 +79,12 @@ import { dispatchLiveActivityForUser,
   resetLiveActivityPushForTesting,
   scheduleLiveActivityStateUpdate,
   setLiveActivityDebounceMsForTesting,
+  setLiveActivityTransportTimeoutMsForTesting,
 } from '../src/services/live-activity-push.js';
 import { sha256Hex } from '../src/security/crypto.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { WsBridge } from '../src/ws/bridge.js';
+import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 
 const VALID_TOKEN_64 = 'a1b2c3d4'.repeat(8);
 const VALID_TOKEN_160 = '0f1e2d3c4b5a6978'.repeat(10);
@@ -1093,5 +1096,324 @@ describe('Live Activity remote push & registration', () => {
     const endState = sentPayloads[sentPayloads.length - 1]!.aps['content-state'] as Record<string, unknown>;
     expect(endState.waitingCount).toBe(0);
     expect(endState.urgentPrompt).toBeUndefined();
+  });
+
+  it('clears pendingLiveActivityQuestions and wait store unconditionally across user.message and idempotent idle transitions via real WsBridge', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const serverToken = 'tok-bridge-wait-clr';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY && body.liveActivityPayload) {
+        relayedPayloads.push(body.liveActivityPayload as Record<string, unknown>);
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users usr')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-bridge-clr'],
+            push_notification_types: null,
+            has_live_activity_tokens: true,
+            token: null,
+            platform: null,
+            notification_types: null,
+          }];
+        }
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-bridge-clr'],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-bridge-clr',
+            user_id: 'user-bridge-clr',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get('srv-bridge-clr');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-bridge-clr' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-bridge-clr', name: 'Mac', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [{ serverId: 'srv-bridge-clr', serverName: 'Mac', serverOnline: true, sessionName: 'deck_clr_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-bridge-clr', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+    bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-bridge-clr', token: serverToken }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session_list',
+      sessions: [{ name: 'deck_clr_brain', project: 'App', state: 'idle', agentType: 'codex-sdk' }],
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Question raises waitingCount=1 in both WsBridge snapshot & wait store
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-q1',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 1,
+        epoch: 1,
+        type: 'ask.question',
+        payload: { toolUseId: 'tool-q1', questions: [{ question: 'Approve production push?' }] },
+      },
+    }));
+    await vi.waitFor(() => {
+      expect(relayedPayloads.length).toBeGreaterThanOrEqual(1);
+      const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+      expect(last.waitingCount).toBe(1);
+    });
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toHaveLength(1);
+
+    // 2. User reply clears BOTH bridge.pendingLiveActivityQuestions & wait store (no short-circuit) and schedules refresh
+    const afterAskCount = relayedPayloads.length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-u1',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 2,
+        epoch: 1,
+        type: 'user.message',
+        payload: { text: 'Proceed' },
+      },
+    }));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+    await vi.waitFor(() => {
+      expect(relayedPayloads.length).toBeGreaterThan(afterAskCount);
+      const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+      expect(last.waitingCount).toBe(0);
+      expect(last.urgentPrompt).toBeUndefined();
+    });
+
+    // 3. Re-ask then emit session.state='idle' when cached state is already 'idle' -> must STILL clear wait & refresh
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-q2',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 3,
+        epoch: 1,
+        type: 'ask.question',
+        payload: { toolUseId: 'tool-q2', questions: [{ question: 'Confirm second question?' }] },
+      },
+    }));
+    await vi.waitFor(() => {
+      const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+      expect(last.urgentPrompt).toBe('Confirm second question?');
+      expect(last.waitingCount).toBe(1);
+    });
+
+    const beforeIdleCount = relayedPayloads.length;
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-s2',
+        sessionId: 'deck_clr_brain',
+        ts: Date.now(),
+        seq: 4,
+        epoch: 1,
+        type: 'session.state',
+        payload: { state: 'idle' },
+      },
+    }));
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+    await vi.waitFor(() => {
+      expect(relayedPayloads.length).toBeGreaterThan(beforeIdleCount);
+      const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+      expect(last.waitingCount).toBe(0);
+      expect(last.urgentPrompt).toBeUndefined();
+    });
+  });
+
+  it('schedules catch-up state sync when a Live Activity update token registers after snapshot changed while start was pending', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    currentEnv = {
+      DB: mockDb as any,
+      APNS_KEY: generateTestApnsKey(),
+      APNS_KEY_ID: 'KEY123',
+      APNS_TEAM_ID: 'TEAM123',
+    };
+    const http2Calls = makeFakeHttp2Client([{ status: 200 }, { status: 200 }]);
+
+    let runningCount = 1;
+    let dbTokens: Array<Record<string, unknown>> = [
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ];
+    mockDb.query.mockImplementation(async () => dbTokens);
+    mockDb.execute.mockResolvedValue({ rowCount: 1 });
+    listGlobalTaskSnapshotForUserMock.mockImplementation(async () => ({
+      tasks: Array.from({ length: runningCount }, (_, idx) => ({
+        serverId: 'srv-1',
+        taskId: `tsk_catchup_${idx}`,
+        title: `Task ${idx}`,
+        status: 'working',
+        isTerminal: false,
+        startedAt: 1_700_000_000_000 + idx,
+      })),
+      brains: [],
+      servers: [{ id: 'srv-1', name: 'Mac Studio', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    }));
+
+    // 1. Initial start via push_to_start token
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, currentEnv as any, { userId: 'user-123', nowMs: 1_700_000_000_000 })).toEqual({ dispatched: 1 });
+    expect(http2Calls).toHaveLength(1);
+
+    // 2. Snapshot changes before update token arrives -> skipped while awaiting update token
+    runningCount = 2;
+    expect(await dispatchLiveActivityForUser(mockDb as unknown as Database, currentEnv as any, { userId: 'user-123', nowMs: 1_700_000_001_000 })).toEqual({
+      dispatched: 0,
+      skipped: 'start_pending_update_token',
+    });
+    expect(http2Calls).toHaveLength(1);
+
+    // 3. New update token registers via HTTP route -> automatic debounced catch-up delivers runningCount=2 without any new daemon event
+    dbTokens = [
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_64, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ];
+    const regRes = await testApp.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: VALID_TOKEN_64, tokenKind: 'update', bundleId: 'com.im.codes', locale: 'en' }),
+    });
+    expect(regRes.status).toBe(200);
+
+    await vi.waitFor(() => expect(http2Calls).toHaveLength(2));
+    expect(http2Calls[1]!.headers[':path']).toBe(`/3/device/${VALID_TOKEN_64}`);
+    expect((http2Calls[1]!.body.aps as Record<string, any>).event).toBe('update');
+    expect((http2Calls[1]!.body.aps as Record<string, any>)['content-state'].runningCount).toBe(2);
+  });
+
+  it('bounds per-user transport queue timeouts and hung APNs HTTP/2 sockets without deleting tokens or blocking subsequent updates', async () => {
+    setLiveActivityTransportTimeoutMsForTesting(25);
+    setApnsHttp2TimeoutMsForTesting(25);
+    try {
+      const env = {
+        DB: mockDb,
+        APNS_KEY: generateTestApnsKey(),
+        APNS_KEY_ID: 'KEY123',
+        APNS_TEAM_ID: 'TEAM123',
+      } as any;
+      mockDb.query.mockResolvedValue([
+        { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_64, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
+      ]);
+      listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+        tasks: [{ serverId: 'srv-1', taskId: 'tsk_hang', title: 'Build', status: 'working', isTerminal: false, startedAt: 1_700_000_000_000 }],
+        brains: [],
+        servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+        stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+        ts: Date.now(),
+      });
+
+      // 1. Hung transport times out cleanly in per-user queue without deleting token or blocking subsequent update
+      let callCount = 0;
+      const transport = {
+        sendApnsLiveActivity: vi.fn(async () => {
+          callCount += 1;
+          if (callCount === 1) return new Promise<void>(() => {});
+        }),
+        relayLiveActivityPush: vi.fn(async () => {}),
+      };
+      const hungPromise = dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-queue-timeout', transport });
+      const nextPromise = dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-queue-timeout', transport });
+
+      await expect(hungPromise).resolves.toEqual({ dispatched: 0 });
+      await expect(nextPromise).resolves.toEqual({ dispatched: 1 });
+      expect(transport.sendApnsLiveActivity).toHaveBeenCalledTimes(2);
+      expect(mockDb.execute).not.toHaveBeenCalled();
+
+      // 2. Direct APNs HTTP/2 socket that never emits response/end/error times out and tears down request+session
+      const reqClose = vi.fn();
+      const clientClose = vi.fn();
+      const clientDestroy = vi.fn();
+      http2ConnectMock.mockImplementation(() => {
+        const client = new EventEmitter() as EventEmitter & {
+          close: () => void;
+          destroy: () => void;
+          request: () => EventEmitter & { setEncoding: () => void; end: () => void; close: () => void };
+        };
+        client.close = clientClose;
+        client.destroy = clientDestroy;
+        client.request = () => {
+          const req = new EventEmitter() as EventEmitter & { setEncoding: () => void; end: () => void; close: () => void };
+          req.setEncoding = vi.fn();
+          req.end = vi.fn();
+          req.close = reqClose;
+          return req;
+        };
+        return client;
+      });
+
+      const payload = buildLiveActivityApnsPayload({
+        aps: {
+          timestamp: 1_700_000_000,
+          event: 'update',
+          'content-state': { status: 'running', runningCount: 1, waitingCount: 0, activeItems: [] },
+        },
+      });
+      await expect(sendApnsLiveActivity(VALID_TOKEN_64, 'com.im.codes', payload, env)).rejects.toMatchObject({
+        unregistered: false,
+        message: expect.stringContaining('timed out'),
+      });
+      expect(reqClose).toHaveBeenCalledTimes(1);
+      expect(clientClose).toHaveBeenCalledTimes(1);
+      expect(clientDestroy).toHaveBeenCalledTimes(1);
+    } finally {
+      setLiveActivityTransportTimeoutMsForTesting(15_000);
+      setApnsHttp2TimeoutMsForTesting(10_000);
+    }
   });
 });

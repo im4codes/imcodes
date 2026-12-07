@@ -63,6 +63,7 @@ import {
 import {
   clearLiveActivityPendingStartForUser,
   dispatchLiveActivityForPushEvent,
+  onLiveActivityUpdateTokenRegistered,
 } from '../services/live-activity-push.js';
 import { listAccessibleControlledMachines } from '../share/machine-access.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
@@ -718,7 +719,7 @@ pushRoutes.post('/live-activity/register', async (c) => {
   }
 
   if (body.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {
-    clearLiveActivityPendingStartForUser(userId);
+    onLiveActivityUpdateTokenRegistered(c.env.DB, c.env, userId);
   }
 
   return c.json({ ok: true });
@@ -1734,6 +1735,13 @@ export function buildLiveActivityApnsPayload(payload: LiveActivityApnsPayload): 
   return assemble(minimalState, undefined, rawAps.event === 'start');
 }
 
+const DEFAULT_APNS_HTTP2_TIMEOUT_MS = 10_000;
+let apnsHttp2TimeoutMs = DEFAULT_APNS_HTTP2_TIMEOUT_MS;
+
+export function setApnsHttp2TimeoutMsForTesting(ms: number): void {
+  apnsHttp2TimeoutMs = Math.max(5, ms);
+}
+
 /** Send APNs HTTP/2 request to a single host with caller-supplied headers and JSON body. */
 async function sendApnsRawToHost(
   host: string,
@@ -1753,9 +1761,30 @@ async function sendApnsRawToHost(
 
   return new Promise((resolve, reject) => {
     const client = connect(`https://${host}`);
-    client.on('error', (err) => { client.close(); reject(err); });
+    let req: ReturnType<typeof client.request> | null = null;
+    let settled = false;
+    let status = 0;
+    let data = '';
 
-    const req = client.request({
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req?.close?.(); } catch { /* ignore */ }
+      try { client.close(); } catch { /* ignore */ }
+      try { (client as { destroy?: () => void }).destroy?.(); } catch { /* ignore */ }
+      cb();
+    };
+
+    const timer = setTimeout(() => {
+      finish(() => reject(new PushError(`APNs request timed out after ${apnsHttp2TimeoutMs}ms`, false)));
+    }, apnsHttp2TimeoutMs);
+
+    client.on('error', (err) => {
+      finish(() => reject(err));
+    });
+
+    req = client.request({
       ':method': 'POST',
       ':path': `/3/device/${deviceToken}`,
       'authorization': `bearer ${jwt}`,
@@ -1765,13 +1794,12 @@ async function sendApnsRawToHost(
       'content-type': 'application/json',
     });
 
-    let status = 0;
-    let data = '';
     req.setEncoding('utf8');
     req.on('response', (resHeaders) => { status = (resHeaders[':status'] as number) ?? 0; });
     req.on('data', (chunk: string) => { data += chunk; });
-    req.on('end', () => { client.close(); resolve({ status, body: data }); });
-    req.on('error', (err) => { client.close(); reject(err); });
+    req.on('end', () => { finish(() => resolve({ status, body: data })); });
+    req.on('close', () => { finish(() => resolve({ status, body: data })); });
+    req.on('error', (err) => { finish(() => reject(err)); });
 
     req.end(jsonBody);
   });
