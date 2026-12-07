@@ -256,10 +256,37 @@ const SYSTEMD_HARDENING_DEFAULTS: &[(&str, &str)] = &[
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn is_edge_owned_systemd_unit(unit_content: &str) -> bool {
-    unit_content.contains("imcodes-edge")
-        || unit_content.contains("Description=IM.codes Edge Controlled Node")
-        || unit_content.contains("Description=IM.codes Agent")
-        || unit_content.contains("IM.codes")
+    let mut section = "";
+    for line in unit_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let k = key.trim();
+            let v = val.trim();
+            if section.eq_ignore_ascii_case("[Unit]")
+                && k.eq_ignore_ascii_case("Description")
+                && (v == "IM.codes Edge Controlled Node" || v == "IM.codes Agent")
+            {
+                return true;
+            }
+            if section.eq_ignore_ascii_case("[Service]") && k.eq_ignore_ascii_case("ExecStart") {
+                if v.contains("imcodes-edge")
+                    || (v.contains("--headless")
+                        && v.contains("--credential")
+                        && v.contains("--state-dir"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Inserts or updates `KillMode=process` and default cgroup memory/task hardening directives
@@ -268,10 +295,7 @@ pub fn is_edge_owned_systemd_unit(unit_content: &str) -> bool {
 /// Returns `None` if no change is needed or the file does not appear to be an `imcodes-edge` unit.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String> {
-    if !unit_content.contains("imcodes-edge")
-        && !unit_content.contains("Description=IM.codes Edge Controlled Node")
-        && !unit_content.contains("Description=IM.codes Agent")
-    {
+    if !is_edge_owned_systemd_unit(unit_content) {
         return None;
     }
     let mut lines: Vec<String> = unit_content.lines().map(|l| l.to_string()).collect();
@@ -518,6 +542,163 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn run_systemctl_cmd(systemctl_bin: &Path, is_user: bool, args: &[&str]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(systemctl_bin);
+    if is_user {
+        cmd.arg("--user");
+    }
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let output = cmd
+        .output()
+        .map_err(|e| format!("systemctl_{}:{e}", args.join("_")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "systemctl_{}_failed:{}:{}",
+            args.join("_"),
+            output.status,
+            stderr
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn rollback_linux_service_migration(
+    unit_path: &Path,
+    legacy_path: &Path,
+    prev_unit: Option<&[u8]>,
+    legacy_backup: Option<&[u8]>,
+    is_user: bool,
+    systemctl_bin: &Path,
+) {
+    match prev_unit {
+        Some(bytes) => {
+            let _ = fs::write(unit_path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(unit_path);
+        }
+    }
+    if let Some(legacy_bytes) = legacy_backup {
+        let _ = fs::write(legacy_path, legacy_bytes);
+    }
+    let _ = run_systemctl_cmd(systemctl_bin, is_user, &["daemon-reload"]);
+    if legacy_backup.is_some() {
+        let _ = run_systemctl_cmd(
+            systemctl_bin,
+            is_user,
+            &["enable", "--now", LEGACY_SERVICE_LINUX_UNIT],
+        );
+    } else if prev_unit.is_some() {
+        let _ = run_systemctl_cmd(
+            systemctl_bin,
+            is_user,
+            &["enable", "--now", SERVICE_LINUX_UNIT],
+        );
+    }
+}
+
+#[cfg_attr(not(all(not(target_os = "windows"), not(target_os = "macos"))), allow(dead_code))]
+fn install_linux_service_unit_with(
+    cfg: &EdgeConfig,
+    bin_path: &Path,
+    service_dir_override: Option<&Path>,
+    register_with_os: bool,
+    is_user: bool,
+    systemctl_bin: &Path,
+) -> Result<PathBuf, String> {
+    let dir = service_dir_override.map(PathBuf::from).unwrap_or_else(|| {
+        if !is_user {
+            PathBuf::from("/etc/systemd/system")
+        } else if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+                .join(".config")
+                .join("systemd")
+                .join("user")
+        } else {
+            cfg.state_dir.clone()
+        }
+    });
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir_service:{e}"))?;
+    let unit_path = dir.join(SERVICE_LINUX_UNIT);
+    let legacy_path = dir.join(LEGACY_SERVICE_LINUX_UNIT);
+    let unit = render_linux_systemd_unit(bin_path, &cfg.credential_path, &cfg.state_dir);
+
+    if !register_with_os {
+        fs::write(&unit_path, &unit).map_err(|e| format!("write_systemd:{e}"))?;
+        return Ok(unit_path);
+    }
+
+    let prev_unit = fs::read(&unit_path).ok();
+    let legacy_backup = fs::read(&legacy_path).ok().filter(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        is_edge_owned_systemd_unit(&text)
+    });
+
+    if legacy_backup.is_some() {
+        run_systemctl_cmd(
+            systemctl_bin,
+            is_user,
+            &["disable", "--now", LEGACY_SERVICE_LINUX_UNIT],
+        )?;
+        if let Err(e) = fs::remove_file(&legacy_path) {
+            let _ = run_systemctl_cmd(
+                systemctl_bin,
+                is_user,
+                &["enable", "--now", LEGACY_SERVICE_LINUX_UNIT],
+            );
+            return Err(format!("remove_legacy_systemd:{e}"));
+        }
+    }
+
+    if let Err(e) = fs::write(&unit_path, &unit) {
+        rollback_linux_service_migration(
+            &unit_path,
+            &legacy_path,
+            prev_unit.as_deref(),
+            legacy_backup.as_deref(),
+            is_user,
+            systemctl_bin,
+        );
+        return Err(format!("write_systemd:{e}"));
+    }
+
+    if let Err(e) = run_systemctl_cmd(systemctl_bin, is_user, &["daemon-reload"]) {
+        rollback_linux_service_migration(
+            &unit_path,
+            &legacy_path,
+            prev_unit.as_deref(),
+            legacy_backup.as_deref(),
+            is_user,
+            systemctl_bin,
+        );
+        return Err(e);
+    }
+
+    if let Err(e) = run_systemctl_cmd(
+        systemctl_bin,
+        is_user,
+        &["enable", "--now", SERVICE_LINUX_UNIT],
+    ) {
+        rollback_linux_service_migration(
+            &unit_path,
+            &legacy_path,
+            prev_unit.as_deref(),
+            legacy_backup.as_deref(),
+            is_user,
+            systemctl_bin,
+        );
+        return Err(e);
+    }
+
+    Ok(unit_path)
+}
+
 /// Writes the OS service definition to `service_dir` (or OS default if None). Does not execute
 /// privileged system reload commands when `register_with_os == false`.
 pub fn install_service_definition(
@@ -582,55 +763,14 @@ pub fn install_service_definition(
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let dir = service_dir_override.map(PathBuf::from).unwrap_or_else(|| {
-            if crate::config::is_effective_root() {
-                PathBuf::from("/etc/systemd/system")
-            } else if let Some(home) = std::env::var_os("HOME") {
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("systemd")
-                    .join("user")
-            } else {
-                cfg.state_dir.clone()
-            }
-        });
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir_service:{e}"))?;
-        let unit_path = dir.join(SERVICE_LINUX_UNIT);
-        let unit = render_linux_systemd_unit(bin_path, &cfg.credential_path, &cfg.state_dir);
-        fs::write(&unit_path, unit).map_err(|e| format!("write_systemd:{e}"))?;
-        if register_with_os {
-            let is_user = !crate::config::is_effective_root();
-            let legacy_unit_path = dir.join(LEGACY_SERVICE_LINUX_UNIT);
-            if fs::read_to_string(&legacy_unit_path)
-                .map(|c| is_edge_owned_systemd_unit(&c))
-                .unwrap_or(false)
-            {
-                let mut stop_args = vec!["disable", "--now", LEGACY_SERVICE_LINUX_UNIT];
-                if is_user {
-                    stop_args.insert(0, "--user");
-                }
-                let _ = std::process::Command::new("systemctl")
-                    .args(&stop_args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                let _ = fs::remove_file(&legacy_unit_path);
-            }
-            let mut args = vec!["daemon-reload"];
-            if is_user {
-                args.insert(0, "--user");
-            }
-            let _ = std::process::Command::new("systemctl").args(&args).status();
-            let mut enable_args = vec!["enable", "--now", SERVICE_LINUX_UNIT];
-            if is_user {
-                enable_args.insert(0, "--user");
-            }
-            let _ = std::process::Command::new("systemctl")
-                .args(&enable_args)
-                .status();
-        }
-        Ok(unit_path)
+        install_linux_service_unit_with(
+            cfg,
+            bin_path,
+            service_dir_override,
+            register_with_os,
+            !crate::config::is_effective_root(),
+            Path::new("systemctl"),
+        )
     }
 }
 
@@ -817,8 +957,8 @@ mod tests {
         let installed = install_service_definition(
             &cfg,
             Path::new("/usr/local/bin/imcodes-edge"),
-            false,
             Some(&svc_dir),
+            false,
         )
         .unwrap();
         assert_eq!(installed, svc_dir.join("riag.service"));
@@ -827,6 +967,147 @@ mod tests {
         assert!(content.contains("MemoryMax=2G\n"));
         // register_with_os=false must not invoke systemctl or remove legacy units
         assert!(legacy_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_systemctl(dir: &Path, log_path: &Path, fail_pattern: Option<&str>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("mock-systemctl");
+        let fail_clause = match fail_pattern {
+            Some(pat) => format!(
+                "case \"$*\" in\n  *\"{pat}\"*) echo \"simulated failure on $*\" >&2; exit 1 ;;\nesac\n"
+            ),
+            None => String::new(),
+        };
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n{}\nexit 0\n",
+            log_path.display(),
+            fail_clause
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_unit_detection_excludes_nodejs_controlled_node_and_accepts_custom_rust_paths() {
+        let nodejs_unit = "[Unit]\nDescription=IM.codes controlled node\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/var/lib/imcodes-node/imcodes-node\nRestart=on-failure\n";
+        assert!(!is_edge_owned_systemd_unit(nodejs_unit));
+        assert!(patch_systemd_unit_kill_mode_process(nodejs_unit).is_none());
+
+        let custom_rust_unit = "[Unit]\nDescription=Custom Agent Label\n\n[Service]\nExecStart=/opt/custom/my-agent --headless --credential /c --state-dir /s\n";
+        assert!(is_edge_owned_systemd_unit(custom_rust_unit));
+        assert!(patch_systemd_unit_kill_mode_process(custom_rust_unit).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_migration_registers_riag_preserves_nodejs_and_rolls_back_on_failure() {
+        let dir = std::env::temp_dir().join(format!("imcodes_mig_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(PathBuf::from("/opt/imcodes/imcodes-edge")),
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        // 1. Existing legacy Node.js imcodes-node.service MUST be preserved untouched.
+        let node_svc_dir = dir.join("node_svc");
+        fs::create_dir_all(&node_svc_dir).unwrap();
+        let node_legacy_path = node_svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        let node_legacy_body = "[Unit]\nDescription=IM.codes controlled node\n\n[Service]\nExecStart=/var/lib/imcodes-node/imcodes-node\n";
+        fs::write(&node_legacy_path, node_legacy_body).unwrap();
+        let node_log = dir.join("node.log");
+        let node_ctl = write_mock_systemctl(&dir, &node_log, None);
+        let res_node = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&node_svc_dir),
+            true,
+            false,
+            &node_ctl,
+        )
+        .unwrap();
+        assert_eq!(res_node, node_svc_dir.join("riag.service"));
+        assert_eq!(fs::read_to_string(&node_legacy_path).unwrap(), node_legacy_body);
+        let calls_node = fs::read_to_string(&node_log).unwrap();
+        assert!(!calls_node.contains("imcodes-node.service"));
+        assert!(calls_node.contains("enable --now riag.service"));
+
+        // 2. Existing legacy Rust imcodes-node.service migrates cleanly to riag.service.
+        let rust_svc_dir = dir.join("rust_svc");
+        fs::create_dir_all(&rust_svc_dir).unwrap();
+        let rust_legacy_path = rust_svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        let rust_legacy_body = "[Unit]\nDescription=IM.codes Edge Controlled Node\n\n[Service]\nExecStart=/opt/custom/agent --headless --credential /c --state-dir /s\n";
+        fs::write(&rust_legacy_path, rust_legacy_body).unwrap();
+        let rust_log = dir.join("rust.log");
+        let rust_ctl = write_mock_systemctl(&dir, &rust_log, None);
+        install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&rust_svc_dir),
+            true,
+            true,
+            &rust_ctl,
+        )
+        .unwrap();
+        assert!(!rust_legacy_path.exists());
+        assert!(rust_svc_dir.join("riag.service").exists());
+        let calls_raw = fs::read_to_string(&rust_log).unwrap();
+        let calls_rust: Vec<&str> = calls_raw.lines().collect();
+        // Actually inspect non-empty lines cleanly in Rust
+        assert!(calls_rust[0].contains("--user disable --now imcodes-node.service"));
+        assert!(calls_rust.iter().any(|l| l.contains("--user daemon-reload")));
+        assert!(calls_rust.iter().any(|l| l.contains("--user enable --now riag.service")));
+
+        // 3. Failure disabling legacy Rust unit must NOT delete it or start riag.service.
+        let fail_dis_dir = dir.join("fail_disable");
+        fs::create_dir_all(&fail_dis_dir).unwrap();
+        let fail_dis_legacy = fail_dis_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        fs::write(&fail_dis_legacy, rust_legacy_body).unwrap();
+        let fail_dis_log = dir.join("fail_dis.log");
+        let fail_dis_ctl = write_mock_systemctl(&dir, &fail_dis_log, Some("disable --now imcodes-node.service"));
+        let err_dis = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&fail_dis_dir),
+            true,
+            false,
+            &fail_dis_ctl,
+        )
+        .unwrap_err();
+        assert!(err_dis.contains("systemctl_disable_--now_imcodes-node.service_failed"));
+        assert!(fail_dis_legacy.exists());
+        assert!(!fail_dis_dir.join("riag.service").exists());
+
+        // 4. Failure enabling riag.service must remove riag.service and restore/re-enable legacy Rust unit.
+        let fail_en_dir = dir.join("fail_enable");
+        fs::create_dir_all(&fail_en_dir).unwrap();
+        let fail_en_legacy = fail_en_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        fs::write(&fail_en_legacy, rust_legacy_body).unwrap();
+        let fail_en_log = dir.join("fail_en.log");
+        let fail_en_ctl = write_mock_systemctl(&dir, &fail_en_log, Some("enable --now riag.service"));
+        let err_en = install_linux_service_unit_with(
+            &cfg,
+            Path::new("/opt/imcodes/imcodes-edge"),
+            Some(&fail_en_dir),
+            true,
+            false,
+            &fail_en_ctl,
+        )
+        .unwrap_err();
+        assert!(err_en.contains("systemctl_enable_--now_riag.service_failed"));
+        assert!(!fail_en_dir.join("riag.service").exists());
+        assert_eq!(fs::read_to_string(&fail_en_legacy).unwrap(), rust_legacy_body);
+        let rollback_calls = fs::read_to_string(&fail_en_log).unwrap();
+        assert!(rollback_calls.contains("enable --now imcodes-node.service"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

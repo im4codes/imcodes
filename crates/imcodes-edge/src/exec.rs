@@ -20,12 +20,22 @@ pub const POST_KILL_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone)]
 pub struct MachineExecWorker {
     active: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pipe_drain_timeout: Duration,
 }
 
 impl MachineExecWorker {
     pub fn new() -> Self {
         Self {
             active: Arc::new(Mutex::new(HashMap::new())),
+            pipe_drain_timeout: POST_KILL_PIPE_DRAIN_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_pipe_drain_timeout_for_test(timeout: Duration) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(HashMap::new())),
+            pipe_drain_timeout: timeout,
         }
     }
 
@@ -76,13 +86,15 @@ impl MachineExecWorker {
         }
 
         let worker = self.clone();
+        let pipe_drain_timeout = self.pipe_drain_timeout;
         tokio::spawn(async move {
-            let result = execute_single(
+            let result = execute_single_with_pipe_drain(
                 &correlation_id,
                 &cmd,
                 outbound_tx.clone(),
                 cancel_rx,
                 &mut auth_rx,
+                pipe_drain_timeout,
             )
             .await;
             worker.active.lock().await.remove(&correlation_id);
@@ -90,6 +102,17 @@ impl MachineExecWorker {
                 let _ = outbound_tx.send(result);
             }
         });
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -253,18 +276,23 @@ async fn await_stream_capture(
     mut handle: tokio::task::JoinHandle<StreamCapture>,
     drain_timeout: Option<Duration>,
 ) -> StreamCapture {
-    let empty = || StreamCapture {
-        text: String::new(),
-        truncated: false,
-    };
     match drain_timeout {
-        None => handle.await.unwrap_or_else(|_| empty()),
+        None => handle.await.unwrap_or(StreamCapture {
+            text: String::new(),
+            truncated: false,
+        }),
         Some(limit) => match tokio::time::timeout(limit, &mut handle).await {
-            Ok(res) => res.unwrap_or_else(|_| empty()),
+            Ok(res) => res.unwrap_or(StreamCapture {
+                text: String::new(),
+                truncated: false,
+            }),
             Err(_) => {
                 handle.abort();
                 let _ = handle.await;
-                empty()
+                StreamCapture {
+                    text: String::new(),
+                    truncated: true,
+                }
             }
         },
     }
@@ -443,12 +471,32 @@ async fn forward_text_pieces(
     }
 }
 
+#[allow(dead_code)]
 async fn execute_single(
+    correlation_id: &str,
+    cmd: &Value,
+    outbound_tx: mpsc::UnboundedSender<Value>,
+    cancel_rx: watch::Receiver<bool>,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Value {
+    execute_single_with_pipe_drain(
+        correlation_id,
+        cmd,
+        outbound_tx,
+        cancel_rx,
+        auth_rx,
+        POST_KILL_PIPE_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+async fn execute_single_with_pipe_drain(
     correlation_id: &str,
     cmd: &Value,
     outbound_tx: mpsc::UnboundedSender<Value>,
     mut cancel_rx: watch::Receiver<bool>,
     auth_rx: &mut watch::Receiver<bool>,
+    pipe_drain_timeout: Duration,
 ) -> Value {
     if !*auth_rx.borrow() {
         return error_result(correlation_id, "cancelled", 0);
@@ -504,16 +552,17 @@ async fn execute_single(
 
     let mut timed_out = false;
     let mut cancelled = false;
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
     let exit_status = tokio::select! {
         res = child.wait() => res.ok(),
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+        _ = tokio::time::sleep_until(overall_deadline) => {
             timed_out = true;
             kill_process_tree(&mut child).await;
             let _ = child.wait().await;
             None
         }
-        _ = cancel_rx.changed() => {
+        _ = wait_cancelled(&mut cancel_rx) => {
             cancelled = true;
             kill_process_tree(&mut child).await;
             let _ = child.wait().await;
@@ -527,11 +576,78 @@ async fn execute_single(
         }
     };
 
-    let drain_limit = (timed_out || cancelled).then_some(POST_KILL_PIPE_DRAIN_TIMEOUT);
-    let (stdout_cap, stderr_cap) = tokio::join!(
-        await_stream_capture(stdout_task, drain_limit),
-        await_stream_capture(stderr_task, drain_limit),
-    );
+    let (stdout_cap, stderr_cap) = if timed_out || cancelled {
+        tokio::join!(
+            await_stream_capture(stdout_task, Some(pipe_drain_timeout)),
+            await_stream_capture(stderr_task, Some(pipe_drain_timeout)),
+        )
+    } else {
+        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let drain_deadline = tokio::time::Instant::now() + remaining.min(pipe_drain_timeout);
+        let (mut stdout_task, mut stderr_task) = (stdout_task, stderr_task);
+        let mut stdout_done: Option<StreamCapture> = None;
+        let mut stderr_done: Option<StreamCapture> = None;
+        while stdout_done.is_none() || stderr_done.is_none() {
+            tokio::select! {
+                res = &mut stdout_task, if stdout_done.is_none() => {
+                    stdout_done = Some(res.unwrap_or(StreamCapture { text: String::new(), truncated: false }));
+                }
+                res = &mut stderr_task, if stderr_done.is_none() => {
+                    stderr_done = Some(res.unwrap_or(StreamCapture { text: String::new(), truncated: false }));
+                }
+                _ = tokio::time::sleep_until(drain_deadline) => {
+                    if stdout_done.is_none() {
+                        stdout_task.abort();
+                        let _ = (&mut stdout_task).await;
+                        stdout_done = Some(StreamCapture { text: String::new(), truncated: true });
+                    }
+                    if stderr_done.is_none() {
+                        stderr_task.abort();
+                        let _ = (&mut stderr_task).await;
+                        stderr_done = Some(StreamCapture { text: String::new(), truncated: true });
+                    }
+                }
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    cancelled = true;
+                    kill_process_tree(&mut child).await;
+                    if stdout_done.is_none() {
+                        stdout_task.abort();
+                        let _ = (&mut stdout_task).await;
+                        stdout_done = Some(StreamCapture { text: String::new(), truncated: true });
+                    }
+                    if stderr_done.is_none() {
+                        stderr_task.abort();
+                        let _ = (&mut stderr_task).await;
+                        stderr_done = Some(StreamCapture { text: String::new(), truncated: true });
+                    }
+                }
+                _ = wait_auth_revoked(auth_rx) => {
+                    cancelled = true;
+                    kill_process_tree(&mut child).await;
+                    if stdout_done.is_none() {
+                        stdout_task.abort();
+                        let _ = (&mut stdout_task).await;
+                        stdout_done = Some(StreamCapture { text: String::new(), truncated: true });
+                    }
+                    if stderr_done.is_none() {
+                        stderr_task.abort();
+                        let _ = (&mut stderr_task).await;
+                        stderr_done = Some(StreamCapture { text: String::new(), truncated: true });
+                    }
+                }
+            }
+        }
+        (
+            stdout_done.unwrap_or(StreamCapture {
+                text: String::new(),
+                truncated: false,
+            }),
+            stderr_done.unwrap_or(StreamCapture {
+                text: String::new(),
+                truncated: false,
+            }),
+        )
+    };
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let truncated = stdout_cap.truncated || stderr_cap.truncated;
@@ -764,9 +880,132 @@ mod tests {
         let cap = await_stream_capture(handle, Some(Duration::from_millis(50))).await;
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(cap.text.is_empty());
-        assert!(!cap.truncated);
+        assert!(cap.truncated);
         // Reader handle must have been aborted & dropped, closing our duplex read end.
         assert!(writer.write_all(b"after-abort").await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_exit_with_detached_pipe_holder_converges_marks_truncated_and_frees_slot() {
+        let worker = MachineExecWorker::with_pipe_drain_timeout_for_test(Duration::from_millis(120));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Parent sh outputs and exits 0 immediately while background grandchild holds stdout/stderr open.
+        let started = Instant::now();
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-normal-pipe-leak",
+                    "shell": "sh",
+                    "command": "printf 'parent-done\\n'; (sleep 2) &",
+                    "timeoutMs": 5_000
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        let mut chunks = String::new();
+        let mut final_msg = None;
+        while let Some(msg) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must converge well before grandchild or timeoutMs")
+        {
+            if msg["type"] == "machine.exec_result" {
+                final_msg = Some(msg);
+                break;
+            }
+            if msg["type"] == "machine.exec_chunk" {
+                chunks.push_str(msg["chunk"].as_str().unwrap_or(""));
+            }
+        }
+        let res = final_msg.expect("exec_result");
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["exitCode"], 0);
+        assert_eq!(res["timedOut"], false);
+        assert_eq!(res["truncated"], true);
+        assert!(chunks.contains("parent-done"));
+        for _ in 0..20 {
+            if worker.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(worker.active_count().await, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_exit_pipe_drain_converges_on_cancel_and_auth_revocation() {
+        // 1) Cancellation during open-pipe drain after parent exit converges immediately.
+        let worker_cancel =
+            MachineExecWorker::with_pipe_drain_timeout_for_test(Duration::from_secs(5));
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (_auth_tx1, auth_rx1) = watch::channel(true);
+        worker_cancel
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-drain-cancel",
+                    "shell": "sh",
+                    "command": "(sleep 2) &",
+                    "timeoutMs": 10_000
+                }),
+                tx1,
+                auth_rx1,
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        worker_cancel.cancel_all().await;
+        let msg = tokio::time::timeout(Duration::from_secs(1), rx1.recv())
+            .await
+            .expect("cancel during drain must converge immediately")
+            .expect("exec_result");
+        assert_eq!(msg["type"], "machine.exec_result");
+        assert_eq!(msg["ok"], false);
+        assert_eq!(msg["error"], "cancelled");
+        assert_eq!(msg["truncated"], true);
+        for _ in 0..20 {
+            if worker_cancel.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(worker_cancel.active_count().await, 0);
+
+        // 2) Auth revocation during open-pipe drain suppresses final result and frees slot.
+        let worker_auth =
+            MachineExecWorker::with_pipe_drain_timeout_for_test(Duration::from_secs(5));
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (auth_tx2, auth_rx2) = watch::channel(true);
+        worker_auth
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-drain-auth-rev",
+                    "shell": "sh",
+                    "command": "(sleep 2) &",
+                    "timeoutMs": 10_000
+                }),
+                tx2,
+                auth_rx2,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = auth_tx2.send(false);
+        for _ in 0..30 {
+            if worker_auth.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(worker_auth.active_count().await, 0);
+        assert!(rx2.try_recv().is_err());
     }
 
     #[tokio::test]

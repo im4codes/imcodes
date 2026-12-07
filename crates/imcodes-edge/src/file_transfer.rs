@@ -25,6 +25,11 @@ pub const MACHINE_DIRECT_FRAME_FINISH: u8 = 2;
 pub const MACHINE_DIRECT_FRAME_START: u8 = 3;
 pub const MAX_CACHED_ATTACHMENTS: usize = 512;
 
+/// Evicts expired attachment entries (`expires_at_ms <= now_ms`) without disturbing live capacity.
+pub fn prune_expired_attachments(map: &mut HashMap<String, AttachmentEntry>, now_ms: u64) {
+    map.retain(|_, entry| entry.expires_at_ms.is_none_or(|exp| exp > now_ms));
+}
+
 /// Prunes expired attachment entries (`expires_at_ms <= now_ms`) first, then evicts the oldest
 /// entries when `map.len() >= max_entries` so a subsequent insert keeps `len <= max_entries`.
 pub fn prune_attachment_cache(
@@ -32,7 +37,7 @@ pub fn prune_attachment_cache(
     now_ms: u64,
     max_entries: usize,
 ) {
-    map.retain(|_, entry| entry.expires_at_ms.is_none_or(|exp| exp > now_ms));
+    prune_expired_attachments(map, now_ms);
     if max_entries == 0 {
         map.clear();
         return;
@@ -54,6 +59,24 @@ pub fn prune_attachment_cache(
             map.remove(&key);
         }
     }
+}
+
+pub fn insert_bounded_attachment(
+    map: &mut HashMap<String, AttachmentEntry>,
+    key: String,
+    entry: AttachmentEntry,
+    now_ms: u64,
+    max_entries: usize,
+) {
+    prune_expired_attachments(map, now_ms);
+    if max_entries == 0 {
+        map.clear();
+        return;
+    }
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        prune_attachment_cache(map, now_ms, max_entries);
+    }
+    map.insert(key, entry);
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +142,62 @@ impl FileTransferState {
             client_uploads: Arc::new(Mutex::new(HashMap::new())),
             active_direct: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub async fn insert_attachment(&self, id: String, entry: AttachmentEntry, now_ms: u64) {
+        let mut attachments = self.attachments.lock().await;
+        insert_bounded_attachment(&mut attachments, id, entry, now_ms, MAX_CACHED_ATTACHMENTS);
+    }
+
+    pub async fn insert_uploaded_attachment(
+        &self,
+        attachment_id: String,
+        client_upload_id: Option<&str>,
+        entry: AttachmentEntry,
+        now_ms: u64,
+    ) {
+        let mut attachments = self.attachments.lock().await;
+        insert_bounded_attachment(
+            &mut attachments,
+            attachment_id,
+            entry.clone(),
+            now_ms,
+            MAX_CACHED_ATTACHMENTS,
+        );
+        if let Some(cid) = client_upload_id {
+            let mut uploads = self.client_uploads.lock().await;
+            insert_bounded_attachment(
+                &mut uploads,
+                cid.to_string(),
+                entry,
+                now_ms,
+                MAX_CACHED_ATTACHMENTS,
+            );
+        }
+    }
+
+    pub async fn lookup_client_upload(
+        &self,
+        client_upload_id: &str,
+        now_ms: u64,
+    ) -> Option<AttachmentEntry> {
+        let mut attachments = self.attachments.lock().await;
+        prune_expired_attachments(&mut attachments, now_ms);
+        let mut uploads = self.client_uploads.lock().await;
+        prune_expired_attachments(&mut uploads, now_ms);
+        let existing = uploads.get(client_upload_id).cloned()?;
+        if !attachments.contains_key(&existing.id) {
+            uploads.remove(client_upload_id);
+            return None;
+        }
+        Some(existing)
+    }
+
+    pub async fn remove_attachment_and_indexes(&self, attachment_id: &str) {
+        let mut attachments = self.attachments.lock().await;
+        attachments.remove(attachment_id);
+        let mut uploads = self.client_uploads.lock().await;
+        uploads.retain(|_, v| v.id != attachment_id);
     }
 }
 
@@ -884,11 +963,7 @@ async fn handle_path_handle(
         identity: Some(identity.clone()),
     };
     let attachment = entry.to_attachment_ref();
-    {
-        let mut attachments = state.attachments.lock().await;
-        prune_attachment_cache(&mut attachments, now_ms, MAX_CACHED_ATTACHMENTS);
-        attachments.insert(id, entry);
-    }
+    state.insert_attachment(id, entry, now_ms).await;
 
     send_if_auth(
         auth_rx,
@@ -933,12 +1008,10 @@ async fn handle_upload_fetch(
     }
 
     if let Some(client_upload_id) = msg.get("clientUploadId").and_then(|v| v.as_str()) {
-        let existing = {
-            let mut uploads = state.client_uploads.lock().await;
-            prune_attachment_cache(&mut uploads, now_epoch_ms(), MAX_CACHED_ATTACHMENTS);
-            uploads.get(client_upload_id).cloned()
-        };
-        if let Some(existing) = existing {
+        if let Some(existing) = state
+            .lookup_client_upload(client_upload_id, now_epoch_ms())
+            .await
+        {
             send_if_auth(
                 auth_rx,
                 tx,
@@ -1136,16 +1209,10 @@ async fn handle_upload_fetch(
         identity: Some(final_identity),
     };
     let attachment_ref = entry.to_attachment_ref();
-    {
-        let mut attachments = state.attachments.lock().await;
-        prune_attachment_cache(&mut attachments, now_ms, MAX_CACHED_ATTACHMENTS);
-        attachments.insert(attachment_id, entry.clone());
-    }
-    if let Some(client_upload_id) = msg.get("clientUploadId").and_then(|v| v.as_str()) {
-        let mut uploads = state.client_uploads.lock().await;
-        prune_attachment_cache(&mut uploads, now_ms, MAX_CACHED_ATTACHMENTS);
-        uploads.insert(client_upload_id.to_string(), entry);
-    }
+    let client_upload_id = msg.get("clientUploadId").and_then(|v| v.as_str());
+    state
+        .insert_uploaded_attachment(attachment_id, client_upload_id, entry, now_ms)
+        .await;
 
     send_if_auth(
         auth_rx,
@@ -1189,7 +1256,7 @@ async fn resolve_and_open_download(
         .ok_or("not_found")?;
     if let Some(exp) = entry.expires_at_ms {
         if now_epoch_ms() > exp {
-            state.attachments.lock().await.remove(attachment_id);
+            state.remove_attachment_and_indexes(attachment_id).await;
             return Err("expired");
         }
     }
@@ -1592,7 +1659,7 @@ async fn handle_delete_attachment(
         );
         return;
     }
-    state.attachments.lock().await.remove(attachment_id);
+    state.remove_attachment_and_indexes(attachment_id).await;
     send_if_auth(
         auth_rx,
         tx,
@@ -2287,7 +2354,7 @@ async fn execute_machine_direct_receive(
         identity: Some(final_identity),
     };
     let ref_val = entry.to_attachment_ref();
-    state.attachments.lock().await.insert(attachment_id, entry);
+    state.insert_attachment(attachment_id, entry, now_ms).await;
     Ok(ref_val)
 }
 
@@ -2998,6 +3065,201 @@ mod tests {
             assert_eq!(guard.len(), MAX_CACHED_ATTACHMENTS);
             assert!(!guard.contains_key("seed_0"));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lookup_client_upload_invalidates_evicted_attachment_and_preserves_full_capacity_hits() {
+        let dir = std::env::temp_dir().join(format!("imcodes_att_xref_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: dir.join("cred.json"),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+
+        let make_entry = |id: &str, created_ms: u64, expires_at_ms: Option<u64>| AttachmentEntry {
+            id: id.to_string(),
+            source: "upload".to_string(),
+            server_id: "srv-1".to_string(),
+            daemon_path: dir.join(format!("{id}.bin")),
+            original_name: format!("{id}.bin"),
+            mime: "application/octet-stream".to_string(),
+            size: 4,
+            created_at: format_iso8601_utc(created_ms),
+            expires_at: expires_at_ms.map(format_iso8601_utc),
+            expires_at_ms,
+            identity: None,
+        };
+
+        // 1. At exact MAX_CACHED_ATTACHMENTS live entries in both indexes, a lookup hit must NOT evict anything.
+        for i in 0..MAX_CACHED_ATTACHMENTS {
+            let aid = format!("att_{i}");
+            let cid = format!("cli_{i}");
+            state
+                .insert_uploaded_attachment(
+                    aid.clone(),
+                    Some(&cid),
+                    make_entry(&aid, 10_000 + i as u64, Some(999_999)),
+                    10_000 + i as u64,
+                )
+                .await;
+        }
+        assert_eq!(state.attachments.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        assert_eq!(state.client_uploads.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        let hit = state.lookup_client_upload("cli_0", 20_000).await;
+        assert_eq!(hit.as_ref().map(|e| e.id.as_str()), Some("att_0"));
+        assert_eq!(state.attachments.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        assert_eq!(state.client_uploads.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+
+        // 2. Inserting a new direct/path attachment evicts att_0 (oldest) from canonical attachments.
+        // Subsequent lookup / handle_upload_fetch for cli_0 must invalidate stale cli_0 instead of
+        // returning a broken file.upload_done whose att_0 fails download resolution.
+        state
+            .insert_attachment(
+                "direct_new".into(),
+                make_entry("direct_new", 50_000, Some(999_999)),
+                50_000,
+            )
+            .await;
+        assert_eq!(state.attachments.lock().await.len(), MAX_CACHED_ATTACHMENTS);
+        assert!(!state.attachments.lock().await.contains_key("att_0"));
+        assert!(state.lookup_client_upload("cli_0", 50_000).await.is_none());
+        assert!(!state.client_uploads.lock().await.contains_key("cli_0"));
+
+        // Re-verify through handle_upload_fetch when cli_1 is orphaned in client_uploads:
+        state.attachments.lock().await.remove("att_1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        handle_upload_fetch(
+            &state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "up_retry_evicted",
+                "clientUploadId": "cli_1",
+                "filename": "att_1.bin",
+                "size": 4
+            }),
+            &tx,
+            &mut auth_rx,
+        )
+        .await;
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply["type"], "file.upload_error");
+        assert_eq!(reply["message"], "missing_download_url");
+        assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_machine_direct_receive_enforces_max_cached_attachments() {
+        use tokio::io::AsyncWriteExt;
+        let dir = std::env::temp_dir().join(format!("imcodes_dir_cap_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: dir.join("cred.json"),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+
+        for i in 0..MAX_CACHED_ATTACHMENTS {
+            let id = format!("old_{i}");
+            state
+                .insert_attachment(
+                    id.clone(),
+                    AttachmentEntry {
+                        id,
+                        source: "local".into(),
+                        server_id: "srv-1".into(),
+                        daemon_path: dir.join("stub.bin"),
+                        original_name: "stub.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        size: 1,
+                        created_at: format_iso8601_utc(1_000 + i as u64),
+                        expires_at: None,
+                        expires_at_ms: None,
+                        identity: None,
+                    },
+                    1_000 + i as u64,
+                )
+                .await;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap = B64URL.encode([0x42u8; 32]);
+        let req_id = "req_direct_cap";
+        let src_nonce = "src_nonce_456";
+        let cap_clone = cap.clone();
+        let peer_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hello_line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                sock.read_exact(&mut b).await.unwrap();
+                if b[0] == b'\n' {
+                    break;
+                }
+                hello_line.push(b[0]);
+            }
+            let tgt_hello: Value = serde_json::from_slice(&hello_line).unwrap();
+            let tgt_nonce = tgt_hello["nonce"].as_str().unwrap();
+            let src_proof = create_machine_direct_proof(
+                &cap_clone,
+                "source",
+                req_id,
+                tgt_nonce,
+                Some(src_nonce),
+                0,
+            )
+            .unwrap();
+            let src_hello = format!(
+                "{{\"nonce\":\"{src_nonce}\",\"proof\":\"{src_proof}\"}}\n"
+            );
+            sock.write_all(src_hello.as_bytes()).await.unwrap();
+
+            let key = derive_machine_direct_key(&cap_clone, tgt_nonce, src_nonce, req_id).unwrap();
+            let mut f0 = vec![MACHINE_DIRECT_FRAME_DATA];
+            f0.extend_from_slice(b"direct-payload");
+            let c0 = encrypt_machine_direct_frame(&key, req_id, 0, &f0).unwrap();
+            sock.write_all(&c0).await.unwrap();
+
+            let c1 = encrypt_machine_direct_frame(&key, req_id, 1, &[MACHINE_DIRECT_FRAME_FINISH]).unwrap();
+            sock.write_all(&c1).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let msg = json!({
+            "type": "file.machine_direct.fetch",
+            "requestId": req_id,
+            "capability": cap,
+            "candidates": [{ "host": "127.0.0.1", "port": addr.port() }],
+            "sanitizedName": "direct.txt",
+        });
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        let att_ref = execute_machine_direct_receive(&state, &msg, req_id, &mut auth_rx)
+            .await
+            .expect("direct receive succeeds");
+        peer_task.await.unwrap();
+
+        let attachments = state.attachments.lock().await;
+        assert_eq!(attachments.len(), MAX_CACHED_ATTACHMENTS);
+        assert!(attachments.contains_key(att_ref["id"].as_str().unwrap()));
+        assert!(!attachments.contains_key("old_0"));
+        drop(attachments);
         let _ = fs::remove_dir_all(&dir);
     }
 }
