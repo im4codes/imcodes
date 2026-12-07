@@ -574,6 +574,26 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
           })));
           return;
         }
+        if (req.url?.startsWith('/status-204')) {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.url?.startsWith('/status-205')) {
+          res.writeHead(205);
+          res.end();
+          return;
+        }
+        if (req.url?.startsWith('/status-304')) {
+          res.writeHead(304);
+          res.end();
+          return;
+        }
+        if (req.url?.startsWith('/non-envelope-502')) {
+          res.writeHead(502, { 'content-type': 'text/plain' });
+          res.end('Bad Gateway');
+          return;
+        }
         if (req.url?.startsWith('/silent')) {
           // Hold request open without responding to verify client AbortSignal tears down real socket
           return;
@@ -629,6 +649,53 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
         withLongMachineHttpDeadline(50, undefined, (signal) =>
           postLongMachineJsonWithNodeHttp(`${realServerUrl}/silent`, { 'content-type': 'application/json' }, '{}', signal)),
       ).rejects.toThrow();
+
+      // Standard null-body (204/205/304) and non-envelope (502) responses must resolve cleanly as indeterminate on both clients
+      for (const path of ['/status-204', '/status-205', '/status-304', '/non-envelope-502']) {
+        const execNoBody = await execRemote({
+          ...base,
+          serverUrl: `${realServerUrl}${path}`,
+          command: 'echo ok',
+        });
+        expect(execNoBody.outcome, path).toBe('dispatched_no_result');
+
+        const cuNoBody = await computerUseCall({
+          serverUrl: `${realServerUrl}${path}`,
+          sourceServerId: 'src-1',
+          sourceToken: 'tok-1',
+          targetServerId: 'tgt-1',
+          tool: 'shell_session1',
+        });
+        expect(cuNoBody.outcome, path).toBe('dispatched_no_result');
+      }
+
+      // Counterexample: response adaptation error (e.g. invalid status code) inside req.on('response') must reject cleanly & destroy streams instead of throwing out of event listener
+      const { EventEmitter } = await import('node:events');
+      const { PassThrough } = await import('node:stream');
+      const fakeReq = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        setTimeout: vi.fn(),
+        end: () => {
+          const brokenRes = Object.assign(new PassThrough(), {
+            statusCode: 999,
+            statusMessage: 'Broken',
+            headers: {},
+          });
+          fakeReq.emit('response', brokenRes);
+          expect(brokenRes.destroyed).toBe(true);
+        },
+        destroy: function () { this.destroyed = true; return this; },
+      });
+      await expect(
+        postLongMachineJsonWithNodeHttp(
+          `${realServerUrl}/broken`,
+          { 'content-type': 'application/json' },
+          '{}',
+          new AbortController().signal,
+          () => fakeReq as unknown as import('node:http').ClientRequest,
+        ),
+      ).rejects.toThrow();
+      expect(fakeReq.destroyed).toBe(true);
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

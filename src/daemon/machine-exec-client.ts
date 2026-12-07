@@ -114,6 +114,41 @@ const SAFE_DIAGNOSTIC_TEXT_MAX_CHARS = 160;
 export const MACHINE_HTTP_CLIENT_BUFFER_MS = 45_000;
 export const MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS = REMOTE_EXEC_MAX_TIMEOUT_MS + 60_000;
 
+const NODE_HTTP_NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/**
+ * Convert a Node `IncomingMessage` to a standard Fetch `Response`, handling
+ * every WHATWG null-body status (`101`, `204`, `205`, `304`) safely.
+ */
+export function adaptNodeHttpResponse(res: http.IncomingMessage): Response {
+  const resHeaders = new Headers();
+  for (const [key, value] of Object.entries(res.headers)) {
+    if (Array.isArray(value)) {
+      for (const entry of value) resHeaders.append(key, entry);
+    } else if (typeof value === 'string') {
+      resHeaders.set(key, value);
+    }
+  }
+  const status = res.statusCode ?? 500;
+  const isNullBody = NODE_HTTP_NULL_BODY_STATUSES.has(status);
+  if (isNullBody) {
+    res.resume();
+  }
+  const webBody = isNullBody
+    ? null
+    : (Readable.toWeb(res) as ReadableStream<Uint8Array>);
+  return new Response(webBody, {
+    status,
+    statusText: res.statusMessage ?? '',
+    headers: resHeaders,
+  });
+}
+
+export type NodeHttpRequestFactory = (
+  url: URL,
+  options: http.RequestOptions,
+) => http.ClientRequest;
+
 /**
  * Default Node HTTP(S) POST helper used when callers do not inject `fetchImpl`.
  * Uses Node's built-in `http`/`https` modules (no runtime external dependency
@@ -126,31 +161,29 @@ export function postLongMachineJsonWithNodeHttp(
   headers: Record<string, string>,
   body: string,
   signal: AbortSignal,
+  requestFactory?: NodeHttpRequestFactory,
 ): Promise<Response> {
   if (signal.aborted) {
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
   }
-  const parsed = new URL(url);
-  const client = parsed.protocol === 'https:' ? https : http;
-  const bodyBuffer = Buffer.from(body, 'utf8');
   return new Promise<Response>((resolve, reject) => {
     let settled = false;
+    let req: http.ClientRequest | null = null;
     let responseStream: http.IncomingMessage | null = null;
-    const req = client.request(parsed, {
-      method: 'POST',
-      headers: {
-        ...headers,
-        'content-length': String(bodyBuffer.byteLength),
-      },
-    });
-    // Ensure Node socket idle timer never cuts off quiet builds before our AbortSignal fires.
-    req.setTimeout(0);
     const cleanupAbort = () => {
       signal.removeEventListener('abort', onAbort);
     };
+    const failOnce = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      if (responseStream && !responseStream.destroyed) responseStream.destroy();
+      if (req && !req.destroyed) req.destroy();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
     const onAbort = () => {
       const err = signal.reason instanceof Error ? signal.reason : new Error('aborted');
-      req.destroy(err);
+      req?.destroy(err);
       if (responseStream && !responseStream.destroyed) {
         responseStream.destroy(err);
       }
@@ -160,42 +193,46 @@ export function postLongMachineJsonWithNodeHttp(
         reject(err);
       }
     };
-    signal.addEventListener('abort', onAbort, { once: true });
-    req.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        cleanupAbort();
-        reject(err);
-      }
-    });
-    req.on('response', (res) => {
-      if (settled) {
-        res.destroy();
-        return;
-      }
-      settled = true;
-      responseStream = res;
-      res.once('close', cleanupAbort);
-      res.once('end', cleanupAbort);
-      const resHeaders = new Headers();
-      for (const [key, value] of Object.entries(res.headers)) {
-        if (Array.isArray(value)) {
-          for (const entry of value) resHeaders.append(key, entry);
-        } else if (typeof value === 'string') {
-          resHeaders.set(key, value);
+
+    try {
+      const parsed = new URL(url);
+      const makeRequest: NodeHttpRequestFactory = requestFactory
+        ?? ((target, opts) => (target.protocol === 'https:' ? https : http).request(target, opts));
+      const bodyBuffer = Buffer.from(body, 'utf8');
+      req = makeRequest(parsed, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'content-length': String(bodyBuffer.byteLength),
+        },
+      });
+      // Ensure Node socket idle timer never cuts off quiet builds before our AbortSignal fires.
+      req.setTimeout(0);
+      signal.addEventListener('abort', onAbort, { once: true });
+      req.on('error', (err) => {
+        failOnce(err);
+      });
+      req.on('response', (res) => {
+        if (settled) {
+          res.destroy();
+          return;
         }
-      }
-      const status = res.statusCode ?? 500;
-      const webBody = status === 204 || status === 304
-        ? null
-        : (Readable.toWeb(res) as ReadableStream<Uint8Array>);
-      resolve(new Response(webBody, {
-        status,
-        statusText: res.statusMessage ?? '',
-        headers: resHeaders,
-      }));
-    });
-    req.end(bodyBuffer);
+        try {
+          const response = adaptNodeHttpResponse(res);
+          settled = true;
+          responseStream = res;
+          res.once('close', cleanupAbort);
+          res.once('end', cleanupAbort);
+          resolve(response);
+        } catch (err) {
+          responseStream = res;
+          failOnce(err);
+        }
+      });
+      req.end(bodyBuffer);
+    } catch (err) {
+      failOnce(err);
+    }
   });
 }
 
