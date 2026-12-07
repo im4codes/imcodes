@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { resetDaemonCliControlState, setDaemonCliControlEnabled } from '../../src/daemon/cli-control-state.js';
 import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
+import { getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
 import {
   PROCESS_SHARED_MACHINE_IDLE_GUARD_MS,
   PROCESS_SHARED_MACHINE_WINDOW_QUIET_MS,
@@ -8,6 +9,7 @@ import {
   bindProcessSharedMachineCommand,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
   clearProcessSharedMachineAuthoritiesForTests,
+  markTreeSessionIdle,
   readActiveTreeAuthorityForSession,
   readProcessSharedMachineAuthority,
   refreshOwnerTurnAuthorityForSession,
@@ -709,6 +711,102 @@ describe('process session: origin chain rows', () => {
       requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
     })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
     expect(readProcessSharedMachineAuthority(SESSION, identity, 8_120, true)).toEqual(CLOSED);
-    resetDaemonCliControlState();
+
+    // Same surviving session marked idle (`state: 'idle'` + markTreeSessionIdle) preserves pending/denied lock
+    // across disconnect & reconnect until the next scheduled/normal wakeup revalidates or explicit removal clears it.
+    clearProcessSharedMachineAuthoritiesForTests();
+    const idleLifecycleBase = {
+      name: SESSION,
+      projectName: 'idle-lifecycle',
+      projectDir: '/tmp/idle-lifecycle',
+      agentType: 'claude-code' as const,
+      role: 'brain' as const,
+      state: 'running' as const,
+      createdAt: 9_000,
+      updatedAt: 9_000,
+      ...identity,
+    };
+    try {
+      upsertSession(idleLifecycleBase);
+      const liveSession = getSession(SESSION)!;
+      const liveIdentity = {
+        sessionInstanceId: liveSession.sessionInstanceId!,
+        runtimeEpoch: liveSession.runtimeEpoch!,
+      };
+      bindProcessSharedMachineCommand(SESSION, liveSession, { data: 'run\r', ownerMachineAuthority: 'trg_idle_transient' }, 9_000);
+      await expect(refreshOwnerTurnAuthorityForSession({
+        sessionName: SESSION,
+        identity: liveIdentity,
+        usedAuthority: 'trg_idle_transient',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+      })).resolves.toEqual({ retry: false, reason: 'ws_unavailable' });
+      // Transition same session cleanly to idle (`activeSessions.size === 0`) before disconnect
+      upsertSession({ ...liveSession, state: 'idle' });
+      markTreeSessionIdle(SESSION, 9_010);
+      expect(readActiveTreeAuthorityForSession(SESSION)?.activeSessionCount).toBe(0);
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readActiveTreeAuthorityForSession(SESSION)).toMatchObject({
+        kind: 'owner',
+        ownerRefreshState: 'denied',
+        ownerRefreshReason: 'ws_unavailable',
+      });
+      // Next scheduled/idle wakeup (`sessionRunning: false`) sees fail-closed until Option 1 confirms recovery
+      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_020, false)).toEqual(CLOSED);
+      await expect(revalidateDeniedOwnerTurnAuthorityForSession({
+        sessionName: SESSION,
+        identity: liveIdentity,
+        sessionRunning: false,
+        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+      })).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
+      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_030, false)).toEqual(OPEN);
+
+      // Explicit refusal on an idle surviving tree stays fail-closed across disconnect until real removal/replacement
+      clearProcessSharedMachineAuthoritiesForTests();
+      upsertSession({ ...liveSession, state: 'running' });
+      bindProcessSharedMachineCommand(SESSION, getSession(SESSION)!, { data: 'run\r', ownerMachineAuthority: 'trg_idle_refused' }, 9_100);
+      await expect(refreshOwnerTurnAuthorityForSession({
+        sessionName: SESSION,
+        identity: liveIdentity,
+        usedAuthority: 'trg_idle_refused',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: false, reason: 'shared_tree_turn_unverified' }),
+      })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+      upsertSession({ ...getSession(SESSION)!, state: 'idle' });
+      markTreeSessionIdle(SESSION, 9_110);
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_120, false)).toEqual(CLOSED);
+      await expect(revalidateDeniedOwnerTurnAuthorityForSession({
+        sessionName: SESSION,
+        identity: liveIdentity,
+        sessionRunning: false,
+        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+      })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+      expect(readProcessSharedMachineAuthority(SESSION, liveIdentity, 9_130, false)).toEqual(CLOSED);
+
+      // Replaced / stopped session identity does not inherit old instance lock; disconnect clears stopped lock
+      const replacedIdentity = { sessionInstanceId: 'replaced-inst', runtimeEpoch: 'replaced-epoch' };
+      expect(readProcessSharedMachineAuthority(SESSION, replacedIdentity, 9_140, false)).toEqual(OPEN);
+      upsertSession({ ...getSession(SESSION)!, state: 'stopped' });
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readActiveTreeAuthorityForSession(SESSION)).toBeNull();
+
+      // Explicit removal cleans up any remaining lock
+      const removedRec = getSession(SESSION)!;
+      const removedIdentity = { sessionInstanceId: removedRec.sessionInstanceId!, runtimeEpoch: removedRec.runtimeEpoch! };
+      bindProcessSharedMachineCommand(SESSION, removedRec, { data: 'run\r', ownerMachineAuthority: 'trg_remove_cleanup' }, 9_200);
+      await expect(refreshOwnerTurnAuthorityForSession({
+        sessionName: SESSION,
+        identity: removedIdentity,
+        usedAuthority: 'trg_remove_cleanup',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: false, reason: 'shared_tree_turn_unverified' }),
+      })).resolves.toEqual({ retry: false, reason: 'shared_tree_turn_unverified' });
+      removeSession(SESSION);
+      expect(readActiveTreeAuthorityForSession(SESSION)).toBeNull();
+    } finally {
+      removeSession(SESSION);
+      resetDaemonCliControlState();
+    }
   });
 });

@@ -66,6 +66,7 @@ import {
   bindProcessSharedMachineCommand,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
   clearProcessSharedMachineAuthoritiesForTests,
+  markTreeSessionIdle,
   readActiveTreeAuthorityForSession,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
@@ -1038,6 +1039,29 @@ describe('hook endpoint authority against a real listener', () => {
 
       // Control plane reconnects -> next normal loadOwnerHook() call automatically revalidates Option 1 and recovers!
       linkGen = 11;
+      linkConnected = true;
+      await expect(loadOwnerHook()).resolves.toBeNull();
+
+      // Same surviving session transitions to idle (`markTreeSessionIdle`) before disconnect -> lock still persists
+      // and next scheduled/normal wakeup after reconnect automatically revalidates & recovers!
+      clearProcessSharedMachineAuthoritiesForTests();
+      linkConnected = false;
+      linkGen = 12;
+      bindProcessSharedMachineCommand(ownerSession, pendingOwnerSession, {
+        data: 'run\r',
+        ownerMachineAuthority: 'trg_hook_idle_dc',
+      }, Date.now());
+      await expect(refreshOwner('trg_hook_idle_dc')).resolves.toEqual({ retry: false, reason: 'ws_disconnected' });
+      pendingOwnerSession.state = 'idle';
+      markTreeSessionIdle(ownerSession);
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readActiveTreeAuthorityForSession(ownerSession)).toMatchObject({
+        kind: 'owner',
+        ownerRefreshState: 'denied',
+        ownerRefreshReason: 'ws_disconnected',
+      });
+      await expect(loadOwnerHook()).rejects.toMatchObject({ statusCode: 403 });
+      linkGen = 13;
       linkConnected = true;
       await expect(loadOwnerHook()).resolves.toBeNull();
     } finally {
