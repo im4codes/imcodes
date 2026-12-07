@@ -131,6 +131,37 @@ pub fn select_active_interactive_user_session(
     Err("ambiguous_interactive_user_sessions".to_string())
 }
 
+/// Evaluates whether an already-running Session-0 -> ordinary-desktop worker session
+/// still holds an active, unlocked, user-authenticated session. Any lock transition,
+/// unknown lock state, session switch, disconnect, or lost user token fails closed.
+pub fn check_running_ordinary_session_still_valid(
+    expected_session_id: u32,
+    console_session_id: Option<u32>,
+    session_state: Option<WtsSessionState>,
+    has_user_token: bool,
+    lock_state: SessionLockState,
+) -> Result<(), &'static str> {
+    if expected_session_id == 0 {
+        return Err("invalid_expected_session");
+    }
+    if let Some(console_sid) = console_session_id {
+        if console_sid == 0 || console_sid == 0xFFFF_FFFF || console_sid != expected_session_id {
+            return Err("session_changed");
+        }
+    }
+    if session_state != Some(WtsSessionState::Active) {
+        return Err("session_no_longer_active");
+    }
+    if !has_user_token {
+        return Err("session_user_token_lost");
+    }
+    match lock_state {
+        SessionLockState::Unlocked => Ok(()),
+        SessionLockState::Locked => Err("session_locked"),
+        SessionLockState::Unknown => Err("session_lock_state_unknown"),
+    }
+}
+
 /// Validates that `user_sid` is a concrete Windows user account SID safe for SDDL
 /// embedding and rejects wildcard/group/service SIDs (`S-1-1-0`, `S-1-5-11`,
 /// `S-1-5-4`, `S-1-5-18`, `S-1-5-19`, `S-1-5-20`, `S-1-5-32-*`) as well as
@@ -232,7 +263,8 @@ pub fn build_worker_command_line(worker_exe: &Path, pipe_path: &str, nonce: &str
 #[cfg(windows)]
 mod win32 {
     use super::{
-        build_pipe_security_sddl, build_worker_command_line, select_active_interactive_user_session,
+        build_pipe_security_sddl, build_worker_command_line,
+        check_running_ordinary_session_still_valid, select_active_interactive_user_session,
         ActiveUserSessionTarget, SessionLockState, WtsSessionCandidate, WtsSessionState,
     };
     use std::ffi::c_void;
@@ -257,6 +289,7 @@ mod win32 {
     const SECURITY_IMPERSONATION: i32 = 2;
     const TOKEN_PRIMARY: i32 = 1;
     const TOKEN_USER_CLASS: i32 = 1;
+    const WTS_CONNECT_STATE_CLASS: i32 = 8;
     const WTS_SESSION_INFO_EX_CLASS: i32 = 25;
     const WTS_INFO_EX_MIN_HEADER_BYTES: DWORD = 20;
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
@@ -506,6 +539,10 @@ mod win32 {
     }
 
     impl PreparedActiveUserLaunch {
+        pub fn session_id(&self) -> u32 {
+            self.target.session_id
+        }
+
         pub fn create_secured_named_pipe(&self, pipe_path: &str) -> Result<NamedPipeServer, String> {
             let sddl = build_pipe_security_sddl(&self.user_sid)?;
             let sddl_wide = to_wide_null(&sddl);
@@ -680,6 +717,45 @@ mod win32 {
         }
         let _guard = OwnedHandle::from_raw(token);
         true
+    }
+
+    fn query_session_connect_state(session_id: u32) -> Option<WtsSessionState> {
+        let mut buf: LPWSTR = ptr::null_mut();
+        let mut bytes: DWORD = 0;
+        let ok = unsafe {
+            WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session_id,
+                WTS_CONNECT_STATE_CLASS,
+                &mut buf,
+                &mut bytes,
+            )
+        };
+        if ok == 0 || buf.is_null() {
+            return None;
+        }
+        let _guard = WtsMemoryGuard(buf.cast::<c_void>());
+        if bytes < std::mem::size_of::<u32>() as DWORD {
+            return None;
+        }
+        let raw_state = unsafe { ptr::read_unaligned(buf.cast::<u32>()) };
+        Some(WtsSessionState::from_raw(raw_state))
+    }
+
+    /// Re-verifies at runtime that an active ordinary-desktop session remains active,
+    /// console-bound (when console ID is valid), user-authenticated, and unlocked.
+    pub fn verify_running_active_user_session(expected_session_id: u32) -> Result<(), &'static str> {
+        let active_console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        let state = query_session_connect_state(expected_session_id);
+        let has_token = has_user_token(expected_session_id);
+        let lock_state = query_session_lock_state(expected_session_id);
+        check_running_ordinary_session_still_valid(
+            expected_session_id,
+            Some(active_console_sid),
+            state,
+            has_token,
+            lock_state,
+        )
     }
 
     fn query_session_lock_state(session_id: u32) -> SessionLockState {
@@ -887,7 +963,7 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub(crate) use win32::prepare_active_user_launch;
+pub(crate) use win32::{prepare_active_user_launch, verify_running_active_user_session};
 
 #[cfg(test)]
 mod tests {
@@ -1091,5 +1167,82 @@ mod tests {
         assert_eq!(quote_windows_arg(r"a b\"), r#""a b\\""#);
         assert_eq!(quote_windows_arg(r#"x"y"#), r#""x\"y""#);
         assert_eq!(quote_windows_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn running_ordinary_session_check_fails_closed_on_lock_unknown_disconnect_switch_or_token_loss() {
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(1),
+                Some(WtsSessionState::Active),
+                true,
+                SessionLockState::Unlocked,
+            ),
+            Ok(())
+        );
+        // Locking an already-running session MUST fail closed immediately.
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(1),
+                Some(WtsSessionState::Active),
+                true,
+                SessionLockState::Locked,
+            ),
+            Err("session_locked")
+        );
+        // Unknown lock state MUST fail closed.
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(1),
+                Some(WtsSessionState::Active),
+                true,
+                SessionLockState::Unknown,
+            ),
+            Err("session_lock_state_unknown")
+        );
+        // Fast user switching / console change / disconnect / token loss MUST fail closed.
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(2),
+                Some(WtsSessionState::Active),
+                true,
+                SessionLockState::Unlocked,
+            ),
+            Err("session_changed")
+        );
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(0xFFFF_FFFF),
+                Some(WtsSessionState::Active),
+                true,
+                SessionLockState::Unlocked,
+            ),
+            Err("session_changed")
+        );
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(1),
+                Some(WtsSessionState::Disconnected),
+                true,
+                SessionLockState::Unlocked,
+            ),
+            Err("session_no_longer_active")
+        );
+        assert_eq!(
+            check_running_ordinary_session_still_valid(
+                1,
+                Some(1),
+                Some(WtsSessionState::Active),
+                false,
+                SessionLockState::Unlocked,
+            ),
+            Err("session_user_token_lost")
+        );
     }
 }

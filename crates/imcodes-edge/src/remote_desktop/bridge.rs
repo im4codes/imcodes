@@ -813,11 +813,16 @@ async fn ensure_worker_started(
                         crate::remote_desktop::ipc::WorkerInboundOutcome::Ignore => {}
                     }
                 }
-                WorkerEvent::Disconnected(_reason) => {
+                WorkerEvent::Disconnected(reason) => {
+                    let term_reason = if reason == "protected_desktop" {
+                        "protected_desktop"
+                    } else {
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+                    };
                     cleanup_worker_generation_and_fail_sessions(
                         &inner_ev,
                         Some(gen_id),
-                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        term_reason,
                     )
                     .await;
                     break;
@@ -1008,6 +1013,11 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
             }
         }
         Err(Ok(err)) => {
+            let term_reason = if err == "protected_desktop" {
+                "protected_desktop"
+            } else {
+                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
+            };
             if !is_teardown {
                 send_to_origin_if_active(
                     inner,
@@ -1018,7 +1028,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                         &rid,
                         &sid,
                         &cap,
-                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        term_reason,
                         Some(&err),
                     ),
                 );
@@ -1026,7 +1036,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
             cleanup_worker_generation_and_fail_sessions(
                 inner,
                 Some(conn_gen),
-                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                term_reason,
             )
             .await;
         }
@@ -3338,6 +3348,133 @@ mod tests {
             "unconfirmed dropped exit_tx must leave pending_cleanups dirty even after reaper settles"
         );
         assert!(bridge.is_upgrade_blocked());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_lock_disconnect_terminates_active_session_as_protected_desktop_and_refuses_restart() {
+        let dir = std::env::temp_dir().join(format!("rd_br_lock_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        struct LockGateLauncher {
+            locked: Arc<std::sync::atomic::AtomicBool>,
+            spawn_count: Arc<AtomicUsize>,
+            ev_tx_slot: Arc<StdMutex<Option<mpsc::UnboundedSender<WorkerEvent>>>>,
+        }
+        impl WorkerLauncher for LockGateLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let locked = Arc::clone(&self.locked);
+                let spawn_count = Arc::clone(&self.spawn_count);
+                let ev_tx_slot = Arc::clone(&self.ev_tx_slot);
+                Box::pin(async move {
+                    spawn_count.fetch_add(1, Ordering::AcqRel);
+                    if locked.load(Ordering::Acquire) {
+                        return Err("session_locked".to_string());
+                    }
+                    *ev_tx_slot.lock().unwrap() = Some(event_tx);
+                    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
+                    tokio::spawn(async move {
+                        while cmd_rx.recv().await.is_some() {}
+                    });
+                    let closed = Arc::new(StdMutex::new(false));
+                    let (_closed_tx, closed_rx) = watch::channel(true);
+                    let (_exit_tx, exit_rx) = watch::channel(true);
+                    Ok((
+                        WorkerSessionHandle::from_raw_with_close_for_test(
+                            cmd_tx,
+                            connection_generation,
+                            None,
+                            closed,
+                            closed_rx,
+                            Some(exit_rx),
+                        ),
+                        None,
+                    ))
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                vec![sample_cap().to_string()]
+            }
+        }
+
+        let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let ev_tx_slot = Arc::new(StdMutex::new(None));
+        let launcher = Arc::new(LockGateLauncher {
+            locked: Arc::clone(&locked),
+            spawn_count: Arc::clone(&spawn_count),
+            ev_tx_slot: Arc::clone(&ev_tx_slot),
+        });
+
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_lock"),
+            &out_tx,
+            &auth_rx,
+        ));
+        for _ in 0..40 {
+            if bridge.inner.worker_handle.lock().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Lock desktop mid-session: watchdog disconnect stops session with `protected_desktop`
+        // and does NOT auto-restart a second worker.
+        locked.store(true, Ordering::Release);
+        let ev_tx = ev_tx_slot.lock().unwrap().take().unwrap();
+        let _ = ev_tx.send(WorkerEvent::Disconnected("protected_desktop".to_string()));
+
+        let term1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term1["reason"], "protected_desktop");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Subsequent prepare while still locked is refused cleanly (`session_locked`).
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_lock_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term2["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(term2["detail"], "session_locked");
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
