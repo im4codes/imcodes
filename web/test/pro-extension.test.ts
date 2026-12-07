@@ -10,6 +10,7 @@ import {
   getNativeProLiveActivityPushTokens,
   hasNativeProPlugin,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
+  noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProPaywall,
   openNativeProSettings,
   polishTranscriptViaNativePro,
@@ -855,7 +856,7 @@ describe('pro-extension thin Capacitor bridge', () => {
     malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: 'true' });
     expect(receivedPrefs).toEqual([]);
 
-    // Shared deduplication + failed write does NOT mark confirmed + rapid reverse toggle suppresses stale echo
+    // Shared deduplication + failed write does NOT mark confirmed
     setMock.mockRejectedValueOnce(new Error('transient'));
     await setNativeProLiveActivityPreferences(false);
     expect(setMock).toHaveBeenCalledTimes(1);
@@ -864,16 +865,45 @@ describe('pro-extension thin Capacitor bridge', () => {
     await setNativeProLiveActivityPreferences(false);
     expect(setMock).toHaveBeenCalledTimes(2);
 
-    let resolveSlowTrue: (() => void) | undefined;
-    setMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveSlowTrue = r; }));
-    const slowToggle = setNativeProLiveActivityPreferences(true);
-    await vi.waitFor(() => expect(resolveSlowTrue).toBeTypeOf('function'));
+    // Silent native setter contract (postNotification: false): rapid Web false->true writes followed
+    // immediately by a real native user event (false) must deliver immediately (never swallowed)
+    // and supersede queued/in-flight older setter writes.
+    let resolveInFlightFalse: (() => void) | undefined;
+    setMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveInFlightFalse = r; }));
+    const queuedFalse = setNativeProLiveActivityPreferences(true);
+    await vi.waitFor(() => expect(resolveInFlightFalse).toBeTypeOf('function'));
+    const queuedBackFalse = setNativeProLiveActivityPreferences(false);
+    const queuedBackTrue = setNativeProLiveActivityPreferences(true);
+
+    // Simulate real native user switching to false while `true` write is in-flight and `false`/`true` are queued
     malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
-    expect(receivedPrefs).toEqual([]);
-    resolveSlowTrue!();
-    await slowToggle;
-    malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
-    expect(receivedPrefs).toEqual([{ event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: false } }]);
+    expect(receivedPrefs).toEqual([
+      { event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: false } },
+    ]);
+    // Handler marks native choice confirmed: queued stale writes are cancelled by seq, and
+    // because an opposite `true` write was mid-flight, one corrective `false` write reconciles native.
+    noteNativeProLiveActivityPreferenceConfirmed(false);
+    resolveInFlightFalse!();
+    await Promise.all([queuedFalse, queuedBackFalse, queuedBackTrue]);
+    // Wait for corrective write queued behind the in-flight `true` write
+    await setNativeProLiveActivityPreferences(false);
+    expect(setMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: false }, // initial failed attempt
+      { mainSessionsOnly: false }, // retry succeeded
+      { mainSessionsOnly: true },  // in-flight when user tapped native false
+      { mainSessionsOnly: false }, // corrective reconciliation after in-flight opposite write (queued stale true skipped!)
+    ]);
+
+    // When idle (no opposite write in flight), noteNativeProLiveActivityPreferenceConfirmed emits zero extra writes
+    setMock.mockClear();
+    malformedListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: true });
+    noteNativeProLiveActivityPreferenceConfirmed(true);
+    await setNativeProLiveActivityPreferences(true);
+    expect(setMock).not.toHaveBeenCalled();
+    expect(receivedPrefs).toEqual([
+      { event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: false } },
+      { event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: true } },
+    ]);
     unsub();
 
     // Shared projection parity: main permission, blocked task with idle main, cross-server same-name main/sub, known non-prefix sub

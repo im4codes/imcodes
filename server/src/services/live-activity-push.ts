@@ -109,7 +109,10 @@ interface UnresolvedWaitEntry {
 let liveActivityDebounceMs = DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS;
 let liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
+export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state';
+
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingDebounceReasons = new Map<string, LiveActivityUpdateReason>();
 const lastDispatchedDigests = new Map<string, { digest: string; at: number }>();
 const pendingStartFlightByUser = new Map<string, { startedAt: number; tokenKey: string }>();
 const unresolvedWaitByServerSession = new Map<string, UnresolvedWaitEntry>();
@@ -134,6 +137,7 @@ export function resetLiveActivityPushForTesting(): void {
     clearTimeout(timer);
   }
   pendingDebounceTimers.clear();
+  pendingDebounceReasons.clear();
   lastDispatchedDigests.clear();
   pendingStartFlightByUser.clear();
   unresolvedWaitByServerSession.clear();
@@ -145,6 +149,7 @@ export function cancelPendingLiveActivityTimers(): void {
     clearTimeout(timer);
   }
   pendingDebounceTimers.clear();
+  pendingDebounceReasons.clear();
 }
 
 export function clearLiveActivityPendingStartForUser(userId: string): void {
@@ -359,11 +364,19 @@ async function buildContentStateForUser(
   startEligible: boolean;
   oldestActiveStartedAt: number;
   skippedByServerMute: boolean;
+  accessLookupFailed: boolean;
+  onlineEnabledServerCount: number;
+  localBridgeCount: number;
+  hasUnobservedOnlineServer: boolean;
 }> {
-  const accesses = await resolveGlobalTaskAccessDetailsForUser(db, userId, nowMs).catch(() => ({
-    accesses: [],
-    earliestExpiresAt: null,
-  }));
+  let accessLookupFailed = false;
+  const accesses = await resolveGlobalTaskAccessDetailsForUser(db, userId, nowMs).catch(() => {
+    accessLookupFailed = true;
+    return {
+      accesses: [],
+      earliestExpiresAt: null,
+    };
+  });
   const accessByServerId = new Map(accesses.accesses.map((a) => [a.server.id, a]));
   const allServerIds = accesses.accesses.map((a) => a.server.id);
   const enabledServerIds = resolveEffectivePushEnabledServerIds(rawEnabledServerIds, allServerIds);
@@ -391,6 +404,10 @@ async function buildContentStateForUser(
         startEligible: false,
         oldestActiveStartedAt: nowMs,
         skippedByServerMute: true,
+        accessLookupFailed: false,
+        onlineEnabledServerCount: 0,
+        localBridgeCount: 0,
+        hasUnobservedOnlineServer: false,
       };
     }
   }
@@ -403,6 +420,21 @@ async function buildContentStateForUser(
   const bridgeSnapshots = bridgeProvider && enabledServerIds.length > 0
     ? bridgeProvider.getUserServerSnapshots(userId, enabledServerSet)
     : [];
+  const localBridgeServerIds = new Set(bridgeSnapshots.map((s) => s.serverId));
+  const snapshotOnlineByServerId = new Map((snapshot?.servers ?? []).map((s) => [s.id, Boolean(s.online)]));
+  let onlineEnabledServerCount = 0;
+  let hasUnobservedOnlineServer = false;
+  for (const serverId of enabledServerSet) {
+    const access = accessByServerId.get(serverId);
+    const isOnline = access?.server.status === 'online'
+      || (access?.server.status === undefined && snapshotOnlineByServerId.get(serverId) === true);
+    if (isOnline) {
+      onlineEnabledServerCount += 1;
+      if (!localBridgeServerIds.has(serverId)) {
+        hasUnobservedOnlineServer = true;
+      }
+    }
+  }
 
   type ScopedMainSession = LiveActivityActiveMainSessionLike & { serverId: string; state: string };
   type ScopedSubSession = LiveActivityActiveSubSessionLike & {
@@ -751,6 +783,10 @@ async function buildContentStateForUser(
     startEligible,
     oldestActiveStartedAt,
     skippedByServerMute: false,
+    accessLookupFailed,
+    onlineEnabledServerCount,
+    localBridgeCount: localBridgeServerIds.size,
+    hasUnobservedOnlineServer,
   };
 }
 
@@ -762,6 +798,7 @@ export async function dispatchLiveActivityForUser(
     pushEvent?: LiveActivityPushEventInput;
     nowMs?: number;
     transport?: LiveActivityTransport;
+    reason?: LiveActivityUpdateReason;
   },
 ): Promise<{ dispatched: number; skipped?: string }> {
   const userId = input.userId.trim();
@@ -773,6 +810,7 @@ export async function dispatchLiveActivityForUser(
       clearTimeout(pendingTimer);
       pendingDebounceTimers.delete(userId);
     }
+    pendingDebounceReasons.delete(userId);
     const eventNowMs = input.nowMs ?? Date.now();
     if (input.pushEvent.serverId && input.pushEvent.data?.session) {
       if (input.pushEvent.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT) {
@@ -802,6 +840,7 @@ async function dispatchLiveActivityForUserSerialized(
     pushEvent?: LiveActivityPushEventInput;
     nowMs?: number;
     transport?: LiveActivityTransport;
+    reason?: LiveActivityUpdateReason;
   },
 ): Promise<{ dispatched: number; skipped?: string }> {
   let tokenRows: LiveActivityTokenRow[] = [];
@@ -862,7 +901,17 @@ async function dispatchLiveActivityForUserSerialized(
 
   const attentionAlert = extractAttentionAlert(input.pushEvent, userNotificationTypes, tokenNotificationTypeLists);
 
-  const { contentState, startAlertState, startEligible, oldestActiveStartedAt, skippedByServerMute } = await buildContentStateForUser(
+  const {
+    contentState,
+    startAlertState,
+    startEligible,
+    oldestActiveStartedAt,
+    skippedByServerMute,
+    accessLookupFailed,
+    onlineEnabledServerCount,
+    localBridgeCount,
+    hasUnobservedOnlineServer,
+  } = await buildContentStateForUser(
     db,
     userId,
     rawEnabledServerIds,
@@ -876,11 +925,25 @@ async function dispatchLiveActivityForUserSerialized(
   if (skippedByServerMute) {
     return { dispatched: 0, skipped: 'muted_server' };
   }
+  if (accessLookupFailed) {
+    return { dispatched: 0, skipped: 'access_error' };
+  }
+
+  const isPreferenceRefresh = input.reason === 'preferences';
+  if (isPreferenceRefresh && onlineEnabledServerCount > 0 && localBridgeCount === 0) {
+    return { dispatched: 0, skipped: 'no_local_bridge_authority' };
+  }
 
   const isActive =
     contentState.runningCount > 0
     || contentState.waitingCount > 0
     || (contentState.activeItems?.length ?? 0) > 0;
+
+  // Never emit a destructive `end` or delete update tokens when enabled servers are online
+  // on other pods whose sub-session bridge state cannot be observed from this pod.
+  if (!isActive && hasUnobservedOnlineServer && (isPreferenceRefresh || bridgeProvider !== null)) {
+    return { dispatched: 0, skipped: 'remote_bridge_unobservable' };
+  }
 
   if (!isActive) {
     pendingStartFlightByUser.delete(userId);
@@ -1034,21 +1097,33 @@ export function scheduleLiveActivityStateUpdate(
   db: Database,
   env: Env,
   userId: string,
-  options?: { transport?: LiveActivityTransport },
+  options?: { transport?: LiveActivityTransport; reason?: LiveActivityUpdateReason },
 ): void {
   const cleanUserId = userId.trim();
   if (!cleanUserId) return;
   const existing = pendingDebounceTimers.get(cleanUserId);
   if (existing) clearTimeout(existing);
 
+  const prevReason = pendingDebounceReasons.get(cleanUserId);
+  const nextReason: LiveActivityUpdateReason =
+    options?.reason === 'state' || prevReason === 'state'
+      ? 'state'
+      : options?.reason === 'event' || prevReason === 'event'
+        ? 'event'
+        : options?.reason ?? prevReason ?? 'state';
+  pendingDebounceReasons.set(cleanUserId, nextReason);
+
   const flush = () => {
     pendingDebounceTimers.delete(cleanUserId);
+    const flushReason = pendingDebounceReasons.get(cleanUserId);
+    pendingDebounceReasons.delete(cleanUserId);
     if (bridgeProvider?.hasActiveMobileSocketForUser(cleanUserId)) {
       return;
     }
     void dispatchLiveActivityForUser(db, env, {
       userId: cleanUserId,
       transport: options?.transport,
+      ...(flushReason ? { reason: flushReason } : {}),
     }).catch((err) => {
       logger.warn({ err, userId: cleanUserId }, 'Debounced Live Activity update failed');
     });

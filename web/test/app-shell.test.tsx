@@ -295,6 +295,7 @@ vi.mock('../src/biometric-auth.js', () => ({
   initializeServerScopedAuth: (...args: unknown[]) => initializeServerScopedAuthMock(...args),
 }));
 
+const pushTypeListeners = new Set<(types: string[]) => void>();
 vi.mock('../src/push-notifications.js', () => ({
   initPushNotifications: vi.fn(async () => undefined),
   resetPushBadge: vi.fn(async () => undefined),
@@ -304,7 +305,10 @@ vi.mock('../src/push-notifications.js', () => ({
   getCurrentPushNotificationEditGeneration: vi.fn(() => 0),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
-  subscribePushNotificationPreferences: vi.fn(() => () => {}),
+  subscribePushNotificationPreferences: vi.fn((fn: (types: string[]) => void) => {
+    pushTypeListeners.add(fn);
+    return () => { pushTypeListeners.delete(fn); };
+  }),
   subscribePushEnabledServers: vi.fn(() => () => {}),
   syncPushNotificationPreferences: vi.fn(async () => true),
   commitPushEnabledServers: vi.fn(async () => true),
@@ -1828,6 +1832,7 @@ beforeEach(() => {
   enterpriseMockState.canAccessPanel = vi.fn((_me: unknown) => true);
   enterpriseMockState.EnterpriseConsole = (() => null) as any;
   for (const k in auditI18nKeys) delete auditI18nKeys[k];
+  pushTypeListeners.clear();
 });
 
 afterEach(() => {
@@ -20820,6 +20825,21 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(lastCall?.waitingCount).toBe(1);
         expect(lastCall?.urgentPrompt).toBe('Hidden sub question?');
       });
+      expect(setLiveActivityPreferencesMock).not.toHaveBeenCalled();
+
+      // Rapid Web toggle (false -> true) followed immediately by real native reversal (false) syncs cleanly without echo suppression
+      vi.mocked(pushMod.syncPushNotificationPreferences).mockClear();
+      await act(async () => {
+        for (const fn of pushTypeListeners) fn(['task_complete']);
+      });
+      await waitFor(() => expect(setLiveActivityPreferencesMock).toHaveBeenCalledWith({ mainSessionsOnly: true }));
+      setLiveActivityPreferencesMock.mockClear();
+      await act(async () => {
+        nativeListeners.get('liveActivityPreferencesChanged')?.({ mainSessionsOnly: false });
+      });
+      expect(pushMod.syncPushNotificationPreferences).toHaveBeenCalledWith(
+        expect.arrayContaining(['live_activity_subsession']),
+      );
       expect(setLiveActivityPreferencesMock).not.toHaveBeenCalled();
 
       // Malformed/empty liveActivityPreferencesChanged payload is ignored cleanly

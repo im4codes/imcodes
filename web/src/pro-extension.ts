@@ -377,14 +377,13 @@ export async function triggerNativeProHapticSignature(kind: NativeProHapticKind)
   }
 }
 
-const PROGRAMMATIC_ECHO_TTL_MS = 2_000;
 let liveActivityPrefSyncedPlugin: NativeProPluginContract | null = null;
 let liveActivityPrefSetterQueue: Promise<void> = Promise.resolve();
 let liveActivityPrefSetterSeq = 0;
 let liveActivityPrefDesired: boolean | null = null;
 let liveActivityPrefConfirmed: boolean | null = null;
-let liveActivityPrefInFlightCount = 0;
-const liveActivityPrefProgrammaticEchoes: Array<{ value: boolean; seq: number; expiresAt: number }> = [];
+let liveActivityPrefPendingCount = 0;
+let liveActivityPrefActiveWrite: { value: boolean; seq: number } | null = null;
 
 function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | null): void {
   if (plugin === liveActivityPrefSyncedPlugin) return;
@@ -392,8 +391,8 @@ function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | nul
   liveActivityPrefSetterSeq += 1;
   liveActivityPrefDesired = null;
   liveActivityPrefConfirmed = null;
-  liveActivityPrefInFlightCount = 0;
-  liveActivityPrefProgrammaticEchoes.length = 0;
+  liveActivityPrefPendingCount = 0;
+  liveActivityPrefActiveWrite = null;
 }
 
 export function resetNativeProLiveActivitySyncForTesting(): void {
@@ -402,30 +401,61 @@ export function resetNativeProLiveActivitySyncForTesting(): void {
   liveActivityPrefSetterSeq = 0;
   liveActivityPrefDesired = null;
   liveActivityPrefConfirmed = null;
-  liveActivityPrefInFlightCount = 0;
-  liveActivityPrefProgrammaticEchoes.length = 0;
+  liveActivityPrefPendingCount = 0;
+  liveActivityPrefActiveWrite = null;
+}
+
+function enqueueLiveActivityPreferenceWrite(
+  plugin: NativeProPluginContract,
+  mainSessionsOnly: boolean,
+): Promise<void> {
+  const mySeq = ++liveActivityPrefSetterSeq;
+  liveActivityPrefDesired = mainSessionsOnly;
+  liveActivityPrefPendingCount += 1;
+
+  const run = liveActivityPrefSetterQueue.then(async () => {
+    try {
+      if (mySeq !== liveActivityPrefSetterSeq) return;
+      ensureLiveActivityPrefPluginScope(plugin);
+      if (mySeq !== liveActivityPrefSetterSeq) return;
+      liveActivityPrefActiveWrite = { value: mainSessionsOnly, seq: mySeq };
+      await plugin.setLiveActivityPreferences!({ mainSessionsOnly });
+      if (mySeq === liveActivityPrefSetterSeq) {
+        liveActivityPrefConfirmed = mainSessionsOnly;
+      }
+    } catch {
+      if (mySeq === liveActivityPrefSetterSeq) {
+        liveActivityPrefDesired = liveActivityPrefConfirmed;
+      }
+      // Optional extension bridge must fail open.
+    } finally {
+      if (liveActivityPrefActiveWrite?.seq === mySeq) {
+        liveActivityPrefActiveWrite = null;
+      }
+      liveActivityPrefPendingCount = Math.max(0, liveActivityPrefPendingCount - 1);
+    }
+  });
+
+  liveActivityPrefSetterQueue = run;
+  return run;
 }
 
 export function noteNativeProLiveActivityPreferenceConfirmed(mainSessionsOnly: boolean): void {
   const plugin = getNativeProPlugin();
   ensureLiveActivityPrefPluginScope(plugin);
+  liveActivityPrefSetterSeq += 1;
   liveActivityPrefDesired = mainSessionsOnly;
   liveActivityPrefConfirmed = mainSessionsOnly;
-}
-
-function consumeProgrammaticEcho(value: boolean): boolean {
-  const now = Date.now();
-  while (liveActivityPrefProgrammaticEchoes.length > 0 && liveActivityPrefProgrammaticEchoes[0]!.expiresAt <= now) {
-    liveActivityPrefProgrammaticEchoes.shift();
+  // Reconcile only when an incompatible native write is actively mid-flight;
+  // queued older writes are already invalidated by advancing liveActivityPrefSetterSeq.
+  if (
+    plugin
+    && typeof plugin.setLiveActivityPreferences === 'function'
+    && liveActivityPrefActiveWrite !== null
+    && liveActivityPrefActiveWrite.value !== mainSessionsOnly
+  ) {
+    void enqueueLiveActivityPreferenceWrite(plugin, mainSessionsOnly);
   }
-  const idx = liveActivityPrefProgrammaticEchoes.findIndex((entry) => entry.value === value);
-  if (idx !== -1) {
-    liveActivityPrefProgrammaticEchoes.splice(idx, 1);
-    return true;
-  }
-  // No matching programmatic echo: clear stale entries when native user initiates an opposite event
-  liveActivityPrefProgrammaticEchoes.length = 0;
-  return false;
 }
 
 export async function getNativeProLiveActivityPreferences(): Promise<{ mainSessionsOnly: boolean } | null> {
@@ -451,39 +481,13 @@ export async function setNativeProLiveActivityPreferences(mainSessionsOnly: bool
   if (!plugin || typeof plugin.setLiveActivityPreferences !== 'function') return;
 
   if (
-    (liveActivityPrefInFlightCount > 0 && liveActivityPrefDesired === mainSessionsOnly)
-    || (liveActivityPrefInFlightCount === 0 && liveActivityPrefConfirmed === mainSessionsOnly)
+    (liveActivityPrefPendingCount > 0 && liveActivityPrefDesired === mainSessionsOnly)
+    || (liveActivityPrefPendingCount === 0 && liveActivityPrefConfirmed === mainSessionsOnly)
   ) {
     return liveActivityPrefSetterQueue;
   }
 
-  const mySeq = ++liveActivityPrefSetterSeq;
-  liveActivityPrefDesired = mainSessionsOnly;
-  liveActivityPrefInFlightCount += 1;
-
-  const run = liveActivityPrefSetterQueue.then(async () => {
-    try {
-      if (mySeq !== liveActivityPrefSetterSeq) return;
-      ensureLiveActivityPrefPluginScope(plugin);
-      const echoEntry = { value: mainSessionsOnly, seq: mySeq, expiresAt: Date.now() + PROGRAMMATIC_ECHO_TTL_MS };
-      liveActivityPrefProgrammaticEchoes.push(echoEntry);
-      await plugin.setLiveActivityPreferences!({ mainSessionsOnly });
-      echoEntry.expiresAt = Date.now() + PROGRAMMATIC_ECHO_TTL_MS;
-      liveActivityPrefConfirmed = mainSessionsOnly;
-    } catch {
-      if (mySeq === liveActivityPrefSetterSeq) {
-        liveActivityPrefDesired = liveActivityPrefConfirmed;
-      }
-      const idx = liveActivityPrefProgrammaticEchoes.findIndex((entry) => entry.seq === mySeq);
-      if (idx !== -1) liveActivityPrefProgrammaticEchoes.splice(idx, 1);
-      // Optional extension bridge must fail open.
-    } finally {
-      liveActivityPrefInFlightCount = Math.max(0, liveActivityPrefInFlightCount - 1);
-    }
-  });
-
-  liveActivityPrefSetterQueue = run;
-  return run;
+  return enqueueLiveActivityPreferenceWrite(plugin, mainSessionsOnly);
 }
 
 export function subscribeNativeProEvents(
@@ -503,10 +507,6 @@ export function subscribeNativeProEvents(
         const payload = raw && typeof raw === 'object' ? raw : undefined;
         if (eventName === 'liveActivityPreferencesChanged') {
           if (typeof payload?.mainSessionsOnly !== 'boolean') return;
-          ensureLiveActivityPrefPluginScope(plugin);
-          if (consumeProgrammaticEcho(payload.mainSessionsOnly)) {
-            return;
-          }
           handler({ event: 'liveActivityPreferencesChanged', payload: { mainSessionsOnly: payload.mainSessionsOnly } });
           return;
         }

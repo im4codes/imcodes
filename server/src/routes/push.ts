@@ -23,7 +23,6 @@ import { loadUserAccess } from '../security/user-status.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
-import { scheduleLiveActivityStateUpdate } from '../services/live-activity-push.js';
 import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
@@ -32,11 +31,13 @@ import {
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
-  PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
-  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_RELAY_KIND_LIVE_ACTIVITY,
   PUSH_REPLY_ACTION_JWT_TYPE,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
@@ -533,6 +534,58 @@ pushRoutes.post('/preferences', async (c) => {
       ? sanitizePushEnabledServerIds(body.enabledServerIds)
       : undefined;
 
+  let shouldRefreshLiveActivity = sanitizedTypes !== undefined;
+  if (sanitizedTypes !== undefined) {
+    try {
+      const prevRow = await c.env.DB.queryOne<{
+        push_notification_types?: string[] | null;
+        token_notification_types?: string[] | null;
+        has_la_tokens?: boolean | number | null;
+        any_token_la_optin?: boolean | number | null;
+      }>(
+        `SELECT u.push_notification_types,
+                pt.notification_types AS token_notification_types,
+                EXISTS(SELECT 1 FROM live_activity_tokens la WHERE la.user_id = u.id) AS has_la_tokens,
+                EXISTS(
+                  SELECT 1 FROM push_tokens pt_any
+                   WHERE pt_any.user_id = u.id
+                     AND pt_any.notification_types && ARRAY['live_activity_subsession', 'subsession']::text[]
+                ) AS any_token_la_optin
+           FROM users u
+           LEFT JOIN push_tokens pt ON pt.user_id = u.id AND pt.token = $2
+          WHERE u.id = $1
+          LIMIT 1`,
+        [userId, typeof body.token === 'string' ? body.token : ''],
+      );
+      if (prevRow && typeof prevRow === 'object') {
+        const hasLaTokens = prevRow.has_la_tokens === true || prevRow.has_la_tokens === 1;
+        if (!hasLaTokens && prevRow.has_la_tokens !== undefined) {
+          shouldRefreshLiveActivity = false;
+        } else {
+          const prevTypes = body.token && Array.isArray(prevRow.token_notification_types)
+            ? prevRow.token_notification_types
+            : Array.isArray(prevRow.push_notification_types)
+              ? prevRow.push_notification_types
+              : DEFAULT_PUSH_NOTIFICATION_TYPES;
+          const prevLaSub = prevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+          const nextLaSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+          const prevSub = prevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+          const nextSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+          const anyTokenLaOptIn = prevRow.any_token_la_optin === true || prevRow.any_token_la_optin === 1;
+          if (
+            prevLaSub === nextLaSub
+            && prevSub === nextSub
+            && !(!body.token && anyTokenLaOptIn && !nextLaSub && !nextSub)
+          ) {
+            shouldRefreshLiveActivity = false;
+          }
+        }
+      }
+    } catch {
+      // Fail-open: still refresh if previous preference lookup errors.
+    }
+  }
+
   try {
     if (sanitizedTypes !== undefined && body.token) {
       await c.env.DB.execute(
@@ -574,8 +627,8 @@ pushRoutes.post('/preferences', async (c) => {
     return c.json({ error: 'failed to update push preferences' }, 500);
   }
 
-  if (sanitizedTypes !== undefined) {
-    scheduleLiveActivityStateUpdate(c.env.DB, c.env, userId);
+  if (sanitizedTypes !== undefined && shouldRefreshLiveActivity) {
+    void globalTaskHub.notifyLiveActivityPreferencesChanged(c.env.DB, userId, c.env).catch(() => {});
   }
 
   return c.json({

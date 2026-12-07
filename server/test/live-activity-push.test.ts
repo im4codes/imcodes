@@ -79,7 +79,8 @@ import {
   sendApnsLiveActivity,
   setApnsHttp2TimeoutMsForTesting,
 } from '../src/routes/push.js';
-import { dispatchLiveActivityForUser,
+import {
+  dispatchLiveActivityForUser,
   dispatchLiveActivityForPushEvent,
   recordPendingLiveActivityWait,
   registerLiveActivityBridgeProvider,
@@ -88,6 +89,7 @@ import { dispatchLiveActivityForUser,
   setLiveActivityDebounceMsForTesting,
   setLiveActivityTransportTimeoutMsForTesting,
 } from '../src/services/live-activity-push.js';
+import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { sha256Hex } from '../src/security/crypto.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { WsBridge } from '../src/ws/bridge.js';
@@ -2239,6 +2241,166 @@ describe('Live Activity remote push & registration', () => {
         waitingCount: 1,
         urgentPrompt: 'Pref toggle refresh?',
       });
+
+      // 4. Multi-pod counterexample: random non-holding pod (empty local bridgeProvider + remote online server with sub-only work)
+      //    MUST NOT emit destructive 'end' or delete active update tokens on POST /api/push/preferences or state refresh.
+      resetLiveActivityPushForTesting();
+      setLiveActivityDebounceMsForTesting(5);
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [], // this Pod holds zero WsBridges for srv-1
+        hasActiveMobileSocketForUser: () => false,
+      });
+      const beforePodACalls = calls.length;
+      mockDb.execute.mockClear();
+      mockDb.execute.mockResolvedValue({ changes: 1 });
+      mockDb.queryOne.mockResolvedValueOnce({
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        token_notification_types: null,
+        has_la_tokens: true,
+        any_token_la_optin: false,
+      });
+      mockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        push_token_notification_type_lists: [],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      const nonHoldingPrefRes = await testApp.request('/api/push/preferences', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer valid-user-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        }),
+      });
+      expect(nonHoldingPrefRes.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(calls.length).toBe(beforePodACalls);
+      expect(mockDb.execute).not.toHaveBeenCalledWith(
+        'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3',
+        expect.anything(),
+      );
+      const directNoAuth = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+        userId: 'user-123',
+        reason: 'preferences',
+      });
+      expect(directNoAuth).toEqual({ dispatched: 0, skipped: 'no_local_bridge_authority' });
+      expect(calls.length).toBe(beforePodACalls);
+
+      // Multi-server partial pod: Pod holds srv-local (idle) while srv-remote is online on another pod -> must NOT end
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [{
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_proj_brain', label: 'Main', agentType: 'claude-code-sdk', state: 'idle' }],
+          subSessions: [],
+        }],
+        hasActiveMobileSocketForUser: () => false,
+      });
+      resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValueOnce({
+        accesses: [
+          { server: { id: 'srv-1', name: 'Local', status: 'online' } },
+          { server: { id: 'srv-2', name: 'Remote', status: 'online' } },
+        ],
+        earliestExpiresAt: null,
+      });
+      mockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1', 'srv-2'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        push_token_notification_type_lists: [],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      const partialRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, apnsEnv, {
+        userId: 'user-123',
+        reason: 'preferences',
+      });
+      expect(partialRes).toEqual({ dispatched: 0, skipped: 'remote_bridge_unobservable' });
+      expect(calls.length).toBe(beforePodACalls);
+
+      // 5. Unrelated types toggle (task_complete changed while live_activity_subsession & subsession unchanged) skips refresh
+      mockDb.queryOne.mockResolvedValueOnce({
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES],
+        token_notification_types: null,
+        has_la_tokens: true,
+        any_token_la_optin: false,
+      });
+      const unrelatedRes = await testApp.request('/api/push/preferences', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer valid-user-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          types: [PUSH_NOTIFICATION_TYPE_WAITING_INPUT], // dropped task_complete, neither LA sub nor subsession changed
+        }),
+      });
+      expect(unrelatedRes.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(calls.length).toBe(beforePodACalls);
+
+      // 6. Holding Pod B receives cross-pod PG NOTIFY (`live_activity_prefs_changed`) via globalTaskHub
+      //    and sends immediate silent `update` (opt-in) then immediate silent `end` (opt-out)
+      registerLiveActivityBridgeProvider({
+        getUserServerSnapshots: () => [{
+          serverId: 'srv-1',
+          mainSessions: [{ name: 'deck_proj_brain', label: 'Main Brain', agentType: 'claude-code-sdk', state: 'idle' }],
+          subSessions: [{ sessionName: 'deck_sub_worker1', label: 'Pod B Worker', type: 'codex-sdk', state: 'running', parentSession: 'deck_proj_brain' }],
+          pendingQuestions: [{ serverId: 'srv-1', sessionName: 'deck_sub_worker1', questions: [{ question: 'Pod B question?' }] }],
+        }],
+        hasActiveMobileSocketForUser: () => false,
+      });
+      globalTaskHub.configureLiveActivity({ db: mockDb as unknown as Database, env: apnsEnv });
+      mockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        push_token_notification_type_lists: [],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      await globalTaskHub.handleNotifyPayload(
+        JSON.stringify({ kind: 'live_activity_prefs_changed', userId: 'user-pod-b', ts: Date.now() }),
+        mockDb as unknown as Database,
+      );
+      await vi.waitFor(() => expect(calls.length).toBe(beforePodACalls + 1));
+      const podBUpdateAps = calls[beforePodACalls]!.body.aps as Record<string, any>;
+      expect(podBUpdateAps.event).toBe('update');
+      expect(podBUpdateAps.alert).toBeUndefined();
+      expect(podBUpdateAps['content-state']).toMatchObject({ waitingCount: 1, urgentPrompt: 'Pod B question?' });
+
+      mockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        push_token_notification_type_lists: [],
+        token: VALID_TOKEN_64,
+        token_kind: 'update',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      await globalTaskHub.handleNotifyPayload(
+        JSON.stringify({ kind: 'live_activity_prefs_changed', userId: 'user-pod-b', ts: Date.now() }),
+        mockDb as unknown as Database,
+      );
+      await vi.waitFor(() => expect(calls.length).toBe(beforePodACalls + 2));
+      const podBEndAps = calls[beforePodACalls + 1]!.body.aps as Record<string, any>;
+      expect(podBEndAps.event).toBe('end');
+      expect(podBEndAps.alert).toBeUndefined();
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        'DELETE FROM live_activity_tokens WHERE user_id = $1 AND token = $2 AND token_kind = $3',
+        ['user-pod-b', VALID_TOKEN_64, 'update'],
+      );
     } finally {
       fetchSpy.mockRestore();
       resetLiveActivityPushForTesting();

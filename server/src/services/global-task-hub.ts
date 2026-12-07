@@ -21,6 +21,7 @@ import {
 import type { PushNotificationType } from '../../../shared/push-notifications.js';
 import type { Database } from '../db/client.js';
 import { pushStreamHub, type PushStreamHub } from './push-stream-hub.js';
+import { scheduleLiveActivityStateUpdate } from './live-activity-push.js';
 import {
   emitGlobalTaskPgNotify,
   getGlobalTaskSummaryForServerTask,
@@ -371,6 +372,7 @@ type GlobalTaskNotifyEnvelope =
   | { kind: 'cloud_doc_access_changed'; docIds: string[]; ts: number }
   | { kind: 'cloud_skill_docs_invalidated'; userIds: string[]; ts: number }
   | { kind: 'quick_data_updated'; userId: string; version?: string; ts: number }
+  | { kind: 'live_activity_prefs_changed'; userId: string; ts: number }
   | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
 export const CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS = 60_000;
@@ -516,6 +518,7 @@ export class GlobalTaskHub {
     onTriggerForcesave?: (documentKey: string, opId: string) => Promise<void>;
     onBeforeDispatchSend?: (opId: string) => Promise<boolean>;
   } | null = null;
+  private liveActivityConfig: { db: Database; env: Env } | null = null;
   private liveOpWaiters = new Map<string, Set<(status: string) => void>>();
   private reconnectAttempts = 0;
   private hasConnectedPgBefore = false;
@@ -553,6 +556,11 @@ export class GlobalTaskHub {
     if (this.running && !this.liveOpSweepTimer) {
       this.startLiveOpSweepTimer();
     }
+  }
+
+  configureLiveActivity(cfg: { db: Database; env: Env }): void {
+    this.liveActivityConfig = cfg;
+    if (!this.db) this.db = cfg.db;
   }
 
   private startLiveOpSweepTimer(): void {
@@ -2413,7 +2421,45 @@ export class GlobalTaskHub {
 
     if (parsed.kind === 'quick_data_updated' && parsed.userId) {
       this.broadcastQuickDataUpdatedLocal(parsed.userId, parsed.version);
+      return;
     }
+
+    if (parsed.kind === 'live_activity_prefs_changed' && parsed.userId) {
+      this.handleLiveActivityPreferencesChangedLocal(parsed.userId, dbOverride);
+    }
+  }
+
+  private handleLiveActivityPreferencesChangedLocal(
+    userId: string,
+    dbOverride?: Database,
+    envOverride?: Env,
+  ): void {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    const activeDb = dbOverride ?? this.liveActivityConfig?.db ?? this.liveOpConfig?.db ?? this.db;
+    const activeEnv = envOverride ?? this.liveActivityConfig?.env ?? this.liveOpConfig?.env;
+    if (!activeDb || !activeEnv) return;
+    scheduleLiveActivityStateUpdate(activeDb, activeEnv, cleanUserId, { reason: 'preferences' });
+  }
+
+  async notifyLiveActivityPreferencesChanged(
+    db: Database | null,
+    userId: string,
+    envOverride?: Env,
+  ): Promise<void> {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    const activeDb = db ?? this.liveActivityConfig?.db ?? this.liveOpConfig?.db ?? this.db ?? null;
+    if (!this.pgListening) {
+      this.handleLiveActivityPreferencesChangedLocal(cleanUserId, activeDb ?? undefined, envOverride);
+      return;
+    }
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'live_activity_prefs_changed' }> = {
+      kind: 'live_activity_prefs_changed',
+      userId: cleanUserId,
+      ts: Date.now(),
+    };
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
   }
 
   async notifyCloudDocAccessChanged(db: Database | null, docIds: readonly string[]): Promise<void> {

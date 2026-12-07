@@ -938,6 +938,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   );
   const activeHub = options.globalTaskHub ?? globalTaskHub;
   activeHub.configureCloudDocLiveOps({ db: env.DB, storage: cloudDocStorage, env });
+  activeHub.configureLiveActivity({ db: env.DB, env });
   registerCloudDocSummaryRuntimeDeps(env.DB, {
     storage: cloudDocStorage,
     jwtSigningKey: env.JWT_SIGNING_KEY,
