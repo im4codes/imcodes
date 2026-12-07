@@ -443,7 +443,22 @@ pub fn persist_server_endpoints(cfg: &EdgeConfig, raw_urls: &[String]) -> Result
 }
 
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("serialize:{e}"))?;
+    atomic_write_json_impl(path, value, true)
+}
+
+/// Writes single-line compact JSON followed by a newline atomically so legacy
+/// POSIX `sed` lease matchers that require `":<digits>` keep working across upgrades.
+pub fn atomic_write_compact_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    atomic_write_json_impl(path, value, false)
+}
+
+fn atomic_write_json_impl<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result<(), String> {
+    let mut bytes = if pretty {
+        serde_json::to_vec_pretty(value)
+    } else {
+        serde_json::to_vec(value)
+    }
+    .map_err(|e| format!("serialize:{e}"))?;
     bytes.push(b'\n');
     atomic_write_bytes(path, &bytes, false)
 }

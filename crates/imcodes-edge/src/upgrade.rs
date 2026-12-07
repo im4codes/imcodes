@@ -1830,9 +1830,9 @@ healthy=0
 while [ "$elapsed_ms" -lt "$IMCODES_TIMEOUT_MS" ]; do
   new_pid=$(imcodes_launchd_pid)
   if [ -n "$new_pid" ] && kill -0 "$new_pid" 2>/dev/null && [ -f "$IMCODES_LEASE" ]; then
-    lease_pid=$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
-    lease_at=$(sed -n 's/.*"updatedAt":\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
-    lease_ver=$(sed -n 's/.*"version":\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
+    lease_pid=$(sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
+    lease_at=$(sed -n 's/.*"updatedAt":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
+    lease_ver=$(sed -n 's/.*"version":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$IMCODES_LEASE" 2>/dev/null | head -n 1)
     if [ "$lease_ver" = "1" ] && [ "$lease_pid" = "$new_pid" ] && [ -n "$lease_at" ] && [ "$lease_at" -ge "$started_ms" ]; then
       sleep 2
       stable_pid=$(imcodes_launchd_pid)
@@ -5567,6 +5567,89 @@ imcodes_pid_matches_target {cpid}
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_upgrade_script_sed_parses_both_compact_and_pretty_spaced_leases() {
+        let dir = std::env::temp_dir().join(format!("imcodes_lease_sed_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = MacosLaunchdContext {
+            domain: "system".into(),
+            label: "cc.imcodes.node".into(),
+            plist_path: dir.join("cc.imcodes.node.plist"),
+            watchdog_label: None,
+            watchdog_plist_path: None,
+            current_pid: 0,
+        };
+        let sh = render_macos_launchd_upgrade_script(&MacosLaunchdUpgradeScriptInput {
+            ctx: &ctx,
+            target_exe: &dir.join("imcodes-node-macos"),
+            staged_bin: &dir.join("staged"),
+            manifest_path: &dir.join("manifest.json"),
+            staged_manifest_path: &dir.join("staged-manifest.json"),
+            health_lease_path: &dir.join("health-lease.json"),
+            liveness_lease_path: &dir.join("liveness-lease.json"),
+            upgrade_result_path: &dir.join("result.json"),
+            staging_dir: &dir.join("stage"),
+            helper_label: "",
+            helper_plist_path: None,
+            target_version: "0.2.0",
+            expected_sha256: &"a".repeat(64),
+            health_timeout_ms: 2500,
+        });
+        assert!(sh.contains(r#"sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p'"#));
+        assert!(sh.contains(r#"sed -n 's/.*"updatedAt":[[:space:]]*\([0-9][0-9]*\).*/\1/p'"#));
+        assert!(sh.contains(r#"sed -n 's/.*"version":[[:space:]]*\([0-9][0-9]*\).*/\1/p'"#));
+
+        // Extract the exact 3 sed lines emitted into upgrade.sh and execute under /bin/sh
+        let lease_lines: Vec<&str> = sh
+            .lines()
+            .filter(|line| line.trim_start().starts_with("lease_"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(lease_lines.len(), 3);
+
+        for (label, payload, expected_pid, expected_at) in [
+            (
+                "compact",
+                "{\"version\":1,\"pid\":4194304,\"updatedAt\":1796671832935}\n",
+                "4194304",
+                "1796671832935",
+            ),
+            (
+                "pretty_spaced",
+                "{\n  \"version\": 1,\n  \"pid\": 38346,\n  \"updatedAt\": 1796671832935\n}\n",
+                "38346",
+                "1796671832935",
+            ),
+            (
+                "tab_spaced",
+                "{\n  \"version\":\t1,\n  \"pid\":\t987654,\n  \"updatedAt\":\t1800000000123\n}\n",
+                "987654",
+                "1800000000123",
+            ),
+        ] {
+            let lease_path = dir.join(format!("lease_{label}.json"));
+            fs::write(&lease_path, payload).unwrap();
+            let probe_cmd = format!(
+                "IMCODES_LEASE=\"{}\"\n{}\nprintf '%s:%s:%s' \"$lease_ver\" \"$lease_pid\" \"$lease_at\"",
+                lease_path.display(),
+                lease_lines.join("\n")
+            );
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&probe_cmd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label} failed");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("1:{expected_pid}:{expected_at}"),
+                "mismatch for {label}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

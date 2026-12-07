@@ -3,7 +3,7 @@ use crate::config::{
 };
 #[allow(unused_imports)]
 use crate::config::{LEGACY_SERVICE_LINUX_UNIT, SERVICE_LINUX_UNIT};
-use crate::enrollment::atomic_write_json;
+use crate::enrollment::atomic_write_compact_json;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ pub fn write_health_lease(cfg: &EdgeConfig) -> Result<(), String> {
         pid: current_pid(),
         updated_at: now_epoch_ms(),
     };
-    atomic_write_json(&cfg.health_lease_path(), &record)
+    atomic_write_compact_json(&cfg.health_lease_path(), &record)
 }
 
 pub fn write_liveness_lease(cfg: &EdgeConfig) -> Result<(), String> {
@@ -32,7 +32,7 @@ pub fn write_liveness_lease(cfg: &EdgeConfig) -> Result<(), String> {
         pid: current_pid(),
         updated_at: now_epoch_ms(),
     };
-    atomic_write_json(&cfg.liveness_lease_path(), &record)
+    atomic_write_compact_json(&cfg.liveness_lease_path(), &record)
 }
 
 #[allow(dead_code)]
@@ -1010,10 +1010,43 @@ mod tests {
         };
         write_health_lease(&cfg).unwrap();
         write_liveness_lease(&cfg).unwrap();
-        let h: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(cfg.health_lease_path()).unwrap()).unwrap();
-        let l: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(cfg.liveness_lease_path()).unwrap()).unwrap();
+        let h_raw = fs::read_to_string(cfg.health_lease_path()).unwrap();
+        let l_raw = fs::read_to_string(cfg.liveness_lease_path()).unwrap();
+        for raw in [&h_raw, &l_raw] {
+            assert!(raw.ends_with('\n'));
+            let trimmed = raw.trim_end_matches('\n');
+            assert!(!trimmed.contains('\n'), "lease must be single-line compact JSON: {raw}");
+            assert!(!trimmed.contains(": "), "lease must omit spaces after colons for legacy sed: {raw}");
+            assert!(trimmed.contains("\"version\":1"), "missing compact version: {raw}");
+            assert!(
+                trimmed.contains(&format!("\"pid\":{}", current_pid())),
+                "missing compact pid: {raw}"
+            );
+            assert!(trimmed.contains("\"updatedAt\":"), "missing compact updatedAt: {raw}");
+        }
+        #[cfg(unix)]
+        {
+            for path in [cfg.health_lease_path(), cfg.liveness_lease_path()] {
+                let p = path.to_string_lossy().to_string();
+                let pid_out = std::process::Command::new("sed")
+                    .args(["-n", r#"s/.*"pid":\([0-9][0-9]*\).*/\1/p"#, &p])
+                    .output()
+                    .unwrap();
+                assert!(pid_out.status.success());
+                assert_eq!(
+                    String::from_utf8_lossy(&pid_out.stdout).trim(),
+                    current_pid().to_string()
+                );
+                let at_out = std::process::Command::new("sed")
+                    .args(["-n", r#"s/.*"updatedAt":\([0-9][0-9]*\).*/\1/p"#, &p])
+                    .output()
+                    .unwrap();
+                assert!(at_out.status.success());
+                assert!(!String::from_utf8_lossy(&at_out.stdout).trim().is_empty());
+            }
+        }
+        let h: serde_json::Value = serde_json::from_str(&h_raw).unwrap();
+        let l: serde_json::Value = serde_json::from_str(&l_raw).unwrap();
         assert_eq!(h["version"], 1);
         assert_eq!(l["version"], 1);
         assert_eq!(h["pid"], current_pid());
