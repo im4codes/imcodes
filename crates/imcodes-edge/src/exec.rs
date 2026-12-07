@@ -15,6 +15,7 @@ pub const REMOTE_EXEC_DEFAULT_TIMEOUT_MS: u64 = 900_000;
 pub const REMOTE_EXEC_MAX_OUTPUT_BYTES: usize = 1_000_000;
 pub const REMOTE_EXEC_MAX_CHUNK_BYTES: usize = 65_536;
 pub const REMOTE_EXEC_MAX_COMMAND_BYTES: usize = 1_000_000;
+pub const POST_KILL_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct MachineExecWorker {
@@ -202,6 +203,21 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);
+            #[cfg(target_os = "linux")]
+            {
+                // Raise child oom_score_adj so OOM killer targets runaway commands before the
+                // daemon or unrelated host workloads. Raw syscalls only (async-signal-safe).
+                const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
+                const VAL: &[u8] = b"800";
+                let fd = libc::open(
+                    PATH.as_ptr().cast::<libc::c_char>(),
+                    libc::O_WRONLY | libc::O_CLOEXEC,
+                );
+                if fd >= 0 {
+                    let _ = libc::write(fd, VAL.as_ptr().cast::<libc::c_void>(), VAL.len());
+                    let _ = libc::close(fd);
+                }
+            }
             Ok(())
         });
     }
@@ -231,6 +247,27 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
 struct StreamCapture {
     text: String,
     truncated: bool,
+}
+
+async fn await_stream_capture(
+    mut handle: tokio::task::JoinHandle<StreamCapture>,
+    drain_timeout: Option<Duration>,
+) -> StreamCapture {
+    let empty = || StreamCapture {
+        text: String::new(),
+        truncated: false,
+    };
+    match drain_timeout {
+        None => handle.await.unwrap_or_else(|_| empty()),
+        Some(limit) => match tokio::time::timeout(limit, &mut handle).await {
+            Ok(res) => res.unwrap_or_else(|_| empty()),
+            Err(_) => {
+                handle.abort();
+                let _ = handle.await;
+                empty()
+            }
+        },
+    }
 }
 
 async fn pump_stream<R: AsyncRead + Unpin>(
@@ -490,14 +527,11 @@ async fn execute_single(
         }
     };
 
-    let stdout_cap = stdout_task.await.unwrap_or(StreamCapture {
-        text: String::new(),
-        truncated: false,
-    });
-    let stderr_cap = stderr_task.await.unwrap_or(StreamCapture {
-        text: String::new(),
-        truncated: false,
-    });
+    let drain_limit = (timed_out || cancelled).then_some(POST_KILL_PIPE_DRAIN_TIMEOUT);
+    let (stdout_cap, stderr_cap) = tokio::join!(
+        await_stream_capture(stdout_task, drain_limit),
+        await_stream_capture(stderr_task, drain_limit),
+    );
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let truncated = stdout_cap.truncated || stderr_cap.truncated;
@@ -705,5 +739,77 @@ mod tests {
         }
         assert_eq!(worker.active_count().await, 0);
         assert!(rx.try_recv().is_err(), "revoked session must suppress final exec_result");
+    }
+
+    #[tokio::test]
+    async fn await_stream_capture_aborts_open_pipe_after_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let seq = Arc::new(Mutex::new(0));
+
+        // Simulate a detached grandchild holding the write end open without closing it.
+        let handle = tokio::spawn(pump_stream(
+            reader,
+            "stdout",
+            "corr-pipe-leak".to_string(),
+            tx,
+            seq,
+            auth_rx,
+        ));
+
+        let started = Instant::now();
+        let cap = await_stream_capture(handle, Some(Duration::from_millis(50))).await;
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(cap.text.is_empty());
+        assert!(!cap.truncated);
+        // Reader handle must have been aborted & dropped, closing our duplex read end.
+        assert!(writer.write_all(b"after-abort").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_runaway_process_and_releases_exec_slot() {
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        #[cfg(not(windows))]
+        let (shell, cmd_str) = ("sh", "sleep 5");
+        #[cfg(windows)]
+        let (shell, cmd_str) = ("cmd", "ping -n 6 127.0.0.1 >nul");
+
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-timeout-slot",
+                    "shell": shell,
+                    "command": cmd_str,
+                    "timeoutMs": REMOTE_EXEC_MIN_TIMEOUT_MS
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        let mut got_timeout = false;
+        while let Some(msg) = rx.recv().await {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-timeout-slot" {
+                assert_eq!(msg["ok"], false);
+                assert_eq!(msg["timedOut"], true);
+                assert_eq!(msg["error"], "timeout");
+                got_timeout = true;
+                break;
+            }
+        }
+        assert!(got_timeout);
+        for _ in 0..20 {
+            if worker.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(worker.active_count().await, 0);
     }
 }

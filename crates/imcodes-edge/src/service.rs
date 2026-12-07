@@ -2,7 +2,7 @@ use crate::config::{
     current_pid, now_epoch_ms, EdgeConfig, SERVICE_MACOS_LABEL, SERVICE_WINDOWS_TASK,
 };
 #[allow(unused_imports)]
-use crate::config::SERVICE_LINUX_UNIT;
+use crate::config::{LEGACY_SERVICE_LINUX_UNIT, SERVICE_LINUX_UNIT};
 use crate::enrollment::atomic_write_json;
 use serde::Serialize;
 use std::fs;
@@ -42,7 +42,7 @@ pub fn render_linux_systemd_unit(bin_path: &Path, credential_path: &Path, state_
     let state = state_dir.display();
     format!(
         "[Unit]\n\
-Description=IM.codes Edge Controlled Node\n\
+Description=IM.codes Agent\n\
 After=network-online.target\n\
 Wants=network-online.target\n\
 \n\
@@ -54,6 +54,11 @@ RestartSec=5\n\
 WatchdogSec=180\n\
 NotifyAccess=all\n\
 KillMode=process\n\
+MemoryAccounting=yes\n\
+MemoryHigh=1G\n\
+MemoryMax=2G\n\
+TasksMax=512\n\
+OOMPolicy=continue\n\
 \n\
 [Install]\n\
 WantedBy=multi-user.target\n"
@@ -240,12 +245,32 @@ pub fn is_running_under_linux_systemd() -> bool {
     }
 }
 
-/// Inserts or updates `KillMode=process` inside an existing `imcodes-node.service` `[Service]` section.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const SYSTEMD_HARDENING_DEFAULTS: &[(&str, &str)] = &[
+    ("MemoryAccounting", "MemoryAccounting=yes"),
+    ("MemoryHigh", "MemoryHigh=1G"),
+    ("MemoryMax", "MemoryMax=2G"),
+    ("TasksMax", "TasksMax=512"),
+    ("OOMPolicy", "OOMPolicy=continue"),
+];
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_edge_owned_systemd_unit(unit_content: &str) -> bool {
+    unit_content.contains("imcodes-edge")
+        || unit_content.contains("Description=IM.codes Edge Controlled Node")
+        || unit_content.contains("Description=IM.codes Agent")
+        || unit_content.contains("IM.codes")
+}
+
+/// Inserts or updates `KillMode=process` and default cgroup memory/task hardening directives
+/// inside an existing IM.codes edge `[Service]` section without overwriting operator-customized
+/// hardening values.
 /// Returns `None` if no change is needed or the file does not appear to be an `imcodes-edge` unit.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String> {
     if !unit_content.contains("imcodes-edge")
         && !unit_content.contains("Description=IM.codes Edge Controlled Node")
+        && !unit_content.contains("Description=IM.codes Agent")
     {
         return None;
     }
@@ -254,6 +279,8 @@ pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String
     let mut service_seen = false;
     let mut service_end_idx = None;
     let mut kill_mode_idx = None;
+    let mut kill_mode_is_process = false;
+    let mut seen_hardening = [false; 5];
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -273,11 +300,16 @@ pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String
                 continue;
             }
             if let Some((key, val)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("KillMode") {
-                    if val.trim().eq_ignore_ascii_case("process") {
-                        return None;
-                    }
+                let k = key.trim();
+                if k.eq_ignore_ascii_case("KillMode") {
                     kill_mode_idx = Some(idx);
+                    kill_mode_is_process = val.trim().eq_ignore_ascii_case("process");
+                } else {
+                    for (slot, (directive_key, _)) in SYSTEMD_HARDENING_DEFAULTS.iter().enumerate() {
+                        if k.eq_ignore_ascii_case(directive_key) {
+                            seen_hardening[slot] = true;
+                        }
+                    }
                 }
             }
         }
@@ -287,15 +319,33 @@ pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String
         return None;
     }
 
+    let missing_hardening: Vec<String> = SYSTEMD_HARDENING_DEFAULTS
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, (_, line))| (!seen_hardening[slot]).then(|| (*line).to_string()))
+        .collect();
+
+    if kill_mode_is_process && missing_hardening.is_empty() {
+        return None;
+    }
+
+    let mut insertions: Vec<String> = Vec::new();
     if let Some(idx) = kill_mode_idx {
-        lines[idx] = "KillMode=process".to_string();
+        if !kill_mode_is_process {
+            lines[idx] = "KillMode=process".to_string();
+        }
     } else {
+        insertions.push("KillMode=process".to_string());
+    }
+    insertions.extend(missing_hardening);
+
+    if !insertions.is_empty() {
         let insert_at = service_end_idx.unwrap_or(lines.len());
         let mut back = insert_at;
         while back > 0 && lines[back - 1].trim().is_empty() {
             back -= 1;
         }
-        lines.insert(back, "KillMode=process".to_string());
+        lines.splice(back..back, insertions);
     }
 
     let mut out = lines.join("\n");
@@ -549,8 +599,25 @@ pub fn install_service_definition(
         let unit = render_linux_systemd_unit(bin_path, &cfg.credential_path, &cfg.state_dir);
         fs::write(&unit_path, unit).map_err(|e| format!("write_systemd:{e}"))?;
         if register_with_os {
-            let mut args = vec!["daemon-reload"];
             let is_user = !crate::config::is_effective_root();
+            let legacy_unit_path = dir.join(LEGACY_SERVICE_LINUX_UNIT);
+            if fs::read_to_string(&legacy_unit_path)
+                .map(|c| is_edge_owned_systemd_unit(&c))
+                .unwrap_or(false)
+            {
+                let mut stop_args = vec!["disable", "--now", LEGACY_SERVICE_LINUX_UNIT];
+                if is_user {
+                    stop_args.insert(0, "--user");
+                }
+                let _ = std::process::Command::new("systemctl")
+                    .args(&stop_args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = fs::remove_file(&legacy_unit_path);
+            }
+            let mut args = vec!["daemon-reload"];
             if is_user {
                 args.insert(0, "--user");
             }
@@ -624,21 +691,50 @@ mod tests {
 
     #[test]
     fn linux_systemd_unit_includes_kill_mode_process_and_patches_legacy_units() {
+        assert_eq!(SERVICE_LINUX_UNIT, "riag.service");
+        assert_eq!(LEGACY_SERVICE_LINUX_UNIT, "imcodes-node.service");
         let unit = render_linux_systemd_unit(
             Path::new("/usr/local/bin/imcodes-edge"),
             Path::new("/var/lib/imcodes/credential.json"),
             Path::new("/var/lib/imcodes"),
         );
+        assert!(unit.contains("Description=IM.codes Agent\n"));
         assert!(unit.contains("KillMode=process\n"));
+        assert!(unit.contains("MemoryAccounting=yes\n"));
+        assert!(unit.contains("MemoryHigh=1G\n"));
+        assert!(unit.contains("MemoryMax=2G\n"));
+        assert!(unit.contains("TasksMax=512\n"));
+        assert!(unit.contains("OOMPolicy=continue\n"));
         assert!(patch_systemd_unit_kill_mode_process(&unit).is_none());
 
         let legacy = "[Unit]\nDescription=IM.codes Edge Controlled Node\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nRestart=always\nWatchdogSec=180\nNotifyAccess=all\n\n[Install]\nWantedBy=multi-user.target\n";
         let patched = patch_systemd_unit_kill_mode_process(legacy).expect("legacy unit patched");
         assert!(patched.contains("KillMode=process\n"));
+        assert!(patched.contains("MemoryAccounting=yes\n"));
+        assert!(patched.contains("MemoryHigh=1G\n"));
+        assert!(patched.contains("MemoryMax=2G\n"));
+        assert!(patched.contains("TasksMax=512\n"));
+        assert!(patched.contains("OOMPolicy=continue\n"));
         assert!(patched.contains("\n[Install]\n"));
         assert!(patch_systemd_unit_kill_mode_process(&patched).is_none());
 
+        // Preserves operator-customized hardening overrides on Description=IM.codes Agent units
+        let customized = "[Unit]\nDescription=IM.codes Agent\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nKillMode=process\nMemoryMax=4G\nTasksMax=1024\n\n[Install]\nWantedBy=multi-user.target\n";
+        let patched_custom =
+            patch_systemd_unit_kill_mode_process(customized).expect("missing hardening directives appended");
+        assert!(patched_custom.contains("MemoryMax=4G\n"));
+        assert!(patched_custom.contains("TasksMax=1024\n"));
+        assert!(!patched_custom.contains("MemoryMax=2G\n"));
+        assert!(!patched_custom.contains("TasksMax=512\n"));
+        assert!(patched_custom.contains("MemoryAccounting=yes\n"));
+        assert!(patched_custom.contains("MemoryHigh=1G\n"));
+        assert!(patched_custom.contains("OOMPolicy=continue\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&patched_custom).is_none());
+
+        assert!(is_edge_owned_systemd_unit(legacy));
+        assert!(is_edge_owned_systemd_unit(customized));
         let unrelated = "[Unit]\nDescription=Other\n[Service]\nExecStart=/bin/true\n";
+        assert!(!is_edge_owned_systemd_unit(unrelated));
         assert!(patch_systemd_unit_kill_mode_process(unrelated).is_none());
     }
 
@@ -687,8 +783,8 @@ mod tests {
     #[test]
     fn cgroup_parser_extracts_leaf_service_and_scope() {
         assert_eq!(
-            parse_systemd_unit_from_cgroup("0::/system.slice/imcodes-node.service\n"),
-            Some(("imcodes-node.service".to_string(), false))
+            parse_systemd_unit_from_cgroup("0::/system.slice/riag.service\n"),
+            Some(("riag.service".to_string(), false))
         );
         assert_eq!(
             parse_systemd_unit_from_cgroup(
@@ -700,5 +796,37 @@ mod tests {
             parse_systemd_unit_from_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"),
             None
         );
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[test]
+    fn install_service_definition_writes_riag_unit_without_touching_os_when_disabled() {
+        let dir = std::env::temp_dir().join(format!("imcodes_svc_install_{}", Uuid::new_v4()));
+        let svc_dir = dir.join("systemd");
+        fs::create_dir_all(&svc_dir).unwrap();
+        let legacy_path = svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
+        fs::write(&legacy_path, "[Unit]\nDescription=IM.codes Edge Controlled Node\n").unwrap();
+
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(PathBuf::from("/usr/local/bin/imcodes-edge")),
+            log_level: "info".into(),
+            headless: true,
+        };
+        let installed = install_service_definition(
+            &cfg,
+            Path::new("/usr/local/bin/imcodes-edge"),
+            false,
+            Some(&svc_dir),
+        )
+        .unwrap();
+        assert_eq!(installed, svc_dir.join("riag.service"));
+        let content = fs::read_to_string(&installed).unwrap();
+        assert!(content.contains("Description=IM.codes Agent\n"));
+        assert!(content.contains("MemoryMax=2G\n"));
+        // register_with_os=false must not invoke systemctl or remove legacy units
+        assert!(legacy_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

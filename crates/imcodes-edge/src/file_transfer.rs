@@ -23,6 +23,38 @@ pub const MACHINE_DIRECT_MAX_CONCURRENT: usize = 4;
 pub const MACHINE_DIRECT_FRAME_DATA: u8 = 1;
 pub const MACHINE_DIRECT_FRAME_FINISH: u8 = 2;
 pub const MACHINE_DIRECT_FRAME_START: u8 = 3;
+pub const MAX_CACHED_ATTACHMENTS: usize = 512;
+
+/// Prunes expired attachment entries (`expires_at_ms <= now_ms`) first, then evicts the oldest
+/// entries when `map.len() >= max_entries` so a subsequent insert keeps `len <= max_entries`.
+pub fn prune_attachment_cache(
+    map: &mut HashMap<String, AttachmentEntry>,
+    now_ms: u64,
+    max_entries: usize,
+) {
+    map.retain(|_, entry| entry.expires_at_ms.is_none_or(|exp| exp > now_ms));
+    if max_entries == 0 {
+        map.clear();
+        return;
+    }
+    if map.len() >= max_entries {
+        let remove_count = (map.len() - max_entries) + 1;
+        let mut ordered: Vec<(String, String, u64)> = map
+            .iter()
+            .map(|(k, v)| {
+                (
+                    v.created_at.clone(),
+                    k.clone(),
+                    v.expires_at_ms.unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
+        for (_, key, _) in ordered.into_iter().take(remove_count) {
+            map.remove(&key);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SourceIdentity {
@@ -852,7 +884,11 @@ async fn handle_path_handle(
         identity: Some(identity.clone()),
     };
     let attachment = entry.to_attachment_ref();
-    state.attachments.lock().await.insert(id, entry);
+    {
+        let mut attachments = state.attachments.lock().await;
+        prune_attachment_cache(&mut attachments, now_ms, MAX_CACHED_ATTACHMENTS);
+        attachments.insert(id, entry);
+    }
 
     send_if_auth(
         auth_rx,
@@ -897,7 +933,12 @@ async fn handle_upload_fetch(
     }
 
     if let Some(client_upload_id) = msg.get("clientUploadId").and_then(|v| v.as_str()) {
-        if let Some(existing) = state.client_uploads.lock().await.get(client_upload_id).cloned() {
+        let existing = {
+            let mut uploads = state.client_uploads.lock().await;
+            prune_attachment_cache(&mut uploads, now_epoch_ms(), MAX_CACHED_ATTACHMENTS);
+            uploads.get(client_upload_id).cloned()
+        };
+        if let Some(existing) = existing {
             send_if_auth(
                 auth_rx,
                 tx,
@@ -1095,13 +1136,15 @@ async fn handle_upload_fetch(
         identity: Some(final_identity),
     };
     let attachment_ref = entry.to_attachment_ref();
-    state.attachments.lock().await.insert(attachment_id, entry.clone());
+    {
+        let mut attachments = state.attachments.lock().await;
+        prune_attachment_cache(&mut attachments, now_ms, MAX_CACHED_ATTACHMENTS);
+        attachments.insert(attachment_id, entry.clone());
+    }
     if let Some(client_upload_id) = msg.get("clientUploadId").and_then(|v| v.as_str()) {
-        state
-            .client_uploads
-            .lock()
-            .await
-            .insert(client_upload_id.to_string(), entry);
+        let mut uploads = state.client_uploads.lock().await;
+        prune_attachment_cache(&mut uploads, now_ms, MAX_CACHED_ATTACHMENTS);
+        uploads.insert(client_upload_id.to_string(), entry);
     }
 
     send_if_auth(
@@ -2856,6 +2899,105 @@ mod tests {
         assert_eq!(dl_err["type"], "file.download_error");
         assert_eq!(dl_err["message"], "unsupported_platform");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_attachment_cache_evicts_expired_before_oldest_and_caps_size() {
+        let mut map = HashMap::new();
+        let make_entry = |id: &str, created_ms: u64, expires_at_ms: Option<u64>| AttachmentEntry {
+            id: id.to_string(),
+            source: "upload".to_string(),
+            server_id: "srv-1".to_string(),
+            daemon_path: PathBuf::from(format!("/tmp/{id}")),
+            original_name: format!("{id}.bin"),
+            mime: "application/octet-stream".to_string(),
+            size: 1,
+            created_at: format_iso8601_utc(created_ms),
+            expires_at: expires_at_ms.map(format_iso8601_utc),
+            expires_at_ms,
+            identity: None,
+        };
+
+        // 2 expired entries (newer createdAt) + 3 live entries (older createdAt) -> expired must go first
+        map.insert("exp-1".into(), make_entry("exp-1", 5_000, Some(10_000)));
+        map.insert("exp-2".into(), make_entry("exp-2", 6_000, Some(9_000)));
+        map.insert("live-old".into(), make_entry("live-old", 1_000, Some(50_000)));
+        map.insert("live-mid".into(), make_entry("live-mid", 2_000, None));
+        map.insert("live-new".into(), make_entry("live-new", 3_000, Some(60_000)));
+
+        // Cap at 3 leaves 2 so inserting 1 yields 3; live-old is evicted after exp-1 & exp-2
+        prune_attachment_cache(&mut map, 10_000, 3);
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("exp-1"));
+        assert!(!map.contains_key("exp-2"));
+        assert!(!map.contains_key("live-old"));
+        assert!(map.contains_key("live-mid"));
+        assert!(map.contains_key("live-new"));
+
+        prune_attachment_cache(&mut map, 10_000, 0);
+        assert!(map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_path_handle_bounds_attachment_cache_to_max_cached_attachments() {
+        let dir = std::env::temp_dir().join(format!("imcodes_att_cap_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: dir.join("cred.json"),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        {
+            let mut guard = state.attachments.lock().await;
+            for i in 0..MAX_CACHED_ATTACHMENTS {
+                let id = format!("seed_{i}");
+                guard.insert(
+                    id.clone(),
+                    AttachmentEntry {
+                        id,
+                        source: "local".into(),
+                        server_id: "srv-1".into(),
+                        daemon_path: file.clone(),
+                        original_name: "sample.txt".into(),
+                        mime: "text/plain".into(),
+                        size: 5,
+                        created_at: format_iso8601_utc(1_000 + i as u64),
+                        expires_at: None,
+                        expires_at_ms: None,
+                        identity: None,
+                    },
+                );
+            }
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        handle_path_handle(
+            &state,
+            &json!({ "type": "file.path_handle", "requestId": "r-cap", "path": file.to_string_lossy() }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let done = rx.recv().await.unwrap();
+        if cfg!(target_os = "ios") || cfg!(target_os = "android") {
+            assert_eq!(done["type"], "file.path_handle_error");
+        } else {
+            assert_eq!(done["type"], "file.path_handle_done");
+            let guard = state.attachments.lock().await;
+            assert_eq!(guard.len(), MAX_CACHED_ATTACHMENTS);
+            assert!(!guard.contains_key("seed_0"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

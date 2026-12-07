@@ -217,6 +217,17 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       const installJson = JSON.parse(installOut.trim());
       expect(installJson.ok).toBe(true);
       expect(existsSync(installJson.servicePath)).toBe(true);
+      if (process.platform === 'linux') {
+        expect(installJson.servicePath).toBe(join(svcDir, 'riag.service'));
+        const unitText = await readFile(installJson.servicePath, 'utf8');
+        expect(unitText).toContain('Description=IM.codes Agent');
+        expect(unitText).toContain('MemoryAccounting=yes');
+        expect(unitText).toContain('MemoryHigh=1G');
+        expect(unitText).toContain('MemoryMax=2G');
+        expect(unitText).toContain('TasksMax=512');
+        expect(unitText).toContain('OOMPolicy=continue');
+        expect(unitText).toContain('KillMode=process');
+      }
       expect(execFileSync(binDest, ['--version'], { encoding: 'utf8' }).trim()).toBe(pkgVersion);
     } finally {
       server.close();

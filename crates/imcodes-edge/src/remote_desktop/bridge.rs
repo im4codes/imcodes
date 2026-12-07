@@ -522,7 +522,18 @@ fn refresh_local_worker_state_inner(inner: &BridgeInner) {
     }
 }
 
+const SESSION_QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn enqueue_session_command_sync(inner: &Arc<BridgeInner>, sid: String, item: QueuedSessionItem) {
+    enqueue_session_command_with_timeout(inner, sid, item, SESSION_QUEUE_IDLE_TIMEOUT);
+}
+
+fn enqueue_session_command_with_timeout(
+    inner: &Arc<BridgeInner>,
+    sid: String,
+    item: QueuedSessionItem,
+    idle_timeout: Duration,
+) {
     let mut map = inner.session_queues.lock().unwrap();
     let item_to_send = if let Some(tx) = map.get(&sid) {
         match tx.send(item) {
@@ -534,12 +545,43 @@ fn enqueue_session_command_sync(inner: &Arc<BridgeInner>, sid: String, item: Que
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<QueuedSessionItem>();
     let _ = tx.send(item_to_send);
+    let tx_self = tx.clone();
+    let sid_worker = sid.clone();
     map.insert(sid, tx);
     drop(map);
     let inner_loop = Arc::clone(inner);
     tokio::spawn(async move {
-        while let Some(it) = rx.recv().await {
-            process_session_command(&inner_loop, it).await;
+        loop {
+            let next_item = match tokio::time::timeout(idle_timeout, rx.recv()).await {
+                Ok(Some(it)) => it,
+                Ok(None) => {
+                    let mut map = inner_loop.session_queues.lock().unwrap();
+                    if map
+                        .get(&sid_worker)
+                        .is_some_and(|cur| cur.same_channel(&tx_self))
+                    {
+                        map.remove(&sid_worker);
+                    }
+                    break;
+                }
+                Err(_) => {
+                    let mut map = inner_loop.session_queues.lock().unwrap();
+                    match rx.try_recv() {
+                        Ok(it) => it,
+                        Err(mpsc::error::TryRecvError::Empty)
+                        | Err(mpsc::error::TryRecvError::Disconnected) => {
+                            if map
+                                .get(&sid_worker)
+                                .is_some_and(|cur| cur.same_channel(&tx_self))
+                            {
+                                map.remove(&sid_worker);
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            process_session_command(&inner_loop, next_item).await;
         }
     });
 }
@@ -2577,6 +2619,153 @@ mod tests {
         assert!(bridge.try_begin_node_upgrade_commit());
         bridge.end_node_upgrade_commit();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_queue_reaps_idle_worker_and_restarts_cleanly() {
+        let dir = std::env::temp_dir().join(format!("rd_br_idle_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        enqueue_session_command_with_timeout(
+            &bridge.inner,
+            "s_idle".into(),
+            QueuedSessionItem {
+                cmd: make_prepare("s_idle"),
+                has_prepare_reservation: false,
+                origin_epoch: epoch,
+                origin_auth_rx: auth_rx.clone(),
+                origin_out_tx: out_tx.clone(),
+            },
+            Duration::from_millis(40),
+        );
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["sessionId"], "s_idle");
+
+        for _ in 0..30 {
+            if bridge.inner.session_queues.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            bridge.inner.session_queues.lock().unwrap().is_empty(),
+            "idle session_queues entry must be reaped"
+        );
+
+        // Enqueue again after idle reap -> spawns a fresh worker cleanly and reaps again.
+        let mut second_cmd = make_prepare("s_idle");
+        second_cmd["requestId"] = json!("req_after_reap");
+        enqueue_session_command_with_timeout(
+            &bridge.inner,
+            "s_idle".into(),
+            QueuedSessionItem {
+                cmd: second_cmd,
+                has_prepare_reservation: false,
+                origin_epoch: epoch,
+                origin_auth_rx: auth_rx,
+                origin_out_tx: out_tx,
+            },
+            Duration::from_millis(40),
+        );
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["requestId"], "req_after_reap");
+
+        for _ in 0..30 {
+            if bridge.inner.session_queues.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bridge.inner.session_queues.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_queue_concurrent_enqueue_across_idle_reap_never_drops_items() {
+        let dir = std::env::temp_dir().join(format!("rd_br_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        let total = 24usize;
+        for i in 0..total {
+            let mut cmd = make_prepare("s_race");
+            cmd["requestId"] = json!(format!("req_race_{i}"));
+            enqueue_session_command_with_timeout(
+                &bridge.inner,
+                "s_race".into(),
+                QueuedSessionItem {
+                    cmd,
+                    has_prepare_reservation: false,
+                    origin_epoch: epoch,
+                    origin_auth_rx: auth_rx.clone(),
+                    origin_out_tx: out_tx.clone(),
+                },
+                Duration::from_millis(5),
+            );
+            tokio::time::sleep(Duration::from_millis(if i % 2 == 0 { 4 } else { 6 })).await;
+        }
+
+        let mut seen = HashSet::new();
+        for _ in 0..total {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.insert(msg["requestId"].as_str().unwrap().to_string());
+        }
+        assert_eq!(seen.len(), total, "every queued item across idle reap boundaries must be processed");
+
+        for _ in 0..30 {
+            if bridge.inner.session_queues.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(bridge.inner.session_queues.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
