@@ -1,4 +1,8 @@
-import type { LiveActivityTokenKind, PushPlatform } from '@shared/push-notifications.js';
+import {
+  LIVE_ACTIVITY_MAX_FENCED_OP_IDS,
+  type LiveActivityTokenKind,
+  type PushPlatform,
+} from '@shared/push-notifications.js';
 import {
   normalizeCredentialServerUrl,
   readStoredValue,
@@ -601,63 +605,47 @@ function liveActivityBucketKey(serverUrl: string, userId?: string | null): strin
 
 function mergeUnsettledOpIds(
   base: readonly string[] | undefined,
+  extra?: readonly string[],
   addOpId?: string,
   removeOpIds?: readonly string[],
 ): string[] {
   const removeSet = removeOpIds && removeOpIds.length > 0 ? new Set(removeOpIds) : null;
   const result: string[] = [];
   const seen = new Set<string>();
-  for (const id of base ?? []) {
-    if (typeof id !== 'string' || !id || seen.has(id) || removeSet?.has(id)) continue;
+  const append = (id: unknown) => {
+    if (typeof id !== 'string' || !id || seen.has(id) || removeSet?.has(id)) return;
     seen.add(id);
     result.push(id);
-  }
-  if (addOpId && !seen.has(addOpId) && !removeSet?.has(addOpId)) {
-    result.push(addOpId);
-  }
-  return result.slice(-LIVE_ACTIVITY_OP_ID_CAP);
+  };
+  for (const id of base ?? []) append(id);
+  for (const id of extra ?? []) append(id);
+  if (addOpId) append(addOpId);
+  return result;
 }
-
-const LIVE_ACTIVITY_OP_ID_CAP = 32;
 
 async function mutateLiveActivityTarget(
   target: RegisteredLiveActivityTarget,
-  mutation?: { addOpId?: string; removeOpId?: string },
-): Promise<{ remainingUnsettled: number }> {
+  mutation?: { addOpId?: string; removeOpId?: string; includeTargetOpIds?: boolean },
+): Promise<{ started: boolean; atCapacity: boolean; remainingUnsettled: number }> {
   const normalized = normalizeCredentialServerUrl(target.serverUrl) ?? target.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
   const memKey = `${normalized}|${cleanUserId ?? ''}|${target.token}`;
-  const prevMem = inMemoryLiveActivityTargets.get(memKey);
-  const resolvedConfirmed = target.confirmed !== undefined ? target.confirmed : prevMem?.confirmed;
-  const removeList = mutation?.removeOpId ? [mutation.removeOpId] : undefined;
-  const memOpIds = mergeUnsettledOpIds(
-    target.unsettledRegisterOpIds ?? prevMem?.unsettledRegisterOpIds,
-    mutation?.addOpId,
-    removeList,
-  );
-  const resolvedUnsettled = memOpIds.length > 0
-    || (mutation?.addOpId ? true : (target.registerUnsettled !== undefined ? target.registerUnsettled : prevMem?.registerUnsettled));
-  const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
-  inMemoryLiveActivityTargets.set(memKey, {
-    ...target,
-    serverUrl: normalized,
-    userId: cleanUserId,
-    ...(resolvedApiKey !== undefined ? { apiKey: resolvedApiKey } : {}),
-    ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
-    ...(resolvedUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
-    ...(memOpIds.length > 0 ? { unsettledRegisterOpIds: memOpIds } : { unsettledRegisterOpIds: undefined }),
-  });
   await addKnownPushUser(normalized, cleanUserId);
   const storageKey = liveActivityBucketKey(normalized, cleanUserId);
-  if (!storageKey) return { remainingUnsettled: memOpIds.length };
-  let persistedCount = memOpIds.length;
-  await enqueueStorageOp(`la:${storageKey}`, async () => {
-    try {
-      const existingRaw = await readStoredValue(storageKey);
-      const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
-      let prevStored: Partial<RegisteredLiveActivityTarget> | undefined;
-      const list = Array.isArray(parsed)
-        ? parsed.filter((item): item is RegisteredLiveActivityTarget => {
+  const queueKey = storageKey ? `la:${storageKey}` : `la:mem:${memKey}`;
+
+  let resultState = { started: true, atCapacity: false, remainingUnsettled: 0 };
+  await enqueueStorageOp(queueKey, async () => {
+    const prevMem = inMemoryLiveActivityTargets.get(memKey);
+    let prevStored: Partial<RegisteredLiveActivityTarget> | undefined;
+    let otherStored: RegisteredLiveActivityTarget[] = [];
+
+    if (storageKey) {
+      try {
+        const existingRaw = await readStoredValue(storageKey);
+        const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
+        if (Array.isArray(parsed)) {
+          otherStored = parsed.filter((item): item is RegisteredLiveActivityTarget => {
             if (!item || typeof item !== 'object') return false;
             const rec = item as Partial<RegisteredLiveActivityTarget>;
             if (rec.token === target.token) {
@@ -665,49 +653,99 @@ async function mutateLiveActivityTarget(
               return false;
             }
             return true;
-          })
-        : [];
-      const persistedConfirmed = target.confirmed !== undefined
-        ? target.confirmed
-        : (prevStored?.confirmed ?? resolvedConfirmed);
-      const storedOpIds = mergeUnsettledOpIds(
-        target.unsettledRegisterOpIds ?? prevStored?.unsettledRegisterOpIds ?? prevMem?.unsettledRegisterOpIds,
-        mutation?.addOpId,
-        removeList,
-      );
-      persistedCount = storedOpIds.length;
-      const persistedUnsettled = storedOpIds.length > 0
-        || (target.registerUnsettled !== undefined
-          ? target.registerUnsettled
-          : (prevStored?.registerUnsettled ?? false));
-      list.push({
-        token: target.token,
-        tokenKind: target.tokenKind,
-        bundleId: target.bundleId ?? null,
+          });
+        }
+      } catch {
+        // Best-effort storage read; preserve prevMem in merged union below
+      }
+    }
+
+    const baseOpIds = mergeUnsettledOpIds(
+      prevStored?.unsettledRegisterOpIds,
+      mergeUnsettledOpIds(
+        prevMem?.unsettledRegisterOpIds,
+        mutation?.includeTargetOpIds ? target.unsettledRegisterOpIds : undefined,
+      ),
+    );
+
+    if (
+      mutation?.addOpId
+      && !baseOpIds.includes(mutation.addOpId)
+      && baseOpIds.length >= LIVE_ACTIVITY_MAX_FENCED_OP_IDS
+    ) {
+      // At capacity: keep all existing unsettled opIds intact (never silently drop older ones)
+      // and pause registering a new untracked operation.
+      const resolvedConfirmed = prevStored?.confirmed ?? prevMem?.confirmed ?? target.confirmed;
+      const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
+      inMemoryLiveActivityTargets.set(memKey, {
+        ...(prevMem ?? target),
         serverUrl: normalized,
         userId: cleanUserId,
-        generation: target.generation,
-        ...(persistedConfirmed !== undefined ? { confirmed: persistedConfirmed } : {}),
-        ...(persistedUnsettled ? { registerUnsettled: true } : {}),
-        ...(storedOpIds.length > 0 ? { unsettledRegisterOpIds: storedOpIds } : {}),
+        ...(resolvedApiKey !== undefined ? { apiKey: resolvedApiKey } : {}),
+        ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
+        registerUnsettled: true,
+        unsettledRegisterOpIds: baseOpIds,
       });
-      await writeStoredValue(storageKey, JSON.stringify(list));
-    } catch {
-      // Best-effort durable persistence
+      resultState = { started: false, atCapacity: true, remainingUnsettled: baseOpIds.length };
+      return;
     }
+
+    const removeList = mutation?.removeOpId ? [mutation.removeOpId] : undefined;
+    const mergedOpIds = mergeUnsettledOpIds(baseOpIds, undefined, mutation?.addOpId, removeList);
+    const resolvedConfirmed = target.confirmed !== undefined
+      ? target.confirmed
+      : (prevStored?.confirmed ?? prevMem?.confirmed);
+    const legacyUnsettled = (prevStored?.registerUnsettled === true || prevMem?.registerUnsettled === true)
+      && baseOpIds.length === 0
+      && !mutation?.removeOpId;
+    const resolvedUnsettled = mergedOpIds.length > 0
+      || (mutation?.addOpId ? true : (target.registerUnsettled === true || legacyUnsettled));
+    const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
+
+    const mergedMem: RegisteredLiveActivityTarget = {
+      ...target,
+      serverUrl: normalized,
+      userId: cleanUserId,
+      ...(resolvedApiKey !== undefined ? { apiKey: resolvedApiKey } : {}),
+      ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
+      ...(resolvedUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
+      ...(mergedOpIds.length > 0 ? { unsettledRegisterOpIds: mergedOpIds } : { unsettledRegisterOpIds: undefined }),
+    };
+    inMemoryLiveActivityTargets.set(memKey, mergedMem);
+
+    if (storageKey) {
+      try {
+        otherStored.push({
+          token: target.token,
+          tokenKind: target.tokenKind,
+          bundleId: target.bundleId ?? null,
+          serverUrl: normalized,
+          userId: cleanUserId,
+          generation: target.generation,
+          ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
+          ...(resolvedUnsettled ? { registerUnsettled: true } : {}),
+          ...(mergedOpIds.length > 0 ? { unsettledRegisterOpIds: mergedOpIds } : {}),
+        });
+        await writeStoredValue(storageKey, JSON.stringify(otherStored));
+      } catch {
+        // Best-effort durable persistence
+      }
+    }
+
+    resultState = { started: true, atCapacity: false, remainingUnsettled: mergedOpIds.length };
   });
-  return { remainingUnsettled: persistedCount };
+  return resultState;
 }
 
 export async function recordRegisteredLiveActivityTarget(target: RegisteredLiveActivityTarget): Promise<void> {
-  await mutateLiveActivityTarget(target);
+  await mutateLiveActivityTarget(target, { includeTargetOpIds: true });
 }
 
 export async function markLiveActivityRegisterAttemptStarted(
   target: RegisteredLiveActivityTarget,
   opId: string,
-): Promise<void> {
-  await mutateLiveActivityTarget(target, { addOpId: opId });
+): Promise<{ started: boolean; atCapacity: boolean; remainingUnsettled: number }> {
+  return mutateLiveActivityTarget(target, { addOpId: opId });
 }
 
 export async function markLiveActivityRegisterAttemptSettled(options: {
@@ -720,49 +758,87 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
   const normalized = normalizeCredentialServerUrl(options.serverUrl) ?? options.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof options.userId === 'string' && options.userId.trim() ? options.userId.trim() : null;
   const memKey = `${normalized}|${cleanUserId ?? ''}|${options.token}`;
-  const existing = inMemoryLiveActivityTargets.get(memKey);
-  if (!existing) {
-    // Still check/update persisted bucket if present (e.g. across module/test boundaries)
-    const storageKey = liveActivityBucketKey(normalized, cleanUserId);
-    if (!storageKey) return { remainingUnsettled: 0 };
-    let remainingUnsettled = 0;
-    await enqueueStorageOp(`la:${storageKey}`, async () => {
+  const storageKey = liveActivityBucketKey(normalized, cleanUserId);
+  const queueKey = storageKey ? `la:${storageKey}` : `la:mem:${memKey}`;
+
+  let remainingUnsettled = 0;
+  await enqueueStorageOp(queueKey, async () => {
+    const prevMem = inMemoryLiveActivityTargets.get(memKey);
+    let prevStored: Partial<RegisteredLiveActivityTarget> | undefined;
+    let otherStored: RegisteredLiveActivityTarget[] = [];
+
+    if (storageKey) {
       try {
-        const raw = await readStoredValue(storageKey);
-        if (!raw) return;
-        const parsed = JSON.parse(raw) as unknown;
-        if (!Array.isArray(parsed)) return;
-        const nextList: RegisteredLiveActivityTarget[] = [];
-        for (const item of parsed) {
-          if (!item || typeof item !== 'object') continue;
-          const rec = item as RegisteredLiveActivityTarget;
-          if (rec.token !== options.token) {
-            nextList.push(rec);
-            continue;
-          }
-          const nextOpIds = mergeUnsettledOpIds(rec.unsettledRegisterOpIds, undefined, [options.opId]);
-          remainingUnsettled = nextOpIds.length;
-          nextList.push({
-            ...rec,
-            ...(options.confirmed !== undefined ? { confirmed: options.confirmed } : {}),
-            ...(nextOpIds.length > 0 ? { registerUnsettled: true, unsettledRegisterOpIds: nextOpIds } : { registerUnsettled: undefined, unsettledRegisterOpIds: undefined }),
+        const existingRaw = await readStoredValue(storageKey);
+        const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
+        if (Array.isArray(parsed)) {
+          otherStored = parsed.filter((item): item is RegisteredLiveActivityTarget => {
+            if (!item || typeof item !== 'object') return false;
+            const rec = item as Partial<RegisteredLiveActivityTarget>;
+            if (rec.token === options.token) {
+              prevStored = rec;
+              return false;
+            }
+            return true;
           });
         }
-        await writeStoredValue(storageKey, JSON.stringify(nextList));
       } catch {
-        // Ignore storage error
+        // Best-effort storage read
       }
-    });
-    return { remainingUnsettled };
-  }
-  return mutateLiveActivityTarget(
-    {
-      ...existing,
-      ...(options.confirmed !== undefined ? { confirmed: options.confirmed } : {}),
-      registerUnsettled: false,
-    },
-    { removeOpId: options.opId },
-  );
+    }
+
+    if (!prevMem && !prevStored) {
+      remainingUnsettled = 0;
+      return;
+    }
+
+    const baseOpIds = mergeUnsettledOpIds(
+      prevStored?.unsettledRegisterOpIds,
+      prevMem?.unsettledRegisterOpIds,
+    );
+    const nextOpIds = mergeUnsettledOpIds(baseOpIds, undefined, undefined, [options.opId]);
+    remainingUnsettled = nextOpIds.length;
+    const nextConfirmed = options.confirmed !== undefined
+      ? options.confirmed
+      : (prevStored?.confirmed ?? prevMem?.confirmed);
+    const nextUnsettled = nextOpIds.length > 0;
+    const baseRec = prevMem ?? (prevStored as RegisteredLiveActivityTarget);
+
+    if (prevMem || baseRec) {
+      inMemoryLiveActivityTargets.set(memKey, {
+        token: options.token,
+        tokenKind: baseRec.tokenKind ?? 'update',
+        bundleId: baseRec.bundleId ?? null,
+        ...(prevMem?.apiKey !== undefined ? { apiKey: prevMem.apiKey } : {}),
+        serverUrl: normalized,
+        userId: cleanUserId,
+        generation: baseRec.generation ?? 0,
+        ...(nextConfirmed !== undefined ? { confirmed: nextConfirmed } : {}),
+        ...(nextUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
+        ...(nextOpIds.length > 0 ? { unsettledRegisterOpIds: nextOpIds } : { unsettledRegisterOpIds: undefined }),
+      });
+    }
+
+    if (storageKey) {
+      try {
+        otherStored.push({
+          token: options.token,
+          tokenKind: prevStored?.tokenKind ?? prevMem?.tokenKind ?? 'update',
+          bundleId: prevStored?.bundleId ?? prevMem?.bundleId ?? null,
+          serverUrl: normalized,
+          userId: cleanUserId,
+          generation: prevStored?.generation ?? prevMem?.generation ?? 0,
+          ...(nextConfirmed !== undefined ? { confirmed: nextConfirmed } : {}),
+          ...(nextUnsettled ? { registerUnsettled: true } : {}),
+          ...(nextOpIds.length > 0 ? { unsettledRegisterOpIds: nextOpIds } : {}),
+        });
+        await writeStoredValue(storageKey, JSON.stringify(otherStored));
+      } catch {
+        // Ignore storage write failure
+      }
+    }
+  });
+  return { remainingUnsettled };
 }
 
 export async function clearLiveActivityFencedTargets(options: {
@@ -780,7 +856,7 @@ export async function clearLiveActivityFencedTargets(options: {
     if (item.serverUrl !== normalized) continue;
     if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
     if (item.token !== options.token) continue;
-    const nextOpIds = mergeUnsettledOpIds(item.unsettledRegisterOpIds, undefined, options.fencedOpIds);
+    const nextOpIds = mergeUnsettledOpIds(item.unsettledRegisterOpIds, undefined, undefined, options.fencedOpIds);
     const legacyUnsettled = item.registerUnsettled === true && (item.unsettledRegisterOpIds?.length ?? 0) === 0 && fencedSet.size === 0;
     if (nextOpIds.length > 0 || legacyUnsettled) {
       hasRemainingUnsettled = true;
@@ -817,14 +893,20 @@ export async function clearLiveActivityFencedTargets(options: {
             remaining.push(item as RegisteredLiveActivityTarget);
             continue;
           }
-          const nextOpIds = mergeUnsettledOpIds(rec.unsettledRegisterOpIds, undefined, options.fencedOpIds);
+          const memRec = inMemoryLiveActivityTargets.get(`${normalized}|${rec.userId ?? ''}|${options.token}`);
+          const mergedIds = mergeUnsettledOpIds(rec.unsettledRegisterOpIds, memRec?.unsettledRegisterOpIds, undefined, options.fencedOpIds);
           const legacyUnsettled = rec.registerUnsettled === true && (rec.unsettledRegisterOpIds?.length ?? 0) === 0 && fencedSet.size === 0;
-          if (nextOpIds.length > 0 || legacyUnsettled) {
+          if (mergedIds.length > 0 || legacyUnsettled) {
             hasRemainingUnsettled = true;
-            remaining.push({
+            const nextEntry: RegisteredLiveActivityTarget = {
               ...(item as RegisteredLiveActivityTarget),
               registerUnsettled: true,
-              ...(nextOpIds.length > 0 ? { unsettledRegisterOpIds: nextOpIds } : {}),
+              ...(mergedIds.length > 0 ? { unsettledRegisterOpIds: mergedIds } : {}),
+            };
+            remaining.push(nextEntry);
+            inMemoryLiveActivityTargets.set(`${normalized}|${rec.userId ?? ''}|${options.token}`, {
+              ...nextEntry,
+              ...(memRec?.apiKey !== undefined ? { apiKey: memRec.apiKey } : {}),
             });
           }
         }
@@ -895,19 +977,22 @@ export async function getRegisteredLiveActivityTargets(
           const restoredOpIds = Array.isArray(rec.unsettledRegisterOpIds)
             ? rec.unsettledRegisterOpIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
             : [];
-          if (!results.has(dedup)) {
-            results.set(dedup, {
-              token: rec.token,
-              tokenKind: rec.tokenKind,
-              bundleId: typeof rec.bundleId === 'string' ? rec.bundleId : null,
-              serverUrl: srv,
-              userId: entryUserId,
-              generation: 0,
-              ...(typeof rec.confirmed === 'boolean' ? { confirmed: rec.confirmed } : {}),
-              ...((restoredOpIds.length > 0 || rec.registerUnsettled === true) ? { registerUnsettled: true } : {}),
-              ...(restoredOpIds.length > 0 ? { unsettledRegisterOpIds: restoredOpIds } : {}),
-            });
-          }
+          const existing = results.get(dedup);
+          const mergedOpIds = mergeUnsettledOpIds(restoredOpIds, existing?.unsettledRegisterOpIds);
+          const mergedConfirmed = existing?.confirmed ?? (typeof rec.confirmed === 'boolean' ? rec.confirmed : undefined);
+          const mergedUnsettled = mergedOpIds.length > 0 || existing?.registerUnsettled === true || rec.registerUnsettled === true;
+          results.set(dedup, {
+            token: rec.token,
+            tokenKind: existing?.tokenKind ?? rec.tokenKind,
+            bundleId: existing?.bundleId ?? (typeof rec.bundleId === 'string' ? rec.bundleId : null),
+            ...(existing?.apiKey !== undefined ? { apiKey: existing.apiKey } : {}),
+            serverUrl: srv,
+            userId: entryUserId,
+            generation: existing?.generation ?? 0,
+            ...(mergedConfirmed !== undefined ? { confirmed: mergedConfirmed } : {}),
+            ...(mergedUnsettled ? { registerUnsettled: true } : {}),
+            ...(mergedOpIds.length > 0 ? { unsettledRegisterOpIds: mergedOpIds } : {}),
+          });
         }
       } catch {
         // Ignore malformed storage

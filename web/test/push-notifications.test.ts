@@ -1494,4 +1494,181 @@ describe('push device token registration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('preserves cold-started persisted unsettled opIds across memory reset, new POST 200 ACK, and 32-op capacity until fenced DELETE', async () => {
+    const tok = '8'.repeat(64);
+    const asyncPrefs = new Map<string, string>();
+    vi.doMock('@capacitor/preferences', () => ({
+      Preferences: {
+        get: vi.fn(async ({ key }: { key: string }) => ({ value: asyncPrefs.get(key) ?? null })),
+        set: vi.fn(async ({ key, value }: { key: string; value: string }) => { asyncPrefs.set(key, value); }),
+        remove: vi.fn(async ({ key }: { key: string }) => { asyncPrefs.delete(key); }),
+      },
+    }));
+
+    const sentRegisterOpIds: string[] = [];
+    const fencedByDelete: string[] = [];
+    let registerStatus = 503;
+
+    try {
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getLiveActivityPushTokens: vi.fn(async () => ({ bundleId: 'com.im.codes', updateToken: tok })),
+          },
+        },
+      };
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/push/live-activity/register')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { opId?: string };
+          if (body.opId) sentRegisterOpIds.push(body.opId);
+          return new Response(JSON.stringify({ ok: registerStatus === 200 }), { status: registerStatus });
+        }
+        if (u.includes('/api/push/live-activity/unregister')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { fencedOpIds?: string[] };
+          for (const id of body.fencedOpIds ?? []) fencedByDelete.push(id);
+          return new Response(JSON.stringify({ ok: true, fencedOpIds: body.fencedOpIds ?? [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }));
+
+      // Boot 1: POST fails with 503 -> oldOpId persisted in Preferences
+      vi.resetModules();
+      const mod1 = await import('../src/push-notifications.js');
+      const reg1 = await import('../src/push-token-registry.js');
+      reg1.resetPushTokenRegistryForTests();
+      mod1.setLiveActivitySyncTimeoutMsForTesting(300);
+      await mod1.initPushNotifications('key-cold', 'https://cold.im.codes', 'user-cold');
+      await vi.waitFor(async () => {
+        const targets = await reg1.getRegisteredLiveActivityTargets('https://cold.im.codes', 'user-cold');
+        expect(targets[0]?.unsettledRegisterOpIds?.length).toBe(1);
+      });
+      const oldOpId = sentRegisterOpIds[0]!;
+      expect(typeof oldOpId).toBe('string');
+
+      // Simulated WebView restart: wipe ALL in-memory maps while asyncPrefs stays intact
+      vi.resetModules();
+      reg1.resetPushTokenRegistryForTests();
+      registerStatus = 200;
+
+      // Boot 2: fresh POST succeeds (200) for newOpId -> MUST remove only newOpId and retain persisted oldOpId
+      const mod2 = await import('../src/push-notifications.js');
+      const reg2 = await import('../src/push-token-registry.js');
+      reg2.resetPushTokenRegistryForTests();
+      mod2.setLiveActivitySyncTimeoutMsForTesting(300);
+      await mod2.initPushNotifications('key-cold', 'https://cold.im.codes', 'user-cold');
+      await vi.waitFor(() => expect(sentRegisterOpIds.length).toBeGreaterThanOrEqual(2));
+      await vi.waitFor(async () => {
+        const targets = await reg2.getRegisteredLiveActivityTargets('https://cold.im.codes', 'user-cold');
+        expect(targets[0]?.confirmed).toBe(true);
+      });
+      const afterBoot2 = await reg2.getRegisteredLiveActivityTargets('https://cold.im.codes', 'user-cold');
+      expect(afterBoot2[0]?.unsettledRegisterOpIds).toEqual([oldOpId]);
+
+      // Capacity boundary (32): filling to 32 pauses 33rd attempt without truncating oldOpId
+      for (let i = 1; i < 32; i += 1) {
+        const added = await reg2.markLiveActivityRegisterAttemptStarted(
+          { token: tok, tokenKind: 'update', serverUrl: 'https://cold.im.codes', userId: 'user-cold', generation: 0 },
+          `la_cap_${i}`,
+        );
+        expect(added.started).toBe(true);
+      }
+      const overflow = await reg2.markLiveActivityRegisterAttemptStarted(
+        { token: tok, tokenKind: 'update', serverUrl: 'https://cold.im.codes', userId: 'user-cold', generation: 0 },
+        'la_overflow_33',
+      );
+      expect(overflow).toEqual({ started: false, atCapacity: true, remainingUnsettled: 32 });
+      const atCap = await reg2.getRegisteredLiveActivityTargets('https://cold.im.codes', 'user-cold');
+      expect(atCap[0]?.unsettledRegisterOpIds).toContain(oldOpId);
+      expect(atCap[0]?.unsettledRegisterOpIds).toHaveLength(32);
+
+      // Account switch DELETE fences all 32 opIds cleanly (including oldOpId) and clears storage
+      const switchRes = await mod2.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://cold.im.codes',
+        fromUserId: 'user-cold',
+        fromApiKey: 'key-cold',
+        requireConfirmed: true,
+      });
+      expect(switchRes).toEqual({ ok: true });
+      expect(fencedByDelete).toContain(oldOpId);
+      expect(fencedByDelete).toHaveLength(32);
+      expect(await reg2.getRegisteredLiveActivityTargets('https://cold.im.codes', 'user-cold')).toEqual([]);
+    } finally {
+      vi.doUnmock('@capacitor/preferences');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('aborts hung DELETE fence JSON body reads under the bounded request deadline without clearing unsettled opIds', async () => {
+    const tok = '9'.repeat(64);
+    try {
+      vi.resetModules();
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getLiveActivityPushTokens: vi.fn(async () => ({ bundleId: 'com.im.codes', updateToken: tok })),
+          },
+        },
+      };
+      let hangDeleteBody = true;
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/push/live-activity/register')) {
+          return new Response('Unavailable', { status: 503 });
+        }
+        if (u.includes('/api/push/live-activity/unregister')) {
+          if (hangDeleteBody) {
+            return new Response(new ReadableStream({ start() {} }), { status: 200 });
+          }
+          const body = JSON.parse(String(init?.body ?? '{}')) as { fencedOpIds?: string[] };
+          return new Response(JSON.stringify({ ok: true, fencedOpIds: body.fencedOpIds ?? [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }));
+
+      const mod = await import('../src/push-notifications.js');
+      const reg = await import('../src/push-token-registry.js');
+      reg.resetPushTokenRegistryForTests();
+      mod.setLiveActivitySyncTimeoutMsForTesting(30);
+
+      await mod.initPushNotifications('key-body-hang', 'https://bodyhang.im.codes', 'user-body-hang');
+      await vi.waitFor(async () => {
+        const list = await reg.getRegisteredLiveActivityTargets('https://bodyhang.im.codes', 'user-body-hang');
+        expect(list[0]?.unsettledRegisterOpIds?.length).toBe(1);
+      });
+
+      // DELETE returns 200 headers with a never-ending body stream -> MUST time out promptly and preserve unsettled opId!
+      const startedAt = Date.now();
+      const timedOutSwitch = await mod.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://bodyhang.im.codes',
+        fromUserId: 'user-body-hang',
+        fromApiKey: 'key-body-hang',
+        requireConfirmed: true,
+      });
+      expect(Date.now() - startedAt).toBeLessThan(1000);
+      expect(timedOutSwitch).toEqual({ ok: false, error: 'live_activity_register_unconfirmed' });
+      const stillTracked = await reg.getRegisteredLiveActivityTargets('https://bodyhang.im.codes', 'user-body-hang');
+      expect(stillTracked[0]?.unsettledRegisterOpIds?.length).toBe(1);
+
+      // Once DELETE returns a complete fenced JSON body, retry completes cleanly
+      hangDeleteBody = false;
+      const okSwitch = await mod.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://bodyhang.im.codes',
+        fromUserId: 'user-body-hang',
+        fromApiKey: 'key-body-hang',
+        requireConfirmed: true,
+      });
+      expect(okSwitch).toEqual({ ok: true });
+      expect(await reg.getRegisteredLiveActivityTargets('https://bodyhang.im.codes', 'user-body-hang')).toEqual([]);
+    } finally {
+      const modReset = await import('../src/push-notifications.js').catch(() => null);
+      modReset?.setLiveActivitySyncTimeoutMsForTesting(10_000);
+      vi.unstubAllGlobals();
+    }
+  });
 });

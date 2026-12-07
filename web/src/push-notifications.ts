@@ -11,6 +11,7 @@ const isNative = (): boolean => typeof (globalThis as any).Capacitor?.isNativePl
 const getPlatform = (): string => (globalThis as any).Capacitor?.getPlatform?.() ?? 'unknown';
 
 import {
+  LIVE_ACTIVITY_MAX_FENCED_OP_IDS,
   LIVE_ACTIVITY_REGISTER_PATH,
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
@@ -1098,23 +1099,57 @@ async function resolveLiveActivityUserId(normalizedUrl: string, explicitUserId?:
   return getActiveAccountId(normalizedUrl).catch(() => null);
 }
 
-async function fetchWithBoundedLiveActivityTimeout(
-  url: string,
-  init: RequestInit,
-  generation: number,
-  allowAfterGenerationChange = false,
-): Promise<Response | null> {
-  if (!allowAfterGenerationChange && generation !== nativePushGeneration) return null;
+async function fetchLiveActivityWithJsonDeadline(options: {
+  url: string;
+  init: RequestInit;
+  generation?: number;
+  readJsonOnOk?: boolean;
+}): Promise<{ res: Response | null; json: unknown; dispatched: boolean }> {
+  if (options.generation !== undefined && options.generation !== nativePushGeneration) {
+    return { res: null, json: null, dispatched: false };
+  }
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   if (controller) liveActivityInFlightControllers.add(controller);
-  const timer = controller ? setTimeout(() => controller.abort(), liveActivitySyncTimeoutMs) : null;
+  let aborted = false;
+  let rejectAbort: ((reason?: unknown) => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const timer = setTimeout(() => {
+    aborted = true;
+    try { controller?.abort(); } catch { /* ignore */ }
+    rejectAbort?.(new Error('live_activity_timeout'));
+  }, liveActivitySyncTimeoutMs);
+
+  let res: Response | null = null;
+  let clonedForJson: Response | null = null;
   try {
-    return await fetch(url, {
-      ...init,
+    const fetchPromise = fetch(options.url, {
+      ...options.init,
       ...(controller ? { signal: controller.signal } : {}),
     });
+    fetchPromise.catch(() => {});
+    res = await Promise.race([fetchPromise, abortPromise]);
+    if (aborted) return { res: null, json: null, dispatched: true };
+    if (!options.readJsonOnOk || !res.ok) {
+      return { res, json: null, dispatched: true };
+    }
+    clonedForJson = res.clone();
+    const jsonPromise = clonedForJson.json();
+    jsonPromise.catch(() => {});
+    const json = await Promise.race([jsonPromise, abortPromise]);
+    if (aborted) {
+      return { res, json: null, dispatched: true };
+    }
+    return { res, json, dispatched: true };
+  } catch {
+    if (aborted) {
+      void clonedForJson?.body?.cancel?.().catch(() => {});
+      void res?.body?.cancel?.().catch(() => {});
+    }
+    return { res, json: null, dispatched: true };
   } finally {
-    if (timer !== null) clearTimeout(timer);
+    clearTimeout(timer);
     if (controller) liveActivityInFlightControllers.delete(controller);
   }
 }
@@ -1158,73 +1193,62 @@ export async function performLiveActivityUnregisterWithFence(options: {
     }
   }
   const fencedOpIds = [...fencedOpIdsSet];
+  const chunks: string[][] = fencedOpIds.length > 0
+    ? Array.from(
+        { length: Math.ceil(fencedOpIds.length / LIVE_ACTIVITY_MAX_FENCED_OP_IDS) },
+        (_, i) => fencedOpIds.slice(i * LIVE_ACTIVITY_MAX_FENCED_OP_IDS, (i + 1) * LIVE_ACTIVITY_MAX_FENCED_OP_IDS),
+      )
+    : [[]];
 
-  const reqInit: RequestInit = {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${options.bearerKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      token: options.token,
-      tokenKind: options.tokenKind,
-      ...(fencedOpIds.length > 0 ? { fencedOpIds } : {}),
-    }),
-  };
+  let clearedAll = false;
+  for (const chunk of chunks) {
+    const attempt = await fetchLiveActivityWithJsonDeadline({
+      url: `${normalizedUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`,
+      init: {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${options.bearerKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          token: options.token,
+          tokenKind: options.tokenKind,
+          ...(chunk.length > 0 ? { fencedOpIds: chunk } : {}),
+        }),
+      },
+      generation: options.generation,
+      readJsonOnOk: chunk.length > 0,
+    });
 
-  let res: Response | null = null;
-  try {
-    if (options.generation !== undefined) {
-      res = await fetchWithBoundedLiveActivityTimeout(
-        `${normalizedUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`,
-        reqInit,
-        options.generation,
-      );
-      if (res === null && options.generation !== nativePushGeneration) {
-        return { ok: false, error: 'aborted_generation_change' };
-      }
-    } else {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
-      try {
-        res = await fetch(`${normalizedUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`, {
-          ...reqInit,
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
+    if (!attempt.dispatched) {
+      return { ok: false, error: 'aborted_generation_change' };
     }
-  } catch {
-    res = null;
-  }
-
-  if (!res || (!res.ok && res.status !== 404)) {
-    return {
-      ok: false,
-      status: res?.status ?? 0,
-      error: 'live_activity_unregister_failed',
-    };
-  }
-  if (res.status === 404) {
-    await clearRegisteredLiveActivityTarget(normalizedUrl, options.userId, options.token);
-    return { ok: true };
-  }
-  if (hasLegacyUnsettled && fencedOpIds.length === 0) {
-    return { ok: false, error: 'live_activity_register_unconfirmed' };
-  }
-  if (fencedOpIds.length > 0) {
-    const resJson = await res.clone().json().catch(() => null);
-    if (!isLiveActivityFenceConfirmed(resJson, fencedOpIds)) {
+    const { res, json } = attempt;
+    if (!res || (!res.ok && res.status !== 404)) {
+      return {
+        ok: false,
+        status: res?.status ?? 0,
+        error: 'live_activity_unregister_failed',
+      };
+    }
+    if (res.status === 404) {
+      await clearRegisteredLiveActivityTarget(normalizedUrl, options.userId, options.token);
+      return { ok: true };
+    }
+    if (hasLegacyUnsettled && fencedOpIds.length === 0) {
       return { ok: false, error: 'live_activity_register_unconfirmed' };
     }
+    if (chunk.length > 0 && !isLiveActivityFenceConfirmed(json, chunk)) {
+      return { ok: false, error: 'live_activity_register_unconfirmed' };
+    }
+    clearedAll = await clearLiveActivityFencedTargets({
+      serverUrl: normalizedUrl,
+      userId: options.userId,
+      token: options.token,
+      fencedOpIds: chunk,
+    });
   }
-  const clearedAll = await clearLiveActivityFencedTargets({
-    serverUrl: normalizedUrl,
-    userId: options.userId,
-    token: options.token,
-    fencedOpIds,
-  });
+
   if (!clearedAll) {
     return { ok: false, error: 'live_activity_register_unconfirmed' };
   }
@@ -1282,7 +1306,7 @@ async function registerSingleLiveActivityToken(
       wasConfirmed = existingTargets.some((t) => t.token.toLowerCase() === lowerTok && t.confirmed === true);
 
       const opId = createLiveActivityOpId();
-      await markLiveActivityRegisterAttemptStarted(
+      const started = await markLiveActivityRegisterAttemptStarted(
         {
           token,
           tokenKind,
@@ -1295,11 +1319,14 @@ async function registerSingleLiveActivityToken(
         },
         opId,
       );
-      if (generation !== nativePushGeneration) return;
+      if (!started.started) {
+        // At unsettled capacity: pause new registrations until pending opIds are fenced/cleared.
+        return;
+      }
 
-      const res = await fetchWithBoundedLiveActivityTimeout(
-        `${normalizedUrl}${LIVE_ACTIVITY_REGISTER_PATH}`,
-        {
+      const attempt = await fetchLiveActivityWithJsonDeadline({
+        url: `${normalizedUrl}${LIVE_ACTIVITY_REGISTER_PATH}`,
+        init: {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${apiKey}`,
@@ -1314,21 +1341,22 @@ async function registerSingleLiveActivityToken(
           }),
         },
         generation,
-      );
-      if (res?.ok) {
-        const resJson = await res.clone().json().catch(() => null);
-        if (resJson && (resJson as { fenced?: unknown }).fenced === true) {
-          const { remainingUnsettled } = await markLiveActivityRegisterAttemptSettled({
-            serverUrl: normalizedUrl,
-            userId: activeUserId,
-            token,
-            opId,
-          });
-          if (!wasConfirmed && remainingUnsettled === 0) {
-            await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
-          }
-          return;
+        readJsonOnOk: false,
+      });
+      if (!attempt.dispatched) {
+        const { remainingUnsettled } = await markLiveActivityRegisterAttemptSettled({
+          serverUrl: normalizedUrl,
+          userId: activeUserId,
+          token,
+          opId,
+        });
+        if (!wasConfirmed && remainingUnsettled === 0) {
+          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
         }
+        return;
+      }
+      const { res } = attempt;
+      if (res?.ok) {
         await markLiveActivityRegisterAttemptSettled({
           serverUrl: normalizedUrl,
           userId: activeUserId,
@@ -1338,7 +1366,7 @@ async function registerSingleLiveActivityToken(
         });
         return;
       }
-      if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && resultIsDeterministic4xx(res.status)) {
         const { remainingUnsettled } = await markLiveActivityRegisterAttemptSettled({
           serverUrl: normalizedUrl,
           userId: activeUserId,
@@ -1358,6 +1386,10 @@ async function registerSingleLiveActivityToken(
     }
   };
   return trackInFlightPushRegistration(run());
+}
+
+function resultIsDeterministic4xx(status: number): boolean {
+  return status !== 408 && status !== 429;
 }
 
 function enqueueLiveActivitySync(fn: () => Promise<void>): Promise<void> {
