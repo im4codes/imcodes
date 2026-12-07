@@ -116,6 +116,12 @@ let apnsFcmListenerHandles: Array<{ remove?: () => Promise<void> }> = [];
 const DEFAULT_LIVE_ACTIVITY_SYNC_TIMEOUT_MS = 5000;
 let liveActivitySyncTimeoutMs = DEFAULT_LIVE_ACTIVITY_SYNC_TIMEOUT_MS;
 let liveActivityTokenDispose: (() => void) | null = null;
+let activeLiveActivitySyncContext: {
+  apiKey: string;
+  serverUrl: string;
+  generation: number;
+  explicitUserId?: string | null;
+} | null = null;
 let liveActivitySyncQueue: Promise<void> = Promise.resolve();
 const liveActivityInFlightControllers = new Set<AbortController>();
 let androidBgLifecycleQueue: Promise<void> = Promise.resolve();
@@ -144,6 +150,7 @@ import {
 import {
   getNativeProLiveActivityPushTokens,
   hasNativeProPlugin,
+  resolveAppPreferredLiveActivityLocale,
   subscribeNativeProLiveActivityToken,
   type NormalizedNativeProLiveActivityTokens,
 } from './pro-extension.js';
@@ -495,6 +502,7 @@ export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
   nativePushGeneration += 1;
   androidBgAuthGeneration += 1;
   activeAndroidBgAuth = null;
+  activeLiveActivitySyncContext = null;
   pushSupported = false;
   await removeApnsFcmListeners();
   await clearNativePushReplyAuth();
@@ -544,6 +552,7 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
   nativePushGeneration = 0;
   apnsFcmListenerHandles = [];
   liveActivityTokenDispose = null;
+  activeLiveActivitySyncContext = null;
   liveActivitySyncTimeoutMs = DEFAULT_LIVE_ACTIVITY_SYNC_TIMEOUT_MS;
   liveActivitySyncQueue = Promise.resolve();
   for (const c of liveActivityInFlightControllers) {
@@ -1421,10 +1430,9 @@ async function syncNativeProLiveActivityTokenPayload(
     const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId).catch(() => []);
     if (generation !== nativePushGeneration) return;
 
-    const resolvedLocale = tokens.locale
-      ?? (typeof navigator !== 'undefined' && typeof navigator.language === 'string' && navigator.language.trim()
-        ? navigator.language.trim()
-        : undefined);
+    const resolvedLocale = resolveAppPreferredLiveActivityLocale({
+      osFallbackLocale: tokens.locale,
+    });
 
     const dispatches: Promise<void>[] = [];
 
@@ -1522,6 +1530,48 @@ async function syncNativeProLiveActivityTokenPayload(
   });
 }
 
+export async function resyncNativeProLiveActivityLocale(): Promise<void> {
+  if (getPlatform() !== 'ios' || !hasNativeProPlugin()) return;
+  const ctx = activeLiveActivitySyncContext;
+  if (!ctx || ctx.generation !== nativePushGeneration) return;
+
+  const currentTokens = await getNativeProLiveActivityPushTokens(liveActivitySyncTimeoutMs);
+  if (ctx.generation !== nativePushGeneration) return;
+
+  const normalizedUrl = ctx.serverUrl.replace(/\/+$/, '');
+  const activeUserId = await resolveLiveActivityUserId(normalizedUrl, ctx.explicitUserId);
+  if (ctx.generation !== nativePushGeneration) return;
+
+  const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId).catch(() => []);
+  if (ctx.generation !== nativePushGeneration) return;
+
+  const updateFromTargets = existingTargets.find(
+    (t) => t.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE && isValidLiveActivityToken(t.token),
+  );
+  const ptsFromTargets = existingTargets.find(
+    (t) => t.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START && isValidLiveActivityToken(t.token),
+  );
+
+  const updateToken = currentTokens?.updateToken ?? updateFromTargets?.token;
+  const pushToStartToken = currentTokens?.pushToStartToken ?? ptsFromTargets?.token;
+  const bundleId = currentTokens?.bundleId ?? updateFromTargets?.bundleId ?? ptsFromTargets?.bundleId ?? undefined;
+  const locale = currentTokens?.locale;
+
+  if (!updateToken && !pushToStartToken) return;
+  await syncNativeProLiveActivityTokenPayload(
+    {
+      ...(updateToken ? { updateToken } : {}),
+      ...(pushToStartToken ? { pushToStartToken } : {}),
+      ...(bundleId ? { bundleId } : {}),
+      ...(locale ? { locale } : {}),
+    },
+    ctx.apiKey,
+    ctx.serverUrl,
+    ctx.generation,
+    ctx.explicitUserId,
+  );
+}
+
 async function initNativeProLiveActivityTokenSync(
   apiKey: string,
   serverUrl: string,
@@ -1533,13 +1583,40 @@ async function initNativeProLiveActivityTokenSync(
   let latestUpdateSeq = 0;
   let latestPushToStartSeq = 0;
 
-  const dispose = subscribeNativeProLiveActivityToken((tokens) => {
+  activeLiveActivitySyncContext = { apiKey, serverUrl, generation, explicitUserId };
+
+  const disposeTokenSub = subscribeNativeProLiveActivityToken((tokens) => {
     if (generation !== nativePushGeneration) return;
     const seq = ++observedSeq;
     if (tokens.updateToken || tokens.updateTokenCleared) latestUpdateSeq = seq;
     if (tokens.pushToStartToken || tokens.pushToStartTokenCleared) latestPushToStartSeq = seq;
     void syncNativeProLiveActivityTokenPayload(tokens, apiKey, serverUrl, generation, explicitUserId);
   });
+  const LANGUAGE_CHANGED_HANDLER_KEY = '__imcodesLiveActivityLanguageChangedHandler';
+  const onLanguageChanged = () => {
+    if (generation !== nativePushGeneration) return;
+    void resyncNativeProLiveActivityLocale();
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const prevHandler = (globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY];
+    if (typeof prevHandler === 'function' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('imcodes:languageChanged', prevHandler as EventListener);
+    }
+    (globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY] = onLanguageChanged;
+    window.addEventListener('imcodes:languageChanged', onLanguageChanged);
+  }
+  const dispose = () => {
+    if (activeLiveActivitySyncContext?.generation === generation) {
+      activeLiveActivitySyncContext = null;
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('imcodes:languageChanged', onLanguageChanged);
+    }
+    if ((globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY] === onLanguageChanged) {
+      delete (globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY];
+    }
+    disposeTokenSub();
+  };
   if (generation !== nativePushGeneration) {
     dispose();
     return;

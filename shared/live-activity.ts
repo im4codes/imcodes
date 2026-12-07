@@ -122,6 +122,8 @@ export interface LiveActivityActiveMainSessionLike {
   project?: string | null;
   agentType?: string | null;
   state?: string | null;
+  detail?: string | null;
+  startedAt?: number | null;
 }
 
 export interface LiveActivityActiveSubSessionLike {
@@ -240,6 +242,7 @@ function toLiveActivityItem(
   enrichment?: {
     key?: string;
     stage?: LiveActivityStage;
+    startedAt?: number;
     detail?: string;
     isAbnormal?: boolean;
     taskId?: string;
@@ -254,6 +257,7 @@ function toLiveActivityItem(
     ...(badgeCfg ? { badge: badgeCfg.label, colorHex: badgeCfg.color } : {}),
     state,
     ...(enrichment?.stage ? { stage: enrichment.stage } : {}),
+    ...(enrichment?.startedAt !== undefined ? { startedAt: enrichment.startedAt } : {}),
     ...(enrichment?.detail ? { detail: enrichment.detail } : {}),
     ...(enrichment?.isAbnormal ? { isAbnormal: true } : {}),
     ...(enrichment?.taskId ? { taskId: enrichment.taskId } : {}),
@@ -593,10 +597,14 @@ export function buildLiveActivityProjection(
     seen.add(dedupKey);
     waitingSessionCount += 1;
     const label = session.label?.trim() || session.project?.trim() || session.name;
+    const detail = cleanLiveActivityItemDetail(session.detail);
+    const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     fullItems.push(
       toLiveActivityItem(label, session.agentType, 'waiting', {
         ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${session.name}`) } : {}),
         stage: LIVE_ACTIVITY_STAGE_WAITING,
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(detail ? { detail } : {}),
         isAbnormal: true,
         ...(scopedServerId ? { serverId: scopedServerId } : {}),
         sessionName: cleanLiveActivityItemId(session.name),
@@ -638,9 +646,13 @@ export function buildLiveActivityProjection(
     seen.add(dedupKey);
     nonWaitingRunningSessionCount += 1;
     const label = session.label?.trim() || session.project?.trim() || session.name;
+    const detail = cleanLiveActivityItemDetail(session.detail);
+    const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     fullItems.push(
       toLiveActivityItem(label, session.agentType, 'running', {
         ...(includeKey ? { key: cleanLiveActivityItemId(`session:${scopedServerId ?? ''}:${session.name}`) } : {}),
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(detail ? { detail } : {}),
         ...(scopedServerId ? { serverId: scopedServerId } : {}),
         sessionName: cleanLiveActivityItemId(session.name),
       }),

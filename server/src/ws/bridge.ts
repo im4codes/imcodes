@@ -7,6 +7,8 @@ import {
   scheduleLiveActivityStateUpdate,
   type BridgeLiveActivityServerSnapshot,
 } from '../services/live-activity-push.js';
+import { cleanLiveActivityItemDetail } from '../../../shared/live-activity.js';
+import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
 import { R2_RELAY_MSG } from '../../../shared/r2-relay.js';
 import {
   isIncognitoSession,
@@ -10105,12 +10107,16 @@ export class WsBridge {
     const mainSessions: BridgeLiveActivityServerSnapshot['mainSessions'] = [];
     for (const session of this.activeMainSessions.values()) {
       if (this.incognitoSessions.has(session.name)) continue;
+      const rows = this.recentTextBySession.get(session.name);
+      const latestText = rows?.[rows.length - 1]?.text ?? null;
+      const detail = cleanLiveActivityItemDetail(latestText);
       mainSessions.push({
         name: session.name,
         label: session.label ?? null,
         project: session.project || null,
         agentType: session.agentType || null,
         state: session.state,
+        ...(detail ? { detail } : {}),
       });
     }
     const subSessions: BridgeLiveActivityServerSnapshot['subSessions'] = [];
@@ -11142,7 +11148,25 @@ export class WsBridge {
             }
           }
         }
+        const prevRecentRows = this.recentTextBySession.get(sessionId);
+        const prevLatestText = prevRecentRows?.[prevRecentRows.length - 1]?.text;
         this.ingestRecentTextFromTimelineEvent(rawEvent);
+        const nextRecentRows = this.recentTextBySession.get(sessionId);
+        const nextLatestText = nextRecentRows?.[nextRecentRows.length - 1]?.text;
+        const rawPayload = rawEvent.payload as Record<string, unknown> | undefined;
+        const mainSession = this.activeMainSessions.get(sessionId);
+        if (
+          !isPrivate
+          && mainSession
+          && (isWorkingSessionState(mainSession.state) || mainSession.state === 'permission')
+          && rawPayload?.streaming !== true
+          && rawPayload?.automation !== true
+          && (typeof rawEvent.ts !== 'number' || Date.now() - rawEvent.ts <= 5 * 60 * 1000)
+          && nextLatestText
+          && nextLatestText !== prevLatestText
+        ) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
         if (this.db && !isPrivate) {
           void scheduleSessionTextTailCacheEvent(
             this.db,

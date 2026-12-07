@@ -607,3 +607,41 @@ export function resolveProSessionLabelTarget(
 
   return null;
 }
+
+/**
+ * Resolve Live Activity locale giving explicit App built-in language (`imcodes_lang`)
+ * highest priority, then phone OS locale / i18n resolved locale / navigator.language.
+ */
+export function resolveAppPreferredLiveActivityLocale(options?: {
+  i18nLocale?: string | null;
+  osFallbackLocale?: string | null;
+}): string | undefined {
+  try {
+    const explicitLang = typeof localStorage !== 'undefined'
+      ? localStorage.getItem('imcodes_lang')?.trim()
+      : undefined;
+    if (explicitLang) return explicitLang;
+  } catch {
+    // Ignore restricted localStorage environments.
+  }
+
+  const osFallback = typeof options?.osFallbackLocale === 'string'
+    ? options.osFallbackLocale.trim()
+    : '';
+  if (osFallback) return osFallback;
+
+  const i18nLocale = typeof options?.i18nLocale === 'string'
+    ? options.i18nLocale.trim()
+    : '';
+  if (i18nLocale) return i18nLocale;
+
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
+      const navLang = navigator.language.trim();
+      if (navLang) return navLang;
+    }
+  } catch {
+    // Ignore restricted navigator environments.
+  }
+  return undefined;
+}

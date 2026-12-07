@@ -57,6 +57,13 @@ i18n.on('languageChanged', (lng) => {
     document.documentElement.lang = next;
   }
   syncLanguageCookie(next);
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('imcodes:languageChanged', { detail: next }));
+    }
+  } catch {
+    // Ignore restricted window/CustomEvent environments.
+  }
 });
 
 export default i18n;

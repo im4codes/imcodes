@@ -1671,4 +1671,58 @@ describe('push device token registration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('prioritizes explicit imcodes_lang over OS locale during token registration and re-syncs when App language changes', async () => {
+    const updateTok = 'e'.repeat(64);
+    const ptsTok = 'f'.repeat(128);
+    localStorage.setItem('imcodes_lang', 'ja');
+
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPushTokens: vi.fn(async () => ({
+            updateToken: updateTok,
+            pushToStartToken: ptsTok,
+            bundleId: 'com.im.codes',
+            locale: 'zh-CN',
+          })),
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+        },
+      },
+    };
+
+    try {
+      const { initPushNotifications, stopAndroidBackgroundPushOnLogout } = await import('../src/push-notifications.js');
+      await initPushNotifications('key-lang', 'https://lang.im.codes', 'user-lang');
+
+      await vi.waitFor(() => {
+        const calls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+        expect(calls).toHaveLength(2);
+      });
+      const initialCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+      expect(JSON.parse(String((initialCalls[0]?.[1] as RequestInit).body)).locale).toBe('ja');
+      expect(JSON.parse(String((initialCalls[1]?.[1] as RequestInit).body)).locale).toBe('ja');
+
+      // Changing App built-in language triggers immediate Live Activity token locale re-registration.
+      fetchSpy.mockClear();
+      localStorage.setItem('imcodes_lang', 'ko');
+      window.dispatchEvent(new CustomEvent('imcodes:languageChanged', { detail: 'ko' }));
+
+      await vi.waitFor(() => {
+        const resyncCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+        expect(resyncCalls).toHaveLength(2);
+      });
+      const resyncCalls = fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/push/live-activity/register'));
+      expect(JSON.parse(String((resyncCalls[0]?.[1] as RequestInit).body)).locale).toBe('ko');
+      expect(JSON.parse(String((resyncCalls[1]?.[1] as RequestInit).body)).locale).toBe('ko');
+      await stopAndroidBackgroundPushOnLogout();
+    } finally {
+      localStorage.removeItem('imcodes_lang');
+      vi.unstubAllGlobals();
+    }
+  });
 });

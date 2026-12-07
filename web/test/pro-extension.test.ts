@@ -16,6 +16,7 @@ import {
   polishTranscriptViaNativePro,
   readSyncedCustomServersFromNativePro,
   resetNativeProLiveActivitySyncForTesting,
+  resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
@@ -938,5 +939,84 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(optInProj.runningCount).toBe(1);
     expect(optInProj.waitingCount).toBe(3);
     expect(optInProj.totalCount).toBe(4);
+  });
+
+  it('preserves bounded detail and startedAt on main sessions and prioritizes imcodes_lang over OS and i18n locales', () => {
+    const longDetail = 'Implementing   live\n\nsummary   updates   ' + 'x'.repeat(130);
+    const items = buildNativeProActiveItems(
+      {
+        selectedServerId: 'srv-1',
+        visibleMainSessions: [
+          {
+            name: 'deck_perm_main',
+            label: 'Perm Main',
+            agentType: 'claude-code-sdk',
+            state: 'permission',
+            detail: '  Approve\n  migration?  ',
+            startedAt: 1_700_000_001_000,
+          },
+          {
+            name: 'deck_run_main',
+            label: 'Run Main',
+            agentType: 'codex-sdk',
+            state: 'running',
+            detail: longDetail,
+            startedAt: 1_700_000_002_000,
+          },
+        ],
+        subSessions: [],
+        runningMain: [
+          {
+            name: 'deck_run_main',
+            label: 'Run Main',
+            agentType: 'codex-sdk',
+            state: 'running',
+            detail: longDetail,
+            startedAt: 1_700_000_002_000,
+          },
+        ],
+        runningSubs: [],
+        pendingQuestions: [],
+      },
+      { includeSubSessions: false },
+    );
+
+    expect(items).toEqual([
+      {
+        label: 'Perm Main',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'waiting',
+        stage: 'waiting',
+        startedAt: 1_700_000_001_000,
+        detail: 'Approve migration?',
+        isAbnormal: true,
+        serverId: 'srv-1',
+        sessionName: 'deck_perm_main',
+      },
+      {
+        label: 'Run Main',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'running',
+        startedAt: 1_700_000_002_000,
+        detail: longDetail.replace(/\s+/g, ' ').trim().slice(0, 120),
+        serverId: 'srv-1',
+        sessionName: 'deck_run_main',
+      },
+    ]);
+    expect(items[1]!.detail!.length).toBe(120);
+
+    try {
+      localStorage.removeItem('imcodes_lang');
+      expect(resolveAppPreferredLiveActivityLocale({ osFallbackLocale: 'zh-CN', i18nLocale: 'en' })).toBe('zh-CN');
+      expect(resolveAppPreferredLiveActivityLocale({ osFallbackLocale: '  ', i18nLocale: 'es' })).toBe('es');
+      localStorage.setItem('imcodes_lang', 'ja');
+      expect(resolveAppPreferredLiveActivityLocale({ osFallbackLocale: 'zh-CN', i18nLocale: 'en' })).toBe('ja');
+      localStorage.setItem('imcodes_lang', '   ');
+      expect(resolveAppPreferredLiveActivityLocale({ osFallbackLocale: 'ko', i18nLocale: 'en' })).toBe('ko');
+    } finally {
+      localStorage.removeItem('imcodes_lang');
+    }
   });
 });

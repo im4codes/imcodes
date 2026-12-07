@@ -2537,4 +2537,169 @@ describe('Live Activity remote push & registration', () => {
       resetLiveActivityPushForTesting();
     }
   });
+
+  it('attaches latest main-session recentTextBySession detail onto getLiveActivitySessionsSnapshot and schedules background Live Activity update on new assistant.text', async () => {
+    setLiveActivityDebounceMsForTesting(15);
+    const serverToken = 'tok-bridge-detail';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { liveActivityPayload?: Record<string, unknown> };
+      if (parsed.liveActivityPayload) relayedPayloads.push(parsed.liveActivityPayload);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-bridge-detail'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_token_notification_type_lists: [],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'zh-CN',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-bridge-detail',
+            user_id: 'user-bridge-detail',
+            name: 'Mac Studio',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get('srv-bridge-detail');
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-bridge-detail' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: 'srv-bridge-detail', name: 'Mac Studio', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [
+        { serverId: 'srv-bridge-detail', serverName: 'Mac Studio', serverOnline: true, sessionName: 'deck_det_brain', projectName: 'Alpha', label: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      servers: [{ id: 'srv-bridge-detail', name: 'Mac Studio', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: 'srv-bridge-detail', token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_det_brain', project: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+          { name: 'deck_det_incog', project: 'Secret', state: 'running', agentType: 'codex-sdk', incognito: true },
+        ],
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      const beforeMsgCount = relayedPayloads.length;
+
+      // Incognito message must not populate recentTextBySession or snapshot
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-incog-1',
+          sessionId: 'deck_det_incog',
+          ts: Date.now(),
+          seq: 1,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Private incognito secret', incognito: true },
+        },
+      }));
+
+      // Streaming chunk must not trigger premature APNs push
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-stream-1',
+          sessionId: 'deck_det_brain',
+          ts: Date.now(),
+          seq: 2,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Partial...', streaming: true },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(relayedPayloads.length).toBe(beforeMsgCount);
+
+      // Final assistant.text updates snapshot detail and schedules background APNs update
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-final-1',
+          sessionId: 'deck_det_brain',
+          ts: Date.now(),
+          seq: 3,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: '  Completed   API migration  \n  and tests  ', streaming: false },
+        },
+      }));
+
+      const snap = bridge.getLiveActivitySessionsSnapshot();
+      expect(snap.mainSessions).toEqual([
+        {
+          name: 'deck_det_brain',
+          label: null,
+          project: 'Alpha',
+          agentType: 'claude-code-sdk',
+          state: 'running',
+          detail: 'Completed API migration and tests',
+        },
+      ]);
+
+      await vi.waitFor(() => {
+        expect(relayedPayloads.length).toBeGreaterThan(beforeMsgCount);
+        const last = (relayedPayloads[relayedPayloads.length - 1]!.aps as Record<string, any>)['content-state'];
+        expect(last.locale).toBe('zh-CN');
+        expect(last.activeItems).toEqual([
+          expect.objectContaining({
+            label: 'Alpha',
+            state: 'running',
+            detail: 'Completed API migration and tests',
+            sessionName: 'deck_det_brain',
+          }),
+        ]);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      resetLiveActivityPushForTesting();
+    }
+  });
 });

@@ -100,6 +100,7 @@ import {
 import { CloudDocsGlyphIcon, CloudDocsPanel } from './components/CloudDocsPanel.js';
 import { GlobalTaskModeView, TaskModeGlyphIcon } from './components/GlobalTaskModeView.js';
 import {
+  brainKey,
   clearGlobalTaskModeSessionState,
   clearTaskModeOpenPersistence,
   formatTaskJumpQuote,
@@ -112,7 +113,7 @@ import {
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
 } from './global-task-mode-store.js';
-import type { GlobalTaskBrainSummary, GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import type { GlobalTaskBrainSummary, GlobalTaskBrainTextEvent, GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import type { PendingTaskQuotePayload } from './hooks/usePendingTaskQuote.js';
 import type { CloudDocsMainChatContext } from './components/CloudDocsMainChatFloat.js';
 import {
@@ -570,6 +571,7 @@ import {
   hasNativeProPlugin,
   noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProSettings,
+  resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
@@ -1855,30 +1857,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [globalTaskSnapshot, setGlobalTaskSnapshot] = useState<{
     activeTasks: GlobalTaskSummaryRow[];
     brains: GlobalTaskBrainSummary[];
+    latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
   }>(() => {
     const initial = globalTaskModeStore.getState();
     return {
       activeTasks: initial.tasks.filter((t) => !t.isTerminal),
       brains: initial.brains,
+      latestBrainTexts: initial.latestBrainTexts,
     };
   });
   useEffect(() => {
     let prevTasks = globalTaskModeStore.getState().tasks;
     let prevBrains = globalTaskModeStore.getState().brains;
-    const syncSnapshot = (state: { tasks: GlobalTaskSummaryRow[]; brains: GlobalTaskBrainSummary[] }) => {
+    let prevLatestBrainTexts = globalTaskModeStore.getState().latestBrainTexts;
+    const syncSnapshot = (state: {
+      tasks: GlobalTaskSummaryRow[];
+      brains: GlobalTaskBrainSummary[];
+      latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
+    }) => {
       prevTasks = state.tasks;
       prevBrains = state.brains;
+      prevLatestBrainTexts = state.latestBrainTexts;
       setGlobalTaskSnapshot({
         activeTasks: state.tasks.filter((t) => !t.isTerminal),
         brains: state.brains,
+        latestBrainTexts: state.latestBrainTexts,
       });
     };
     const unsubscribe = globalTaskModeStore.subscribe((next) => {
-      if (next.tasks === prevTasks && next.brains === prevBrains) return;
+      if (
+        next.tasks === prevTasks
+        && next.brains === prevBrains
+        && next.latestBrainTexts === prevLatestBrainTexts
+      ) return;
       syncSnapshot(next);
     });
     const current = globalTaskModeStore.getState();
-    if (current.tasks !== prevTasks || current.brains !== prevBrains) {
+    if (
+      current.tasks !== prevTasks
+      || current.brains !== prevBrains
+      || current.latestBrainTexts !== prevLatestBrainTexts
+    ) {
       syncSnapshot(current);
     }
     return unsubscribe;
@@ -15316,11 +15335,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!hasNativeProPlugin()) return;
     const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
-    const runningMain = visibleMainSessions.filter((session) => isWorkingSessionState(session.state));
+    const sid = selectedServerId?.trim() || '';
+    const visibleMainSessionsWithDetail = visibleMainSessions
+      .filter((session) => session.incognito !== true && !(sid && isIncognitoMainSessionName(sid, session.name)))
+      .map((session) => {
+        const brainText = sid ? globalTaskSnapshot.latestBrainTexts[brainKey(sid, session.name)]?.text : undefined;
+        return brainText ? { ...session, detail: brainText } : session;
+      });
+    const runningMain = visibleMainSessionsWithDetail.filter((session) => isWorkingSessionState(session.state));
     const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
     const projection = buildLiveActivityProjection(
       {
-        visibleMainSessions,
+        visibleMainSessions: visibleMainSessionsWithDetail,
         subSessions,
         runningMain,
         runningSubs,
@@ -15334,11 +15360,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const runningCount = projection.runningCount;
     const totalCount = projection.totalCount;
     const waitingCount = projection.waitingCount;
-    const locale = (i18n?.resolvedLanguage || i18n?.language || '').trim() || undefined;
+    const locale = resolveAppPreferredLiveActivityLocale({
+      i18nLocale: i18n?.resolvedLanguage || i18n?.language,
+    });
     const urgentPrompt = projection.attentionDetail || undefined;
     const activeInfo = (activeSession
-      ? visibleMainSessions.find((session) => session.name === activeSession)
-      : undefined) ?? runningMain[0] ?? visibleMainSessions[0];
+      ? visibleMainSessionsWithDetail.find((session) => session.name === activeSession)
+      : undefined) ?? runningMain[0] ?? visibleMainSessionsWithDetail[0];
     const activeLabel = projection.attentionItem?.label
       || activeInfo?.label?.trim()
       || activeInfo?.project?.trim()
@@ -15362,7 +15390,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions]);
+  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions]);
 
   const hasRunningTask = useMemo(() => (
     activeGlobalTasks.length > 0
@@ -15514,6 +15542,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setGlobalTaskSnapshot({
       activeTasks: current.tasks.filter((t) => !t.isTerminal),
       brains: current.brains,
+      latestBrainTexts: current.latestBrainTexts,
     });
     return () => {
       releaseStream();

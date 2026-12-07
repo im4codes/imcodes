@@ -509,6 +509,12 @@ async function buildContentStateForUser(
         project: liveMain.project ?? existing?.project,
         agentType: liveMain.agentType ?? existing?.agentType,
         state: liveMain.state,
+        ...(liveMain.detail ? { detail: liveMain.detail } : {}),
+        ...(liveMain.startedAt !== undefined && liveMain.startedAt !== null
+          ? { startedAt: liveMain.startedAt }
+          : existing?.startedAt !== undefined
+            ? { startedAt: existing.startedAt }
+            : {}),
       });
     }
 

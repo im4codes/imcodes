@@ -22805,4 +22805,211 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       vi.unstubAllGlobals();
     }
   }, 20000);
+
+  it('forwards real-time latestBrainTexts detail onto running main sessions (excluding incognito) and prioritizes imcodes_lang', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    const updateLiveActivityMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: updateLiveActivityMock,
+        },
+      },
+    });
+
+    const taskWsInstances: Array<{
+      open: () => void;
+      emitMessage: (data: unknown) => void;
+    }> = [];
+    class MockTaskWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = 0;
+      private listeners = new Map<string, Set<(ev: any) => void>>();
+      constructor(_url: string) {
+        const self = this;
+        taskWsInstances.push({
+          open: () => {
+            self.readyState = 1;
+            for (const fn of self.listeners.get('open') ?? []) fn({});
+          },
+          emitMessage: (payload: unknown) => {
+            const ev = { data: JSON.stringify(payload) };
+            for (const fn of self.listeners.get('message') ?? []) fn(ev);
+          },
+        });
+      }
+      addEventListener(type: string, fn: (ev: any) => void) {
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+      }
+      removeEventListener(type: string, fn: (ev: any) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      send(_data: string) {}
+      close() { this.readyState = 3; }
+    }
+    vi.stubGlobal('WebSocket', MockTaskWebSocket as any);
+
+    const { clearGlobalTaskModeSessionState, globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    globalTaskModeStore.setAuthScope({ userId: 'user-1', baseUrl: 'http://localhost' });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_srv1_a', project_name: 'Alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'running' },
+            { name: 'deck_srv1_incog', project_name: 'Secret', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'running', incognito: true },
+          ],
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path.startsWith('/api/global-tasks/ws-ticket')) return Promise.resolve({ ticket: 'gt-ticket-2' });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('imcodes_lang', 'zh-CN');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_srv1_a');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(taskWsInstances.length).toBeGreaterThanOrEqual(1));
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      const taskWs = taskWsInstances[taskWsInstances.length - 1]!;
+      ws1.connected = true;
+      await act(async () => {
+        taskWs.open();
+        taskWs.emitMessage({
+          type: 'global_tasks.snapshot',
+          tasks: [],
+          brains: [
+            {
+              serverId: 'srv-1',
+              serverName: 'Server One',
+              serverOnline: true,
+              sessionName: 'deck_srv1_a',
+              projectName: 'Alpha',
+              label: 'Alpha',
+              state: 'running',
+              agentType: 'claude-code-sdk',
+            },
+          ],
+          servers: [{ id: 'srv-1', name: 'Server One', online: true }],
+          ts: Date.now(),
+        });
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_srv1_a', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running' },
+            { name: 'deck_srv1_incog', project: 'Secret', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'running', incognito: true },
+          ],
+        });
+      });
+
+      await act(async () => {
+        taskWs.emitMessage({
+          type: 'global_tasks.brain_text',
+          event: {
+            serverId: 'srv-1',
+            serverName: 'Server One',
+            sessionName: 'deck_srv1_a',
+            projectName: 'Alpha',
+            eventId: 'evt-brain-1',
+            text: 'Running migration unit tests now',
+            ts: Date.now(),
+          },
+        });
+        taskWs.emitMessage({
+          type: 'global_tasks.brain_text',
+          event: {
+            serverId: 'srv-1',
+            serverName: 'Server One',
+            sessionName: 'deck_srv1_incog',
+            projectName: 'Secret',
+            eventId: 'evt-brain-incog',
+            text: 'Top secret incognito message',
+            ts: Date.now(),
+          },
+        });
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.locale).toBe('zh-CN');
+        expect(lastCall?.activeItems).toEqual([
+          {
+            label: 'Alpha',
+            badge: 'cc',
+            colorHex: '#7c3aed',
+            state: 'running',
+            detail: 'Running migration unit tests now',
+            serverId: 'srv-1',
+            sessionName: 'deck_srv1_a',
+          },
+        ]);
+      });
+
+      // Second live brain_text replaces detail cleanly on Lock Screen updates.
+      await act(async () => {
+        taskWs.emitMessage({
+          type: 'global_tasks.brain_text',
+          event: {
+            serverId: 'srv-1',
+            serverName: 'Server One',
+            sessionName: 'deck_srv1_a',
+            projectName: 'Alpha',
+            eventId: 'evt-brain-2',
+            text: 'All 18 tests passed, committing locally',
+            ts: Date.now(),
+          },
+        });
+      });
+
+      await waitFor(() => {
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.activeItems).toEqual([
+          {
+            label: 'Alpha',
+            badge: 'cc',
+            colorHex: '#7c3aed',
+            state: 'running',
+            detail: 'All 18 tests passed, committing locally',
+            serverId: 'srv-1',
+            sessionName: 'deck_srv1_a',
+          },
+        ]);
+      });
+    } finally {
+      clearGlobalTaskModeSessionState();
+      view.unmount();
+      localStorage.removeItem('imcodes_lang');
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
 });
