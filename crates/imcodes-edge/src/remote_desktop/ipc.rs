@@ -1782,25 +1782,59 @@ pub async fn spawn_windows_named_pipe_worker(
         .create(&pipe_path)
         .map_err(|e| format!("named_pipe_create:{e}"))?;
 
-    let mut cmd = tokio::process::Command::new(worker_exe);
-    cmd.args(["--pipe", &pipe_path, "--nonce", &nonce])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000);
-    let mut child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
-    let child_pid = child.id();
     let (exit_tx, exit_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        if child.wait().await.is_ok() {
-            let _ = exit_tx.send(true);
+    let mut non_session0_child: Option<tokio::process::Child> = None;
+    let mut console_proc_kill_handle: Option<super::windows_session::ConsoleWorkerProcess> = None;
+    let child_pid = match super::windows_session::spawn_worker_in_console_session(
+        worker_exe,
+        &pipe_path,
+        &nonce,
+    )
+    .await?
+    {
+        Some(proc_handle) => {
+            let pid = proc_handle.pid();
+            let wait_handle = proc_handle.clone();
+            console_proc_kill_handle = Some(proc_handle);
+            let exit_tx_wait = exit_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                wait_handle.wait_exit();
+                let _ = exit_tx_wait.send(true);
+            });
+            Some(pid)
         }
-    });
+        None => {
+            let mut cmd = tokio::process::Command::new(worker_exe);
+            cmd.args(["--pipe", &pipe_path, "--nonce", &nonce])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000);
+            let child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
+            let pid = child.id();
+            non_session0_child = Some(child);
+            pid
+        }
+    };
+    if let Some(mut child) = non_session0_child.take() {
+        let exit_tx_wait = exit_tx.clone();
+        tokio::spawn(async move {
+            if child.wait().await.is_ok() {
+                let _ = exit_tx_wait.send(true);
+            }
+        });
+    }
 
-    tokio::time::timeout(connect_timeout, server.connect())
+    if let Err(err) = tokio::time::timeout(connect_timeout, server.connect())
         .await
-        .map_err(|_| "named_pipe_connect_timeout".to_string())?
-        .map_err(|e| format!("named_pipe_connect:{e}"))?;
+        .map_err(|_| "named_pipe_connect_timeout".to_string())
+        .and_then(|res| res.map_err(|e| format!("named_pipe_connect:{e}")))
+    {
+        if let Some(proc_handle) = console_proc_kill_handle.take() {
+            proc_handle.terminate();
+        }
+        return Err(err);
+    }
 
     let (reader, writer) = tokio::io::split(server);
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
@@ -1823,9 +1857,19 @@ pub async fn spawn_windows_named_pipe_worker(
         ready_tx,
     ));
 
-    let pid = ready_rx
+    let pid = match ready_rx
         .await
-        .map_err(|_| "named_pipe_handshake_dropped".to_string())??;
+        .map_err(|_| "named_pipe_handshake_dropped".to_string())
+        .and_then(|res| res)
+    {
+        Ok(pid) => pid,
+        Err(err) => {
+            if let Some(proc_handle) = console_proc_kill_handle.take() {
+                proc_handle.terminate();
+            }
+            return Err(err);
+        }
+    };
     Ok((
         WorkerSessionHandle {
             outbound_tx: Arc::new(StdMutex::new(Some(outbound_tx))),

@@ -1,6 +1,7 @@
 pub mod artifact;
 pub mod bridge;
 pub mod ipc;
+pub(crate) mod windows_session;
 
 use serde_json::Value;
 use std::collections::HashSet;
