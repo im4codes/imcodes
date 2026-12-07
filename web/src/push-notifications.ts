@@ -1591,13 +1591,13 @@ async function initNativeProLiveActivityTokenSync(
   const LANGUAGE_CHANGED_HANDLER_KEY = '__imcodesLiveActivityLanguageChangedHandler';
   const onLanguageChanged = (event?: Event) => {
     if (generation !== nativePushGeneration) return;
-    void syncAuthoritativeGetterSnapshot();
     const detail = (event as CustomEvent<unknown> | undefined)?.detail;
     const eventLocale = typeof detail === 'string' && detail.trim() ? detail.trim() : undefined;
     const preferredLocale = resolveAppPreferredLiveActivityLocale({ i18nLocale: eventLocale });
     if (preferredLocale) {
       void syncNativeProPreferredLocale(preferredLocale);
     }
+    void syncAuthoritativeGetterSnapshot();
   };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const prevHandler = (globalThis as Record<string, unknown>)[LANGUAGE_CHANGED_HANDLER_KEY];

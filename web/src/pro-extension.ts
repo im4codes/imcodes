@@ -378,21 +378,27 @@ export async function triggerNativeProHapticSignature(kind: NativeProHapticKind)
 }
 
 let liveActivityPrefSyncedPlugin: NativeProPluginContract | null = null;
+let liveActivityPrefScopeEpoch = 0;
 let liveActivityPrefSetterQueue: Promise<void> = Promise.resolve();
-let liveActivityPrefSetterSeq = 0;
+let liveActivityPrefBoolSeq = 0;
+let liveActivityPrefLocaleReqSeq = 0;
 let liveActivityPrefDesired: boolean | null = null;
 let liveActivityPrefConfirmed: boolean | null = null;
+let liveActivityPrefBoolNeedsReconcile = false;
 let liveActivityPrefDesiredLocale: string | null = null;
 let liveActivityPrefConfirmedLocale: string | null = null;
 let liveActivityPrefPendingCount = 0;
-let liveActivityPrefActiveWrite: { value: boolean; locale: string | null; seq: number } | null = null;
+let liveActivityPrefActiveWrite: { bool: boolean; locale: string | null; boolSeq: number; scopeEpoch: number } | null = null;
 
 function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | null): void {
   if (plugin === liveActivityPrefSyncedPlugin) return;
   liveActivityPrefSyncedPlugin = plugin;
-  liveActivityPrefSetterSeq += 1;
+  liveActivityPrefScopeEpoch += 1;
+  liveActivityPrefBoolSeq += 1;
+  liveActivityPrefLocaleReqSeq += 1;
   liveActivityPrefDesired = null;
   liveActivityPrefConfirmed = null;
+  liveActivityPrefBoolNeedsReconcile = false;
   liveActivityPrefDesiredLocale = null;
   liveActivityPrefConfirmedLocale = null;
   liveActivityPrefPendingCount = 0;
@@ -401,10 +407,13 @@ function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | nul
 
 export function resetNativeProLiveActivitySyncForTesting(): void {
   liveActivityPrefSyncedPlugin = null;
+  liveActivityPrefScopeEpoch += 1;
   liveActivityPrefSetterQueue = Promise.resolve();
-  liveActivityPrefSetterSeq = 0;
+  liveActivityPrefBoolSeq = 0;
+  liveActivityPrefLocaleReqSeq = 0;
   liveActivityPrefDesired = null;
   liveActivityPrefConfirmed = null;
+  liveActivityPrefBoolNeedsReconcile = false;
   liveActivityPrefDesiredLocale = null;
   liveActivityPrefConfirmedLocale = null;
   liveActivityPrefPendingCount = 0;
@@ -419,44 +428,63 @@ function normalizeOptionalLocale(locale?: string | null): string | undefined {
 
 function enqueueLiveActivityPreferenceWrite(
   plugin: NativeProPluginContract,
-  mainSessionsOnly: boolean,
-  locale?: string,
+  scopeEpoch: number,
 ): Promise<void> {
-  const mySeq = ++liveActivityPrefSetterSeq;
-  const cleanLocale = normalizeOptionalLocale(locale);
-  liveActivityPrefDesired = mainSessionsOnly;
-  if (cleanLocale !== undefined) {
-    liveActivityPrefDesiredLocale = cleanLocale;
-  }
   liveActivityPrefPendingCount += 1;
 
   const run = liveActivityPrefSetterQueue.then(async () => {
+    let myBoolSeq = -1;
+    let writeLocale: string | null = null;
     try {
-      if (mySeq !== liveActivityPrefSetterSeq) return;
-      ensureLiveActivityPrefPluginScope(plugin);
-      if (mySeq !== liveActivityPrefSetterSeq) return;
-      liveActivityPrefActiveWrite = { value: mainSessionsOnly, locale: cleanLocale ?? null, seq: mySeq };
+      ensureLiveActivityPrefPluginScope(getNativeProPlugin());
+      if (scopeEpoch !== liveActivityPrefScopeEpoch || plugin !== liveActivityPrefSyncedPlugin) return;
+
+      const needBool =
+        liveActivityPrefDesired !== null
+        && (liveActivityPrefDesired !== liveActivityPrefConfirmed || liveActivityPrefBoolNeedsReconcile);
+      const needLocale =
+        liveActivityPrefDesiredLocale !== null
+        && liveActivityPrefDesiredLocale !== liveActivityPrefConfirmedLocale;
+
+      if (!needBool && !needLocale) return;
+
+      const writeBool = liveActivityPrefDesired ?? liveActivityPrefConfirmed;
+      if (writeBool === null) return;
+
+      writeLocale = needLocale ? liveActivityPrefDesiredLocale : null;
+      myBoolSeq = liveActivityPrefBoolSeq;
+      liveActivityPrefBoolNeedsReconcile = false;
+      liveActivityPrefActiveWrite = { bool: writeBool, locale: writeLocale, boolSeq: myBoolSeq, scopeEpoch };
+
       await plugin.setLiveActivityPreferences!({
-        mainSessionsOnly,
-        ...(cleanLocale !== undefined ? { locale: cleanLocale } : {}),
+        mainSessionsOnly: writeBool,
+        ...(writeLocale !== null ? { locale: writeLocale } : {}),
       });
-      if (mySeq === liveActivityPrefSetterSeq) {
-        liveActivityPrefConfirmed = mainSessionsOnly;
-        if (cleanLocale !== undefined) {
-          liveActivityPrefConfirmedLocale = cleanLocale;
-        }
+
+      if (scopeEpoch !== liveActivityPrefScopeEpoch) return;
+      if (liveActivityPrefBoolSeq === myBoolSeq) {
+        liveActivityPrefConfirmed = writeBool;
+      }
+      if (writeLocale !== null && liveActivityPrefDesiredLocale === writeLocale) {
+        liveActivityPrefConfirmedLocale = writeLocale;
       }
     } catch {
-      if (mySeq === liveActivityPrefSetterSeq) {
-        liveActivityPrefDesired = liveActivityPrefConfirmed;
-        liveActivityPrefDesiredLocale = liveActivityPrefConfirmedLocale;
+      if (scopeEpoch === liveActivityPrefScopeEpoch) {
+        if (myBoolSeq !== -1 && liveActivityPrefBoolSeq === myBoolSeq) {
+          liveActivityPrefDesired = liveActivityPrefConfirmed;
+        }
+        if (writeLocale !== null && liveActivityPrefDesiredLocale === writeLocale) {
+          liveActivityPrefDesiredLocale = liveActivityPrefConfirmedLocale;
+        }
       }
       // Optional extension bridge must fail open.
     } finally {
-      if (liveActivityPrefActiveWrite?.seq === mySeq) {
+      if (liveActivityPrefActiveWrite?.scopeEpoch === scopeEpoch && liveActivityPrefActiveWrite?.boolSeq === myBoolSeq) {
         liveActivityPrefActiveWrite = null;
       }
-      liveActivityPrefPendingCount = Math.max(0, liveActivityPrefPendingCount - 1);
+      if (scopeEpoch === liveActivityPrefScopeEpoch) {
+        liveActivityPrefPendingCount = Math.max(0, liveActivityPrefPendingCount - 1);
+      }
     }
   });
 
@@ -467,18 +495,21 @@ function enqueueLiveActivityPreferenceWrite(
 export function noteNativeProLiveActivityPreferenceConfirmed(mainSessionsOnly: boolean): void {
   const plugin = getNativeProPlugin();
   ensureLiveActivityPrefPluginScope(plugin);
-  liveActivityPrefSetterSeq += 1;
+  const scopeEpoch = liveActivityPrefScopeEpoch;
+  liveActivityPrefBoolSeq += 1;
   liveActivityPrefDesired = mainSessionsOnly;
   liveActivityPrefConfirmed = mainSessionsOnly;
-  // Reconcile only when an incompatible native write is actively mid-flight;
-  // queued older writes are already invalidated by advancing liveActivityPrefSetterSeq.
+  // Reconcile only when an incompatible boolean write is actively mid-flight;
+  // any pending unpersisted locale intent stays preserved for the next flush.
   if (
     plugin
     && typeof plugin.setLiveActivityPreferences === 'function'
     && liveActivityPrefActiveWrite !== null
-    && liveActivityPrefActiveWrite.value !== mainSessionsOnly
+    && liveActivityPrefActiveWrite.scopeEpoch === scopeEpoch
+    && liveActivityPrefActiveWrite.bool !== mainSessionsOnly
   ) {
-    void enqueueLiveActivityPreferenceWrite(plugin, mainSessionsOnly, liveActivityPrefDesiredLocale ?? undefined);
+    liveActivityPrefBoolNeedsReconcile = true;
+    void enqueueLiveActivityPreferenceWrite(plugin, scopeEpoch);
   }
 }
 
@@ -507,20 +538,34 @@ export async function setNativeProLiveActivityPreferences(
   ensureLiveActivityPrefPluginScope(plugin);
   if (!plugin || typeof plugin.setLiveActivityPreferences !== 'function') return;
 
+  const scopeEpoch = liveActivityPrefScopeEpoch;
   const cleanLocale = normalizeOptionalLocale(options?.locale);
-  const matchesPending =
-    liveActivityPrefPendingCount > 0
-    && liveActivityPrefDesired === mainSessionsOnly
-    && (cleanLocale === undefined || liveActivityPrefDesiredLocale === cleanLocale);
-  const matchesConfirmed =
-    liveActivityPrefPendingCount === 0
-    && liveActivityPrefConfirmed === mainSessionsOnly
-    && (cleanLocale === undefined || liveActivityPrefConfirmedLocale === cleanLocale);
-  if (matchesPending || matchesConfirmed) {
+  if (cleanLocale !== undefined) {
+    liveActivityPrefLocaleReqSeq += 1;
+  }
+
+  const boolMatches =
+    liveActivityPrefDesired === mainSessionsOnly
+    && !liveActivityPrefBoolNeedsReconcile
+    && (liveActivityPrefPendingCount > 0 || liveActivityPrefConfirmed === mainSessionsOnly);
+  const localeMatches =
+    cleanLocale === undefined
+    || (liveActivityPrefDesiredLocale === cleanLocale
+      && (liveActivityPrefPendingCount > 0 || liveActivityPrefConfirmedLocale === cleanLocale));
+
+  if (boolMatches && localeMatches) {
     return liveActivityPrefSetterQueue;
   }
 
-  return enqueueLiveActivityPreferenceWrite(plugin, mainSessionsOnly, cleanLocale);
+  if (liveActivityPrefDesired !== mainSessionsOnly) {
+    liveActivityPrefBoolSeq += 1;
+    liveActivityPrefDesired = mainSessionsOnly;
+  }
+  if (cleanLocale !== undefined) {
+    liveActivityPrefDesiredLocale = cleanLocale;
+  }
+
+  return enqueueLiveActivityPreferenceWrite(plugin, scopeEpoch);
 }
 
 /**
@@ -535,6 +580,9 @@ export async function syncNativeProPreferredLocale(locale?: string): Promise<voi
   const resolvedLocale = normalizeOptionalLocale(locale) ?? resolveAppPreferredLiveActivityLocale();
   if (!resolvedLocale) return;
 
+  const scopeEpoch = liveActivityPrefScopeEpoch;
+  const myLocaleReqSeq = ++liveActivityPrefLocaleReqSeq;
+
   let currentMainOnly: boolean | null =
     liveActivityPrefPendingCount > 0 && liveActivityPrefDesired !== null
       ? liveActivityPrefDesired
@@ -542,6 +590,14 @@ export async function syncNativeProPreferredLocale(locale?: string): Promise<voi
 
   if (currentMainOnly === null) {
     const current = await getNativeProLiveActivityPreferences();
+    ensureLiveActivityPrefPluginScope(getNativeProPlugin());
+    if (
+      scopeEpoch !== liveActivityPrefScopeEpoch
+      || plugin !== liveActivityPrefSyncedPlugin
+      || myLocaleReqSeq !== liveActivityPrefLocaleReqSeq
+    ) {
+      return;
+    }
     if (liveActivityPrefPendingCount > 0 && liveActivityPrefDesired !== null) {
       currentMainOnly = liveActivityPrefDesired;
     } else if (liveActivityPrefConfirmed !== null) {

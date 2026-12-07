@@ -1089,4 +1089,127 @@ describe('pro-extension thin Capacitor bridge', () => {
       localStorage.removeItem('imcodes_lang');
     }
   });
+
+  it('preserves pending locale across single-arg bool writes and noteNativeProLiveActivityPreferenceConfirmed interleavings', async () => {
+    let resolveInFlight: (() => void) | undefined;
+    const setMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: false })),
+          setLiveActivityPreferences: setMock,
+        },
+      },
+    });
+
+    // Interleaving A: in-flight `{ mainSessionsOnly: false }`, then queued `syncNativeProPreferredLocale('ja')`
+    // followed immediately by single-arg `setNativeProLiveActivityPreferences(true)` -> latest flush delivers `{ true, 'ja' }`.
+    setMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveInFlight = r; }));
+    const initialWrite = setNativeProLiveActivityPreferences(false);
+    await vi.waitFor(() => expect(resolveInFlight).toBeTypeOf('function'));
+    const localeWrite = syncNativeProPreferredLocale('ja');
+    const boolWrite = setNativeProLiveActivityPreferences(true);
+    resolveInFlight!();
+    await Promise.all([initialWrite, localeWrite, boolWrite]);
+
+    expect(setMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: false },
+      { mainSessionsOnly: true, locale: 'ja' },
+    ]);
+
+    // Interleaving B: queued locale with compatible `noteNativeProLiveActivityPreferenceConfirmed` must NOT cancel locale write.
+    setMock.mockClear();
+    resolveInFlight = undefined;
+    setMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveInFlight = r; }));
+    const writeB1 = setNativeProLiveActivityPreferences(false);
+    await vi.waitFor(() => expect(resolveInFlight).toBeTypeOf('function'));
+    const writeLocaleKo = syncNativeProPreferredLocale('ko');
+    noteNativeProLiveActivityPreferenceConfirmed(false);
+    resolveInFlight!();
+    await Promise.all([writeB1, writeLocaleKo]);
+
+    expect(setMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: false },
+      { mainSessionsOnly: false, locale: 'ko' },
+    ]);
+
+    // Interleaving C: active opposite boolean write (`true`) + queued locale (`'zh-CN'`) + native confirmation (`false`)
+    // reconciles boolean AND keeps the unpersisted locale (`'zh-CN'`).
+    setMock.mockClear();
+    resolveInFlight = undefined;
+    setMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveInFlight = r; }));
+    const writeTrue = setNativeProLiveActivityPreferences(true);
+    await vi.waitFor(() => expect(resolveInFlight).toBeTypeOf('function'));
+    const writeLocaleZh = syncNativeProPreferredLocale('zh-CN');
+    noteNativeProLiveActivityPreferenceConfirmed(false);
+    resolveInFlight!();
+    await Promise.all([writeTrue, writeLocaleZh]);
+    await setNativeProLiveActivityPreferences(false);
+
+    expect(setMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: true },
+      { mainSessionsOnly: false, locale: 'zh-CN' },
+    ]);
+  });
+
+  it('ignores out-of-order deferred preference getter responses and plugin swaps in syncNativeProPreferredLocale', async () => {
+    const deferredGetters: Array<(val: { mainSessionsOnly: boolean }) => void> = [];
+    const setMock = vi.fn(async () => undefined);
+    const pluginA = {
+      getLiveActivityPreferences: vi.fn(() => new Promise<{ mainSessionsOnly: boolean }>((r) => { deferredGetters.push(r); })),
+      setLiveActivityPreferences: setMock,
+    };
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: pluginA },
+    });
+
+    // Launch slow 'ja' sync, then 'ko' sync; resolve 'ko' getter first and 'ja' getter second -> stale 'ja' dropped.
+    const jaSync = syncNativeProPreferredLocale('ja');
+    await vi.waitFor(() => expect(deferredGetters).toHaveLength(1));
+    const koSync = syncNativeProPreferredLocale('ko');
+    await vi.waitFor(() => expect(deferredGetters).toHaveLength(2));
+
+    deferredGetters[1]!({ mainSessionsOnly: false });
+    await koSync;
+    deferredGetters[0]!({ mainSessionsOnly: false });
+    await jaSync;
+
+    expect(setMock.mock.calls.map((c) => c[0])).toEqual([
+      { mainSessionsOnly: false, locale: 'ko' },
+    ]);
+
+    // Plugin swap while a deferred getter is in flight must drop the old plugin's stale write.
+    resetNativeProLiveActivitySyncForTesting();
+    const swappedGetters: Array<(val: { mainSessionsOnly: boolean }) => void> = [];
+    const oldSetMock = vi.fn(async () => undefined);
+    const newSetMock = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPreferences: vi.fn(() => new Promise<{ mainSessionsOnly: boolean }>((r) => { swappedGetters.push(r); })),
+          setLiveActivityPreferences: oldSetMock,
+        },
+      },
+    });
+    const pendingOld = syncNativeProPreferredLocale('ja');
+    await vi.waitFor(() => expect(swappedGetters).toHaveLength(1));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: true })),
+          setLiveActivityPreferences: newSetMock,
+        },
+      },
+    });
+    swappedGetters[0]!({ mainSessionsOnly: false });
+    await pendingOld;
+
+    expect(oldSetMock).not.toHaveBeenCalled();
+    expect(newSetMock).not.toHaveBeenCalled();
+  });
 });
