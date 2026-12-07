@@ -15278,7 +15278,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const layoutRef = useRef<HTMLDivElement | null>(null);
   const prevShowTaskModeRef = useRef(showTaskMode);
   const taskModeReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [pinchProgressState, setPinchProgressState] = useState<PinchGestureProgress | null>(null);
   const handleTaskModePinchProgress = useCallback((state: PinchGestureProgress | null) => {
+    setPinchProgressState(state && state.active ? state : null);
     const el = layoutRef.current;
     if (!el) return;
     if (!state || (!state.active && !state.triggered)) {
@@ -15329,7 +15331,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       taskModeReturnTimerRef.current = setTimeout(() => {
         taskModeReturnTimerRef.current = null;
         layoutRef.current?.classList.remove('is-pinch-returning-task-mode');
-      }, 220);
+      }, 360);
     }
   }, [showTaskMode]);
 
@@ -17934,6 +17936,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <span class="pinch-task-mode-hint-text">{trans('taskMode.pinch_hint')}</span>
           <span class="pinch-task-mode-hint-dismiss" aria-hidden="true">×</span>
         </button>
+      )}
+
+      {pinchProgressState?.active && (
+        <div
+          class={`pinch-task-mode-indicator${pinchProgressState.armed ? ' is-armed' : ''}`}
+          data-testid="pinch-task-mode-indicator"
+          data-armed={pinchProgressState.armed ? 'true' : 'false'}
+          role="status"
+          aria-live="polite"
+        >
+          <span class="pinch-task-mode-indicator-ring" aria-hidden="true">
+            <svg viewBox="0 0 44 44" width="44" height="44">
+              <circle class="pinch-task-mode-ring-track" cx="22" cy="22" r="18" />
+              <circle
+                class="pinch-task-mode-ring-fill"
+                cx="22"
+                cy="22"
+                r="18"
+                stroke-dasharray="113.097"
+                stroke-dashoffset={(113.097 * (1 - Math.min(1, Math.max(0, pinchProgressState.progress)))).toFixed(2)}
+              />
+            </svg>
+            <span class="pinch-task-mode-indicator-dot" />
+          </span>
+          <span class="pinch-task-mode-indicator-label">
+            {showTaskMode
+              ? trans(pinchProgressState.armed ? 'taskMode.pinch_exit_release' : 'taskMode.pinch_exit_keep')
+              : trans(pinchProgressState.armed ? 'taskMode.pinch_release_to_switch' : 'taskMode.pinch_keep_pinching')}
+          </span>
+        </div>
       )}
 
       {showTaskMode && (

@@ -5,6 +5,7 @@ import { h } from 'preact';
 import { useState } from 'preact/hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render } from '@testing-library/preact';
+import * as haptics from '../src/util/haptics.js';
 import {
   computePinchInProgress,
   evaluatePinchInTrigger,
@@ -130,12 +131,18 @@ describe('task-mode pinch gesture helpers', () => {
   });
 
   it('evaluates pinch-in threshold, ratio, and pan drift accurately', () => {
-    expect(evaluatePinchInTrigger(200, 120, 10)).toBe(true);
-    expect(evaluatePinchInTrigger(160, 110, 20)).toBe(true);
+    // Deliberate threshold: ratio <= 0.56 AND delta >= 84px
+    expect(evaluatePinchInTrigger(200, 110, 10)).toBe(true);
+    expect(evaluatePinchInTrigger(200, 112, 10)).toBe(true);
+    expect(evaluatePinchInTrigger(180, 96, 20)).toBe(true);
+    // Slight pinches (old 0.74 ratio / 36px delta) must NOT trigger
+    expect(evaluatePinchInTrigger(200, 148, 0)).toBe(false);
+    expect(evaluatePinchInTrigger(200, 160, 0)).toBe(false);
+    expect(evaluatePinchInTrigger(180, 100, 0)).toBe(false);
     expect(evaluatePinchInTrigger(140, 125, 0)).toBe(false);
     expect(evaluatePinchInTrigger(120, 210, 0)).toBe(false);
     expect(evaluatePinchInTrigger(24, 4, 0)).toBe(false);
-    expect(evaluatePinchInTrigger(200, 120, 220)).toBe(false);
+    expect(evaluatePinchInTrigger(200, 100, 220)).toBe(false);
     expect(evaluatePinchInTrigger(Number.NaN, 50, 0)).toBe(false);
     expect(evaluatePinchInTrigger(200, -1, 0)).toBe(false);
   });
@@ -213,11 +220,13 @@ describe('task-mode pinch gesture helpers', () => {
     expect(isPinchTouchSupported()).toBe(true);
   });
 
-  it('toggles once per two-finger pinch-in, resets on lift, and leaves single-finger/pinch-out untouched', () => {
+  it('arms with haptic detent, supports hysteresis un-arming, commits on release, and leaves single-finger/pinch-out/slight-pinch untouched', () => {
     const onToggle = vi.fn();
     const onPinchUsed = vi.fn();
+    const onPinchProgress = vi.fn();
+    const hapticSpy = vi.spyOn(haptics, 'triggerHaptic').mockImplementation(() => {});
     const view = render(
-      h(PinchHarness, { enabled: true, showTaskMode: false, onToggle, onPinchUsed }),
+      h(PinchHarness, { enabled: true, showTaskMode: false, onToggle, onPinchUsed, onPinchProgress }),
     );
     const surface = view.getByTestId('workspace-surface');
 
@@ -226,6 +235,7 @@ describe('task-mode pinch gesture helpers', () => {
     const singleMove = dispatchTouch(surface, 'touchmove', [{ clientX: 100, clientY: 220, target: surface }]);
     expect(singleMove.defaultPrevented).toBe(false);
     expect(onToggle).not.toHaveBeenCalled();
+    expect(hapticSpy).not.toHaveBeenCalled();
     dispatchTouch(surface, 'touchend', []);
 
     // Two-finger pinch-out must not call preventDefault or trigger
@@ -239,28 +249,94 @@ describe('task-mode pinch gesture helpers', () => {
     ]);
     expect(pinchOutMove.defaultPrevented).toBe(false);
     expect(onToggle).not.toHaveBeenCalled();
+    expect(hapticSpy).not.toHaveBeenCalled();
     dispatchTouch(surface, 'touchend', []);
 
-    // Two-finger pinch-in latches once even across repeated moves before fingers lift
+    // Slight accidental pinch (200 -> 148, old threshold) does NOT arm or toggle on release
     dispatchTouch(surface, 'touchstart', [
       { clientX: 60, clientY: 200, target: surface },
       { clientX: 260, clientY: 200, target: surface },
     ]);
+    dispatchTouch(surface, 'touchmove', [
+      { clientX: 86, clientY: 200, target: surface },
+      { clientX: 234, clientY: 200, target: surface },
+    ]);
+    expect(onPinchProgress).toHaveBeenLastCalledWith(expect.objectContaining({ active: true, armed: false }));
+    expect(hapticSpy).not.toHaveBeenCalled();
+    dispatchTouch(surface, 'touchend', []);
+    expect(onToggle).not.toHaveBeenCalled();
+
+    // Backing off after arming (hysteresis disarm) emits light haptic and does NOT switch on lift
+    dispatchTouch(surface, 'touchstart', [
+      { clientX: 60, clientY: 200, target: surface },
+      { clientX: 260, clientY: 200, target: surface },
+    ]);
+    dispatchTouch(surface, 'touchmove', [
+      { clientX: 110, clientY: 200, target: surface },
+      { clientX: 210, clientY: 200, target: surface },
+    ]);
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    expect(hapticSpy).toHaveBeenLastCalledWith('medium', 20);
+    expect(onPinchProgress).toHaveBeenLastCalledWith(expect.objectContaining({ active: true, armed: true, progress: 1 }));
+    // Still inside hysteresis band (distance = 122 <= 128, delta = 78 >= 64) -> stays armed without duplicate haptic
+    dispatchTouch(surface, 'touchmove', [
+      { clientX: 99, clientY: 200, target: surface },
+      { clientX: 221, clientY: 200, target: surface },
+    ]);
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    expect(onPinchProgress).toHaveBeenLastCalledWith(expect.objectContaining({ active: true, armed: true, progress: 1 }));
+    // Spread past disarm band (distance = 140 > 128) -> un-arms with light haptic
+    dispatchTouch(surface, 'touchmove', [
+      { clientX: 90, clientY: 200, target: surface },
+      { clientX: 230, clientY: 200, target: surface },
+    ]);
+    expect(hapticSpy).toHaveBeenCalledTimes(2);
+    expect(hapticSpy).toHaveBeenLastCalledWith('light', 10);
+    expect(onPinchProgress).toHaveBeenLastCalledWith(expect.objectContaining({ active: true, armed: false }));
+    dispatchTouch(surface, 'touchend', []);
+    expect(onToggle).not.toHaveBeenCalled();
+
+    // System touchcancel while armed cancels safely without switching
+    hapticSpy.mockClear();
+    dispatchTouch(surface, 'touchstart', [
+      { clientX: 60, clientY: 200, target: surface },
+      { clientX: 260, clientY: 200, target: surface },
+    ]);
+    dispatchTouch(surface, 'touchmove', [
+      { clientX: 110, clientY: 200, target: surface },
+      { clientX: 210, clientY: 200, target: surface },
+    ]);
+    expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+    dispatchTouch(surface, 'touchcancel', []);
+    expect(onToggle).not.toHaveBeenCalled();
+
+    // Deliberate two-finger pinch-in arms once (medium haptic), holds until finger lift, then commits toggle once
+    hapticSpy.mockClear();
+    dispatchTouch(surface, 'touchstart', [
+      { identifier: 1, clientX: 60, clientY: 200, target: surface },
+      { identifier: 2, clientX: 260, clientY: 200, target: surface },
+    ]);
     const pinchInMove1 = dispatchTouch(surface, 'touchmove', [
-      { clientX: 120, clientY: 200, target: surface },
-      { clientX: 200, clientY: 200, target: surface },
+      { identifier: 1, clientX: 120, clientY: 200, target: surface },
+      { identifier: 2, clientX: 200, clientY: 200, target: surface },
     ]);
     const pinchInMove2 = dispatchTouch(surface, 'touchmove', [
-      { clientX: 140, clientY: 200, target: surface },
-      { clientX: 180, clientY: 200, target: surface },
+      { identifier: 1, clientX: 130, clientY: 200, target: surface },
+      { identifier: 2, clientX: 190, clientY: 200, target: surface },
     ]);
     expect(pinchInMove1.defaultPrevented).toBe(true);
-    expect(pinchInMove2.defaultPrevented).toBe(false);
+    expect(pinchInMove2.defaultPrevented).toBe(true);
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    expect(hapticSpy).toHaveBeenLastCalledWith('medium', 20);
+    expect(onToggle).not.toHaveBeenCalled();
+
+    // Lifting 1 finger commits toggle once with completion haptic
+    dispatchTouch(surface, 'touchend', [{ identifier: 1, clientX: 130, clientY: 200, target: surface }]);
     expect(onToggle).toHaveBeenCalledTimes(1);
     expect(onPinchUsed).toHaveBeenCalledTimes(1);
+    expect(hapticSpy).toHaveBeenCalledWith('success', 18);
 
-    // Lifting 1 finger then re-touching without lifting all fingers does not re-trigger
-    dispatchTouch(surface, 'touchend', [{ identifier: 1, clientX: 140, clientY: 200, target: surface }]);
+    // Re-touching 2nd finger without lifting all fingers does not re-trigger
     dispatchTouch(
       surface,
       'touchstart',
@@ -270,13 +346,14 @@ describe('task-mode pinch gesture helpers', () => {
       ],
       [{ identifier: 2, clientX: 260, clientY: 200, target: surface }],
     );
-    dispatchTouch(surface, 'touchmove', [
+    const ignoredMoveAfterTrigger = dispatchTouch(surface, 'touchmove', [
       { identifier: 1, clientX: 130, clientY: 200, target: surface },
       { identifier: 2, clientX: 190, clientY: 200, target: surface },
     ]);
+    expect(ignoredMoveAfterTrigger.defaultPrevented).toBe(false);
     expect(onToggle).toHaveBeenCalledTimes(1);
 
-    // Lifting all fingers allows a second pinch-in to toggle back
+    // Lifting all fingers allows a second pinch-in + release to toggle back
     dispatchTouch(surface, 'touchend', []);
     dispatchTouch(surface, 'touchstart', [
       { clientX: 60, clientY: 200, target: surface },
@@ -286,15 +363,16 @@ describe('task-mode pinch gesture helpers', () => {
       { clientX: 130, clientY: 200, target: surface },
       { clientX: 190, clientY: 200, target: surface },
     ]);
+    dispatchTouch(surface, 'touchend', []);
     expect(onToggle).toHaveBeenCalledTimes(2);
   });
 
-  it('resets latch cleanly when the touched overlay unmounts mid-pinch and touchend only fires on the detached node (or is dropped before next touch)', async () => {
+  it('resets latch cleanly when the touched overlay unmounts mid-release and touchend only fires on the detached node (or is dropped before next touch)', async () => {
     const onToggleSpy = vi.fn();
     const view = render(h(UnmountingOverlayHarness, { onToggleSpy }));
     const overlay = view.getByTestId('overlay-surface');
 
-    // Pinch inside overlay unmounts it immediately on touchmove before fingers lift
+    // Pinch inside overlay arms, then lifting 1 finger triggers & unmounts overlay before 2nd finger lifts
     await act(async () => {
       dispatchTouch(overlay, 'touchstart', [{ identifier: 1, clientX: 60, clientY: 200, target: overlay }], [{ identifier: 1, clientX: 60, clientY: 200, target: overlay }]);
       dispatchTouch(
@@ -310,6 +388,7 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 1, clientX: 120, clientY: 200, target: overlay },
         { identifier: 2, clientX: 200, clientY: 200, target: overlay },
       ]);
+      dispatchTouch(overlay, 'touchend', [{ identifier: 2, clientX: 200, clientY: 200, target: overlay }]);
     });
 
     expect(onToggleSpy).toHaveBeenCalledTimes(1);
@@ -317,13 +396,12 @@ describe('task-mode pinch gesture helpers', () => {
     expect(overlay.isConnected).toBe(false);
     expect(view.queryByTestId('overlay-surface')).toBeNull();
 
-    // Browser delivers touchend(1) then touchend(0) ONLY to the now-detached overlay node (never reaching document)
+    // Browser delivers final touchend(0) ONLY to the now-detached overlay node (never reaching document)
     await act(async () => {
-      dispatchTouch(overlay, 'touchend', [{ identifier: 2, clientX: 200, clientY: 200, target: overlay }]);
       dispatchTouch(overlay, 'touchend', []);
     });
 
-    // Next normal pinch on workspace must immediately re-open overlay
+    // Next normal pinch + release on workspace must immediately re-open overlay
     const workspace = view.getByTestId('workspace-surface');
     await act(async () => {
       dispatchTouch(workspace, 'touchstart', [{ identifier: 3, clientX: 60, clientY: 200, target: workspace }], [{ identifier: 3, clientX: 60, clientY: 200, target: workspace }]);
@@ -340,11 +418,12 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 3, clientX: 120, clientY: 200, target: workspace },
         { identifier: 4, clientX: 200, clientY: 200, target: workspace },
       ]);
+      dispatchTouch(workspace, 'touchend', []);
     });
     expect(onToggleSpy).toHaveBeenCalledTimes(2);
     expect(onToggleSpy).toHaveBeenLastCalledWith(true);
 
-    // Even if touchend is never delivered at all after unmount, a fresh touchstart(1) -> touchstart(2) recovers
+    // Even if final touchend(0) is never delivered at all after unmount, a fresh touchstart(1) -> touchstart(2) recovers
     const secondOverlay = view.getByTestId('overlay-surface');
     await act(async () => {
       dispatchTouch(secondOverlay, 'touchstart', [{ identifier: 5, clientX: 60, clientY: 200, target: secondOverlay }], [{ identifier: 5, clientX: 60, clientY: 200, target: secondOverlay }]);
@@ -361,6 +440,7 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 5, clientX: 120, clientY: 200, target: secondOverlay },
         { identifier: 6, clientX: 200, clientY: 200, target: secondOverlay },
       ]);
+      dispatchTouch(secondOverlay, 'touchend', [{ identifier: 6, clientX: 200, clientY: 200, target: secondOverlay }]);
     });
     expect(secondOverlay.isConnected).toBe(false);
     await act(async () => {
@@ -378,6 +458,7 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 7, clientX: 120, clientY: 200, target: workspace },
         { identifier: 8, clientX: 200, clientY: 200, target: workspace },
       ]);
+      dispatchTouch(workspace, 'touchend', []);
     });
     expect(onToggleSpy).toHaveBeenCalledTimes(4);
     expect(onToggleSpy).toHaveBeenLastCalledWith(true);
@@ -440,12 +521,12 @@ describe('task-mode pinch gesture helpers', () => {
   it('computes normalized [0, 1] pinch-in progress accurately across valid, deadzone, pinch-out, and invalid inputs', () => {
     expect(computePinchInProgress(200, 200)).toBe(0);
     expect(computePinchInProgress(200, 240)).toBe(0);
-    expect(computePinchInProgress(200, 197)).toBe(0);
-    expect(computePinchInProgress(200, 196)).toBe(0);
-    expect(computePinchInProgress(200, 172)).toBeCloseTo(0.5, 5);
-    expect(computePinchInProgress(200, 148)).toBe(1);
-    expect(computePinchInProgress(200, 90)).toBe(1);
-    expect(computePinchInProgress(100, 64)).toBe(1);
+    expect(computePinchInProgress(200, 189)).toBe(0);
+    expect(computePinchInProgress(200, 188)).toBe(0);
+    expect(computePinchInProgress(200, 150)).toBeCloseTo(0.5, 5);
+    expect(computePinchInProgress(200, 112)).toBe(1);
+    expect(computePinchInProgress(200, 80)).toBe(1);
+    expect(computePinchInProgress(150, 66)).toBe(1);
     expect(computePinchInProgress(29, 10)).toBe(0);
     expect(computePinchInProgress(200, -5)).toBe(0);
     expect(computePinchInProgress(Number.NaN, 120)).toBe(0);
@@ -478,23 +559,24 @@ describe('task-mode pinch gesture helpers', () => {
       expect(onPinchProgress).not.toHaveBeenCalled();
       dispatchTouch(surface, 'touchend', []);
 
-      // 2. Partial inward pinch emits normalized progress + viewport % origin, then clears to null on early lift
+      // 2. Partial inward pinch emits normalized progress + armed: false + viewport % origin, then clears to null on early lift
       dispatchTouch(surface, 'touchstart', [
         { identifier: 1, clientX: 100, clientY: 400, target: surface },
         { identifier: 2, clientX: 300, clientY: 400, target: surface },
       ]);
       dispatchTouch(surface, 'touchmove', [
-        { identifier: 1, clientX: 114, clientY: 400, target: surface },
-        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 1, clientX: 125, clientY: 400, target: surface },
+        { identifier: 2, clientX: 275, clientY: 400, target: surface },
       ]);
       expect(onPinchProgress).toHaveBeenLastCalledWith({
         active: true,
-        progress: 0.5,
+        progress: expect.closeTo(0.5, 5),
+        armed: false,
         centerXPercent: 50,
         centerYPercent: 50,
         triggered: false,
       });
-      dispatchTouch(surface, 'touchend', [{ identifier: 1, clientX: 114, clientY: 400, target: surface }]);
+      dispatchTouch(surface, 'touchend', [{ identifier: 1, clientX: 125, clientY: 400, target: surface }]);
       expect(onPinchProgress).toHaveBeenLastCalledWith(null);
       dispatchTouch(surface, 'touchend', []);
 
@@ -504,12 +586,12 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 2, clientX: 300, clientY: 400, target: surface },
       ]);
       dispatchTouch(surface, 'touchmove', [
-        { identifier: 1, clientX: 114, clientY: 400, target: surface },
-        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 1, clientX: 125, clientY: 400, target: surface },
+        { identifier: 2, clientX: 275, clientY: 400, target: surface },
       ]);
       dispatchTouch(surface, 'touchstart', [
-        { identifier: 1, clientX: 114, clientY: 400, target: surface },
-        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 1, clientX: 125, clientY: 400, target: surface },
+        { identifier: 2, clientX: 275, clientY: 400, target: surface },
         { identifier: 3, clientX: 200, clientY: 450, target: surface },
       ]);
       expect(onPinchProgress).toHaveBeenLastCalledWith(null);
@@ -521,13 +603,13 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 2, clientX: 300, clientY: 400, target: surface },
       ]);
       dispatchTouch(surface, 'touchmove', [
-        { identifier: 1, clientX: 114, clientY: 400, target: surface },
-        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 1, clientX: 125, clientY: 400, target: surface },
+        { identifier: 2, clientX: 275, clientY: 400, target: surface },
       ]);
       view.rerender(h(PinchHarness, { enabled: true, withOpenModal: true, onToggle, onPinchProgress }));
       dispatchTouch(surface, 'touchmove', [
-        { identifier: 1, clientX: 140, clientY: 400, target: surface },
-        { identifier: 2, clientX: 260, clientY: 400, target: surface },
+        { identifier: 1, clientX: 150, clientY: 400, target: surface },
+        { identifier: 2, clientX: 250, clientY: 400, target: surface },
       ]);
       expect(onPinchProgress).toHaveBeenLastCalledWith(null);
       expect(onToggle).not.toHaveBeenCalled();
@@ -540,8 +622,8 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 2, clientX: 300, clientY: 400, target: surface },
       ]);
       dispatchTouch(surface, 'touchmove', [
-        { identifier: 1, clientX: 114, clientY: 400, target: surface },
-        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 1, clientX: 125, clientY: 400, target: surface },
+        { identifier: 2, clientX: 275, clientY: 400, target: surface },
       ]);
       view.rerender(h(PinchHarness, { enabled: false, withOpenModal: false, onToggle, onPinchProgress }));
       expect(onPinchProgress).toHaveBeenLastCalledWith(null);
@@ -556,12 +638,13 @@ describe('task-mode pinch gesture helpers', () => {
         { identifier: 2, clientX: 300, clientY: 400, target: surface },
       ]);
       dispatchTouch(surface, 'touchmove', [
-        { identifier: 1, clientX: 114, clientY: 400, target: surface },
-        { identifier: 2, clientX: 286, clientY: 400, target: surface },
+        { identifier: 1, clientX: 125, clientY: 400, target: surface },
+        { identifier: 2, clientX: 275, clientY: 400, target: surface },
       ]);
       expect(onPinchProgress).toHaveBeenLastCalledWith({
         active: true,
-        progress: 0.5,
+        progress: expect.closeTo(0.5, 5),
+        armed: false,
         centerXPercent: 50,
         centerYPercent: 50,
         triggered: false,

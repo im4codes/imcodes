@@ -28666,7 +28666,8 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .qp::before,
 :is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .controlled-nodes-mobile-menu-panel.is-desktop,
-:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint {
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint,
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-indicator {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -29780,7 +29781,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 @keyframes global-task-mode-pinch-in {
   from {
     opacity: 0;
-    transform: scale(1.08);
+    transform: scale(1.14);
   }
   to {
     opacity: 1;
@@ -29790,9 +29791,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
 
 @keyframes pinch-task-mode-return {
   from {
-    opacity: 0.84;
-    transform: scale(0.925);
-    border-radius: 14px;
+    opacity: 0.72;
+    transform: scale(0.84);
+    border-radius: 18px;
   }
   to {
     opacity: 1;
@@ -29801,28 +29802,39 @@ html.native-ios-mac .global-task-mode-entry-btn {
   }
 }
 
+@keyframes pinch-indicator-dot-pulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.28);
+  }
+  50% {
+    transform: scale(1.18);
+    box-shadow: 0 0 0 7px rgba(52, 211, 153, 0.12);
+  }
+}
+
 .layout > .main,
 .layout > .sidebar,
 .layout > .server-icon-bar {
   transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, border-radius 200ms ease;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease, border-radius 280ms ease;
 }
 
 .layout.is-pinching-task-mode > .main,
 .layout.is-pinching-task-mode > .sidebar,
 .layout.is-pinching-task-mode > .server-icon-bar {
   transition: none;
-  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.085));
-  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.18);
+  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.16));
+  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.28);
   will-change: transform, opacity;
 }
 
 .layout.is-pinching-task-mode > .main {
-  border-radius: calc(var(--pinch-task-progress, 0) * 14px);
+  border-radius: calc(var(--pinch-task-progress, 0) * 18px);
 }
 
 .layout.is-pinch-returning-task-mode > .main {
-  animation: pinch-task-mode-return 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation: pinch-task-mode-return 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .global-task-mode-overlay {
@@ -29842,17 +29854,104 @@ html.native-ios-mac .global-task-mode-entry-btn {
   color: #e2e8f0;
   overflow: hidden;
   transform-origin: var(--task-mode-pinch-origin-x, 50%) var(--task-mode-pinch-origin-y, 50%);
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, border-radius 200ms ease;
-  animation: global-task-mode-pinch-in 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease, border-radius 280ms ease;
+  animation: global-task-mode-pinch-in 380ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .layout.is-pinching-task-mode .global-task-mode-overlay {
   transition: none;
   transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
-  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.085));
-  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.22);
-  border-radius: calc(var(--pinch-task-progress, 0) * 14px);
+  transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.16));
+  opacity: calc(1 - var(--pinch-task-progress, 0) * 0.28);
+  border-radius: calc(var(--pinch-task-progress, 0) * 18px);
   will-change: transform, opacity;
+}
+
+.pinch-task-mode-indicator {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--sat, 0px) + 54px);
+  transform: translateX(-50%);
+  z-index: 10020;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 32px);
+  padding: 8px 14px 8px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  box-shadow: 0 14px 32px rgba(2, 6, 23, 0.55);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  transition: border-color 180ms ease, box-shadow 180ms ease, background 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pinch-task-mode-indicator.is-armed {
+  background: rgba(6, 36, 34, 0.92);
+  border-color: rgba(52, 211, 153, 0.72);
+  box-shadow: 0 14px 36px rgba(16, 185, 129, 0.26);
+  transform: translateX(-50%) scale(1.03);
+}
+
+.pinch-task-mode-indicator-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+}
+
+.pinch-task-mode-indicator-ring svg {
+  width: 36px;
+  height: 36px;
+  transform: rotate(-90deg);
+}
+
+.pinch-task-mode-ring-track {
+  fill: none;
+  stroke: rgba(148, 163, 184, 0.24);
+  stroke-width: 3.5;
+}
+
+.pinch-task-mode-ring-fill {
+  fill: none;
+  stroke: #38bdf8;
+  stroke-width: 3.5;
+  stroke-linecap: round;
+  transition: stroke 160ms ease;
+}
+
+.pinch-task-mode-indicator.is-armed .pinch-task-mode-ring-fill {
+  stroke: #34d399;
+}
+
+.pinch-task-mode-indicator-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+  transition: background 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+
+.pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot {
+  background: #34d399;
+  animation: pinch-indicator-dot-pulse 900ms ease-in-out infinite;
+}
+
+.pinch-task-mode-indicator-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -29864,13 +29963,23 @@ html.native-ios-mac .global-task-mode-entry-btn {
   .layout.is-pinching-task-mode > .sidebar,
   .layout.is-pinching-task-mode > .server-icon-bar,
   .layout.is-pinch-returning-task-mode > .main,
-  .layout.is-pinching-task-mode .global-task-mode-overlay {
+  .layout.is-pinching-task-mode .global-task-mode-overlay,
+  .pinch-task-mode-indicator,
+  .pinch-task-mode-indicator.is-armed,
+  .pinch-task-mode-indicator-dot,
+  .pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot,
+  .pinch-task-mode-ring-fill {
     animation: none;
     transition: none;
     transform: none;
     border-radius: 0;
     opacity: 1;
     will-change: auto;
+  }
+
+  .pinch-task-mode-indicator,
+  .pinch-task-mode-indicator.is-armed {
+    transform: translateX(-50%);
   }
 }
 

@@ -20786,7 +20786,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const layoutEl = view.container.querySelector('.layout') as HTMLElement;
     expect(layoutEl).toBeTruthy();
 
-    // Partial inward pinch updates --pinch-task-progress & .is-pinching-task-mode cleanly, then early lift resets it
+    // Partial inward pinch updates --pinch-task-progress, .is-pinching-task-mode, and unarmed Trigger Point HUD cleanly, then early lift resets without switching
     await act(async () => {
       const s1 = new Event('touchstart', { bubbles: true, cancelable: true });
       Object.defineProperty(s1, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 60, clientY: 220, target: workspaceTarget }] });
@@ -20808,8 +20808,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(partialMove, 'touches', {
         configurable: true,
         value: [
-          { identifier: 1, clientX: 74, clientY: 220, target: workspaceTarget },
-          { identifier: 2, clientX: 246, clientY: 220, target: workspaceTarget },
+          { identifier: 1, clientX: 80, clientY: 220, target: workspaceTarget },
+          { identifier: 2, clientX: 240, clientY: 220, target: workspaceTarget },
         ],
       });
       workspaceTarget.dispatchEvent(partialMove);
@@ -20817,18 +20817,29 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(true);
     expect(Number(layoutEl.style.getPropertyValue('--pinch-task-progress'))).toBeGreaterThan(0);
     expect(layoutEl.style.getPropertyValue('--pinch-origin-x')).toMatch(/%$/);
+    const unarmedIndicator = await screen.findByTestId('pinch-task-mode-indicator');
+    expect(unarmedIndicator.getAttribute('data-armed')).toBe('false');
+    expect(unarmedIndicator.classList.contains('is-armed')).toBe(false);
     expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
     await dispatchRelease(workspaceTarget);
     expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(false);
     expect(layoutEl.style.getPropertyValue('--pinch-task-progress')).toBe('');
+    expect(screen.queryByTestId('pinch-task-mode-indicator')).toBeNull();
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
 
+    // Full deliberate pinch arms HUD (does not toggle until finger release), then release opens Task Mode
     await dispatchPinchMove(workspaceTarget);
+    const armedIndicator = await screen.findByTestId('pinch-task-mode-indicator');
+    expect(armedIndicator.getAttribute('data-armed')).toBe('true');
+    expect(armedIndicator.classList.contains('is-armed')).toBe(true);
+    expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+    await dispatchRelease(workspaceTarget);
     const taskModeOverlay = await screen.findByTestId('global-task-mode-overlay');
     expect(taskModeOverlay).toBeTruthy();
     expect(layoutEl.classList.contains('is-pinching-task-mode')).toBe(false);
     expect(layoutEl.style.getPropertyValue('--pinch-task-progress')).toBe('');
     expect(layoutEl.style.getPropertyValue('--task-mode-pinch-origin-x')).toMatch(/%$/);
-    await dispatchRelease(workspaceTarget);
+    expect(screen.queryByTestId('pinch-task-mode-indicator')).toBeNull();
     expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
     await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
 
@@ -20838,29 +20849,46 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const addModal = await screen.findByTestId('task-mode-add-modal');
     const addHeader = addModal.querySelector('.global-task-composer-header') ?? addModal;
     await dispatchPinchMove(addBackdrop);
+    expect(screen.queryByTestId('pinch-task-mode-indicator')).toBeNull();
     await dispatchRelease(addBackdrop);
     await dispatchPinchMove(addHeader);
+    expect(screen.queryByTestId('pinch-task-mode-indicator')).toBeNull();
     await dispatchRelease(addHeader);
     expect(screen.queryByTestId('global-task-mode-overlay')).toBeTruthy();
 
-    // Close modal, then pinch-in inside Task Mode: overlay unmounts BEFORE touchend fires on detached overlay
+    // Close modal, then pinch-in inside Task Mode: HUD arms, then lifting 1st finger unmounts overlay before 2nd touchend fires on detached overlay
     const closeBtn = addModal.querySelector('.global-task-modal-close') as HTMLButtonElement;
     fireEvent.click(closeBtn);
     await waitFor(() => expect(screen.queryByTestId('task-mode-add-modal')).toBeNull());
 
     await dispatchPinchMove(taskModeOverlay);
+    const exitArmedIndicator = await screen.findByTestId('pinch-task-mode-indicator');
+    expect(exitArmedIndicator.getAttribute('data-armed')).toBe('true');
+    await act(async () => {
+      const end1 = new Event('touchend', { bubbles: true, cancelable: true });
+      Object.defineProperty(end1, 'touches', {
+        configurable: true,
+        value: [{ identifier: 2, clientX: 190, clientY: 220, target: taskModeOverlay }],
+      });
+      taskModeOverlay.dispatchEvent(end1);
+    });
     await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
     expect(taskModeOverlay.isConnected).toBe(false);
+    expect(screen.queryByTestId('pinch-task-mode-indicator')).toBeNull();
     expect(layoutEl.classList.contains('is-pinch-returning-task-mode')).toBe(true);
     await waitFor(() => expect(layoutEl.classList.contains('is-pinch-returning-task-mode')).toBe(false));
-    // Browser delivers touchend solely to the detached overlay target
-    await dispatchRelease(taskModeOverlay);
+    // Browser delivers final touchend solely to the detached overlay target
+    await act(async () => {
+      const end2 = new Event('touchend', { bubbles: true, cancelable: true });
+      Object.defineProperty(end2, 'touches', { configurable: true, value: [] });
+      taskModeOverlay.dispatchEvent(end2);
+    });
     expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
 
-    // Immediately starting a fresh two-finger pinch on Workspace must re-open Task Mode (no stale latch!)
+    // Immediately starting a fresh two-finger pinch + release on Workspace must re-open Task Mode (no stale latch!)
     await dispatchPinchMove(workspaceTarget);
-    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
     await dispatchRelease(workspaceTarget);
+    expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
 
     view.unmount();
     globalTaskModeStore.clearSessionState();

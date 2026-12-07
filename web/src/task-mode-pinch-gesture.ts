@@ -1,17 +1,21 @@
 import { useEffect, useRef } from 'preact/hooks';
 import { hasDomBlockingOverlay } from './keyboard-shortcuts.js';
 import { isMobileDevice } from './mobile-device.js';
+import { triggerHaptic } from './util/haptics.js';
 
 export const PINCH_TASK_MODE_HINT_USED_KEY = 'imcodes_pinch_task_mode_hint_used_v1';
 export const PINCH_MIN_START_DISTANCE_PX = 30;
-export const PINCH_TRIGGER_MAX_RATIO = 0.74;
-export const PINCH_TRIGGER_MIN_DELTA_PX = 36;
+export const PINCH_TRIGGER_MAX_RATIO = 0.56;
+export const PINCH_TRIGGER_MIN_DELTA_PX = 84;
+export const PINCH_DISARM_MIN_RATIO = 0.64;
+export const PINCH_DISARM_MAX_DELTA_PX = 64;
 export const PINCH_MAX_CENTER_DRIFT_BASE_PX = 120;
-export const PINCH_PROGRESS_NOISE_DEADZONE_PX = 4;
+export const PINCH_PROGRESS_NOISE_DEADZONE_PX = 12;
 
 export interface PinchGestureProgress {
   active: boolean;
   progress: number;
+  armed: boolean;
   centerXPercent: number;
   centerYPercent: number;
   triggered: boolean;
@@ -269,6 +273,9 @@ export function useTaskModePinchGesture({
     startDistance: number;
     startCenterX: number;
     startCenterY: number;
+    lastCenterXPercent: number;
+    lastCenterYPercent: number;
+    armed: boolean;
     triggered: boolean;
   } | null>(null);
 
@@ -298,10 +305,28 @@ export function useTaskModePinchGesture({
       onPinchProgressRef.current?.(state);
     };
 
+    const commitArmedPinch = (gesture: NonNullable<typeof gestureRef.current>) => {
+      gesture.triggered = true;
+      gesture.active = false;
+      gesture.armed = false;
+      hasActiveProgressRef.current = false;
+      triggerHaptic('success', 18);
+      onPinchProgressRef.current?.({
+        active: false,
+        progress: 1,
+        armed: true,
+        centerXPercent: gesture.lastCenterXPercent,
+        centerYPercent: gesture.lastCenterYPercent,
+        triggered: true,
+      });
+      onToggleRef.current();
+      onPinchUsedRef.current?.();
+    };
+
     const clearTrackedTargets = () => {
       for (const target of trackedTargets) {
         target.removeEventListener('touchend', handleTouchEnd as EventListener);
-        target.removeEventListener('touchcancel', handleTouchEnd as EventListener);
+        target.removeEventListener('touchcancel', handleTouchCancel as EventListener);
       }
       trackedTargets.clear();
     };
@@ -311,11 +336,11 @@ export function useTaskModePinchGesture({
         if (trackedTargets.has(target)) continue;
         trackedTargets.add(target);
         target.addEventListener('touchend', handleTouchEnd as EventListener, { passive: true });
-        target.addEventListener('touchcancel', handleTouchEnd as EventListener, { passive: true });
+        target.addEventListener('touchcancel', handleTouchCancel as EventListener, { passive: true });
       }
     };
 
-    const handleTouchEnd = (e: TouchEvent) => {
+    const handleTouchCancel = (e: TouchEvent) => {
       if (e.touches.length === 0) {
         gestureRef.current = null;
         clearTrackedTargets();
@@ -324,6 +349,29 @@ export function useTaskModePinchGesture({
       }
       if (e.touches.length < 2 && gestureRef.current) {
         gestureRef.current.active = false;
+        gestureRef.current.armed = false;
+        clearProgress();
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      const gesture = gestureRef.current;
+      if (e.touches.length < 2 && gesture && gesture.active && gesture.armed && !gesture.triggered) {
+        if (enabledRef.current && !hasPinchBlockingOverlay(document)) {
+          commitArmedPinch(gesture);
+        } else {
+          gesture.active = false;
+          gesture.armed = false;
+          clearProgress();
+        }
+      } else if (e.touches.length < 2 && gesture) {
+        gesture.active = false;
+        gesture.armed = false;
+        clearProgress();
+      }
+      if (e.touches.length === 0) {
+        gestureRef.current = null;
+        clearTrackedTargets();
         clearProgress();
       }
     };
@@ -377,12 +425,16 @@ export function useTaskModePinchGesture({
         clearProgress();
         return;
       }
+      const { centerXPercent, centerYPercent } = normalizePinchOriginPercent(centerX, centerY);
       trackTargetReleases(e);
       gestureRef.current = {
         active: true,
         startDistance: distance,
         startCenterX: centerX,
         startCenterY: centerY,
+        lastCenterXPercent: centerXPercent,
+        lastCenterYPercent: centerYPercent,
+        armed: false,
         triggered: false,
       };
     };
@@ -403,33 +455,32 @@ export function useTaskModePinchGesture({
       const { distance, centerX, centerY } = measureTwoTouchGeometry(first, second);
       const centerDriftPx = Math.hypot(centerX - gesture.startCenterX, centerY - gesture.startCenterY);
       const { centerXPercent, centerYPercent } = normalizePinchOriginPercent(centerX, centerY);
+      gesture.lastCenterXPercent = centerXPercent;
+      gesture.lastCenterYPercent = centerYPercent;
 
-      if (distance < gesture.startDistance * 0.9 && e.cancelable) {
+      const inwardDelta = gesture.startDistance - distance;
+      if ((inwardDelta > PINCH_PROGRESS_NOISE_DEADZONE_PX || gesture.armed) && e.cancelable) {
         e.preventDefault();
       }
-      if (evaluatePinchInTrigger(gesture.startDistance, distance, centerDriftPx)) {
-        gesture.triggered = true;
-        gesture.active = false;
-        trackTargetReleases(e);
-        if (e.cancelable) {
-          e.preventDefault();
-        }
-        emitProgress({
-          active: false,
-          progress: 1,
-          centerXPercent,
-          centerYPercent,
-          triggered: true,
-        });
-        onToggleRef.current();
-        onPinchUsedRef.current?.();
-        return;
+
+      const crossedTrigger = evaluatePinchInTrigger(gesture.startDistance, distance, centerDriftPx);
+      if (!gesture.armed && crossedTrigger) {
+        gesture.armed = true;
+        triggerHaptic('medium', 20);
+      } else if (
+        gesture.armed
+        && (distance > gesture.startDistance * PINCH_DISARM_MIN_RATIO || inwardDelta < PINCH_DISARM_MAX_DELTA_PX)
+      ) {
+        gesture.armed = false;
+        triggerHaptic('light', 10);
       }
-      const progress = computePinchInProgress(gesture.startDistance, distance);
-      if (progress > 0) {
+
+      const progress = gesture.armed ? 1 : computePinchInProgress(gesture.startDistance, distance);
+      if (progress > 0 || gesture.armed) {
         emitProgress({
           active: true,
           progress,
+          armed: gesture.armed,
           centerXPercent,
           centerYPercent,
           triggered: false,
@@ -442,7 +493,7 @@ export function useTaskModePinchGesture({
     document.addEventListener('touchstart', handleTouchStart, { passive: true });
     document.addEventListener('touchmove', handleTouchMove, { passive: false });
     document.addEventListener('touchend', handleTouchEnd, { passive: true });
-    document.addEventListener('touchcancel', handleTouchEnd, { passive: true });
+    document.addEventListener('touchcancel', handleTouchCancel, { passive: true });
 
     return () => {
       gestureRef.current = null;
@@ -451,7 +502,7 @@ export function useTaskModePinchGesture({
       document.removeEventListener('touchstart', handleTouchStart);
       document.removeEventListener('touchmove', handleTouchMove);
       document.removeEventListener('touchend', handleTouchEnd);
-      document.removeEventListener('touchcancel', handleTouchEnd);
+      document.removeEventListener('touchcancel', handleTouchCancel);
     };
   }, []);
 }

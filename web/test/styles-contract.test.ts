@@ -2698,7 +2698,7 @@ describe('styles.css regression contracts', () => {
 
     const overlayRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\s*/) ?? '';
     expect(overlayRule).toMatch(/position:\s*fixed/);
-    expect(overlayRule).toMatch(/animation:\s*global-task-mode-pinch-in/);
+    expect(overlayRule).toMatch(/animation:\s*global-task-mode-pinch-in\s+380ms/);
     expect(overlayRule).toMatch(/transform-origin:\s*var\(--task-mode-pinch-origin-x,\s*50%\)\s+var\(--task-mode-pinch-origin-y,\s*50%\)/);
 
     expect(cssWithoutComments).toMatch(/@keyframes\s+global-task-mode-pinch-in\s*\{/);
@@ -2706,15 +2706,22 @@ describe('styles.css regression contracts', () => {
 
     const pinchingMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s*>\s*\.main,\s*\.layout\.is-pinching-task-mode\s*>\s*\.sidebar,\s*\.layout\.is-pinching-task-mode\s*>\s*\.server-icon-bar\s*/) ?? '';
     expect(pinchingMainRule).toMatch(/transition:\s*none/);
-    expect(pinchingMainRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.085\)\)/);
+    expect(pinchingMainRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.16\)\)/);
 
     const returningMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinch-returning-task-mode\s*>\s*\.main\s*/) ?? '';
-    expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return/);
+    expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return\s+360ms/);
 
     const pinchingOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay\s*/) ?? '';
-    expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.085\)\)/);
+    expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.16\)\)/);
+
+    const indicatorRule = cssWithoutComments.match(/^\.pinch-task-mode-indicator\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(indicatorRule).toMatch(/pointer-events:\s*none/);
+    expect(indicatorRule).toMatch(/z-index:\s*10020/);
+
+    const armedIndicatorRule = extractDirectStyleRule(topLevelCss, /\.pinch-task-mode-indicator\.is-armed\s*/) ?? '';
+    expect(armedIndicatorRule).toMatch(/border-color:/);
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
-    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?animation:\s*none[\s\S]*?transform:\s*none/);
+    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
   });
 });
