@@ -32,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-edge-node-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: build-edge-node-${{ github.event_name }}-${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && github.run_id || (github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:

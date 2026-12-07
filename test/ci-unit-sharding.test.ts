@@ -227,53 +227,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(mobileSpeech.on?.push?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
     expect(mobileSpeech.on?.pull_request?.paths).toEqual(expect.arrayContaining(speechTriggerPaths));
 
-    // Total simultaneous repo-wide macOS jobs (Intel + arm64) must stay <= GitHub's 5-runner cap
-    // even when a push or PR touches speech paths and overlaps with mobile-speech.yml:
-    // - dev/main push touching web/ios/**: 3 macos-15-intel + 1 controlled-node-executables (macos-15) + 1 mobile-speech (macos-26) = 5 <= 5
-    // - PR touching web/ios/**: 3 macos-15-intel + 1 macos-remote-desktop-components (macos-15) + 1 mobile-speech (macos-26) = 5 <= 5
-    const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
-    const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
-    const speechOverlapOnPush = macUnitMaxParallel + 1 + mobileMacJobs.length;
-    const speechOverlapOnPr = macUnitMaxParallel + (isRdEnabledForRef('refs/pull/42/merge') ? 1 : 0) + mobileMacJobs.length;
-    expect(speechOverlapOnPush).toBeLessThanOrEqual(5);
-    expect(speechOverlapOnPr).toBeLessThanOrEqual(5);
-
-    const installSmoke = parse(readFileSync('.github/workflows/install-smoke.yml', 'utf8')) as {
-      jobs: Record<string, { strategy?: { matrix?: { os?: string[] } }; steps?: Array<{ if?: string; run?: string }> }>;
-    };
-    const smokeOs = installSmoke.jobs['install-smoke']!.strategy?.matrix?.os ?? [];
-    expect(smokeOs).toContain('macos-15-intel');
-    expect(smokeOs).not.toContain('macos-latest');
-    expect(smokeOs).not.toContain('macos-15');
-    expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
-
-    // Peak simultaneous macOS arm64 jobs on a dev push or PR touching speech paths:
-    // macos-unit-tests, controlled-node-executables, and macos-remote-desktop-components run on macos-15-intel (0 arm64); only mobile-speech uses macos-26.
-    const devPlannedMacosArm64Concurrency =
-      (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
-      (isRdEnabledForRef('refs/heads/dev') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
-      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
-    const prPlannedMacosArm64Concurrency =
-      (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
-      (isRdEnabledForRef('refs/pull/42/merge') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
-      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
-    expect(devPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
-    expect(prPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
-
-    // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-15-intel (x86_64).
-    const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
-    expect(releaseVersionScript).toMatch(
-      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-15-intel"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
-    );
-    expect(releaseVersionScript).not.toContain('"runner":"macos-15"');
-    expect(releaseVersionScript).not.toContain('"runner":"macos-26"');
-
-    const buildNodeExe = parse(readFileSync('.github/workflows/build-node-exe.yml', 'utf8')) as {
-      jobs: { build: { strategy: { matrix: { include: Array<{ os: string; artifact: string }> } } } };
-    };
-    const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
-    expect(macBuildEntry?.os).toBe('macos-15-intel');
-
+    // Sibling edge workflow also triggers on edge paths across push, pull_request, workflow_dispatch, and tags.
     const buildEdgeNode = parse(readFileSync('.github/workflows/build-edge-node.yml', 'utf8')) as {
       concurrency?: { group?: string; 'cancel-in-progress'?: unknown };
       jobs: Record<string, {
@@ -282,12 +236,32 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
         strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string; target?: string; rust_targets?: string; rust_target?: string }> } };
       }>;
     };
-    expect(buildEdgeNode.concurrency?.group).toBe(
-      'build-edge-node-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}',
+    const edgeGroupExpr = buildEdgeNode.concurrency?.group ?? '';
+    // Keep branch push and PR deduplicated by event+ref/PR#, while giving tags and workflow_dispatch
+    // unique run_id groups so GitHub's pending-run replacement never silently drops manual/tag runs.
+    expect(edgeGroupExpr).toBe(
+      "build-edge-node-${{ github.event_name }}-${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && github.run_id || (github.event.pull_request.number || github.ref) }}",
     );
     const buildEdgeCancelExpr = String(buildEdgeNode.concurrency?.['cancel-in-progress'] ?? '');
-    expect(buildEdgeCancelExpr).toContain("!startsWith(github.ref, 'refs/tags/')");
-    expect(buildEdgeCancelExpr).toContain("github.event_name != 'workflow_dispatch'");
+    expect(buildEdgeCancelExpr).toBe(
+      "${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}",
+    );
+    const resolveEdgeConcurrency = (ev: string, ref: string, prNumber: number | undefined, runId: number) => ({
+      group: `build-edge-node-${ev}-${
+        (ref.startsWith('refs/tags/') || ev === 'workflow_dispatch') ? runId : (prNumber || ref)
+      }`,
+      cancelInProgress: !ref.startsWith('refs/tags/') && ev !== 'workflow_dispatch',
+    });
+    expect(resolveEdgeConcurrency('workflow_dispatch', 'refs/heads/dev', undefined, 101))
+      .not.toEqual(resolveEdgeConcurrency('workflow_dispatch', 'refs/heads/dev', undefined, 102));
+    expect(resolveEdgeConcurrency('workflow_dispatch', 'refs/heads/dev', undefined, 101).cancelInProgress).toBe(false);
+    expect(resolveEdgeConcurrency('push', 'refs/tags/edge-node-v0.1.2', undefined, 201))
+      .not.toEqual(resolveEdgeConcurrency('push', 'refs/tags/edge-node-v0.1.2', undefined, 202));
+    expect(resolveEdgeConcurrency('push', 'refs/tags/edge-node-v0.1.2', undefined, 201).cancelInProgress).toBe(false);
+    expect(resolveEdgeConcurrency('push', 'refs/heads/dev', undefined, 301))
+      .toEqual({ group: 'build-edge-node-push-refs/heads/dev', cancelInProgress: true });
+    expect(resolveEdgeConcurrency('pull_request', 'refs/pull/42/merge', 42, 401))
+      .toEqual({ group: 'build-edge-node-pull_request-42', cancelInProgress: true });
 
     const edgeTestMatrix = buildEdgeNode.jobs['test-edge']!.strategy!.matrix!.include!;
     const edgeTestMac = edgeTestMatrix.find((entry) => entry.rust_targets?.includes('apple-darwin'));
@@ -311,6 +285,86 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(edgeExecMac?.runner).toBe('macos-15-intel');
     expect(edgeExecMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
     expect(edgeExecInclude.some((entry) => entry.runner === 'macos-latest')).toBe(false);
+
+    // Total simultaneous repo-wide macOS jobs (Intel + arm64) must stay <= GitHub's 5-runner cap
+    // across BOTH Wave 1 (unit shards + independent workflows) AND Wave 2 (post-unit macOS jobs +
+    // worst-case overlap from edge/speech), even when one push or PR changes BOTH edge and speech:
+    const asNeeds = (needs?: string | string[]) => (Array.isArray(needs) ? needs : needs ? [needs] : []);
+    const waitsForMacUnit = (job: { needs?: string | string[] }) => asNeeds(job.needs).includes('macos-unit-tests');
+    const cneJob = jobs['controlled-node-executables']!;
+    expect(waitsForMacUnit(cneJob)).toBe(true);
+    expect(waitsForMacUnit(rd)).toBe(true);
+    expect(waitsForMacUnit(edgeExecutablesJob)).toBe(true);
+
+    const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
+    const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
+    const edgeTestMacCount = edgeTestMac ? 1 : 0;
+
+    const wave1PushWithEdgeAndSpeech =
+      macUnitMaxParallel +
+      (waitsForMacUnit(cneJob) ? 0 : 1) +
+      (waitsForMacUnit(edgeExecutablesJob) ? 0 : 1) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    const wave2PushWithEdgeAndSpeech =
+      (waitsForMacUnit(cneJob) ? 1 : 0) +
+      (waitsForMacUnit(edgeExecutablesJob) ? 1 : 0) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    const wave1PrWithEdgeAndSpeech =
+      macUnitMaxParallel +
+      (isRdEnabledForRef('refs/pull/42/merge') && !waitsForMacUnit(rd) ? 1 : 0) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    const wave2PrWithEdgeAndSpeech =
+      (isRdEnabledForRef('refs/pull/42/merge') && waitsForMacUnit(rd) ? 1 : 0) +
+      edgeTestMacCount +
+      mobileMacJobs.length;
+    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave2PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave1PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+    expect(wave2PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
+
+    const installSmoke = parse(readFileSync('.github/workflows/install-smoke.yml', 'utf8')) as {
+      jobs: Record<string, { strategy?: { matrix?: { os?: string[] } }; steps?: Array<{ if?: string; run?: string }> }>;
+    };
+    const smokeOs = installSmoke.jobs['install-smoke']!.strategy?.matrix?.os ?? [];
+    expect(smokeOs).toContain('macos-15-intel');
+    expect(smokeOs).not.toContain('macos-latest');
+    expect(smokeOs).not.toContain('macos-15');
+    expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
+
+    // Peak simultaneous macOS arm64 jobs across ci.yml, build-edge-node.yml, and mobile-speech.yml:
+    // macos-unit-tests, controlled-node-executables, macos-remote-desktop-components,
+    // controlled-node-edge-executables, and test-edge all run on macos-15-intel (0 arm64);
+    // only mobile-speech uses macos-26.
+    const devPlannedMacosArm64Concurrency =
+      (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
+      (isRdEnabledForRef('refs/heads/dev') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
+      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
+      (isArm64MacRunner(edgeExecMac?.runner) ? 1 : 0) +
+      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
+    const prPlannedMacosArm64Concurrency =
+      (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
+      (isRdEnabledForRef('refs/pull/42/merge') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
+      (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
+      mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
+    expect(devPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
+    expect(prPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
+
+    // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-15-intel (x86_64).
+    const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
+    expect(releaseVersionScript).toMatch(
+      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-15-intel"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
+    );
+    expect(releaseVersionScript).not.toContain('"runner":"macos-15"');
+    expect(releaseVersionScript).not.toContain('"runner":"macos-26"');
+
+    const buildNodeExe = parse(readFileSync('.github/workflows/build-node-exe.yml', 'utf8')) as {
+      jobs: { build: { strategy: { matrix: { include: Array<{ os: string; artifact: string }> } } } };
+    };
+    const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
+    expect(macBuildEntry?.os).toBe('macos-15-intel');
   });
 
   it('parallelizes macOS dual-arch daemon-runtime and .pkg notarization safely with shared build once and sequential sign-pkg', () => {

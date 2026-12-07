@@ -196,7 +196,7 @@ jobs:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/3)
     # Keep macOS runners on macos-15-intel (x86_64) to avoid GitHub macOS arm64 pool contention/starvation; cross-builds still target both arm64 and x64.
     runs-on: macos-15-intel
-    # Keep at 3 disjoint shards (max-parallel: 3): even when mobile-speech.yml also runs on macos-26 for speech-path changes, 3 + 1 (Controlled Node Executable / PR Remote Desktop on macos-15-intel) + 1 (mobile-speech on macos-26) = 5 <= 5 repo-wide macOS runner cap.
+    # Keep at 3 disjoint shards (max-parallel: 3); sequencing post-unit macOS builds below keeps Wave 1 at 3 (unit) + 1 (build-edge-node) + 1 (mobile-speech) = 5 <= 5 repo-wide macOS runner cap.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -231,6 +231,7 @@ jobs:
     # controlled-node-executables already builds, signs, notarizes, and verifies both arm64 and x64
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
+    needs: [macos-unit-tests]
     runs-on: macos-15-intel
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
@@ -1098,7 +1099,7 @@ jobs:
 
   controlled-node-executables:
     name: Controlled Node Executable (${{ matrix.key }})
-    needs: [release_version]
+    needs: [release_version, macos-unit-tests]
     if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     runs-on: ${{ matrix.runner }}
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-8 min; the Windows leg may wait up to 250 min for the SDK producer (--wait-seconds 15000), then builds for up to 30).
