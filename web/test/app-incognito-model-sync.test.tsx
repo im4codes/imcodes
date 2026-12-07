@@ -89,10 +89,15 @@ vi.mock('../src/push-notifications.js', () => ({
   resetPushBadge: async () => undefined,
   stopAndroidBackgroundPushOnLogout: async () => undefined,
   clearNativePushReplyAuth: async () => undefined,
+  getLocalPushNotificationPreferences: () => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop'],
+  getCurrentPushNotificationEditGeneration: () => 0,
   getLocalPushEnabledServers: () => null,
   fetchPushNotificationSettings: async () => null,
+  subscribePushNotificationPreferences: () => () => {},
   subscribePushEnabledServers: () => () => {},
+  syncPushNotificationPreferences: async () => true,
   commitPushEnabledServers: async () => true,
+  hasUnsyncedPushNotificationEdits: () => false,
   hasUnsyncedPushEnabledServerEdits: () => false,
 }));
 

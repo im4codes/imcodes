@@ -138,10 +138,15 @@ vi.mock('../src/push-notifications.js', () => ({
   resetPushBadge: vi.fn(async () => undefined),
   stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
   clearNativePushReplyAuth: vi.fn(async () => undefined),
+  getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
+  getCurrentPushNotificationEditGeneration: vi.fn(() => 0),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
+  subscribePushNotificationPreferences: vi.fn(() => () => {}),
   subscribePushEnabledServers: vi.fn(() => () => {}),
+  syncPushNotificationPreferences: vi.fn(async () => true),
   commitPushEnabledServers: vi.fn(async () => true),
+  hasUnsyncedPushNotificationEdits: vi.fn(() => false),
   hasUnsyncedPushEnabledServerEdits: vi.fn(() => false),
 }));
 
@@ -395,9 +400,11 @@ describe('Server switch & timeline cache preservation', () => {
     onAuthExpiredHandlers.length = 0;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     cleanup();
+    // Drain any deferred jsdom location.hash navigation events queued by a test before the next <App /> mounts.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
   });
