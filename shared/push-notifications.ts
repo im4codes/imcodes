@@ -222,21 +222,48 @@ export function isSubSessionPushEvent(payload: {
   return true;
 }
 
+export interface PushTypeFilterPayload {
+  type?: PushNotificationType | string | null;
+  data?: Record<string, string> | null;
+  session?: string | null;
+  eventType?: string | null;
+}
+
 /** Evaluate whether `allowedTypes` permits dispatching `payload` (type + sub-session opt-in). */
 export function isPushTypeAllowedForPayload(
   allowedTypes: readonly string[],
-  payload: {
-    type?: PushNotificationType | string | null;
-    data?: Record<string, string> | null;
-    session?: string | null;
-    eventType?: string | null;
-  },
+  payload: PushTypeFilterPayload,
 ): boolean {
   if (payload.type && !allowedTypes.includes(payload.type)) return false;
   if (isSubSessionPushEvent(payload) && !allowedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION)) {
     return false;
   }
   return true;
+}
+
+/**
+ * Evaluate merged user + token notification preferences identically across
+ * dispatchPush and Live Activity push filtering:
+ * - When push_tokens exist, any matching token OR explicit user array permits the alert.
+ * - When no push_tokens exist, userTypes (falling back to DEFAULT_PUSH_NOTIFICATION_TYPES) governs.
+ */
+export function isPushTypeAllowedForUserAndTokens(
+  userTypes: readonly string[] | null | undefined,
+  tokenTypeLists: ReadonlyArray<readonly string[] | null | undefined>,
+  payload: PushTypeFilterPayload,
+): boolean {
+  if (tokenTypeLists.length > 0) {
+    const tokenMatch = tokenTypeLists.some((list) => {
+      const allowed = Array.isArray(list) ? list : DEFAULT_PUSH_NOTIFICATION_TYPES;
+      return isPushTypeAllowedForPayload(allowed, payload);
+    });
+    if (tokenMatch) return true;
+    return Array.isArray(userTypes)
+      ? isPushTypeAllowedForPayload(userTypes, payload)
+      : false;
+  }
+  const effectiveUserTypes = Array.isArray(userTypes) ? userTypes : DEFAULT_PUSH_NOTIFICATION_TYPES;
+  return isPushTypeAllowedForPayload(effectiveUserTypes, payload);
 }
 
 /** APNs interactive notification category IDs and action identifiers for ask.question. */

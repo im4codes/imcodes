@@ -44,6 +44,7 @@ import {
   isPushPlatform,
   isPushNotificationType,
   isPushTypeAllowedForPayload,
+  isPushTypeAllowedForUserAndTokens,
   isValidLiveActivityToken,
   LIVE_ACTIVITY_FENCE_TTL_MS,
   normalizeAndValidateLiveActivityBundleId,
@@ -1325,7 +1326,12 @@ export async function dispatchPush(
   }
 
   if (wantsLiveActivity) {
-    const alertAllowed = desktopAllowed || matchingTokens.length > 0;
+    const tokenNotificationTypeLists = tokens.map((t) => t.notification_types ?? null);
+    const alertAllowed = isPushTypeAllowedForUserAndTokens(
+      rows[0].push_notification_types,
+      tokenNotificationTypeLists,
+      effectivePayload,
+    );
     await dispatchLiveActivityForPushEvent(
       db,
       env,
@@ -1336,6 +1342,7 @@ export async function dispatchPush(
         title: effectivePayload.title,
         body: effectivePayload.body,
         data: effectivePayload.data,
+        tokenNotificationTypeLists,
         attachAlert: alertAllowed && Boolean(effectivePayload.title?.trim()),
       },
       { sendApnsLiveActivity, relayLiveActivityPush },

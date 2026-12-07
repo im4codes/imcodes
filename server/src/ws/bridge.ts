@@ -10040,11 +10040,12 @@ export class WsBridge {
         type: sub.agentType ?? null,
         state: sub.state,
         parentSession: sub.parentSession ?? null,
+        ...(sub.isAutoCreatedPairSession || isAutoCreatedSubSessionName(sub.name) ? { suppressedAuto: true } : {}),
       });
     }
     const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
     for (const q of this.pendingLiveActivityQuestions.values()) {
-      if (this.incognitoSessions.has(q.sessionName)) continue;
+      if (this.incognitoSessions.has(q.sessionName) || this.isSuppressedIdlePushSession(q.sessionName)) continue;
       pendingQuestions.push({
         serverId: this.serverId,
         sessionName: q.sessionName,
@@ -11010,7 +11011,7 @@ export class WsBridge {
             this.maybeScheduleLiveActivityUpdate();
           }
         }
-        if (rawEvent.type === 'ask.question' && !isPrivate) {
+        if (rawEvent.type === 'ask.question' && !isPrivate && !this.isSuppressedIdlePushSession(sessionId)) {
           const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
             ? (rawEvent.payload as Record<string, unknown>)
             : {};

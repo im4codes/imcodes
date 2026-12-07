@@ -10,8 +10,8 @@ import {
 } from '../../../shared/live-activity.js';
 import {
   isPushEnabledForServer,
-  isPushTypeAllowedForPayload,
-  isSubSessionPushEvent,
+  isPushTypeAllowedForUserAndTokens,
+  isSubSessionName,
   isValidLiveActivityToken,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
@@ -31,6 +31,7 @@ import {
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
 import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
+import { isAutoCreatedSubSessionName } from '../../../shared/task-pair.js';
 import type { Database } from '../db/client.js';
 import {
   listGlobalTaskSnapshotForUser,
@@ -44,6 +45,7 @@ export interface LiveActivityTokenRow {
   user_status?: string | null;
   push_enabled_server_ids?: string[] | null;
   push_notification_types?: string[] | null;
+  push_token_notification_type_lists?: Array<string[] | null> | null;
   token: string;
   token_kind: LiveActivityTokenKind | string;
   bundle_id: string;
@@ -53,7 +55,7 @@ export interface LiveActivityTokenRow {
 export interface BridgeLiveActivityServerSnapshot {
   serverId: string;
   mainSessions: Array<LiveActivityActiveMainSessionLike & { state: string }>;
-  subSessions: Array<LiveActivityActiveSubSessionLike & { state?: string; parentSession?: string | null }>;
+  subSessions: Array<LiveActivityActiveSubSessionLike & { state?: string; parentSession?: string | null; suppressedAuto?: boolean }>;
   pendingQuestions?: Array<LiveActivityPendingQuestionLike & { serverId?: string | null }>;
 }
 
@@ -80,6 +82,7 @@ export interface LiveActivityPushEventInput {
   title?: string;
   body?: string;
   data?: Record<string, string>;
+  tokenNotificationTypeLists?: ReadonlyArray<readonly string[] | null | undefined>;
   attachAlert?: boolean;
 }
 
@@ -262,12 +265,18 @@ function isUnregisteredPushError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { unregistered?: unknown }).unregistered === true);
 }
 
+type LiveActivityStartAlertState = Pick<
+  LiveActivityContentState,
+  'activeLabel' | 'urgentPrompt' | 'runningCount' | 'waitingCount'
+>;
+
 function extractAttentionAlert(
   event?: LiveActivityPushEventInput,
-  userNotificationTypes?: string[] | null,
+  userNotificationTypes?: readonly string[] | null,
+  tokenNotificationTypeLists: ReadonlyArray<readonly string[] | null | undefined> = [],
 ): LiveActivityApnsAlert | undefined {
   if (!event?.attachAlert || !event.title?.trim()) return undefined;
-  if (Array.isArray(userNotificationTypes) && !isPushTypeAllowedForPayload(userNotificationTypes, event)) {
+  if (!isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, event)) {
     return undefined;
   }
   return {
@@ -278,19 +287,19 @@ function extractAttentionAlert(
 }
 
 function buildStartAlert(
-  contentState: LiveActivityContentState,
+  startState: LiveActivityStartAlertState,
   locale: string | undefined,
   attentionAlert: LiveActivityApnsAlert | undefined,
 ): LiveActivityApnsAlert {
   if (attentionAlert) return attentionAlert;
   const isZh = typeof locale === 'string' && locale.toLowerCase().startsWith('zh');
-  const title = cleanLabel(contentState.activeLabel) || 'IM.codes';
-  let body = cleanUrgentPrompt(contentState.urgentPrompt);
+  const title = cleanLabel(startState.activeLabel) || 'IM.codes';
+  let body = cleanUrgentPrompt(startState.urgentPrompt);
   if (!body) {
-    if (contentState.waitingCount > 0) {
-      body = isZh ? `${contentState.waitingCount} 项等待处理` : `${contentState.waitingCount} waiting`;
-    } else if (contentState.runningCount > 0) {
-      body = isZh ? `${contentState.runningCount} 项运行中` : `${contentState.runningCount} running`;
+    if (startState.waitingCount > 0) {
+      body = isZh ? `${startState.waitingCount} 项等待处理` : `${startState.waitingCount} waiting`;
+    } else if (startState.runningCount > 0) {
+      body = isZh ? `${startState.runningCount} 项运行中` : `${startState.runningCount} running`;
     } else {
       body = isZh ? '会话活动中' : 'Session active';
     }
@@ -332,11 +341,16 @@ async function buildContentStateForUser(
   db: Database,
   userId: string,
   rawEnabledServerIds: readonly string[] | null | undefined,
+  userNotificationTypes: readonly string[] | null | undefined,
+  tokenNotificationTypeLists: ReadonlyArray<readonly string[] | null | undefined>,
   locale: string | undefined,
   pushEvent: LiveActivityPushEventInput | undefined,
+  attentionAlert: LiveActivityApnsAlert | undefined,
   nowMs: number,
 ): Promise<{
   contentState: LiveActivityContentState;
+  startAlertState: LiveActivityStartAlertState;
+  startEligible: boolean;
   oldestActiveStartedAt: number;
   skippedByServerMute: boolean;
 }> {
@@ -364,6 +378,11 @@ async function buildContentStateForUser(
           activeItems: [],
           updatedAt: nowMs,
         },
+        startAlertState: {
+          runningCount: 0,
+          waitingCount: 0,
+        },
+        startEligible: false,
         oldestActiveStartedAt: nowMs,
         skippedByServerMute: true,
       };
@@ -380,7 +399,12 @@ async function buildContentStateForUser(
     : [];
 
   type ScopedMainSession = LiveActivityActiveMainSessionLike & { serverId: string; state: string };
-  type ScopedSubSession = LiveActivityActiveSubSessionLike & { serverId: string; state?: string; parentSession?: string | null };
+  type ScopedSubSession = LiveActivityActiveSubSessionLike & {
+    serverId: string;
+    state?: string;
+    parentSession?: string | null;
+    suppressedAuto?: boolean;
+  };
 
   const visibleMainSessions: ScopedMainSession[] = [];
   const mainByServerAndName = new Map<string, ScopedMainSession>();
@@ -401,6 +425,7 @@ async function buildContentStateForUser(
 
   const subSessions: ScopedSubSession[] = [];
   const subParentByKey = new Map<string, string | null>();
+  const suppressedAutoSubKeys = new Set<string>();
   const rawPendingQuestionMap = new Map<string, LiveActivityPendingQuestionLike & { serverId: string }>();
 
   for (const bridgeSnap of bridgeSnapshots) {
@@ -412,6 +437,10 @@ async function buildContentStateForUser(
       const parentSession = sub.parentSession ?? null;
       const subKey = `${bridgeSnap.serverId}\u0000${sub.sessionName}`;
       subParentByKey.set(subKey, parentSession);
+      const suppressedAuto = Boolean(sub.suppressedAuto || isAutoCreatedSubSessionName(sub.sessionName));
+      if (suppressedAuto) {
+        suppressedAutoSubKeys.add(subKey);
+      }
       if (access.scope === 'sessions') {
         if (!parentSession || !access.allowedBrainSessions?.has(parentSession)) continue;
       }
@@ -422,6 +451,7 @@ async function buildContentStateForUser(
         type: sub.type,
         state: sub.state,
         parentSession,
+        ...(suppressedAuto ? { suppressedAuto } : {}),
       });
     }
 
@@ -579,6 +609,64 @@ async function buildContentStateForUser(
 
   const oldestActiveStartedAt = projection.oldestActiveStartedAt ?? nowMs;
 
+  const isSuppressedAutoSub = (serverId: string | null | undefined, sessionName: string): boolean =>
+    isAutoCreatedSubSessionName(sessionName)
+    || (serverId ? suppressedAutoSubKeys.has(`${serverId}\u0000${sessionName}`) : false);
+
+  const isSubRunningStartAllowed = (serverId: string | null | undefined, sessionName: string): boolean =>
+    !isSuppressedAutoSub(serverId, sessionName)
+    && isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, {
+      session: sessionName,
+    });
+
+  const isSubWaitingAlertAllowed = (serverId: string | null | undefined, sessionName: string): boolean =>
+    !isSuppressedAutoSub(serverId, sessionName)
+    && isPushTypeAllowedForUserAndTokens(userNotificationTypes, tokenNotificationTypeLists, {
+      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      session: sessionName,
+    });
+
+  const alertSubSessions = subSessions.map((sub) => (
+    sub.state === 'permission' && !isSubWaitingAlertAllowed(sub.serverId, sub.sessionName)
+      ? { ...sub, state: 'idle' }
+      : sub
+  ));
+  const alertRunningSubs = runningSubs.filter((sub) => isSubRunningStartAllowed(sub.serverId, sub.sessionName));
+  const alertPendingQuestions = pendingQuestions.filter(
+    (q) => !isSubSessionName(q.sessionName) || isSubWaitingAlertAllowed(q.serverId, q.sessionName),
+  );
+
+  const alertProjection = buildLiveActivityProjection(
+    {
+      visibleMainSessions,
+      subSessions: alertSubSessions,
+      runningMain,
+      runningSubs: alertRunningSubs,
+      pendingQuestions: alertPendingQuestions,
+      activeTasks,
+      globalBrains: snapshot?.brains,
+    },
+    { includeKey: true },
+  );
+
+  const alertWaitingCount =
+    pushEventMatchesAccess && attentionAlert && pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+      ? Math.max(1, alertProjection.waitingCount)
+      : alertProjection.waitingCount;
+  const startActiveLabel = cleanLabel(alertProjection.attentionItem?.label)
+    ?? cleanLabel(runningMain[0]?.label ?? runningMain[0]?.project ?? runningMain[0]?.name)
+    ?? cleanLabel(alertProjection.activeItems[0]?.label)
+    ?? (pushEventMatchesAccess && attentionAlert ? cleanLabel(pushEvent?.title) : undefined);
+  const startUrgentPrompt =
+    pushEventMatchesAccess && attentionAlert && isUrgentPromptEventType(pushEvent?.type)
+      ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(alertProjection.attentionDetail))
+      : cleanUrgentPrompt(alertProjection.attentionDetail);
+  const startEligible =
+    alertProjection.runningCount > 0
+    || alertWaitingCount > 0
+    || alertProjection.nonTerminalTaskCount > 0
+    || (Boolean(attentionAlert) && pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE);
+
   return {
     contentState: {
       runningCount,
@@ -590,6 +678,13 @@ async function buildContentStateForUser(
       activeItems: projection.activeItems,
       updatedAt: nowMs,
     },
+    startAlertState: {
+      runningCount: alertProjection.runningCount,
+      waitingCount: alertWaitingCount,
+      ...(startActiveLabel ? { activeLabel: startActiveLabel } : {}),
+      ...(startUrgentPrompt ? { urgentPrompt: startUrgentPrompt } : {}),
+    },
+    startEligible,
     oldestActiveStartedAt,
     skippedByServerMute: false,
   };
@@ -651,6 +746,14 @@ async function dispatchLiveActivityForUserSerialized(
       `SELECT usr.status AS user_status,
               usr.push_enabled_server_ids,
               usr.push_notification_types,
+              COALESCE(
+                (
+                  SELECT jsonb_agg(pt.notification_types)
+                    FROM push_tokens pt
+                   WHERE pt.user_id = usr.id
+                ),
+                '[]'::jsonb
+              ) AS push_token_notification_type_lists,
               la.token,
               la.token_kind,
               la.bundle_id,
@@ -685,19 +788,31 @@ async function dispatchLiveActivityForUserSerialized(
   const locale = validRows.find((r) => typeof r.locale === 'string' && r.locale.trim())?.locale?.trim() || undefined;
   const rawEnabledServerIds = tokenRows[0]!.push_enabled_server_ids;
 
-  const { contentState, oldestActiveStartedAt, skippedByServerMute } = await buildContentStateForUser(
+  const userNotificationTypes = tokenRows[0]!.push_notification_types;
+  const tokenNotificationTypeLists: ReadonlyArray<readonly string[] | null | undefined> =
+    input.pushEvent?.tokenNotificationTypeLists !== undefined
+      ? input.pushEvent.tokenNotificationTypeLists
+      : (Array.isArray(tokenRows[0]!.push_token_notification_type_lists)
+          ? tokenRows[0]!.push_token_notification_type_lists
+          : []);
+
+  const attentionAlert = extractAttentionAlert(input.pushEvent, userNotificationTypes, tokenNotificationTypeLists);
+
+  const { contentState, startAlertState, startEligible, oldestActiveStartedAt, skippedByServerMute } = await buildContentStateForUser(
     db,
     userId,
     rawEnabledServerIds,
+    userNotificationTypes,
+    tokenNotificationTypeLists,
     locale,
     input.pushEvent,
+    attentionAlert,
     nowMs,
   );
   if (skippedByServerMute) {
     return { dispatched: 0, skipped: 'muted_server' };
   }
 
-  const attentionAlert = extractAttentionAlert(input.pushEvent, tokenRows[0]!.push_notification_types);
   const isActive =
     contentState.runningCount > 0
     || contentState.waitingCount > 0
@@ -709,12 +824,6 @@ async function dispatchLiveActivityForUserSerialized(
 
   const updateTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE);
   const pushToStartTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START);
-  const suppressedSubSessionPush = Boolean(
-    input.pushEvent && isSubSessionPushEvent(input.pushEvent) && !attentionAlert,
-  );
-  const startEligible = !suppressedSubSessionPush && (
-    isActive || (Boolean(attentionAlert) && input.pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE)
-  );
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
   const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
@@ -727,7 +836,7 @@ async function dispatchLiveActivityForUserSerialized(
     targets: LiveActivityTokenRow[],
     bypassUnchangedCheck = false,
   ): Promise<{ dispatched: number; unregisteredCount: number; skipped?: string }> => {
-    const startAlert = eventKind === 'start' ? buildStartAlert(contentState, locale, attentionAlert) : undefined;
+    const startAlert = eventKind === 'start' ? buildStartAlert(startAlertState, locale, attentionAlert) : undefined;
     const effectiveAlert = eventKind === 'start' ? startAlert : attentionAlert;
     const { updatedAt: _omitUpdatedAt, ...digestState } = contentState;
     const targetKey = targets.map((t) => `${t.token_kind}:${t.bundle_id}:${t.token}`).sort().join(',');

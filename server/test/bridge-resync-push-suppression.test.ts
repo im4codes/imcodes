@@ -367,5 +367,27 @@ describe('WsBridge — link-restore resync must not push', () => {
       expect.objectContaining({ session: 'deck_sub_manual2', type: 'session.error' }),
       expect.objectContaining({ session: 'deck_sub_manual2', type: 'ask.question' }),
     ]);
+
+    // Auto-created pair/clone ask.question (sync'd or auto-named) must NOT populate bridge Live Activity pendingQuestions,
+    // while regular manual sub-session still records pendingQuestions for silent Live Activity state.
+    daemon.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-pair-auto-ask-1',
+        sessionId: 'deck_sub_pair_auto_1',
+        ts: Date.now(),
+        seq: 4,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-pair-ask-1',
+          questions: [{ question: 'Internal pair question?' }],
+        },
+      },
+    }));
+    await flush();
+    const laSnap = bridge.getLiveActivitySessionsSnapshot();
+    expect(laSnap.pendingQuestions?.some((q) => q.sessionName === 'deck_sub_pair_auto_1')).toBe(false);
+    expect(laSnap.pendingQuestions?.some((q) => q.sessionName === 'deck_sub_manual2')).toBe(true);
   });
 });
