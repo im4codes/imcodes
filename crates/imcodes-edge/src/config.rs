@@ -15,7 +15,7 @@ pub const CONTROLLED_NODE_UPGRADE_RESULT_FILE: &str = "last-upgrade-result.json"
 pub const SERVICE_WINDOWS_TASK: &str = "imcodes-node";
 pub const SERVICE_MACOS_LABEL: &str = "cc.imcodes.node";
 #[allow(dead_code)]
-pub const SERVICE_LINUX_UNIT: &str = "riag.service";
+pub const SERVICE_LINUX_UNIT: &str = "edge-ctl.service";
 #[allow(dead_code)]
 pub const LEGACY_SERVICE_LINUX_UNIT: &str = "imcodes-node.service";
 

@@ -295,7 +295,20 @@ pub fn is_edge_owned_systemd_unit(unit_content: &str) -> bool {
 /// Returns `None` if no change is needed or the file does not appear to be an `imcodes-edge` unit.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String> {
-    if !is_edge_owned_systemd_unit(unit_content) {
+    patch_systemd_unit_with_ownership(unit_content, false)
+}
+
+/// Hardens a systemd unit whose running `MainPID` was already verified to be this `imcodes-edge`
+/// process (`current_systemd_main_pid_unit()`), even when `ExecStart` or `Description` was
+/// customized by the operator (e.g. `/usr/local/libexec/edge-ctl`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn patch_verified_owned_systemd_unit(unit_content: &str) -> Option<String> {
+    patch_systemd_unit_with_ownership(unit_content, true)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn patch_systemd_unit_with_ownership(unit_content: &str, verified_owned: bool) -> Option<String> {
+    if !verified_owned && !is_edge_owned_systemd_unit(unit_content) {
         return None;
     }
     let mut lines: Vec<String> = unit_content.lines().map(|l| l.to_string()).collect();
@@ -379,6 +392,37 @@ pub fn patch_systemd_unit_kill_mode_process(unit_content: &str) -> Option<String
     Some(out)
 }
 
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn ensure_linux_systemd_unit_hardened_in_candidates(
+    candidates: &[PathBuf],
+    is_user: bool,
+    systemctl_bin: &Path,
+) -> bool {
+    for path in candidates {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(updated) = patch_verified_owned_systemd_unit(&content) else {
+            continue;
+        };
+        if crate::enrollment::atomic_write_bytes(path, updated.as_bytes(), false).is_ok() {
+            let mut cmd = std::process::Command::new(systemctl_bin);
+            if is_user {
+                cmd.arg("--user");
+            }
+            cmd.arg("daemon-reload");
+            let _ = cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub fn ensure_linux_systemd_kill_mode_process() {
     let Some((unit_name, is_user)) = current_systemd_main_pid_unit() else {
@@ -406,27 +450,11 @@ pub fn ensure_linux_systemd_kill_mode_process() {
             );
         }
     }
-    for path in candidates {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(updated) = patch_systemd_unit_kill_mode_process(&content) else {
-            continue;
-        };
-        if crate::enrollment::atomic_write_bytes(&path, updated.as_bytes(), false).is_ok() {
-            let mut cmd = std::process::Command::new("systemctl");
-            if is_user {
-                cmd.arg("--user");
-            }
-            cmd.arg("daemon-reload");
-            let _ = cmd
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            break;
-        }
-    }
+    let _ = ensure_linux_systemd_unit_hardened_in_candidates(
+        &candidates,
+        is_user,
+        Path::new("systemctl"),
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -831,7 +859,7 @@ mod tests {
 
     #[test]
     fn linux_systemd_unit_includes_kill_mode_process_and_patches_legacy_units() {
-        assert_eq!(SERVICE_LINUX_UNIT, "riag.service");
+        assert_eq!(SERVICE_LINUX_UNIT, "edge-ctl.service");
         assert_eq!(LEGACY_SERVICE_LINUX_UNIT, "imcodes-node.service");
         let unit = render_linux_systemd_unit(
             Path::new("/usr/local/bin/imcodes-edge"),
@@ -923,8 +951,8 @@ mod tests {
     #[test]
     fn cgroup_parser_extracts_leaf_service_and_scope() {
         assert_eq!(
-            parse_systemd_unit_from_cgroup("0::/system.slice/riag.service\n"),
-            Some(("riag.service".to_string(), false))
+            parse_systemd_unit_from_cgroup("0::/system.slice/edge-ctl.service\n"),
+            Some(("edge-ctl.service".to_string(), false))
         );
         assert_eq!(
             parse_systemd_unit_from_cgroup(
@@ -940,7 +968,7 @@ mod tests {
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     #[test]
-    fn install_service_definition_writes_riag_unit_without_touching_os_when_disabled() {
+    fn install_service_definition_writes_edge_ctl_unit_without_touching_os_when_disabled() {
         let dir = std::env::temp_dir().join(format!("imcodes_svc_install_{}", Uuid::new_v4()));
         let svc_dir = dir.join("systemd");
         fs::create_dir_all(&svc_dir).unwrap();
@@ -961,7 +989,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(installed, svc_dir.join("riag.service"));
+        assert_eq!(installed, svc_dir.join("edge-ctl.service"));
         let content = fs::read_to_string(&installed).unwrap();
         assert!(content.contains("Description=IM.codes Agent\n"));
         assert!(content.contains("MemoryMax=2G\n"));
@@ -1006,7 +1034,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn linux_migration_registers_riag_preserves_nodejs_and_rolls_back_on_failure() {
+    fn patch_verified_owned_systemd_unit_hardens_custom_exec_start_and_description() {
+        let custom_unit = "[Unit]\nDescription=Custom Edge Ctl Service\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/libexec/edge-ctl --config /var/lib/edge-ctl/config.json\nMemoryMax=4G\n\n[Install]\nWantedBy=multi-user.target\n";
+        // Strict unverified patcher keeps unrelated/unknown units untouched.
+        assert!(patch_systemd_unit_kill_mode_process(custom_unit).is_none());
+
+        // MainPID-verified runtime helper hardens custom ExecStart/Description in place & reloads.
+        let dir = std::env::temp_dir().join(format!("imcodes_verified_unit_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let unit_file = dir.join("custom-edge.service");
+        fs::write(&unit_file, custom_unit).unwrap();
+        let log = dir.join("ctl.log");
+        let ctl = write_mock_systemctl(&dir, &log, None);
+        assert!(ensure_linux_systemd_unit_hardened_in_candidates(
+            std::slice::from_ref(&unit_file),
+            false,
+            &ctl,
+        ));
+        let hardened = fs::read_to_string(&unit_file).unwrap();
+        assert!(hardened.contains("KillMode=process\n"));
+        assert!(hardened.contains("MemoryAccounting=yes\n"));
+        assert!(hardened.contains("MemoryHigh=1G\n"));
+        assert!(hardened.contains("MemoryMax=4G\n"));
+        assert!(!hardened.contains("MemoryMax=2G\n"));
+        assert!(hardened.contains("TasksMax=512\n"));
+        assert!(hardened.contains("OOMPolicy=continue\n"));
+        assert!(fs::read_to_string(&log).unwrap().contains("daemon-reload"));
+        // Idempotent second call returns false without reloading.
+        assert!(!ensure_linux_systemd_unit_hardened_in_candidates(
+            std::slice::from_ref(&unit_file),
+            false,
+            &ctl,
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_migration_registers_edge_ctl_preserves_nodejs_and_rolls_back_on_failure() {
         let dir = std::env::temp_dir().join(format!("imcodes_mig_test_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = EdgeConfig {
@@ -1034,13 +1099,13 @@ mod tests {
             &node_ctl,
         )
         .unwrap();
-        assert_eq!(res_node, node_svc_dir.join("riag.service"));
+        assert_eq!(res_node, node_svc_dir.join("edge-ctl.service"));
         assert_eq!(fs::read_to_string(&node_legacy_path).unwrap(), node_legacy_body);
         let calls_node = fs::read_to_string(&node_log).unwrap();
         assert!(!calls_node.contains("imcodes-node.service"));
-        assert!(calls_node.contains("enable --now riag.service"));
+        assert!(calls_node.contains("enable --now edge-ctl.service"));
 
-        // 2. Existing legacy Rust imcodes-node.service migrates cleanly to riag.service.
+        // 2. Existing legacy Rust imcodes-node.service migrates cleanly to edge-ctl.service.
         let rust_svc_dir = dir.join("rust_svc");
         fs::create_dir_all(&rust_svc_dir).unwrap();
         let rust_legacy_path = rust_svc_dir.join(LEGACY_SERVICE_LINUX_UNIT);
@@ -1058,15 +1123,15 @@ mod tests {
         )
         .unwrap();
         assert!(!rust_legacy_path.exists());
-        assert!(rust_svc_dir.join("riag.service").exists());
+        assert!(rust_svc_dir.join("edge-ctl.service").exists());
         let calls_raw = fs::read_to_string(&rust_log).unwrap();
         let calls_rust: Vec<&str> = calls_raw.lines().collect();
         // Actually inspect non-empty lines cleanly in Rust
         assert!(calls_rust[0].contains("--user disable --now imcodes-node.service"));
         assert!(calls_rust.iter().any(|l| l.contains("--user daemon-reload")));
-        assert!(calls_rust.iter().any(|l| l.contains("--user enable --now riag.service")));
+        assert!(calls_rust.iter().any(|l| l.contains("--user enable --now edge-ctl.service")));
 
-        // 3. Failure disabling legacy Rust unit must NOT delete it or start riag.service.
+        // 3. Failure disabling legacy Rust unit must NOT delete it or start edge-ctl.service.
         let fail_dis_dir = dir.join("fail_disable");
         fs::create_dir_all(&fail_dis_dir).unwrap();
         let fail_dis_legacy = fail_dis_dir.join(LEGACY_SERVICE_LINUX_UNIT);
@@ -1084,15 +1149,15 @@ mod tests {
         .unwrap_err();
         assert!(err_dis.contains("systemctl_disable_--now_imcodes-node.service_failed"));
         assert!(fail_dis_legacy.exists());
-        assert!(!fail_dis_dir.join("riag.service").exists());
+        assert!(!fail_dis_dir.join("edge-ctl.service").exists());
 
-        // 4. Failure enabling riag.service must remove riag.service and restore/re-enable legacy Rust unit.
+        // 4. Failure enabling edge-ctl.service must remove edge-ctl.service and restore/re-enable legacy Rust unit.
         let fail_en_dir = dir.join("fail_enable");
         fs::create_dir_all(&fail_en_dir).unwrap();
         let fail_en_legacy = fail_en_dir.join(LEGACY_SERVICE_LINUX_UNIT);
         fs::write(&fail_en_legacy, rust_legacy_body).unwrap();
         let fail_en_log = dir.join("fail_en.log");
-        let fail_en_ctl = write_mock_systemctl(&dir, &fail_en_log, Some("enable --now riag.service"));
+        let fail_en_ctl = write_mock_systemctl(&dir, &fail_en_log, Some("enable --now edge-ctl.service"));
         let err_en = install_linux_service_unit_with(
             &cfg,
             Path::new("/opt/imcodes/imcodes-edge"),
@@ -1102,8 +1167,8 @@ mod tests {
             &fail_en_ctl,
         )
         .unwrap_err();
-        assert!(err_en.contains("systemctl_enable_--now_riag.service_failed"));
-        assert!(!fail_en_dir.join("riag.service").exists());
+        assert!(err_en.contains("systemctl_enable_--now_edge-ctl.service_failed"));
+        assert!(!fail_en_dir.join("edge-ctl.service").exists());
         assert_eq!(fs::read_to_string(&fail_en_legacy).unwrap(), rust_legacy_body);
         let rollback_calls = fs::read_to_string(&fail_en_log).unwrap();
         assert!(rollback_calls.contains("enable --now imcodes-node.service"));

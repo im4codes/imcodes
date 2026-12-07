@@ -218,7 +218,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       expect(installJson.ok).toBe(true);
       expect(existsSync(installJson.servicePath)).toBe(true);
       if (process.platform === 'linux') {
-        expect(installJson.servicePath).toBe(join(svcDir, 'riag.service'));
+        expect(installJson.servicePath).toBe(join(svcDir, 'edge-ctl.service'));
         const unitText = await readFile(installJson.servicePath, 'utf8');
         expect(unitText).toContain('Description=IM.codes Agent');
         expect(unitText).toContain('MemoryAccounting=yes');
