@@ -809,9 +809,9 @@ export async function dispatchLiveActivityForUser(
     transport?: LiveActivityTransport;
     reason?: LiveActivityUpdateReason;
   },
-): Promise<{ dispatched: number; skipped?: string }> {
+): Promise<{ dispatched: number; alertDelivered: boolean; skipped?: string }> {
   const userId = input.userId.trim();
-  if (!userId) return { dispatched: 0, skipped: 'empty_user' };
+  if (!userId) return { dispatched: 0, alertDelivered: false, skipped: 'empty_user' };
 
   if (input.pushEvent) {
     const pendingTimer = pendingDebounceTimers.get(userId);
@@ -851,7 +851,7 @@ async function dispatchLiveActivityForUserSerialized(
     transport?: LiveActivityTransport;
     reason?: LiveActivityUpdateReason;
   },
-): Promise<{ dispatched: number; skipped?: string }> {
+): Promise<{ dispatched: number; alertDelivered: boolean; skipped?: string }> {
   let tokenRows: LiveActivityTokenRow[] = [];
   try {
     tokenRows = await db.query<LiveActivityTokenRow>(
@@ -877,22 +877,22 @@ async function dispatchLiveActivityForUserSerialized(
     );
   } catch (err) {
     logger.warn({ err, userId }, 'Failed to query live_activity_tokens');
-    return { dispatched: 0, skipped: 'db_error' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'db_error' };
   }
 
   if (!Array.isArray(tokenRows) || tokenRows.length === 0) {
     pendingStartFlightByUser.delete(userId);
-    return { dispatched: 0, skipped: 'no_tokens' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'no_tokens' };
   }
   const userStatus = tokenRows[0]!.user_status;
   if (userStatus !== undefined && userStatus !== null && userStatus !== 'active') {
-    return { dispatched: 0, skipped: 'inactive_user' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'inactive_user' };
   }
 
   const validRows = tokenRows.filter((r) => isValidLiveActivityToken(r.token) && typeof r.bundle_id === 'string' && r.bundle_id.trim());
   if (validRows.length === 0) {
     pendingStartFlightByUser.delete(userId);
-    return { dispatched: 0, skipped: 'no_valid_tokens' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'no_valid_tokens' };
   }
 
   const nowMs = input.nowMs ?? Date.now();
@@ -933,10 +933,10 @@ async function dispatchLiveActivityForUserSerialized(
     nowMs,
   );
   if (skippedByServerMute) {
-    return { dispatched: 0, skipped: 'muted_server' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'muted_server' };
   }
   if (accessLookupFailed) {
-    return { dispatched: 0, skipped: 'access_error' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'access_error' };
   }
 
   // Only preference-save refreshes defer when lacking relevant local bridge authority:
@@ -946,10 +946,10 @@ async function dispatchLiveActivityForUserSerialized(
   // - Regular state/event lifecycle stays untouched so multi-pod main-only activities always terminate.
   if (input.reason === 'preferences') {
     if (onlineEnabledServerCount > 0 && localBridgeCount === 0) {
-      return { dispatched: 0, skipped: 'no_local_bridge_authority' };
+      return { dispatched: 0, alertDelivered: false, skipped: 'no_local_bridge_authority' };
     }
     if (includeSubSessionsInLiveActivity && hasUnobservedOnlineServer) {
-      return { dispatched: 0, skipped: 'remote_bridge_unobservable' };
+      return { dispatched: 0, alertDelivered: false, skipped: 'remote_bridge_unobservable' };
     }
   }
 
@@ -975,7 +975,7 @@ async function dispatchLiveActivityForUserSerialized(
     eventKind: 'start' | 'update' | 'end',
     targets: LiveActivityTokenRow[],
     bypassUnchangedCheck = false,
-  ): Promise<{ dispatched: number; unregisteredCount: number; skipped?: string }> => {
+  ): Promise<{ dispatched: number; unregisteredCount: number; alertDelivered: boolean; skipped?: string }> => {
     const startAlert = eventKind === 'start' ? buildStartAlert(startAlertState, locale, attentionAlert) : undefined;
     const effectiveAlert = eventKind === 'start' ? startAlert : attentionAlert;
     const { updatedAt: _omitUpdatedAt, ...digestState } = contentState;
@@ -988,7 +988,7 @@ async function dispatchLiveActivityForUserSerialized(
         && nowMs - flight.startedAt < START_FLIGHT_TTL_MS
         && flight.tokenKey === targetKey
       ) {
-        return { dispatched: 0, unregisteredCount: 0, skipped: 'start_pending_update_token' };
+        return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'start_pending_update_token' };
       }
     }
 
@@ -998,7 +998,7 @@ async function dispatchLiveActivityForUserSerialized(
       tokens: targetKey,
     });
     if (!bypassUnchangedCheck && !effectiveAlert && wasRecentlyDispatched(userId, digest, nowMs)) {
-      return { dispatched: 0, unregisteredCount: 0, skipped: 'unchanged' };
+      return { dispatched: 0, unregisteredCount: 0, alertDelivered: false, skipped: 'unchanged' };
     }
 
     const livePayload: LiveActivityApnsPayload = {
@@ -1062,14 +1062,14 @@ async function dispatchLiveActivityForUserSerialized(
         pendingStartFlightByUser.delete(userId);
       }
     }
-    return { dispatched, unregisteredCount };
+    return { dispatched, unregisteredCount, alertDelivered: dispatched > 0 && Boolean(effectiveAlert) };
   };
 
   if (updateTokens.length > 0) {
     const updateEventKind: 'update' | 'end' = isActive ? 'update' : 'end';
     const res = await sendTargets(updateEventKind, updateTokens);
-    if (res.skipped) return { dispatched: 0, skipped: res.skipped };
-    if (res.dispatched > 0) return { dispatched: res.dispatched };
+    if (res.skipped) return { dispatched: 0, alertDelivered: false, skipped: res.skipped };
+    if (res.dispatched > 0) return { dispatched: res.dispatched, alertDelivered: res.alertDelivered };
     // Recover in the same cycle if every update token returned 410 Unregistered and active start tokens exist.
     if (
       res.unregisteredCount === updateTokens.length
@@ -1078,19 +1078,19 @@ async function dispatchLiveActivityForUserSerialized(
     ) {
       pendingStartFlightByUser.delete(userId);
       const startRes = await sendTargets('start', pushToStartTokens, true);
-      if (startRes.skipped) return { dispatched: 0, skipped: startRes.skipped };
-      return { dispatched: startRes.dispatched };
+      if (startRes.skipped) return { dispatched: 0, alertDelivered: false, skipped: startRes.skipped };
+      return { dispatched: startRes.dispatched, alertDelivered: startRes.alertDelivered };
     }
-    return { dispatched: 0 };
+    return { dispatched: 0, alertDelivered: false };
   }
 
   if (!startEligible || pushToStartTokens.length === 0) {
-    return { dispatched: 0, skipped: 'idle_no_update_token' };
+    return { dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' };
   }
 
   const startRes = await sendTargets('start', pushToStartTokens);
-  if (startRes.skipped) return { dispatched: 0, skipped: startRes.skipped };
-  return { dispatched: startRes.dispatched };
+  if (startRes.skipped) return { dispatched: 0, alertDelivered: false, skipped: startRes.skipped };
+  return { dispatched: startRes.dispatched, alertDelivered: startRes.alertDelivered };
 }
 
 export async function dispatchLiveActivityForPushEvent(
@@ -1098,7 +1098,7 @@ export async function dispatchLiveActivityForPushEvent(
   env: Env,
   pushEvent: LiveActivityPushEventInput,
   transport?: LiveActivityTransport,
-): Promise<{ dispatched: number; skipped?: string }> {
+): Promise<{ dispatched: number; alertDelivered: boolean; skipped?: string }> {
   return dispatchLiveActivityForUser(db, env, {
     userId: pushEvent.userId,
     pushEvent,

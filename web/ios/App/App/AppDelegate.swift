@@ -101,6 +101,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         if Self.isShareInboxNotification(notification.request) {
             self.handleShareInboxNotification()
         }
+        #if canImport(IMCodesProKit)
+        let content = notification.request.content
+        if ProLiveActivityManager.shared.handleForegroundPushPresentation(
+            title: content.title,
+            subtitle: content.subtitle,
+            body: content.body,
+            userInfo: content.userInfo
+        ) {
+            completionHandler([.sound, .badge])
+            return
+        }
+        #endif
         completionHandler([.banner, .sound, .badge])
     }
 

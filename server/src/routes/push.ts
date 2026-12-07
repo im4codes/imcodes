@@ -1306,23 +1306,6 @@ export async function dispatchPush(
 
   if (!wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
-  // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush).
-  // SSE-only clients must never inflate APNs/FCM badges or trigger spurious DB writes when no replica has SSE.
-  let badgeCount: number | undefined;
-  if (wantsTokenMobile) {
-    badgeCount = 1;
-    try {
-      const rows = await db.query<{ badge_count: number }>(
-        'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
-        [payload.userId],
-      );
-      if (rows.length > 0) badgeCount = rows[0].badge_count;
-    } catch (err) {
-      logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
-    }
-    payload.badge = badgeCount;
-  }
-
   let effectivePayload = payload;
   if (payload.data?.type === 'ask.question') {
     const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
@@ -1351,56 +1334,7 @@ export async function dispatchPush(
     effectivePayload = { ...payload, data: nextData };
   }
 
-  if (wantsStreamMobile) {
-    await taskHub.notifyPushStream(db, {
-      userId: effectivePayload.userId,
-      eventId,
-      title: effectivePayload.title,
-      body: effectivePayload.body,
-      ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
-      ...(badgeCount != null ? { badge: badgeCount } : {}),
-      ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
-      ts: Date.now(),
-    }).catch((err) => {
-      logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
-    });
-  }
-
-  if (!wantsTokenMobile && !wantsLiveActivity) return;
-
-  const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
-  const hasFcm = !!env.FCM_SERVICE_ACCOUNT_JSON?.trim();
-  const hasJpush = !!(env.JPUSH_APP_KEY && env.JPUSH_MASTER_SECRET);
-  // Self-hosted server detection: no push credentials of any kind configured
-  // → this is a self-hosted instance, relay everything through the central
-  // server (app.im.codes by default) which holds all credentials.
-  const isSelfHosted = !hasApns && !hasFcm && !hasJpush;
-  const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
-  const relayUrl = isSelfHosted ? (configuredRelayUrl || 'https://app.im.codes') : null;
-  const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
-
-  if (wantsTokenMobile) {
-    for (const { token, platform } of matchingTokens) {
-      try {
-        if (relayUrl) {
-          // Self-hosted: relay through central server
-          await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
-        } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
-          await sendApns(token, effectivePayload, env);
-        } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
-          await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
-        } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
-          await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
-        }
-      } catch (err) {
-        logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
-        if (err instanceof PushError && err.unregistered) {
-          await db.execute('DELETE FROM push_tokens WHERE token = $1', [token]).catch(() => {});
-        }
-      }
-    }
-  }
-
+  let suppressIosTokenPush = false;
   if (wantsLiveActivity) {
     const tokenNotificationTypeLists = tokens.map((t) => t.notification_types ?? null);
     const alertAllowed = isPushTypeAllowedForUserAndTokens(
@@ -1408,7 +1342,7 @@ export async function dispatchPush(
       tokenNotificationTypeLists,
       effectivePayload,
     );
-    await dispatchLiveActivityForPushEvent(
+    const laResult = await dispatchLiveActivityForPushEvent(
       db,
       env,
       {
@@ -1424,7 +1358,80 @@ export async function dispatchPush(
       { sendApnsLiveActivity, relayLiveActivityPush },
     ).catch((err) => {
       logger.warn({ err, userId: effectivePayload.userId }, 'Live Activity push dispatch failed');
+      return { dispatched: 0, alertDelivered: false };
     });
+    suppressIosTokenPush = laResult?.alertDelivered === true;
+  }
+
+  const tokensToDispatch = suppressIosTokenPush
+    ? matchingTokens.filter((t) => t.platform !== PUSH_PLATFORM_IOS)
+    : matchingTokens;
+
+  // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush)
+  // that will actually be dispatched. SSE-only clients and suppressed iOS banners (when Live Activity
+  // already delivered aps.alert) must not inflate badge_count or trigger spurious DB writes.
+  let badgeCount: number | undefined;
+  if (wantsTokenMobile && tokensToDispatch.length > 0) {
+    badgeCount = 1;
+    try {
+      const badgeRows = await db.query<{ badge_count: number }>(
+        'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
+        [payload.userId],
+      );
+      if (badgeRows.length > 0) badgeCount = badgeRows[0].badge_count;
+    } catch (err) {
+      logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
+    }
+    payload.badge = badgeCount;
+    effectivePayload = { ...effectivePayload, badge: badgeCount };
+  }
+
+  if (wantsStreamMobile) {
+    await taskHub.notifyPushStream(db, {
+      userId: effectivePayload.userId,
+      eventId,
+      title: effectivePayload.title,
+      body: effectivePayload.body,
+      ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
+      ...(badgeCount != null ? { badge: badgeCount } : {}),
+      ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
+      ts: Date.now(),
+    }).catch((err) => {
+      logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
+    });
+  }
+
+  if (!wantsTokenMobile || tokensToDispatch.length === 0) return;
+
+  const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
+  const hasFcm = !!env.FCM_SERVICE_ACCOUNT_JSON?.trim();
+  const hasJpush = !!(env.JPUSH_APP_KEY && env.JPUSH_MASTER_SECRET);
+  // Self-hosted server detection: no push credentials of any kind configured
+  // → this is a self-hosted instance, relay everything through the central
+  // server (app.im.codes by default) which holds all credentials.
+  const isSelfHosted = !hasApns && !hasFcm && !hasJpush;
+  const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
+  const relayUrl = isSelfHosted ? (configuredRelayUrl || 'https://app.im.codes') : null;
+  const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
+
+  for (const { token, platform } of tokensToDispatch) {
+    try {
+      if (relayUrl) {
+        // Self-hosted: relay through central server
+        await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
+      } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
+        await sendApns(token, effectivePayload, env);
+      } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
+        await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
+      } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
+        await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
+      }
+    } catch (err) {
+      logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
+      if (err instanceof PushError && err.unregistered) {
+        await db.execute('DELETE FROM push_tokens WHERE token = $1', [token]).catch(() => {});
+      }
+    }
   }
 }
 

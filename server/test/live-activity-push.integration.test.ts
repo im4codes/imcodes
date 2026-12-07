@@ -349,7 +349,7 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
       userId: participantId,
       transport,
     });
-    expect(res).toEqual({ dispatched: 1 });
+    expect(res).toEqual({ dispatched: 1, alertDelivered: false });
     expect(sent).toHaveLength(1);
     const state = (sent[0]!.aps as Record<string, any>)['content-state'];
     const labels = (state.activeItems ?? []).map((i: { label: string }) => i.label);
@@ -368,7 +368,7 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
       userId: participantId,
       transport,
     });
-    expect(optedInRes).toEqual({ dispatched: 1 });
+    expect(optedInRes).toEqual({ dispatched: 1, alertDelivered: false });
     expect(sent).toHaveLength(2);
     const optedInState = (sent[1]!.aps as Record<string, any>)['content-state'];
     const optedInLabels = (optedInState.activeItems ?? []).map((i: { label: string }) => i.label);
