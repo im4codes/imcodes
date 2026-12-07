@@ -12,7 +12,15 @@ type Job = {
   needs?: string | string[];
   'timeout-minutes'?: number;
   'continue-on-error'?: boolean;
-  strategy?: { 'fail-fast'?: boolean; 'max-parallel'?: number; matrix: { node?: string[] | string; shard: number[] } };
+  strategy?: {
+    'fail-fast'?: boolean;
+    'max-parallel'?: number;
+    matrix: {
+      node?: string[] | string;
+      shard: number[];
+      include?: Array<{ target?: string; runner?: string; rust_target?: string }>;
+    };
+  };
   steps: Array<{ name?: string; run?: string; uses?: string; with?: Record<string, unknown>; 'continue-on-error'?: boolean }>;
 };
 const ci = () => parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
@@ -265,6 +273,44 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     };
     const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
     expect(macBuildEntry?.os).toBe('macos-15-intel');
+
+    const buildEdgeNode = parse(readFileSync('.github/workflows/build-edge-node.yml', 'utf8')) as {
+      concurrency?: { group?: string; 'cancel-in-progress'?: unknown };
+      jobs: Record<string, {
+        if?: string;
+        needs?: string | string[];
+        strategy?: { matrix?: { include?: Array<{ os?: string; runner?: string; target?: string; rust_targets?: string; rust_target?: string }> } };
+      }>;
+    };
+    expect(buildEdgeNode.concurrency?.group).toBe(
+      'build-edge-node-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}',
+    );
+    const buildEdgeCancelExpr = String(buildEdgeNode.concurrency?.['cancel-in-progress'] ?? '');
+    expect(buildEdgeCancelExpr).toContain("!startsWith(github.ref, 'refs/tags/')");
+    expect(buildEdgeCancelExpr).toContain("github.event_name != 'workflow_dispatch'");
+
+    const edgeTestMatrix = buildEdgeNode.jobs['test-edge']!.strategy!.matrix!.include!;
+    const edgeTestMac = edgeTestMatrix.find((entry) => entry.rust_targets?.includes('apple-darwin'));
+    expect(edgeTestMac?.os).toBe('macos-15-intel');
+    expect(edgeTestMac?.rust_targets).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(edgeTestMatrix.some((entry) => entry.os === 'macos-latest')).toBe(false);
+
+    const edgeBuildJob = buildEdgeNode.jobs['build-edge']!;
+    expect(edgeBuildJob.needs).toEqual(['test-edge']);
+    expect(edgeBuildJob.if).toBe("github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/edge-node-v')");
+    const edgeBuildMatrix = edgeBuildJob.strategy!.matrix!.include!;
+    const edgeBuildMac = edgeBuildMatrix.find((entry) => entry.target === 'macos');
+    expect(edgeBuildMac?.runner).toBe('macos-15-intel');
+    expect(edgeBuildMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(edgeBuildMatrix.some((entry) => entry.runner === 'macos-latest')).toBe(false);
+
+    const edgeExecutablesJob = jobs['controlled-node-edge-executables']!;
+    expect(edgeExecutablesJob.needs).toEqual(['release_version', 'macos-unit-tests']);
+    const edgeExecInclude = edgeExecutablesJob.strategy!.matrix.include!;
+    const edgeExecMac = edgeExecInclude.find((entry) => entry.target === 'macos');
+    expect(edgeExecMac?.runner).toBe('macos-15-intel');
+    expect(edgeExecMac?.rust_target).toBe('aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(edgeExecInclude.some((entry) => entry.runner === 'macos-latest')).toBe(false);
   });
 
   it('parallelizes macOS dual-arch daemon-runtime and .pkg notarization safely with shared build once and sequential sign-pkg', () => {

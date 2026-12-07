@@ -1880,7 +1880,7 @@ jobs:
 
   controlled-node-edge-executables:
     name: Edge Controlled-Node Executables (${{ matrix.target }})
-    needs: [release_version]
+    needs: [release_version, macos-unit-tests]
     if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -1900,7 +1900,7 @@ jobs:
             rust_target: aarch64-unknown-linux-musl
             artifact: imcodes-edge-linux-arm64
           - target: macos
-            runner: macos-latest
+            runner: macos-15-intel
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64

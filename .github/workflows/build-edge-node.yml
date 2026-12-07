@@ -31,6 +31,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-edge-node-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
 jobs:
   test-edge:
     name: edge test (${{ matrix.os }})
@@ -43,7 +47,7 @@ jobs:
           - os: ubuntu-latest
             rust_targets: x86_64-unknown-linux-musl
             build_flags: --target linux-x64
-          - os: macos-latest
+          - os: macos-15-intel
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             build_flags: --target macos
           - os: windows-2022
@@ -82,7 +86,8 @@ jobs:
 
   build-edge:
     name: build-edge (${{ matrix.target }})
-    if: github.event_name != 'pull_request'
+    needs: [test-edge]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/edge-node-v')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -98,7 +103,7 @@ jobs:
             rust_target: aarch64-unknown-linux-musl
             artifact: imcodes-edge-linux-arm64
           - target: macos
-            runner: macos-latest
+            runner: macos-15-intel
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64
