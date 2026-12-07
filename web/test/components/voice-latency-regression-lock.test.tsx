@@ -164,6 +164,7 @@ describe('hold-to-talk latency regression lock (real composer, overlay and voice
     vi.useFakeTimers();
     localStorage.clear();
     sessionStorage.clear();
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     resetRemoteVoiceClientForTesting();
     await tts.__resetTtsForTests();
     FakeWebSocket.instances = [];
