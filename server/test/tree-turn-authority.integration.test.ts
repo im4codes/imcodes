@@ -1702,4 +1702,118 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       await new Promise((r) => setTimeout(r, 20));
     }
   });
+
+  it('refreshes invalidated owner trg_ over authenticated daemon WS while rejecting active participant trees', async () => {
+    const bridge = WsBridge.get(M_SHARED);
+    const dWs = new FakeWs();
+    bridge.handleDaemonConnection(dWs as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
+    dWs.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
+    dWs.emit('message', Buffer.from(JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: M_SHARED,
+      helloEpoch: 20,
+      sentAt: Date.now(),
+      capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+    })), false);
+    await new Promise((r) => setTimeout(r, 20));
+    const waitForAck = async (requestId: string): Promise<Record<string, unknown>> => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        for (const raw of dWs.sent) {
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            if (parsed.type === DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK && parsed.requestId === requestId) return parsed;
+          } catch { /* ignore */ }
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for TURN_AUTHORITY_REFRESH_ACK (${requestId})`);
+    };
+    try {
+      const preRestartOwner = await issueOwnerMachineAuthorityForSession(db, {
+        actorUserId: OWNER_O,
+        sourceServerId: M_SHARED,
+        sessionName: PROJ2_MAIN,
+        projectName: `p2_${tag}`,
+        actionId: 'pre-restart-owner',
+      });
+      expect(preRestartOwner).toBeTruthy();
+
+      // Simulate Server restart wiping RAM grants
+      clearTurnAuthorityGrantsForTests();
+
+      // Pre-restart owner token fails closed over HTTP across machines, computer-use, and aliases (including AUTHORITY_DENIAL_HEADER)
+      const machinesDenied = await pfApp.request('/api/machines', {
+        headers: daemonHeaders(M_SHARED, TOK_SHARED, preRestartOwner!),
+      });
+      expect(machinesDenied.status).toBe(403);
+      expect(machinesDenied.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
+
+      const aliasesDenied = await app.request('/api/aliases', {
+        headers: daemonHeaders(M_SHARED, TOK_SHARED, preRestartOwner!),
+      });
+      expect(aliasesDenied.status).toBe(403);
+      expect(aliasesDenied.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
+      expect(await aliasesDenied.json()).toEqual({ error: 'forbidden', reason: 'shared_machine_authority_invalid' });
+
+      // Authenticated FULL daemon refreshes owner authority over WS
+      dWs.sent.length = 0;
+      const reqIdOwner = `req-refresh-owner-${randomHex(4)}`;
+      dWs.emit('message', Buffer.from(JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId: reqIdOwner,
+        sessionName: PROJ2_MAIN,
+        rootSessionName: PROJ2_MAIN,
+        staleTokenHash: sha256(preRestartOwner!),
+      })), false);
+      const ownerAck = await waitForAck(reqIdOwner);
+      expect(ownerAck.ok).toBe(true);
+      const refreshedOwner = String(ownerAck.authority ?? '');
+      expect(refreshedOwner.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
+      expect(refreshedOwner).not.toBe(preRestartOwner);
+
+      // Refreshed owner trg_ works across machines, computer-use, aliases, and verification-machines
+      expect((await pfApp.request('/api/machines', {
+        headers: daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner),
+      })).status).toBe(200);
+      expect((await app.request('/api/aliases', {
+        headers: daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner),
+      })).status).toBe(200);
+      expect((await app.request('/api/verification-machines', {
+        headers: daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner),
+      })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/computer-use?serverId=${CTL_O.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner), 'content-type': 'application/json' },
+        body: JSON.stringify({ tool: 'list_apps' }),
+      })).status).toBe(200);
+
+      // Active participant tree MUST fail closed on TURN_AUTHORITY_REFRESH (never escalates to owner)
+      const activePartToken = await issueSharedMachineAuthorityForSession(db, {
+        actorUserId: PART_P1,
+        sourceServerId: M_SHARED,
+        sessionName: PROJ1_MAIN,
+        shareTarget: SHARE_P1_PROJ1,
+        actionId: 'active-part-turn',
+      });
+      expect(activePartToken).toBeTruthy();
+
+      dWs.sent.length = 0;
+      const reqIdPart = `req-refresh-part-${randomHex(4)}`;
+      dWs.emit('message', Buffer.from(JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId: reqIdPart,
+        sessionName: PROJ1_MAIN,
+        rootSessionName: PROJ1_MAIN,
+        staleTokenHash: sha256(activePartToken!),
+      })), false);
+      const partAck = await waitForAck(reqIdPart);
+      expect(partAck).toMatchObject({ ok: false, reason: 'participant_turn_forbidden' });
+      expect(partAck.authority).toBeUndefined();
+      // Active participant grant remains untouched in RAM
+      expect(isTurnAuthorityGrantActive(activePartToken)).toBe(true);
+    } finally {
+      dWs.close();
+    }
+  });
 });

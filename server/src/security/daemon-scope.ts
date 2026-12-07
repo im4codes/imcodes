@@ -1,11 +1,13 @@
 import type { Context } from 'hono';
 import type { Env } from '../env.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_TYPE,
+  TURN_AUTHORITY_INVALIDATED_REASON,
   type SharedMachineAuthorityClaims,
 } from '../../../shared/shared-machine-authority.js';
-import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
+import { getSharedMachineAuthorityInvalidReason, resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
 import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import { isSharedOrContributedServer, isWholeServerShareUser } from './server-share-boundary.js';
 
@@ -47,6 +49,7 @@ export type DaemonCallerAuthority =
         | 'shared_participant_forbidden'
         | 'shared_host_daemon_authority_required'
         | 'daemon_cross_server_forbidden';
+      authorityInvalidated?: boolean;
     };
 
 export interface ResolveDaemonCallerOptions {
@@ -93,11 +96,13 @@ export async function resolveDaemonCallerAuthority<
   });
 
   if (delegated.kind === 'invalid') {
+    const invalidReason = getSharedMachineAuthorityInvalidReason(delegated);
     return {
       ok: false,
       status: 403,
       error: 'forbidden',
       reason: 'shared_machine_authority_invalid',
+      ...(invalidReason === 'turn_authority_invalidated' ? { authorityInvalidated: true } : {}),
     };
   }
 
@@ -188,7 +193,10 @@ export function daemonScopeFailure<
   E extends { Bindings: Env; Variables?: any } = { Bindings: Env; Variables: any },
 >(
   c: Context<E>,
-  res: Extract<DaemonCallerAuthority, { ok: false }> | { ok: false; status: 403; error: 'forbidden'; reason: string },
+  res: Extract<DaemonCallerAuthority, { ok: false }> | { ok: false; status: 403; error: 'forbidden'; reason: string; authorityInvalidated?: boolean },
 ): Response {
+  if (res.authorityInvalidated) {
+    c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+  }
   return c.json({ error: res.error, reason: res.reason }, res.status);
 }

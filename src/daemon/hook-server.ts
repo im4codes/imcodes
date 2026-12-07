@@ -119,12 +119,14 @@ import {
   SHARED_MACHINE_AUTHORITY_CRON_PURPOSE,
   SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+  SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
   readProcessSharedMachineParticipants,
+  refreshOwnerTurnAuthorityForSession,
   resolveSessionEffectiveSharedMachineAuthority,
 } from './shared-machine-authority-context.js';
 
@@ -1230,6 +1232,74 @@ function createDaemonSessionSharedMachineAuthorityLoader(
   };
 }
 
+async function refreshLiveSessionSharedMachineAuthority(params: {
+  sessionName: string;
+  expectedInstanceId?: string;
+  expectedRuntimeEpoch?: string;
+  usedAuthority: string | null;
+}) {
+  if (!params.sessionName) return { ok: false as const };
+  const { getTransportRuntime } = await import('../agent/session-manager.js');
+  const session = getSession(params.sessionName);
+  if (
+    !session
+    || session.state === 'stopped'
+    || typeof session.sessionInstanceId !== 'string'
+    || !session.sessionInstanceId
+    || typeof session.runtimeEpoch !== 'string'
+    || !session.runtimeEpoch
+    || (params.expectedInstanceId !== undefined && params.expectedInstanceId !== session.sessionInstanceId)
+    || (params.expectedRuntimeEpoch !== undefined && params.expectedRuntimeEpoch !== session.runtimeEpoch)
+  ) {
+    return { ok: false as const };
+  }
+  const runtime = getTransportRuntime(session.name);
+  const result = await refreshOwnerTurnAuthorityForSession({
+    sessionName: session.name,
+    identity: {
+      sessionInstanceId: session.sessionInstanceId,
+      runtimeEpoch: session.runtimeEpoch,
+    },
+    usedAuthority: params.usedAuthority,
+    sessionRunning: session.state === 'running',
+    runtime,
+  });
+  return { ok: true as const, result };
+}
+
+function createDaemonSessionSharedMachineAuthorityRefresher(
+  caller: McpRuntimeCaller,
+) {
+  const sessionName = caller.sessionName?.trim() ?? '';
+  const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
+  const initialSession = !hasCallerRuntimeBinding && sessionName ? getSession(sessionName) : null;
+  const boundInstanceId = hasCallerRuntimeBinding
+    ? (caller.sessionInstanceId?.trim() ?? '')
+    : (typeof initialSession?.sessionInstanceId === 'string' && initialSession.sessionInstanceId
+        ? initialSession.sessionInstanceId
+        : '');
+  const boundRuntimeEpoch = hasCallerRuntimeBinding
+    ? (caller.runtimeEpoch?.trim() ?? '')
+    : (typeof initialSession?.runtimeEpoch === 'string' && initialSession.runtimeEpoch
+        ? initialSession.runtimeEpoch
+        : '');
+  return async (usedAuthority: string | null) => {
+    if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
+      return { retry: false as const, reason: 'shared_machine_authority_unavailable' };
+    }
+    const refreshed = await refreshLiveSessionSharedMachineAuthority({
+      sessionName,
+      expectedInstanceId: boundInstanceId,
+      expectedRuntimeEpoch: boundRuntimeEpoch,
+      usedAuthority,
+    });
+    if (!refreshed.ok) {
+      return { retry: false as const, reason: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR };
+    }
+    return refreshed.result;
+  };
+}
+
 export async function invokeDaemonMemoryMcpTool(
   caller: McpRuntimeCaller,
   tool: MemoryMcpDaemonToolName,
@@ -1237,12 +1307,13 @@ export async function invokeDaemonMemoryMcpTool(
   opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<Record<string, unknown>> {
   const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl);
+  const refreshSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityRefresher(caller);
   const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
     import('./memory-mcp-tools.js'),
     import('./task-pairs/legacy-tools.js'),
   ]);
   const handlers = createMemoryMcpToolHandlers(caller, {
-    cronOptions: { loadSharedMachineAuthority },
+    cronOptions: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
     memorySearchOptions: { loadSharedMachineAuthority },
     orchestratorDeps: { loadSharedMachineAuthority },
   });
@@ -1756,6 +1827,36 @@ export async function startHookServer(
       return;
     }
 
+    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      try {
+        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
+          ? body.usedAuthority.trim()
+          : null;
+        const refreshed = await refreshLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          usedAuthority,
+        });
+        if (!refreshed.ok) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
+      }
+      return;
+    }
+
     if (url === SHARED_MACHINE_AUTHORITY_HOOK_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
@@ -1838,6 +1939,36 @@ export async function startHookServer(
       return;
     }
 
+    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      try {
+        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
+          ? body.usedAuthority.trim()
+          : null;
+        const refreshed = await refreshLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          usedAuthority,
+        });
+        if (!refreshed.ok) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
+      }
+      return;
+    }
+
     if (url === '/capability-identity') {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
@@ -1861,6 +1992,36 @@ export async function startHookServer(
           namespace: capabilityNamespaceForSession(session, ownerId),
           ...(projectDir ? { projectDir } : {}),
         }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
+      }
+      return;
+    }
+
+    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      try {
+        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
+        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
+        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
+        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
+          ? body.usedAuthority.trim()
+          : null;
+        const refreshed = await refreshLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId,
+          expectedRuntimeEpoch,
+          usedAuthority,
+        });
+        if (!refreshed.ok) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'malformed' }));

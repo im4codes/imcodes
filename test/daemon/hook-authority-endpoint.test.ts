@@ -59,6 +59,16 @@ import {
   HOOK_IDENTITY_HOOK_PATH,
   isLegacyCompatibleHookPortFile,
 } from '../../shared/hook-authority.js';
+import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import {
+  bindProcessSharedMachineCommand,
+  clearProcessSharedMachineAuthoritiesForTests,
+} from '../../src/daemon/shared-machine-authority-context.js';
+import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
+import {
+  createSessionSharedMachineAuthorityLoader,
+  createSessionSharedMachineAuthorityRefresher,
+} from '../../src/daemon/shared-machine-authority.js';
 
 const homes: string[] = [];
 const servers: http.Server[] = [];
@@ -805,5 +815,96 @@ describe('hook endpoint authority against a real listener', () => {
     const firstTryOk = await resolveHookAuthority({ home: slowHome });
     expect(firstTryOk).toMatchObject({ ok: true, port: addr2.port });
     expect(requestCount).toBe(1);
+  });
+
+  it('refreshes stale owner authority over /shared-machine-authority/refresh while refusing participant turns', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    const home = tempHome();
+    const ownerSession = 'deck_hook_refresh_owner_brain';
+    const partSession = 'deck_hook_refresh_part_brain';
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === ownerSession) {
+        return {
+          name: ownerSession,
+          state: 'idle',
+          sessionInstanceId: 'inst-own',
+          runtimeEpoch: 'ep-own',
+          projectName: 'hook-refresh',
+        };
+      }
+      if (name === partSession) {
+        return {
+          name: partSession,
+          state: 'running',
+          sessionInstanceId: 'inst-part',
+          runtimeEpoch: 'ep-part',
+          projectName: 'hook-refresh',
+        };
+      }
+      return null;
+    });
+    const wsRefreshCalls: Array<{ sessionName: string; rootSessionName?: string; staleTokenHash?: string }> = [];
+    setActiveServerLink({
+      send: vi.fn(),
+      requestOwnerTurnAuthorityRefresh: vi.fn(async (input) => {
+        wsRefreshCalls.push(input);
+        return {
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: 'req-hook-1',
+          ok: true,
+          authority: 'trg_refreshed_from_ws',
+        };
+      }),
+    });
+
+    try {
+      const started = await start(home);
+      const ownerRecord = { sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own', state: 'idle' };
+      bindProcessSharedMachineCommand(ownerSession, ownerRecord, {
+        data: 'check\r',
+        ownerMachineAuthority: 'trg_stale_hook_owner',
+      }, 1_000);
+
+      const loadOwner = createSessionSharedMachineAuthorityLoader({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      const refreshOwner = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-own' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+
+      await expect(loadOwner()).resolves.toBe('trg_stale_hook_owner');
+      await expect(refreshOwner('trg_stale_hook_owner')).resolves.toEqual({
+        retry: true,
+        authority: 'trg_refreshed_from_ws',
+      });
+      expect(wsRefreshCalls).toHaveLength(1);
+      expect(wsRefreshCalls[0]?.sessionName).toBe(ownerSession);
+      await expect(loadOwner()).resolves.toBe('trg_refreshed_from_ws');
+
+      // Participant turn MUST fail closed on /shared-machine-authority/refresh
+      const partRecord = { sessionInstanceId: 'inst-part', runtimeEpoch: 'ep-part', state: 'running' };
+      bindProcessSharedMachineCommand(partSession, partRecord, {
+        sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' },
+        sharedMachineAuthority: 'trg_part_hook',
+      }, 2_000);
+      const refreshPart = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: partSession,
+        resourceOwner: { sessionName: partSession, sessionInstanceId: 'inst-part', runtimeEpoch: 'ep-part' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      await expect(refreshPart('trg_part_hook')).resolves.toEqual({
+        retry: false,
+        reason: 'participant_turn_forbidden',
+      });
+      expect(wsRefreshCalls).toHaveLength(1);
+    } finally {
+      setActiveServerLink(null);
+      clearProcessSharedMachineAuthoritiesForTests();
+      getSessionMock.mockReset();
+    }
   });
 });

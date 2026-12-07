@@ -80,6 +80,7 @@ import {
 } from '../services/controlled-node-host-link.js';
 import { isControlledNodeId } from '../../../shared/controlled-node-identity.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
   PERMISSION_DENIED_REASON,
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
@@ -337,6 +338,9 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
       now,
     });
     if (!operationalResolution.ok) {
+      if (operationalResolution.invalidReason === 'turn_authority_invalidated') {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
       return c.json(
         operationalResolution.invalidReason === 'turn_authority_invalidated'
           ? { error: 'forbidden', reason: TURN_AUTHORITY_INVALIDATED_REASON }

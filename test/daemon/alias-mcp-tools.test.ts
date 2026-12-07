@@ -392,5 +392,55 @@ describe('alias MCP tools', () => {
       expect(resolved).toMatchObject({ status: 'ok', found: true, name: 'deploy' });
       expect((resolved as { alias: AliasEntry }).alias.value).toBe('ssh prod');
     });
+
+    it('invalidates stale owner trg_, refreshes once, and retries both list and write aliases on 403', async () => {
+      let refreshCount = 0;
+      const refreshSharedMachineAuthority = vi.fn(async (used: string | null) => {
+        refreshCount += 1;
+        expect(used).toBe('trg_stale_alias');
+        return { retry: true as const, authority: 'trg_fresh_alias' };
+      });
+      const seenAuthHeaders: Array<string | undefined> = [];
+      const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const auth = hdrs['x-imcodes-shared-machine-authority'];
+        seenAuthHeaders.push(auth);
+        if (auth === 'trg_stale_alias') {
+          return new Response(JSON.stringify({ error: 'forbidden', reason: 'shared_machine_authority_invalid' }), {
+            status: 403,
+            headers: { 'content-type': 'application/json', 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
+          });
+        }
+        return new Response(JSON.stringify(
+          (init?.method ?? 'GET') === 'POST'
+            ? { alias: aliasEntry({ name: 'deploy', value: 'ssh prod', source: 'mcp' }) }
+            : { aliases: [aliasEntry({ name: 'deploy', value: 'ssh prod' })] },
+        ), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof fetch;
+
+      const listRes = await aliasMcpList({
+        endpoint: OWNER_ENDPOINT,
+        fetchImpl,
+        loadSharedMachineAuthority: async () => 'trg_stale_alias',
+        refreshSharedMachineAuthority,
+      });
+      expect(listRes).toMatchObject({ status: 'ok', aliases: [{ name: 'deploy' }] });
+      expect(refreshCount).toBe(1);
+      expect(seenAuthHeaders).toEqual(['trg_stale_alias', 'trg_fresh_alias']);
+
+      seenAuthHeaders.length = 0;
+      const upsertRes = await aliasMcpUpsert(
+        { name: 'deploy', value: 'ssh prod' },
+        {
+          endpoint: OWNER_ENDPOINT,
+          fetchImpl,
+          loadSharedMachineAuthority: async () => 'trg_stale_alias',
+          refreshSharedMachineAuthority,
+        },
+      );
+      expect(upsertRes).toMatchObject({ status: 'ok', alias: { name: 'deploy' } });
+      expect(refreshCount).toBe(2);
+      expect(seenAuthHeaders).toEqual(['trg_stale_alias', 'trg_fresh_alias']);
+    });
   });
 });

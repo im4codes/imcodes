@@ -6,6 +6,7 @@ import {
   bindProcessSharedMachineCommand,
   clearProcessSharedMachineAuthoritiesForTests,
   readProcessSharedMachineAuthority,
+  refreshOwnerTurnAuthorityForSession,
   releaseProcessSharedMachineAuthority,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, type SharedMachineActivity } from '../../shared/shared-machine-authority.js';
@@ -281,5 +282,92 @@ describe('process session: origin chain rows', () => {
     bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'owner-tok-2' }, 2_000);
     bindProcessSharedMachineCommand(SESSION, record, { sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' }, sharedMachineAuthority: 'p-tok' }, 2_100);
     expect(readProcessSharedMachineAuthority(SESSION, identity, 2_200, true)).toEqual(CLOSED);
+  });
+
+  it('evicts stale owner trg_, coalesces concurrent WS refreshes, and strictly fails closed for participant turns', async () => {
+    const record = { ...identity, state: 'idle' };
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_stale_owner' }, 1_000);
+
+    let wsCalls = 0;
+    let releaseWs!: () => void;
+    const requestWsRefresh = async () => {
+      wsCalls += 1;
+      await new Promise<void>((resolve) => { releaseWs = resolve; });
+      return { ok: true, authority: 'trg_fresh_owner' };
+    };
+
+    const p1 = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_stale_owner',
+      sessionRunning: true,
+      requestWsRefresh,
+    });
+    const p2 = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_stale_owner',
+      sessionRunning: true,
+      requestWsRefresh,
+    });
+
+    while (!releaseWs) await new Promise((r) => setTimeout(r, 5));
+    releaseWs();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(wsCalls).toBe(1);
+    expect(r1).toEqual({ retry: true, authority: 'trg_fresh_owner', source: 'ws_refresh' });
+    expect(r2).toEqual({ retry: true, authority: 'trg_fresh_owner', source: 'ws_refresh' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 1_500, true)).toEqual({
+      required: false,
+      actorKind: 'owner',
+      authority: 'trg_fresh_owner',
+    });
+
+    // Delayed replay of evicted trg_stale_owner must never overwrite trg_fresh_owner
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'late\r', ownerMachineAuthority: 'trg_stale_owner' }, 1_600);
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 1_700, true).authority).toBe('trg_fresh_owner');
+
+    // WS offline after stripping stale owner token -> bounded absent fallback (`null`)
+    const offlineFallback = await refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_fresh_owner',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    });
+    expect(offlineFallback).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+
+    // Re-bind owner, then start participant turn -> owner refresh MUST fail closed (never refreshes or falls back)
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' }, sharedMachineAuthority: 'trg_part_1' }, 2_000);
+    const partAttempt = await refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_part_1',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, authority: 'trg_should_never_mint' }),
+    });
+    expect(partAttempt).toEqual({ retry: false, reason: 'participant_turn_forbidden' });
+
+    // Mid-flight race: owner WS refresh in flight when participant joins -> discards minted owner token and fails closed
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_owner_race' }, 3_000);
+    let releaseRaceWs!: () => void;
+    const racePromise = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_owner_race',
+      sessionRunning: true,
+      requestWsRefresh: async () => {
+        await new Promise<void>((resolve) => { releaseRaceWs = resolve; });
+        return { ok: true, authority: 'trg_late_owner_override' };
+      },
+    });
+    while (!releaseRaceWs) await new Promise((r) => setTimeout(r, 5));
+    bindProcessSharedMachineCommand(SESSION, record, { sharedActor: { actorUserId: 'p-1', effectiveActorRole: 'participant' }, sharedMachineAuthority: 'trg_part_race' }, 3_100);
+    releaseRaceWs();
+    await expect(racePromise).resolves.toEqual({ retry: false, reason: 'participant_turn_forbidden' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 3_200, true).required).toBe(true);
   });
 });

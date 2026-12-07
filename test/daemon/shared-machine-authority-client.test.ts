@@ -7,6 +7,7 @@ import { encodeComputerUseHttpEnvelope } from '../../shared/computer-use.js';
 import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+  SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
 } from '../../shared/shared-machine-authority.js';
 import { HOOK_AUTHORITY_ERROR } from '../../shared/hook-authority.js';
 import { HookAuthorityUnavailableError } from '../../src/daemon/hook-port.js';
@@ -14,6 +15,7 @@ import {
   DaemonSharedMachineAuthorityError,
   SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
   createSessionSharedMachineAuthorityLoader,
+  createSessionSharedMachineAuthorityRefresher,
   postHookSend,
   resolveDaemonServerAuthHeaders,
 } from '../../src/daemon/shared-machine-authority.js';
@@ -300,6 +302,37 @@ describe('daemon shared machine authority clients', () => {
       expect(hits).toBe(1);
     } finally {
       await new Promise<void>((resolve, reject) => responseLifecycleServer.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it('refreshes stale owner authority via SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH in child MCP processes', async () => {
+    const refreshServer = http.createServer((req, res) => {
+      if (req.url !== SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { usedAuthority?: unknown };
+        expect(payload.usedAuthority).toBe('trg_old_hook');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, retry: true, authority: 'trg_new_hook' }));
+      });
+    });
+    await new Promise<void>((resolve) => refreshServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = refreshServer.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+      const refresher = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: 'deck_proj_brain',
+        resourceOwner: { sessionName: 'deck_proj_brain', sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        resolveHookAuthority: async () => ({ ok: true, port: addr.port, owner: null }),
+      });
+      await expect(refresher('trg_old_hook')).resolves.toEqual({ retry: true, authority: 'trg_new_hook' });
+    } finally {
+      await new Promise<void>((resolve, reject) => refreshServer.close((e) => (e ? reject(e) : resolve())));
     }
   });
 });

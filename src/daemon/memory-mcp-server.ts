@@ -18,6 +18,7 @@ import {
   createResourceOwnerHookWithEpochRefresh,
   createSessionCronAuthorityLoader,
   createSessionSharedMachineAuthorityLoader,
+  createSessionSharedMachineAuthorityRefresher,
   createSessionTurnAuthorityStateLoader,
   SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
   postHookSend,
@@ -715,6 +716,14 @@ export function mergeDefaultToolDeps(
     env: initialBridgeEnv,
     requireHookPort,
   });
+  const refreshSharedMachineAuthority = resourceOwner && caller.sessionName
+    ? createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: caller.sessionName,
+        resourceOwner,
+        env: initialBridgeEnv,
+        requireHookPort,
+      })
+    : undefined;
   const loadCronAuthority = createSessionCronAuthorityLoader({
     callerSessionName: caller.sessionName,
     resourceOwner,
@@ -725,15 +734,18 @@ export function mergeDefaultToolDeps(
     ...toolDeps,
     cronOptions: {
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       loadCronAuthority,
       ...toolDeps.cronOptions,
     },
     verificationClientOptions: {
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.verificationClientOptions,
     },
     aliasClientOptions: {
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.aliasClientOptions,
     },
     voiceHotwordsClientOptions: {
@@ -842,6 +854,7 @@ export function mergeDefaultToolDeps(
       ?? (caller.serverId ? createServerCapabilityService({
         serverId: caller.serverId,
         loadSharedMachineAuthority,
+        ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
         activateSkill: async (capability) => {
           const identity = await resolveCapabilityIdentity!(caller);
           return identity
@@ -969,6 +982,7 @@ export function mergeDefaultToolDeps(
             return sharedMachineAuthorityFromHookResponse(await postSharedMachineAuthorityHook!());
           }
         : async () => null,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       participantTurnRequired: toolDeps.participantTurnRequired
         ?? (postSharedMachineAuthorityHook ? participantTurnFromAuthorityHook(postSharedMachineAuthorityHook) : undefined),
       isOwnerTurnAuthority: postSharedMachineAuthorityHook

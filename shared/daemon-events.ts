@@ -32,6 +32,10 @@ export const DAEMON_MSG = {
   CONTROLLED_NODE_LOCAL_DAEMONS: 'controlled_node.local_daemons',
   /** FULL daemon → server: immediately delete this tree's active in-memory turn grant when the tree goes idle. */
   TURN_AUTHORITY_REVOKE: 'turn_authority.revoke',
+  /** FULL daemon → server: request a fresh owner turn grant when an owner trg_ token was invalidated. */
+  TURN_AUTHORITY_REFRESH: 'turn_authority.refresh',
+  /** Server → FULL daemon: reply to TURN_AUTHORITY_REFRESH with freshly minted owner trg_ or denial reason. */
+  TURN_AUTHORITY_REFRESH_ACK: 'turn_authority.refresh_ack',
   /** FULL daemon → server: report live host CLI-control lease status (`active` / `stale` / `unconfirmed` / `disabled`). */
   CLI_CONTROL_STATUS: 'cli_control.status',
 } as const;

@@ -25,7 +25,7 @@ import {
   type CloudDocAutoSummaryPodNotification,
   type RebalanceBridgeTarget,
 } from '../ws/daemon-pod-rebalance.js';
-import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
+import { resolveMachineOperationalUserWithReason } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import { listSharedSessionAudienceUserIds } from '../security/server-share-boundary.js';
@@ -244,7 +244,11 @@ import {
 } from '../../../shared/cloud-docs.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../../shared/shared-machine-authority.js';
 import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -2072,16 +2076,20 @@ async function resolveRegularUserAuthWithReason(c: RouteContext): Promise<Regula
     if (outcome.auth.nodeRole !== NODE_ROLE.FULL || !outcome.auth.serverId) {
       return { ok: false, response: c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403), reason: 'controlled_node_forbidden' };
     }
-    const operational = await resolveMachineOperationalUser(c.env.DB, {
+    const operationalResolution = await resolveMachineOperationalUserWithReason(c.env.DB, {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
       signingKey: c.env.JWT_SIGNING_KEY,
       authenticatedSourceServerId: outcome.auth.serverId,
       sourceOwnerUserId: outcome.auth.userId,
       now: Date.now(),
     });
-    if (!operational) {
+    if (!operationalResolution.ok) {
+      if (operationalResolution.invalidReason === 'turn_authority_invalidated') {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
       return { ok: false, response: c.json({ error: 'forbidden', reason: 'invalid_shared_machine_authority' }, 403), reason: 'invalid_shared_machine_authority' };
     }
+    const operational = operationalResolution.user;
     if (
       operational.authorityKind === 'absent'
       && !await isHostCliControlEnabled(c.env.DB, outcome.auth.serverId, outcome.auth.userId, operational.authorityKind)

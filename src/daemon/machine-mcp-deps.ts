@@ -17,8 +17,10 @@ import {
   OWNER_MACHINE_AUTHORITY_TYPE,
   PERMISSION_DENIED_REASON,
   SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+  SHARED_MACHINE_AUTHORITY_INVALID_REASON,
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../shared/shared-machine-authority.js';
+import type { RefreshSharedMachineAuthorityFn, RefreshSharedMachineAuthorityResult } from './shared-machine-authority.js';
 import { MACHINE_DENIAL_REASON, machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
 import { NODE_ROLE, type MachineExecHttpReason } from '../../shared/remote-exec.js';
 import type { ComputerUseHttpReason } from '../../shared/computer-use.js';
@@ -79,6 +81,7 @@ export interface DaemonMachineToolDepsOverrides {
   localComputerUseCall?: (input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal }) => Promise<ComputerUseToolResult> | ComputerUseToolResult;
   resourceOwner?: SessionResourceOwnerIdentity | null;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   participantTurnRequired?: () => Promise<boolean>;
   isOwnerTurnAuthority?: () => Promise<boolean>;
 }
@@ -216,27 +219,40 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     return machines;
   };
 
-  const resolveFreshRetryToken = async (usedToken: string | null): Promise<string | null> => {
+  const resolveRetryAuthority = async (usedToken: string | null): Promise<RefreshSharedMachineAuthorityResult> => {
+    if (overrides.refreshSharedMachineAuthority) {
+      return overrides.refreshSharedMachineAuthority(usedToken);
+    }
     const freshToken = await loadSharedMachineAuthority();
-    if (freshToken && freshToken !== usedToken) return freshToken;
-    return null;
+    if (freshToken && freshToken !== usedToken) return { retry: true, authority: freshToken };
+    return { retry: false };
   };
 
   const isConfirmed403ControlPlaneError = (err: unknown): err is MachineControlPlaneError => (
     err instanceof MachineControlPlaneError
     && err.kind === 'http_status'
     && err.details?.status === 403
-    && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
+    && (
+      classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
+      || (Boolean(overrides.refreshSharedMachineAuthority) && (
+        err.details?.serverReason === SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON
+        || err.details?.serverReason === SHARED_MACHINE_AUTHORITY_INVALID_REASON
+      ))
+    )
   );
 
   const isConfirmed403DispatchInvalidation = (res: {
     outcome: string;
+    reason?: string;
     httpStatus?: number;
     authorityInvalidated?: boolean;
   }): boolean => (
     res.outcome === 'not_dispatched'
     && res.httpStatus === 403
-    && res.authorityInvalidated === true
+    && (
+      res.authorityInvalidated === true
+      || (Boolean(overrides.refreshSharedMachineAuthority) && res.reason === 'scoped_auth')
+    )
   );
 
   const isConfirmed403PortForwardInvalidation = (res: {
@@ -244,11 +260,15 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     httpStatus?: number;
     authorityInvalidated?: boolean;
     authorityClassification?: AuthorityDenialClassification;
+    diagnosticCode?: string;
   }): boolean => (
     !res.ok
     && res.httpStatus === 403
-    && res.authorityInvalidated === true
-    && res.authorityClassification !== 'none'
+    && (
+      (res.authorityInvalidated === true && res.authorityClassification !== 'none')
+      || (Boolean(overrides.refreshSharedMachineAuthority)
+        && res.diagnosticCode === SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON)
+    )
   );
 
   const listWithActiveAuthority = async (
@@ -266,11 +286,11 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       };
     } catch (err) {
       if (isConfirmed403ControlPlaneError(err)) {
-        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
-        if (freshToken) {
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) {
           return {
-            machines: await listWithAuthority(creds, includeOffline, freshToken),
-            sharedMachineAuthority: freshToken,
+            machines: await listWithAuthority(creds, includeOffline, retry.authority),
+            sharedMachineAuthority: retry.authority,
           };
         }
       }
@@ -548,9 +568,9 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       });
       let remote = await runExec(sharedMachineAuthority);
       if (isConfirmed403DispatchInvalidation(remote)) {
-        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
-        if (freshToken) {
-          remote = await runExec(freshToken);
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) {
+          remote = await runExec(retry.authority);
         }
       }
       const { reason: httpReason, authorityInvalidated, httpStatus, ...result } = remote;
@@ -580,10 +600,10 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         return { ok: true, ...result };
       } catch (err) {
         if (isConfirmed403ControlPlaneError(err)) {
-          const freshToken = await resolveFreshRetryToken(resolved.sharedMachineAuthority);
-          if (freshToken) {
+          const retry = await resolveRetryAuthority(resolved.sharedMachineAuthority);
+          if (retry.retry) {
             try {
-              const retryResult = await runSend(freshToken);
+              const retryResult = await runSend(retry.authority);
               return { ok: true, ...retryResult };
             } catch (retryErr) {
               return fileFailure(retryErr);
@@ -613,10 +633,10 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         return { ok: true, ...result };
       } catch (err) {
         if (isConfirmed403ControlPlaneError(err)) {
-          const freshToken = await resolveFreshRetryToken(resolved.sharedMachineAuthority);
-          if (freshToken) {
+          const retry = await resolveRetryAuthority(resolved.sharedMachineAuthority);
+          if (retry.retry) {
             try {
-              const retryResult = await runFetch(freshToken);
+              const retryResult = await runFetch(retry.authority);
               return { ok: true, ...retryResult };
             } catch (retryErr) {
               return fileFailure(retryErr);
@@ -672,11 +692,11 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         all = await listWithAuthority(creds, true, activeAuthority);
       } catch (err) {
         if (isConfirmed403ControlPlaneError(err)) {
-          const freshToken = await resolveFreshRetryToken(activeAuthority);
-          if (freshToken) {
-            activeAuthority = freshToken;
+          const retry = await resolveRetryAuthority(activeAuthority);
+          if (retry.retry) {
+            activeAuthority = retry.authority;
             try {
-              all = await listWithAuthority(creds, true, freshToken);
+              all = await listWithAuthority(creds, true, retry.authority);
             } catch (retryErr) {
               if (retryErr instanceof MachineControlPlaneError) {
                 const reason = retryErr.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
@@ -722,9 +742,9 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       });
       let remote = await runComputerUse(activeAuthority);
       if (isConfirmed403DispatchInvalidation(remote)) {
-        const freshToken = await resolveFreshRetryToken(activeAuthority);
-        if (freshToken) {
-          remote = await runComputerUse(freshToken);
+        const retry = await resolveRetryAuthority(activeAuthority);
+        if (retry.retry) {
+          remote = await runComputerUse(retry.authority);
         }
       }
       const { reason: httpReason, authorityInvalidated, httpStatus, ...result } = remote;
@@ -750,8 +770,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       });
       let res = await runOpen(sharedMachineAuthority);
       if (isConfirmed403PortForwardInvalidation(res)) {
-        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
-        if (freshToken) res = await runOpen(freshToken);
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) res = await runOpen(retry.authority);
       }
       if (!res.ok) {
         return formatPortForwardFailure(res);
@@ -773,8 +793,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       });
       let res = await runList(sharedMachineAuthority);
       if (isConfirmed403PortForwardInvalidation(res)) {
-        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
-        if (freshToken) res = await runList(freshToken);
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) res = await runList(retry.authority);
       }
       if (!res.ok) {
         return formatPortForwardFailure(res);
@@ -798,8 +818,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       });
       let res = await runClose(sharedMachineAuthority);
       if (isConfirmed403PortForwardInvalidation(res)) {
-        const freshToken = await resolveFreshRetryToken(sharedMachineAuthority);
-        if (freshToken) res = await runClose(freshToken);
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) res = await runClose(retry.authority);
       }
       if (!res.ok) {
         return formatPortForwardFailure(res);

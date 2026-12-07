@@ -181,6 +181,37 @@ export function isTurnAuthorityGrantActive(token: string | undefined | null, now
   return grant.expiresAt === null || grant.expiresAt > now;
 }
 
+export function isTokenHashParticipantGrant(serverId: string, tokenHash: string, now = Date.now()): boolean {
+  const normalized = tokenHash.trim().toLowerCase();
+  if (!normalized) return false;
+  const grant = grantsByHash.get(normalized);
+  if (!grant || grant.serverId !== serverId) return false;
+  if (grant.expiresAt !== null && grant.expiresAt <= now) {
+    deleteGrantByHash(normalized);
+    return false;
+  }
+  return grant.kind === 'participant';
+}
+
+export function hasActiveParticipantGrantForTree(
+  serverId: string,
+  rootSessionName: string,
+  now = Date.now(),
+): boolean {
+  const treeSet = hashesByTree.get(treeKey(serverId, rootSessionName));
+  if (!treeSet || treeSet.size === 0) return false;
+  for (const tokenHash of [...treeSet]) {
+    const grant = grantsByHash.get(tokenHash);
+    if (!grant) continue;
+    if (grant.expiresAt !== null && grant.expiresAt <= now) {
+      deleteGrantByHash(tokenHash);
+      continue;
+    }
+    if (grant.kind === 'participant') return true;
+  }
+  return false;
+}
+
 export function clearTurnAuthorityGrantsForTests(): void {
   grantsByHash.clear();
   hashesByTree.clear();
@@ -399,6 +430,15 @@ async function readSessionBinding(
     : null;
 }
 
+export async function resolveTreeRootForSession(
+  db: Database,
+  sourceServerId: string,
+  sessionName: string,
+): Promise<{ rootSessionName: string; projectName: string | null } | null> {
+  const binding = await readSessionBinding(db, sourceServerId, sessionName);
+  return binding ? { rootSessionName: binding.rootSessionName, projectName: binding.projectName } : null;
+}
+
 function targetCoversBinding(target: ShareTarget, sessionName: string, binding: SessionBinding): boolean {
   if (target.kind === 'server') return true;
   if (target.kind === 'main') {
@@ -507,6 +547,12 @@ export type SharedMachineAuthorityDecision =
 export type SharedMachineAuthorityInvalidReason = 'turn_authority_invalidated' | 'permission_denied';
 
 const invalidReasonForDecision = new WeakMap<object, SharedMachineAuthorityInvalidReason>();
+
+export function getSharedMachineAuthorityInvalidReason(
+  decision: SharedMachineAuthorityDecision,
+): SharedMachineAuthorityInvalidReason | undefined {
+  return invalidReasonForDecision.get(decision);
+}
 
 function invalidAuthorityDecision(reason: SharedMachineAuthorityInvalidReason): SharedMachineAuthorityDecision {
   const decision: SharedMachineAuthorityDecision = { kind: 'invalid' };

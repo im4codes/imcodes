@@ -1056,4 +1056,74 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     });
     expect(pf401?.error).not.toContain('Server restart');
   });
+
+  it('recovers stale owner trg_ via refreshSharedMachineAuthority (including absent-header CLI-control fallback) with single retry', async () => {
+    const { MachineControlPlaneError } = await import('../../src/daemon/machine-exec-client.js');
+    const sentAuthorities: Array<string | undefined> = [];
+    let currentToken: string | null = 'trg_stale_1';
+    const refreshSharedMachineAuthority = vi.fn(async (used: string | null) => {
+      expect(used).toBe('trg_stale_1');
+      currentToken = null;
+      return { retry: true as const, authority: null };
+    });
+
+    const cuCalls = vi.fn(async (opts: Parameters<typeof realComputerUseCall>[0]) => {
+      sentAuthorities.push(opts.sharedMachineAuthority);
+      if (opts.sharedMachineAuthority === 'trg_stale_1') {
+        return {
+          outcome: 'not_dispatched' as const,
+          reason: 'scoped_auth' as const,
+          httpStatus: 403,
+          authorityInvalidated: true,
+        };
+      }
+      return { outcome: 'completed' as const, result: { ok: true, data: { apps: [] } } };
+    });
+
+    const listCalls = vi.fn(async (opts: { sharedMachineAuthority?: string }) => {
+      if (opts.sharedMachineAuthority === 'trg_stale_1') {
+        throw new MachineControlPlaneError('http_status', 'machines API returned http_403 (turn_authority_invalidated)', {
+          status: 403,
+          serverReason: 'turn_authority_invalidated',
+          authorityInvalidatedHeader: true,
+        });
+      }
+      return [m({ serverId: 'srv-1' })];
+    });
+
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => currentToken,
+      refreshSharedMachineAuthority,
+      listMachines: listCalls,
+      computerUseCall: cuCalls as never,
+    });
+
+    const cuResult = await deps.computerUseCall?.({ machine: CONTROLLED_NODE_ID_MIN, tool: 'list_apps' });
+    expect(cuResult).toMatchObject({ outcome: 'completed' });
+    expect(refreshSharedMachineAuthority).toHaveBeenCalledTimes(1);
+    expect(listCalls).toHaveBeenCalledTimes(2);
+    expect(cuCalls).toHaveBeenCalledWith(expect.objectContaining({ targetServerId: 'srv-1' }));
+    expect(sentAuthorities).toEqual([undefined]);
+
+    // Bounded to at most 1 retry when refresh refuses (participant fail-closed)
+    const deniedRefresh = vi.fn(async () => ({ retry: false as const, reason: 'participant_turn_forbidden' }));
+    const always403 = vi.fn(async () => ({
+      outcome: 'not_dispatched' as const,
+      reason: 'scoped_auth' as const,
+      httpStatus: 403,
+      authorityInvalidated: true,
+    }));
+    const deniedDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => 'trg_part_revoked',
+      refreshSharedMachineAuthority: deniedRefresh,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: always403,
+    });
+    const deniedRes = await deniedDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' });
+    expect(deniedRes.outcome).toBe('not_dispatched');
+    expect(deniedRefresh).toHaveBeenCalledTimes(1);
+    expect(always403).toHaveBeenCalledTimes(1);
+  });
 });

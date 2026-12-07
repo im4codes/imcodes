@@ -94,6 +94,12 @@ export type TreeSessionActivityProbe = (sessionName: string) => boolean;
 const treeActivityProbes = new Set<TreeSessionActivityProbe>();
 const idleGuardTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+export type RefreshOwnerTurnAuthorityResult =
+  | { retry: true; authority: string | null; source: 'cached' | 'ws_refresh' | 'absent_fallback' }
+  | { retry: false; reason: string };
+
+const inflightOwnerAuthorityRefreshes = new Map<string, Promise<RefreshOwnerTurnAuthorityResult>>();
+
 export function allocateTurnAuthorityIssueSeq(): number {
   return ++globalTurnAuthorityIssueSeq;
 }
@@ -1010,7 +1016,12 @@ export function bindProcessSharedMachineActivity(
   if (!identity) window.identity = null;
   if (activity.kind === SHARED_MACHINE_ACTIVITY_KIND.OWNER) {
     window.owner = true;
-    window.ownerAuthority = activity.authority ?? null;
+    const rootTree = treeAuthorities.get(resolveDaemonRootSessionName(sessionName));
+    if (incomingAuthorityHash && rootTree?.supersededTokenHashes.has(incomingAuthorityHash)) {
+      window.ownerAuthority = rootTree.kind === 'owner' ? rootTree.authority : null;
+    } else {
+      window.ownerAuthority = activity.authority ?? null;
+    }
   } else {
     window.participants.add(activity.actorUserId);
     window.ownerAuthority = null;
@@ -1260,6 +1271,7 @@ export function clearAllDaemonTurnAuthoritiesOnDisconnect(hooks?: {
   scrubQueueStore?: () => void;
 }): void {
   globalTurnAuthorityDisconnectGeneration += 1;
+  inflightOwnerAuthorityRefreshes.clear();
   for (const timer of idleGuardTimers.values()) clearTimeout(timer);
   idleGuardTimers.clear();
 
@@ -1757,9 +1769,168 @@ export function readProcessSharedMachineParticipants(sessionName: string): strin
   return [...(windows.get(sessionName)?.participants ?? [])];
 }
 
+export interface RefreshOwnerTurnAuthorityInput {
+  sessionName: string;
+  identity: RuntimeIdentity;
+  usedAuthority: string | null;
+  sessionRunning?: boolean;
+  runtime?: CanonicalRuntimeAuthorityAdapter | null;
+  requestWsRefresh?: (params: {
+    sessionName: string;
+    rootSessionName: string;
+    staleTokenHash?: string;
+  }) => Promise<{ ok: boolean; authority?: string; reason?: string }>;
+}
+
+function evictStaleOwnerAuthority(
+  rootSessionName: string,
+  usedAuthority: string | null,
+): void {
+  if (!usedAuthority) return;
+  const usedHash = sha256Hex(usedAuthority);
+  const entry = treeAuthorities.get(rootSessionName);
+  if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName) && entry.tokenHash === usedHash) {
+    recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
+    entry.authority = null;
+    entry.tokenHash = null;
+    entry.generation = ++globalTreeGeneration;
+    entry.updatedAt = Date.now();
+  }
+  for (const [windowSession, window] of windows.entries()) {
+    if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+    if (window.participants.size === 0 && window.ownerAuthority === usedAuthority) {
+      window.ownerAuthority = null;
+    }
+  }
+}
+
+/**
+ * Invalidate a server-rejected stale owner `trg_` token and request a fresh owner
+ * token over the authenticated daemon WS (coalesced across concurrent callers).
+ * Human participant turns and mixed human/participant trees ALWAYS fail closed.
+ */
+export async function refreshOwnerTurnAuthorityForSession(
+  input: RefreshOwnerTurnAuthorityInput,
+): Promise<RefreshOwnerTurnAuthorityResult> {
+  const initial = resolveSessionEffectiveSharedMachineAuthority({
+    sessionName: input.sessionName,
+    identity: input.identity,
+    sessionRunning: input.sessionRunning,
+    runtime: input.runtime,
+  });
+  if (initial.required || initial.isParticipantScoped) {
+    return { retry: false, reason: 'participant_turn_forbidden' };
+  }
+  const normalizedUsed = typeof input.usedAuthority === 'string' && input.usedAuthority.trim()
+    ? input.usedAuthority.trim()
+    : null;
+  if (normalizedUsed && initial.authority && initial.authority !== normalizedUsed) {
+    return { retry: true, authority: initial.authority, source: 'cached' };
+  }
+  if (!normalizedUsed && initial.authority) {
+    return { retry: true, authority: initial.authority, source: 'cached' };
+  }
+
+  const rootSessionName = resolveDaemonRootSessionName(input.sessionName);
+  const coalesceKey = `${rootSessionName}\0${normalizedUsed ?? ''}`;
+  const existingInflight = inflightOwnerAuthorityRefreshes.get(coalesceKey);
+  if (existingInflight) return existingInflight;
+
+  const fence = captureTurnAuthorityFence();
+  const promise = (async (): Promise<RefreshOwnerTurnAuthorityResult> => {
+    evictStaleOwnerAuthority(rootSessionName, normalizedUsed);
+    const staleTokenHash = normalizedUsed ? sha256Hex(normalizedUsed) : undefined;
+
+    let wsResult: { ok: boolean; authority?: string; reason?: string };
+    if (input.requestWsRefresh) {
+      wsResult = await input.requestWsRefresh({
+        sessionName: input.sessionName,
+        rootSessionName,
+        ...(staleTokenHash ? { staleTokenHash } : {}),
+      });
+    } else {
+      const link = getActiveServerLink();
+      wsResult = link?.requestOwnerTurnAuthorityRefresh
+        ? await link.requestOwnerTurnAuthorityRefresh({
+            sessionName: input.sessionName,
+            rootSessionName,
+            ...(staleTokenHash ? { staleTokenHash } : {}),
+          })
+        : { ok: false, reason: 'ws_unavailable' };
+    }
+
+    if (!fence.isCurrent()) {
+      return normalizedUsed
+        ? { retry: true, authority: null, source: 'absent_fallback' }
+        : { retry: false, reason: 'ws_disconnected' };
+    }
+
+    const postCheck = resolveSessionEffectiveSharedMachineAuthority({
+      sessionName: input.sessionName,
+      identity: input.identity,
+      sessionRunning: input.sessionRunning,
+      runtime: input.runtime,
+    });
+    if (postCheck.required || postCheck.isParticipantScoped) {
+      return { retry: false, reason: 'participant_turn_forbidden' };
+    }
+    if (normalizedUsed && postCheck.authority && postCheck.authority !== normalizedUsed) {
+      return { retry: true, authority: postCheck.authority, source: 'cached' };
+    }
+    if (!normalizedUsed && postCheck.authority) {
+      return { retry: true, authority: postCheck.authority, source: 'cached' };
+    }
+
+    if (wsResult.ok && typeof wsResult.authority === 'string' && wsResult.authority.trim()) {
+      const freshAuthority = wsResult.authority.trim();
+      bindTreeTurnAuthority(
+        input.sessionName,
+        { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: freshAuthority },
+        { markActive: false },
+      );
+      for (const [windowSession, window] of windows.entries()) {
+        if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+        if (window.participants.size === 0) {
+          window.ownerAuthority = freshAuthority;
+        }
+      }
+      const afterBind = resolveSessionEffectiveSharedMachineAuthority({
+        sessionName: input.sessionName,
+        identity: input.identity,
+        sessionRunning: input.sessionRunning,
+        runtime: input.runtime,
+      });
+      if (afterBind.required || afterBind.isParticipantScoped) {
+        return { retry: false, reason: 'participant_turn_forbidden' };
+      }
+      return { retry: true, authority: afterBind.authority ?? freshAuthority, source: 'ws_refresh' };
+    }
+
+    if (wsResult.reason === 'participant_turn_forbidden' || wsResult.reason === 'permission_denied') {
+      return { retry: false, reason: wsResult.reason };
+    }
+
+    // WS is temporarily offline or refresh timed out: if we stripped a dead stale owner `trg_`,
+    // allow a single bounded retry without the dead header (succeeds on unshared hosts and on
+    // CLI-control-authorized shared hosts, and still fails closed in 1 attempt otherwise).
+    if (normalizedUsed !== null) {
+      return { retry: true, authority: null, source: 'absent_fallback' };
+    }
+    return { retry: false, reason: wsResult.reason ?? 'ws_unavailable' };
+  })().finally(() => {
+    if (inflightOwnerAuthorityRefreshes.get(coalesceKey) === promise) {
+      inflightOwnerAuthorityRefreshes.delete(coalesceKey);
+    }
+  });
+
+  inflightOwnerAuthorityRefreshes.set(coalesceKey, promise);
+  return promise;
+}
+
 export function clearProcessSharedMachineAuthoritiesForTests(): void {
   for (const timer of idleGuardTimers.values()) clearTimeout(timer);
   idleGuardTimers.clear();
+  inflightOwnerAuthorityRefreshes.clear();
   windows.clear();
   treeAuthorities.clear();
   pendingIdleRevokeHashes.clear();

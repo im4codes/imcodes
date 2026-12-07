@@ -37,4 +37,34 @@ describe('verification machine online client', () => {
       .resolves.toEqual({ status: 'ok', deleted: true });
     expect(String(removeFetch.mock.calls[0]![0])).toContain(`/${profile.id}?expectedRevision=2`);
   });
+
+  it('refreshes stale owner authority once and retries verification machine requests on 403 invalidation', async () => {
+    const seen: Array<string | undefined> = [];
+    const refreshSharedMachineAuthority = vi.fn(async (used: string | null) => {
+      expect(used).toBe('trg_stale_vm');
+      return { retry: true as const, authority: 'trg_fresh_vm' };
+    });
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      const tok = hdrs['x-imcodes-shared-machine-authority'];
+      seen.push(tok);
+      if (tok === 'trg_stale_vm') {
+        return new Response(JSON.stringify({ error: 'forbidden', reason: 'shared_machine_authority_invalid' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json', 'x-imcodes-authority-denial': 'turn_authority_invalidated' },
+        });
+      }
+      return response({ profiles: [profile] });
+    }) as unknown as typeof fetch;
+
+    const listed = await listVerificationMachineProfiles('repo-1', {
+      endpoint,
+      fetchImpl,
+      loadSharedMachineAuthority: async () => 'trg_stale_vm',
+      refreshSharedMachineAuthority,
+    });
+    expect(listed).toMatchObject({ status: 'ok', profiles: [{ id: profile.id }] });
+    expect(refreshSharedMachineAuthority).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual(['trg_stale_vm', 'trg_fresh_vm']);
+  });
 });

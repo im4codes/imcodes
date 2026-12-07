@@ -61,9 +61,12 @@ import { MemoryRateLimiter } from './rate-limiter.js';
 import { SHARE_MESSAGE_LANE, SHARE_MESSAGE_LANE_MAX_PENDING, shareBrowserMessageLane, type ShareMessageLane } from './share-lanes.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import {
+  hasActiveParticipantGrantForTree,
+  isTokenHashParticipantGrant,
   isTurnAuthorityGrantActive,
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
+  resolveTreeRootForSession,
   revokeAllTurnAuthorityGrantsForServer,
   revokeTurnAuthorityGrantByHash,
   revokeTurnAuthorityGrantByToken,
@@ -73,7 +76,10 @@ import {
   SHARED_MACHINE_AUTHORITY_FIELD,
   SHARE_PROCESS_INPUT_COMMANDS,
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  isTurnAuthorityRefreshRequestMessage,
   isTurnAuthorityRevokeMessage,
+  type TurnAuthorityRefreshRequestMessage,
+  type TurnAuthorityRefreshResponseMessage,
 } from '../../../shared/shared-machine-authority.js';
 import { resolveServerRole, resolveServerWebSocketAccess } from '../security/authorization.js';
 import {
@@ -7454,6 +7460,19 @@ export class WsBridge {
         return;
       }
 
+      if (msg.type === DAEMON_MSG.TURN_AUTHORITY_REFRESH) {
+        if (
+          this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+          && isTurnAuthorityRefreshRequestMessage(msg)
+        ) {
+          void this.handleTurnAuthorityRefreshRequest(ws, connectionGeneration, msg);
+        }
+        return;
+      }
+
       if (msg.type === DAEMON_MSG.CLI_CONTROL_STATUS) {
         if (
           this.daemonWs === ws
@@ -9106,6 +9125,91 @@ export class WsBridge {
       return null;
     }
     return token;
+  }
+
+  private async handleTurnAuthorityRefreshRequest(
+    ws: WebSocket,
+    connectionGeneration: number,
+    msg: TurnAuthorityRefreshRequestMessage,
+  ): Promise<void> {
+    const isSameSocket = (): boolean => (
+      this.daemonWs === ws
+      && this.daemonGeneration === connectionGeneration
+      && this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && ws.readyState === 1 /* WebSocket.OPEN */
+    );
+    const sendReply = (payload: Omit<TurnAuthorityRefreshResponseMessage, 'type' | 'requestId'>): void => {
+      if (!isSameSocket()) return;
+      try {
+        ws.send(JSON.stringify({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: msg.requestId,
+          ...payload,
+        } satisfies TurnAuthorityRefreshResponseMessage));
+      } catch {
+        // Ignore send errors on closing sockets; daemon request times out cleanly.
+      }
+    };
+    if (
+      !this.db
+      || !this.directFileTransferTicketSigningKey
+      || !this.daemonOwnerUserId
+      || !this.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)
+    ) {
+      sendReply({ ok: false, reason: 'unavailable' });
+      return;
+    }
+    if (msg.staleTokenHash && isTokenHashParticipantGrant(this.serverId, msg.staleTokenHash)) {
+      sendReply({ ok: false, reason: 'participant_turn_forbidden' });
+      return;
+    }
+    let rootSessionName = msg.rootSessionName?.trim() || msg.sessionName;
+    let projectName = this.activeMainSessions.get(rootSessionName)?.project;
+    try {
+      const binding = await resolveTreeRootForSession(this.db, this.serverId, msg.sessionName);
+      if (binding) {
+        rootSessionName = binding.rootSessionName;
+        if (!projectName && binding.projectName) projectName = binding.projectName;
+      }
+    } catch {
+      // Fallback to provided session/root names; DB owner verification below still gates minting.
+    }
+    if (hasActiveParticipantGrantForTree(this.serverId, rootSessionName)) {
+      sendReply({ ok: false, reason: 'participant_turn_forbidden' });
+      return;
+    }
+    let token: string | null = null;
+    try {
+      token = await issueOwnerMachineAuthorityForSession(this.db, {
+        actorUserId: this.daemonOwnerUserId,
+        sourceServerId: this.serverId,
+        sessionName: msg.sessionName,
+        ...(projectName ? { projectName } : {}),
+        actionId: `ws-refresh:${msg.requestId}`,
+        signingKey: this.directFileTransferTicketSigningKey,
+        shouldCommit: () => (
+          isSameSocket()
+          && !hasActiveParticipantGrantForTree(this.serverId, rootSessionName)
+        ),
+      });
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId, sessionName: msg.sessionName }, 'Failed to refresh owner turn authority');
+      sendReply({ ok: false, reason: 'unavailable' });
+      return;
+    }
+    if (!token) {
+      const reason = hasActiveParticipantGrantForTree(this.serverId, rootSessionName)
+        ? 'participant_turn_forbidden'
+        : 'permission_denied';
+      sendReply({ ok: false, reason });
+      return;
+    }
+    if (!isSameSocket()) {
+      revokeTurnAuthorityGrantByToken(this.serverId, token);
+      return;
+    }
+    sendReply({ ok: true, authority: token });
   }
 
   private async mintOwnerTurnAuthority(

@@ -1,5 +1,11 @@
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  isSharedMachineAuthorityInvalidationResponse,
+  resolveDaemonServerAuthHeaders,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 import {
   VERIFICATION_MACHINE_API_PATH,
   VERIFICATION_MACHINE_KIND_LIST,
@@ -23,6 +29,7 @@ export interface VerificationMachineClientOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
 }
 type Options = VerificationMachineClientOptions;
 
@@ -70,26 +77,35 @@ async function request(options: Options, path: string, init: RequestInit) {
   try {
     const sep = path.includes('?') ? '&' : '?';
     const stickyPath = `${VERIFICATION_MACHINE_API_PATH}${path}${sep}serverId=${encodeURIComponent(endpoint.serverId)}`;
-    const response = await (options.fetchImpl ?? fetch)(
-      daemonApiUrl(endpoint.workerUrl, (init.method ?? 'GET') as DaemonHttpMethod, stickyPath),
-      {
-        ...init,
-        headers: await resolveDaemonServerAuthHeaders(endpoint, {
-          loadSharedMachineAuthority: options.loadSharedMachineAuthority,
-          extraHeaders: init.body ? { 'Content-Type': 'application/json' } : undefined,
-        }),
-        signal: controller.signal,
-      },
-    );
-    const body = await response.json().catch(() => ({})) as Record<string, unknown>;
-    if (!response.ok) {
-      const reason = response.status === 409 ? MCP_ERROR_REASONS.REVISION_CONFLICT
-        : response.status === 400 ? MCP_ERROR_REASONS.VALIDATION_FAILED
-          : response.status === 401 || response.status === 403 ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
-            : MCP_ERROR_REASONS.INTERNAL_ERROR;
-      return failure(reason, typeof body.error === 'string' ? body.error : `verification machine request failed (${response.status})`);
-    }
-    return { status: 'ok' as const, body };
+    return await withSharedMachineAuthorityRetry<{ status: 'ok'; body: Record<string, unknown> } | Failure>(options, async (authority) => {
+      const response = await (options.fetchImpl ?? fetch)(
+        daemonApiUrl(endpoint.workerUrl, (init.method ?? 'GET') as DaemonHttpMethod, stickyPath),
+        {
+          ...init,
+          headers: await resolveDaemonServerAuthHeaders(
+            authority !== null || options.loadSharedMachineAuthority
+              ? { ...endpoint, sharedMachineAuthority: authority }
+              : endpoint,
+            {
+              extraHeaders: init.body ? { 'Content-Type': 'application/json' } : undefined,
+            },
+          ),
+          signal: controller.signal,
+        },
+      );
+      const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+      if (!response.ok) {
+        const reason = response.status === 409 ? MCP_ERROR_REASONS.REVISION_CONFLICT
+          : response.status === 400 ? MCP_ERROR_REASONS.VALIDATION_FAILED
+            : response.status === 401 || response.status === 403 ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+              : MCP_ERROR_REASONS.INTERNAL_ERROR;
+        return {
+          result: failure(reason, typeof body.error === 'string' ? body.error : `verification machine request failed (${response.status})`),
+          authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(response, body),
+        };
+      }
+      return { result: { status: 'ok' as const, body }, authorityInvalidated: false };
+    });
   } catch (err) {
     if (err instanceof DaemonSharedMachineAuthorityError) {
       return failure(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, err.message);

@@ -6,6 +6,8 @@
  * `closed_at` and every browser drops the row instead of showing a session that no longer exists.
  */
 
+import type { TurnAuthorityRefreshResponseMessage } from '../../shared/shared-machine-authority.js';
+
 export interface ActiveServerLink {
   send(msg: object): void;
   /** Present on the real ServerLink: false when the message was dropped (socket not open). */
@@ -15,6 +17,13 @@ export interface ActiveServerLink {
   getConnectionGeneration?(): number;
   /** Close the current authenticated WS connection and schedule reconnect (triggers server-side WS sweep). */
   forceReconnect?(reason?: string): void;
+  /** Request a fresh owner trg_ over the authenticated WS connection. */
+  requestOwnerTurnAuthorityRefresh?(input: {
+    sessionName: string;
+    rootSessionName?: string;
+    staleTokenHash?: string;
+    timeoutMs?: number;
+  }): Promise<TurnAuthorityRefreshResponseMessage>;
 }
 
 export interface SubSessionClosedNotice {

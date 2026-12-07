@@ -7,12 +7,16 @@ import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 import { daemonServerAuthHeaders, type DaemonServerAuthCredentials } from '../../shared/daemon-server-auth.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
   type SharedMachineAuthorityActorKind,
   SHARED_MACHINE_AUTHORITY_CRON_PURPOSE,
   SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+  SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+  isSharedMachineAuthorityInvalidationReason,
 } from '../../shared/shared-machine-authority.js';
 import type { SessionRecord } from '../store/session-store.js';
 import { getSession, loadStore } from '../store/session-store.js';
@@ -474,4 +478,133 @@ export function createSessionTurnAuthorityStateLoader(
     };
   }
   return async () => turnAuthorityStateFromHookResponse(await postHook());
+}
+
+export type RefreshSharedMachineAuthorityResult =
+  | { retry: true; authority: string | null }
+  | { retry: false; reason?: string };
+
+export type RefreshSharedMachineAuthorityFn = (
+  usedAuthority: string | null,
+) => Promise<RefreshSharedMachineAuthorityResult>;
+
+export function sharedMachineAuthorityRefreshFromHookResponse(
+  answer: Record<string, unknown>,
+): RefreshSharedMachineAuthorityResult {
+  if (answer.ok !== true || typeof answer.retry !== 'boolean') {
+    throw new Error('shared_machine_authority_invalid_response');
+  }
+  if (!answer.retry) {
+    return {
+      retry: false,
+      ...(typeof answer.reason === 'string' && answer.reason ? { reason: answer.reason } : {}),
+    };
+  }
+  if (answer.authority === undefined || answer.authority === null) {
+    return { retry: true, authority: null };
+  }
+  if (typeof answer.authority === 'string' && answer.authority.trim()) {
+    return { retry: true, authority: answer.authority.trim() };
+  }
+  throw new Error('shared_machine_authority_invalid_response');
+}
+
+export function createSessionSharedMachineAuthorityRefresher(
+  options: SessionAuthorityLoaderOptions = {},
+): RefreshSharedMachineAuthorityFn {
+  const env = options.env ?? process.env;
+  const callerName = options.callerSessionName?.trim()
+    || env[IMCODES_DAEMON_SESSION_NAME_ENV]?.trim()
+    || env[IMCODES_SESSION_ENV]?.trim()
+    || '';
+  const effectiveOwner = options.resourceOwner ?? sessionResourceOwnerFromEnv(env);
+  if (!callerName) {
+    if (!effectiveOwner) {
+      return async () => ({ retry: false, reason: 'outside_session' });
+    }
+    return async () => ({ retry: false, reason: 'shared_machine_authority_incomplete_session_context' });
+  }
+  if (!effectiveOwner || effectiveOwner.sessionName !== callerName) {
+    return async () => ({ retry: false, reason: 'shared_machine_authority_incomplete_session_context' });
+  }
+  const resolveAuthority = options.resolveHookAuthority ?? resolveHookAuthority;
+  const requireHookPort = options.requireHookPort ?? (async (operation: string): Promise<number> => {
+    const resolution = await resolveAuthority({ home: imcodesStateDir(env) });
+    if (resolution.ok) return resolution.port;
+    throw new HookAuthorityUnavailableError(resolution.reason, operation, resolution.detail);
+  });
+  const postRefreshHook = createResourceOwnerHookWithEpochRefresh({
+    resourceOwner: effectiveOwner,
+    callerSessionName: callerName,
+    hookPath: SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
+    timeoutMs: SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
+    staleRuntimeError: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
+    rejectStopped: true,
+    env,
+    requireHookPort,
+  });
+  return async (usedAuthority: string | null) => {
+    try {
+      const answer = await postRefreshHook({ usedAuthority });
+      return sharedMachineAuthorityRefreshFromHookResponse(answer);
+    } catch {
+      return { retry: false, reason: 'refresh_hook_failed' };
+    }
+  };
+}
+
+export function isSharedMachineAuthorityInvalidationResponse(
+  res: { status: number; headers?: { get?: (name: string) => string | null } },
+  body?: unknown,
+): boolean {
+  if (res.status !== 403) return false;
+  if (res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON) {
+    return true;
+  }
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const record = body as Record<string, unknown>;
+    if (isSharedMachineAuthorityInvalidationReason(record.reason)) return true;
+    if (isSharedMachineAuthorityInvalidationReason(record.error)) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve authority, execute one attempt, and if it failed with a server-confirmed
+ * authority invalidation (HTTP 403), run at most ONE owner-only refresh/eviction
+ * + retry cycle. Participant turns and permanent policy denials never retry.
+ */
+export async function withSharedMachineAuthorityRetry<T>(
+  options: {
+    loadSharedMachineAuthority?: () => Promise<string | null>;
+    refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+    initialAuthority?: string | null;
+  },
+  attempt: (authority: string | null) => Promise<{ result: T; authorityInvalidated: boolean }>,
+): Promise<T> {
+  const initialAuthority = options.initialAuthority !== undefined
+    ? options.initialAuthority
+    : await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+  const first = await attempt(initialAuthority);
+  if (!first.authorityInvalidated) return first.result;
+
+  let retryPlan: RefreshSharedMachineAuthorityResult;
+  if (options.refreshSharedMachineAuthority) {
+    retryPlan = await options.refreshSharedMachineAuthority(initialAuthority);
+  } else if (options.loadSharedMachineAuthority) {
+    try {
+      const reloaded = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+      retryPlan = reloaded && reloaded !== initialAuthority
+        ? { retry: true, authority: reloaded }
+        : { retry: false };
+    } catch {
+      retryPlan = { retry: false };
+    }
+  } else {
+    retryPlan = { retry: false };
+  }
+
+  if (!retryPlan.retry) return first.result;
+  const second = await attempt(retryPlan.authority);
+  return second.result;
 }

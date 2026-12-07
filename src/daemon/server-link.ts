@@ -3,6 +3,7 @@ import { R2_RELAY_CAPABILITY } from '../../shared/r2-relay.js';
 import { SESSION_INCOGNITO_CAPABILITY, SESSION_INCOGNITO_SERVER_READY } from '../../shared/session-incognito-types.js';
 import os from 'node:os';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { TimelineEvent } from './timeline-event.js';
 import logger from '../util/logger.js';
@@ -45,7 +46,12 @@ import {
 } from '../../shared/p2p-workflow-constants.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { SESSION_GROUP_CLONE_CAPABILITY_V1 } from '../../shared/session-group-clone.js';
-import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
+import {
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  isTurnAuthorityRefreshResponseMessage,
+  type TurnAuthorityRefreshRequestMessage,
+  type TurnAuthorityRefreshResponseMessage,
+} from '../../shared/shared-machine-authority.js';
 import {
   ASK_ANSWER_ACK_CAPABILITY_V1,
   ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
@@ -635,6 +641,24 @@ export class ServerLink {
   private connectionGeneration = 0;
   private lastOpenGeneration = 0;
   private coreLaneConnectionSnapshot: { generation: number; token: CoreLaneConnectionToken } | null = null;
+  private readonly pendingTurnAuthorityRefreshes = new Map<string, {
+    generation: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (res: TurnAuthorityRefreshResponseMessage) => void;
+  }>();
+
+  private clearPendingTurnAuthorityRefreshes(reason: string): void {
+    for (const [requestId, pending] of this.pendingTurnAuthorityRefreshes.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingTurnAuthorityRefreshes.delete(requestId);
+      pending.resolve({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId,
+        ok: false,
+        reason,
+      });
+    }
+  }
 
   getConnectionGeneration(): number {
     return this.connectionGeneration;
@@ -911,6 +935,7 @@ export class ServerLink {
       clearConnectTimeout();
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
       clearServerLinkSecurity('socket_error');
+      this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
       cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       logger.warn({ error: errorMessage }, 'ServerLink: error');
@@ -989,6 +1014,19 @@ export class ServerLink {
             void refreshDaemonCliControlState().catch(() => {});
           }
         }
+        if (isTurnAuthorityRefreshResponseMessage(msg)) {
+          const pending = this.pendingTurnAuthorityRefreshes.get(msg.requestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingTurnAuthorityRefreshes.delete(msg.requestId);
+            pending.resolve(msg);
+          }
+          const inboundId = (event as MessageEvent & { inboundId?: unknown }).inboundId;
+          if (useCoreLaneWorker && typeof inboundId === 'string') {
+            (ws as unknown as CoreLaneSocket).commitInbound(inboundId);
+          }
+          return;
+        }
         for (const h of this.handlers) h(msg);
         const inboundId = (event as MessageEvent & { inboundId?: unknown }).inboundId;
         if (useCoreLaneWorker && typeof inboundId === 'string') {
@@ -1012,6 +1050,7 @@ export class ServerLink {
       clearConnectTimeout();
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
       clearServerLinkSecurity('socket_close');
+      this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
       cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.recordRuntimeLinkStatus({
@@ -1790,8 +1829,61 @@ export class ServerLink {
     this.binaryHandlers.push(handler);
   }
 
+  /** Request a fresh owner turn grant over the authenticated daemon WS when a stale owner trg_ token was invalidated. */
+  requestOwnerTurnAuthorityRefresh(input: {
+    sessionName: string;
+    rootSessionName?: string;
+    staleTokenHash?: string;
+    timeoutMs?: number;
+  }): Promise<TurnAuthorityRefreshResponseMessage> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: '',
+        ok: false,
+        reason: 'ws_unavailable',
+      });
+    }
+    const requestId = randomUUID();
+    const generation = this.connectionGeneration;
+    const timeoutMs = Math.min(Math.max(input.timeoutMs ?? 2_500, 200), 10_000);
+    return new Promise<TurnAuthorityRefreshResponseMessage>((resolve) => {
+      const timer = setTimeout(() => {
+        const current = this.pendingTurnAuthorityRefreshes.get(requestId);
+        if (!current) return;
+        this.pendingTurnAuthorityRefreshes.delete(requestId);
+        resolve({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId,
+          ok: false,
+          reason: 'ws_timeout',
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingTurnAuthorityRefreshes.set(requestId, { generation, timer, resolve });
+      const sent = this.sendIfSameConnection(generation, {
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId,
+        sessionName: input.sessionName,
+        ...(input.rootSessionName ? { rootSessionName: input.rootSessionName } : {}),
+        ...(input.staleTokenHash ? { staleTokenHash: input.staleTokenHash } : {}),
+      } satisfies TurnAuthorityRefreshRequestMessage);
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingTurnAuthorityRefreshes.delete(requestId);
+        resolve({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId,
+          ok: false,
+          reason: 'ws_unavailable',
+        });
+      }
+    });
+  }
+
   disconnect(): void {
     clearServerLinkSecurity('explicit_disconnect');
+    this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
     cleanupTcpTunnelsForLink(this);
     void cleanupStagedTempFilesForLink(this).catch(() => {});
     this.stopping = true;

@@ -11,7 +11,12 @@ import { validateMcpCronAction } from './cron-action-validator.js';
 import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 import { normalizeClientTimezone } from '../../shared/client-timezone.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import {
+  isSharedMachineAuthorityInvalidationResponse,
+  resolveDaemonServerAuthHeaders,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 import {
   CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
   CRON_RESTRICTED_ACTOR_HEADER,
@@ -53,6 +58,7 @@ export interface CronMcpClientOptions {
   /** Optional retry policy override for transient network failures (test seam). */
   preConnectRetry?: PreConnectRetryOptions;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   loadCronAuthority?: () => Promise<CronAuthorityResolution>;
 }
 
@@ -271,60 +277,83 @@ async function requestCron(
       ? options.deviceTimezone
       : Intl.DateTimeFormat().resolvedOptions().timeZone,
   );
-  let headers: Record<string, string>;
-  let useRestrictedRoute: boolean;
+  let initialAuthority: string | null = null;
+  let useRestrictedRoute = false;
   try {
     const cronAuthority = await options.loadCronAuthority?.();
-    // The credential belongs to the bound server, while the route names the job's server.
-    headers = await resolveDaemonServerAuthHeaders(
-      cronAuthority ? { ...endpoint, sharedMachineAuthority: cronAuthority.authority ?? null } : endpoint,
-      {
+    if (cronAuthority) {
+      initialAuthority = cronAuthority.authority ?? null;
+      useRestrictedRoute = cronAuthority.restrictedExternalCli === true && !initialAuthority;
+    } else {
+      const headers = await resolveDaemonServerAuthHeaders(endpoint, {
         loadSharedMachineAuthority: options.loadSharedMachineAuthority,
-        extraHeaders: {
-          'Content-Type': 'application/json',
-          ...(deviceTimezone ? { [DEVICE_TIMEZONE_HEADER]: deviceTimezone } : {}),
-          ...init.headers,
-        },
-      },
-    );
-    useRestrictedRoute = cronAuthority?.restrictedExternalCli === true && !headers[SHARED_MACHINE_AUTHORITY_HEADER];
-    if (useRestrictedRoute) headers[CRON_RESTRICTED_ACTOR_HEADER] = CRON_RESTRICTED_ACTOR_EXTERNAL_CLI;
+      });
+      initialAuthority = headers[SHARED_MACHINE_AUTHORITY_HEADER] ?? null;
+    }
   } catch {
     return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
   }
   const url = cronUrl(endpoint, runtimeServerId, pathSuffix, method, useRestrictedRoute);
+  const runCronFetch = async (authority: string | null) => {
+    const headers = await resolveDaemonServerAuthHeaders(
+      { ...endpoint, sharedMachineAuthority: authority },
+      {
+        extraHeaders: {
+          'Content-Type': 'application/json',
+          ...(deviceTimezone ? { [DEVICE_TIMEZONE_HEADER]: deviceTimezone } : {}),
+          ...(useRestrictedRoute ? { [CRON_RESTRICTED_ACTOR_HEADER]: CRON_RESTRICTED_ACTOR_EXTERNAL_CLI } : {}),
+          ...init.headers,
+        },
+      },
+    );
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    timer.unref?.();
+    try {
+      const res = await fetchImpl(url, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+      const body = await parseJsonResponse(res);
+      return { res, body };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   try {
     return await withPreConnectRetry(async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-      timer.unref?.();
-      try {
-        const res = await fetchImpl(url, {
-          ...init,
-          headers,
-          signal: controller.signal,
-        });
-        const body = await parseJsonResponse(res);
-        if (res.status === 401) {
-          // The server did not authenticate this daemon (revoked or re-bound server token, or a server that has not been
-          // updated to this daemon yet). Say so: it is not a transient failure and retrying will not help. A 403 is NOT this:
-          // the cron API answers 403 for a legitimate scope denial and its reason must reach the caller (handled below).
-          return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, "The server rejected this daemon's credential for the cron API (HTTP 401); re-bind the daemon (imcodes bind) or update the server");
-        }
-        if (!res.ok) {
-          const failureReason = res.status === 403
-            ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
-            : MCP_ERROR_REASONS.INTERNAL_ERROR;
-          const failure = error(failureReason, responseMessage(body, `Cron request failed with status ${res.status}`));
-          if (method === 'GET' && TRANSIENT_GET_STATUSES.has(res.status)) {
-            throw new TransientCronHttpError(failure);
+      const outcome = await withSharedMachineAuthorityRetry(
+        {
+          initialAuthority,
+          refreshSharedMachineAuthority: useRestrictedRoute ? undefined : options.refreshSharedMachineAuthority,
+          loadSharedMachineAuthority: useRestrictedRoute ? undefined : options.loadSharedMachineAuthority,
+        },
+        async (authority) => {
+          const { res, body } = await runCronFetch(authority);
+          if (res.status === 401) {
+            return {
+              result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, "The server rejected this daemon's credential for the cron API (HTTP 401); re-bind the daemon (imcodes bind) or update the server") as CronMcpResult<{ body: unknown }>,
+              authorityInvalidated: false,
+            };
           }
-          return failure;
-        }
-        return { status: 'ok', body };
-      } finally {
-        clearTimeout(timer);
-      }
+          if (!res.ok) {
+            const failureReason = res.status === 403
+              ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+              : MCP_ERROR_REASONS.INTERNAL_ERROR;
+            const failure = error(failureReason, responseMessage(body, `Cron request failed with status ${res.status}`));
+            if (method === 'GET' && TRANSIENT_GET_STATUSES.has(res.status)) {
+              throw new TransientCronHttpError(failure);
+            }
+            return {
+              result: failure as CronMcpResult<{ body: unknown }>,
+              authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, body),
+            };
+          }
+          return { result: { status: 'ok', body } as CronMcpResult<{ body: unknown }>, authorityInvalidated: false };
+        },
+      );
+      return outcome;
     }, {
       maxAttempts: CRON_RETRY_MAX_ATTEMPTS,
       baseDelayMs: CRON_RETRY_BASE_DELAY_MS,
