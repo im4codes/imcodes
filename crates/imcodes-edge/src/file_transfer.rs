@@ -339,9 +339,8 @@ fn is_same_or_inside(root: &Path, candidate: &Path) -> bool {
     c.starts_with(&format!("{r}{sep}"))
 }
 
-/// Checks whether a canonicalized path is allowed (not inside `~/.ssh`, `~/.gnupg`, `~/.pki`).
-pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
-    if let Some(home) = home_dir() {
+fn is_canonical_path_allowed_with_home(real_path: &Path, home: Option<&Path>) -> bool {
+    if let Some(home) = home {
         for denied in DENIED_HOME_DIRS {
             let denied_path = home.join(denied);
             if is_same_or_inside(&denied_path, real_path) {
@@ -353,7 +352,7 @@ pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
                 }
             }
         }
-        if let Ok(canonical_home) = fs::canonicalize(&home) {
+        if let Ok(canonical_home) = fs::canonicalize(home) {
             for denied in DENIED_HOME_DIRS {
                 if is_same_or_inside(&canonical_home.join(denied), real_path) {
                     return false;
@@ -364,20 +363,32 @@ pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
     true
 }
 
-pub fn expand_tilde_path(raw_path: &str) -> Result<PathBuf, &'static str> {
+/// Checks whether a canonicalized path is allowed (not inside `~/.ssh`, `~/.gnupg`, `~/.pki`).
+pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
+    is_canonical_path_allowed_with_home(real_path, home_dir().as_deref())
+}
+
+fn expand_tilde_path_with_home(
+    raw_path: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return Err("invalid_path");
     }
     if raw_path == "~" {
-        home_dir().ok_or("not_found")
+        resolve_home().ok_or("not_found")
     } else if let Some(rest) = raw_path
         .strip_prefix("~/")
         .or_else(|| raw_path.strip_prefix("~\\"))
     {
-        Ok(home_dir().ok_or("not_found")?.join(rest))
+        Ok(resolve_home().ok_or("not_found")?.join(rest))
     } else {
         Ok(PathBuf::from(raw_path))
     }
+}
+
+pub fn expand_tilde_path(raw_path: &str) -> Result<PathBuf, &'static str> {
+    expand_tilde_path_with_home(raw_path, home_dir)
 }
 
 pub fn is_auth_active(auth_rx: &watch::Receiver<bool>) -> bool {
@@ -492,14 +503,14 @@ pub fn open_authorized_regular_file(
     }
 }
 
-/// Opens a directory with O_NOFOLLOW | O_DIRECTORY and verifies its open OS handle realpath.
-pub fn open_authorized_directory(
+fn open_authorized_directory_with_home(
     raw_path: &Path,
     must_be_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
 ) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (raw_path, must_be_under);
+        let _ = (raw_path, must_be_under, resolve_home);
         return Err("unsupported_platform");
     }
 
@@ -507,7 +518,7 @@ pub fn open_authorized_directory(
     {
         use std::os::unix::fs::OpenOptionsExt;
         let path_str = raw_path.to_str().ok_or("invalid_path")?;
-        let expanded = expand_tilde_path(path_str)?;
+        let expanded = expand_tilde_path_with_home(path_str, resolve_home)?;
 
         let mut opts = fs::OpenOptions::new();
         opts.read(true)
@@ -529,7 +540,7 @@ pub fn open_authorized_directory(
             return Err("not_directory");
         }
         let real_path = resolve_open_fd_real_path(&dir_file)?;
-        if !is_canonical_path_allowed(&real_path) {
+        if !is_canonical_path_allowed_with_home(&real_path, resolve_home().as_deref()) {
             return Err("forbidden_path");
         }
         if let Some(root) = must_be_under {
@@ -540,6 +551,14 @@ pub fn open_authorized_directory(
         }
         Ok((dir_file, real_path, extract_source_identity(&meta)))
     }
+}
+
+/// Opens a directory with O_NOFOLLOW | O_DIRECTORY and verifies its open OS handle realpath.
+pub fn open_authorized_directory(
+    raw_path: &Path,
+    must_be_under: Option<&Path>,
+) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
+    open_authorized_directory_with_home(raw_path, must_be_under, &home_dir)
 }
 
 struct AuthorizedStagingDir {
@@ -1771,10 +1790,20 @@ struct DirEntrySortable {
 }
 
 async fn handle_directory_list(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    handle_directory_list_with_home(state, msg, tx, auth_rx, &home_dir).await;
+}
+
+async fn handle_directory_list_with_home(
     _state: &FileTransferState,
     msg: &Value,
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
+    resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
 ) {
     if !is_auth_active(auth_rx) {
         return;
@@ -1816,7 +1845,7 @@ async fn handle_directory_list(
         requested_path,
         ":home:" | ":desktop:" | ":downloads:" | ":documents:"
     );
-    let candidate_path = match resolve_sentinel_path(requested_path) {
+    let candidate_path = match resolve_sentinel_path_with(requested_path, resolve_home) {
         Ok(Some(p)) => p,
         Ok(None) => PathBuf::from(requested_path),
         Err(e) => {
@@ -1833,8 +1862,8 @@ async fn handle_directory_list(
         }
     };
 
-    let (dir_fd, real_path, _dir_identity) = match open_authorized_directory(&candidate_path, None)
-    {
+    let (dir_fd, real_path, _dir_identity) =
+        match open_authorized_directory_with_home(&candidate_path, None, resolve_home) {
         Ok(v) => v,
         Err(e) => {
             let code = if cfg!(target_os = "macos") && is_sentinel && e == "forbidden_path" {
@@ -2661,40 +2690,24 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
-    static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[cfg(not(windows))]
-    struct HomeEnvGuard {
-        prev: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(not(windows))]
-    impl HomeEnvGuard {
-        fn capture() -> Self {
-            Self {
-                prev: std::env::var_os("HOME"),
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    impl Drop for HomeEnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
-
     #[test]
     fn rejects_traversal_filenames_and_sensitive_home_dirs() {
-        #[cfg(not(windows))]
-        let _env_guard = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(sanitize_upload_filename("../etc/passwd").is_err());
         assert!(sanitize_upload_filename("sub/file.txt").is_err());
         assert!(sanitize_upload_filename("hello.txt").is_ok());
+        let scoped_home = PathBuf::from("/tmp/imcodes_denied_home_check");
+        assert!(!is_canonical_path_allowed_with_home(
+            &scoped_home.join(".ssh").join("id_ed25519"),
+            Some(&scoped_home)
+        ));
+        assert!(!is_canonical_path_allowed_with_home(
+            &scoped_home.join(".gnupg"),
+            Some(&scoped_home)
+        ));
+        assert!(!is_canonical_path_allowed_with_home(
+            &scoped_home.join(".pki").join("nssdb"),
+            Some(&scoped_home)
+        ));
         if let Some(home) = home_dir() {
             assert!(!is_canonical_path_allowed(&home.join(".ssh").join("id_ed25519")));
             assert!(!is_canonical_path_allowed(&home.join(".gnupg")));
@@ -3436,15 +3449,152 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn directory_list_and_denied_home_dirs_work_when_home_unset_or_empty() {
-        let _env_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore_home = HomeEnvGuard::capture();
+    #[tokio::test]
+    async fn directory_list_with_injected_home_resolves_sentinel_explicit_and_denies_sensitive_dirs() {
+        use std::ffi::OsString;
 
-        let dir = std::env::temp_dir().join(format!("imcodes_no_home_{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("probe.txt"), b"ok").unwrap();
+        let root = std::env::temp_dir().join(format!("imcodes_inj_home_{}", Uuid::new_v4()));
+        let explicit_dir = root.join("explicit");
+        let fake_home = root.join("home_dir");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        fs::create_dir_all(fake_home.join("Desktop")).unwrap();
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        fs::create_dir_all(fake_home.join(".gnupg")).unwrap();
+        fs::create_dir_all(fake_home.join(".pki").join("nssdb")).unwrap();
+        fs::write(explicit_dir.join("probe.txt"), b"ok").unwrap();
+        fs::write(fake_home.join("home_marker.txt"), b"home").unwrap();
+        fs::write(fake_home.join("Desktop").join("desk.txt"), b"desk").unwrap();
+        fs::write(fake_home.join(".ssh").join("id_ed25519"), b"secret").unwrap();
 
+        let state = FileTransferState::new(
+            "srv-1".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&root),
+                state_dir: root.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        for env_case in [None, Some(OsString::from(""))] {
+            let fake_home_clone = fake_home.clone();
+            let resolver = move || -> Option<PathBuf> {
+                home_dir_from_env_and_fallback(env_case.clone(), || Some(fake_home_clone.clone()))
+            };
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-explicit",
+                    "path": explicit_dir.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let explicit_reply = rx.recv().await.unwrap();
+            assert_eq!(explicit_reply["type"], "file.directory_list_done");
+            let explicit_names: Vec<&str> = explicit_reply["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert!(explicit_names.contains(&"probe.txt"));
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-home",
+                    "path": ":home:",
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let home_reply = rx.recv().await.unwrap();
+            assert_eq!(home_reply["type"], "file.directory_list_done");
+            let home_names: Vec<&str> = home_reply["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert!(home_names.contains(&"home_marker.txt"));
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-desktop",
+                    "path": ":desktop:",
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let desk_reply = rx.recv().await.unwrap();
+            assert_eq!(desk_reply["type"], "file.directory_list_done");
+            let desk_names: Vec<&str> = desk_reply["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect();
+            assert!(desk_names.contains(&"desk.txt"));
+
+            handle_directory_list_with_home(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-ssh-denied",
+                    "path": fake_home.join(".ssh").to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+                &resolver,
+            )
+            .await;
+            let ssh_reply = rx.recv().await.unwrap();
+            assert_eq!(ssh_reply["type"], "file.directory_list_error");
+            assert_eq!(ssh_reply["error"], "forbidden_path");
+
+            let resolved = resolver().unwrap();
+            assert!(!is_canonical_path_allowed_with_home(
+                &resolved.join(".ssh").join("id_ed25519"),
+                Some(&resolved)
+            ));
+            assert!(!is_canonical_path_allowed_with_home(
+                &resolved.join(".gnupg"),
+                Some(&resolved)
+            ));
+            assert!(!is_canonical_path_allowed_with_home(
+                &resolved.join(".pki").join("nssdb"),
+                Some(&resolved)
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_child_home_env_entry() {
+        let Some(mode) = std::env::var_os("IMCODES_EDGE_TEST_CHILD") else {
+            return;
+        };
+        let dir = PathBuf::from(
+            std::env::var_os("IMCODES_EDGE_TEST_DIR").expect("child test dir env"),
+        );
         let state = FileTransferState::new(
             "srv-1".into(),
             "https://im.example.com".into(),
@@ -3456,74 +3606,97 @@ mod tests {
                 headless: true,
             },
         );
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
         let uid = unsafe { libc::geteuid() };
         let pw_home = passwd_home_dir_for_uid(uid).expect("effective uid has passwd entry");
+        let mode_str = mode.to_string_lossy();
+        match mode_str.as_ref() {
+            "unset" => assert!(std::env::var_os("HOME").is_none()),
+            "empty" => assert_eq!(std::env::var_os("HOME"), Some(std::ffi::OsString::from(""))),
+            other => panic!("unexpected child test mode: {other}"),
+        }
 
-        // 1) HOME completely unset (systemd Environment missing HOME).
-        std::env::remove_var("HOME");
         assert_eq!(resolve_sentinel_path("/tmp"), Ok(None));
         assert_eq!(home_dir().as_ref(), Some(&pw_home));
         assert!(!is_canonical_path_allowed(&pw_home.join(".ssh").join("id_ed25519")));
         assert!(!is_canonical_path_allowed(&pw_home.join(".gnupg")));
         assert!(!is_canonical_path_allowed(&pw_home.join(".pki").join("nssdb")));
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let (_auth_tx, auth_rx) = watch::channel(true);
-        rt.block_on(handle_directory_list(
+        handle_directory_list(
             &state,
             &json!({
                 "type": "file.directory_list",
-                "requestId": "req-unset-explicit",
+                "requestId": "req-child-explicit",
                 "path": dir.to_string_lossy(),
             }),
             &tx,
             &auth_rx,
-        ));
-        let explicit_reply = rt.block_on(rx.recv()).unwrap();
+        )
+        .await;
+        let explicit_reply = rx.recv().await.unwrap();
         assert_eq!(explicit_reply["type"], "file.directory_list_done");
 
-        rt.block_on(handle_directory_list(
+        handle_directory_list(
             &state,
             &json!({
                 "type": "file.directory_list",
-                "requestId": "req-unset-home",
+                "requestId": "req-child-home",
                 "path": ":home:",
             }),
             &tx,
             &auth_rx,
-        ));
-        let home_reply = rt.block_on(rx.recv()).unwrap();
-        assert_ne!(
-            home_reply.get("error").and_then(|v| v.as_str()),
-            Some("not_found"),
-            "unset HOME must not cause :home: to fail with not_found: {home_reply:?}"
-        );
+        )
+        .await;
+        let home_reply = rx.recv().await.unwrap();
+        if open_authorized_directory(&pw_home, None).is_ok() {
+            assert_eq!(
+                home_reply["type"], "file.directory_list_done",
+                "expected successful :home: listing in mode={mode_str}: {home_reply:?}"
+            );
+        } else {
+            assert_ne!(
+                home_reply.get("error").and_then(|v| v.as_str()),
+                Some("not_found"),
+                "unset/empty HOME must never fail :home: with not_found: {home_reply:?}"
+            );
+        }
+    }
 
-        // 2) HOME="" (empty env var must be treated as unset, never relative PathBuf::from("")).
-        std::env::set_var("HOME", "");
-        assert_eq!(home_dir().as_ref(), Some(&pw_home));
-        assert_eq!(
-            resolve_sentinel_path(":desktop:"),
-            Ok(Some(pw_home.join("Desktop")))
-        );
-        assert!(!is_canonical_path_allowed(&pw_home.join(".ssh").join("id_ed25519")));
+    #[cfg(unix)]
+    #[test]
+    fn isolated_child_process_handles_unset_and_empty_home() {
+        let exe = std::env::current_exe().expect("current test executable");
+        let dir = std::env::temp_dir().join(format!("imcodes_child_no_home_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probe.txt"), b"ok").unwrap();
 
-        rt.block_on(handle_directory_list(
-            &state,
-            &json!({
-                "type": "file.directory_list",
-                "requestId": "req-empty-explicit",
-                "path": dir.to_string_lossy(),
-            }),
-            &tx,
-            &auth_rx,
-        ));
-        let empty_explicit_reply = rt.block_on(rx.recv()).unwrap();
-        assert_eq!(empty_explicit_reply["type"], "file.directory_list_done");
+        for mode in ["unset", "empty"] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("file_transfer::tests::isolated_child_home_env_entry")
+                .arg("--nocapture")
+                .env("IMCODES_EDGE_TEST_CHILD", mode)
+                .env("IMCODES_EDGE_TEST_DIR", &dir);
+            if mode == "unset" {
+                cmd.env_remove("HOME");
+            } else {
+                cmd.env("HOME", "");
+            }
+            let output = cmd.output().expect("spawn isolated child test");
+            assert!(
+                output.status.success(),
+                "child mode={mode} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("isolated_child_home_env_entry ... ok"),
+                "expected child test to execute and pass for mode={mode}, got stdout={stdout}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
