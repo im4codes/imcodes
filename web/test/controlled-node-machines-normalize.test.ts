@@ -478,7 +478,7 @@ it('preserves only a boolean true live Participant rename hint; legacy, viewer a
 });
 
 describe('controlled-node real catalog-to-mint ABI selection flow', () => {
-  it('preserves explicit modern and glibc217 abiProfile when minting from a legacy-only catalog while keeping omitted generic mints defaulting to edge', async () => {
+  it('drops legacy modern and glibc217 targets from download selection while keeping explicit and default edge minting intact', async () => {
     apiFetch.mockResolvedValueOnce({
       available: ['win', 'linux'],
       artifacts: [
@@ -489,12 +489,9 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
     });
     const availability = await listAvailableExecutables();
     const targets = selectPreferredControlledNodeDownloadTargets(availability);
-    expect(targets).toEqual([
-      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
-      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
-      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217 },
-    ]);
+    expect(targets).toEqual([]);
 
+    // Explicit legacy profile requests (e.g. revoking existing legacy remote links) still preserve explicit abiProfile.
     apiFetch.mockResolvedValueOnce({
       version: 2,
       ticket: 't-win-modern',
@@ -508,7 +505,7 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
       expiresAt: Date.now() + 60_000,
       ownerUserId: 'user-rock',
     });
-    await mintControlledNodeExecutableTicket(targets[0]!, TEST_DESK_ID);
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, TEST_DESK_ID);
     const winBody = JSON.parse((apiFetch.mock.calls[1]?.[1] as { body: string }).body) as Record<string, unknown>;
     expect(winBody[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_MODERN);
 
@@ -531,7 +528,7 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
     expect(defaultEdgeBody[CONTROLLED_NODE_ABI_PROFILE_FIELD]).toBe(CONTROLLED_NODE_ABI_EDGE);
   });
 
-  it('prefers edge per platform without hiding platforms that only offer modern/glibc217 fallbacks and mints each platform with its own ABI', async () => {
+  it('selects strictly Rust edge targets across mixed catalogs without falling back to modern or glibc217', async () => {
     apiFetch.mockResolvedValueOnce({
       available: ['win', 'mac', 'linux'],
       artifacts: [
@@ -540,26 +537,26 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
         { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_MODERN, filename: 'imcodes-node-macos', sizeBytes: 11, sha256: VALID_SHA256 },
         { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4, sha256: VALID_SHA256 },
         { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 11, sha256: VALID_SHA256 },
+        { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4, sha256: VALID_SHA256 },
       ],
     });
     const availability = await listAvailableExecutables();
     const targets = selectPreferredControlledNodeDownloadTargets(availability);
     expect(targets).toEqual([
-      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
       { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE },
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     ]);
 
-    // Windows (modern-only) mints modern; Linux (has edge) mints edge.
     apiFetch.mockResolvedValueOnce({
       version: 2,
-      ticket: 't-win-fallback',
-      ticketId: 'tid-w',
-      os: 'win',
-      arch: 'x64',
-      abiProfile: CONTROLLED_NODE_ABI_MODERN,
-      filename: 'imcodes-node.exe',
-      sizeBytes: 12,
+      ticket: 't-mac-edge',
+      ticketId: 'tid-m',
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-macos',
+      sizeBytes: 4,
       sha256: VALID_SHA256,
       expiresAt: Date.now() + 60_000,
       ownerUserId: 'user-rock',
@@ -578,9 +575,9 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
       ownerUserId: 'user-rock',
     });
     await mintControlledNodeExecutableTicket(targets[0]!, TEST_DESK_ID);
-    await mintControlledNodeExecutableTicket(targets[2]!, TEST_DESK_ID);
+    await mintControlledNodeExecutableTicket(targets[1]!, TEST_DESK_ID);
     expect(JSON.parse((apiFetch.mock.calls[1]?.[1] as { body: string }).body)[CONTROLLED_NODE_ABI_PROFILE_FIELD])
-      .toBe(CONTROLLED_NODE_ABI_MODERN);
+      .toBe(CONTROLLED_NODE_ABI_EDGE);
     expect(JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body)[CONTROLLED_NODE_ABI_PROFILE_FIELD])
       .toBe(CONTROLLED_NODE_ABI_EDGE);
   });

@@ -390,39 +390,24 @@ export function buildControlledNodeDownloadTargets(res: ControlledNodeAvailabili
 
 /**
  * Select UI download targets per canonical `(os, arch)` platform:
- * - Prefer `edge` whenever that platform has a verified `edge` build.
- * - Otherwise keep valid legacy fallback(s) (`modern` and optionally
- *   `linux-glibc217`) with explicit `abiProfile`, so catalog-derived legacy
- *   selections never silently default to `edge` during ticket minting while
- *   still not hiding platforms that lack an `edge` build.
+ * returns only verified Rust `edge` (`CONTROLLED_NODE_ABI_EDGE`) targets.
+ * Legacy `modern` and `linux-glibc217` artifacts are retired from downloads and
+ * never returned as fallbacks when an `edge` build is absent.
  */
 export function selectPreferredControlledNodeDownloadTargets(
   res: ControlledNodeAvailability,
-  options?: { includeHeadlessCompat?: boolean },
+  _options?: { includeHeadlessCompat?: boolean },
 ): ControlledNodeArtifactSelection[] {
-  const includeHeadlessCompat = options?.includeHeadlessCompat ?? true;
-  const allTargets = buildControlledNodeDownloadTargets(res);
-  const platformsWithEdge = new Set<string>();
-  for (const target of allTargets) {
-    if (normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_EDGE) {
-      platformsWithEdge.add(`${target.os}:${target.arch}`);
-    }
-  }
+  const seen = new Set<string>();
   const preferred: ControlledNodeArtifactSelection[] = [];
-  for (const target of allTargets) {
-    const profile = normalizeControlledNodeAbiProfile(target.abiProfile);
-    if (!profile) continue;
-    const hasEdge = platformsWithEdge.has(`${target.os}:${target.arch}`);
-    if (hasEdge) {
-      if (profile === CONTROLLED_NODE_ABI_EDGE) {
-        preferred.push({ os: target.os, arch: target.arch, abiProfile: CONTROLLED_NODE_ABI_EDGE });
-      }
+  for (const target of buildControlledNodeDownloadTargets(res)) {
+    if (normalizeControlledNodeAbiProfile(target.abiProfile) !== CONTROLLED_NODE_ABI_EDGE) {
       continue;
     }
-    if (!includeHeadlessCompat && profile !== CONTROLLED_NODE_ABI_MODERN) {
-      continue;
-    }
-    preferred.push({ os: target.os, arch: target.arch, abiProfile: profile });
+    const key = `${target.os}:${target.arch}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    preferred.push({ os: target.os, arch: target.arch, abiProfile: CONTROLLED_NODE_ABI_EDGE });
   }
   return preferred;
 }

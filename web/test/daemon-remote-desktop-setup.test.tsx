@@ -508,7 +508,7 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     }
   });
 
-  it('prefers Rust edge download targets across all platforms and falls back to modern when edge is absent', async () => {
+  it('selects strictly Rust edge download targets across all platforms and omits legacy-only catalogs', async () => {
     const validSha = 'a'.repeat(64);
     listAvailableExecutablesMock.mockResolvedValueOnce({
       available: ['win', 'mac', 'linux'],
@@ -544,6 +544,7 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     });
     firstView.unmount();
 
+    listAvailableExecutablesMock.mockClear();
     listAvailableExecutablesMock.mockResolvedValueOnce({
       available: ['win'],
       artifacts: [
@@ -560,19 +561,16 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
       />,
     );
     await waitFor(() => {
-      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(1);
+      expect(listAvailableExecutablesMock).toHaveBeenCalledTimes(1);
     });
-    fireEvent.click(document.body.querySelector('.daemon-rd-setup-target button')!);
     await waitFor(() => {
-      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
-        { os: 'win', arch: 'x64', abiProfile: 'modern' },
-        'srv-1',
-      );
+      expect(document.body.textContent).not.toContain('controlled_nodes.loading_availability');
     });
+    expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(0);
     secondView.unmount();
   });
 
-  it('retains modern fallback platforms when only some platforms have edge artifacts', async () => {
+  it('excludes modern-only fallback platforms when only some platforms have edge artifacts', async () => {
     const validSha = 'b'.repeat(64);
     listAvailableExecutablesMock.mockResolvedValueOnce({
       available: ['win', 'linux'],
@@ -592,17 +590,10 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
       />,
     );
     await waitFor(() => {
-      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(2);
+      expect(document.body.querySelectorAll('.daemon-rd-setup-target')).toHaveLength(1);
     });
     const { createControlledNodeInstallCommand } = await import('../src/api.js');
     fireEvent.click(document.body.querySelectorAll('.daemon-rd-setup-target button')[0]!);
-    await waitFor(() => {
-      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
-        { os: 'win', arch: 'x64', abiProfile: 'modern' },
-        'srv-1',
-      );
-    });
-    fireEvent.click(document.body.querySelectorAll('.daemon-rd-setup-target button')[1]!);
     await waitFor(() => {
       expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
         { os: 'linux', arch: 'x64', abiProfile: 'edge' },

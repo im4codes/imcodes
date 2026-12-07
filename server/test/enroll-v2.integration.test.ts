@@ -2400,8 +2400,10 @@ describe('GET /api/enroll/v2/availability + retention', () => {
     const o = await owner(userId);
     const headers = { authorization: `Bearer ${o.accountToken}`, [EXPECTED_USER_ID_HEADER]: userId };
     const available = await app.request('/api/enroll/v2/availability', { headers });
-    const catalog = await available.json() as { artifacts: Array<{ os: string; arch: string }> };
-    expect(catalog.artifacts).toContainEqual(expect.objectContaining({ os: 'mac', arch: 'universal' }));
+    const catalog = await available.json() as { available: string[]; artifacts: Array<{ os: string; arch: string }> };
+    // Retired modern artifacts are omitted from GET /v2/availability while legacy ticket/download/redeem remains compatible.
+    expect(catalog.artifacts).toEqual([]);
+    expect(catalog.available).toEqual([]);
 
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST',
@@ -2454,7 +2456,7 @@ describe('GET /api/enroll/v2/availability + retention', () => {
     expect(armRedeem.status).toBe(200);
   });
 
-  it('discovers and returns verified artifact metadata before any ticket is minted', async () => {
+  it('omits retired modern artifacts from /v2/availability while indexing verified catalog manifests in DB', async () => {
     const app = buildApp();
     const userId = `u_${hex(4)}`;
     await createUser(db, userId);
@@ -2463,10 +2465,9 @@ describe('GET /api/enroll/v2/availability + retention', () => {
       headers: { authorization: `Bearer ${o.accountToken}` },
     });
     expect(r.status).toBe(200);
-    const body = await r.json() as { artifacts: Array<{ os: string; arch: string; sizeBytes: number; sha256: string; source: string }> };
-    expect(body.artifacts).toHaveLength(2);
-    expect(new Set(body.artifacts.map((artifact) => `${artifact.os}:${artifact.arch}`)).size).toBe(2);
-    expect(body.artifacts.find((a) => a.os === 'linux' && a.arch === 'x64')?.sha256).toBe(sha256(FAKE_BINARY));
+    const body = await r.json() as { available: string[]; artifacts: Array<{ os: string; arch: string; sizeBytes: number; sha256: string }> };
+    expect(body.available).toEqual([]);
+    expect(body.artifacts).toEqual([]);
     const persisted = await db.queryOne<{ count: string }>(
       'SELECT COUNT(*)::text AS count FROM controlled_node_artifact_manifests',
     );
@@ -3330,7 +3331,7 @@ describe('ABI enrollment, download and old-peer fences (real PostgreSQL)', () =>
     expect(await db.queryOne('SELECT consumed_count FROM controlled_node_enrollments_v2 WHERE id=$1', [ticket.ticketId])).toEqual({ consumed_count: 0 });
   });
 
-  it('GET /api/enroll/v2/availability returns both modern and glibc217 Linux artifacts with distinct metadata and abiProfile', async () => {
+  it('GET /api/enroll/v2/availability omits both modern and glibc217 legacy artifacts when no edge build is present', async () => {
     const compatBytes = await writeCompatRelease();
     artifactCatalog = createArtifactCatalog();
     const app = buildApp();
@@ -3345,26 +3346,14 @@ describe('ABI enrollment, download and old-peer fences (real PostgreSQL)', () =>
       available: string[];
       artifacts: Array<{ os: string; arch: string; abiProfile?: string; filename: string; sizeBytes: number; sha256: string }>;
     };
-    const modernLinux = body.artifacts.find((a) => a.os === 'linux' && a.arch === 'x64' && !a.abiProfile);
-    const compatLinux = body.artifacts.find((a) => a.os === 'linux' && a.arch === 'x64' && a.abiProfile === CONTROLLED_NODE_ABI_GLIBC217);
-    expect(modernLinux).toEqual({
-      os: 'linux',
-      arch: 'x64',
-      filename: 'imcodes-node-linux',
-      sizeBytes: FAKE_BINARY.length,
-      sha256: sha256(FAKE_BINARY),
-    });
-    expect('abiProfile' in modernLinux!).toBe(false);
-    expect(compatLinux).toEqual({
-      os: 'linux',
-      arch: 'x64',
-      abiProfile: CONTROLLED_NODE_ABI_GLIBC217,
-      filename: CONTROLLED_NODE_ABI_PROFILES.GLIBC217.fileName,
-      sizeBytes: compatBytes.length,
-      sha256: sha256(compatBytes),
-    });
-    expect(compatLinux!.sizeBytes).not.toBe(modernLinux!.sizeBytes);
-    expect(compatLinux!.sha256).not.toBe(modernLinux!.sha256);
+    expect(body.available).toEqual([]);
+    expect(body.artifacts).toEqual([]);
+    // Catalog still indexes both legacy variants cleanly for explicit/upgrade flows.
+    const indexed = await artifactCatalog.listAvailable(exeDir, db);
+    const modernLinux = indexed.find((a) => a.os === 'linux' && a.arch === 'x64' && !a.abiProfile);
+    const compatLinux = indexed.find((a) => a.os === 'linux' && a.arch === 'x64' && a.abiProfile === CONTROLLED_NODE_ABI_GLIBC217);
+    expect(modernLinux?.sizeBytes).toBe(FAKE_BINARY.length);
+    expect(compatLinux?.sizeBytes).toBe(compatBytes.length);
   });
 });
 
@@ -3437,19 +3426,21 @@ describe('edge ABI profile end-to-end enrollment, upgrade, and fences (real Post
       filename: 'imcodes-edge-linux-arm64',
     });
 
-    // 2. Availability lists all 4 edge artifacts in controlled_node_artifact_variants without colliding with modern.
+    // 2. Availability lists strictly the 4 edge artifacts and omits retired modern/glibc217 artifacts even when mixed on disk.
     const availRes = await app.request('/api/enroll/v2/availability', {
       headers: { authorization: `Bearer ${auth.accountToken}` },
     });
     expect(availRes.status).toBe(200);
     const avail = await availRes.json() as {
+      available: string[];
       artifacts: Array<{ os: string; arch: string; abiProfile?: string; filename: string; sha256: string }>;
     };
-    expect(avail.artifacts.filter((a) => a.abiProfile === CONTROLLED_NODE_ABI_EDGE).map((a) => `${a.os}:${a.arch}:${a.filename}`)).toEqual([
-      'win:x64:imcodes-edge.exe',
-      'mac:universal:imcodes-edge-macos',
-      'linux:x64:imcodes-edge-linux',
-      'linux:arm64:imcodes-edge-linux-arm64',
+    expect(avail.available).toEqual(['win', 'mac', 'linux']);
+    expect(avail.artifacts.map((a) => `${a.os}:${a.arch}:${a.filename}:${a.abiProfile ?? 'missing'}`)).toEqual([
+      `win:x64:imcodes-edge.exe:${CONTROLLED_NODE_ABI_EDGE}`,
+      `mac:universal:imcodes-edge-macos:${CONTROLLED_NODE_ABI_EDGE}`,
+      `linux:x64:imcodes-edge-linux:${CONTROLLED_NODE_ABI_EDGE}`,
+      `linux:arm64:imcodes-edge-linux-arm64:${CONTROLLED_NODE_ABI_EDGE}`,
     ]);
 
     // 3. linux:arm64 install_command mint -> install-payload -> install-executable -> redeem -> node-artifact upgrade.

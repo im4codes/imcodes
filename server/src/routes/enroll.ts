@@ -2932,7 +2932,8 @@ enrollRoutes.get('/v2/availability', requireAuth(), async (c) => {
   const targetGroupReady = await isControlledNodeTargetGroupRedeemReady(c.env.DB as Database, c.env);
   const dir = process.env.IMCODES_NODE_EXE_DIR;
   if (!dir) return c.json({ available: [], artifacts: [], targetGroupReady });
-  const descriptors = await artifactCatalog.listAvailable(dir, c.env.DB as Database);
+  const descriptors = (await artifactCatalog.listAvailable(dir, c.env.DB as Database))
+    .filter((d) => d.abiProfile === CONTROLLED_NODE_ABI_EDGE);
   return c.json({
     available: [...new Set(descriptors.map((d) => d.os))],
     artifacts: descriptors.map((d) => ({

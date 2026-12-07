@@ -10,12 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { act, render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 import { ApiError, configureExpectedUserId } from '../src/api.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildControlledNodeDownloadTargets, type ControlledNodeAvailability, type MachineListItem } from '../src/api/machines.js';
+import { selectPreferredControlledNodeDownloadTargets, type ControlledNodeAvailability, type MachineListItem } from '../src/api/machines.js';
 import {
   CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
-  normalizeControlledNodeAbiProfile,
 } from '@shared/controlled-node-abi.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
@@ -90,9 +89,9 @@ const requestMachineUpgrade = vi.fn(async () => ({
 const listAvailableExecutables = vi.fn(async (): Promise<ControlledNodeAvailability> => ({
   available: ['win', 'mac', 'linux'],
   artifacts: [
-    { os: 'win', filename: 'imcodes-node.exe', sizeBytes: 12_345_678, sha256: 'abc', arch: 'x64' },
-    { os: 'mac', filename: 'imcodes-node-macos', sizeBytes: 22_000_000, sha256: 'abd', arch: 'universal' },
-    { os: 'linux', filename: 'imcodes-node-linux', sizeBytes: 9_876_543, sha256: 'def', arch: 'x64' },
+    { os: 'win', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 12_345_678, sha256: 'abc', arch: 'x64' },
+    { os: 'mac', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 22_000_000, sha256: 'abd', arch: 'universal' },
+    { os: 'linux', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 9_876_543, sha256: 'def', arch: 'x64' },
   ],
 }));
 vi.mock('../src/api/machines.js', async (importOriginal) => {
@@ -564,7 +563,7 @@ describe('ControlledNodesPanel (12.3)', () => {
       // No team argument. A machine belongs to whoever installs it; sharing
       // is a separate decision made later about machines that already exist.
       expect(downloadControlledNodeExecutable).toHaveBeenCalledWith(
-        { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
+        { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
         '',
         expect.objectContaining({ desktopWindow: expect.anything() }),
       );
@@ -590,7 +589,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     await waitFor(() => {
       // The selected Desk must reach the API from the real UI action.
       expect(createControlledNodeRemoteInstallLink)
-        .toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+        .toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
       expect(writeText).toHaveBeenCalledWith(
         'https://im.example.test/api/enroll/v2/bootstrap#ticket=remote-raw-ticket',
       );
@@ -752,7 +751,7 @@ describe('ControlledNodesPanel (12.3)', () => {
 
     fireEvent.click(btn);
     await waitFor(() => {
-      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
       expect(btn.textContent).toContain('controlled_nodes.revoke_install_link_done');
     });
     expect(confirm).toHaveBeenCalledWith('controlled_nodes.revoke_install_link_confirm');
@@ -763,8 +762,8 @@ describe('ControlledNodesPanel (12.3)', () => {
     listAvailableExecutables.mockResolvedValueOnce({
       available: ['win', 'mac'],
       artifacts: [
-        { os: 'win', filename: 'imcodes-node.exe', sizeBytes: 1000, sha256: null } as never,
-        { os: 'mac', filename: 'imcodes-node-macos', sizeBytes: 2000, sha256: null } as never,
+        { os: 'win', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 1000, sha256: null } as never,
+        { os: 'mac', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 2000, sha256: null } as never,
       ],
     });
     const { container } = renderInstallTab();
@@ -833,8 +832,8 @@ describe('ControlledNodesPanel (12.3)', () => {
     listAvailableExecutables.mockResolvedValueOnce({
       available: ['mac', 'linux'],
       artifacts: [
-        { os: 'mac', filename: 'imcodes-node-macos', sizeBytes: 22_000_000, sha256: 'abd', arch: 'universal' },
-        { os: 'linux', filename: 'imcodes-node-linux', sizeBytes: 9_876_543, sha256: 'def', arch: 'x64' },
+        { os: 'mac', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 22_000_000, sha256: 'abd', arch: 'universal' },
+        { os: 'linux', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 9_876_543, sha256: 'def', arch: 'x64' },
       ],
     });
     const { container } = renderInstallTab();
@@ -1643,7 +1642,7 @@ describe('ControlledNodesPanel — copy install command', () => {
 
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     expect(createControlledNodeInstallCommand)
-      .toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+      .toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
     const copied = String(writeText.mock.calls[0]?.[0] ?? '');
     // Verbatim: the UI must not reformat, wrap or truncate a command that will
     // be executed as root.
@@ -2334,7 +2333,7 @@ it('opens connect-by-id and saved remote devices in-app without window.open on m
   openSpy.mockRestore();
 });
 
-it('renders distinct Linux modern and glibc217 compat cards with separate sizes and keeps DaemonRemoteDesktopSetup modern-only', async () => {
+it('renders empty catalog state when only retired legacy modern and glibc217 artifacts are reported', async () => {
   const availability: ControlledNodeAvailability = {
     available: ['win', 'mac', 'linux'],
     artifacts: [
@@ -2344,27 +2343,15 @@ it('renders distinct Linux modern and glibc217 compat cards with separate sizes 
   };
   listAvailableExecutables.mockResolvedValueOnce(availability);
 
-  const { container } = renderInstallTab();
+  const view = renderInstallTab();
   await waitFor(() => {
-    expect(container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(2);
+    expect(view.getByText('controlled_nodes.no_executables')).not.toBeNull();
   });
-
-  const titles = Array.from(container.querySelectorAll('.controlled-nodes-download-item.is-linux .controlled-nodes-platform-copy strong'))
-    .map((el) => el.textContent);
-  expect(titles).toEqual(['Linux', 'controlled_nodes.linux_compat_headless']);
-
-  const metas = Array.from(container.querySelectorAll('.controlled-nodes-download-item.is-linux .controlled-nodes-artifact-meta'))
-    .map((el) => el.textContent);
-  expect(metas[0]).not.toBe(metas[1]);
-  expect(metas[0]).toContain('10.0 MB');
-  expect(metas[1]).toContain('22.0 MB');
-
-  const daemonTargets = buildControlledNodeDownloadTargets(availability)
-    .filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
-  expect(daemonTargets).toEqual([{ os: 'linux', arch: 'x64' }]);
+  expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(0);
+  expect(selectPreferredControlledNodeDownloadTargets(availability)).toEqual([]);
 });
 
-it('promotes Rust Edge targets across Linux x64/arm64, macOS universal, and Windows x64 directly on the install tab without an experimental toggle', async () => {
+it('renders clean standard platform names for Rust edge targets across Linux x64/arm64, macOS universal, and Windows x64', async () => {
   const clipboard = installClipboardStub();
   const confirmMock = vi.fn(() => true);
   vi.stubGlobal('confirm', confirmMock);
@@ -2378,7 +2365,7 @@ it('promotes Rust Edge targets across Linux x64/arm64, macOS universal, and Wind
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_GLIBC217, filename: 'imcodes-node-linux-glibc217', sizeBytes: 22 * 1024 * 1024, sha256: '3'.repeat(64) },
       { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 5 * 1024 * 1024, sha256: '4'.repeat(64) },
       { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 4 * 1024 * 1024, sha256: '5'.repeat(64) },
-      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 4 * 1024 * 1024, sha256: '6'.repeat(64) },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 6 * 1024 * 1024, sha256: '6'.repeat(64) },
       { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 4 * 1024 * 1024, sha256: '7'.repeat(64) },
     ],
   };
@@ -2401,14 +2388,16 @@ it('promotes Rust Edge targets across Linux x64/arm64, macOS universal, and Wind
 
   const edgeTitles = Array.from(container.querySelectorAll('.controlled-nodes-download-item .controlled-nodes-platform-copy strong'))
     .map((el) => el.textContent);
-  expect(edgeTitles).toEqual([
-    'controlled_nodes.edge_target',
-    'controlled_nodes.edge_target',
-    'controlled_nodes.edge_target',
-    'controlled_nodes.edge_target',
-  ]);
+  expect(edgeTitles).toEqual(['Windows', 'macOS', 'Linux', 'Linux']);
+
+  const linuxMetas = Array.from(container.querySelectorAll('.controlled-nodes-download-item.is-linux .controlled-nodes-artifact-meta'))
+    .map((el) => el.textContent);
+  expect(linuxMetas[0]).toContain('x64');
+  expect(linuxMetas[1]).toContain('arm64');
+  expect(linuxMetas[0]).not.toBe(linuxMetas[1]);
 
   const firstLinuxEdgeCard = container.querySelector('.controlled-nodes-download-item.is-linux')!;
+  expect(firstLinuxEdgeCard.querySelector('.controlled-nodes-download-btn')?.getAttribute('title')).toBe('controlled_nodes.download_target');
   fireEvent.click(firstLinuxEdgeCard.querySelector('.controlled-nodes-download-btn')!);
   await waitFor(() => {
     expect(downloadControlledNodeExecutable).toHaveBeenCalledWith(
@@ -2441,7 +2430,7 @@ it('promotes Rust Edge targets across Linux x64/arm64, macOS universal, and Wind
   });
 });
 
-it('keeps legacy platform fallbacks per platform alongside edge targets and hides Windows security notice only when Windows is absent', async () => {
+it('excludes legacy-only platforms alongside edge targets and hides Windows security notice unless Windows edge exists', async () => {
   const firstAvailability: ControlledNodeAvailability = {
     available: ['win', 'linux'],
     artifacts: [
@@ -2450,9 +2439,10 @@ it('keeps legacy platform fallbacks per platform alongside edge targets and hide
     ],
   };
   const secondAvailability: ControlledNodeAvailability = {
-    available: ['linux'],
+    available: ['win', 'linux'],
     artifacts: [
-      { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 9 * 1024 * 1024, sha256: '3'.repeat(64) },
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 5 * 1024 * 1024, sha256: '3'.repeat(64) },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN, filename: 'imcodes-node-linux', sizeBytes: 9 * 1024 * 1024, sha256: '4'.repeat(64) },
     ],
   };
   listAvailableExecutables.mockResolvedValueOnce(firstAvailability);
@@ -2460,31 +2450,31 @@ it('keeps legacy platform fallbacks per platform alongside edge targets and hide
   configureExpectedUserId('user-edge-1');
   const view = render(<ControlledNodesPanel initialTab="install" initialTabNonce={1} />);
   await waitFor(() => {
-    expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(2);
-    expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-win')).toHaveLength(1);
+    expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(1);
     expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
+    expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-win')).toHaveLength(0);
   });
-  // Mixed catalog retains Windows modern fallback -> Win security notice stays visible and click passes explicit modern ABI
-  expect(view.queryByTestId('controlled-nodes-win-security-notice')).not.toBeNull();
-  fireEvent.click(view.container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
-  await waitFor(() => {
-    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
-  });
+  // Only legacy modern Windows was present -> Windows card excluded & security notice hidden.
+  expect(view.queryByTestId('controlled-nodes-win-security-notice')).toBeNull();
   fireEvent.click(view.container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
   await waitFor(() => {
     expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
   });
 
-  // Switch account where server has only legacy Linux target (no Windows) -> falls back and hides Windows security notice
+  // Switch account where Windows edge IS available and Linux only has legacy -> only Windows edge renders & security notice shows.
   listAvailableExecutables.mockResolvedValueOnce(secondAvailability);
   await act(async () => {
     configureExpectedUserId('user-edge-2');
   });
   await waitFor(() => {
     expect(view.container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(1);
-    expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-linux')).toHaveLength(1);
-    expect(view.container.querySelector('.controlled-nodes-platform-copy strong')?.textContent).toBe('Linux');
-    expect(view.queryByTestId('controlled-nodes-win-security-notice')).toBeNull();
+    expect(view.container.querySelectorAll('.controlled-nodes-download-item.is-win')).toHaveLength(1);
+    expect(view.container.querySelector('.controlled-nodes-platform-copy strong')?.textContent).toBe('Windows');
+    expect(view.queryByTestId('controlled-nodes-win-security-notice')).not.toBeNull();
+  });
+  fireEvent.click(view.container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
+  await waitFor(() => {
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
   });
 });
 
@@ -3017,22 +3007,22 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
     await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(1));
     expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
-      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
       '',
       { desktopWindow: expect.any(Object) },
     );
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
     await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
-    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
     await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(1));
-    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
     await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
-    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
 
     // Select a manageable group -> teamId is forwarded across all four actions
     await act(async () => {
@@ -3043,22 +3033,22 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
     await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(2));
     expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
-      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN },
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
       '',
       { desktopWindow: expect.any(Object), teamId: 'desk-1' },
     );
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
     await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
-    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, undefined, 'desk-1');
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }, undefined, 'desk-1');
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
     await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(2));
-    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, undefined, 'desk-1');
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }, undefined, 'desk-1');
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
     await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
-    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN }, undefined, 'desk-1');
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }, undefined, 'desk-1');
   });
 
   it('hides the install auto-assign group selector when the user has no manageable groups', async () => {
@@ -3167,7 +3157,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     listAvailableExecutables.mockResolvedValueOnce({
       available: ['linux'],
       artifacts: [
-        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' },
       ],
       targetGroupReady: false,
     });
@@ -3184,7 +3174,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
     await waitFor(() => {
-      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
     });
     expect(createControlledNodeInstallCommand).not.toHaveBeenCalledWith(expect.anything(), undefined, 'desk-1');
 
@@ -3193,7 +3183,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     listAvailableExecutables.mockResolvedValueOnce({
       available: ['linux'],
       artifacts: [
-        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' },
       ],
       targetGroupReady: true,
     });
@@ -3217,7 +3207,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     listAvailableExecutables.mockResolvedValue({
       available: ['linux'],
       artifacts: [
-        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' },
       ],
       targetGroupReady: false,
     });
@@ -3268,14 +3258,14 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       .mockResolvedValueOnce({
         available: ['linux'],
         artifacts: [
-          { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+          { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' },
         ],
         targetGroupReady: false,
       })
       .mockResolvedValueOnce({
         available: ['linux'],
         artifacts: [
-          { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+          { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' },
         ],
         targetGroupReady: true,
       });
@@ -3304,17 +3294,17 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       .mockImplementationOnce(() => staleAvailPromise)
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: true,
       })
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: false,
       })
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: true,
       });
 
@@ -3352,7 +3342,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     await act(async () => {
       resolveStaleAvail({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: false,
       });
     });
@@ -3380,7 +3370,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
     await waitFor(() => {
-      expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_MODERN });
+      expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
     });
 
     // 3. Reverse direction: clicking enable button inside ControlledNodesPanel syncs open AdminPage toggle back to active
@@ -3403,12 +3393,12 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     listAvailableExecutables
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: false,
       })
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: true,
       });
 
@@ -3467,12 +3457,12 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     listAvailableExecutables
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: false,
       })
       .mockResolvedValueOnce({
         available: ['linux'],
-        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
         targetGroupReady: true,
       });
 
@@ -3543,7 +3533,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
 
     listAvailableExecutables.mockResolvedValue({
       available: ['linux'],
-      artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+      artifacts: [{ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 1024, sha256: 'def' }],
       targetGroupReady: false,
     });
     fetchControlledNodeTargetGroupRollout.mockResolvedValue({

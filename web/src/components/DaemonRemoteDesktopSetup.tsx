@@ -153,7 +153,7 @@ export function DaemonRemoteDesktopSetup({
     listAvailableExecutables()
       .then((availability) => {
         if (cancelled) return;
-        setTargets(selectPreferredControlledNodeDownloadTargets(availability, { includeHeadlessCompat: false }));
+        setTargets(selectPreferredControlledNodeDownloadTargets(availability));
       })
       .catch(() => { if (!cancelled) setTargetsFailed(true); })
       .finally(() => { if (!cancelled) setTargetsLoading(false); });

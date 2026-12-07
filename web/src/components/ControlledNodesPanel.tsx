@@ -1,8 +1,6 @@
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { createPortal } from 'preact/compat';
 import {
-  CONTROLLED_NODE_ABI_EDGE,
-  CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
   normalizeControlledNodeAbiProfile,
   type ControlledNodeAbiProfile,
@@ -194,11 +192,7 @@ function downloadLabel(
   t: (key: string, opts?: Record<string, string>) => string,
 ): string {
   return t('controlled_nodes.download_target', {
-    os: target.abiProfile === CONTROLLED_NODE_ABI_GLIBC217
-      ? t('controlled_nodes.linux_compat_headless')
-      : target.abiProfile === CONTROLLED_NODE_ABI_EDGE
-        ? t('controlled_nodes.edge_target', { os: PLATFORM_PRESENTATION[target.os].name })
-        : t(`controlled_nodes.os_${target.os}`),
+    os: t(`controlled_nodes.os_${target.os}`),
     arch: target.arch,
   });
 }
@@ -2577,11 +2571,7 @@ export function ControlledNodesPanel({
                 <div class="controlled-nodes-platform">
                   <span class="controlled-nodes-platform-glyph" aria-hidden="true">{platform.glyph}</span>
                   <div class="controlled-nodes-platform-copy">
-                    <strong>{target.abiProfile === CONTROLLED_NODE_ABI_GLIBC217
-                      ? t('controlled_nodes.linux_compat_headless')
-                      : target.abiProfile === CONTROLLED_NODE_ABI_EDGE
-                        ? t('controlled_nodes.edge_target', { os: platform.name })
-                        : platform.name}</strong>
+                    <strong>{platform.name}</strong>
                     {meta && <span class="controlled-nodes-artifact-meta">{meta}</span>}
                   </div>
                 </div>
