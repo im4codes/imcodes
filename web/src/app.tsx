@@ -9814,7 +9814,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         if (event.type === 'session.state') {
           const liveState = String(event.payload.state ?? '');
-          if (liveState) watchProjectionStore.updateSessionState(event.sessionId, liveState);
+          if (liveState) watchProjectionStore.updateSessionState(event.sessionId, liveState, false);
         }
         if (event.type === 'usage.update') {
           const currentRawTarget = event.sessionId.startsWith('deck_sub_')

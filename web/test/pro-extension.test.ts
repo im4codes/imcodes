@@ -1452,6 +1452,61 @@ describe('pro-extension thin Capacitor bridge', () => {
       serverId: 'srv-1',
       sessionName: 'deck_wait_main',
     });
+
+    // Pure-path / pure-hash question/header on main session must scrub to empty, fall back cleanly
+    // to eligible main detail, and NEVER leak raw path/hash into item.detail or attentionDetail.
+    const noisyQuestionFallback = buildLiveActivityProjection({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        {
+          serverId: 'srv-1',
+          name: 'deck_wait_main',
+          label: 'Alpha',
+          agentType: 'claude-code-sdk',
+          state: 'permission',
+          startedAt: 1_700_000_777_000,
+          detail: '检查推送同步',
+          detailKind: 'user_prompt',
+        },
+      ],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [
+        {
+          serverId: 'srv-1',
+          sessionName: 'deck_wait_main',
+          questions: [{ header: 'HEAD: 960cdeafdf61f4c67d87b34b6c8fbca533166b62', question: '/home/k/.imcodes/worktrees/imcodes/repo/secret.ts' }],
+        },
+      ],
+    }, { includeKey: true, locale: 'zh-CN' });
+    expect(noisyQuestionFallback.activeItems[0]).toMatchObject({
+      state: 'waiting',
+      startedAt: 1_700_000_777_000,
+      detail: '正在处理「检查推送同步」',
+    });
+    expect(noisyQuestionFallback.attentionDetail).toBe('正在处理「检查推送同步」');
+
+    // Pure-noise question with NO main detail must produce undefined detail & attentionDetail (zero raw path/hash)
+    const noisyNoFallback = buildLiveActivityProjection({
+      selectedServerId: 'srv-1',
+      visibleMainSessions: [
+        { serverId: 'srv-1', name: 'deck_wait_main', label: 'Alpha', agentType: 'claude-code-sdk', state: 'permission', startedAt: 1_700_000_888_000 },
+      ],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [
+        {
+          serverId: 'srv-1',
+          sessionName: 'deck_wait_main',
+          questions: [{ header: '960cdeafdf61f4c67d87b34b6c8fbca533166b62', question: '/home/k/.imcodes/secret.ts' }],
+        },
+      ],
+    }, { includeKey: true });
+    expect(noisyNoFallback.activeItems[0]?.detail).toBeUndefined();
+    expect(noisyNoFallback.attentionDetail).toBeUndefined();
+    expect(noisyNoFallback.activeItems[0]?.startedAt).toBe(1_700_000_888_000);
   });
 
   it('strictly scrubs pure paths/hashes/oversized JSON in tools and avoids lone UTF-16 surrogates across truncation boundaries', async () => {

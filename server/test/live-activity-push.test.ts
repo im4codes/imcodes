@@ -4073,6 +4073,87 @@ describe('Live Activity remote push & registration', () => {
         detail: 'Original prompt from history',
         detailKind: 'user_prompt',
       });
+
+      // Terminal fence + scoped automation session.state guard:
+      // idle at base + 8000 blocks late pre-idle stream/tool; automation running state updates
+      // session state without starting startedAt, and idle clears activeDispatchIds normally.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_hard_brain', project: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+        ],
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-fence-reply',
+          sessionId: 'deck_hard_brain',
+          ts: base + 7900,
+          seq: 19,
+          epoch: 1,
+          type: 'assistant.text',
+          payload: { text: 'Turn answer before idle at 7900', streaming: false },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-fence-idle',
+          sessionId: 'deck_hard_brain',
+          ts: base + 8000,
+          seq: 20,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'idle' },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-fence-late-tool',
+          sessionId: 'deck_hard_brain',
+          ts: base + 7950,
+          seq: 21,
+          epoch: 1,
+          type: 'tool.call',
+          payload: { tool: 'Bash', toolSummary: 'Pre-idle late tool' },
+        },
+      }));
+      const beforeAutoStateCount = relayedPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-auto-state-run',
+          sessionId: 'deck_hard_brain',
+          ts: base + 8100,
+          seq: 22,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'running', automation: true },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(relayedPayloads.length).toBe(beforeAutoStateCount);
+      const snapAfterAuto = bridge.getLiveActivitySessionsSnapshot().mainSessions[0];
+      expect(snapAfterAuto?.state).toBe('running');
+      expect(snapAfterAuto?.startedAt).toBeUndefined();
+      expect(snapAfterAuto?.detail).toBe('Turn answer before idle at 7900');
+
+      (bridge as any).activeDispatchIds.set('deck_hard_brain', 'disp-1');
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-auto-state-idle',
+          sessionId: 'deck_hard_brain',
+          ts: base + 8200,
+          seq: 23,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'idle', automation: true },
+        },
+      }));
+      expect(bridge.getLiveActivitySessionsSnapshot().mainSessions[0]?.state).toBe('idle');
+      expect((bridge as any).activeDispatchIds.has('deck_hard_brain')).toBe(false);
     } finally {
       daemonWs.close();
       fetchSpy.mockRestore();

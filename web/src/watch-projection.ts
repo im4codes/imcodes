@@ -451,6 +451,7 @@ export class WatchProjectionStore {
   private liveActivityToolSummaryBySession = new Map<string, { detail: string; updatedAt: number }>();
   private liveActivityStreamingDetailBySession = new Map<string, { detail: string; updatedAt: number }>();
   private liveActivityLastStreamingNotifyAtBySession = new Map<string, number>();
+  private liveActivityLastTerminalTsBySession = new Map<string, number>();
   private liveActivityHintListeners = new Set<() => void>();
   private apiKeyOverride: string | null | undefined = undefined;
 
@@ -610,6 +611,7 @@ export class WatchProjectionStore {
       this.liveActivityToolSummaryBySession.clear();
       this.liveActivityStreamingDetailBySession.clear();
       this.liveActivityLastStreamingNotifyAtBySession.clear();
+      this.liveActivityLastTerminalTsBySession.clear();
       this.generatedAt = 0;
       this.notifyLiveActivityHints();
       this.maybePush(true);
@@ -743,6 +745,10 @@ export class WatchProjectionStore {
   }
 
   onSessionIdle(sessionName: string, timestamp = this.now()): boolean {
+    const prevTerminal = this.liveActivityLastTerminalTsBySession.get(sessionName);
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp) && (prevTerminal === undefined || timestamp > prevTerminal)) {
+      this.liveActivityLastTerminalTsBySession.set(sessionName, timestamp);
+    }
     this.openToolCountBySession.delete(sessionName);
     const hasOpenToolKey = (this.openToolKeysBySession.get(sessionName)?.size ?? 0) > 0;
     const clearedTransient = !hasOpenToolKey && this.syncLiveActivityStartedAt(sessionName, 'idle', timestamp);
@@ -790,6 +796,8 @@ export class WatchProjectionStore {
     const isStreaming = isRecord(event.payload) && event.payload.streaming === true;
     const allowLiveActivityStart = !isPrivate && !isAutomation;
     const eventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : this.now();
+    const lastTerminalTs = this.liveActivityLastTerminalTsBySession.get(event.sessionId);
+    const beforeTerminalFence = lastTerminalTs !== undefined && eventTs < lastTerminalTs;
     const queueEvent = queueEventFromTimelineEvent(event);
     if (queueEvent) {
       changed = this.applyQueueEvent(queueEvent) || changed;
@@ -801,7 +809,7 @@ export class WatchProjectionStore {
     }
     if (event.type === 'user.message') {
       this.pendingUserCancelStopBySession.delete(event.sessionId);
-      if (!isPrivate && !isAutomation && !isStreaming) {
+      if (!isPrivate && !isAutomation && !isStreaming && !beforeTerminalFence) {
         const detail = cleanStrictLiveActivityDetail(event.payload?.text);
         if (detail) {
           const prev = this.liveActivityDetailBySession.get(event.sessionId);
@@ -847,7 +855,7 @@ export class WatchProjectionStore {
       } else {
         this.openToolCountBySession.set(event.sessionId, (this.openToolCountBySession.get(event.sessionId) ?? 0) + 1);
       }
-      if (!isPrivate && !isAutomation && !isStreaming && !isAskQuestionToolName(event.payload?.tool)) {
+      if (!isPrivate && !isAutomation && !isStreaming && !beforeTerminalFence && !isAskQuestionToolName(event.payload?.tool)) {
         const summary = extractLiveActivityToolSummary(event.payload);
         if (summary) {
           const prevCompleted = this.liveActivityDetailBySession.get(event.sessionId);
@@ -903,7 +911,13 @@ export class WatchProjectionStore {
         this.pendingUserCancelStopBySession.delete(event.sessionId);
       }
       if (state) {
-        const shouldTrackLiveState = !isPrivate && !(isAutomation && this.isLiveActivityActiveState(state));
+        if (this.isLiveActivityTerminalState(state) && (lastTerminalTs === undefined || eventTs > lastTerminalTs)) {
+          this.liveActivityLastTerminalTsBySession.set(event.sessionId, eventTs);
+        }
+        const shouldTrackLiveState =
+          !isPrivate
+          && !(isAutomation && this.isLiveActivityActiveState(state))
+          && !(this.isLiveActivityActiveState(state) && beforeTerminalFence);
         if (shouldTrackLiveState && this.syncLiveActivityStartedAt(event.sessionId, state, eventTs)) {
           liveHintChanged = true;
         }
@@ -911,7 +925,7 @@ export class WatchProjectionStore {
       }
     }
     if (isRunningTimelineEvent(event)) {
-      if (allowLiveActivityStart && this.syncLiveActivityStartedAt(event.sessionId, 'working', eventTs)) {
+      if (allowLiveActivityStart && !beforeTerminalFence && this.syncLiveActivityStartedAt(event.sessionId, 'working', eventTs)) {
         liveHintChanged = true;
       }
       changed = this.updateSessionState(event.sessionId, 'working', false, eventTs) || changed;
@@ -923,7 +937,7 @@ export class WatchProjectionStore {
     const text = typeof event.payload.text === 'string' ? event.payload.text : '';
     if (isStreaming) {
       if (!isPrivate && text) this.assistantTextBySession.set(event.sessionId, text);
-      if (!isPrivate && !isAutomation) {
+      if (!isPrivate && !isAutomation && !beforeTerminalFence) {
         const row = this.sessionsByName.get(event.sessionId);
         const isActive = this.liveActivityStartedAtBySession.has(event.sessionId)
           || (row ? this.isLiveActivityActiveState(row.state) : false);
@@ -956,7 +970,7 @@ export class WatchProjectionStore {
       if (liveHintChanged) this.notifyLiveActivityHints();
       return changed;
     }
-    if (!isPrivate && !isAutomation) {
+    if (!isPrivate && !isAutomation && !beforeTerminalFence) {
       const cleaned = cleanStrictLiveActivityDetail(text);
       if (cleaned) {
         const prev = this.liveActivityDetailBySession.get(event.sessionId);
@@ -1227,6 +1241,11 @@ export class WatchProjectionStore {
         this.liveActivityStreamingDetailBySession.delete(key);
         this.liveActivityLastStreamingNotifyAtBySession.delete(key);
         hintsPruned = true;
+      }
+    }
+    for (const key of [...this.liveActivityLastTerminalTsBySession.keys()]) {
+      if (!nextSessions.has(key)) {
+        this.liveActivityLastTerminalTsBySession.delete(key);
       }
     }
     for (const key of [...this.assistantTextBySession.keys()]) {

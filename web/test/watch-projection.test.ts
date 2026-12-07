@@ -1329,6 +1329,17 @@ describe('watch projection store', () => {
       type: 'assistant.text',
       payload: { text: 'Automation finished text must not become hint', streaming: false, automation: true },
     });
+    // Exact App double-call sequence for automation session.state: handleTimelineEvent + updateSessionState(..., false)
+    store.handleTimelineEvent({
+      eventId: 'evt-auto-state',
+      sessionId: 'deck_idle_main',
+      ts: 51_300,
+      seq: 4,
+      epoch: 1,
+      type: 'session.state',
+      payload: { state: 'running', automation: true },
+    });
+    store.updateSessionState('deck_idle_main', 'running', false);
     expect(listener.mock.calls.length).toBe(callsInitial);
     expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
 
@@ -1354,6 +1365,47 @@ describe('watch projection store', () => {
     expect(store.getSnapshot().sessions.find((s) => s.sessionName === 'deck_idle_main')?.previewText).toBe(
       'Streaming reply active during turn only',
     );
+
+    // Post-idle terminal fence: late pre-idle streaming/tool events must NOT resurrect timer or hint
+    setNow(54_100);
+    store.handleTimelineEvent({
+      eventId: 'evt-late-preidle-stream',
+      sessionId: 'deck_idle_main',
+      ts: 53_500,
+      seq: 11,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Late pre-idle stream fragment must not revive timer', streaming: true },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-late-preidle-tool',
+      sessionId: 'deck_idle_main',
+      ts: 53_600,
+      seq: 12,
+      epoch: 1,
+      type: 'tool.call',
+      payload: { tool: 'Bash', toolSummary: 'Late pre-idle tool call' },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toBeUndefined();
+
+    // A genuinely NEW post-idle turn (ts >= 54_000) IS allowed to start timer and show live detail
+    setNow(54_500);
+    store.handleTimelineEvent({
+      eventId: 'evt-new-turn-stream',
+      sessionId: 'deck_idle_main',
+      ts: 54_500,
+      seq: 13,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Brand new post-idle stream turn starts cleanly', streaming: true },
+    });
+    expect(store.getLiveActivityMainSessionHint('deck_idle_main', 'srv-1')).toMatchObject({
+      detail: 'Brand new post-idle stream turn starts cleanly',
+      detailKind: 'reply',
+      startedAt: 54_500,
+      updatedAt: 54_500,
+    });
+    store.onSessionIdle('deck_idle_main', 54_600);
 
     // Incognito -> public switch: private assistant text must not leak via preview/hint
     store.handleTimelineEvent({

@@ -23232,6 +23232,27 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           },
         ]);
       });
+
+      await act(async () => {
+        ws1.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-auto-state-check',
+            sessionId: 'deck_srv1_a',
+            ts: baseTs + 2500,
+            type: 'session.state',
+            payload: { state: 'running', automation: true },
+          },
+        });
+      });
+      expect(vi.mocked(watchProjectionStore.handleTimelineEvent)).toHaveBeenCalledWith(
+        expect.objectContaining({ eventId: 'evt-auto-state-check' }),
+      );
+      expect(vi.mocked(watchProjectionStore.updateSessionState)).toHaveBeenCalledWith(
+        'deck_srv1_a',
+        'running',
+        false,
+      );
     } finally {
       clearGlobalTaskModeSessionState();
       vi.mocked(watchProjectionStore.subscribeLiveActivityHints!).mockImplementation(() => vi.fn());

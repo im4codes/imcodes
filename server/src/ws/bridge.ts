@@ -3240,6 +3240,8 @@ export class WsBridge {
   private liveActivityStartedAtBySession = new Map<string, number>();
   /** Streaming/automation eventIds stored in recentTextBySession that must never leak to Live Activity. */
   private liveActivityExcludedRecentEventIds = new Map<string, Set<string>>();
+  /** Latest terminal timeline timestamp per main session to fence stale pre-idle Live Activity replays. */
+  private liveActivityLastTerminalTsBySession = new Map<string, number>();
   /** Content-bearing timeline events discarded because nobody was subscribed. */
   private timelineNoSubscriberDrops = 0;
   private lastTimelineNoSubscriberLogAt = 0;
@@ -6801,6 +6803,7 @@ export class WsBridge {
         this.liveActivityToolSummaryBySession.clear();
         this.liveActivityStartedAtBySession.clear();
         this.liveActivityExcludedRecentEventIds.clear();
+        this.liveActivityLastTerminalTsBySession.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -7692,6 +7695,7 @@ export class WsBridge {
         this.liveActivityToolSummaryBySession.clear();
         this.liveActivityStartedAtBySession.clear();
         this.liveActivityExcludedRecentEventIds.clear();
+        this.liveActivityLastTerminalTsBySession.clear();
         if (this.db) {
           void flushSessionTextTailCacheForServer(this.db, this.serverId).catch((err) =>
             logger.warn({ err, serverId: this.serverId }, 'Failed to flush session_text_tail_cache on disconnect'),
@@ -10137,6 +10141,7 @@ export class WsBridge {
     if (clearCompleted) {
       this.liveActivityCompletedTextBySession.delete(sessionName);
       this.liveActivityExcludedRecentEventIds.delete(sessionName);
+      this.liveActivityLastTerminalTsBySession.delete(sessionName);
       this.recentTextBySession.delete(sessionName);
     }
   }
@@ -10236,14 +10241,18 @@ export class WsBridge {
     };
   }
 
-  private updateAuthoritativeSessionState(sessionName: string, state: string): void {
+  private updateAuthoritativeSessionState(
+    sessionName: string,
+    state: string,
+    suppressLiveActivity = false,
+  ): void {
     const main = this.activeMainSessions.get(sessionName);
     const prevState = main?.state ?? this.activeSubSessions.get(sessionName)?.state;
     if (main) {
       this.activeMainSessions.set(sessionName, { ...main, state });
       if (!this.incognitoSessions.has(sessionName)) {
         if (isWorkingSessionState(state) || state === 'permission') {
-          if (!this.liveActivityStartedAtBySession.has(sessionName)) {
+          if (!suppressLiveActivity && !this.liveActivityStartedAtBySession.has(sessionName)) {
             this.liveActivityStartedAtBySession.set(sessionName, Date.now());
           }
         } else {
@@ -10257,7 +10266,7 @@ export class WsBridge {
     if (sub) this.activeSubSessions.set(sessionName, { ...sub, state });
     if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(sessionName);
     this.scheduleAutoUpgradeFlushAtIdleBoundary();
-    if (prevState !== state && !this.incognitoSessions.has(sessionName)) {
+    if (!suppressLiveActivity && prevState !== state && !this.incognitoSessions.has(sessionName)) {
       this.maybeScheduleLiveActivityUpdate();
     }
   }
@@ -11233,9 +11242,14 @@ export class WsBridge {
               && (payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error')
               ? this.clearPendingLiveActivityQuestionState(sessionId)
               : false;
-            if (payload.automation !== true) {
-              this.updateAuthoritativeSessionState(sessionId, payload.state);
+            if (!isPrivate && (payload.state === 'idle' || payload.state === 'stopped' || payload.state === 'error')) {
+              const stateTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : Date.now();
+              const prevTerm = this.liveActivityLastTerminalTsBySession.get(sessionId);
+              if (prevTerm === undefined || stateTs > prevTerm) {
+                this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
+              }
             }
+            this.updateAuthoritativeSessionState(sessionId, payload.state, payload.automation === true);
             if (hadPendingQuestion) {
               this.maybeScheduleLiveActivityUpdate();
             }
@@ -12244,6 +12258,8 @@ export class WsBridge {
     const isStreaming = payload?.streaming === true;
     const rawTs = rawEvent.ts;
     if (typeof rawTs !== 'number' || !Number.isFinite(rawTs)) return false;
+    const lastTerminalTs = this.liveActivityLastTerminalTsBySession.get(sessionId);
+    if (lastTerminalTs !== undefined && rawTs < lastTerminalTs) return false;
     const isWithinPushWindow = Date.now() - rawTs <= 5 * 60 * 1000;
     const rawEventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim()
       ? rawEvent.eventId.trim()

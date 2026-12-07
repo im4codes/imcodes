@@ -808,45 +808,55 @@ export function buildLiveActivityProjection(
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
     waitingSessionCount += 1;
-    const questionDetail = cleanLiveActivityItemDetail(q.questions?.[0]?.question)
-      ?? cleanLiveActivityItemDetail(q.questions?.[0]?.header);
-    if (!firstQuestionDetail && questionDetail) {
-      firstQuestionDetail = questionDetail;
-    }
-    const questionEnrichment = {
-      ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
-      ...(hasTaskEnrichment || includeKey
-        ? {
-            stage: LIVE_ACTIVITY_STAGE_WAITING,
-            detail: questionDetail,
-            isAbnormal: true,
-          }
-        : {}),
-      ...(scopedServerId ? { serverId: scopedServerId } : {}),
-      sessionName: cleanLiveActivityItemId(q.sessionName),
-    };
     const main = lookupMain(q.sessionName, scopedServerId);
+    const strictQuestionDetail = cleanStrictLiveActivityDetail(q.questions?.[0]?.question)
+      ?? cleanStrictLiveActivityDetail(q.questions?.[0]?.header);
+    const legacyQuestionDetail = cleanLiveActivityItemDetail(q.questions?.[0]?.question)
+      ?? cleanLiveActivityItemDetail(q.questions?.[0]?.header);
     if (main) {
       const label = main.label?.trim() || main.project?.trim() || main.name;
       const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', main.name));
       const mainStartedAt = normalizeLiveActivityEpochMs(main.startedAt);
-      const effectiveRawDetail = questionDetail ?? main.detail;
-      const effectiveDetailKind = questionDetail ? undefined : main.detailKind;
+      const effectiveRawDetail = strictQuestionDetail ?? main.detail;
+      const effectiveDetailKind = strictQuestionDetail ? undefined : main.detailKind;
       const mainDetail = formatLiveActivityMainDetail(
         effectiveRawDetail,
         effectiveDetailKind,
         linkedTask?.progress,
         options?.locale,
       );
+      if (!firstQuestionDetail && mainDetail) {
+        firstQuestionDetail = mainDetail;
+      }
       fullItems.push(
         toLiveActivityItem(label, main.agentType, 'waiting', {
-          ...questionEnrichment,
+          ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
+          ...(hasTaskEnrichment || includeKey
+            ? { stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: true }
+            : {}),
           ...(mainStartedAt !== undefined ? { startedAt: mainStartedAt } : {}),
           ...(mainDetail ? { detail: mainDetail } : {}),
+          ...(scopedServerId ? { serverId: scopedServerId } : {}),
+          sessionName: cleanLiveActivityItemId(q.sessionName),
         }),
       );
       continue;
     }
+    if (!firstQuestionDetail && legacyQuestionDetail) {
+      firstQuestionDetail = legacyQuestionDetail;
+    }
+    const questionEnrichment = {
+      ...(includeKey ? { key: cleanLiveActivityItemId(`question:${scopedServerId ?? ''}:${q.sessionName}`) } : {}),
+      ...(hasTaskEnrichment || includeKey
+        ? {
+            stage: LIVE_ACTIVITY_STAGE_WAITING,
+            detail: legacyQuestionDetail,
+            isAbnormal: true,
+          }
+        : {}),
+      ...(scopedServerId ? { serverId: scopedServerId } : {}),
+      sessionName: cleanLiveActivityItemId(q.sessionName),
+    };
     const sub = lookupSub(q.sessionName, scopedServerId);
     if (sub) {
       const label = sub.label?.trim() || sub.sessionName;
