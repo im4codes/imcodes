@@ -21,6 +21,7 @@ import {
   replicateSupersedeProjectionDirect,
   type ProcessedContextReplicationCredentials,
 } from './processed-context-replication.js';
+import type { RefreshSharedMachineAuthorityFn } from '../daemon/shared-machine-authority.js';
 
 export interface SaveObservationOk {
   status: 'ok';
@@ -49,6 +50,7 @@ export interface MemoryWriteToolDeps {
   writeProcessedProjection?: (input: WriteProcessedProjectionInput) => ProcessedContextProjection;
   loadCredentials?: () => Promise<ProcessedContextReplicationCredentials | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   /** Internal caller-verified replacement target for atomic server-side publish+supersede. */
   supersedeTargetId?: string;
   supersedeTargetNamespace?: ContextNamespace;
@@ -246,6 +248,8 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
     const effectiveCreds: ProcessedContextReplicationCredentials = {
       ...creds,
       ...(resolvedSharedMachineAuthority !== undefined ? { sharedMachineAuthority: resolvedSharedMachineAuthority } : {}),
+      ...(deps.loadSharedMachineAuthority ? { loadSharedMachineAuthority: deps.loadSharedMachineAuthority } : {}),
+      ...(deps.refreshSharedMachineAuthority ? { refreshSharedMachineAuthority: deps.refreshSharedMachineAuthority } : {}),
     };
 
     const normSummary = normalizeSummaryForFingerprint(content);

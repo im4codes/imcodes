@@ -1237,38 +1237,54 @@ async function refreshLiveSessionSharedMachineAuthority(params: {
   expectedInstanceId?: string;
   expectedRuntimeEpoch?: string;
   usedAuthority: string | null;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
 }) {
   if (!params.sessionName) return { ok: false as const };
   const { getTransportRuntime } = await import('../agent/session-manager.js');
-  const session = getSession(params.sessionName);
-  if (
-    !session
-    || session.state === 'stopped'
-    || typeof session.sessionInstanceId !== 'string'
-    || !session.sessionInstanceId
-    || typeof session.runtimeEpoch !== 'string'
-    || !session.runtimeEpoch
-    || (params.expectedInstanceId !== undefined && params.expectedInstanceId !== session.sessionInstanceId)
-    || (params.expectedRuntimeEpoch !== undefined && params.expectedRuntimeEpoch !== session.runtimeEpoch)
-  ) {
+  const readVerifiedRuntime = () => {
+    const session = getSession(params.sessionName);
+    if (
+      !session
+      || session.state === 'stopped'
+      || typeof session.sessionInstanceId !== 'string'
+      || !session.sessionInstanceId
+      || typeof session.runtimeEpoch !== 'string'
+      || !session.runtimeEpoch
+      || (params.expectedInstanceId !== undefined && params.expectedInstanceId !== session.sessionInstanceId)
+      || (params.expectedRuntimeEpoch !== undefined && params.expectedRuntimeEpoch !== session.runtimeEpoch)
+    ) {
+      return { ok: false as const };
+    }
+    return {
+      ok: true as const,
+      identity: {
+        sessionInstanceId: session.sessionInstanceId,
+        runtimeEpoch: session.runtimeEpoch,
+      },
+      sessionRunning: session.state === 'running',
+      runtime: getTransportRuntime(session.name),
+    };
+  };
+  const initialRuntime = readVerifiedRuntime();
+  if (!initialRuntime.ok) {
     return { ok: false as const };
   }
-  const runtime = getTransportRuntime(session.name);
   const result = await refreshOwnerTurnAuthorityForSession({
-    sessionName: session.name,
-    identity: {
-      sessionInstanceId: session.sessionInstanceId,
-      runtimeEpoch: session.runtimeEpoch,
-    },
+    sessionName: params.sessionName,
+    identity: initialRuntime.identity,
     usedAuthority: params.usedAuthority,
-    sessionRunning: session.state === 'running',
-    runtime,
+    sessionRunning: initialRuntime.sessionRunning,
+    runtime: initialRuntime.runtime,
+    getRuntime: getTransportRuntime,
+    verifyRuntimeIdentity: readVerifiedRuntime,
+    ...(params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : {}),
   });
   return { ok: true as const, result };
 }
 
 function createDaemonSessionSharedMachineAuthorityRefresher(
   caller: McpRuntimeCaller,
+  verifyCliControl?: () => Promise<CliControlVerifyResult>,
 ) {
   const sessionName = caller.sessionName?.trim() ?? '';
   const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
@@ -1292,6 +1308,7 @@ function createDaemonSessionSharedMachineAuthorityRefresher(
       expectedInstanceId: boundInstanceId,
       expectedRuntimeEpoch: boundRuntimeEpoch,
       usedAuthority,
+      ...(verifyCliControl ? { verifyCliControl } : {}),
     });
     if (!refreshed.ok) {
       return { retry: false as const, reason: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR };
@@ -1307,15 +1324,15 @@ export async function invokeDaemonMemoryMcpTool(
   opts?: { verifyCliControl?: () => Promise<CliControlVerifyResult> },
 ): Promise<Record<string, unknown>> {
   const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl);
-  const refreshSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityRefresher(caller);
+  const refreshSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityRefresher(caller, opts?.verifyCliControl);
   const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
     import('./memory-mcp-tools.js'),
     import('./task-pairs/legacy-tools.js'),
   ]);
   const handlers = createMemoryMcpToolHandlers(caller, {
     cronOptions: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
-    memorySearchOptions: { loadSharedMachineAuthority },
-    orchestratorDeps: { loadSharedMachineAuthority },
+    memorySearchOptions: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
+    orchestratorDeps: { loadSharedMachineAuthority, refreshSharedMachineAuthority },
   });
   return withPairsLegacyTools(caller.sessionName, handlers)[tool](input) as Promise<Record<string, unknown>>;
 }
@@ -1340,6 +1357,7 @@ async function invokeDaemonExecutionPoolMcpTool(
   const supervisionDeps = createSupervisionMcpToolDeps();
   const defaultsOptions = {
     loadSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityLoader(caller, opts?.verifyCliControl),
+    refreshSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityRefresher(caller, opts?.verifyCliControl),
   };
   const handlers = createExecutionPoolMcpToolHandlers(caller, {
     getDefaults: async () => {
@@ -1842,6 +1860,7 @@ export async function startHookServer(
           expectedInstanceId,
           expectedRuntimeEpoch,
           usedAuthority,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (!refreshed.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -1954,6 +1973,7 @@ export async function startHookServer(
           expectedInstanceId,
           expectedRuntimeEpoch,
           usedAuthority,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (!refreshed.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -2014,6 +2034,7 @@ export async function startHookServer(
           expectedInstanceId,
           expectedRuntimeEpoch,
           usedAuthority,
+          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
         });
         if (!refreshed.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });

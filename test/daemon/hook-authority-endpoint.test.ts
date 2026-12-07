@@ -60,7 +60,9 @@ import {
   isLegacyCompatibleHookPortFile,
 } from '../../shared/hook-authority.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import {
+  bindProcessSharedMachineActivity,
   bindProcessSharedMachineCommand,
   clearProcessSharedMachineAuthoritiesForTests,
 } from '../../src/daemon/shared-machine-authority-context.js';
@@ -901,6 +903,60 @@ describe('hook endpoint authority against a real listener', () => {
         reason: 'participant_turn_forbidden',
       });
       expect(wsRefreshCalls).toHaveLength(1);
+
+      // Stale runtimeEpoch against live /shared-machine-authority/refresh fails closed with HTTP 409
+      const refreshStaleEpoch = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: ownerSession,
+        resourceOwner: { sessionName: ownerSession, sessionInstanceId: 'inst-own', runtimeEpoch: 'ep-old-epoch' },
+        resolveHookAuthority: async () => ({ ok: true, port: started.port, owner: null }),
+      });
+      await expect(refreshStaleEpoch('trg_stale_hook_owner')).resolves.toEqual({
+        retry: false,
+        reason: 'refresh_hook_failed',
+      });
+
+      // Local external-CLI / scheduled wakeup turn on verified CLI-control host recovers cleanly while mixed human turn stays blocked
+      const wakeupSession = `deck_wakeup_${Date.now()}`;
+      const wakeupRecord = {
+        name: wakeupSession,
+        state: 'running',
+        sessionInstanceId: 'inst-wake',
+        runtimeEpoch: 'ep-wake',
+        projectName: 'hook-refresh',
+      };
+      getSessionMock.mockImplementation((name: string) => (name === wakeupSession ? wakeupRecord : null));
+      listSessionsMock.mockReturnValue([wakeupRecord]);
+      bindProcessSharedMachineActivity(
+        wakeupSession,
+        { sessionInstanceId: 'inst-wake', runtimeEpoch: 'ep-wake' },
+        { kind: 'participant', actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+        { now: Date.now(), sessionRunning: true },
+      );
+      const { closeHookServer } = await import('../../src/daemon/hook-server.js');
+      const { resetDaemonCliControlState, setDaemonCliControlEnabled } = await import('../../src/daemon/cli-control-state.js');
+      const { rmSync, mkdtempSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const { tmpdir } = await import('node:os');
+      const cliHome = mkdtempSync(join(tmpdir(), 'imcodes-hook-cli-'));
+      setDaemonCliControlEnabled(true, { sharedHost: false });
+      const cliServer = await import('../../src/daemon/hook-server.js').then((m) =>
+        m.startHookServer(vi.fn(), {
+          authorityHome: cliHome,
+          verifyCliControl: async () => ({ enabled: true, sharedHost: false }),
+        }),
+      );
+      try {
+        const loadWakeup = createSessionSharedMachineAuthorityLoader({
+          callerSessionName: wakeupSession,
+          resourceOwner: { sessionName: wakeupSession, sessionInstanceId: 'inst-wake', runtimeEpoch: 'ep-wake' },
+          resolveHookAuthority: async () => ({ ok: true, port: cliServer.port, owner: null }),
+        });
+        await expect(loadWakeup()).resolves.toBeNull();
+      } finally {
+        resetDaemonCliControlState();
+        await closeHookServer(cliServer.server);
+        rmSync(cliHome, { recursive: true, force: true });
+      }
     } finally {
       setActiveServerLink(null);
       clearProcessSharedMachineAuthoritiesForTests();

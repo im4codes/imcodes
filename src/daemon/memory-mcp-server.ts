@@ -505,8 +505,17 @@ export function createMemoryMcpServer(
   const effectiveExactStoreToolDeps: ExactStoreMcpToolDeps = {
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
-    ...(toolDeps.cronOptions?.loadSharedMachineAuthority
-      ? { clientOptions: { loadSharedMachineAuthority: toolDeps.cronOptions.loadSharedMachineAuthority } }
+    ...(toolDeps.cronOptions?.loadSharedMachineAuthority || toolDeps.cronOptions?.refreshSharedMachineAuthority
+      ? {
+          clientOptions: {
+            ...(toolDeps.cronOptions?.loadSharedMachineAuthority
+              ? { loadSharedMachineAuthority: toolDeps.cronOptions.loadSharedMachineAuthority }
+              : {}),
+            ...(toolDeps.cronOptions?.refreshSharedMachineAuthority
+              ? { refreshSharedMachineAuthority: toolDeps.cronOptions.refreshSharedMachineAuthority }
+              : {}),
+          },
+        }
       : {}),
     ...exactStoreToolDeps,
   };
@@ -524,7 +533,10 @@ export function createMemoryMcpServer(
     || executionPoolToolDeps.loadKnowledge
     || executionPoolToolDeps.saveKnowledge,
   );
-  const defaultsOptions = { loadSharedMachineAuthority: toolDeps.cronOptions?.loadSharedMachineAuthority };
+  const defaultsOptions = {
+    loadSharedMachineAuthority: toolDeps.cronOptions?.loadSharedMachineAuthority,
+    refreshSharedMachineAuthority: toolDeps.cronOptions?.refreshSharedMachineAuthority,
+  };
   for (const [name, tool] of registerExecutionPoolMcpTools(server, caller, {
     ...(toolDeps.invokeDaemonExecutionPoolTool && !hasCustomExecutionPoolPersistence
       ? { invokeDaemonTool: toolDeps.invokeDaemonExecutionPoolTool }
@@ -750,14 +762,17 @@ export function mergeDefaultToolDeps(
     },
     voiceHotwordsClientOptions: {
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.voiceHotwordsClientOptions,
     },
     memorySearchOptions: {
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.memorySearchOptions,
     },
     orchestratorDeps: {
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.orchestratorDeps,
     },
     pairTitleTurn: toolDeps.pairTitleTurn ?? (postSharedMachineAuthorityHook
@@ -997,6 +1012,7 @@ export function mergeDefaultToolDeps(
     cloudDocsDeps: toolDeps.cloudDocsDeps ?? createDaemonCloudDocsToolDeps({
       ...(bridgeDeps.env || bridgeDeps.hookCredential ? { env: initialBridgeEnv } : {}),
       loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
     }),
     sendDeps: {
       ...toolDeps.sendDeps,
@@ -1154,6 +1170,9 @@ export function createMemoryMcpServerFromEnv(options: MemoryMcpServerOptions = {
           ...(loadTurnAuthorityState
             ? { loadTurnAuthorityState }
             : { loadSharedMachineAuthority: explicitLoadSharedAuthority }),
+          ...(mergedDeps.cronOptions?.refreshSharedMachineAuthority
+            ? { refreshSharedMachineAuthority: mergedDeps.cronOptions.refreshSharedMachineAuthority }
+            : {}),
           resolveCallerPartitionKey: () => [
             caller.transport,
             caller.serverId ?? '',

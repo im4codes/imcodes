@@ -480,6 +480,137 @@ export async function issueSharedMachineAuthorityForSession(
   });
 }
 
+export function revokeOwnerTurnAuthorityHashIfPresent(
+  serverId: string,
+  rootSessionName: string,
+  tokenHash: string | undefined,
+): boolean {
+  const normalized = tokenHash?.trim().toLowerCase();
+  if (!normalized) return false;
+  const existing = grantsByHash.get(normalized);
+  if (!existing || existing.serverId !== serverId || existing.rootSessionName !== rootSessionName) return false;
+  if (existing.kind !== 'owner') return false;
+  return deleteGrantByHash(normalized);
+}
+
+export type OwnerRefreshEligibilityResult =
+  | { ok: true; mode: 'absent_owner'; rootSessionName: string; projectName: string }
+  | {
+      ok: false;
+      reason:
+        | 'participant_turn_forbidden'
+        | 'permission_denied'
+        | 'session_not_found'
+        | 'shared_tree_turn_unverified'
+        | 'unavailable';
+    };
+
+/**
+ * Verify strictly from PostgreSQL + live RAM grant state whether an owner turn-authority
+ * refresh request on `sessionName` can safely clear stale `trg_` and continue in
+ * cross-pod `absent_owner` mode across restarts and Pod rolls.
+ */
+export async function resolveOwnerRefreshEligibility(
+  db: Database,
+  input: {
+    serverId: string;
+    ownerUserId: string;
+    sessionName: string;
+    staleTokenHash?: string;
+    now?: number;
+  },
+): Promise<OwnerRefreshEligibilityResult> {
+  const now = input.now ?? Date.now();
+  if (
+    typeof (db as { queryOne?: unknown })?.queryOne !== 'function'
+    || typeof (db as { query?: unknown })?.query !== 'function'
+  ) {
+    return { ok: false, reason: 'unavailable' };
+  }
+  if (input.staleTokenHash && isTokenHashParticipantGrant(input.serverId, input.staleTokenHash, now)) {
+    return { ok: false, reason: 'participant_turn_forbidden' };
+  }
+  const binding = await readSessionBinding(db, input.serverId, input.sessionName);
+  if (!binding) {
+    return { ok: false, reason: 'session_not_found' };
+  }
+  if (!await isVerifiedRealServerOwner(db, input.serverId, input.ownerUserId, now)) {
+    return { ok: false, reason: 'permission_denied' };
+  }
+  if (hasActiveParticipantGrantForTree(input.serverId, binding.rootSessionName, now)) {
+    return { ok: false, reason: 'participant_turn_forbidden' };
+  }
+  const treeSessionNames = Array.from(new Set([
+    binding.rootSessionName,
+    ...(binding.parentSessionName ? [binding.parentSessionName] : []),
+    input.sessionName,
+  ].filter(Boolean)));
+  const treeSubIds = Array.from(new Set([
+    ...(binding.subSessionId ? [binding.subSessionId] : []),
+    ...binding.ancestorSubSessionIds,
+  ].filter(Boolean)));
+  const shareResult = await db.query<{ shared?: boolean }>(
+    `SELECT (
+       EXISTS (
+         SELECT 1 FROM server_shares
+          WHERE server_id = $1
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > $2)
+       )
+       OR EXISTS (
+         SELECT 1 FROM session_shares
+          WHERE server_id = $1
+            AND session_name = ANY($3::text[])
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > $2)
+       )
+       OR EXISTS (
+         WITH RECURSIVE tree_subs(id) AS (
+           SELECT id FROM sub_sessions
+            WHERE server_id = $1 AND closed_at IS NULL AND parent_session = ANY($3::text[])
+           UNION
+           SELECT ss.id FROM sub_sessions ss
+           JOIN tree_subs t ON ss.parent_session = ('deck_sub_' || t.id)
+            WHERE ss.server_id = $1 AND ss.closed_at IS NULL
+         )
+         SELECT 1 FROM sub_session_shares sh
+          WHERE sh.server_id = $1
+            AND sh.revoked_at IS NULL
+            AND (sh.expires_at IS NULL OR sh.expires_at > $2)
+            AND (
+              sh.sub_session_id = ANY($4::text[])
+              OR sh.sub_session_id IN (SELECT id FROM tree_subs)
+            )
+       )
+     ) AS shared`,
+    [input.serverId, now, treeSessionNames, treeSubIds],
+  ) as unknown;
+  const shareRows = Array.isArray(shareResult)
+    ? shareResult
+    : (shareResult as { rows?: Array<{ shared?: boolean }> })?.rows;
+  if (shareRows?.[0]?.shared) {
+    return { ok: false, reason: 'shared_tree_turn_unverified' };
+  }
+  const hostExposed = await isSharedOrContributedServer(db, input.serverId, now);
+  if (hostExposed) {
+    const cliPolicy = await resolveHostCliControlPolicy(db, {
+      sourceServerId: input.serverId,
+      sourceOwnerUserId: input.ownerUserId,
+      authorityKind: 'absent',
+      now,
+    });
+    if (!cliPolicy.enabled) {
+      return { ok: false, reason: 'shared_tree_turn_unverified' };
+    }
+  }
+  return {
+    ok: true,
+    mode: 'absent_owner',
+    rootSessionName: binding.rootSessionName,
+    projectName: binding.projectName,
+  };
+}
+
 export async function issueOwnerMachineAuthorityForSession(
   db: Database,
   input: {

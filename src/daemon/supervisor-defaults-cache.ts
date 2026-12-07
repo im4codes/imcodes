@@ -43,7 +43,13 @@ import {
 } from '../../shared/supervision-config.js';
 import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonSharedMachineAuthority, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  readSharedMachineAuthorityInvalidationFromResponse,
+  resolveDaemonSharedMachineAuthority,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 
 const require = createRequire(import.meta.url);
 suppressSqliteExperimentalWarning();
@@ -125,6 +131,7 @@ let updateQueue: Promise<void> = Promise.resolve();
 
 interface SupervisorDefaultsRequestOptions {
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
 }
 
 export class SupervisorDefaultsAuthorityError extends Error {}
@@ -143,14 +150,25 @@ export async function refreshSupervisorDefaultsCache(options: SupervisorDefaults
   const request = ++refreshRequestVersion;
   const current = () => version === cacheRequestVersion && request > lastAppliedRefresh && pendingUpdates === 0;
   try {
-    const sharedMachineAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
     const creds = await loadCredentials();
     if (!creds) return;
-    const response = await fetch(
-      `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`,
+    const response = await withSharedMachineAuthorityRetry(
       {
-        method: 'GET',
-        headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority }),
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        const res = await fetch(
+          `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`,
+          {
+            method: 'GET',
+            headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+          },
+        );
+        return {
+          result: res,
+          authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+        };
       },
     );
     // Cache ordering can discard a stale value, but cannot turn a denied read into a cached success.
@@ -212,34 +230,64 @@ export async function updateSupervisorDefaultsCache(
   updateQueue = new Promise<void>((resolve) => { release = resolve; });
   await previous;
   try {
-    const sharedMachineAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+    let currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
     const creds = await loadCredentials();
     if (!creds) return null;
     const endpoint = `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`;
     const signal = AbortSignal.timeout(SUPERVISOR_DEFAULTS_UPDATE_TIMEOUT_MS);
     let value: SupervisorDefaultConfig;
     if (typeof update === 'function') {
-      const response = await fetch(endpoint, {
-        method: 'GET', signal, headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority }),
-      });
-      rejectScopeRefusal(response);
-      if (!response.ok) return null;
-      const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
+      const getResponse = await withSharedMachineAuthorityRetry(
+        {
+          initialAuthority: currentAuthority,
+          loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+          refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+        },
+        async (authority) => {
+          currentAuthority = authority;
+          const res = await fetch(endpoint, {
+            method: 'GET', signal, headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+          });
+          return {
+            result: res,
+            authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+          };
+        },
+      );
+      rejectScopeRefusal(getResponse);
+      if (!getResponse.ok) return null;
+      const body = await getResponse.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
       value = update(normalizeSupervisorDefaultConfig(body.defaults ?? null));
     } else {
       value = update;
     }
     // Recheck the live turn before a write that follows a read.
-    const headers = await resolveDaemonServerAuthHeaders(
-      typeof update === 'function' ? creds : { ...creds, sharedMachineAuthority },
-      { ...options, extraHeaders: { 'Content-Type': 'application/json' } },
+    const latestAuthority = typeof update === 'function'
+      ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
+      : currentAuthority;
+    const response = await withSharedMachineAuthorityRetry(
+      {
+        initialAuthority: latestAuthority,
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        const headers = daemonServerAuthHeaders(
+          { ...creds, sharedMachineAuthority: authority },
+          { 'Content-Type': 'application/json' },
+        );
+        const res = await fetch(endpoint, {
+          method: 'PUT',
+          signal,
+          headers,
+          body: JSON.stringify({ defaults: value }),
+        });
+        return {
+          result: res,
+          authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+        };
+      },
     );
-    const response = await fetch(endpoint, {
-      method: 'PUT',
-      signal,
-      headers,
-      body: JSON.stringify({ defaults: value }),
-    });
     rejectScopeRefusal(response);
     if (!response.ok) return null;
     const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };

@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { resetDaemonCliControlState, setDaemonCliControlEnabled } from '../../src/daemon/cli-control-state.js';
+import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
 import {
   PROCESS_SHARED_MACHINE_IDLE_GUARD_MS,
   PROCESS_SHARED_MACHINE_WINDOW_QUIET_MS,
   bindProcessSharedMachineActivity,
   bindProcessSharedMachineCommand,
+  clearAllDaemonTurnAuthoritiesOnDisconnect,
   clearProcessSharedMachineAuthoritiesForTests,
   readProcessSharedMachineAuthority,
   refreshOwnerTurnAuthorityForSession,
@@ -328,15 +331,104 @@ describe('process session: origin chain rows', () => {
     bindProcessSharedMachineCommand(SESSION, record, { data: 'late\r', ownerMachineAuthority: 'trg_stale_owner' }, 1_600);
     expect(readProcessSharedMachineAuthority(SESSION, identity, 1_700, true).authority).toBe('trg_fresh_owner');
 
-    // WS offline after stripping stale owner token -> bounded absent fallback (`null`)
-    const offlineFallback = await refreshOwnerTurnAuthorityForSession({
+    // WS offline WITHOUT verified CLI control or unshared host MUST fail closed (never blind fallback)
+    resetDaemonCliControlState();
+    const unverifiedOffline = await refreshOwnerTurnAuthorityForSession({
       sessionName: SESSION,
       identity,
       usedAuthority: 'trg_fresh_owner',
       sessionRunning: true,
       requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
     });
-    expect(offlineFallback).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+    expect(unverifiedOffline).toEqual({ retry: false, reason: 'ws_unavailable' });
+
+    // WS offline WITH verified CLI control / unshared host -> bounded absent_fallback (`null`)
+    setDaemonCliControlEnabled(true, { sharedHost: false });
+    const verifiedOfflineFallback = await refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_fresh_owner',
+      sessionRunning: true,
+      verifyCliControl: async () => ({ enabled: true, sharedHost: false }),
+      requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+    });
+    expect(verifiedOfflineFallback).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+    resetDaemonCliControlState();
+
+    // Null usedAuthority -> never issues WS refresh
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: null,
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: false, reason: 'no_stale_authority' });
+
+    // WS absent_owner confirmation clears owner trg_ (keeping superseded hash protection) and retries with null
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_cross_pod_stale' }, 1_800);
+    await expect(refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_cross_pod_stale',
+      sessionRunning: true,
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    })).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
+    expect(readProcessSharedMachineAuthority(SESSION, identity, 1_850, true)).toEqual(OPEN);
+
+    // Mid-flight WS disconnect (!fence.isCurrent()) MUST fail closed with ws_disconnected (NEVER absent_fallback)
+    clearProcessSharedMachineAuthoritiesForTests();
+    setDaemonCliControlEnabled(true, { sharedHost: false });
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_dc_race' }, 1_900);
+    setActiveServerLink({ send: () => {}, isConnected: () => true, getConnectionGeneration: () => 1 });
+    let releaseDcWs!: () => void;
+    const dcPromise = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_dc_race',
+      sessionRunning: true,
+      verifyCliControl: async () => ({ enabled: true, sharedHost: false }),
+      requestWsRefresh: async () => {
+        await new Promise<void>((resolve) => { releaseDcWs = resolve; });
+        return { ok: false, reason: 'ws_unavailable' };
+      },
+    });
+    while (!releaseDcWs) await new Promise((r) => setTimeout(r, 5));
+    clearAllDaemonTurnAuthoritiesOnDisconnect();
+    setActiveServerLink(null);
+    releaseDcWs();
+    await expect(dcPromise).resolves.toEqual({ retry: false, reason: 'ws_disconnected' });
+    resetDaemonCliControlState();
+
+    // Concurrent coalesced waiters run independent per-waiter verifyRuntimeIdentity checks
+    clearProcessSharedMachineAuthoritiesForTests();
+    bindProcessSharedMachineCommand(SESSION, record, { data: 'run\r', ownerMachineAuthority: 'trg_coal_race' }, 1_950);
+    let releaseCoal!: () => void;
+    let waiterBStale = false;
+    const wA = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_coal_race',
+      sessionRunning: true,
+      verifyRuntimeIdentity: () => ({ ok: true, identity, sessionRunning: true }),
+      requestWsRefresh: async () => {
+        await new Promise<void>((resolve) => { releaseCoal = resolve; });
+        return { ok: true, mode: 'absent_owner' };
+      },
+    });
+    const wB = refreshOwnerTurnAuthorityForSession({
+      sessionName: SESSION,
+      identity,
+      usedAuthority: 'trg_coal_race',
+      sessionRunning: true,
+      verifyRuntimeIdentity: () => (waiterBStale ? { ok: false } : { ok: true, identity, sessionRunning: true }),
+      requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+    });
+    while (!releaseCoal) await new Promise((r) => setTimeout(r, 5));
+    waiterBStale = true;
+    releaseCoal();
+    await expect(wA).resolves.toEqual({ retry: true, authority: null, source: 'ws_refresh' });
+    await expect(wB).resolves.toEqual({ retry: false, reason: 'stale_runtime' });
 
     // Re-bind owner, then start participant turn -> owner refresh MUST fail closed (never refreshes or falls back)
     clearProcessSharedMachineAuthoritiesForTests();

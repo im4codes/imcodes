@@ -693,4 +693,57 @@ describe('memory MCP recall search', () => {
       await cleanupIsolatedSharedContextDb(tempDir);
     }
   });
+
+  it('recovers stale owner trg_ once on 403 turn_authority_invalidated in cloud search', async () => {
+    const tempDir = await createIsolatedSharedContextDb('search-refresh-trg');
+    try {
+      let calls = 0;
+      const refreshes: Array<string | null> = [];
+      const fetchImpl = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ reason: 'shared_machine_authority_invalid' }), {
+            status: 403,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-IMCodes-Authority-Denial': 'turn_authority_invalidated',
+            },
+          });
+        }
+        return new Response(JSON.stringify({
+          results: [{
+            id: 'cloud-after-refresh',
+            projectId: 'repo-1',
+            class: 'recent_summary',
+            summary: 'Recovered cloud hit',
+            updatedAt: 300,
+            score: 0.95,
+            source: 'personal',
+            originServerId: 'srv-A',
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+
+      const result = await searchMcpMemoryRecall({
+        query: 'recovered hit',
+        namespace: { scope: 'personal', projectId: 'repo-1', userId: 'daemon-local' },
+        repo: 'repo-1',
+        includeLegacyPersonalOwner: true,
+        limit: 5,
+      }, {
+        fetchImpl,
+        credentials: { workerUrl: 'https://app.example.test', serverId: 'srv-self', token: 'server-token' },
+        loadSharedMachineAuthority: async () => 'trg_stale_search',
+        refreshSharedMachineAuthority: async (used) => {
+          refreshes.push(used);
+          return { retry: true, authority: null };
+        },
+      });
+      expect(refreshes).toEqual(['trg_stale_search']);
+      expect(calls).toBe(2);
+      expect(result.items.some((item) => item.projectionId === 'cloud-after-refresh')).toBe(true);
+    } finally {
+      await cleanupIsolatedSharedContextDb(tempDir);
+    }
+  });
 });

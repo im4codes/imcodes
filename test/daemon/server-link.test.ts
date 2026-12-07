@@ -1254,4 +1254,94 @@ describe('ServerLink', () => {
       rmSync(isolatedHome, { recursive: true, force: true });
     }
   });
+
+  it('handles requestOwnerTurnAuthorityRefresh ACK, legacy unavailable, disconnect cleanup, and timeout cleanup', async () => {
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+      | (() => void)
+      | undefined;
+    const messageHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'message')?.[1] as
+      | ((event: { data: string }) => void)
+      | undefined;
+    const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+      | ((event: { code: number; reason: string }) => void)
+      | undefined;
+    expect(openHandler).toBeDefined();
+    expect(messageHandler).toBeDefined();
+    openHandler?.();
+
+    // Authenticate link so send() transmits over open WS
+    messageHandler?.({ data: JSON.stringify({ type: 'auth_ok' }) });
+    mockWsInstance.send.mockClear();
+
+    // 1. Live ACK resolves cleanly (absent_owner mode)
+    const okPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'a'.repeat(64),
+    });
+    const sentReq = JSON.parse(String(mockWsInstance.send.mock.calls[0]?.[0])) as {
+      type: string;
+      requestId: string;
+      sessionName: string;
+    };
+    expect(sentReq.type).toBe(DAEMON_MSG.TURN_AUTHORITY_REFRESH);
+    messageHandler?.({
+      data: JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: sentReq.requestId,
+        ok: true,
+        mode: 'absent_owner',
+      }),
+    });
+    await expect(okPromise).resolves.toMatchObject({ ok: true, mode: 'absent_owner' });
+
+    // 2. Legacy/refusal ACK resolves with server reason
+    mockWsInstance.send.mockClear();
+    const deniedPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'b'.repeat(64),
+    });
+    const sentDenied = JSON.parse(String(mockWsInstance.send.mock.calls[0]?.[0])) as { requestId: string };
+    messageHandler?.({
+      data: JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: sentDenied.requestId,
+        ok: false,
+        reason: 'unavailable',
+      }),
+    });
+    await expect(deniedPromise).resolves.toMatchObject({ ok: false, reason: 'unavailable' });
+
+    // 3. Timeout rejects/resolves pending waiter cleanly and drops map entry (late ACK ignored)
+    mockWsInstance.send.mockClear();
+    const timedOutPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'c'.repeat(64),
+      timeoutMs: 25,
+    });
+    const sentTimedOut = JSON.parse(String(mockWsInstance.send.mock.calls[0]?.[0])) as { requestId: string };
+    await expect(timedOutPromise).resolves.toMatchObject({ ok: false, reason: 'ws_timeout' });
+    messageHandler?.({
+      data: JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: sentTimedOut.requestId,
+        ok: true,
+        mode: 'absent_owner',
+      }),
+    });
+
+    // 4. Socket close rejects/resolves pending RPC immediately with ws_disconnected
+    mockWsInstance.send.mockClear();
+    const disconnectPromise = link.requestOwnerTurnAuthorityRefresh({
+      sessionName: 'deck_test_brain',
+      rootSessionName: 'deck_test_brain',
+      staleTokenHash: 'd'.repeat(64),
+      timeoutMs: 10_000,
+    });
+    closeHandler?.({ code: 1006, reason: 'network_drop' });
+    await expect(disconnectPromise).resolves.toMatchObject({ ok: false, reason: 'ws_disconnected' });
+  });
 });

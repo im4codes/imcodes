@@ -386,5 +386,37 @@ describe('supervisor defaults cache', () => {
       expect(getCachedSupervisorDefaults()?.executionPools.primaryDevelopmentPool.configs).toEqual([]);
       expect(overlayCachedExecutionPools(sessionSnapshot).executionPools.state).toBe('legacy_unconfigured');
     });
+
+    it('recovers stale owner trg_ on 403 turn_authority_invalidated in refresh and update', async () => {
+      let currentAuthority: string | null = 'trg_stale_defaults';
+      const refreshCalls: Array<string | null> = [];
+      let callCount = 0;
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(JSON.stringify({ reason: 'shared_machine_authority_invalid' }), {
+            status: 403,
+            headers: {
+              'content-type': 'application/json',
+              'x-imcodes-authority-denial': 'turn_authority_invalidated',
+            },
+          });
+        }
+        return new Response(JSON.stringify({ defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }));
+      await refreshSupervisorDefaultsCache({
+        loadSharedMachineAuthority: async () => currentAuthority,
+        refreshSharedMachineAuthority: async (used) => {
+          refreshCalls.push(used);
+          currentAuthority = null;
+          return { retry: true, authority: null };
+        },
+      });
+      expect(refreshCalls).toEqual(['trg_stale_defaults']);
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    });
   });
 });

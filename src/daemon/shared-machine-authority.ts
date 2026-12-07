@@ -569,6 +569,26 @@ export function isSharedMachineAuthorityInvalidationResponse(
   return false;
 }
 
+export async function readSharedMachineAuthorityInvalidationFromResponse(
+  res: {
+    status: number;
+    headers?: { get?: (name: string) => string | null };
+    clone?: () => { json?: () => Promise<unknown> };
+  },
+): Promise<boolean> {
+  if (res.status !== 403) return false;
+  if (isSharedMachineAuthorityInvalidationResponse(res)) return true;
+  if (typeof res.clone === 'function') {
+    try {
+      const body = await res.clone().json?.();
+      return isSharedMachineAuthorityInvalidationResponse(res, body);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /**
  * Resolve authority, execute one attempt, and if it failed with a server-confirmed
  * authority invalidation (HTTP 403), run at most ONE owner-only refresh/eviction
@@ -586,7 +606,7 @@ export async function withSharedMachineAuthorityRetry<T>(
     ? options.initialAuthority
     : await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
   const first = await attempt(initialAuthority);
-  if (!first.authorityInvalidated) return first.result;
+  if (!first.authorityInvalidated || initialAuthority === null) return first.result;
 
   let retryPlan: RefreshSharedMachineAuthorityResult;
   if (options.refreshSharedMachineAuthority) {

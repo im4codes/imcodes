@@ -13,7 +13,12 @@ import { daemonApiUrl } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { loadCloudDocsDaemonCredential } from './cloud-docs-mcp-deps.js';
 import type { DaemonCredential } from './machine-mcp-deps.js';
-import { resolveDaemonSharedMachineAuthority, type TurnAuthorityState } from './shared-machine-authority.js';
+import {
+  isSharedMachineAuthorityInvalidationResponse,
+  resolveDaemonSharedMachineAuthority,
+  type RefreshSharedMachineAuthorityFn,
+  type TurnAuthorityState,
+} from './shared-machine-authority.js';
 import { isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import {
@@ -171,6 +176,7 @@ export interface RemoteMcpExtensionsClientOptions {
   token?: string;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   loadTurnAuthorityState?: () => Promise<TurnAuthorityState>;
   resolveCallerPartitionKey?: () => string;
   actorUserId?: string;
@@ -479,7 +485,8 @@ export function createRemoteMcpExtensionsClient(
           return { status: 'error', error: 'stale_catalog_discarded' };
         }
         const url = daemonApiUrl(creds.serverUrl, 'GET', MCP_EXTENSIONS_API_PATH);
-        const res = await fetchImpl(url, {
+        let activePartitionKey = partitionKey;
+        let res = await fetchImpl(url, {
           method: 'GET',
           headers: buildHeaders(creds, auth.authority, false),
           signal: aclSignal.signal,
@@ -490,9 +497,43 @@ export function createRemoteMcpExtensionsClient(
         ) {
           return { status: 'error', error: 'stale_catalog_discarded' };
         }
+        if (
+          res.status === 403
+          && !auth.isParticipantScoped
+          && auth.authority !== null
+          && options.refreshSharedMachineAuthority
+        ) {
+          const errBody = typeof res.clone === 'function'
+            ? await res.clone().json().catch(() => null)
+            : await res.json().catch(() => null);
+          if (isSharedMachineAuthorityInvalidationResponse(res, errBody)) {
+            cache.delete(partitionKey);
+            const refreshResult = await options.refreshSharedMachineAuthority(auth.authority);
+            if (
+              !isCurrentForPartition()
+              || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+            ) {
+              return { status: 'error', error: 'stale_catalog_discarded' };
+            }
+            if (refreshResult.retry) {
+              activePartitionKey = buildPartitionKey(creds, { ...auth, authority: refreshResult.authority });
+              res = await fetchImpl(url, {
+                method: 'GET',
+                headers: buildHeaders(creds, refreshResult.authority, false),
+                signal: aclSignal.signal,
+              });
+              if (
+                !isCurrentForPartition()
+                || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+              ) {
+                return { status: 'error', error: 'stale_catalog_discarded' };
+              }
+            }
+          }
+        }
         // Version skew: older server without /api/mcp/extensions returns 404 -> treat as empty catalog.
         if (res.status === 404) {
-          cache.set(partitionKey, {
+          cache.set(activePartitionKey, {
             aclSnapshot: startAclSnap,
             clientGeneration: startGeneration,
             catalog: EMPTY_CATALOG,
@@ -501,15 +542,17 @@ export function createRemoteMcpExtensionsClient(
             status: 'ok',
             catalog: EMPTY_CATALOG,
             catalogGeneration: startGeneration,
-            partitionKey,
+            partitionKey: activePartitionKey,
           };
         }
         if (res.status === 401 || res.status === 403) {
           cache.delete(partitionKey);
+          cache.delete(activePartitionKey);
           return { status: 'denied', httpStatus: res.status };
         }
         if (!res.ok) {
           cache.delete(partitionKey);
+          cache.delete(activePartitionKey);
           return { status: 'error', httpStatus: res.status, error: `remote_mcp_extension_http_${res.status}` };
         }
         const parsed = (await res.json()) as Partial<RemoteMcpExtensionCatalogResponse> | null;
@@ -523,7 +566,7 @@ export function createRemoteMcpExtensionsClient(
           groups: Array.isArray(parsed?.groups) ? parsed.groups : [],
           tools: Array.isArray(parsed?.tools) ? parsed.tools : [],
         };
-        cache.set(partitionKey, {
+        cache.set(activePartitionKey, {
           aclSnapshot: startAclSnap,
           clientGeneration: startGeneration,
           catalog,
@@ -532,7 +575,7 @@ export function createRemoteMcpExtensionsClient(
           status: 'ok',
           catalog,
           catalogGeneration: startGeneration,
-          partitionKey,
+          partitionKey: activePartitionKey,
         };
       } catch (err) {
         if (isCurrentForPartition() && clientGeneration === startGeneration) {
@@ -622,13 +665,13 @@ export function createRemoteMcpExtensionsClient(
           return invokeStaleError(preSendBindingErr ?? 'acl_invalidated_during_invoke');
         }
         const url = daemonApiUrl(creds.serverUrl, 'POST', MCP_EXTENSIONS_INVOKE_API_PATH);
-        const res = await fetchImpl(url, {
+        let res = await fetchImpl(url, {
           method: 'POST',
           headers: buildHeaders(creds, auth.authority, true),
           body: JSON.stringify(req),
           signal: aclSignal.signal,
         });
-        const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        let payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
         const postSendBindingErr = bindingError(currentPartitionKey);
         if (
           postSendBindingErr
@@ -636,6 +679,40 @@ export function createRemoteMcpExtensionsClient(
           || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
         ) {
           return invokeStaleError(postSendBindingErr ?? 'acl_invalidated_during_invoke');
+        }
+        if (
+          res.status === 403
+          && !auth.isParticipantScoped
+          && auth.authority !== null
+          && options.refreshSharedMachineAuthority
+          && isSharedMachineAuthorityInvalidationResponse(res, payload)
+        ) {
+          const refreshResult = await options.refreshSharedMachineAuthority(auth.authority);
+          if (
+            (binding?.isCurrent && !binding.isCurrent())
+            || (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration)
+            || allInvalidationSeq !== startAllInvalidationSeq
+            || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+          ) {
+            return invokeStaleError('acl_invalidated_during_invoke');
+          }
+          if (refreshResult.retry) {
+            res = await fetchImpl(url, {
+              method: 'POST',
+              headers: buildHeaders(creds, refreshResult.authority, true),
+              body: JSON.stringify(req),
+              signal: aclSignal.signal,
+            });
+            payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            if (
+              (binding?.isCurrent && !binding.isCurrent())
+              || (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration)
+              || allInvalidationSeq !== startAllInvalidationSeq
+              || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+            ) {
+              return invokeStaleError('acl_invalidated_during_invoke');
+            }
+          }
         }
         if (!res.ok) {
           const message = payload && typeof payload.error === 'string'

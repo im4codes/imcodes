@@ -5,8 +5,13 @@ import { MEMORY_MCP_DEGRADED_REASON } from '../../shared/memory-ws.js';
 import type { MemorySearchQuery, MemorySearchResultItem } from '../context/memory-search.js';
 import { searchLocalMemoryForManagement, searchLocalMemorySemanticForManagement } from '../context/memory-recall-client.js';
 import { projectionOwnerCache } from './memory-projection-owner-cache.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  readSharedMachineAuthorityInvalidationFromResponse,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import {
   createSharedMemoryAclSignal,
@@ -67,6 +72,7 @@ export interface MemoryMcpSearchOptions {
   } | null;
   loadCredentials?: () => Promise<MemoryMcpSearchOptions['credentials']>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   /** Fail closed on cloud calls when true and no shared-machine authority header is present (e.g. participant turns). */
   requireSharedMachineAuthority?: boolean;
 }
@@ -169,13 +175,39 @@ export async function resolveMemoryMcpCredentials(options: MemoryMcpSearchOption
   return (options.loadCredentials ?? defaultLoadCredentials)();
 }
 
-async function resolveCloudMemoryHeaders(
+async function fetchCloudMemoryWithAuthorityRetry(
   credentials: NonNullable<MemoryMcpSearchOptions['credentials']>,
   options: MemoryMcpSearchOptions,
-): Promise<Record<string, string> | null> {
+  url: string,
+  init: { method: 'GET' | 'POST'; body?: string; signal: AbortSignal },
+): Promise<Response | null> {
   try {
-    const headers = await resolveDaemonServerAuthHeaders(credentials, options);
-    return options.requireSharedMachineAuthority && !headers[SHARED_MACHINE_AUTHORITY_HEADER] ? null : headers;
+    return await withSharedMachineAuthorityRetry(
+      {
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        if (init.signal.aborted) return { result: null, authorityInvalidated: false };
+        if (options.requireSharedMachineAuthority && !authority) {
+          return { result: null, authorityInvalidated: false };
+        }
+        const headers = daemonServerAuthHeaders(
+          { serverId: credentials.serverId, token: credentials.token, sharedMachineAuthority: authority },
+          init.method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        );
+        const response = await (options.fetchImpl ?? fetch)(url, {
+          method: init.method,
+          headers,
+          ...(init.body !== undefined ? { body: init.body } : {}),
+          signal: init.signal,
+        });
+        return {
+          result: response,
+          authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(response),
+        };
+      },
+    );
   } catch (err) {
     if (err instanceof DaemonSharedMachineAuthorityError) return null;
     throw err;
@@ -191,9 +223,6 @@ async function searchCloudMemoryRecall(
   const requestedProjectId = currentProjectId(query);
   if (!requestedProjectId) return [];
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const headers = await resolveCloudMemoryHeaders(credentials, options);
-  if (!headers) return null;
   const aclSelector = {
     actorUserId: query.userId,
     scope: query.namespace?.scope,
@@ -201,17 +230,22 @@ async function searchCloudMemoryRecall(
   };
   const acl = createSharedMemoryAclSignal(undefined, aclSelector);
   try {
-    const response = await fetchImpl(cloudRecallUrl(credentials.workerUrl, credentials.serverId), {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query: query.query,
-        projectId: requestedProjectId,
-        limit: clampLimit(query.limit),
-        mode: 'search',
-      }),
-      signal: acl.signal,
-    });
+    const response = await fetchCloudMemoryWithAuthorityRetry(
+      credentials,
+      options,
+      cloudRecallUrl(credentials.workerUrl, credentials.serverId),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          query: query.query,
+          projectId: requestedProjectId,
+          limit: clampLimit(query.limit),
+          mode: 'search',
+        }),
+        signal: acl.signal,
+      },
+    );
+    if (!response) return null;
     if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
     if (!response.ok) return null;
     const body = await response.json().catch(() => null) as CloudRecallResponse | null;
@@ -254,9 +288,6 @@ async function listCloudMemorySummaries(
   const requestedProjectId = currentProjectId(query);
   if (!requestedProjectId) return [];
   const projectionClass = query.projectionClass ?? 'recent_summary';
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const headers = await resolveCloudMemoryHeaders(credentials, options);
-  if (!headers) return null;
   const requestedScope = query.namespace?.scope;
   const aclSelector = {
     actorUserId: query.userId,
@@ -266,18 +297,23 @@ async function listCloudMemorySummaries(
   const acl = createSharedMemoryAclSignal(undefined, aclSelector);
   try {
     if (isEnterpriseSharedScope(requestedScope)) {
-      const response = await fetchImpl(cloudSharedMemorySearchUrl(credentials.workerUrl), {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'list',
-          scope: requestedScope,
-          projectId: requestedProjectId,
-          projectionClass,
-          limit,
-        }),
-        signal: acl.signal,
-      });
+      const response = await fetchCloudMemoryWithAuthorityRetry(
+        credentials,
+        options,
+        cloudSharedMemorySearchUrl(credentials.workerUrl),
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            mode: 'list',
+            scope: requestedScope,
+            projectId: requestedProjectId,
+            projectionClass,
+            limit,
+          }),
+          signal: acl.signal,
+        },
+      );
+      if (!response) return null;
       if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
       if (!response.ok) return null;
       const body = await response.json().catch(() => null) as {
@@ -318,15 +354,20 @@ async function listCloudMemorySummaries(
         }));
     }
 
-    const response = await fetchImpl(cloudPersonalMemoryUrl(credentials.workerUrl, {
-      projectId: requestedProjectId,
-      projectionClass,
-      limit,
-    }), {
-      method: 'GET',
-      headers,
-      signal: acl.signal,
-    });
+    const response = await fetchCloudMemoryWithAuthorityRetry(
+      credentials,
+      options,
+      cloudPersonalMemoryUrl(credentials.workerUrl, {
+        projectId: requestedProjectId,
+        projectionClass,
+        limit,
+      }),
+      {
+        method: 'GET',
+        signal: acl.signal,
+      },
+    );
+    if (!response) return null;
     if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;
     if (!response.ok) return null;
     const body = await response.json().catch(() => null) as CloudMemoryListResponse | null;

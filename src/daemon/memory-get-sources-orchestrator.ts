@@ -27,7 +27,14 @@ import type { MemoryToolCaller } from '../context/memory-read-tools.js';
 import { memoryGetSources, type MemoryGetSourcesResult } from '../context/memory-read-tools.js';
 import { projectionOwnerCache } from './memory-projection-owner-cache.js';
 import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  readSharedMachineAuthorityInvalidationFromResponse,
+  resolveDaemonSharedMachineAuthority,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import logger from '../util/logger.js';
 import {
   createSharedMemoryAclSignal,
@@ -59,6 +66,7 @@ export interface OrchestratorDeps {
   /** Optional abort signal from caller. */
   signal?: AbortSignal;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
 }
 
 export interface GetSourcesError {
@@ -127,23 +135,29 @@ type CloudOwnerLookupResult =
   | { status: 'not_found' }
   | { status: 'unavailable' };
 
+type AuthorizedGetFn = (url: string, signal: AbortSignal) => Promise<
+  | { ok: true; response: Response }
+  | { ok: false; reason: 'scope_forbidden' }
+  | { ok: false; reason: 'network_error'; message: string }
+>;
+
 async function resolveOwnerFromCloud(
   projectionId: string,
   projectId: string | undefined,
   credentials: OrchestratorCredentials,
-  fetchImpl: typeof fetch,
+  fetchGet: AuthorizedGetFn,
   signal: AbortSignal,
-  headers: Record<string, string>,
 ): Promise<CloudOwnerLookupResult> {
   const params = new URLSearchParams({ projectionId });
   if (projectId) params.set('projectId', projectId);
   const url = `${cleanBaseUrl(credentials.workerUrl)}/api/memory/projection-owner?${params.toString()}`;
+  const fetched = await fetchGet(url, signal);
+  if (!fetched.ok) {
+    logger.debug({ projectionId, reason: fetched.reason }, 'projection-owner resolver request failed');
+    return { status: 'unavailable' };
+  }
+  const { response } = fetched;
   try {
-    const response = await fetchImpl(url, {
-      method: 'GET',
-      headers,
-      signal,
-    });
     if (response.status === 404) return { status: 'not_found' };
     if (!response.ok) {
       logger.debug({ projectionId, status: response.status }, 'projection-owner resolver returned non-OK');
@@ -257,28 +271,25 @@ async function fetchRemoteSources(
   projectId: string | undefined,
   ownerServerId: string,
   credentials: OrchestratorCredentials,
-  fetchImpl: typeof fetch,
+  fetchGet: AuthorizedGetFn,
   signal: AbortSignal,
-  headers: Record<string, string>,
 ): Promise<GetSourcesOrchestratorResult> {
   const params = new URLSearchParams({ serverId: ownerServerId, projectionId });
   if (projectId) params.set('projectId', projectId);
   const url = `${cleanBaseUrl(credentials.workerUrl)}/api/memory/sources?${params.toString()}`;
-  let response: Response;
-  try {
-    response = await fetchImpl(url, {
-      method: 'GET',
-      headers,
-      signal,
-    });
-  } catch (err) {
+  const fetched = await fetchGet(url, signal);
+  if (!fetched.ok) {
+    if (fetched.reason === 'scope_forbidden') {
+      return { status: 'error', reason: 'scope_forbidden', projectionId };
+    }
     return {
       status: 'error',
       reason: TIMELINE_HISTORY_ERROR_REASONS.INTERNAL_ERROR,
-      message: err instanceof Error ? err.message : 'network_error',
+      message: fetched.message,
       projectionId,
     };
   }
+  const { response } = fetched;
 
   if (response.status === 403) {
     return { status: 'error', reason: 'scope_forbidden', projectionId };
@@ -352,13 +363,59 @@ export async function getMemorySourcesOrchestrated(
   // (or enforcing fail-closed session context when credentials exist for remote calls).
   // Pure local SQLite reads without credentials / remote HTTP must not be blocked
   // by standalone stdio MCP environments lacking daemon hook-port env.
-  let headersPromise: Promise<Record<string, string> | null> | undefined;
-  const loadHeadersOnce = (creds: OrchestratorCredentials) => (
-    headersPromise ??= resolveDaemonServerAuthHeaders(creds, deps).catch((err: unknown) => {
-      if (err instanceof DaemonSharedMachineAuthorityError) return null;
+  let authorityLoaded = false;
+  let cachedAuthority: string | null = null;
+  let authorityLoadPromise: Promise<string | null> | undefined;
+  const loadAuthorityOnce = async (): Promise<string | null> => {
+    if (authorityLoaded) return cachedAuthority;
+    authorityLoadPromise ??= resolveDaemonSharedMachineAuthority(deps.loadSharedMachineAuthority).then((authority) => {
+      cachedAuthority = authority;
+      authorityLoaded = true;
+      return authority;
+    });
+    return authorityLoadPromise;
+  };
+  const fetchAuthorizedGet = (creds: OrchestratorCredentials): AuthorizedGetFn => async (url, signal) => {
+    let currentAuthority: string | null;
+    try {
+      currentAuthority = await loadAuthorityOnce();
+    } catch (err) {
+      if (err instanceof DaemonSharedMachineAuthorityError) {
+        return { ok: false, reason: 'scope_forbidden' };
+      }
       throw err;
-    })
-  );
+    }
+    try {
+      const response = await withSharedMachineAuthorityRetry(
+        {
+          initialAuthority: currentAuthority,
+          loadSharedMachineAuthority: deps.loadSharedMachineAuthority,
+          refreshSharedMachineAuthority: deps.refreshSharedMachineAuthority,
+        },
+        async (authority) => {
+          cachedAuthority = authority;
+          authorityLoaded = true;
+          const headers = daemonServerAuthHeaders({
+            serverId: creds.serverId,
+            token: creds.token,
+            sharedMachineAuthority: authority,
+          });
+          const res = await fetchImpl(url, { method: 'GET', headers, signal });
+          return {
+            result: res,
+            authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+          };
+        },
+      );
+      return { ok: true, response };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'network_error',
+        message: err instanceof Error ? err.message : 'network_error',
+      };
+    }
+  };
 
   let localProjMeta: LocalProjectionMeta | undefined;
   let localProjectionScope: string | undefined;
@@ -416,13 +473,9 @@ export async function getMemorySourcesOrchestrated(
     if (!credentials) {
       return { ok: false, result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed } };
     }
-    const headers = await loadHeadersOnce(credentials);
-    if (!headers) {
-      return { ok: false, result: { status: 'error', reason: 'scope_forbidden', projectionId: trimmed } };
-    }
     const step = createStepSignal(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
-      const lookup = await resolveOwnerFromCloud(trimmed, projectId, credentials, fetchImpl, step.signal, headers);
+      const lookup = await resolveOwnerFromCloud(trimmed, projectId, credentials, fetchAuthorizedGet(credentials), step.signal);
       if (isAclInvalidated()) {
         return { ok: false, result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed } };
       }
@@ -439,13 +492,9 @@ export async function getMemorySourcesOrchestrated(
         was404: false,
       };
     }
-    const headers = await loadHeadersOnce(credentials);
-    if (!headers) {
-      return { result: { status: 'error', reason: 'scope_forbidden', projectionId: trimmed }, was404: false };
-    }
     const step = createStepSignal(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
-      const remoteResult = await fetchRemoteSources(trimmed, projectId, targetOwner, credentials, fetchImpl, step.signal, headers);
+      const remoteResult = await fetchRemoteSources(trimmed, projectId, targetOwner, credentials, fetchAuthorizedGet(credentials), step.signal);
       if (isAclInvalidated()) {
         return { result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed }, was404: false };
       }

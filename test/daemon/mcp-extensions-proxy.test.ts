@@ -1436,4 +1436,83 @@ describe('Remote MCP extension proxy', () => {
       await server.close();
     }
   });
+
+  it('recovers stale owner trg_ once on 403 turn_authority_invalidated in list() and invoke() without retrying permission_denied', async () => {
+    const refreshCalls: Array<string | null> = [];
+    const seenHeaders: Array<{ path: string; auth: string | null }> = [];
+    let listAttempt = 0;
+    let invokeAttempt = 0;
+
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://server.test',
+      serverId: 'srv-ext-refresh',
+      token: 'tok-1',
+      actorUserId: 'user-owner',
+      loadSharedMachineAuthority: async () => 'trg_stale_ext',
+      refreshSharedMachineAuthority: async (used) => {
+        refreshCalls.push(used);
+        return { retry: true, authority: null };
+      },
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string>;
+        const auth = headers['x-imcodes-shared-machine-authority'] ?? null;
+        if (String(url).endsWith(MCP_EXTENSIONS_API_PATH)) {
+          listAttempt += 1;
+          seenHeaders.push({ path: 'list', auth });
+          if (listAttempt === 1) {
+            return new Response(JSON.stringify({ error: 'forbidden', reason: 'shared_machine_authority_invalid' }), {
+              status: 403,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-IMCodes-Authority-Denial': 'turn_authority_invalidated',
+              },
+            });
+          }
+          return new Response(JSON.stringify({
+            groups: [{ id: 'ext_grp', summary: 'Ext group' }],
+            tools: [{
+              name: 'ext_echo_tool',
+              groupId: 'ext_grp',
+              groupSummary: 'Ext group',
+              description: 'Echo',
+              inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        invokeAttempt += 1;
+        seenHeaders.push({ path: 'invoke', auth });
+        if (invokeAttempt === 1) {
+          return new Response(JSON.stringify({ error: 'forbidden', reason: 'shared_machine_authority_invalid' }), {
+            status: 403,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-IMCodes-Authority-Denial': 'turn_authority_invalidated',
+            },
+          });
+        }
+        return new Response(JSON.stringify({
+          structuredContent: { echoed: true },
+          content: [{ type: 'text', text: 'echoed' }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch,
+    });
+
+    const listRes = await remoteClient.list();
+    expect(listRes.status).toBe('ok');
+    expect(refreshCalls).toEqual(['trg_stale_ext']);
+    expect(listAttempt).toBe(2);
+
+    const invokeRes = await remoteClient.invoke(
+      { toolName: 'ext_echo_tool', arguments: { q: 'hi' } },
+      { catalogGeneration: (listRes as { catalogGeneration: number }).catalogGeneration },
+    );
+    expect(invokeRes.isError).not.toBe(true);
+    expect(refreshCalls).toEqual(['trg_stale_ext', 'trg_stale_ext']);
+    expect(seenHeaders).toEqual([
+      { path: 'list', auth: 'trg_stale_ext' },
+      { path: 'list', auth: null },
+      { path: 'invoke', auth: 'trg_stale_ext' },
+      { path: 'invoke', auth: null },
+    ]);
+  });
 });

@@ -220,6 +220,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   };
 
   const resolveRetryAuthority = async (usedToken: string | null): Promise<RefreshSharedMachineAuthorityResult> => {
+    if (!usedToken) return { retry: false };
     if (overrides.refreshSharedMachineAuthority) {
       return overrides.refreshSharedMachineAuthority(usedToken);
     }
@@ -232,13 +233,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     err instanceof MachineControlPlaneError
     && err.kind === 'http_status'
     && err.details?.status === 403
-    && (
-      classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
-      || (Boolean(overrides.refreshSharedMachineAuthority) && (
-        err.details?.serverReason === SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON
-        || err.details?.serverReason === SHARED_MACHINE_AUTHORITY_INVALID_REASON
-      ))
-    )
+    && classifyAuthorityDenial(err) === 'confirmed_turn_invalidation'
   );
 
   const isConfirmed403DispatchInvalidation = (res: {
@@ -249,10 +244,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   }): boolean => (
     res.outcome === 'not_dispatched'
     && res.httpStatus === 403
-    && (
-      res.authorityInvalidated === true
-      || (Boolean(overrides.refreshSharedMachineAuthority) && res.reason === 'scoped_auth')
-    )
+    && res.authorityInvalidated === true
   );
 
   const isConfirmed403PortForwardInvalidation = (res: {
@@ -264,11 +256,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   }): boolean => (
     !res.ok
     && res.httpStatus === 403
-    && (
-      (res.authorityInvalidated === true && res.authorityClassification !== 'none')
-      || (Boolean(overrides.refreshSharedMachineAuthority)
-        && res.diagnosticCode === SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON)
-    )
+    && res.authorityInvalidated === true
+    && res.authorityClassification !== 'none'
   );
 
   const listWithActiveAuthority = async (

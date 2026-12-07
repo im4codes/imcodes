@@ -48,6 +48,11 @@ import {
 } from '../../shared/cloud-docs.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
+import {
+  isSharedMachineAuthorityInvalidationResponse,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 
@@ -749,6 +754,7 @@ export interface CloudDocsHttpCredentials {
   serverId: string;
   token: string;
   sharedMachineAuthority?: string | null;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   sessionName?: string;
   actorHistoryIsolated?: boolean;
   fetchImpl?: typeof fetch;
@@ -833,53 +839,77 @@ async function executeCloudDocsFetch<T extends object>(
 
   try {
     const url = daemonApiUrl(creds.serverUrl, method, apiPath);
-    const headers = daemonServerAuthHeaders(creds, {
-      ...(creds.sessionName?.trim() ? { [CLOUD_DOCS_SESSION_NAME_HEADER]: creds.sessionName.trim() } : {}),
-      ...(creds.actorHistoryIsolated !== undefined
-        ? { [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: creds.actorHistoryIsolated ? '1' : '0' }
-        : {}),
-      ...(init.jsonBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
-    });
-    const body = init.formData !== undefined
-      ? init.formData
-      : init.jsonBody !== undefined
-        ? JSON.stringify(init.jsonBody)
-        : undefined;
+    return await withSharedMachineAuthorityRetry(
+      {
+        initialAuthority: creds.sharedMachineAuthority ?? null,
+        refreshSharedMachineAuthority: creds.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        creds.sharedMachineAuthority = authority;
+        const headers = daemonServerAuthHeaders(
+          { serverId: creds.serverId, token: creds.token, sharedMachineAuthority: authority },
+          {
+            ...(creds.sessionName?.trim() ? { [CLOUD_DOCS_SESSION_NAME_HEADER]: creds.sessionName.trim() } : {}),
+            ...(creds.actorHistoryIsolated !== undefined
+              ? { [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: creds.actorHistoryIsolated ? '1' : '0' }
+              : {}),
+            ...(init.jsonBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+        );
+        const body = init.formData !== undefined
+          ? init.formData
+          : init.jsonBody !== undefined
+            ? JSON.stringify(init.jsonBody)
+            : undefined;
 
-    const response = await (creds.fetchImpl ?? fetch)(url, {
-      method,
-      headers,
-      ...(body !== undefined ? { body } : {}),
-      signal: controller.signal,
-    });
+        const response = await (creds.fetchImpl ?? fetch)(url, {
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          signal: controller.signal,
+        });
 
-    if (!response.ok) {
-      const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      return mapHttpFailure(response.status, parsed);
-    }
+        if (!response.ok) {
+          const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+          return {
+            result: mapHttpFailure(response.status, parsed),
+            authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(response, parsed),
+          };
+        }
 
-    if (init.binaryResponse) {
-      const bytes = Buffer.from(await response.arrayBuffer());
-      const contentType = response.headers.get('content-type') ?? undefined;
-      const fileName = parseContentDispositionFileName(response.headers.get('content-disposition'));
-      return {
-        status: 'ok',
-        bytes,
-        bytesRead: bytes.length,
-        ...(fileName ? { fileName } : {}),
-        ...(contentType ? { contentType } : {}),
-      };
-    }
+        if (init.binaryResponse) {
+          const bytes = Buffer.from(await response.arrayBuffer());
+          const contentType = response.headers.get('content-type') ?? undefined;
+          const fileName = parseContentDispositionFileName(response.headers.get('content-disposition'));
+          return {
+            result: {
+              status: 'ok' as const,
+              bytes,
+              bytesRead: bytes.length,
+              ...(fileName ? { fileName } : {}),
+              ...(contentType ? { contentType } : {}),
+            },
+            authorityInvalidated: false,
+          };
+        }
 
-    const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    if (typeof parsed.status === 'string') {
-      return {
-        ...(parsed as T),
-        remoteStatus: parsed.status,
-        status: 'ok',
-      } as CloudDocsClientResult<T>;
-    }
-    return { status: 'ok', ...(parsed as T) };
+        const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+        if (typeof parsed.status === 'string') {
+          return {
+            result: {
+              ...(parsed as T),
+              remoteStatus: parsed.status,
+              status: 'ok' as const,
+            } as CloudDocsClientResult<T>,
+            authorityInvalidated: false,
+          };
+        }
+        return {
+          result: { status: 'ok' as const, ...(parsed as T) },
+          authorityInvalidated: false,
+        };
+      },
+    );
   } catch (err) {
     return {
       status: 'error',

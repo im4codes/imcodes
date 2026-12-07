@@ -386,4 +386,58 @@ describe('MCP cloud_docs CLI-passthrough tool', () => {
       await conn.close();
     }
   });
+
+  it('recovers stale owner trg_ once on 403 invalid_shared_machine_authority without retrying permission_denied', async () => {
+    let attempts = 0;
+    const seenAuthHeaders: Array<string | null> = [];
+    const refreshed: Array<string | null> = [];
+    const deps = createDaemonCloudDocsToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://cloud.example.invalid', serverId: 'srv-mcp', token: 'tok-mcp' }),
+      loadSharedMachineAuthority: async () => 'trg_stale_cdoc',
+      refreshSharedMachineAuthority: async (used) => {
+        refreshed.push(used);
+        return { retry: true, authority: null };
+      },
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        attempts += 1;
+        const headers = init?.headers as Record<string, string>;
+        seenAuthHeaders.push(headers[SHARED_MACHINE_AUTHORITY_HEADER] ?? null);
+        if (attempts === 1) {
+          return new Response(JSON.stringify({ ok: false, reason: 'invalid_shared_machine_authority' }), {
+            status: 403,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-IMCodes-Authority-Denial': 'turn_authority_invalidated',
+            },
+          });
+        }
+        return new Response(JSON.stringify({ folders: [], docs: [], sharedFolders: [], sharedDocs: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    const listOk = await deps.runCli(['list', '--json']);
+    expect(listOk.exitCode).toBe(0);
+    expect(refreshed).toEqual(['trg_stale_cdoc']);
+    expect(seenAuthHeaders).toEqual(['trg_stale_cdoc', null]);
+
+    let permAttempts = 0;
+    const noRefresh = async () => ({ retry: true as const, authority: null });
+    const permDeps = createDaemonCloudDocsToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://cloud.example.invalid', serverId: 'srv-mcp', token: 'tok-mcp' }),
+      loadSharedMachineAuthority: async () => 'trg_valid_cdoc',
+      refreshSharedMachineAuthority: noRefresh,
+      fetchImpl: (async () => {
+        permAttempts += 1;
+        return new Response(JSON.stringify({ ok: false, reason: 'permission_denied' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    const deniedRes = await permDeps.runCli(['list', '--json']);
+    expect(deniedRes.exitCode).not.toBe(0);
+    expect(permAttempts).toBe(1);
+  });
 });

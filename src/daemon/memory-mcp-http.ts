@@ -509,6 +509,9 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
             actorUserId: callerCtx.caller.userId,
             resolveActorUserId: resolveHttpActorUserId,
             loadSharedMachineAuthority: deps.cronOptions?.loadSharedMachineAuthority,
+            ...(deps.cronOptions?.refreshSharedMachineAuthority
+              ? { refreshSharedMachineAuthority: deps.cronOptions.refreshSharedMachineAuthority }
+              : {}),
             resolveCallerPartitionKey: () => {
               const current = verifyBoundConnection();
               const actor = current ? (readEffectiveHttpParticipantTurnSync(current.name)?.actorUserId ?? 'owner') : 'none';

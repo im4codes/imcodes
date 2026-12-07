@@ -194,7 +194,14 @@ import { memoryGetSources } from '../context/memory-read-tools.js';
 import { getMemorySourcesOrchestrated, type GetSourcesOrchestratorResult, type OrchestratorDeps } from './memory-get-sources-orchestrator.js';
 import { listMcpMemorySummaries, resolveMemoryMcpCredentials, searchMcpMemoryRecall, type MemoryMcpListProjectionClass, type MemoryMcpSearchHit, type MemoryMcpSearchOptions, type MemoryMcpSearchResult } from './memory-mcp-search.js';
 import { projectionOwnerCache } from './memory-projection-owner-cache.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  readSharedMachineAuthorityInvalidationFromResponse,
+  resolveDaemonServerAuthHeaders,
+  resolveDaemonSharedMachineAuthority,
+  withSharedMachineAuthorityRetry,
+} from './shared-machine-authority.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import type { MemorySearchQuery } from '../context/memory-search.js';
 import { saveObservation, savePreference } from '../context/memory-write-tools.js';
 import { serializeContextNamespace } from '../context/context-keys.js';
@@ -2680,6 +2687,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     const options: MemoryMcpSearchOptions = {
       ...participantSearchOptions,
       loadSharedMachineAuthority: participantSearchOptions?.loadSharedMachineAuthority ?? deps.cronOptions?.loadSharedMachineAuthority,
+      refreshSharedMachineAuthority: participantSearchOptions?.refreshSharedMachineAuthority ?? deps.cronOptions?.refreshSharedMachineAuthority,
     };
     try {
       const credentials = await resolveMemoryMcpCredentials(options);
@@ -2687,22 +2695,41 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) {
         return requireAuthority ? error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable') : null;
       }
-      const headers = await resolveDaemonServerAuthHeaders(credentials, {
-        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
-        ...(body ? { extraHeaders: { 'Content-Type': 'application/json' } } : {}),
-      });
-      if (requireAuthority && !headers[SHARED_MACHINE_AUTHORITY_HEADER]) {
+      let currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+      if (requireAuthority && !currentAuthority) {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
       }
       const fetchImpl = options.fetchImpl ?? fetch;
       const url = `${credentials.workerUrl.replace(/\/+$/, '')}${path}`;
-      const request: RequestInit = {
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
-      };
+      const signal = AbortSignal.timeout(10_000);
+      const runCloudFetch = async (method: 'GET' | 'POST', payload?: Record<string, unknown>): Promise<Response> =>
+        withSharedMachineAuthorityRetry(
+          {
+            initialAuthority: currentAuthority,
+            loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+            refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+          },
+          async (authority) => {
+            currentAuthority = authority;
+            const headers = daemonServerAuthHeaders(
+              { serverId: credentials.serverId, token: credentials.token, sharedMachineAuthority: authority },
+              payload ? { 'Content-Type': 'application/json' } : undefined,
+            );
+            const res = await fetchImpl(url, {
+              method,
+              headers,
+              ...(payload ? { body: JSON.stringify(payload) } : {}),
+              redirect: 'error',
+              signal,
+            });
+            return {
+              result: res,
+              authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+            };
+          },
+        );
       if (body) {
-        const capability = await fetchImpl(url, { ...request, method: 'GET' });
+        const capability = await runCloudFetch('GET');
         if (capability.status === 401 || capability.status === 403) {
           return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'cloud memory mutation not authorized');
         }
@@ -2710,10 +2737,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud server does not confirm project-scoped memory retirement');
         }
       }
-      const response = await fetchImpl(url, {
-        ...request,
-        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
-      });
+      const response = await runCloudFetch(body ? 'POST' : 'GET', body);
       if (response.status === 401 || response.status === 403) {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'cloud memory mutation not authorized');
       }
@@ -3664,6 +3688,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const loadAuthority = deps.cronOptions?.loadSharedMachineAuthority
         ?? deps.memorySearchOptions?.loadSharedMachineAuthority
         ?? (caller.isParticipantTurn ? async () => caller.participantAuthority ?? null : undefined);
+      const refreshAuthority = deps.cronOptions?.refreshSharedMachineAuthority
+        ?? deps.memorySearchOptions?.refreshSharedMachineAuthority;
       const loadCreds = async () => {
         const loaded = deps.memorySearchOptions?.loadCredentials
           ? await deps.memorySearchOptions.loadCredentials()
@@ -3686,9 +3712,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       )
         ? pendingReplaces.id
         : undefined;
-      const saveObservationDeps = (isSharedTargetScope || loadAuthority || deps.memorySearchOptions?.loadCredentials || atomicSupersedeTargetId)
+      const saveObservationDeps = (isSharedTargetScope || loadAuthority || refreshAuthority || deps.memorySearchOptions?.loadCredentials || atomicSupersedeTargetId)
         ? {
             ...(loadAuthority ? { loadSharedMachineAuthority: loadAuthority } : {}),
+            ...(refreshAuthority ? { refreshSharedMachineAuthority: refreshAuthority } : {}),
             ...(atomicSupersedeTargetId ? { supersedeTargetId: atomicSupersedeTargetId } : {}),
             ...(pendingReplaces?.namespace ? { supersedeTargetNamespace: pendingReplaces.namespace } : {}),
             loadCredentials: loadCreds,

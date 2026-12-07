@@ -11,7 +11,13 @@ import { getContextModelConfig } from './context-model-config.js';
 import logger from '../util/logger.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { redactSensitiveText } from '../util/redact-secrets.js';
-import { resolveDaemonServerAuthHeaders } from '../daemon/shared-machine-authority.js';
+import {
+  readSharedMachineAuthorityInvalidationFromResponse,
+  resolveDaemonSharedMachineAuthority,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from '../daemon/shared-machine-authority.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
   sanitizeNonPersonalContentObject,
   sanitizeSharedText,
@@ -34,6 +40,7 @@ export interface ProcessedContextReplicationCredentials {
   token: string;
   sharedMachineAuthority?: string | null;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
 }
 
 export interface ProcessedContextReplicationResult {
@@ -213,11 +220,39 @@ interface ReplicationAck {
   error?: string;
 }
 
-function resolveReplicationAuthHeaders(credentials: ProcessedContextReplicationCredentials): Promise<Record<string, string>> {
-  return resolveDaemonServerAuthHeaders(credentials, {
-    loadSharedMachineAuthority: credentials.loadSharedMachineAuthority,
-    extraHeaders: { 'Content-Type': 'application/json' },
-  });
+async function postSharedContextJson(
+  credentials: ProcessedContextReplicationCredentials,
+  url: string,
+  payload: unknown,
+): Promise<Response> {
+  const initialAuthority = credentials.sharedMachineAuthority !== undefined
+    ? credentials.sharedMachineAuthority
+    : credentials.loadSharedMachineAuthority
+      ? await resolveDaemonSharedMachineAuthority(credentials.loadSharedMachineAuthority)
+      : null;
+  return withSharedMachineAuthorityRetry(
+    {
+      initialAuthority,
+      loadSharedMachineAuthority: credentials.loadSharedMachineAuthority,
+      refreshSharedMachineAuthority: credentials.refreshSharedMachineAuthority,
+    },
+    async (authority) => {
+      credentials.sharedMachineAuthority = authority;
+      const headers = daemonServerAuthHeaders(
+        { serverId: credentials.serverId, token: credentials.token, sharedMachineAuthority: authority },
+        { 'Content-Type': 'application/json' },
+      );
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      return {
+        result: res,
+        authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+      };
+    },
+  );
 }
 
 async function postProcessedContext(
@@ -225,12 +260,11 @@ async function postProcessedContext(
   body: ProcessedContextReplicationBody,
 ): Promise<ReplicationAck> {
   const sentCount = body.projections.length;
-  const headers = await resolveReplicationAuthHeaders(credentials);
-  const response = await fetch(`${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/processed`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+  const response = await postSharedContextJson(
+    credentials,
+    `${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/processed`,
+    body,
+  );
   if (!response.ok) {
     const text = await response.text().catch(() => '');
     throw new Error(`processed_remote_replication_failed:${response.status}:${text}`);
@@ -290,16 +324,15 @@ export async function replicateSupersedeProjectionDirect(
   },
 ): Promise<{ acceptedIds: string[]; retiredIds: string[] }> {
   const sanitized = sanitizeNonPersonalProjection(input.projection);
-  const headers = await resolveReplicationAuthHeaders(credentials);
-  const response = await fetch(`${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/supersede`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+  const response = await postSharedContextJson(
+    credentials,
+    `${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/supersede`,
+    {
       namespace: input.namespace,
       projection: sanitized,
       supersedeTargetId: input.supersedeTargetId,
-    }),
-  });
+    },
+  );
   if (!response.ok) {
     const text = await response.text().catch(() => '');
     throw new Error(`atomic_supersede_failed:${response.status}:${text}`);

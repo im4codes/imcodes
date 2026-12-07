@@ -4,7 +4,13 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import type { CloudDocsHttpCredentials } from './cloud-docs-mcp-client.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
-import { DaemonSharedMachineAuthorityError, createSessionSharedMachineAuthorityLoader, resolveDaemonSharedMachineAuthority } from './shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  createSessionSharedMachineAuthorityLoader,
+  createSessionSharedMachineAuthorityRefresher,
+  resolveDaemonSharedMachineAuthority,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 
 export interface CloudDocsCredentialResolutionOptions {
   serverUrl?: string;
@@ -14,6 +20,7 @@ export interface CloudDocsCredentialResolutionOptions {
   env?: Record<string, string | undefined>;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
 }
@@ -98,6 +105,8 @@ export async function resolveCloudDocsCredentials(
   // --home / --token / env overrides must never bypass actor verification.
   const authorityLoader = options.loadSharedMachineAuthority
     ?? createSessionSharedMachineAuthorityLoader({ env: env as NodeJS.ProcessEnv });
+  const authorityRefresher = options.refreshSharedMachineAuthority
+    ?? createSessionSharedMachineAuthorityRefresher({ env: env as NodeJS.ProcessEnv });
   let sharedMachineAuthority: string | null = null;
   try {
     sharedMachineAuthority = await resolveDaemonSharedMachineAuthority(authorityLoader);
@@ -117,6 +126,7 @@ export async function resolveCloudDocsCredentials(
       serverId,
       token,
       ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+      refreshSharedMachineAuthority: authorityRefresher,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     },
@@ -138,6 +148,7 @@ export interface CloudDocsToolDeps {
 export interface DaemonCloudDocsToolDepsOverrides {
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
 }
@@ -153,6 +164,7 @@ export function createDaemonCloudDocsToolDeps(
         ...(overrides.fetchImpl ? { fetchImpl: overrides.fetchImpl } : {}),
         ...(overrides.loadCredential ? { loadCredential: overrides.loadCredential } : {}),
         ...(overrides.loadSharedMachineAuthority ? { loadSharedMachineAuthority: overrides.loadSharedMachineAuthority } : {}),
+        ...(overrides.refreshSharedMachineAuthority ? { refreshSharedMachineAuthority: overrides.refreshSharedMachineAuthority } : {}),
         ...(opts?.signal ? { signal: opts.signal } : {}),
       });
     },

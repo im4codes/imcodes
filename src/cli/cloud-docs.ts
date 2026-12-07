@@ -56,6 +56,7 @@ import {
   type CloudDocsCliExecutionResult,
 } from '../daemon/cloud-docs-mcp-deps.js';
 import type { DaemonCredential } from '../daemon/machine-mcp-deps.js';
+import type { RefreshSharedMachineAuthorityFn } from '../daemon/shared-machine-authority.js';
 import { getCloudDocsGuideText } from './cloud-docs-guide.js';
 
 export type CloudDocsCliResult = CloudDocsCliExecutionResult;
@@ -66,6 +67,7 @@ export interface RunCloudDocsCliOptions {
   signal?: AbortSignal;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   cwd?: string;
 }
 
@@ -478,6 +480,7 @@ export async function runCloudDocsCli(
       env,
       loadCredential: options.loadCredential,
       loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+      refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
       fetchImpl: options.fetchImpl,
       signal: options.signal,
     });

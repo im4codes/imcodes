@@ -340,4 +340,43 @@ describe('voice hotwords MCP client & tools', () => {
       await client.close();
     }
   });
+
+  it('recovers stale owner trg_ once on 403 turn_authority_invalidated without retrying permission_denied', async () => {
+    const { voiceHotwordsMcpGet } = await import('../../src/daemon/voice-hotwords-mcp-client.js');
+    let attempts = 0;
+    const refreshes: Array<string | null> = [];
+    const okFetch = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response(JSON.stringify({ reason: 'shared_machine_authority_invalid' }), {
+          status: 403,
+          headers: {
+            'content-type': 'application/json',
+            'x-imcodes-authority-denial': 'turn_authority_invalidated',
+          },
+        });
+      }
+      return new Response(JSON.stringify({
+        record: {
+          version: 1,
+          user: { raw: 'Hotword', updatedAt: 1, source: 'mcp' },
+          projects: {},
+          shareWithOthers: { enabled: false, updatedAt: 0 },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    const ok = await voiceHotwordsMcpGet({
+      endpoint: { serverId: 'srv-1', workerUrl: 'https://worker.example.invalid', token: 'tok-1' },
+      fetchImpl: okFetch,
+      loadSharedMachineAuthority: async () => 'trg_stale_hw',
+      refreshSharedMachineAuthority: async (used) => {
+        refreshes.push(used);
+        return { retry: true, authority: null };
+      },
+    });
+    expect(ok.status).toBe('ok');
+    expect(refreshes).toEqual(['trg_stale_hw']);
+    expect(attempts).toBe(2);
+  });
 });

@@ -448,4 +448,45 @@ describe('get_memory_sources orchestrator', () => {
     expect(localGetSources).not.toHaveBeenCalled();
     expect(res).toMatchObject({ status: 'ok', sourceEventCount: 0, sources: [] });
   });
+
+  it('recovers stale owner trg_ once on 403 turn_authority_invalidated in remote orchestrator GET', async () => {
+    const cache = createProjectionOwnerCache();
+    cache.set('proj-remote-refresh', 'srv-other');
+    const localGetSources = vi.fn(localResolvesTo({ sourceEventCount: 0, sources: [] }));
+    const refreshes: Array<string | null> = [];
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ reason: 'shared_machine_authority_invalid' }), {
+          status: 403,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-IMCodes-Authority-Denial': 'turn_authority_invalidated',
+          },
+        });
+      }
+      return new Response(JSON.stringify({
+        status: 'ok',
+        projectionId: 'proj-remote-refresh',
+        sourceEventCount: 1,
+        sources: [{ eventId: 'evt-1', status: 'raw', content: 'recovered source', eventType: 'user.message', createdAt: 1 }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    const res = await getMemorySourcesOrchestrated('proj-remote-refresh', caller, {
+      cache,
+      fetchImpl,
+      loadCredentials: async () => fakeCredentials(),
+      localGetSources,
+      loadSharedMachineAuthority: async () => 'trg_stale_orch',
+      refreshSharedMachineAuthority: async (used) => {
+        refreshes.push(used);
+        return { retry: true, authority: null };
+      },
+    });
+    expect(refreshes).toEqual(['trg_stale_orch']);
+    expect(calls).toBe(2);
+    expect(res).toMatchObject({ status: 'ok', sourceEventCount: 1 });
+  });
 });

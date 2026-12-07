@@ -1703,23 +1703,55 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
     }
   });
 
-  it('refreshes invalidated owner trg_ over authenticated daemon WS while rejecting active participant trees', async () => {
-    const bridge = WsBridge.get(M_SHARED);
-    const dWs = new FakeWs();
-    bridge.handleDaemonConnection(dWs as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
-    dWs.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: M_SHARED, token: TOK_SHARED })), false);
-    dWs.emit('message', Buffer.from(JSON.stringify({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
-      daemonId: M_SHARED,
-      helloEpoch: 20,
-      sentAt: Date.now(),
-      capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
-    })), false);
-    await new Promise((r) => setTimeout(r, 20));
-    const waitForAck = async (requestId: string): Promise<Record<string, unknown>> => {
+  it('recovers owner absent_owner over WS for unshared and CLI-control hosts across restarts/pods while failing closed for shared trees, participant trees, and unknown sessions', async () => {
+    const privSession = `deck_priv_${tag}_brain`;
+    await upsertDbSession(db, `spriv-${tag}`, M_PRIV_HOST, privSession, `ppriv_${tag}`, 'brain', 'claude-code-sdk', '/priv', 'idle', 'Priv');
+
+    const M_CLI_TEAM = `srv-cliteam-${tag}`;
+    const TOK_CLI_TEAM = `tok-cliteam-${tag}`;
+    const CTL_TEAM_NODE = { id: `ctl-team-${tag}`, nodeId: '' };
+    const cliSession = `deck_cliteam_${tag}_brain`;
+    const cliTeamId = `team-cli-${tag}`;
+    await createServer(db, M_CLI_TEAM, OWNER_O, 'CLI Team FULL', sha256(TOK_CLI_TEAM));
+    await db.execute(
+      `UPDATE servers SET status = 'online', cli_control_enabled = TRUE WHERE id = $1`,
+      [M_CLI_TEAM],
+    );
+    CTL_TEAM_NODE.nodeId = await seedControlled(CTL_TEAM_NODE.id, OWNER_O, 'Team-Node');
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [cliTeamId, `CLI Team ${tag}`, OWNER_O, Date.now()],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3), ($1, $4, 'member', $3)`,
+      [cliTeamId, OWNER_O, Date.now(), PART_P1],
+    );
+    await db.execute(
+      `INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $3, $4), ($2, $3, $4)`,
+      [M_CLI_TEAM, CTL_TEAM_NODE.id, cliTeamId, Date.now()],
+    );
+    await upsertDbSession(db, `scli-${tag}`, M_CLI_TEAM, cliSession, `pcli_${tag}`, 'brain', 'claude-code-sdk', '/cli', 'idle', 'CLI');
+
+    const connectDaemon = async (serverId: string, token: string, epoch: number) => {
+      const b = WsBridge.get(serverId);
+      const ws = new FakeWs();
+      b.handleDaemonConnection(ws as never, db, { JWT_SIGNING_KEY: JWT_KEY } as never);
+      ws.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId, token })), false);
+      ws.emit('message', Buffer.from(JSON.stringify({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: serverId,
+        helloEpoch: epoch,
+        sentAt: Date.now(),
+        capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+      })), false);
+      await new Promise((r) => setTimeout(r, 20));
+      return ws;
+    };
+
+    const waitForAck = async (ws: FakeWs, requestId: string): Promise<Record<string, unknown>> => {
       const deadline = Date.now() + 2_000;
       while (Date.now() < deadline) {
-        for (const raw of dWs.sent) {
+        for (const raw of ws.sent) {
           try {
             const parsed = JSON.parse(raw) as Record<string, unknown>;
             if (parsed.type === DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK && parsed.requestId === requestId) return parsed;
@@ -1729,66 +1761,169 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       }
       throw new Error(`Timed out waiting for TURN_AUTHORITY_REFRESH_ACK (${requestId})`);
     };
+
+    const dShared = await connectDaemon(M_SHARED, TOK_SHARED, 20);
+    const dPriv = await connectDaemon(M_PRIV_HOST, TOK_PRIV_HOST, 21);
+    const dCliTeam = await connectDaemon(M_CLI_TEAM, TOK_CLI_TEAM, 22);
     try {
-      const preRestartOwner = await issueOwnerMachineAuthorityForSession(db, {
+      // 1. Pre-restart owner trg_ on shared tree PROJ2_MAIN fails closed after RAM wipe
+      const preRestartSharedOwner = await issueOwnerMachineAuthorityForSession(db, {
         actorUserId: OWNER_O,
         sourceServerId: M_SHARED,
         sessionName: PROJ2_MAIN,
         projectName: `p2_${tag}`,
-        actionId: 'pre-restart-owner',
+        actionId: 'pre-restart-shared-owner',
       });
-      expect(preRestartOwner).toBeTruthy();
+      expect(preRestartSharedOwner).toBeTruthy();
 
-      // Simulate Server restart wiping RAM grants
+      const preRestartPrivOwner = await issueOwnerMachineAuthorityForSession(db, {
+        actorUserId: OWNER_O,
+        sourceServerId: M_PRIV_HOST,
+        sessionName: privSession,
+        projectName: `ppriv_${tag}`,
+        actionId: 'pre-restart-priv-owner',
+      });
+      expect(preRestartPrivOwner).toBeTruthy();
+
+      const preRestartCliOwner = await issueOwnerMachineAuthorityForSession(db, {
+        actorUserId: OWNER_O,
+        sourceServerId: M_CLI_TEAM,
+        sessionName: cliSession,
+        projectName: `pcli_${tag}`,
+        actionId: 'pre-restart-cli-owner',
+      });
+      expect(preRestartCliOwner).toBeTruthy();
+
+      // Simulate Server restart / cross-Pod route to Pod B (zero RAM trg_)
       clearTurnAuthorityGrantsForTests();
 
-      // Pre-restart owner token fails closed over HTTP across machines, computer-use, and aliases (including AUTHORITY_DENIAL_HEADER)
+      // Dead tokens fail closed across routes with AUTHORITY_DENIAL_HEADER
       const machinesDenied = await pfApp.request('/api/machines', {
-        headers: daemonHeaders(M_SHARED, TOK_SHARED, preRestartOwner!),
+        headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST, preRestartPrivOwner!),
       });
       expect(machinesDenied.status).toBe(403);
       expect(machinesDenied.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
 
       const aliasesDenied = await app.request('/api/aliases', {
-        headers: daemonHeaders(M_SHARED, TOK_SHARED, preRestartOwner!),
+        headers: daemonHeaders(M_SHARED, TOK_SHARED, preRestartSharedOwner!),
       });
       expect(aliasesDenied.status).toBe(403);
       expect(aliasesDenied.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
       expect(await aliasesDenied.json()).toEqual({ error: 'forbidden', reason: 'shared_machine_authority_invalid' });
 
-      // Authenticated FULL daemon refreshes owner authority over WS
-      dWs.sent.length = 0;
-      const reqIdOwner = `req-refresh-owner-${randomHex(4)}`;
-      dWs.emit('message', Buffer.from(JSON.stringify({
+      // 2. Shared session tree (PROJ2_MAIN has active SHARE_P1_PROJ2 in PostgreSQL) MUST fail closed
+      dShared.sent.length = 0;
+      const reqSharedFail = `req-shared-fail-${randomHex(4)}`;
+      dShared.emit('message', Buffer.from(JSON.stringify({
         type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
-        requestId: reqIdOwner,
+        requestId: reqSharedFail,
         sessionName: PROJ2_MAIN,
         rootSessionName: PROJ2_MAIN,
-        staleTokenHash: sha256(preRestartOwner!),
+        staleTokenHash: sha256(preRestartSharedOwner!),
       })), false);
-      const ownerAck = await waitForAck(reqIdOwner);
-      expect(ownerAck.ok).toBe(true);
-      const refreshedOwner = String(ownerAck.authority ?? '');
-      expect(refreshedOwner.startsWith(TURN_AUTHORITY_TOKEN_PREFIX)).toBe(true);
-      expect(refreshedOwner).not.toBe(preRestartOwner);
+      expect(await waitForAck(dShared, reqSharedFail)).toEqual({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: reqSharedFail,
+        ok: false,
+        reason: 'shared_tree_turn_unverified',
+      });
 
-      // Refreshed owner trg_ works across machines, computer-use, aliases, and verification-machines
-      expect((await pfApp.request('/api/machines', {
-        headers: daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner),
-      })).status).toBe(200);
-      expect((await app.request('/api/aliases', {
-        headers: daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner),
-      })).status).toBe(200);
-      expect((await app.request('/api/verification-machines', {
-        headers: daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner),
+      // 3. Unshared host recovers via absent_owner (works across Pod A / Pod B / restarts with no header)
+      dPriv.sent.length = 0;
+      const reqPriv = `req-priv-${randomHex(4)}`;
+      dPriv.emit('message', Buffer.from(JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId: reqPriv,
+        sessionName: privSession,
+        rootSessionName: privSession,
+        staleTokenHash: sha256(preRestartPrivOwner!),
+      })), false);
+      const privAck = await waitForAck(dPriv, reqPriv);
+      expect(privAck).toEqual({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: reqPriv,
+        ok: true,
+        mode: 'absent_owner',
+      });
+      // Re-wipe RAM to simulate Pod B handling HTTP calls after Pod A WS ACK: absent_owner succeeds everywhere
+      clearTurnAuthorityGrantsForTests();
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST) })).status).toBe(200);
+      expect((await app.request('/api/aliases', { headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST) })).status).toBe(200);
+      expect((await app.request('/api/verification-machines', { headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST) })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/exec?serverId=${CTL_O.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST), 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'echo ok' }),
       })).status).toBe(200);
       expect((await pfApp.request(`/api/machine/computer-use?serverId=${CTL_O.id}`, {
         method: 'POST',
-        headers: { ...daemonHeaders(M_SHARED, TOK_SHARED, refreshedOwner), 'content-type': 'application/json' },
+        headers: { ...daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST), 'content-type': 'application/json' },
         body: JSON.stringify({ tool: 'list_apps' }),
       })).status).toBe(200);
+      expect((await pfApp.request(PORT_FORWARD_API_PATH, { headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST) })).status).toBe(200);
 
-      // Active participant tree MUST fail closed on TURN_AUTHORITY_REFRESH (never escalates to owner)
+      // 4. Team host WITH cli_control_enabled = TRUE & zero shares recovers cleanly via absent_owner across Pods
+      dCliTeam.sent.length = 0;
+      const reqCli = `req-cliteam-${randomHex(4)}`;
+      dCliTeam.emit('message', Buffer.from(JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId: reqCli,
+        sessionName: cliSession,
+        rootSessionName: cliSession,
+        staleTokenHash: sha256(preRestartCliOwner!),
+      })), false);
+      expect(await waitForAck(dCliTeam, reqCli)).toEqual({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: reqCli,
+        ok: true,
+        mode: 'absent_owner',
+      });
+      clearTurnAuthorityGrantsForTests();
+      expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM) })).status).toBe(200);
+      expect((await app.request('/api/aliases', { headers: daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM) })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/computer-use?serverId=${CTL_TEAM_NODE.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM), 'content-type': 'application/json' },
+        body: JSON.stringify({ tool: 'list_apps' }),
+      })).status).toBe(200);
+      expect((await pfApp.request(`/api/machine/exec?serverId=${CTL_TEAM_NODE.id}`, {
+        method: 'POST',
+        headers: { ...daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM), 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'echo ok' }),
+      })).status).toBe(200);
+
+      // Same team host WITH cli_control_enabled = FALSE MUST fail closed (never absent_owner)
+      await db.execute(`UPDATE servers SET cli_control_enabled = FALSE WHERE id = $1`, [M_CLI_TEAM]);
+      const reqCliDisabled = `req-clidis-${randomHex(4)}`;
+      dCliTeam.emit('message', Buffer.from(JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId: reqCliDisabled,
+        sessionName: cliSession,
+        staleTokenHash: sha256(preRestartCliOwner!),
+      })), false);
+      expect(await waitForAck(dCliTeam, reqCliDisabled)).toEqual({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: reqCliDisabled,
+        ok: false,
+        reason: 'shared_tree_turn_unverified',
+      });
+
+      // 5. Unknown session MUST fail closed session_not_found (no blind rootSessionName fallback)
+      const reqUnknown = `req-unknown-${randomHex(4)}`;
+      dPriv.emit('message', Buffer.from(JSON.stringify({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+        requestId: reqUnknown,
+        sessionName: 'deck_does_not_exist',
+        rootSessionName: privSession,
+      })), false);
+      expect(await waitForAck(dPriv, reqUnknown)).toEqual({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: reqUnknown,
+        ok: false,
+        reason: 'session_not_found',
+      });
+
+      // 6. Active participant tree MUST fail closed on TURN_AUTHORITY_REFRESH (never escalates to owner)
       const activePartToken = await issueSharedMachineAuthorityForSession(db, {
         actorUserId: PART_P1,
         sourceServerId: M_SHARED,
@@ -1798,22 +1933,32 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
       });
       expect(activePartToken).toBeTruthy();
 
-      dWs.sent.length = 0;
+      dShared.sent.length = 0;
       const reqIdPart = `req-refresh-part-${randomHex(4)}`;
-      dWs.emit('message', Buffer.from(JSON.stringify({
+      dShared.emit('message', Buffer.from(JSON.stringify({
         type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
         requestId: reqIdPart,
         sessionName: PROJ1_MAIN,
         rootSessionName: PROJ1_MAIN,
         staleTokenHash: sha256(activePartToken!),
       })), false);
-      const partAck = await waitForAck(reqIdPart);
-      expect(partAck).toMatchObject({ ok: false, reason: 'participant_turn_forbidden' });
-      expect(partAck.authority).toBeUndefined();
-      // Active participant grant remains untouched in RAM
+      const partAck = await waitForAck(dShared, reqIdPart);
+      expect(partAck).toEqual({
+        type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+        requestId: reqIdPart,
+        ok: false,
+        reason: 'participant_turn_forbidden',
+      });
       expect(isTurnAuthorityGrantActive(activePartToken)).toBe(true);
     } finally {
-      dWs.close();
+      dShared.close();
+      dPriv.close();
+      dCliTeam.close();
+      await db.execute(`DELETE FROM machine_groups WHERE server_id IN ($1, $2)`, [M_CLI_TEAM, CTL_TEAM_NODE.id]);
+      await db.execute(`DELETE FROM team_members WHERE team_id = $1`, [cliTeamId]);
+      await db.execute(`DELETE FROM teams WHERE id = $1`, [cliTeamId]);
+      await db.execute(`DELETE FROM sessions WHERE server_id IN ($1, $2)`, [M_PRIV_HOST, M_CLI_TEAM]);
+      await db.execute(`DELETE FROM servers WHERE id IN ($1, $2)`, [M_CLI_TEAM, CTL_TEAM_NODE.id]);
     }
   });
 });

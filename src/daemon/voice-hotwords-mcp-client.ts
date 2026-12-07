@@ -7,7 +7,13 @@ import {
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  isSharedMachineAuthorityInvalidationResponse,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -23,6 +29,7 @@ export interface VoiceHotwordsMcpClientOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
 }
 
 export interface VoiceHotwordsMcpFailure {
@@ -109,20 +116,36 @@ async function requestVoiceHotwords(
   timer.unref?.();
 
   try {
-    const headers = await resolveDaemonServerAuthHeaders(endpoint, options);
-    if (method === 'PUT') {
-      headers['Content-Type'] = 'application/json';
-    }
-    const res = await fetchImpl(voiceHotwordsUrl(endpoint, method, query), {
-      method,
-      headers,
-      ...(method === 'PUT' ? { body: JSON.stringify(payload ?? {}) } : {}),
-      signal: controller.signal,
-    });
-    const body = await parseJsonResponse(res);
-    if (!res.ok) return mapHttpFailure(res.status, body);
-    const rawRecord = body && typeof body === 'object' ? (body as Record<string, unknown>).record : null;
-    return { status: 'ok', record: coerceVoiceHotwordsSyncRecord(rawRecord) };
+    return await withSharedMachineAuthorityRetry<VoiceHotwordsMcpResult>(
+      {
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+      },
+      async (authority) => {
+        const headers = daemonServerAuthHeaders(
+          { serverId: endpoint.serverId, token: endpoint.token, sharedMachineAuthority: authority },
+          method === 'PUT' ? { 'Content-Type': 'application/json' } : undefined,
+        );
+        const res = await fetchImpl(voiceHotwordsUrl(endpoint, method, query), {
+          method,
+          headers,
+          ...(method === 'PUT' ? { body: JSON.stringify(payload ?? {}) } : {}),
+          signal: controller.signal,
+        });
+        const body = await parseJsonResponse(res);
+        if (!res.ok) {
+          return {
+            result: mapHttpFailure(res.status, body),
+            authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, body),
+          };
+        }
+        const rawRecord = body && typeof body === 'object' ? (body as Record<string, unknown>).record : null;
+        return {
+          result: { status: 'ok', record: coerceVoiceHotwordsSyncRecord(rawRecord) },
+          authorityInvalidated: false,
+        };
+      },
+    );
   } catch (err) {
     if (err instanceof DaemonSharedMachineAuthorityError) {
       return failure(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, err.message);

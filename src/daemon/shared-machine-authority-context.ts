@@ -12,6 +12,13 @@ import {
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import * as sessionStore from '../store/session-store.js';
 import { getActiveServerLink } from './active-server-link.js';
+import {
+  hasActiveSharedParticipantTurnInSessions,
+  verifyCliControlExternalTurnBypassable,
+  verifyDaemonCliControlEnabledForExternalTurn,
+  type CliControlVerifyResult,
+  type TurnParticipantSummary,
+} from './cli-control-state.js';
 import { scrubLoadedTransportQueueMemoryAuthorities } from './transport-queue-store.js';
 
 const getSession = (sessionName: string) => sessionStore.getSession(sessionName);
@@ -98,7 +105,12 @@ export type RefreshOwnerTurnAuthorityResult =
   | { retry: true; authority: string | null; source: 'cached' | 'ws_refresh' | 'absent_fallback' }
   | { retry: false; reason: string };
 
-const inflightOwnerAuthorityRefreshes = new Map<string, Promise<RefreshOwnerTurnAuthorityResult>>();
+type CoalescedWsRefreshOutcome = {
+  wsResult: { ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string };
+  disconnected: boolean;
+};
+
+const inflightOwnerAuthorityRefreshes = new Map<string, Promise<CoalescedWsRefreshOutcome>>();
 
 export function allocateTurnAuthorityIssueSeq(): number {
   return ++globalTurnAuthorityIssueSeq;
@@ -1769,17 +1781,27 @@ export function readProcessSharedMachineParticipants(sessionName: string): strin
   return [...(windows.get(sessionName)?.participants ?? [])];
 }
 
+export interface RefreshOwnerTurnAuthorityRuntimeCheck {
+  ok: boolean;
+  identity?: RuntimeIdentity;
+  sessionRunning?: boolean;
+  runtime?: CanonicalRuntimeAuthorityAdapter | null;
+}
+
 export interface RefreshOwnerTurnAuthorityInput {
   sessionName: string;
   identity: RuntimeIdentity;
   usedAuthority: string | null;
   sessionRunning?: boolean;
   runtime?: CanonicalRuntimeAuthorityAdapter | null;
+  getRuntime?: (sessionName: string) => CanonicalRuntimeAuthorityAdapter | null | undefined;
+  verifyRuntimeIdentity?: () => RefreshOwnerTurnAuthorityRuntimeCheck;
+  verifyCliControl?: () => Promise<CliControlVerifyResult>;
   requestWsRefresh?: (params: {
     sessionName: string;
     rootSessionName: string;
     staleTokenHash?: string;
-  }) => Promise<{ ok: boolean; authority?: string; reason?: string }>;
+  }) => Promise<{ ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string }>;
 }
 
 function evictStaleOwnerAuthority(
@@ -1804,127 +1826,305 @@ function evictStaleOwnerAuthority(
   }
 }
 
+function clearOwnerAuthorityForTree(rootSessionName: string): void {
+  const entry = treeAuthorities.get(rootSessionName);
+  if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+    if (entry.tokenHash) {
+      recordSupersededHash(entry.supersededTokenHashes, entry.tokenHash);
+    }
+    entry.authority = null;
+    entry.tokenHash = null;
+    entry.generation = ++globalTreeGeneration;
+    entry.updatedAt = Date.now();
+  }
+  for (const [windowSession, window] of windows.entries()) {
+    if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+    if (window.participants.size === 0) {
+      window.ownerAuthority = null;
+    }
+  }
+}
+
+function readParticipantTurnSummaryForSession(
+  sessionName: string,
+  getRuntime?: (name: string) => CanonicalRuntimeAuthorityAdapter | null | undefined,
+  overrideIdentity?: RuntimeIdentity | null,
+  overrideRunning?: boolean,
+  overrideRuntime?: CanonicalRuntimeAuthorityAdapter | null,
+): TurnParticipantSummary {
+  const record = getSession(sessionName);
+  const identity = overrideIdentity ?? (
+    record?.sessionInstanceId && record?.runtimeEpoch
+      ? { sessionInstanceId: record.sessionInstanceId, runtimeEpoch: record.runtimeEpoch }
+      : null
+  );
+  const runtime = overrideRuntime !== undefined ? overrideRuntime : (getRuntime ? getRuntime(sessionName) : null);
+  const resolved = resolveCanonicalTurnAuthority({
+    sessionName,
+    identity,
+    sessionRunning: overrideRunning ?? (record?.state === 'running'),
+    runtime,
+  });
+  if (!resolved.isParticipantScoped && !resolved.required) return null;
+  return {
+    actorUserId: resolved.actorUserId ?? AMBIGUOUS_TREE_PARTICIPANT_ACTOR,
+    authority: resolved.authority,
+    ...(resolved.pureExternalCli === true ? { pureExternalCli: true } : {}),
+    ...(resolved.hasHumanParticipant === false && !resolved.pureExternalCli ? { hasHumanParticipant: false } : {}),
+  };
+}
+
+function isNonHumanBypassCandidate(resolved: ReturnType<typeof resolveSessionEffectiveSharedMachineAuthority>): boolean {
+  return Boolean(
+    (resolved.required || resolved.isParticipantScoped)
+    && (resolved.pureExternalCli === true || resolved.hasHumanParticipant === false),
+  );
+}
+
 /**
- * Invalidate a server-rejected stale owner `trg_` token and request a fresh owner
- * token over the authenticated daemon WS (coalesced across concurrent callers).
+ * Invalidate a server-rejected stale owner `trg_` token and recover owner access over the
+ * authenticated daemon WS (`absent_owner` / `trg_`, coalesced across concurrent callers),
+ * or verified CLI-control offline fallback when WS is unavailable/timed out.
  * Human participant turns and mixed human/participant trees ALWAYS fail closed.
  */
 export async function refreshOwnerTurnAuthorityForSession(
   input: RefreshOwnerTurnAuthorityInput,
 ): Promise<RefreshOwnerTurnAuthorityResult> {
-  const initial = resolveSessionEffectiveSharedMachineAuthority({
-    sessionName: input.sessionName,
-    identity: input.identity,
-    sessionRunning: input.sessionRunning,
-    runtime: input.runtime,
-  });
-  if (initial.required || initial.isParticipantScoped) {
-    return { retry: false, reason: 'participant_turn_forbidden' };
-  }
   const normalizedUsed = typeof input.usedAuthority === 'string' && input.usedAuthority.trim()
     ? input.usedAuthority.trim()
     : null;
-  if (normalizedUsed && initial.authority && initial.authority !== normalizedUsed) {
-    return { retry: true, authority: initial.authority, source: 'cached' };
+  if (!normalizedUsed) {
+    return { retry: false, reason: 'no_stale_authority' };
   }
-  if (!normalizedUsed && initial.authority) {
+
+  const preRuntime = input.verifyRuntimeIdentity
+    ? input.verifyRuntimeIdentity()
+    : { ok: true, identity: input.identity, sessionRunning: input.sessionRunning, runtime: input.runtime };
+  if (!preRuntime.ok) {
+    return { retry: false, reason: 'stale_runtime' };
+  }
+
+  const readTurnForSummary = (targetSessionName: string): TurnParticipantSummary => readParticipantTurnSummaryForSession(
+    targetSessionName,
+    input.getRuntime,
+    targetSessionName === input.sessionName ? (preRuntime.identity ?? input.identity) : undefined,
+    targetSessionName === input.sessionName ? (preRuntime.sessionRunning ?? input.sessionRunning) : undefined,
+    targetSessionName === input.sessionName ? (preRuntime.runtime ?? input.runtime) : undefined,
+  );
+
+  const initial = resolveSessionEffectiveSharedMachineAuthority({
+    sessionName: input.sessionName,
+    identity: preRuntime.identity ?? input.identity,
+    sessionRunning: preRuntime.sessionRunning ?? input.sessionRunning,
+    runtime: preRuntime.runtime ?? input.runtime,
+  });
+  if (initial.required || initial.isParticipantScoped) {
+    if (
+      !isNonHumanBypassCandidate(initial)
+      || hasActiveSharedParticipantTurnInSessions(listSessions(), readTurnForSummary)
+    ) {
+      return { retry: false, reason: 'participant_turn_forbidden' };
+    }
+  }
+  if (!initial.required && !initial.isParticipantScoped && initial.authority && initial.authority !== normalizedUsed) {
     return { retry: true, authority: initial.authority, source: 'cached' };
   }
 
+  const waiterFence = captureTurnAuthorityFence();
   const rootSessionName = resolveDaemonRootSessionName(input.sessionName);
-  const coalesceKey = `${rootSessionName}\0${normalizedUsed ?? ''}`;
-  const existingInflight = inflightOwnerAuthorityRefreshes.get(coalesceKey);
-  if (existingInflight) return existingInflight;
+  const coalesceKey = `${rootSessionName}\0${normalizedUsed}`;
 
-  const fence = captureTurnAuthorityFence();
-  const promise = (async (): Promise<RefreshOwnerTurnAuthorityResult> => {
-    evictStaleOwnerAuthority(rootSessionName, normalizedUsed);
-    const staleTokenHash = normalizedUsed ? sha256Hex(normalizedUsed) : undefined;
+  let wsPromise = inflightOwnerAuthorityRefreshes.get(coalesceKey);
+  if (!wsPromise) {
+    const sharedFence = captureTurnAuthorityFence();
+    wsPromise = (async (): Promise<CoalescedWsRefreshOutcome> => {
+      evictStaleOwnerAuthority(rootSessionName, normalizedUsed);
+      const staleTokenHash = sha256Hex(normalizedUsed);
 
-    let wsResult: { ok: boolean; authority?: string; reason?: string };
-    if (input.requestWsRefresh) {
-      wsResult = await input.requestWsRefresh({
-        sessionName: input.sessionName,
-        rootSessionName,
-        ...(staleTokenHash ? { staleTokenHash } : {}),
-      });
-    } else {
-      const link = getActiveServerLink();
-      wsResult = link?.requestOwnerTurnAuthorityRefresh
-        ? await link.requestOwnerTurnAuthorityRefresh({
-            sessionName: input.sessionName,
-            rootSessionName,
-            ...(staleTokenHash ? { staleTokenHash } : {}),
-          })
-        : { ok: false, reason: 'ws_unavailable' };
+      let wsResult: { ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string };
+      if (input.requestWsRefresh) {
+        wsResult = await input.requestWsRefresh({
+          sessionName: input.sessionName,
+          rootSessionName,
+          staleTokenHash,
+        });
+      } else {
+        const link = getActiveServerLink();
+        wsResult = link?.requestOwnerTurnAuthorityRefresh
+          ? await link.requestOwnerTurnAuthorityRefresh({
+              sessionName: input.sessionName,
+              rootSessionName,
+              staleTokenHash,
+            })
+          : { ok: false, reason: 'ws_unavailable' };
+      }
+
+      if (!sharedFence.isCurrent()) {
+        return { wsResult: { ok: false, reason: 'ws_disconnected' }, disconnected: true };
+      }
+
+      if (wsResult.ok && wsResult.mode === 'absent_owner') {
+        clearOwnerAuthorityForTree(rootSessionName);
+        return { wsResult, disconnected: false };
+      }
+
+      if (wsResult.ok && typeof wsResult.authority === 'string' && wsResult.authority.trim()) {
+        const freshAuthority = wsResult.authority.trim();
+        if (!hasParticipantWindowInTree(rootSessionName)) {
+          bindTreeTurnAuthority(
+            input.sessionName,
+            { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: freshAuthority },
+            { markActive: false },
+          );
+          for (const [windowSession, window] of windows.entries()) {
+            if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
+            if (window.participants.size === 0) {
+              window.ownerAuthority = freshAuthority;
+            }
+          }
+        }
+      }
+      return { wsResult, disconnected: false };
+    })().finally(() => {
+      if (inflightOwnerAuthorityRefreshes.get(coalesceKey) === wsPromise) {
+        inflightOwnerAuthorityRefreshes.delete(coalesceKey);
+      }
+    });
+    inflightOwnerAuthorityRefreshes.set(coalesceKey, wsPromise);
+  }
+
+  const outcome = await wsPromise;
+  if (outcome.disconnected || !waiterFence.isCurrent()) {
+    return { retry: false, reason: 'ws_disconnected' };
+  }
+
+  const readLive = (): {
+    ok: boolean;
+    postCheck?: ReturnType<typeof resolveSessionEffectiveSharedMachineAuthority>;
+    readSummary: (targetSessionName: string) => TurnParticipantSummary;
+  } => {
+    const live = input.verifyRuntimeIdentity
+      ? input.verifyRuntimeIdentity()
+      : { ok: true, identity: input.identity, sessionRunning: input.sessionRunning, runtime: input.runtime };
+    if (!live.ok) {
+      return {
+        ok: false,
+        readSummary: (targetSessionName) => readParticipantTurnSummaryForSession(targetSessionName, input.getRuntime),
+      };
     }
-
-    if (!fence.isCurrent()) {
-      return normalizedUsed
-        ? { retry: true, authority: null, source: 'absent_fallback' }
-        : { retry: false, reason: 'ws_disconnected' };
-    }
-
     const postCheck = resolveSessionEffectiveSharedMachineAuthority({
       sessionName: input.sessionName,
-      identity: input.identity,
-      sessionRunning: input.sessionRunning,
-      runtime: input.runtime,
+      identity: live.identity ?? input.identity,
+      sessionRunning: live.sessionRunning ?? input.sessionRunning,
+      runtime: live.runtime ?? input.runtime,
     });
+    const readSummary = (targetSessionName: string): TurnParticipantSummary => readParticipantTurnSummaryForSession(
+      targetSessionName,
+      input.getRuntime,
+      targetSessionName === input.sessionName ? (live.identity ?? input.identity) : undefined,
+      targetSessionName === input.sessionName ? (live.sessionRunning ?? input.sessionRunning) : undefined,
+      targetSessionName === input.sessionName ? (live.runtime ?? input.runtime) : undefined,
+    );
+    return { ok: true, postCheck, readSummary };
+  };
+
+  const firstLive = readLive();
+  if (!firstLive.ok || !firstLive.postCheck) {
+    return { retry: false, reason: 'stale_runtime' };
+  }
+  const postCheck = firstLive.postCheck;
+
+  const { wsResult } = outcome;
+  if (postCheck.required || postCheck.isParticipantScoped) {
+    if (
+      !isNonHumanBypassCandidate(postCheck)
+      || hasActiveSharedParticipantTurnInSessions(listSessions(), firstLive.readSummary)
+    ) {
+      return { retry: false, reason: 'participant_turn_forbidden' };
+    }
+  }
+
+  if (wsResult.ok && wsResult.mode === 'absent_owner') {
+    clearOwnerAuthorityForTree(rootSessionName);
+    if (postCheck.required || postCheck.isParticipantScoped) {
+      const cliVerified = await verifyCliControlExternalTurnBypassable(
+        () => firstLive.readSummary(input.sessionName),
+        listSessions,
+        firstLive.readSummary,
+        input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
+      );
+      if (!cliVerified) {
+        return { retry: false, reason: 'participant_turn_forbidden' };
+      }
+      if (!waiterFence.isCurrent()) {
+        return { retry: false, reason: 'ws_disconnected' };
+      }
+      const afterCli = readLive();
+      if (!afterCli.ok || !afterCli.postCheck) {
+        return { retry: false, reason: 'stale_runtime' };
+      }
+      if (hasActiveSharedParticipantTurnInSessions(listSessions(), afterCli.readSummary)) {
+        return { retry: false, reason: 'participant_turn_forbidden' };
+      }
+    }
+    return { retry: true, authority: null, source: 'ws_refresh' };
+  }
+
+  if (wsResult.ok && typeof wsResult.authority === 'string' && wsResult.authority.trim()) {
     if (postCheck.required || postCheck.isParticipantScoped) {
       return { retry: false, reason: 'participant_turn_forbidden' };
     }
-    if (normalizedUsed && postCheck.authority && postCheck.authority !== normalizedUsed) {
-      return { retry: true, authority: postCheck.authority, source: 'cached' };
-    }
-    if (!normalizedUsed && postCheck.authority) {
-      return { retry: true, authority: postCheck.authority, source: 'cached' };
-    }
+    return { retry: true, authority: postCheck.authority ?? wsResult.authority.trim(), source: 'ws_refresh' };
+  }
 
-    if (wsResult.ok && typeof wsResult.authority === 'string' && wsResult.authority.trim()) {
-      const freshAuthority = wsResult.authority.trim();
-      bindTreeTurnAuthority(
-        input.sessionName,
-        { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: freshAuthority },
-        { markActive: false },
+  if (!postCheck.required && !postCheck.isParticipantScoped && postCheck.authority && postCheck.authority !== normalizedUsed) {
+    return { retry: true, authority: postCheck.authority, source: 'cached' };
+  }
+
+  const reason = wsResult.reason ?? 'ws_unavailable';
+  if (reason !== 'ws_unavailable' && reason !== 'ws_timeout') {
+    return { retry: false, reason };
+  }
+
+  // WS is unavailable or timed out while fence remained intact: NEVER blindly fall back to
+  // absent headers. Require verified host CLI control / confirmed unshared host, zero active
+  // human participant turns, and unchanged live runtime identity.
+  const cliBypassConfirmed = (postCheck.required || postCheck.isParticipantScoped)
+    ? await verifyCliControlExternalTurnBypassable(
+        () => {
+          const cur = readLive();
+          return cur.ok ? cur.readSummary(input.sessionName) : null;
+        },
+        listSessions,
+        (targetSessionName) => {
+          const cur = readLive();
+          return cur.readSummary(targetSessionName);
+        },
+        input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
+      )
+    : await verifyDaemonCliControlEnabledForExternalTurn(
+        input.verifyCliControl ? { verifyCliControl: input.verifyCliControl } : undefined,
       );
-      for (const [windowSession, window] of windows.entries()) {
-        if (resolveDaemonRootSessionName(windowSession) !== rootSessionName) continue;
-        if (window.participants.size === 0) {
-          window.ownerAuthority = freshAuthority;
-        }
-      }
-      const afterBind = resolveSessionEffectiveSharedMachineAuthority({
-        sessionName: input.sessionName,
-        identity: input.identity,
-        sessionRunning: input.sessionRunning,
-        runtime: input.runtime,
-      });
-      if (afterBind.required || afterBind.isParticipantScoped) {
-        return { retry: false, reason: 'participant_turn_forbidden' };
-      }
-      return { retry: true, authority: afterBind.authority ?? freshAuthority, source: 'ws_refresh' };
-    }
 
-    if (wsResult.reason === 'participant_turn_forbidden' || wsResult.reason === 'permission_denied') {
-      return { retry: false, reason: wsResult.reason };
-    }
-
-    // WS is temporarily offline or refresh timed out: if we stripped a dead stale owner `trg_`,
-    // allow a single bounded retry without the dead header (succeeds on unshared hosts and on
-    // CLI-control-authorized shared hosts, and still fails closed in 1 attempt otherwise).
-    if (normalizedUsed !== null) {
-      return { retry: true, authority: null, source: 'absent_fallback' };
-    }
-    return { retry: false, reason: wsResult.reason ?? 'ws_unavailable' };
-  })().finally(() => {
-    if (inflightOwnerAuthorityRefreshes.get(coalesceKey) === promise) {
-      inflightOwnerAuthorityRefreshes.delete(coalesceKey);
-    }
-  });
-
-  inflightOwnerAuthorityRefreshes.set(coalesceKey, promise);
-  return promise;
+  if (!cliBypassConfirmed) {
+    return { retry: false, reason };
+  }
+  if (!waiterFence.isCurrent()) {
+    return { retry: false, reason: 'ws_disconnected' };
+  }
+  const afterFallback = readLive();
+  if (!afterFallback.ok || !afterFallback.postCheck) {
+    return { retry: false, reason: 'stale_runtime' };
+  }
+  if (
+    hasActiveSharedParticipantTurnInSessions(listSessions(), afterFallback.readSummary)
+    || ((afterFallback.postCheck.required || afterFallback.postCheck.isParticipantScoped)
+      && !isNonHumanBypassCandidate(afterFallback.postCheck))
+  ) {
+    return { retry: false, reason: 'participant_turn_forbidden' };
+  }
+  clearOwnerAuthorityForTree(rootSessionName);
+  return { retry: true, authority: null, source: 'absent_fallback' };
 }
 
 export function clearProcessSharedMachineAuthoritiesForTests(): void {

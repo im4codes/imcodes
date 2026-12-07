@@ -39,8 +39,7 @@ export const AUTHORITY_DENIAL_HEADER = 'x-imcodes-authority-denial' as const;
 export function isSharedMachineAuthorityInvalidationReason(reason: unknown): boolean {
   return reason === TURN_AUTHORITY_INVALIDATED_REASON
     || reason === SHARED_MACHINE_AUTHORITY_INVALID_REASON
-    || reason === INVALID_SHARED_MACHINE_AUTHORITY_REASON
-    || reason === SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON;
+    || reason === INVALID_SHARED_MACHINE_AUTHORITY_REASON;
 }
 
 export const SHARED_MACHINE_AUTHORITY_ACTOR_KIND = {
@@ -114,6 +113,7 @@ export interface TurnAuthorityRefreshResponseMessage {
   type: typeof DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK;
   requestId: string;
   ok: boolean;
+  mode?: 'trg' | 'absent_owner';
   authority?: string;
   reason?: string;
 }
@@ -141,6 +141,7 @@ export function isTurnAuthorityRefreshResponseMessage(raw: unknown): raw is Turn
   if (msg.type !== DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK) return false;
   if (typeof msg.requestId !== 'string' || msg.requestId.length === 0 || msg.requestId.length > 128) return false;
   if (typeof msg.ok !== 'boolean') return false;
+  if (msg.mode !== undefined && msg.mode !== 'trg' && msg.mode !== 'absent_owner') return false;
   if (msg.authority !== undefined && typeof msg.authority !== 'string') return false;
   if (msg.reason !== undefined && typeof msg.reason !== 'string') return false;
   return true;

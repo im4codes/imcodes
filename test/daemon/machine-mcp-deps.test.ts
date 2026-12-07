@@ -1125,5 +1125,41 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     expect(deniedRes.outcome).toBe('not_dispatched');
     expect(deniedRefresh).toHaveBeenCalledTimes(1);
     expect(always403).toHaveBeenCalledTimes(1);
+
+    // Generic scoped_auth / shared_host_daemon_authority_required without confirmed invalidation, OR initialAuthority === null, MUST NOT retry
+    const noRefreshFn = vi.fn(async () => ({ retry: true as const, authority: 'trg_should_not_run' }));
+    const scopedAuthWithoutInvalidation = vi.fn(async () => ({
+      outcome: 'not_dispatched' as const,
+      reason: 'scoped_auth' as const,
+      httpStatus: 403,
+    }));
+    const listSharedHostRequired = vi.fn(async () => {
+      throw new MachineControlPlaneError('http_status', 'machines API returned http_403 (shared_host_daemon_authority_required)', {
+        status: 403,
+        serverReason: 'shared_host_daemon_authority_required',
+      });
+    });
+    const noRetryExecDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => 'trg_valid_but_forbidden',
+      refreshSharedMachineAuthority: noRefreshFn,
+      listMachines: async () => [m({ serverId: 'srv-1' })],
+      execRemote: scopedAuthWithoutInvalidation,
+    });
+    await expect(noRetryExecDeps.execRemote({ machine: CONTROLLED_NODE_ID_MIN, command: 'pwd' })).resolves.toMatchObject({
+      outcome: 'not_dispatched',
+    });
+    expect(scopedAuthWithoutInvalidation).toHaveBeenCalledTimes(1);
+    expect(noRefreshFn).not.toHaveBeenCalled();
+
+    const noRetryNullInitialDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      loadSharedMachineAuthority: async () => null,
+      refreshSharedMachineAuthority: noRefreshFn,
+      listMachines: listSharedHostRequired,
+    });
+    await expect(noRetryNullInitialDeps.listMachines({})).rejects.toThrow();
+    expect(listSharedHostRequired).toHaveBeenCalledTimes(1);
+    expect(noRefreshFn).not.toHaveBeenCalled();
   });
 });
