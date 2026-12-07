@@ -18,17 +18,33 @@ pub const ENROLLMENT_TOKEN_MAX_BYTES: usize = 4096;
 pub const WINDOWS_ENROLLMENT_CERTIFICATE_TYPE: u16 = 0x0ef1;
 pub const WINDOWS_CERTIFICATE_REVISION: u16 = 0x0200;
 
+fn default_credential_version() -> u32 {
+    1
+}
+
+fn default_credential_abi_profile() -> String {
+    ABI_PROFILE_EDGE.to_string()
+}
+
+fn default_credential_node_role() -> String {
+    "controlled".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlledNodeCredential {
+    #[serde(default = "default_credential_version")]
     pub version: u32,
     pub server_id: String,
     pub server_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub token: String,
+    #[serde(default)]
     pub install_id: String,
+    #[serde(default = "default_credential_abi_profile")]
     pub abi_profile: String,
+    #[serde(default = "default_credential_node_role")]
     pub node_role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_name: Option<String>,
@@ -394,10 +410,13 @@ pub fn persist_credential_and_identity(
 
 pub fn load_credential(path: &Path) -> Result<ControlledNodeCredential, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read_credential:{e}"))?;
-    let cred: ControlledNodeCredential =
+    let mut cred: ControlledNodeCredential =
         serde_json::from_str(&raw).map_err(|e| format!("parse_credential:{e}"))?;
     if cred.server_id.trim().is_empty() || cred.token.trim().is_empty() {
         return Err("invalid_credential_fields".to_string());
+    }
+    if cred.node_role.trim().is_empty() {
+        cred.node_role = default_credential_node_role();
     }
     let _ = normalize_server_origin(&cred.server_url)?;
     Ok(cred)
@@ -559,5 +578,89 @@ mod tests {
         assert!(!is_valid_node_id("0123456789"));
         assert!(!is_valid_node_id("123456789"));
         assert!(!is_valid_node_id("123456789a"));
+    }
+
+    #[test]
+    fn loads_legacy_ts_credential_without_version_install_id_or_abi_profile() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_legacy_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credential.json");
+
+        // Exact 6-key layout written by TS `install --enroll-stdin` on Linux VM.
+        fs::write(
+            &path,
+            r#"{"displayName":"edge-vm","nodeId":"5287571491","nodeRole":"controlled","serverId":"srv_legacy_1","serverUrl":"https://im.example.com","token":"tok_secret_123"}"#,
+        )
+        .unwrap();
+
+        let cred = load_credential(&path).unwrap();
+        assert_eq!(cred.version, 1);
+        assert_eq!(cred.install_id, "");
+        assert_eq!(cred.abi_profile, ABI_PROFILE_EDGE);
+        assert_eq!(cred.node_role, "controlled");
+        assert_eq!(cred.server_id, "srv_legacy_1");
+        assert_eq!(cred.server_url, "https://im.example.com");
+        assert_eq!(cred.node_id.as_deref(), Some("5287571491"));
+        assert_eq!(cred.token, "tok_secret_123");
+        assert_eq!(cred.display_name.as_deref(), Some("edge-vm"));
+        assert_eq!(cred.ref_name, None);
+        assert_eq!(cred.enrolled_at, None);
+
+        // Serialization round-trip preserves camelCase schema keys.
+        let serialized: Value = serde_json::to_value(&cred).unwrap();
+        assert_eq!(serialized["version"], 1);
+        assert_eq!(serialized["serverId"], "srv_legacy_1");
+        assert_eq!(serialized["serverUrl"], "https://im.example.com");
+        assert_eq!(serialized["token"], "tok_secret_123");
+        assert_eq!(serialized["installId"], "");
+        assert_eq!(serialized["abiProfile"], ABI_PROFILE_EDGE);
+        assert_eq!(serialized["nodeRole"], "controlled");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_ts_credential_without_node_role_or_node_id_and_ignores_unknown_fields() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_min_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credential.json");
+
+        fs::write(
+            &path,
+            r#"{"serverId":"srv_min","serverUrl":"https://im.example.com","token":"tok_min","extraFutureField":"ignored"}"#,
+        )
+        .unwrap();
+
+        let cred = load_credential(&path).unwrap();
+        assert_eq!(cred.version, 1);
+        assert_eq!(cred.install_id, "");
+        assert_eq!(cred.abi_profile, ABI_PROFILE_EDGE);
+        assert_eq!(cred.node_role, "controlled");
+        assert_eq!(cred.node_id, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_credential_rejects_missing_or_empty_required_fields_and_invalid_url() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_bad_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credential.json");
+
+        for bad_json in [
+            r#"{"serverUrl":"https://im.example.com","token":"tok_ok"}"#,
+            r#"{"serverId":"  ","serverUrl":"https://im.example.com","token":"tok_ok"}"#,
+            r#"{"serverId":"srv_ok","serverUrl":"https://im.example.com"}"#,
+            r#"{"serverId":"srv_ok","serverUrl":"https://im.example.com","token":""}"#,
+            r#"{"serverId":"srv_ok","serverUrl":"http://evil.example.com","token":"tok_ok"}"#,
+        ] {
+            fs::write(&path, bad_json).unwrap();
+            assert!(
+                load_credential(&path).is_err(),
+                "expected failure for payload {bad_json}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
