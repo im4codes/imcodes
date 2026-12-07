@@ -357,6 +357,53 @@ fn has_session_correlation(obj: &serde_json::Map<String, Value>) -> bool {
             .is_some_and(is_valid_rd_capability)
 }
 
+pub(crate) fn sanitize_remote_desktop_log_type(msg_type: &str) -> &'static str {
+    match msg_type {
+        REMOTE_DESKTOP_MSG_PREPARE => REMOTE_DESKTOP_MSG_PREPARE,
+        REMOTE_DESKTOP_MSG_LEASE => REMOTE_DESKTOP_MSG_LEASE,
+        REMOTE_DESKTOP_MSG_MODE_STATE => REMOTE_DESKTOP_MSG_MODE_STATE,
+        REMOTE_DESKTOP_MSG_MODE_SET => REMOTE_DESKTOP_MSG_MODE_SET,
+        REMOTE_DESKTOP_MSG_OFFER => REMOTE_DESKTOP_MSG_OFFER,
+        REMOTE_DESKTOP_MSG_ANSWER => REMOTE_DESKTOP_MSG_ANSWER,
+        REMOTE_DESKTOP_MSG_ICE => REMOTE_DESKTOP_MSG_ICE,
+        REMOTE_DESKTOP_MSG_CANCEL => REMOTE_DESKTOP_MSG_CANCEL,
+        REMOTE_DESKTOP_MSG_STOP => REMOTE_DESKTOP_MSG_STOP,
+        REMOTE_DESKTOP_MSG_STATUS => REMOTE_DESKTOP_MSG_STATUS,
+        REMOTE_DESKTOP_MSG_RENEGOTIATE => REMOTE_DESKTOP_MSG_RENEGOTIATE,
+        REMOTE_DESKTOP_MSG_TERMINAL => REMOTE_DESKTOP_MSG_TERMINAL,
+        _ => "unknown_remote_desktop",
+    }
+}
+
+pub(crate) fn format_rejected_remote_desktop_command_log(
+    msg_type: &str,
+    reason: &'static str,
+) -> String {
+    format!(
+        "imcodes-edge: rejected malformed remote_desktop command type={} reason={reason}",
+        sanitize_remote_desktop_log_type(msg_type)
+    )
+}
+
+/// Normalizes already-validated daemon commands into worker-compatible wire JSON
+/// (specifically expanding tolerant `{ "urls": "<str>" }` ICE entries into 1-element arrays
+/// required by native worker `ParseIceServers`).
+pub(crate) fn normalize_daemon_command_for_worker(mut cmd: Value) -> Value {
+    if cmd.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_MSG_PREPARE) {
+        return cmd;
+    }
+    if let Some(entries) = cmd.get_mut("iceServers").and_then(|v| v.as_array_mut()) {
+        for entry in entries.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                if let Some(Value::String(url)) = obj.get("urls").cloned() {
+                    obj.insert("urls".to_string(), Value::Array(vec![Value::String(url)]));
+                }
+            }
+        }
+    }
+    cmd
+}
+
 /// Validates an inbound `remote_desktop.*` daemon command matching `validateRemoteDesktopDaemonCommand`.
 pub fn validate_daemon_command(value: &Value) -> Result<(), &'static str> {
     let Some(obj) = value.as_object() else {
@@ -896,5 +943,32 @@ mod tests {
                 "expected rejection for {bad_ice}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_and_log_helpers_preserve_contract_and_redact_unknown_types() {
+        let cmd = sample_prepare(json!([
+            "stun:stun.cloudflare.com:3478",
+            { "urls": "stun:single.example.com:3478" },
+            { "urls": ["turn:t.example.com:3478"], "username": "u", "credential": "c" },
+        ]));
+        let normalized = normalize_daemon_command_for_worker(cmd);
+        assert_eq!(normalized["iceServers"][0], json!("stun:stun.cloudflare.com:3478"));
+        assert_eq!(normalized["iceServers"][1]["urls"], json!(["stun:single.example.com:3478"]));
+        assert_eq!(normalized["iceServers"][2]["urls"], json!(["turn:t.example.com:3478"]));
+
+        assert_eq!(
+            format_rejected_remote_desktop_command_log("remote_desktop.prepare", "prepare_ice_server_entry"),
+            "imcodes-edge: rejected malformed remote_desktop command type=remote_desktop.prepare reason=prepare_ice_server_entry"
+        );
+        let secret_log = format_rejected_remote_desktop_command_log(
+            "remote_desktop.secret_cap_leak_tok_123",
+            "unsupported_daemon_command",
+        );
+        assert_eq!(
+            secret_log,
+            "imcodes-edge: rejected malformed remote_desktop command type=unknown_remote_desktop reason=unsupported_daemon_command"
+        );
+        assert!(!secret_log.contains("secret_cap_leak"));
     }
 }

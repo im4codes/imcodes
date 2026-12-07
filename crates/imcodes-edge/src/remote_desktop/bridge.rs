@@ -1427,13 +1427,9 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         }
 
         if let Err(reason) = validate_daemon_command(payload) {
-            let safe_type: String = msg_type
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(64)
-                .collect();
             eprintln!(
-                "imcodes-edge: rejected malformed remote_desktop command type={safe_type} reason={reason}"
+                "{}",
+                crate::remote_desktop::format_rejected_remote_desktop_command_log(msg_type, reason)
             );
             if let Some(term) = protocol_error_terminal(payload) {
                 send_to_origin_if_active(&self.inner, origin_epoch, auth_rx, out_tx, term);
@@ -1462,11 +1458,12 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             return true;
         }
 
+        let normalized_cmd = crate::remote_desktop::normalize_daemon_command_for_worker(payload.clone());
         enqueue_session_command_sync(
             &self.inner,
             sid,
             QueuedSessionItem {
-                cmd: payload.clone(),
+                cmd: normalized_cmd,
                 has_prepare_reservation: is_prepare,
                 origin_epoch,
                 origin_auth_rx: auth_rx.clone(),
@@ -1544,6 +1541,7 @@ mod tests {
         spawn_count: Arc<AtomicUsize>,
         auto_emit_terminal_on_stop: bool,
         hold_close_rx: Option<watch::Receiver<bool>>,
+        recorded_commands: Option<Arc<StdMutex<Vec<Value>>>>,
     }
 
     impl DuplexTestLauncher {
@@ -1558,7 +1556,16 @@ mod tests {
                 spawn_count,
                 auto_emit_terminal_on_stop: true,
                 hold_close_rx: None,
+                recorded_commands: None,
             }
+        }
+
+        fn with_recorded_commands(
+            mut self,
+            recorded_commands: Arc<StdMutex<Vec<Value>>>,
+        ) -> Self {
+            self.recorded_commands = Some(recorded_commands);
+            self
         }
     }
 
@@ -1573,6 +1580,7 @@ mod tests {
         > {
             self.spawn_count.fetch_add(1, Ordering::AcqRel);
             let seen = Arc::clone(&self.seen_order);
+            let recorded_commands = self.recorded_commands.clone();
             let auto_term = self.auto_emit_terminal_on_stop;
             let hold_close = self.hold_close_rx.clone();
             Box::pin(async move {
@@ -1632,6 +1640,9 @@ mod tests {
                     {
                         let val: Value = serde_json::from_str(&line).unwrap();
                         let t = val["type"].as_str().unwrap_or("").to_string();
+                        if let Some(rec) = recorded_commands.as_ref() {
+                            rec.lock().unwrap().push(val.clone());
+                        }
                         seen.lock().unwrap().push(format!("{t}:{}", val["sessionId"].as_str().unwrap_or("")));
                         match t.as_str() {
                             REMOTE_DESKTOP_MSG_PREPARE => {
@@ -2134,6 +2145,7 @@ mod tests {
             spawn_count: Arc::new(AtomicUsize::new(0)),
             auto_emit_terminal_on_stop: false,
             hold_close_rx: Some(release_rx),
+            recorded_commands: None,
         });
         let bridge = Arc::new(EdgeRemoteDesktopBridge::with_test_launcher(
             test_cfg(&dir),
@@ -2860,11 +2872,15 @@ mod tests {
         let seen_order = Arc::new(StdMutex::new(Vec::new()));
         let capabilities = Arc::new(StdMutex::new(Vec::new()));
         let spawn_count = Arc::new(AtomicUsize::new(0));
-        let launcher = Arc::new(DuplexTestLauncher::new(
-            Arc::clone(&seen_order),
-            Arc::clone(&capabilities),
-            Arc::clone(&spawn_count),
-        ));
+        let recorded_commands = Arc::new(StdMutex::new(Vec::new()));
+        let launcher = Arc::new(
+            DuplexTestLauncher::new(
+                Arc::clone(&seen_order),
+                Arc::clone(&capabilities),
+                Arc::clone(&spawn_count),
+            )
+            .with_recorded_commands(Arc::clone(&recorded_commands)),
+        );
         let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
             test_cfg(&dir),
             Arc::new(Mutex::new(test_cred())),
@@ -2902,6 +2918,9 @@ mod tests {
                 "urls": ["turn:turn.example.com:3478?transport=udp"],
                 "username": "turn_user",
                 "credential": "turn_cred",
+            },
+            {
+                "urls": "stun:single.example.com:3478",
             }
         ]);
         assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &prepare, &out_tx, &auth_rx));
@@ -2922,6 +2941,27 @@ mod tests {
         .await;
         assert!(deadline_wait.is_ok(), "worker should receive real-server PREPARE");
         assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        let forwarded_prepare = recorded_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|cmd| cmd["type"] == REMOTE_DESKTOP_MSG_PREPARE && cmd["sessionId"] == "sid_ice_live")
+            .cloned()
+            .expect("expected recorded PREPARE command forwarded to worker");
+        assert_eq!(
+            forwarded_prepare["iceServers"],
+            json!([
+                "stun:stun.cloudflare.com:3478",
+                {
+                    "urls": ["turn:turn.example.com:3478?transport=udp"],
+                    "username": "turn_user",
+                    "credential": "turn_cred",
+                },
+                {
+                    "urls": ["stun:single.example.com:3478"],
+                }
+            ])
+        );
         let worker_msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
             .await
             .expect("expected mode_state from worker")

@@ -362,14 +362,16 @@ fn validate_ice_server_value(raw: &Value) -> Option<IceServerConfig> {
             vec![s.clone()]
         }
         Value::Array(arr) => {
-            let valid: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter(|s| !s.is_empty() && s.len() <= REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES)
-                .map(String::from)
-                .collect();
-            if valid.is_empty() {
+            if arr.is_empty() {
                 return None;
+            }
+            let mut valid = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str()?;
+                if s.is_empty() || s.len() > REMOTE_DESKTOP_LIMIT_ICE_SERVER_URL_BYTES {
+                    return None;
+                }
+                valid.push(s.to_string());
             }
             valid
         }
@@ -722,6 +724,14 @@ mod tests {
 
         let too_long_url = format!("turns:{}", "x".repeat(2049 - 6));
         assert!(validate_ice_server_value(&json!(too_long_url)).is_none());
+        let mixed_array_with_oversize = json!({
+            "urls": ["stun:stun.cloudflare.com:3478", too_long_url],
+            "username": "u",
+            "credential": "c",
+        });
+        assert!(validate_ice_server_value(&mixed_array_with_oversize).is_none());
+        assert!(validate_ice_server_value(&json!({ "urls": ["stun:ok.example:3478", ""] })).is_none());
+        assert!(validate_ice_server_value(&json!({ "urls": ["stun:ok.example:3478", 123] })).is_none());
         let too_long_cred = json!({
             "urls": ["turn:t.example.com:3478"],
             "username": "u",

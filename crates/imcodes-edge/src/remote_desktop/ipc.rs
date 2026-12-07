@@ -235,7 +235,8 @@ impl RemoteDesktopWorkerCore {
                     stopping: false,
                 };
                 self.sessions.insert(session_id, tracked);
-                let mut rewritten = cmd.clone();
+                let mut rewritten =
+                    crate::remote_desktop::normalize_daemon_command_for_worker(cmd.clone());
                 if let Some(obj) = rewritten.as_object_mut() {
                     obj.insert("daemonGeneration".to_string(), json!(local_gen));
                 }
