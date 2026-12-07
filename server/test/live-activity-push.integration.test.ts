@@ -386,4 +386,94 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
     await deleteUser(db, legacyOnlyUser);
     await deleteUser(db, ownerId);
   });
+
+  it('fences delayed POST /register operations atomically in PostgreSQL across DELETE unregister while allowing fresh re-registration', async () => {
+    const tag = randomHex(4);
+    const userId = `la-fence-${tag}`;
+    await createUser(db, userId, userId);
+    authUserId = userId;
+    const tok = 'f'.repeat(64);
+    const staleOpId = `la_stale_${tag}`;
+    const freshOpId = `la_fresh_${tag}`;
+
+    // 1. Hold a delayed POST register in an open PG advisory lock window, or simulate DELETE fencing BEFORE delayed POST runs:
+    // First register + DELETE with fencedOpIds=[staleOpId]
+    const unregRes = await app.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: tok,
+        tokenKind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+        fencedOpIds: [staleOpId],
+      }),
+    });
+    expect(unregRes.status).toBe(200);
+    expect(await unregRes.json()).toEqual({ ok: true, fencedOpIds: [staleOpId] });
+
+    // Delayed earlier POST carrying staleOpId arrives AFTER DELETE committed -> MUST be fenced (409) and leave 0 tokens!
+    const latePostRes = await app.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: tok,
+        tokenKind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+        bundleId: 'com.im.codes',
+        opId: staleOpId,
+      }),
+    });
+    expect(latePostRes.status).toBe(409);
+    expect(await latePostRes.json()).toEqual({ error: 'operation_fenced', fenced: true });
+    expect(await db.query('SELECT token FROM live_activity_tokens WHERE user_id = $1', [userId])).toEqual([]);
+
+    // 2. Concurrent execution: race POST (opId=concurrentOp) and DELETE (fencedOpIds=[concurrentOp]) simultaneously.
+    // Whichever acquires pg_advisory_xact_lock first, final DB state MUST have 0 tokens!
+    for (let i = 0; i < 4; i += 1) {
+      const concurrentOp = `la_race_${tag}_${i}`;
+      const [postRes, delRes] = await Promise.all([
+        app.request('/api/push/live-activity/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: tok,
+            tokenKind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+            bundleId: 'com.im.codes',
+            opId: concurrentOp,
+          }),
+        }),
+        app.request('/api/push/live-activity/unregister', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: tok,
+            tokenKind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+            fencedOpIds: [concurrentOp],
+          }),
+        }),
+      ]);
+      expect([200, 409]).toContain(postRes.status);
+      expect(delRes.status).toBe(200);
+      expect(await db.query('SELECT token FROM live_activity_tokens WHERE user_id = $1', [userId])).toEqual([]);
+    }
+
+    // 3. Brand-new legitimate registration on the SAME (userId, token) with freshOpId succeeds normally!
+    const freshPostRes = await app.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: tok,
+        tokenKind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
+        bundleId: 'com.im.codes',
+        opId: freshOpId,
+      }),
+    });
+    expect(freshPostRes.status).toBe(200);
+    expect(
+      await db.query<{ token: string; token_kind: string }>(
+        'SELECT token, token_kind FROM live_activity_tokens WHERE user_id = $1',
+        [userId],
+      ),
+    ).toEqual([{ token: tok, token_kind: LIVE_ACTIVITY_TOKEN_KIND_UPDATE }]);
+
+    await deleteUser(db, userId);
+  });
 });

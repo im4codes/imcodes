@@ -19,6 +19,7 @@ import {
   PUSH_PLATFORM_ANDROID_FCM,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   DEFAULT_PUSH_ENABLED_SERVER_IDS,
+  isLiveActivityFenceConfirmed,
   isPushNotificationType,
   isValidLiveActivityToken,
   sanitizePushEnabledServerIds,
@@ -127,11 +128,13 @@ import { apiFetch } from './api.js';
 import { getActiveAccountId } from './biometric-auth-v3.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
 import {
+  clearLiveActivityFencedTargets,
   clearRegisteredLiveActivityTarget,
   clearRegisteredPushTarget,
   getRegisteredLiveActivityTargets,
   getRegisteredPushTargets,
-  recordRegisteredLiveActivityTarget,
+  markLiveActivityRegisterAttemptSettled,
+  markLiveActivityRegisterAttemptStarted,
   recordRegisteredPushTarget,
   resetPushTokenRegistryForTests,
   trackInFlightPushRegistration,
@@ -1116,6 +1119,118 @@ async function fetchWithBoundedLiveActivityTimeout(
   }
 }
 
+let liveActivityOpSeq = 0;
+
+function createLiveActivityOpId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `la_${globalThis.crypto.randomUUID()}`;
+  }
+  liveActivityOpSeq += 1;
+  return `la_${Date.now()}_${liveActivityOpSeq}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export interface LiveActivityUnregisterOutcome {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+export async function performLiveActivityUnregisterWithFence(options: {
+  serverUrl: string;
+  userId: string | null;
+  token: string;
+  tokenKind: LiveActivityTokenKind;
+  bearerKey: string;
+  generation?: number;
+}): Promise<LiveActivityUnregisterOutcome> {
+  const normalizedUrl = options.serverUrl.replace(/\/+$/, '');
+  const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, options.userId).catch(() => []);
+  const lowerToken = options.token.toLowerCase();
+  const matchedTargets = existingTargets.filter((t) => t.token.toLowerCase() === lowerToken);
+  const fencedOpIdsSet = new Set<string>();
+  let hasLegacyUnsettled = false;
+  for (const t of matchedTargets) {
+    for (const opId of t.unsettledRegisterOpIds ?? []) {
+      fencedOpIdsSet.add(opId);
+    }
+    if (t.registerUnsettled === true && (t.unsettledRegisterOpIds?.length ?? 0) === 0) {
+      hasLegacyUnsettled = true;
+    }
+  }
+  const fencedOpIds = [...fencedOpIdsSet];
+
+  const reqInit: RequestInit = {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${options.bearerKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      token: options.token,
+      tokenKind: options.tokenKind,
+      ...(fencedOpIds.length > 0 ? { fencedOpIds } : {}),
+    }),
+  };
+
+  let res: Response | null = null;
+  try {
+    if (options.generation !== undefined) {
+      res = await fetchWithBoundedLiveActivityTimeout(
+        `${normalizedUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`,
+        reqInit,
+        options.generation,
+      );
+      if (res === null && options.generation !== nativePushGeneration) {
+        return { ok: false, error: 'aborted_generation_change' };
+      }
+    } else {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      try {
+        res = await fetch(`${normalizedUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`, {
+          ...reqInit,
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    }
+  } catch {
+    res = null;
+  }
+
+  if (!res || (!res.ok && res.status !== 404)) {
+    return {
+      ok: false,
+      status: res?.status ?? 0,
+      error: 'live_activity_unregister_failed',
+    };
+  }
+  if (res.status === 404) {
+    await clearRegisteredLiveActivityTarget(normalizedUrl, options.userId, options.token);
+    return { ok: true };
+  }
+  if (hasLegacyUnsettled && fencedOpIds.length === 0) {
+    return { ok: false, error: 'live_activity_register_unconfirmed' };
+  }
+  if (fencedOpIds.length > 0) {
+    const resJson = await res.clone().json().catch(() => null);
+    if (!isLiveActivityFenceConfirmed(resJson, fencedOpIds)) {
+      return { ok: false, error: 'live_activity_register_unconfirmed' };
+    }
+  }
+  const clearedAll = await clearLiveActivityFencedTargets({
+    serverUrl: normalizedUrl,
+    userId: options.userId,
+    token: options.token,
+    fencedOpIds,
+  });
+  if (!clearedAll) {
+    return { ok: false, error: 'live_activity_register_unconfirmed' };
+  }
+  return { ok: true };
+}
+
 async function unregisterSingleLiveActivityToken(
   serverUrl: string,
   userId: string | null,
@@ -1127,21 +1242,14 @@ async function unregisterSingleLiveActivityToken(
   const run = async (): Promise<void> => {
     try {
       if (generation !== nativePushGeneration) return;
-      const res = await fetchWithBoundedLiveActivityTimeout(
-        `${serverUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`,
-        {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ token, tokenKind }),
-        },
+      await performLiveActivityUnregisterWithFence({
+        serverUrl,
+        userId,
+        token,
+        tokenKind,
+        bearerKey: apiKey,
         generation,
-      );
-      if (res && (res.ok || res.status === 404)) {
-        await clearRegisteredLiveActivityTarget(serverUrl, userId, token);
-      }
+      });
     } catch {
       // Bounded fail-open; target remains tracked for retry during account switch.
     }
@@ -1164,7 +1272,6 @@ async function registerSingleLiveActivityToken(
     const normalizedUrl = serverUrl.replace(/\/+$/, '');
     let activeUserId: string | null = null;
     let wasConfirmed = false;
-    let fetchAttempted = false;
     try {
       if (generation !== nativePushGeneration) return;
       activeUserId = await resolveLiveActivityUserId(normalizedUrl, explicitUserId);
@@ -1174,20 +1281,22 @@ async function registerSingleLiveActivityToken(
       const lowerTok = token.toLowerCase();
       wasConfirmed = existingTargets.some((t) => t.token.toLowerCase() === lowerTok && t.confirmed === true);
 
-      await recordRegisteredLiveActivityTarget({
-        token,
-        tokenKind,
-        bundleId: bundleId ?? null,
-        apiKey,
-        serverUrl: normalizedUrl,
-        userId: activeUserId,
-        generation,
-        confirmed: wasConfirmed,
-        registerUnsettled: false,
-      });
+      const opId = createLiveActivityOpId();
+      await markLiveActivityRegisterAttemptStarted(
+        {
+          token,
+          tokenKind,
+          bundleId: bundleId ?? null,
+          apiKey,
+          serverUrl: normalizedUrl,
+          userId: activeUserId,
+          generation,
+          confirmed: wasConfirmed,
+        },
+        opId,
+      );
       if (generation !== nativePushGeneration) return;
 
-      fetchAttempted = true;
       const res = await fetchWithBoundedLiveActivityTimeout(
         `${normalizedUrl}${LIVE_ACTIVITY_REGISTER_PATH}`,
         {
@@ -1199,6 +1308,7 @@ async function registerSingleLiveActivityToken(
           body: JSON.stringify({
             token,
             tokenKind,
+            opId,
             ...(bundleId ? { bundleId } : {}),
             ...(locale ? { locale } : {}),
           }),
@@ -1206,52 +1316,45 @@ async function registerSingleLiveActivityToken(
         generation,
       );
       if (res?.ok) {
-        await recordRegisteredLiveActivityTarget({
-          token,
-          tokenKind,
-          bundleId: bundleId ?? null,
-          apiKey,
+        const resJson = await res.clone().json().catch(() => null);
+        if (resJson && (resJson as { fenced?: unknown }).fenced === true) {
+          const { remainingUnsettled } = await markLiveActivityRegisterAttemptSettled({
+            serverUrl: normalizedUrl,
+            userId: activeUserId,
+            token,
+            opId,
+          });
+          if (!wasConfirmed && remainingUnsettled === 0) {
+            await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
+          }
+          return;
+        }
+        await markLiveActivityRegisterAttemptSettled({
           serverUrl: normalizedUrl,
           userId: activeUserId,
-          generation,
+          token,
+          opId,
           confirmed: true,
-          registerUnsettled: false,
         });
         return;
       }
       if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-        // Older servers return 404 (no endpoint); for previously confirmed targets keep target on other 4xx (e.g. 401/403).
-        if (!wasConfirmed || res.status === 404) {
+        const { remainingUnsettled } = await markLiveActivityRegisterAttemptSettled({
+          serverUrl: normalizedUrl,
+          userId: activeUserId,
+          token,
+          opId,
+        });
+        // Older servers return 404 (no endpoint); 409 operation_fenced means DELETE fenced this opId.
+        // For previously confirmed targets keep target on auth/transient 4xx (e.g. 401/403).
+        if ((!wasConfirmed || res.status === 404 || res.status === 409) && remainingUnsettled === 0) {
           await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
         }
         return;
       }
-      // Transient 5xx / 408 / 429 / null response leaves server state uncertain.
-      await recordRegisteredLiveActivityTarget({
-        token,
-        tokenKind,
-        bundleId: bundleId ?? null,
-        apiKey,
-        serverUrl: normalizedUrl,
-        userId: activeUserId,
-        generation,
-        confirmed: wasConfirmed,
-        registerUnsettled: true,
-      });
+      // Transient 5xx / 408 / 429 / null response keeps opId in unsettledRegisterOpIds.
     } catch {
-      if (fetchAttempted) {
-        await recordRegisteredLiveActivityTarget({
-          token,
-          tokenKind,
-          bundleId: bundleId ?? null,
-          apiKey,
-          serverUrl: normalizedUrl,
-          userId: activeUserId,
-          generation,
-          confirmed: wasConfirmed,
-          registerUnsettled: true,
-        }).catch(() => {});
-      }
+      // opId remains in unsettledRegisterOpIds until server-fenced DELETE or confirmed register.
     }
   };
   return trackInFlightPushRegistration(run());

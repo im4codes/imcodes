@@ -21,6 +21,42 @@ export function isValidLiveActivityToken(token: unknown): token is string {
   return typeof token === 'string' && LIVE_ACTIVITY_TOKEN_RE.test(token);
 }
 
+export const LIVE_ACTIVITY_OP_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export const LIVE_ACTIVITY_MAX_FENCED_OP_IDS = 32;
+export const LIVE_ACTIVITY_FENCE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function normalizeLiveActivityOpId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return LIVE_ACTIVITY_OP_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+export function normalizeLiveActivityFencedOpIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > LIVE_ACTIVITY_MAX_FENCED_OP_IDS) {
+    return null;
+  }
+  const seen = new Set<string>();
+  for (const item of value) {
+    const normalized = normalizeLiveActivityOpId(item);
+    if (!normalized) return null;
+    seen.add(normalized);
+  }
+  return [...seen];
+}
+
+export function isLiveActivityFenceConfirmed(payload: unknown, requiredOpIds: readonly string[]): boolean {
+  if (requiredOpIds.length === 0) return true;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const rawList = (payload as { fencedOpIds?: unknown }).fencedOpIds;
+  if (!Array.isArray(rawList)) return false;
+  const echoed = new Set<string>();
+  for (const item of rawList) {
+    const normalized = normalizeLiveActivityOpId(item);
+    if (normalized) echoed.add(normalized);
+  }
+  return requiredOpIds.every((id) => echoed.has(id));
+}
+
 export const DEFAULT_LIVE_ACTIVITY_BUNDLE_ID = 'com.im.codes' as const;
 export const ALLOWED_APNS_BUNDLE_IDS = ['com.im.codes', 'app.imcodes'] as const;
 export const APNS_BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,200}$/;

@@ -296,6 +296,47 @@ describe('Live Activity remote push & registration', () => {
       'DELETE FROM live_activity_tokens WHERE user_id = $1',
       ['user-123'],
     );
+
+    // 7. Validates opId on POST and fencedOpIds/token requirement on DELETE, and fences stale opIds atomically
+    expect((await testApp.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: VALID_TOKEN_64, tokenKind: 'update', opId: 'bad whitespace opId' }),
+    })).status).toBe(400);
+
+    expect((await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fencedOpIds: ['la_op_1'] }), // missing token
+    })).status).toBe(400);
+
+    expect((await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: VALID_TOKEN_64, fencedOpIds: [] }),
+    })).status).toBe(400);
+
+    mockDb.transaction.mockImplementationOnce(async (fn: any) => fn(mockDb));
+    mockDb.query.mockResolvedValueOnce([]);
+    mockDb.execute.mockResolvedValue({ rowCount: 1 });
+    const fencedUnreg = await testApp.request('/api/push/live-activity/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: VALID_TOKEN_64, tokenKind: 'update', fencedOpIds: ['la_op_1'] }),
+    });
+    expect(fencedUnreg.status).toBe(200);
+    expect(await fencedUnreg.json()).toEqual({ ok: true, fencedOpIds: ['la_op_1'] });
+
+    mockDb.transaction.mockImplementationOnce(async (fn: any) => fn(mockDb));
+    mockDb.query.mockResolvedValueOnce([]);
+    mockDb.queryOne.mockResolvedValueOnce({ fenced: 1 });
+    const fencedPost = await testApp.request('/api/push/live-activity/register', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: VALID_TOKEN_64, tokenKind: 'update', opId: 'la_op_1' }),
+    });
+    expect(fencedPost.status).toBe(409);
+    expect(await fencedPost.json()).toEqual({ error: 'operation_fenced', fenced: true });
   });
 
   it('caps ActivityKit APNs payloads at <= 4096 UTF-8 bytes even with CJK prompts and 4 rich items', () => {

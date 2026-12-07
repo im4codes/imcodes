@@ -1,15 +1,16 @@
-import { LIVE_ACTIVITY_UNREGISTER_PATH } from '@shared/push-notifications.js';
 import { getAuthKey } from './biometric-auth.js';
 import { getSavedAccountCredentials } from './biometric-auth-v3.js';
-import { clearNativePushReplyAuth, stopAndroidBackgroundPushOnLogout } from './push-notifications.js';
 import {
-  clearRegisteredLiveActivityTarget,
+  clearNativePushReplyAuth,
+  performLiveActivityUnregisterWithFence,
+  stopAndroidBackgroundPushOnLogout,
+} from './push-notifications.js';
+import {
   getRegisteredLiveActivityTargets,
   getRegisteredPushTargets,
   markPendingKeyRevoked,
   markPendingPushUnregistered,
   recordPendingPushUnregister,
-  recordRegisteredLiveActivityTarget,
   waitForInFlightPushRegistrations,
 } from './push-token-registry.js';
 
@@ -80,57 +81,16 @@ export async function preparePushNotificationsForAccountSwitch(
       markFailedForScope(laTarget.serverUrl, scopeUserId, { ok: false, error: 'missing_credentials' });
       continue;
     }
-    let res: Response | null = null;
-    try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
-      try {
-        res = await fetch(`${laTarget.serverUrl}${LIVE_ACTIVITY_UNREGISTER_PATH}`, {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${bearerKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            token: laTarget.token,
-            tokenKind: laTarget.tokenKind,
-          }),
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
-    } catch {
-      res = null;
+    const outcome = await performLiveActivityUnregisterWithFence({
+      serverUrl: laTarget.serverUrl,
+      userId: scopeUserId,
+      token: laTarget.token,
+      tokenKind: laTarget.tokenKind,
+      bearerKey,
+    });
+    if (!outcome.ok) {
+      markFailedForScope(laTarget.serverUrl, scopeUserId, outcome);
     }
-    if (!res || (!res.ok && res.status !== 404)) {
-      markFailedForScope(laTarget.serverUrl, scopeUserId, {
-        ok: false,
-        status: res?.status ?? 0,
-        error: 'live_activity_unregister_failed',
-      });
-      continue;
-    }
-    // If the prior POST /register timed out mid-flight without server ACK, DELETE 200 cannot prove
-    // the late POST will not commit on the server afterward; retain for retry on confirmed teardown.
-    if (res.ok && laTarget.registerUnsettled === true) {
-      await recordRegisteredLiveActivityTarget({
-        ...laTarget,
-        apiKey: bearerKey,
-        userId: scopeUserId,
-        registerUnsettled: false,
-      });
-      markFailedForScope(laTarget.serverUrl, scopeUserId, {
-        ok: false,
-        error: 'live_activity_register_unconfirmed',
-      });
-      continue;
-    }
-    await clearRegisteredLiveActivityTarget(
-      laTarget.serverUrl,
-      scopeUserId,
-      laTarget.token,
-    );
   }
 
   // Pass 2: Unregister all standard APNs/FCM/JPush device tokens before revoking keys.

@@ -828,12 +828,14 @@ describe('push device token registration', () => {
         tokenKind: 'update',
         bundleId: 'com.im.codes',
         locale: 'zh-CN',
+        opId: expect.any(String),
       });
       expect(JSON.parse(String((registerCalls[1]?.[1] as RequestInit).body))).toEqual({
         token: ptsTok,
         tokenKind: 'push_to_start',
         bundleId: 'com.im.codes',
         locale: 'zh-CN',
+        opId: expect.any(String),
       });
 
       // Live listener registers newly rotated update token AND invalidates previous update token while same account is active
@@ -1258,6 +1260,7 @@ describe('push device token registration', () => {
       vi.stubGlobal('fetch', vi.fn(async (url: string) => {
         const u = String(url);
         if (u.includes('/api/push/live-activity/register')) {
+          events.push('slow_post_started');
           await new Promise((r) => setTimeout(r, 40));
           events.push('slow_post_200');
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -1275,7 +1278,7 @@ describe('push device token registration', () => {
       mod.setLiveActivitySyncTimeoutMsForTesting(300);
 
       await mod.initPushNotifications('key-delay', 'https://delay.im.codes', 'user-delay');
-      await vi.waitFor(() => expect(events.length).toBe(0));
+      await vi.waitFor(() => expect(events).toContain('slow_post_started'));
       const cleanSwitch = await mod.preparePushNotificationsForAccountSwitch({
         serverUrl: 'https://delay.im.codes',
         fromUserId: 'user-delay',
@@ -1283,26 +1286,57 @@ describe('push device token registration', () => {
         requireConfirmed: true,
       });
       expect(cleanSwitch).toEqual({ ok: true });
-      expect(events).toEqual(['slow_post_200', 'slow_delete_200']);
+      expect(events).toEqual(['slow_post_started', 'slow_post_200', 'slow_delete_200']);
 
-      // 2. Hung POST times out (registerUnsettled=true) -> DELETE 200 MUST fail requireConfirmed once, then retry succeeds
+      // 2. Unknown-outcome POST timeout:
+      // (a) Un-fenced DELETE 200 (missing fencedOpIds echo) keeps rejecting requireConfirmed across retries.
+      // (b) Server-fenced DELETE 200 ({ ok: true, fencedOpIds }) confirms immediately and blocks late delayed commit while allowing fresh ops.
       vi.resetModules();
       events.length = 0;
       activeTok = hungTok;
       let allowNextPost = true;
+      let echoFenceOnDelete = false;
+      const serverTokens = new Set<string>();
+      const serverFencedOpIds = new Set<string>();
+      let releaseDelayedServerCommit: (() => void) | null = null;
+      const delayedServerCommitDone = new Promise<void>((resolve) => {
+        releaseDelayedServerCommit = resolve;
+      });
+      let delayedOpCommitted = false;
+
       vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
         const u = String(url);
         if (u.includes('/api/push/live-activity/register')) {
-          events.push('hung_post_started');
-          return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => {
-              events.push('hung_post_aborted');
-              reject(new DOMException('Aborted', 'AbortError'));
+          const body = JSON.parse(String(init?.body ?? '{}')) as { token: string; opId?: string };
+          events.push(`post_started:${body.opId ?? 'none'}`);
+          if (body.token === hungTok && body.opId && !delayedOpCommitted) {
+            void delayedServerCommitDone.then(() => {
+              if (!serverFencedOpIds.has(body.opId!)) {
+                serverTokens.add(body.token);
+              }
+              delayedOpCommitted = true;
             });
-          });
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                events.push(`post_aborted:${body.opId}`);
+                reject(new DOMException('Aborted', 'AbortError'));
+              });
+            });
+          }
+          if (body.opId && serverFencedOpIds.has(body.opId)) {
+            return Promise.resolve(new Response(JSON.stringify({ error: 'operation_fenced', fenced: true }), { status: 409 }));
+          }
+          serverTokens.add(body.token);
+          return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
         }
         if (u.includes('/api/push/live-activity/unregister')) {
-          events.push('delete_200');
+          const body = JSON.parse(String(init?.body ?? '{}')) as { token?: string; fencedOpIds?: string[] };
+          events.push(`delete_200:${(body.fencedOpIds ?? []).length}`);
+          if (body.token) serverTokens.delete(body.token);
+          if (echoFenceOnDelete) {
+            for (const opId of body.fencedOpIds ?? []) serverFencedOpIds.add(opId);
+            return Promise.resolve(new Response(JSON.stringify({ ok: true, fencedOpIds: body.fencedOpIds ?? [] }), { status: 200 }));
+          }
           return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
         }
         return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
@@ -1314,28 +1348,99 @@ describe('push device token registration', () => {
       modUnsettled.setLiveActivitySyncTimeoutMsForTesting(30);
 
       await modUnsettled.initPushNotifications('key-unsettled', 'https://unsettled.im.codes', 'user-unsettled');
-      await vi.waitFor(() => expect(events).toContain('hung_post_started'));
+      await vi.waitFor(() => expect(events.some((e) => e.startsWith('post_started:'))).toBe(true));
 
-      const firstAttempt = await modUnsettled.preparePushNotificationsForAccountSwitch({
+      // (a) Without server fence confirmation, BOTH Attempt #1 and Attempt #2 MUST fail requireConfirmed and retain unsettled opId
+      const firstUnfenced = await modUnsettled.preparePushNotificationsForAccountSwitch({
         serverUrl: 'https://unsettled.im.codes',
         fromUserId: 'user-unsettled',
         fromApiKey: 'key-unsettled',
         requireConfirmed: true,
       });
-      expect(firstAttempt).toEqual({ ok: false, error: 'live_activity_register_unconfirmed' });
-      expect(events).toContain('hung_post_aborted');
-      expect(events).toContain('delete_200');
-      expect((await regUnsettled.getRegisteredLiveActivityTargets('https://unsettled.im.codes', 'user-unsettled')).length).toBe(1);
-
-      // Next cleanup pass (no late commit window) completes cleanly
-      const secondAttempt = await modUnsettled.preparePushNotificationsForAccountSwitch({
+      expect(firstUnfenced).toEqual({ ok: false, error: 'live_activity_register_unconfirmed' });
+      const secondUnfenced = await modUnsettled.preparePushNotificationsForAccountSwitch({
         serverUrl: 'https://unsettled.im.codes',
         fromUserId: 'user-unsettled',
         fromApiKey: 'key-unsettled',
         requireConfirmed: true,
       });
-      expect(secondAttempt).toEqual({ ok: true });
+      expect(secondUnfenced).toEqual({ ok: false, error: 'live_activity_register_unconfirmed' });
+      expect((await regUnsettled.getRegisteredLiveActivityTargets('https://unsettled.im.codes', 'user-unsettled'))[0]?.unsettledRegisterOpIds?.length).toBe(1);
+
+      // (b) With server fence confirmation, DELETE echoes fencedOpIds and confirms immediately; delayed earlier POST cannot resurrect
+      echoFenceOnDelete = true;
+      const fencedSwitch = await modUnsettled.preparePushNotificationsForAccountSwitch({
+        serverUrl: 'https://unsettled.im.codes',
+        fromUserId: 'user-unsettled',
+        fromApiKey: 'key-unsettled',
+        requireConfirmed: true,
+      });
+      expect(fencedSwitch).toEqual({ ok: true });
       expect(await regUnsettled.getRegisteredLiveActivityTargets('https://unsettled.im.codes', 'user-unsettled')).toEqual([]);
+
+      // Delayed earlier server transaction runs AFTER confirmed teardown -> fenced out, 0 server tokens remain
+      releaseDelayedServerCommit!();
+      await vi.waitFor(() => expect(delayedOpCommitted).toBe(true));
+      expect(serverTokens.has(hungTok)).toBe(false);
+
+      // New legitimate registration on same token generates a fresh opId -> succeeds cleanly
+      modUnsettled.setLiveActivitySyncTimeoutMsForTesting(300);
+      await modUnsettled.initPushNotifications('key-unsettled', 'https://unsettled.im.codes', 'user-unsettled');
+      await vi.waitFor(() => expect(serverTokens.has(hungTok)).toBe(true));
+
+      // Rotation / invalidation unregister uses the exact same fence rule
+      let rotationListener: ((p: Record<string, unknown>) => void) | null = null;
+      vi.resetModules();
+      regUnsettled.resetPushTokenRegistryForTests();
+      echoFenceOnDelete = false;
+      serverFencedOpIds.clear();
+      serverTokens.clear();
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getLiveActivityPushTokens: vi.fn(async () => ({ bundleId: 'com.im.codes', updateToken: hungTok })),
+            addListener: vi.fn(async (evt: string, cb: (p: Record<string, unknown>) => void) => {
+              if (evt === 'liveActivityToken') rotationListener = cb;
+              return { remove: vi.fn(async () => {}) };
+            }),
+          },
+        },
+      };
+      vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/push/live-activity/register')) {
+          return Promise.resolve(new Response('Temporary outage', { status: 503 }));
+        }
+        if (u.includes('/api/push/live-activity/unregister')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { fencedOpIds?: string[] };
+          if (echoFenceOnDelete) {
+            return Promise.resolve(new Response(JSON.stringify({ ok: true, fencedOpIds: body.fencedOpIds ?? [] }), { status: 200 }));
+          }
+          return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }));
+      const modRot = await import('../src/push-notifications.js');
+      const regRot = await import('../src/push-token-registry.js');
+      regRot.resetPushTokenRegistryForTests();
+      modRot.setLiveActivitySyncTimeoutMsForTesting(300);
+      await modRot.initPushNotifications('key-rot', 'https://rot.im.codes', 'user-rot');
+      await vi.waitFor(async () => {
+        const list = await regRot.getRegisteredLiveActivityTargets('https://rot.im.codes', 'user-rot');
+        expect(list[0]?.unsettledRegisterOpIds?.length).toBe(1);
+      });
+      // Invalidate token while server lacks fence confirmation -> target stays tracked
+      rotationListener!({ token: '', tokenKind: 'update', bundleId: 'com.im.codes', valid: false, invalidated: true });
+      await new Promise((r) => setTimeout(r, 30));
+      expect((await regRot.getRegisteredLiveActivityTargets('https://rot.im.codes', 'user-rot')).length).toBe(1);
+      // Invalidate again once server echoes fencedOpIds -> cleared cleanly
+      echoFenceOnDelete = true;
+      rotationListener!({ token: '', tokenKind: 'update', bundleId: 'com.im.codes', valid: false, invalidated: true });
+      await vi.waitFor(async () => {
+        expect(await regRot.getRegisteredLiveActivityTargets('https://rot.im.codes', 'user-rot')).toEqual([]);
+      });
 
       // 3. Previously confirmed token receiving subsequent 403 MUST remain registered locally; unconfirmed 400 IS dropped
       vi.resetModules();

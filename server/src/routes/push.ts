@@ -44,7 +44,10 @@ import {
   isPushPlatform,
   isPushNotificationType,
   isValidLiveActivityToken,
+  LIVE_ACTIVITY_FENCE_TTL_MS,
   normalizeAndValidateLiveActivityBundleId,
+  normalizeLiveActivityFencedOpIds,
+  normalizeLiveActivityOpId,
   sanitizePushEnabledServerIds,
   isPushEnabledForServer,
   resolvePushPayloadServerId,
@@ -669,6 +672,17 @@ pushRoutes.delete('/unregister', async (c) => {
   return c.json({ ok: true });
 });
 
+async function runInLiveActivityTx<T extends Record<string, unknown>>(
+  db: Database,
+  fn: (tx: Database) => Promise<T>,
+): Promise<T> {
+  if (typeof db.transaction === 'function') {
+    const result = await db.transaction((tx) => fn(tx));
+    if (result !== undefined) return result;
+  }
+  return fn(db);
+}
+
 // POST /api/push/live-activity/register — store ActivityKit update or push-to-start token
 pushRoutes.post('/live-activity/register', async (c) => {
   const userId = c.get('userId' as never) as string;
@@ -680,6 +694,7 @@ pushRoutes.post('/live-activity/register', async (c) => {
     tokenKind?: unknown;
     bundleId?: unknown;
     locale?: unknown;
+    opId?: unknown;
   }>().catch(() => null);
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return c.json({ error: 'invalid_json' }, 400);
@@ -692,6 +707,11 @@ pushRoutes.post('/live-activity/register', async (c) => {
   if (!isLiveActivityTokenKind(body?.tokenKind)) {
     return c.json({ error: 'invalid_token_kind' }, 400);
   }
+  const hasOpId = body?.opId !== undefined && body?.opId !== null;
+  const opId = hasOpId ? normalizeLiveActivityOpId(body.opId) : null;
+  if (hasOpId && !opId) {
+    return c.json({ error: 'invalid_op_id' }, 400);
+  }
   const bundleId = normalizeAndValidateLiveActivityBundleId(body?.bundleId, c.env.APNS_BUNDLE_ID);
   if (!bundleId) {
     return c.json({ error: 'invalid_bundle_id' }, 400);
@@ -701,24 +721,58 @@ pushRoutes.post('/live-activity/register', async (c) => {
     : null;
   const normalizedToken = rawToken.toLowerCase();
   const now = Date.now();
+  const tokenKind = body.tokenKind;
 
+  let fenced = false;
   try {
-    await c.env.DB.execute(
-      `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $6)
-       ON CONFLICT (user_id, token) DO UPDATE
-         SET token_kind = excluded.token_kind,
-             bundle_id = excluded.bundle_id,
-             locale = COALESCE(excluded.locale, live_activity_tokens.locale),
-             updated_at = excluded.updated_at`,
-      [userId, normalizedToken, body.tokenKind, bundleId, locale, now],
-    );
+    if (!opId) {
+      await c.env.DB.execute(
+        `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)
+         ON CONFLICT (user_id, token) DO UPDATE
+           SET token_kind = excluded.token_kind,
+               bundle_id = excluded.bundle_id,
+               locale = COALESCE(excluded.locale, live_activity_tokens.locale),
+               updated_at = excluded.updated_at`,
+        [userId, normalizedToken, tokenKind, bundleId, locale, now],
+      );
+    } else {
+      const txRes = await runInLiveActivityTx(c.env.DB, async (tx) => {
+        await tx.query(
+          `SELECT pg_advisory_xact_lock(hashtext('live_activity_token'), hashtext($1))`,
+          [`${userId}:${normalizedToken}`],
+        );
+        const fenceRow = await tx.queryOne<{ fenced?: unknown }>(
+          `SELECT 1 AS fenced FROM live_activity_token_fences WHERE user_id = $1 AND token = $2 AND op_id = $3`,
+          [userId, normalizedToken, opId],
+        );
+        if (fenceRow) {
+          return { fenced: true };
+        }
+        await tx.execute(
+          `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $6)
+           ON CONFLICT (user_id, token) DO UPDATE
+             SET token_kind = excluded.token_kind,
+                 bundle_id = excluded.bundle_id,
+                 locale = COALESCE(excluded.locale, live_activity_tokens.locale),
+                 updated_at = excluded.updated_at`,
+          [userId, normalizedToken, tokenKind, bundleId, locale, now],
+        );
+        return { fenced: false };
+      });
+      fenced = txRes.fenced;
+    }
   } catch (err) {
     logger.warn({ err, userId }, 'live_activity_tokens upsert failed');
     return c.json({ error: 'failed to register live activity token' }, 500);
   }
 
-  if (body.tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {
+  if (fenced) {
+    return c.json({ error: 'operation_fenced', fenced: true }, 409);
+  }
+
+  if (tokenKind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE) {
     onLiveActivityUpdateTokenRegistered(c.env.DB, c.env, userId);
   }
 
@@ -732,7 +786,7 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
   if (!userId || serverId) return c.json({ error: 'unauthorized' }, 401);
 
   const rawBody = await c.req.text().catch(() => '');
-  let body: { token?: unknown; tokenKind?: unknown } = {};
+  let body: { token?: unknown; tokenKind?: unknown; fencedOpIds?: unknown } = {};
   if (rawBody.trim().length > 0) {
     let parsed: unknown;
     try {
@@ -743,7 +797,7 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return c.json({ error: 'invalid_json' }, 400);
     }
-    body = parsed as { token?: unknown; tokenKind?: unknown };
+    body = parsed as { token?: unknown; tokenKind?: unknown; fencedOpIds?: unknown };
   }
 
   const hasToken = body.token !== undefined && body.token !== null;
@@ -754,6 +808,15 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
   const hasKind = body.tokenKind !== undefined && body.tokenKind !== null;
   if (hasKind && !isLiveActivityTokenKind(body.tokenKind)) {
     return c.json({ error: 'invalid_token_kind' }, 400);
+  }
+  const hasFencedOps = body.fencedOpIds !== undefined && body.fencedOpIds !== null;
+  let fencedOpIds: string[] = [];
+  if (hasFencedOps) {
+    const parsedOpIds = normalizeLiveActivityFencedOpIds(body.fencedOpIds);
+    if (!parsedOpIds || !token) {
+      return c.json({ error: !token ? 'token_required_for_fencing' : 'invalid_fenced_op_ids' }, 400);
+    }
+    fencedOpIds = parsedOpIds;
   }
 
   const conditions = ['user_id = $1'];
@@ -768,7 +831,32 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
   }
 
   try {
-    await c.env.DB.execute(`DELETE FROM live_activity_tokens WHERE ${conditions.join(' AND ')}`, params);
+    await runInLiveActivityTx(c.env.DB, async (tx) => {
+      if (token) {
+        await tx.query(
+          `SELECT pg_advisory_xact_lock(hashtext('live_activity_token'), hashtext($1))`,
+          [`${userId}:${token}`],
+        );
+      }
+      await tx.execute(`DELETE FROM live_activity_tokens WHERE ${conditions.join(' AND ')}`, params);
+      if (fencedOpIds.length > 0 && token) {
+        const now = Date.now();
+        await tx.execute(
+          `DELETE FROM live_activity_token_fences WHERE fenced_at < $1`,
+          [now - LIVE_ACTIVITY_FENCE_TTL_MS],
+        );
+        const valueClauses = fencedOpIds
+          .map((_, idx) => `($1, $2, $${idx + 3}, $${fencedOpIds.length + 3})`)
+          .join(', ');
+        await tx.execute(
+          `INSERT INTO live_activity_token_fences (user_id, token, op_id, fenced_at)
+           VALUES ${valueClauses}
+           ON CONFLICT (user_id, token, op_id) DO UPDATE SET fenced_at = excluded.fenced_at`,
+          [userId, token, ...fencedOpIds, now],
+        );
+      }
+      return { ok: true };
+    });
   } catch (err) {
     logger.warn({ err, userId }, 'live_activity_tokens delete failed');
     return c.json({ error: 'failed to unregister live activity token' }, 500);
@@ -776,7 +864,7 @@ pushRoutes.delete('/live-activity/unregister', async (c) => {
 
   clearLiveActivityPendingStartForUser(userId);
 
-  return c.json({ ok: true });
+  return c.json({ ok: true, ...(fencedOpIds.length > 0 ? { fencedOpIds } : {}) });
 });
 
 // POST /api/push/badge-reset — clear badge count when app opens
