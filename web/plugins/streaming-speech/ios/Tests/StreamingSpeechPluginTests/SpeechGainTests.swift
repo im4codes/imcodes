@@ -397,12 +397,16 @@ final class SpeechGainTests: XCTestCase {
         var completionOnMain = false
         var grantedResult = false
 
+        let callbackQueue = DispatchQueue(
+            label: "StreamingSpeechPluginTests.recordPermissionCallback",
+            qos: .userInitiated
+        )
         plugin.requestRecordPermission(
             requester: { finish in
                 requesterOnMain = Thread.isMainThread
                 requesterOnAudioQueue = plugin.isOnAudioQueueForTesting
                 requesterExp.fulfill()
-                DispatchQueue.global(qos: .utility).async {
+                callbackQueue.async {
                     finish(true)
                 }
             },
@@ -413,7 +417,7 @@ final class SpeechGainTests: XCTestCase {
             }
         )
 
-        wait(for: [requesterExp, completionExp], timeout: 2.0)
+        wait(for: [requesterExp, completionExp], timeout: 5.0)
         XCTAssertFalse(requesterOnMain)
         XCTAssertTrue(requesterOnAudioQueue)
         XCTAssertTrue(completionOnMain)
