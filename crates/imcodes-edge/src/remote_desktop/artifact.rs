@@ -925,6 +925,10 @@ pub fn verify_installed_macos_release_dir(
 }
 
 pub const LEGACY_LINUX_WORKER_DIR: &str = "/var/lib/imcodes-node/remote-desktop-worker/linux-x64";
+#[cfg(target_os = "linux")]
+const LINUX_LIB_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(target_os = "linux")]
+const LINUX_LIB_PROBE_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub trait LinuxSharedLibVerifier: Send + Sync {
     fn verify(&self, bin_path: &Path) -> Result<(), String>;
@@ -932,13 +936,39 @@ pub trait LinuxSharedLibVerifier: Send + Sync {
 
 pub struct RealLinuxSharedLibVerifier;
 
-#[cfg(target_os = "linux")]
-fn run_bounded_lib_probe(
+#[cfg(unix)]
+fn read_bounded_pipe<R: std::io::Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < max_bytes {
+        let to_read = (max_bytes - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return (buf, false),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return (buf, false),
+        }
+    }
+    let mut extra = [0u8; 64];
+    let truncated = matches!(reader.read(&mut extra), Ok(n) if n > 0);
+    (buf, truncated)
+}
+
+#[cfg(unix)]
+fn kill_probe_process_group(pid: u32) {
+    unsafe {
+        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+#[cfg(unix)]
+fn run_bounded_lib_probe_with_timeout(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
     env_pair: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
 ) -> Result<bool, String> {
-    use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(program);
@@ -949,72 +979,123 @@ fn run_bounded_lib_probe(
     if let Some((k, v)) = env_pair {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("lib_probe_spawn:{e}"))?;
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("lib_probe_spawn:{}:{e}", e.kind() as i32))?;
+    let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
+
+    std::thread::spawn(move || {
+        let res = match stdout_pipe {
+            Some(r) => read_bounded_pipe(r, max_output_bytes),
+            None => (Vec::new(), false),
+        };
+        let _ = stdout_tx.send(res);
     });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+    std::thread::spawn(move || {
+        let res = match stderr_pipe {
+            Some(r) => read_bounded_pipe(r, max_output_bytes),
+            None => (Vec::new(), false),
+        };
+        let _ = stderr_tx.send(res);
     });
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    kill_probe_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
                     return Err("lib_probe_timeout".to_string());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
             }
             Err(e) => {
+                kill_probe_process_group(pid);
                 let _ = child.kill();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                let _ = child.wait();
                 return Err(format!("lib_probe_wait:{e}"));
             }
         }
     };
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("lib_probe_exit:{}", status.code().unwrap_or(-1)));
+
+    let (stdout_bytes, stdout_truncated) =
+        match stdout_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(res) => res,
+            Err(_) => {
+                kill_probe_process_group(pid);
+                return Err("lib_probe_timeout".to_string());
+            }
+        };
+    let (stderr_bytes, stderr_truncated) =
+        match stderr_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(res) => res,
+            Err(_) => {
+                kill_probe_process_group(pid);
+                return Err("lib_probe_timeout".to_string());
+            }
+        };
+    kill_probe_process_group(pid);
+
+    if stdout_truncated || stderr_truncated {
+        return Err("lib_probe_output_exceeded".to_string());
     }
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
-    Ok(!stdout.contains("not found") && !stderr.contains("not found"))
+    if stdout.contains("not found")
+        || stderr.contains("not found")
+        || stdout.contains("No such file")
+        || stderr.contains("No such file")
+    {
+        return Ok(false);
+    }
+    if !status.success() {
+        return Err(format!("lib_probe_exit:{}", status.code().unwrap_or(-1)));
+    }
+    Ok(true)
 }
 
 impl LinuxSharedLibVerifier for RealLinuxSharedLibVerifier {
     fn verify(&self, bin_path: &Path) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
-            if let Ok(ok) =
-                run_bounded_lib_probe(bin_path.as_os_str(), &[], Some(("LD_TRACE_LOADED_OBJECTS", "1")))
-            {
-                if ok {
-                    return Ok(());
-                }
-                return Err("linux_worker_missing_shared_libs".to_string());
-            }
-            match run_bounded_lib_probe(std::ffi::OsStr::new("ldd"), &[bin_path.as_os_str()], None)
-            {
+            // Prefer `ldd` (never executes worker main()); only fall back to
+            // LD_TRACE_LOADED_OBJECTS=1 when `ldd` itself is unavailable.
+            match run_bounded_lib_probe_with_timeout(
+                std::ffi::OsStr::new("ldd"),
+                &[bin_path.as_os_str()],
+                None,
+                LINUX_LIB_PROBE_TIMEOUT,
+                LINUX_LIB_PROBE_MAX_OUTPUT_BYTES,
+            ) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("linux_worker_missing_shared_libs".to_string()),
+                Err(e) if e.starts_with("lib_probe_spawn:") => {
+                    match run_bounded_lib_probe_with_timeout(
+                        bin_path.as_os_str(),
+                        &[],
+                        Some(("LD_TRACE_LOADED_OBJECTS", "1")),
+                        LINUX_LIB_PROBE_TIMEOUT,
+                        LINUX_LIB_PROBE_MAX_OUTPUT_BYTES,
+                    ) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err("linux_worker_missing_shared_libs".to_string()),
+                        Err(fallback_err) => {
+                            Err(format!("linux_worker_ldd_failed:{fallback_err}"))
+                        }
+                    }
+                }
                 Err(e) => Err(format!("linux_worker_ldd_failed:{e}")),
             }
         }
@@ -1067,26 +1148,31 @@ pub fn verify_linux_worker_dir(
 }
 
 /// Safely migrates a verified, non-symlink legacy Node.js Linux worker
-/// (`/var/lib/imcodes-node/remote-desktop-worker/linux-x64`) into `state_dir` when
-/// no verified worker is already installed there. Never overwrites an existing
-/// verified worker and leaves the legacy files intact for rollback.
+/// (`/var/lib/imcodes-node/remote-desktop-worker/linux-x64`) into `state_dir` ONLY when
+/// the destination worker directory does not exist at all. Stages into a same-parent
+/// directory, re-verifies before publishing atomically, and preserves existing destination
+/// and legacy files untouched.
 pub fn migrate_legacy_linux_worker_dir_with(
     state_dir: &Path,
     legacy_dir: &Path,
     expected_arch: &str,
     lib_verifier: &dyn LinuxSharedLibVerifier,
 ) -> Result<bool, String> {
+    static MIGRATE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     if expected_arch != "x64" {
         return Ok(false);
     }
-    let dest_dir = state_dir
-        .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
-        .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+    let sidecar_root = state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+    let dest_dir = sidecar_root.join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
     if has_symlink_component_from(state_dir, &dest_dir) {
         return Err("linux_worker_symlink_refused".to_string());
     }
-    if verify_linux_worker_dir_with(&dest_dir, expected_arch, lib_verifier).is_ok() {
-        return Ok(false);
+    // Only migrate when the destination path does not exist at all (never overwrite
+    // existing verified OR unverified/pending directories).
+    match fs::symlink_metadata(&dest_dir) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("linux_dest_stat:{e}")),
     }
     if is_symlink_path(legacy_dir)
         || legacy_dir.parent().is_some_and(is_symlink_path)
@@ -1111,19 +1197,52 @@ pub fn migrate_legacy_linux_worker_dir_with(
     if bin_bytes.len() != manifest.artifact.size || sha256_hex(&bin_bytes) != manifest.artifact.sha256 {
         return Err("linux_legacy_worker_sha256_mismatch".to_string());
     }
-    fs::create_dir_all(&dest_dir).map_err(|e| format!("linux_migrate_mkdir:{e}"))?;
+
+    let _guard = MIGRATE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
     if has_symlink_component_from(state_dir, &dest_dir) {
         return Err("linux_worker_symlink_refused".to_string());
     }
-    let dest_bin = dest_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
-    let dest_manifest = dest_dir.join(&manifest_name);
-    if is_symlink_path(&dest_bin) || is_symlink_path(&dest_manifest) {
+    match fs::symlink_metadata(&dest_dir) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("linux_dest_stat:{e}")),
+    }
+
+    fs::create_dir_all(&sidecar_root).map_err(|e| format!("linux_migrate_mkdir:{e}"))?;
+    if has_symlink_component_from(state_dir, &sidecar_root) {
         return Err("linux_worker_symlink_refused".to_string());
     }
-    atomic_write_bytes(&dest_bin, &bin_bytes, true)?;
-    atomic_write_bytes(&dest_manifest, &m_bytes, false)?;
-    verify_linux_worker_dir_with(&dest_dir, expected_arch, lib_verifier)?;
-    Ok(true)
+    let staging_dir = sidecar_root.join(format!(".staging-migrate-{}", Uuid::new_v4()));
+    fs::create_dir(&staging_dir).map_err(|e| format!("linux_migrate_stage_mkdir:{e}"))?;
+    let stage_result = (|| -> Result<(), String> {
+        let stage_bin = staging_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+        let stage_manifest = staging_dir.join(&manifest_name);
+        atomic_write_bytes(&stage_bin, &bin_bytes, true)?;
+        atomic_write_bytes(&stage_manifest, &m_bytes, false)?;
+        verify_linux_worker_dir_with(&staging_dir, expected_arch, lib_verifier)?;
+        // Re-check absence immediately before publishing directory atomically.
+        match fs::symlink_metadata(&dest_dir) {
+            Ok(_) => Err("linux_dest_already_exists".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(&staging_dir, &dest_dir).map_err(|re| format!("linux_migrate_rename:{re}"))
+            }
+            Err(e) => Err(format!("linux_dest_stat:{e}")),
+        }
+    })();
+    match stage_result {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if err == "linux_dest_already_exists" || fs::symlink_metadata(&dest_dir).is_ok() {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1367,26 +1486,33 @@ pub fn discover_installed_worker_state_for_target_with_legacy(
                         installable: false,
                     };
                 }
-                if let Some(legacy) = legacy_linux_dir {
-                    if matches!(
-                        migrate_legacy_linux_worker_dir_with(
-                            state_dir,
-                            legacy,
-                            arch,
-                            linux_verifier,
-                        ),
-                        Ok(true)
-                    ) {
-                        if let Ok(m) = verify_linux_worker_dir_with(&dir, arch, linux_verifier) {
-                            return InstalledWorkerState {
-                                executable_path: Some(
-                                    dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
-                                ),
-                                installed_version: Some(m.build.version),
-                                artifact_sha256: Some(m.artifact.sha256),
-                                capabilities: linux_verified_capabilities(),
-                                installable: false,
-                            };
+                let dir_missing = matches!(
+                    fs::symlink_metadata(&dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+                if dir_missing {
+                    if let Some(legacy) = legacy_linux_dir {
+                        if matches!(
+                            migrate_legacy_linux_worker_dir_with(
+                                state_dir,
+                                legacy,
+                                arch,
+                                linux_verifier,
+                            ),
+                            Ok(true)
+                        ) {
+                            if let Ok(m) = verify_linux_worker_dir_with(&dir, arch, linux_verifier)
+                            {
+                                return InstalledWorkerState {
+                                    executable_path: Some(
+                                        dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME),
+                                    ),
+                                    installed_version: Some(m.build.version),
+                                    artifact_sha256: Some(m.artifact.sha256),
+                                    capabilities: linux_verified_capabilities(),
+                                    installable: false,
+                                };
+                            }
                         }
                     }
                 }
@@ -1517,6 +1643,27 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
     os: &str,
     arch: &str,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> WorkerInstallOutcome {
+    install_or_refresh_platform_worker_cancellable_for_target_with(
+        state_dir,
+        cred,
+        current_version,
+        os,
+        arch,
+        is_cancelled,
+        &RealLinuxSharedLibVerifier,
+    )
+    .await
+}
+
+pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+    os: &str,
+    arch: &str,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    linux_verifier: &dyn LinuxSharedLibVerifier,
 ) -> WorkerInstallOutcome {
     if is_cancelled() {
         return session_revoked_outcome(current_version, None, None);
@@ -1722,7 +1869,12 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
                     };
                 }
             };
-            if current_version == Some(manifest.build.version.as_str()) {
+            let sidecar_root = state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+            let worker_dir = sidecar_root.join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+            if current_version == Some(manifest.build.version.as_str())
+                && !has_symlink_component_from(state_dir, &worker_dir)
+                && verify_linux_worker_dir_with(&worker_dir, "x64", linux_verifier).is_ok()
+            {
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: Some(manifest.build.version.clone()),
@@ -1766,9 +1918,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
                     ),
                 };
             }
-            let worker_dir = state_dir
-                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
-                .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
             if has_symlink_component_from(state_dir, &worker_dir) {
                 return WorkerInstallOutcome {
                     updated: false,
@@ -1781,7 +1930,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
                     ),
                 };
             }
-            if let Err(e) = fs::create_dir_all(&worker_dir) {
+            if let Err(e) = fs::create_dir_all(&sidecar_root) {
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -1793,11 +1942,25 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
                     ),
                 };
             }
-            let bin_path = worker_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
-            let m_path = worker_dir.join(&manifest_file);
-            if let Err(e) = atomic_write_bytes(&bin_path, &bin_dl.bytes, true)
-                .and_then(|_| atomic_write_bytes(&m_path, &m_dl.bytes, false))
+            let stage_dir = sidecar_root.join(format!(".staging-linux-{}", Uuid::new_v4()));
+            if let Err(e) = fs::create_dir(&stage_dir) {
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: format!("linux_stage_mkdir:{e}"),
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                    ),
+                };
+            }
+            let stage_bin = stage_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+            let stage_manifest = stage_dir.join(&manifest_file);
+            if let Err(e) = atomic_write_bytes(&stage_bin, &bin_dl.bytes, true)
+                .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
             {
+                let _ = fs::remove_dir_all(&stage_dir);
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -1809,13 +1972,74 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
                     ),
                 };
             }
-            WorkerInstallOutcome {
-                updated: true,
-                installed_version: Some(manifest.build.version.clone()),
-                target_version: Some(manifest.build.version),
-                artifact_sha256: Some(bin_dl.sha256),
-                reason: "updated".to_string(),
-                install_error_code: None,
+            // Verify the staged artifact (manifest, sha256, symlinks, AND shared libraries)
+            // before publishing so missing system libraries never claim success or overwrite
+            // a previously working installation.
+            if let Err(err) = verify_linux_worker_dir_with(&stage_dir, "x64", linux_verifier) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: current_version.map(str::to_string),
+                    target_version: Some(manifest.build.version),
+                    artifact_sha256: Some(bin_dl.sha256),
+                    reason: err,
+                    install_error_code: Some(
+                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                };
+            }
+            if is_cancelled() {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.build.version),
+                    Some(bin_dl.sha256),
+                );
+            }
+            let backup_dir = sidecar_root.join(format!("linux-x64.bak-{}", now_epoch_ms()));
+            if worker_dir.exists() {
+                if let Err(e) = fs::rename(&worker_dir, &backup_dir) {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.build.version),
+                        artifact_sha256: Some(bin_dl.sha256),
+                        reason: format!("linux_backup_rename:{e}"),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ),
+                    };
+                }
+            }
+            match fs::rename(&stage_dir, &worker_dir) {
+                Ok(_) => {
+                    let _ = fs::remove_dir_all(&backup_dir);
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some(manifest.build.version.clone()),
+                        target_version: Some(manifest.build.version),
+                        artifact_sha256: Some(bin_dl.sha256),
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                }
+                Err(e) => {
+                    if backup_dir.exists() {
+                        let _ = fs::rename(&backup_dir, &worker_dir);
+                    }
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.build.version),
+                        artifact_sha256: Some(bin_dl.sha256),
+                        reason: format!("linux_swap:{e}"),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ),
+                    }
+                }
             }
         }
         ("win", "x64") => {
@@ -2779,6 +3003,44 @@ mod tests {
         assert!(!migrated_again, "existing verified worker must not be overwritten");
         assert_eq!(fs::read(&dest_bin).unwrap(), newer_bytes);
 
+        // Even an existing unverified/partial worker directory in state_dir MUST NOT be overwritten
+        fs::write(&dest_bin, b"existing-unverified-bytes").unwrap();
+        let migrated_over_unverified = migrate_legacy_linux_worker_dir_with(
+            &state_dir,
+            &legacy_dir,
+            "x64",
+            &MockLinuxSharedLibVerifier { allow: true },
+        )
+        .unwrap();
+        assert!(
+            !migrated_over_unverified,
+            "existing worker directory (even unverified) must never be overwritten by auto-migration"
+        );
+        assert_eq!(fs::read(&dest_bin).unwrap(), b"existing-unverified-bytes");
+
+        // Discovery also must not auto-migrate over an existing broken dir
+        let disc_over_existing = discover_installed_worker_state_for_target_with_legacy(
+            &state_dir,
+            true,
+            None,
+            "linux",
+            "x64",
+            &MockMacosVerifier { allow: true },
+            &MockWinVerifier { allow: true },
+            &MockLinuxSharedLibVerifier { allow: true },
+            Some(&legacy_dir),
+        );
+        assert!(disc_over_existing.executable_path.is_none());
+        assert_eq!(fs::read(&dest_bin).unwrap(), b"existing-unverified-bytes");
+
+        // Ensure no staging leftovers remain in sidecar root
+        let sidecar_entries: Vec<String> = fs::read_dir(state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!sidecar_entries.iter().any(|n| n.starts_with(".staging-")));
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -2794,6 +3056,255 @@ mod tests {
             )
             .is_err());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_lib_probe_enforces_deadline_on_leaked_pipes_and_caps_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rd_lib_probe_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Clean output -> Ok(true); "not found" -> Ok(false); non-zero exit -> Err
+        let ok_sh = dir.join("ok.sh");
+        fs::write(&ok_sh, "#!/bin/sh\necho 'libX11.so.6 => /usr/lib/libX11.so.6'\n").unwrap();
+        fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run_bounded_lib_probe_with_timeout(
+                ok_sh.as_os_str(),
+                &[],
+                None,
+                std::time::Duration::from_secs(2),
+                4096,
+            ),
+            Ok(true)
+        );
+
+        let missing_sh = dir.join("missing.sh");
+        fs::write(&missing_sh, "#!/bin/sh\necho 'libXtst.so.6 => not found'\n").unwrap();
+        fs::set_permissions(&missing_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run_bounded_lib_probe_with_timeout(
+                missing_sh.as_os_str(),
+                &[],
+                None,
+                std::time::Duration::from_secs(2),
+                4096,
+            ),
+            Ok(false)
+        );
+
+        let fail_sh = dir.join("fail.sh");
+        fs::write(&fail_sh, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&fail_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            run_bounded_lib_probe_with_timeout(
+                fail_sh.as_os_str(),
+                &[],
+                None,
+                std::time::Duration::from_secs(2),
+                4096,
+            ),
+            Err("lib_probe_exit:2".to_string())
+        );
+
+        // 2. Child exits immediately while grandchild keeps stdout pipe open -> bounded by deadline
+        let leak_sh = dir.join("leak.sh");
+        fs::write(&leak_sh, "#!/bin/sh\n(sleep 10) &\nexit 0\n").unwrap();
+        fs::set_permissions(&leak_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let leak_res = run_bounded_lib_probe_with_timeout(
+            leak_sh.as_os_str(),
+            &[],
+            None,
+            std::time::Duration::from_millis(150),
+            4096,
+        );
+        assert_eq!(leak_res, Err("lib_probe_timeout".to_string()));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "leaked pipe must return promptly within unified deadline, took {:?}",
+            started.elapsed()
+        );
+
+        // 3. Hanging child -> bounded timeout
+        let hang_sh = dir.join("hang.sh");
+        fs::write(&hang_sh, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&hang_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        let started_hang = std::time::Instant::now();
+        let hang_res = run_bounded_lib_probe_with_timeout(
+            hang_sh.as_os_str(),
+            &[],
+            None,
+            std::time::Duration::from_millis(150),
+            4096,
+        );
+        assert_eq!(hang_res, Err("lib_probe_timeout".to_string()));
+        assert!(started_hang.elapsed() < std::time::Duration::from_secs(2));
+
+        // 4. Oversized output -> capped and rejected cleanly without unbounded allocation
+        let flood_sh = dir.join("flood.sh");
+        fs::write(&flood_sh, "#!/bin/sh\ndd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'A'\n").unwrap();
+        fs::set_permissions(&flood_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        let flood_res = run_bounded_lib_probe_with_timeout(
+            flood_sh.as_os_str(),
+            &[],
+            None,
+            std::time::Duration::from_secs(2),
+            1024,
+        );
+        assert_eq!(flood_res, Err("lib_probe_output_exceeded".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_install_validates_shared_libs_before_commit_and_preserves_existing_worker() {
+        let dir = std::env::temp_dir().join(format!("rd_lin_inst_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let new_bytes = b"new-linux-worker-v2".to_vec();
+        let new_sha = sha256_hex(&new_bytes);
+        let new_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": new_bytes.len(),
+                "sha256": new_sha,
+            },
+            "build": { "source": "ci", "version": "0.1.300" },
+        }))
+        .unwrap();
+
+        let serve_once = |manifest_bytes: Vec<u8>, bin_bytes: Vec<u8>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("asset=remote-desktop-worker-manifest") {
+                            &manifest_bytes
+                        } else {
+                            &bin_bytes
+                        };
+                        let sha = sha256_hex(body);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Version: 0.1.300\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            sha,
+                            body.len(),
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                }
+            });
+            addr
+        };
+
+        // Pre-seed an existing working v0.1.100 installation
+        let sidecar_root = dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let worker_dir = sidecar_root.join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+        fs::create_dir_all(&worker_dir).unwrap();
+        let old_bytes = b"existing-linux-worker-v1".to_vec();
+        let old_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": old_bytes.len(),
+                "sha256": sha256_hex(&old_bytes),
+            },
+            "build": { "source": "ci", "version": "0.1.100" },
+        }))
+        .unwrap();
+        fs::write(worker_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME), &old_bytes).unwrap();
+        fs::write(
+            worker_dir.join(format!(
+                "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+            )),
+            &old_manifest,
+        )
+        .unwrap();
+
+        let cred_for = |addr: std::net::SocketAddr| ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_lin".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+
+        // 1. Failing shared-lib check on staged artifact must fail closed, return VERIFICATION_FAILED,
+        // preserve existing v0.1.100 bytes, and leave zero staging residue.
+        let addr_fail = serve_once(new_manifest.clone(), new_bytes.clone()).await;
+        let fail_outcome = install_or_refresh_platform_worker_cancellable_for_target_with(
+            &dir,
+            &cred_for(addr_fail),
+            Some("0.1.100"),
+            "linux",
+            "x64",
+            &|| false,
+            &MockLinuxSharedLibVerifier { allow: false },
+        )
+        .await;
+        assert!(!fail_outcome.updated);
+        assert_eq!(
+            fail_outcome.install_error_code,
+            Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED)
+        );
+        assert_eq!(
+            fs::read(worker_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME)).unwrap(),
+            old_bytes,
+            "existing worker must be preserved when staged shared-lib verification fails"
+        );
+        let leftovers_fail: Vec<String> = fs::read_dir(&sidecar_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers_fail, vec![REMOTE_DESKTOP_LINUX_PLATFORM_DIR.to_string()]);
+
+        // 2. Passing shared-lib check atomically publishes v0.1.300 with zero staging/backup residue.
+        let addr_ok = serve_once(new_manifest, new_bytes.clone()).await;
+        let ok_outcome = install_or_refresh_platform_worker_cancellable_for_target_with(
+            &dir,
+            &cred_for(addr_ok),
+            Some("0.1.100"),
+            "linux",
+            "x64",
+            &|| false,
+            &MockLinuxSharedLibVerifier { allow: true },
+        )
+        .await;
+        assert!(ok_outcome.updated);
+        assert_eq!(ok_outcome.installed_version.as_deref(), Some("0.1.300"));
+        assert!(ok_outcome.install_error_code.is_none());
+        assert_eq!(
+            fs::read(worker_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME)).unwrap(),
+            new_bytes
+        );
+        let leftovers_ok: Vec<String> = fs::read_dir(&sidecar_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers_ok, vec![REMOTE_DESKTOP_LINUX_PLATFORM_DIR.to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

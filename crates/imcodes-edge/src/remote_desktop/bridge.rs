@@ -14,7 +14,8 @@ use crate::remote_desktop::{
     is_remote_desktop_feature_enabled, validate_daemon_command,
     CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
     REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-    REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM, REMOTE_DESKTOP_INSTALL_MSG_REQUEST,
+    REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
+    REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED, REMOTE_DESKTOP_INSTALL_MSG_REQUEST,
     REMOTE_DESKTOP_INSTALL_MSG_STATE, REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
     REMOTE_DESKTOP_INSTALL_STATE_FAILED, REMOTE_DESKTOP_INSTALL_STATE_INSTALLED,
     REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP,
@@ -976,7 +977,9 @@ fn trigger_install(
         if !is_origin_active(&inner, origin_epoch, &origin_auth_rx) {
             return;
         }
-        if outcome.updated || outcome.reason == "worker_current" {
+        if (outcome.updated || outcome.reason == "worker_current")
+            && (!inner.has_platform_launcher || inner.has_runnable_worker.load(Ordering::Acquire))
+        {
             send_to_origin_if_active(
                 &inner,
                 origin_epoch,
@@ -988,9 +991,13 @@ fn trigger_install(
                 }),
             );
         } else {
-            let err_code = outcome
-                .install_error_code
-                .unwrap_or(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED);
+            let err_code = outcome.install_error_code.unwrap_or(
+                if outcome.updated || outcome.reason == "worker_current" {
+                    REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED
+                } else {
+                    REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED
+                },
+            );
             send_to_origin_if_active(
                 &inner,
                 origin_epoch,
@@ -1224,7 +1231,9 @@ async fn run_install_or_refresh_locked(
         ) => res,
     };
 
-    if outcome.updated && is_origin_active(inner, origin_epoch, origin_auth_rx) {
+    if (outcome.updated || outcome.reason == "worker_current")
+        && is_origin_active(inner, origin_epoch, origin_auth_rx)
+    {
         *inner.installed_version.lock().await = outcome.installed_version.clone();
         refresh_local_worker_state_inner(inner);
     }
