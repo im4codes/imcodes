@@ -537,11 +537,101 @@ describe('listMachines client — bounded strict, typed control-plane failure', 
     expect(capturedSignal).toBeDefined();
     expect(capturedSignal?.aborted).toBe(false);
 
-    // Ensure withLongMachineHttpDeadline attaches a long-timeout undici dispatcher when real fetch is selected
-    await withLongMachineHttpDeadline(10_000, undefined, true, async (init) => {
-      const dispatcher = (init as unknown as { dispatcher?: unknown }).dispatcher;
-      expect(dispatcher).toBeDefined();
-      return null;
+    // Fake-timer proof that withLongMachineHttpDeadline does NOT abort at 300s and fires only at deadlineMs
+    vi.useFakeTimers();
+    try {
+      let seenSignal: AbortSignal | undefined;
+      let releaseRun!: () => void;
+      const pending = withLongMachineHttpDeadline(1_845_000, undefined, (signal) => {
+        seenSignal = signal;
+        return new Promise<string>((resolve) => {
+          releaseRun = () => resolve(signal.aborted ? 'aborted' : 'ok');
+        });
+      });
+      await vi.advanceTimersByTimeAsync(1_844_999);
+      expect(seenSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(seenSignal?.aborted).toBe(true);
+      releaseRun();
+      await expect(pending).resolves.toBe('aborted');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Real node:http default transport (no fetchImpl injected, zero external undici dependency)
+    const { createServer } = await import('node:http');
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.url?.startsWith('/api/machine/computer-use')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(encodeComputerUseHttpEnvelope('completed', {
+            correlationId: 'cu-node-http-1',
+            ok: true,
+            tool: 'shell_session1',
+            content: [{ type: 'text', text: 'native-http-ok' }],
+            durationMs: 12,
+          })));
+          return;
+        }
+        if (req.url?.startsWith('/silent')) {
+          // Hold request open without responding to verify client AbortSignal tears down real socket
+          return;
+        }
+        if (req.headers.accept === MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE) {
+          res.writeHead(200, { 'content-type': MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE });
+          res.write(`${JSON.stringify(encodeMachineExecHttpStreamChunk({ seq: 0, stream: 'stdout', chunk: 'stream-' }))}\n`);
+          res.end(`${JSON.stringify(encodeMachineExecHttpStreamResult(encodeMachineExecHttpEnvelope('completed', { ...completed, stdout: 'stream-done' })))}\n`);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(encodeMachineExecHttpEnvelope('completed', {
+          ...completed,
+          stdout: 'native-exec-ok',
+        })));
+      });
     });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address() as { port: number };
+      const realServerUrl = `http://127.0.0.1:${address.port}`;
+      const nativeCu = await computerUseCall({
+        serverUrl: realServerUrl,
+        sourceServerId: 'src-1',
+        sourceToken: 'tok-1',
+        targetServerId: 'tgt-1',
+        tool: 'shell_session1',
+      });
+      expect(nativeCu.outcome).toBe('completed');
+      expect(nativeCu.result?.content[0]?.text).toBe('native-http-ok');
+
+      const nativeExec = await execRemote({
+        ...base,
+        serverUrl: realServerUrl,
+        command: 'echo ok',
+      });
+      expect(nativeExec.outcome).toBe('completed');
+      expect(nativeExec.stdout).toBe('native-exec-ok');
+
+      const streamedChunks: string[] = [];
+      const nativeExecStream = await execRemote({
+        ...base,
+        serverUrl: realServerUrl,
+        command: 'echo stream',
+        onOutput: (chunk) => { streamedChunks.push(chunk.chunk); },
+      });
+      expect(nativeExecStream.outcome).toBe('completed');
+      expect(nativeExecStream.stdout).toBe('stream-done');
+      expect(streamedChunks).toEqual(['stream-']);
+
+      const { postLongMachineJsonWithNodeHttp } = await import('../../src/daemon/machine-exec-client.js');
+      await expect(
+        withLongMachineHttpDeadline(50, undefined, (signal) =>
+          postLongMachineJsonWithNodeHttp(`${realServerUrl}/silent`, { 'content-type': 'application/json' }, '{}', signal)),
+      ).rejects.toThrow();
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

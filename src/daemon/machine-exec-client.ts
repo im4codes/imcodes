@@ -17,7 +17,9 @@
 //   * `listMachines` throws a typed `MachineControlPlaneError` (kind `unbound` /
 //     `transport` / `http_status` / `malformed`) on any failure — only a valid,
 //     bounded `{machines:[...]}` with canonical items is a real account list.
-import { Agent as UndiciAgent } from 'undici';
+import http from 'node:http';
+import https from 'node:https';
+import { Readable } from 'node:stream';
 import {
   canonicalMachineOs,
   decodeMachineExecHttpEnvelope,
@@ -112,29 +114,98 @@ const SAFE_DIAGNOSTIC_TEXT_MAX_CHARS = 160;
 export const MACHINE_HTTP_CLIENT_BUFFER_MS = 45_000;
 export const MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS = REMOTE_EXEC_MAX_TIMEOUT_MS + 60_000;
 
-let longMachineHttpDispatcher: UndiciAgent | null = null;
-
-function getLongMachineHttpDispatcher(): UndiciAgent {
-  if (!longMachineHttpDispatcher) {
-    longMachineHttpDispatcher = new UndiciAgent({
-      headersTimeout: MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
-      bodyTimeout: MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
-    });
+/**
+ * Default Node HTTP(S) POST helper used when callers do not inject `fetchImpl`.
+ * Uses Node's built-in `http`/`https` modules (no runtime external dependency
+ * such as `undici` needed in omit-dev installs) and avoids undici's default
+ * 300s `headersTimeout` / `bodyTimeout` so `1800s–3600s` remote runs are
+ * bounded solely by the explicit `AbortSignal`.
+ */
+export function postLongMachineJsonWithNodeHttp(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
   }
-  return longMachineHttpDispatcher;
+  const parsed = new URL(url);
+  const client = parsed.protocol === 'https:' ? https : http;
+  const bodyBuffer = Buffer.from(body, 'utf8');
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    let responseStream: http.IncomingMessage | null = null;
+    const req = client.request(parsed, {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'content-length': String(bodyBuffer.byteLength),
+      },
+    });
+    // Ensure Node socket idle timer never cuts off quiet builds before our AbortSignal fires.
+    req.setTimeout(0);
+    const cleanupAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      const err = signal.reason instanceof Error ? signal.reason : new Error('aborted');
+      req.destroy(err);
+      if (responseStream && !responseStream.destroyed) {
+        responseStream.destroy(err);
+      }
+      if (!settled) {
+        settled = true;
+        cleanupAbort();
+        reject(err);
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        cleanupAbort();
+        reject(err);
+      }
+    });
+    req.on('response', (res) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      settled = true;
+      responseStream = res;
+      res.once('close', cleanupAbort);
+      res.once('end', cleanupAbort);
+      const resHeaders = new Headers();
+      for (const [key, value] of Object.entries(res.headers)) {
+        if (Array.isArray(value)) {
+          for (const entry of value) resHeaders.append(key, entry);
+        } else if (typeof value === 'string') {
+          resHeaders.set(key, value);
+        }
+      }
+      const status = res.statusCode ?? 500;
+      const webBody = status === 204 || status === 304
+        ? null
+        : (Readable.toWeb(res) as ReadableStream<Uint8Array>);
+      resolve(new Response(webBody, {
+        status,
+        statusText: res.statusMessage ?? '',
+        headers: resHeaders,
+      }));
+    });
+    req.end(bodyBuffer);
+  });
 }
 
 /**
- * Run an HTTP machine-relay fetch + body read under an explicit long deadline
- * and an undici dispatcher whose headersTimeout/bodyTimeout outlast 300s Node
- * defaults (up to 3,660,000ms). Skips attaching a custom undici dispatcher when
- * a caller/test injects `fetchImpl`.
+ * Run an HTTP machine-relay request + body read under an explicit long deadline.
  */
 export async function withLongMachineHttpDeadline<T>(
   deadlineMs: number,
   parentSignal: AbortSignal | undefined,
-  useDispatcher: boolean,
-  run: (extraInit: RequestInit) => Promise<T>,
+  run: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   const controller = new AbortController();
   const onParentAbort = () => controller.abort(parentSignal?.reason);
@@ -149,12 +220,8 @@ export async function withLongMachineHttpDeadline<T>(
     controller.abort(new DOMException('The operation timed out', 'TimeoutError'));
   }, deadlineMs);
   timer.unref?.();
-  const extraInit: RequestInit = {
-    signal: controller.signal,
-    ...(useDispatcher ? ({ dispatcher: getLongMachineHttpDispatcher() } as unknown as RequestInit) : {}),
-  };
   try {
-    return await run(extraInit);
+    return await run(controller.signal);
   } finally {
     clearTimeout(timer);
     parentSignal?.removeEventListener('abort', onParentAbort);
@@ -636,8 +703,6 @@ async function readExecStream(
 
 /** Run a one-shot command on a controlled target via the relay. Never throws; ambiguity → indeterminate. */
 export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteResult> {
-  const doFetch = opts.fetchImpl ?? fetch;
-  const useDispatcher = opts.fetchImpl === undefined;
   const base = opts.serverUrl.replace(/\/+$/, '');
   const url = `${base}/api/machine/exec?serverId=${encodeURIComponent(opts.targetServerId)}`;
   const effectiveTimeoutMs = Math.min(
@@ -645,24 +710,23 @@ export async function execRemote(opts: ExecRemoteOptions): Promise<ExecRemoteRes
     REMOTE_EXEC_MAX_TIMEOUT_MS,
   );
   const clientDeadlineMs = Math.min(effectiveTimeoutMs + MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS);
+  const headers: Record<string, string> = {
+    ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
+    'content-type': 'application/json',
+    ...(opts.onOutput ? { accept: MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE } : {}),
+  };
+  const body = JSON.stringify({
+    command: opts.command,
+    ...(opts.shell ? { shell: opts.shell } : {}),
+    ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+  });
 
-  return await withLongMachineHttpDeadline(clientDeadlineMs, opts.signal, useDispatcher, async (extraInit) => {
+  return await withLongMachineHttpDeadline(clientDeadlineMs, opts.signal, async (signal) => {
     let res: Response;
     try {
-      res = await doFetch(url, {
-        ...extraInit,
-        method: 'POST',
-        headers: {
-          ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
-          'content-type': 'application/json',
-          ...(opts.onOutput ? { accept: MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE } : {}),
-        },
-        body: JSON.stringify({
-          command: opts.command,
-          ...(opts.shell ? { shell: opts.shell } : {}),
-          ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
-        }),
-      });
+      res = opts.fetchImpl
+        ? await opts.fetchImpl(url, { method: 'POST', headers, body, signal })
+        : await postLongMachineJsonWithNodeHttp(url, headers, body, signal);
     } catch (err) {
       // Transport failed AFTER the request may have been sent → indeterminate.
       return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };

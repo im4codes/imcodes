@@ -4840,10 +4840,10 @@
             "additionalProperties": {}
           },
           "timeoutMs": {
-            "description": "GUI<=120000, shell_session1<=900000.",
+            "description": "GUI<=120000, shell_session1<=3600000.",
             "type": "integer",
             "minimum": 1000,
-            "maximum": 900000
+            "maximum": 3600000
           }
         },
         "required": [

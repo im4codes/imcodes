@@ -20,6 +20,7 @@ import {
   buildTransportDiagnostic,
   MACHINE_HTTP_CLIENT_BUFFER_MS,
   MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS,
+  postLongMachineJsonWithNodeHttp,
   withLongMachineHttpDeadline,
 } from './machine-exec-client.js';
 
@@ -79,29 +80,30 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string 
 }
 
 export async function computerUseCall(opts: ComputerUseRemoteOptions): Promise<ComputerUseRemoteResult> {
-  const doFetch = opts.fetchImpl ?? fetch;
-  const useDispatcher = opts.fetchImpl === undefined;
   const base = opts.serverUrl.replace(/\/+$/, '');
+  const url = `${base}/api/machine/computer-use?serverId=${encodeURIComponent(opts.targetServerId)}`;
   const effectiveTimeoutMs = Math.min(
     Math.max(opts.timeoutMs ?? computerUseDefaultTimeoutMs(opts.tool), COMPUTER_USE_MIN_TIMEOUT_MS),
     computerUseMaxTimeoutMs(opts.tool),
   );
   const clientDeadlineMs = Math.min(effectiveTimeoutMs + MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS);
+  const headers: Record<string, string> = {
+    ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
+    'content-type': 'application/json',
+  };
+  const body = JSON.stringify({
+    tool: opts.tool,
+    ...(opts.arguments ? { arguments: opts.arguments } : {}),
+    ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts.resourceOwner ? { resourceOwner: opts.resourceOwner } : {}),
+  });
 
-  return await withLongMachineHttpDeadline(clientDeadlineMs, opts.signal, useDispatcher, async (extraInit) => {
+  return await withLongMachineHttpDeadline(clientDeadlineMs, opts.signal, async (signal) => {
     let res: Response;
     try {
-      res = await doFetch(`${base}/api/machine/computer-use?serverId=${encodeURIComponent(opts.targetServerId)}`, {
-        ...extraInit,
-        method: 'POST',
-        headers: { ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority), 'content-type': 'application/json' },
-        body: JSON.stringify({
-          tool: opts.tool,
-          ...(opts.arguments ? { arguments: opts.arguments } : {}),
-          ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
-          ...(opts.resourceOwner ? { resourceOwner: opts.resourceOwner } : {}),
-        }),
-      });
+      res = opts.fetchImpl
+        ? await opts.fetchImpl(url, { method: 'POST', headers, body, signal })
+        : await postLongMachineJsonWithNodeHttp(url, headers, body, signal);
     } catch (err) {
       return { outcome: 'dispatched_no_result', diagnostic: buildTransportDiagnostic(err) };
     }

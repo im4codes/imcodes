@@ -400,6 +400,20 @@ describe('memory MCP stdio server', () => {
     expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'shell_session1', timeoutMs: 3_600_000 }], 120_000)).toBe(3_660_000);
     expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, [{ tool: 'click' }], 120_000)).toBe(120_000);
     expect(await resolveOperationGuardTimeoutMs(MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY, [{}], 120_000)).toBeUndefined();
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{ query: 'computer_use_call' }], 120_000)).toBeUndefined();
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{
+      query: 'computer_use_call',
+      activate: false,
+      fallbackCall: { name: 'computer_use_call', arguments: { machine: '1472527657', tool: 'shell_session1' } },
+    }], 120_000)).toBeUndefined();
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{
+      query: 'computer_use_call',
+      fallbackCall: { name: 'computer_use_call', arguments: { machine: '1472527657', tool: 'shell_session1' } },
+    }], 120_000)).toBe(1_860_000);
+    expect(await resolveOperationGuardTimeoutMs(MCP_TOOL_DISCOVERY_NAME, [{
+      query: 'exec_remote',
+      fallbackCall: { name: 'exec_remote', arguments: { machine: '1472527657', command: 'make', timeoutMs: 3_600_000 } },
+    }], 120_000)).toBe(3_660_000);
 
     vi.useFakeTimers();
     try {
@@ -457,6 +471,64 @@ describe('memory MCP stdio server', () => {
         resolveExec();
         await expect(shellCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed' } });
         await expect(remoteCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed', exitCode: 0 } });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('extends guard timeout for mcp_tool_search exact fallbackCall to long machine tools while keeping ordinary discovery at 120s', async () => {
+    vi.useFakeTimers();
+    try {
+      const guard = new MemoryMcpResourceGuard({
+        maxConcurrent: 6,
+        maxRssBytes: Number.MAX_SAFE_INTEGER,
+        requestTimeoutMs: 120_000,
+        memoryUsage: () => ({ rss: 1 }),
+      });
+      const caller: McpRuntimeCaller = {
+        transport: 'stdio', userId: 'user-1', namespace, sessionName: 'deck_proj_brain',
+        projectName: 'proj', projectRoot: '/tmp/proj', serverId: 'srv-1', providerId: 'codex-sdk',
+      };
+      let resolveShell!: () => void;
+      const computerUseCall = vi.fn(() => new Promise<{ outcome: 'completed'; result: { correlationId: string; ok: boolean; tool: 'shell_session1'; content: Array<{ type: 'text'; text: string }>; durationMs: number } }>((resolve) => {
+        resolveShell = () => resolve({
+          outcome: 'completed',
+          result: { correlationId: 'corr-fb-1234', ok: true, tool: 'shell_session1', content: [{ type: 'text', text: 'fallback-built' }], durationMs: 200_000 },
+        });
+      }));
+      const server = createMemoryMcpServer(caller, {
+        machineDeps: {
+          listMachines: async () => [],
+          execRemote: async () => ({ outcome: 'completed' as const, ok: true, exitCode: 0, stdout: '', stderr: '', timedOut: false, truncated: false, durationMs: 1 }),
+          computerUseCall,
+        },
+      }, {}, {}, { resourceGuard: guard, toolCatalogMode: 'dynamic' });
+      const client = new Client({ name: 'memory-mcp-fallback-timeout-test', version: '0.1.0' }, {});
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+        const fallbackCall = client.callTool(
+          {
+            name: MCP_TOOL_DISCOVERY_NAME,
+            arguments: {
+              query: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+              fallbackCall: {
+                name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+                arguments: { machine: '1472527657', tool: 'shell_session1', arguments: { command: 'xcodebuild' } },
+              },
+            },
+          },
+          undefined,
+          { timeout: 300_000 },
+        );
+        // Advance past the outer 120s discovery default: fallbackCall must not abort
+        await vi.advanceTimersByTimeAsync(200_000);
+        resolveShell();
+        await expect(fallbackCall).resolves.toMatchObject({ isError: false, structuredContent: { outcome: 'completed' } });
       } finally {
         await client.close();
         await server.close();

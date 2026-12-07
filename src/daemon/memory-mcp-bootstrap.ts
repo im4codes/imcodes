@@ -6,6 +6,7 @@ import {
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_SERVER_INSTRUCTIONS } from '../../shared/mcp-tool-distribution.js';
+import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
   MCP_RESOURCE_PREFIX,
   SESSION_RESOURCE_HANDLE_TYPE,
@@ -84,8 +85,26 @@ function requestedToolTimeoutMs(message: JsonRpcMessage): number | null {
   if (message.method !== 'tools/call') return null;
   const params = message.params;
   if (!params || typeof params !== 'object') return null;
-  const args = (params as { arguments?: unknown }).arguments;
-  if (!args || typeof args !== 'object') return null;
+  const toolName = (params as { name?: unknown }).name;
+  let args = (params as { arguments?: unknown }).arguments;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  if (toolName === MCP_TOOL_DISCOVERY_NAME) {
+    const query = typeof (args as { query?: unknown }).query === 'string'
+      ? (args as { query: string }).query.trim().toLowerCase()
+      : '';
+    const activate = (args as { activate?: unknown }).activate;
+    const fallback = (args as { fallbackCall?: unknown }).fallbackCall;
+    if (activate === false || !fallback || typeof fallback !== 'object' || Array.isArray(fallback)) {
+      return null;
+    }
+    const fb = fallback as Record<string, unknown>;
+    const fbName = typeof fb.name === 'string' ? fb.name.trim() : '';
+    const fbArgs = fb.arguments;
+    if (!fbName || query !== fbName.toLowerCase() || !fbArgs || typeof fbArgs !== 'object' || Array.isArray(fbArgs)) {
+      return null;
+    }
+    args = fbArgs;
+  }
   const timeoutMs = (args as { timeoutMs?: unknown }).timeoutMs;
   return Number.isSafeInteger(timeoutMs) && (timeoutMs as number) > 0
     ? Math.min(timeoutMs as number, TOOL_CALL_MAX_DECLARED_TIMEOUT_MS)

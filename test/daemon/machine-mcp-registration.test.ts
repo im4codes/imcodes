@@ -84,7 +84,7 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     const timeoutMs = (exec!.inputSchema.properties as Record<string, { minimum?: number }>).timeoutMs;
     expect(timeoutMs?.minimum).toBe(1000);
     const computerUseTimeout = (call!.inputSchema.properties as Record<string, { minimum?: number; maximum?: number }>).timeoutMs;
-    expect(computerUseTimeout).toMatchObject({ minimum: 1_000, maximum: 900_000 });
+    expect(computerUseTimeout).toMatchObject({ minimum: 1_000, maximum: 3_600_000 });
     await client.close();
   });
 
@@ -166,8 +166,10 @@ describe('machine MCP tools — in-process discovery + call parity', () => {
     expect(call.isError).toBeFalsy();
     expect(call.structuredContent).toMatchObject({ status: 'ok', outcome: 'completed', result: { ok: true, content: [{ text: 'apps' }] } });
 
-    const shell = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'shell_session1', timeoutMs: 900_000 } });
+    const shell = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'shell_session1', timeoutMs: 3_600_000 } });
     expect(shell.isError).toBeFalsy();
+    const overlongShell = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'shell_session1', timeoutMs: 3_600_001 } });
+    expect(overlongShell.isError).toBe(true);
     const overlongGui = await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: 'win-1', tool: 'list_apps', timeoutMs: 120_001 } });
     expect(overlongGui.isError).toBe(true);
     await client.close();

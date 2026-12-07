@@ -115,6 +115,7 @@ import { P2P_DAEMON_RPC_PATH, type P2pMcpToolName } from '../../shared/p2p-mcp-t
 import { probeExecutionPoolSdks, type ExecutionPoolSdkProbeResult } from './sdk-execution-pool-probe.js';
 import { getCachedSupervisorDefaults, refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { fileTransferMcpTimeoutMs } from '../../shared/transport/file-transfer.js';
+import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
   COMPUTER_USE_MIN_TIMEOUT_MS,
   computerUseDefaultTimeoutMs,
@@ -196,6 +197,33 @@ export async function resolveOperationGuardTimeoutMs(
   const input = args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
     ? (args[0] as Record<string, unknown>)
     : undefined;
+  if (name === MCP_TOOL_DISCOVERY_NAME) {
+    // Only extend guard timeout when mcp_tool_search is invoking a valid
+    // exact fallbackCall for a long-running machine tool; ordinary searches stay
+    // on the default MCP request timeout.
+    const query = typeof input?.query === 'string' ? input.query.trim().toLowerCase() : '';
+    const activate = input?.activate;
+    const fallback = input?.fallbackCall;
+    if (activate !== false && fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
+      const fb = fallback as Record<string, unknown>;
+      const fbKeys = Object.keys(fb);
+      const fbName = typeof fb.name === 'string' ? fb.name.trim() : '';
+      const fbArgs = fb.arguments === undefined ? {} : fb.arguments;
+      if (
+        fbName
+        && fbName !== MCP_TOOL_DISCOVERY_NAME
+        && query === fbName.toLowerCase()
+        && fbKeys.includes('name')
+        && !fbKeys.some((k) => k !== 'name' && k !== 'arguments')
+        && fbArgs !== null
+        && typeof fbArgs === 'object'
+        && !Array.isArray(fbArgs)
+      ) {
+        return resolveOperationGuardTimeoutMs(fbName, [fbArgs], defaultRequestTimeoutMs);
+      }
+    }
+    return undefined;
+  }
   if (name === MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE
     || name === MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE) {
     const sourcePath = input?.sourcePath;

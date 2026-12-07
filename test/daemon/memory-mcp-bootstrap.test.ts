@@ -428,6 +428,22 @@ describe('memory MCP lightweight bootstrap', () => {
       name: 'fixture_echo',
       arguments: { value: 'declared-timeout', delayMs: 300, timeoutMs: 120_000 },
     })).resolves.toMatchObject({ structuredContent: { echoed: 'declared-timeout' } });
+
+    const { client: dynClient, transport: dynTransport } = connect({
+      IMCODES_MEMORY_MCP_TEST_REQUEST_TIMEOUT_MS: '150',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+    });
+    await dynClient.connect(dynTransport);
+    await expect(dynClient.callTool({
+      name: 'mcp_tool_search',
+      arguments: {
+        query: 'fixture_echo',
+        fallbackCall: {
+          name: 'fixture_echo',
+          arguments: { value: 'fallback-declared-timeout', delayMs: 300, timeoutMs: 120_000 },
+        },
+      },
+    })).resolves.toMatchObject({ structuredContent: { fallbackExecuted: true } });
   }, 10_000);
 
   it('honors a tool-declared timeout that is shorter than the 15-minute default', async () => {
