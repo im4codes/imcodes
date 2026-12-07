@@ -379,13 +379,35 @@ fn probe_binary_version(
     timeout_ms: u64,
 ) -> Result<(), String> {
     use std::io::Read;
-    let mut child = std::process::Command::new(target_exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "version_probe_failed".to_string())?;
+    let mut child = {
+        let mut last_spawn = None;
+        for attempt in 0..4 {
+            match std::process::Command::new(target_exe)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => {
+                    last_spawn = Some(Ok(c));
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 3 => {
+                    std::thread::sleep(Duration::from_millis(15));
+                    last_spawn = Some(Err(e));
+                }
+                Err(e) => {
+                    last_spawn = Some(Err(e));
+                    break;
+                }
+            }
+        }
+        match last_spawn {
+            Some(Ok(c)) => c,
+            _ => return Err("version_probe_failed".to_string()),
+        }
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
@@ -425,7 +447,9 @@ fn persist_handoff_failure(
     expected_version: &str,
     rolled_back: bool,
     reason: &str,
+    result_lock: Option<&std::sync::Mutex<()>>,
 ) -> HandoffFailure {
+    let _guard = result_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
     let failure_id = Uuid::new_v4().to_string();
     let _ = atomic_write_json(
         upgrade_result_path,
@@ -469,6 +493,7 @@ pub fn replace_relaunch_and_verify_health(
         health_timeout_ms,
         relaunch_backup_on_rollback,
         false,
+        None,
         None,
         None,
         &exec_linux_systemd_handoff,
@@ -517,6 +542,7 @@ fn replace_relaunch_and_verify_health_with_mode(
     systemd_exec_handoff: bool,
     staging_dir_to_clean: Option<&Path>,
     manifest_to_write: Option<(&Path, &ArtifactManifest)>,
+    result_lock: Option<&std::sync::Mutex<()>>,
     exec_fn: &dyn Fn(&Path, &[&str]) -> String,
 ) -> Result<(), HandoffFailure> {
     #[cfg(target_os = "linux")]
@@ -538,6 +564,7 @@ fn replace_relaunch_and_verify_health_with_mode(
             expected_version,
             false,
             &err,
+            result_lock,
         ));
     }
 
@@ -553,6 +580,7 @@ fn replace_relaunch_and_verify_health_with_mode(
             expected_version,
             actual_rolled_back,
             &recorded_reason,
+            result_lock,
         );
         if let Some(dir) = staging_dir_to_clean {
             let _ = fs::remove_dir_all(dir);
@@ -657,18 +685,21 @@ fn replace_relaunch_and_verify_health_with_mode(
         let _ = atomic_write_json(manifest_path, manifest);
     }
 
-    let _ = atomic_write_json(
-        upgrade_result_path,
-        &UpgradeResultRecord {
-            version: expected_version.to_string(),
-            ok: true,
-            rolled_back: false,
-            acknowledged: false,
-            failure_id: None,
-            reason: None,
-            updated_at: now_epoch_ms(),
-        },
-    );
+    {
+        let _guard = result_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = atomic_write_json(
+            upgrade_result_path,
+            &UpgradeResultRecord {
+                version: expected_version.to_string(),
+                ok: true,
+                rolled_back: false,
+                acknowledged: false,
+                failure_id: None,
+                reason: None,
+                updated_at: now_epoch_ms(),
+            },
+        );
+    }
 
     if systemd_exec_handoff {
         if let Some(dir) = staging_dir_to_clean {
@@ -1452,6 +1483,7 @@ impl UpgradeCoordinator {
             state_arg,
         ];
 
+        let result_lock = self.result_lock.clone();
         let handle_res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = spawn_args_owned.iter().map(|s| s.as_str()).collect();
             let res = replace_relaunch_and_verify_health_with_mode(
@@ -1466,6 +1498,7 @@ impl UpgradeCoordinator {
                 systemd_exec_handoff,
                 Some(&staging_dir),
                 Some((&manifest_path, &manifest)),
+                Some(&result_lock),
                 &exec_linux_systemd_handoff,
             );
             let _ = fs::remove_dir_all(&staging_dir);
@@ -2380,6 +2413,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             &|_p, _a| "unused".into(),
         )
         .unwrap_err();
@@ -2425,6 +2459,7 @@ mod tests {
             500,
             false,
             false,
+            None,
             None,
             None,
             &|_p, _a| "unused".into(),
@@ -2504,6 +2539,7 @@ mod tests {
             true,
             Some(&stage_dir),
             Some((&manifest_path, &manifest)),
+            None,
             &|exe, _args| {
                 exec_calls.lock().unwrap().push(fs::read(exe).unwrap());
                 "systemd_exec_handoff:EACCES".to_string()
@@ -2644,6 +2680,108 @@ mod tests {
         assert!(out_rx.try_recv().is_err());
 
         handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_write_respects_result_lock_so_older_ack_never_overwrites_newer_handoff_failure() {
+        if cfg!(not(unix)) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("imcodes_lock_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("imcodes-edge-linux");
+        let staged_bin = dir.join("staged-bad");
+        fs::write(&target_exe, b"#!/bin/sh\necho 1.0.0\n").unwrap();
+        fs::write(&staged_bin, b"#!/bin/sh\necho 0.0.0-bad\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755));
+        }
+        let cfg = make_test_edge_config(&dir, Some(target_exe.clone()));
+        let cred = make_test_cred("http://127.0.0.1:1".into());
+        let coord = UpgradeCoordinator::new(cfg.clone(), Arc::new(Mutex::new(cred)), Arc::new(AllowUpgradeBridge));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Seed Failure A (`fid_a`) and queue it in `ack_fifo` via replay
+        atomic_write_json(
+            &cfg.upgrade_result_path(),
+            &UpgradeResultRecord {
+                version: "2.0.1".into(),
+                ok: false,
+                rolled_back: false,
+                acknowledged: false,
+                failure_id: Some("fid_a".into()),
+                reason: Some("artifact_http_404".into()),
+                updated_at: now_epoch_ms(),
+            },
+        )
+        .unwrap();
+        coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
+        let _ = out_rx.try_recv().unwrap();
+
+        // Hold `result_lock` cleanly to simulate A's ACK handler mid-critical-section while
+        // handoff B starts on a background thread; probe runs without blocking, then B's persistence
+        // must wait for A's critical section to release rather than racing and getting overwritten by A!
+        let guard = coord.result_lock.lock().unwrap();
+        let coord_bg = coord.clone();
+        let res_path = cfg.upgrade_result_path();
+        let health_path = cfg.health_lease_path();
+        let handle = std::thread::spawn(move || {
+            replace_relaunch_and_verify_health_with_mode(
+                &target_exe,
+                &staged_bin,
+                "2.0.2",
+                &health_path,
+                &res_path,
+                &[],
+                500,
+                false,
+                false,
+                None,
+                None,
+                Some(&coord_bg.result_lock),
+                &|_p, _a| "unused".into(),
+            )
+            .unwrap_err()
+        });
+
+        // Simulate A's ACK finishing inside its held lock before releasing `guard`
+        atomic_write_json(
+            &cfg.upgrade_result_path(),
+            &UpgradeResultRecord {
+                version: "2.0.1".into(),
+                ok: false,
+                rolled_back: false,
+                acknowledged: true,
+                failure_id: Some("fid_a".into()),
+                reason: Some("artifact_http_404".into()),
+                updated_at: now_epoch_ms(),
+            },
+        )
+        .unwrap();
+        let _ = coord.ack_fifo.lock().unwrap().pop_front();
+        drop(guard);
+
+        let err_b = handle.join().unwrap();
+        assert_eq!(err_b.reason, "version_probe_failed");
+        assert!(err_b.rolled_back);
+
+        // Even if another delayed ACK arrives now, `fid_b` must stay unacknowledged and replay cleanly!
+        coord.mark_upgrade_blocked_acknowledged(&json!({ "type": "daemon.upgrade_blocked_ack", "disposition": "accepted" }));
+        let rec: UpgradeResultRecord =
+            serde_json::from_str(&fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert_eq!(rec.version, "2.0.2");
+        assert_eq!(rec.failure_id.as_deref(), Some(err_b.failure_id.as_str()));
+        assert!(!rec.acknowledged);
+
+        coord.replay_unacked_result_on_connect(&out_tx, &auth_rx);
+        let replayed = out_rx.try_recv().unwrap();
+        assert_eq!(replayed["reason"], "version_probe_failed");
+        assert_eq!(replayed["targetVersion"], "2.0.2");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

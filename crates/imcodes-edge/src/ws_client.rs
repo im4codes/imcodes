@@ -87,6 +87,42 @@ pub async fn handle_inbound_text_frame(
     out_tx: &mpsc::UnboundedSender<Value>,
     shutdown_tx: &watch::Sender<bool>,
 ) -> InboundDecision {
+    handle_inbound_text_frame_with_probe_mode(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        crate::service::is_upgrade_probe_process(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_inbound_text_frame_with_probe_mode(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    is_upgrade_probe: bool,
+) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
         Err(_) => return InboundDecision::Continue,
@@ -188,11 +224,15 @@ pub async fn handle_inbound_text_frame(
         let _ = write_liveness_lease(cfg);
         if !already_authenticated {
             bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
-            upgrader.replay_unacked_result_on_connect(out_tx, auth_rx);
+            if !is_upgrade_probe {
+                upgrader.replay_unacked_result_on_connect(out_tx, auth_rx);
+            }
         }
-        upgrader
-            .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
-            .await;
+        if !is_upgrade_probe {
+            upgrader
+                .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
+                .await;
+        }
         return InboundDecision::Continue;
     }
 
@@ -210,11 +250,15 @@ pub async fn handle_inbound_text_frame(
     } else if msg_type.starts_with("port_forward.") {
         pf_manager.handle_inbound_message(&parsed).await;
     } else if msg_type == "daemon.upgrade" {
-        upgrader
-            .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
-            .await;
+        if !is_upgrade_probe {
+            upgrader
+                .handle_command(&parsed, out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
+                .await;
+        }
     } else if msg_type == "daemon.upgrade_blocked_ack" {
-        upgrader.mark_upgrade_blocked_acknowledged(&parsed);
+        if !is_upgrade_probe {
+            upgrader.mark_upgrade_blocked_acknowledged(&parsed);
+        }
     } else {
         let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
     }
@@ -1207,6 +1251,140 @@ mod tests {
             InboundDecision::Continue
         );
         assert!(out_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upgrade_probe_process_skips_replay_ack_and_upgrade_commands() {
+        struct NullBridge;
+        impl RemoteDesktopBridge for NullBridge {}
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_probe_iso_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: Some(dir.join("edge-bin")),
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let rec = crate::upgrade::UpgradeResultRecord {
+            version: "9.9.9".into(),
+            ok: false,
+            rolled_back: true,
+            acknowledged: false,
+            failure_id: Some("fid_parent".into()),
+            reason: Some("version_probe_failed".into()),
+            updated_at: 1_700_000_000_000,
+        };
+        crate::enrollment::atomic_write_json(&cfg.upgrade_result_path(), &rec).unwrap();
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NullBridge);
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_1".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let mut probe_session = SessionAuthState::default();
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
+        let hb_ack = json!({
+            "type": "heartbeat_ack",
+            "serverId": cred.server_id,
+            "nodeId": cred.node_id,
+            "abiProfile": "edge"
+        })
+        .to_string();
+        let ack_frame = json!({
+            "type": "daemon.upgrade_blocked_ack",
+            "disposition": "accepted"
+        })
+        .to_string();
+        let cmd_frame = json!({
+            "type": "daemon.upgrade",
+            "targetVersion": "9.9.9"
+        })
+        .to_string();
+
+        for frame in [&hb_ack, &ack_frame, &cmd_frame] {
+            assert_eq!(
+                handle_inbound_text_frame_with_probe_mode(
+                    frame,
+                    &mut probe_session,
+                    &auth_tx,
+                    &auth_rx,
+                    &cred_shared,
+                    &cfg,
+                    &exec_worker,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &bridge,
+                    &out_tx,
+                    &shutdown_tx,
+                    true,
+                )
+                .await,
+                InboundDecision::Continue
+            );
+        }
+
+        // Probe must emit nothing and leave parent's unacked failure untouched.
+        assert!(out_rx.try_recv().is_err());
+        let untouched: crate::upgrade::UpgradeResultRecord =
+            serde_json::from_str(&std::fs::read_to_string(cfg.upgrade_result_path()).unwrap()).unwrap();
+        assert!(!untouched.acknowledged);
+        assert_eq!(untouched.failure_id.as_deref(), Some("fid_parent"));
+
+        // Non-probe MainPID replays cleanly!
+        let mut main_session = SessionAuthState::default();
+        let (m_auth_tx, m_auth_rx) = watch::channel(false);
+        handle_inbound_text_frame_with_probe_mode(
+            &hb_ack,
+            &mut main_session,
+            &m_auth_tx,
+            &m_auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+        )
+        .await;
+        let replayed = out_rx.try_recv().unwrap();
+        assert_eq!(replayed["type"], "daemon.upgrade_blocked");
+        assert_eq!(replayed["reason"], "version_probe_failed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
