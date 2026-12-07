@@ -52,6 +52,7 @@ function resetBridge(bridge: typeof bridges.streaming) {
 
 describe('VoiceOverlay speech recognition engine switcher', () => {
   beforeEach(() => {
+    VoiceInput.setVoiceRecognitionEngine('system');
     localStorage.clear();
     resetBridge(bridges.streaming);
     resetBridge(bridges.platform);
@@ -69,7 +70,21 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     vi.restoreAllMocks();
   });
 
+  it('defaults iOS to Apple built-in SpeechRecognition without prewarming or starting StreamingSpeech', async () => {
+    render(<VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(1));
+    expect(VoiceInput.getVoiceRecognitionEngine()).toBe('system');
+    expect(bridges.streaming.prewarm).not.toHaveBeenCalled();
+    expect(bridges.streaming.start).not.toHaveBeenCalled();
+    const badge = await screen.findByTestId('voice-overlay-service-badge');
+    await waitFor(() => {
+      expect(badge.textContent).toBe('voice.engine_apple');
+    });
+  });
+
   it('primes the mic on pointerdown before the hold threshold and cancels a moved press', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     vi.stubGlobal('Capacitor', {
       getPlatform: () => 'ios',
       isNativePlatform: () => true,
@@ -108,7 +123,7 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
   it('shows Apple-native label on iOS and System-native label on Android when StreamingSpeech is available', () => {
     const view = render(<VoiceOverlay open autoStartListening={false} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
     const select = screen.getByLabelText('voice.engine_label') as HTMLSelectElement;
-    expect(select.value).toBe('builtin');
+    expect(select.value).toBe('system');
     const optionValues = Array.from(select.options).map((o) => ({ value: o.value, label: o.textContent }));
     expect(optionValues).toEqual([
       { value: 'builtin', label: 'voice.engine_builtin' },
@@ -123,6 +138,7 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     });
     render(<VoiceOverlay open autoStartListening={false} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
     const androidSelect = screen.getByLabelText('voice.engine_label') as HTMLSelectElement;
+    expect(androidSelect.value).toBe('builtin');
     expect(Array.from(androidSelect.options).map((o) => o.textContent)).toEqual([
       'voice.engine_builtin',
       'voice.engine_system',
@@ -146,11 +162,22 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
 
   it('updates preference and prewarms new engine without auto-starting when switched while idle', async () => {
     render(<VoiceOverlay open autoStartListening={false} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
-    bridges.platform.prewarm.mockClear();
+    await waitFor(() => expect(bridges.platform.available).toHaveBeenCalled());
+    expect(bridges.streaming.prewarm).not.toHaveBeenCalled();
 
     const select = screen.getByLabelText('voice.engine_label') as HTMLSelectElement;
-    fireEvent.change(select, { target: { value: 'system' } });
+    fireEvent.change(select, { target: { value: 'builtin' } });
 
+    await waitFor(() => {
+      expect(VoiceInput.getVoiceRecognitionEngine()).toBe('builtin');
+      expect(bridges.streaming.prewarm).toHaveBeenCalled();
+      expect(bridges.streaming.available).toHaveBeenCalled();
+    });
+    expect(bridges.streaming.start).not.toHaveBeenCalled();
+    expect(bridges.platform.start).not.toHaveBeenCalled();
+
+    bridges.platform.available.mockClear();
+    fireEvent.change(select, { target: { value: 'system' } });
     await waitFor(() => {
       expect(VoiceInput.getVoiceRecognitionEngine()).toBe('system');
       expect(bridges.platform.available).toHaveBeenCalled();
@@ -160,6 +187,7 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
   });
 
   it('commits partial text, stops active session, and restarts on new engine while listening', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     render(<VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
 
     await waitFor(() => expect(bridges.streaming.start).toHaveBeenCalledTimes(1));
@@ -179,6 +207,7 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
   });
 
   it('guards against rapid double-switches while stop is in flight', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     let releaseStop!: () => void;
     bridges.streaming.stop.mockImplementationOnce(() => new Promise<void>((resolve) => {
       releaseStop = () => {
@@ -203,6 +232,7 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
 
   it('displays the active runtime speech service badge while starting/listening, including browser-only and fallback transitions', async () => {
     // 1. Built-in offline model falls back to iOS Apple Speech when StreamingSpeech is unavailable
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     bridges.streaming.available.mockResolvedValueOnce({ available: false });
     const view = render(<VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
 

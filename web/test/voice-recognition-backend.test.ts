@@ -5,11 +5,22 @@ vi.mock('@capgo/capacitor-speech-recognition', () => ({ SpeechRecognition: bridg
 vi.mock('@capacitor/core', () => ({ registerPlugin: bridges.register.mockReturnValue(bridges.streaming) }));
 afterEach(() => { localStorage.clear(); vi.unstubAllGlobals(); vi.resetModules(); });
 describe('shared native voice bridge', () => {
-  it.each(['android', 'ios'])('uses offline streaming on a new %s shell', async platform => {
-    vi.stubGlobal('Capacitor', { getPlatform: () => platform, isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
-    const { getNativeSpeechRecognition, getVoiceRecognitionEngine } = await import('../src/voice-recognition-backend.js');
-    expect(getVoiceRecognitionEngine()).toBe('builtin');
-    expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
+  it('defaults to Apple built-in SpeechRecognition on iOS and Qwen3-ASR offline streaming on Android', async () => {
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
+    const iosMod = await import('../src/voice-recognition-backend.js');
+    expect(iosMod.getVoiceRecognitionEngine()).toBe('system');
+    expect(iosMod.getNativeSpeechRecognition()).toBe(bridges.legacy);
+    expect(iosMod.isNativeTranscribePcmSupported()).toBe(false);
+
+    localStorage.setItem(iosMod.VOICE_ENGINE_STORAGE_KEY, 'unexpected');
+    expect(iosMod.getVoiceRecognitionEngine()).toBe('system');
+
+    vi.resetModules();
+    localStorage.clear();
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'android', isPluginAvailable: (name: string) => name === 'StreamingSpeech' });
+    const androidMod = await import('../src/voice-recognition-backend.js');
+    expect(androidMod.getVoiceRecognitionEngine()).toBe('builtin');
+    expect(androidMod.getNativeSpeechRecognition()).toBe(bridges.streaming);
     expect(bridges.register).toHaveBeenCalledWith('StreamingSpeech');
   });
   it.each(['android', 'ios'])('switches between builtin and system/Apple recognizer on %s when persisted', async platform => {
@@ -22,17 +33,23 @@ describe('shared native voice bridge', () => {
       setVoiceRecognitionEngine,
     } = await import('../src/voice-recognition-backend.js');
     expect(isIosNativePlatform()).toBe(platform === 'ios');
+    if (platform === 'ios') {
+      expect(getVoiceRecognitionEngine()).toBe('system');
+      expect(getNativeSpeechRecognition()).toBe(bridges.legacy);
+    } else {
+      expect(getVoiceRecognitionEngine()).toBe('builtin');
+      expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
+    }
+
+    setVoiceRecognitionEngine('builtin');
+    expect(localStorage.getItem(VOICE_ENGINE_STORAGE_KEY)).toBe('builtin');
+    expect(getVoiceRecognitionEngine()).toBe('builtin');
     expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
 
     setVoiceRecognitionEngine('system');
     expect(localStorage.getItem(VOICE_ENGINE_STORAGE_KEY)).toBe('system');
     expect(getVoiceRecognitionEngine()).toBe('system');
     expect(getNativeSpeechRecognition()).toBe(bridges.legacy);
-
-    setVoiceRecognitionEngine('builtin');
-    expect(localStorage.getItem(VOICE_ENGINE_STORAGE_KEY)).toBe('builtin');
-    expect(getVoiceRecognitionEngine()).toBe('builtin');
-    expect(getNativeSpeechRecognition()).toBe(bridges.streaming);
   });
   it.each(['en-US', 'ja-JP', 'zh-TW', 'fr-FR', 'ru-RU'])('uses multilingual offline recognition for %s', async language => {
     vi.stubGlobal('navigator', { language });

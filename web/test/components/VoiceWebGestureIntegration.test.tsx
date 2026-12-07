@@ -864,6 +864,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     });
 
     const origCap = (globalThis as any).Capacitor;
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
@@ -1084,6 +1085,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     });
 
     const origCap = (globalThis as any).Capacitor;
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
@@ -1789,6 +1791,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     });
 
     const origCap = (globalThis as any).Capacitor;
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',

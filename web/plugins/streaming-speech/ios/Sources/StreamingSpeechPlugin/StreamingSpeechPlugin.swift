@@ -1332,10 +1332,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 self?.notifyListeners("offlineModelStatus", data: payload)
             }
         }
-        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent { [weak self] ready in
-            guard ready else { return }
-            self?.warmUpRecognizerOnWorkerIfIdle()
-        }
+        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent()
     }
 
     private func warmUpRecognizerOnWorkerIfIdle() {
@@ -1361,15 +1358,38 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             coordinator.setBackgrounded(true)
         }
         coordinator.worker.async { [weak self] in
-            SharedSpeechRecognizerStore.shared.clearSwiftInferenceCaches()
+            let watchStreamActive = WatchAsrBridge.shared.hasActiveExternalStream
             guard let self = self else {
-                MetalCacheClearGate.shared.clearOrDefer { false }
+                SharedSpeechRecognizerStore.shared.handleMemoryWarning(
+                    hasActiveCapture: false,
+                    hasActiveExternalStream: watchStreamActive,
+                    clearPluginRecognizer: {},
+                    canRunMetal: { false }
+                )
                 return
             }
-            self.recognizer?.model.clearInferenceCaches()
-            self.metalCacheClearGate.clearOrDefer { [weak self] in
-                guard let self = self else { return false }
-                return !self.coordinator.isBackgroundedNow()
+            let captureActive = self.coordinator.hasActiveCapture
+            SharedSpeechRecognizerStore.shared.handleMemoryWarning(
+                hasActiveCapture: captureActive,
+                hasActiveExternalStream: watchStreamActive,
+                clearPluginRecognizer: {
+                    let activeRecognizer = self.recognizer
+                    self.recognizer = nil
+                    activeRecognizer?.model.clearInferenceCaches()
+                },
+                canRunMetal: { [weak self] in
+                    guard let self = self else { return false }
+                    if self.coordinator.isBackgroundedNow() {
+                        return false
+                    }
+                    if !captureActive && !watchStreamActive {
+                        return !self.coordinator.hasActiveCapture && !WatchAsrBridge.shared.hasActiveExternalStream
+                    }
+                    return true
+                }
+            )
+            if captureActive || watchStreamActive {
+                self.recognizer?.model.clearInferenceCaches()
             }
         }
     }
@@ -1455,14 +1475,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     @objc public func downloadOfflineModel(_ call: CAPPluginCall) {
         let allowCellular = call.getBool("allowCellular") ?? false
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            SharedSpeechRecognizerStore.shared.startManualDownload(allowCellular: allowCellular) { [weak self] result in
-                if result["started"] as? Bool == true {
-                    let status = result["status"] as? [String: Any]
-                    if status?["status"] as? String == "ready" {
-                        self?.warmUpRecognizerOnWorkerIfIdle()
-                    }
-                }
+        DispatchQueue.global(qos: .utility).async {
+            SharedSpeechRecognizerStore.shared.startManualDownload(allowCellular: allowCellular) { result in
                 call.resolve(result)
             }
         }
@@ -2513,10 +2527,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
             }
         }
-        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent { [weak self] ready in
-            guard ready else { return }
-            self?.warmUpRecognizerOnWorkerIfIdle()
-        }
+        SharedSpeechRecognizerStore.shared.verifyLocalModelsIfPresent()
     }
     @objc public func stop(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
@@ -3356,6 +3367,22 @@ final class SharedSpeechRecognizerStore {
         metalCacheClearGate.clearOrDefer(canRunMetal: canRunMetal)
     }
 
+    @discardableResult
+    func handleMemoryWarning(
+        hasActiveCapture: Bool,
+        hasActiveExternalStream: Bool,
+        clearPluginRecognizer: () -> Void,
+        canRunMetal: @escaping () -> Bool = { true }
+    ) -> Bool {
+        if !hasActiveCapture && !hasActiveExternalStream {
+            clearPluginRecognizer()
+            clearRecognizer(canRunMetal: canRunMetal)
+            return true
+        }
+        clearInferenceCaches(canRunMetal: canRunMetal)
+        return false
+    }
+
     func setPhoneCaptureActive(_ active: Bool) {
         lock.lock()
         phoneCaptureActive = active
@@ -3467,6 +3494,13 @@ public final class WatchAsrBridge {
 
     public var isPhoneMicBusy: Bool {
         SharedSpeechRecognizerStore.shared.isPhoneCaptureActive
+    }
+
+    var hasActiveExternalStream: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = activeStream else { return false }
+        return !current.cancelled
     }
 
     private static func isAppBackgroundedOnMain() -> Bool {

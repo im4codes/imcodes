@@ -147,13 +147,15 @@ export function isIosNativePlatform(): boolean {
   return capacitor?.getPlatform?.() === 'ios';
 }
 
-/** Read the persisted native speech engine preference ('builtin' by default, or 'system'). */
+/** Read the persisted native speech engine preference ('system' by default on iOS, 'builtin' on Android). */
 export function getVoiceRecognitionEngine(): VoiceRecognitionEngine {
+  const defaultEngine: VoiceRecognitionEngine = isIosNativePlatform() ? 'system' : 'builtin';
   try {
     const saved = globalThis.localStorage?.getItem(VOICE_ENGINE_STORAGE_KEY);
-    return saved === 'system' ? 'system' : 'builtin';
+    if (saved === 'system' || saved === 'builtin') return saved;
+    return defaultEngine;
   } catch {
-    return 'builtin';
+    return defaultEngine;
   }
 }
 
@@ -164,8 +166,9 @@ export function setVoiceRecognitionEngine(engine: VoiceRecognitionEngine): void 
   } catch { /* localStorage may be unavailable in restricted contexts */ }
 }
 
-/** New shells use multilingual Qwen3-ASR by default unless the user selects system speech recognition.
- * Old shells without the plugin retain their platform recognizer. */
+/** On iOS, defaults to Apple built-in SpeechRecognition ('system') to avoid loading Qwen3-ASR into RAM
+ * unless the user explicitly selects 'builtin'; Android defaults to Qwen3-ASR ('builtin').
+ * Old shells without StreamingSpeech always retain their platform recognizer. */
 export function getNativeSpeechRecognition(): NativeSpeechRecognition {
   if (!isStreamingSpeechAvailable()) return SpeechRecognition;
   return getVoiceRecognitionEngine() === 'system' ? SpeechRecognition : StreamingSpeech;

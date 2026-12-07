@@ -19,6 +19,7 @@ const streamingApi = vi.hoisted(() => ({
   checkPermissions: vi.fn(),
   requestPermissions: vi.fn(),
   addListener: vi.fn(),
+  prewarm: vi.fn(),
   start: vi.fn(),
   stop: vi.fn(),
   performHaptic: vi.fn(),
@@ -80,6 +81,7 @@ beforeEach(async () => {
     listeners[eventName] = handler;
     return { remove: vi.fn(async () => undefined) };
   });
+  streamingApi.prewarm.mockReset().mockResolvedValue(undefined);
   streamingApi.start.mockReset().mockResolvedValue({});
   streamingApi.stop.mockReset().mockResolvedValue(undefined);
   streamingApi.performHaptic.mockReset().mockResolvedValue(undefined);
@@ -2248,6 +2250,30 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('defaults iOS prewarm and direct voice capture to Apple SpeechRecognition without calling StreamingSpeech', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    try {
+      expect(VoiceInput.getVoiceRecognitionEngine()).toBe('system');
+      await VoiceInput.prewarm({ requestPermission: false });
+      expect(streamingApi.prewarm).not.toHaveBeenCalled();
+
+      const started = await VoiceInput.startListening(() => {});
+      expect(started).toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect(streamingApi.prewarm).not.toHaveBeenCalled();
+      expect(streamingApi.start).not.toHaveBeenCalled();
+      expect(VoiceInput.getActiveVoiceService()).toEqual({ kind: 'local_system' });
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
   it.each(['ios', 'android'] as const)(
     'routes triggerHapticFeedback to StreamingSpeech even when imcodes_voice_engine=system uses platform SpeechRecognition on %s',
     async (platform) => {
@@ -2891,6 +2917,7 @@ describe('Web Mobile final drain', () => {
       onerror: ((ev: unknown) => void) | null = null;
       constructor(text: string) { this.text = text; }
     });
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
@@ -2940,6 +2967,7 @@ describe('Web Mobile final drain', () => {
   });
 
   it('auditor async native permission adoption: uses confirmed hold live hotwords (BetaTerm) instead of stale primed AlphaTerm when adopted while checkPermissions is pending', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     const origCap = (globalThis as any).Capacitor;
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
@@ -2977,6 +3005,7 @@ describe('Web Mobile final drain', () => {
   });
 
   it('auditor async native permission adoption: requests fallback permission and starts when hold confirms while silent fallback checkPermissions is still pending on prompt', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     const origCap = (globalThis as any).Capacitor;
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
@@ -3054,6 +3083,7 @@ describe('Web Mobile final drain', () => {
   });
 
   it('passes project hotwords during warm-cache prime and restarts mismatched native capture cleanly without clearing prewarm', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     const origCap = (globalThis as any).Capacitor;
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
@@ -3148,6 +3178,7 @@ describe('Web Mobile final drain', () => {
   });
 
   it('restarts primed native capture when alias from trigger is updated', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     const origCap = (globalThis as any).Capacitor;
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,
@@ -3179,6 +3210,7 @@ describe('Web Mobile final drain', () => {
   });
 
   it('aborts pending native permission await on account switch and preserves same-account primed errors', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     const origCap = (globalThis as any).Capacitor;
     (globalThis as any).Capacitor = {
       isNativePlatform: () => true,

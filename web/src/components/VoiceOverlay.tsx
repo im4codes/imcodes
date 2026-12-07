@@ -83,10 +83,13 @@ function readCanSwitchVoiceEngine(): boolean {
 }
 
 function readVoiceEngine(): VoiceEngine {
-  return Object.prototype.hasOwnProperty.call(VoiceInput, 'getVoiceRecognitionEngine')
+  if (
+    Object.prototype.hasOwnProperty.call(VoiceInput, 'getVoiceRecognitionEngine')
     && typeof (VoiceInput as { getVoiceRecognitionEngine?: () => VoiceEngine }).getVoiceRecognitionEngine === 'function'
-    ? (VoiceInput as { getVoiceRecognitionEngine: () => VoiceEngine }).getVoiceRecognitionEngine()
-    : 'builtin';
+  ) {
+    return (VoiceInput as { getVoiceRecognitionEngine: () => VoiceEngine }).getVoiceRecognitionEngine();
+  }
+  return readIsIosPlatform() ? 'system' : 'builtin';
 }
 
 function writeVoiceEngine(engine: VoiceEngine): void {

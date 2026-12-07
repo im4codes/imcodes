@@ -375,6 +375,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(downsampled).toHaveLength(160);
     expect(downsampled[0]).toBeGreaterThan(16_000);
 
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     vi.stubGlobal('Capacitor', {
       getPlatform: () => 'ios',
       isNativePlatform: () => true,
@@ -457,7 +458,46 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(audio.closeCtx).toHaveBeenCalled();
   });
 
+  it('defaults iOS remote-voice fallback to Apple built-in SpeechRecognition without prewarming or starting StreamingSpeech', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    });
+    setupFakeWebAudio();
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'K · Qwen3-ASR 1.7B',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+      fetchedAt: Date.now(),
+    });
+    apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
+
+    const view = render(<VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+    await waitFor(() => expect(platformBridge.start).toHaveBeenCalledTimes(1));
+    expect(VoiceInput.getVoiceRecognitionEngine()).toBe('system');
+    expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+    expect(streamingBridge.start).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByTestId('voice-overlay-service-badge').textContent).toBe('voice.engine_apple (voice.service_fallback_tag)');
+    });
+    fireEvent.click(screen.getByLabelText('common.close'));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    view.unmount();
+  });
+
   it('skips remote self-loop on host PC and cancels cleanly without fallback when aborted mid-connect', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     vi.stubGlobal('Capacitor', {
       getPlatform: () => 'ios',
       isNativePlatform: () => true,
@@ -575,7 +615,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
     await waitFor(() => {
       expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledWith('dev-17b');
-      expect(VoiceInput.getVoiceRecognitionEngine()).toBe('builtin'); // Local fallback preference preserved!
+      expect(VoiceInput.getVoiceRecognitionEngine()).toBe('system'); // Default Apple preference preserved!
     });
 
     // Offline fallback notice displays cleanly
@@ -585,6 +625,11 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       fallbackNotice: 'provider_offline',
     });
     await waitFor(() => expect(screen.getByTestId('voice-remote-fallback-notice')).toBeTruthy());
+
+    // Explicit 'builtin' preference is also preserved when switching back to remote
+    fireEvent.change(select, { target: { value: 'builtin' } });
+    fireEvent.change(select, { target: { value: 'remote:dev-17b' } });
+    await waitFor(() => expect(VoiceInput.getVoiceRecognitionEngine()).toBe('builtin'));
   });
 
   it('SharedVoiceSection renders modelLabel badges, hides admin toggle for non-admins, and lets desktop PC App users edit nicknames & toggle server sharing', async () => {
@@ -1865,6 +1910,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
   });
 
   it('tracks remote desktop, http_asr, and live remote->local fallback service names in VoiceInput and VoiceOverlay', async () => {
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     vi.stubGlobal('Capacitor', {
       getPlatform: () => 'ios',
       isNativePlatform: () => true,
@@ -2355,6 +2401,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     // Force ticket failure so remote session triggers fallback to local speech after eager capture started.
     apiMocks.fetchRemoteVoiceWsTicket.mockRejectedValueOnce(new Error('provider_offline'));
 
+    VoiceInput.setVoiceRecognitionEngine('builtin');
     vi.stubGlobal('Capacitor', {
       getPlatform: () => 'ios',
       isNativePlatform: () => true,
@@ -2569,6 +2616,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const transcribePcm = vi.fn(async (_opts: { pcmBase64: string; language?: string; hotwords?: string[] }) => ({ text: '离线兜底识别结果' }));
 
     const setupMobileCaps = (withTranscribePcm: boolean) => {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',
         isNativePlatform: () => true,
@@ -2775,6 +2823,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     });
 
     const installMobileShell = () => {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',
         isNativePlatform: () => true,
@@ -5433,6 +5482,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const audio = setupFakeWebAudio({ sampleRate: 16_000 });
     const transcribePcm = vi.fn(async () => ({ text: '本地超时兜底文本' }));
     try {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',
         isNativePlatform: () => true,
@@ -5584,6 +5634,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const prevAddListener = streamingBridge.addListener.getMockImplementation();
     const nativeListeners: Record<string, (ev: any) => void> = {};
     try {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',
         isNativePlatform: () => true,
@@ -6091,6 +6142,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       }));
 
       // 5. VoiceInput hands off to local on mid-session network drop even when preFallbackText is empty, AND preserves prior finalized text when non-empty
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',
         isNativePlatform: () => true,
@@ -6442,6 +6494,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       cancelRemoteVoiceCapturePrime();
 
       // End-to-end VoiceInput check: timeout while raw PCM permission is pending hands off to local ASR (StreamingSpeech.start), and stale raw PCM start rejecting/resolving never interrupts the active local session
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       let resolveDelayedRawPerm!: () => void;
       (streamingBridge as Record<string, unknown>).startRawPcmCapture = vi.fn(() => new Promise<void>((res) => {
         resolveDelayedRawPerm = res;
@@ -6824,6 +6877,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     try {
       const audio = setupFakeWebAudio({ sampleRate: 16_000 });
       const transcribePcm = vi.fn(async () => ({ text: '释放立即本地兜底' }));
+      VoiceInput.setVoiceRecognitionEngine('builtin');
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',
         isNativePlatform: () => true,
