@@ -3002,6 +3002,7 @@ export class WsBridge {
     sessionName: string;
     header?: string;
     question?: string;
+    suppressedAuto?: boolean;
     updatedAt: number;
   }>();
   private readonly pendingRestAskAnswers = new Map<string, {
@@ -10045,10 +10046,12 @@ export class WsBridge {
     }
     const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
     for (const q of this.pendingLiveActivityQuestions.values()) {
-      if (this.incognitoSessions.has(q.sessionName) || this.isSuppressedIdlePushSession(q.sessionName)) continue;
+      if (this.incognitoSessions.has(q.sessionName)) continue;
+      const suppressedAuto = Boolean(q.suppressedAuto || this.isSuppressedIdlePushSession(q.sessionName));
       pendingQuestions.push({
         serverId: this.serverId,
         sessionName: q.sessionName,
+        ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(q.header || q.question
           ? {
               questions: [
@@ -11011,7 +11014,8 @@ export class WsBridge {
             this.maybeScheduleLiveActivityUpdate();
           }
         }
-        if (rawEvent.type === 'ask.question' && !isPrivate && !this.isSuppressedIdlePushSession(sessionId)) {
+        if (rawEvent.type === 'ask.question' && !isPrivate) {
+          const suppressedAuto = this.isSuppressedIdlePushSession(sessionId);
           const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
             ? (rawEvent.payload as Record<string, unknown>)
             : {};
@@ -11026,6 +11030,7 @@ export class WsBridge {
             sessionName: sessionId,
             ...(header ? { header } : {}),
             ...(questionBody ? { question: questionBody } : {}),
+            ...(suppressedAuto ? { suppressedAuto: true } : {}),
             updatedAt: Date.now(),
           });
           while (this.pendingLiveActivityQuestions.size > 256) {
@@ -11036,6 +11041,7 @@ export class WsBridge {
           recordPendingLiveActivityWait(this.serverId, sessionId, {
             ...(header ? { header } : {}),
             ...(questionBody ? { question: questionBody } : {}),
+            ...(suppressedAuto ? { suppressedAuto: true } : {}),
           });
         }
         if (rawEvent.type === 'session.state') {

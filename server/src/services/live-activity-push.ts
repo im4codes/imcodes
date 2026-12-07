@@ -56,7 +56,7 @@ export interface BridgeLiveActivityServerSnapshot {
   serverId: string;
   mainSessions: Array<LiveActivityActiveMainSessionLike & { state: string }>;
   subSessions: Array<LiveActivityActiveSubSessionLike & { state?: string; parentSession?: string | null; suppressedAuto?: boolean }>;
-  pendingQuestions?: Array<LiveActivityPendingQuestionLike & { serverId?: string | null }>;
+  pendingQuestions?: Array<LiveActivityPendingQuestionLike & { serverId?: string | null; suppressedAuto?: boolean }>;
 }
 
 export interface LiveActivityBridgeProvider {
@@ -98,6 +98,7 @@ interface UnresolvedWaitEntry {
   sessionName: string;
   header?: string;
   question?: string;
+  suppressedAuto?: boolean;
   updatedAt: number;
 }
 
@@ -168,7 +169,7 @@ export function onLiveActivityUpdateTokenRegistered(
 export function recordPendingLiveActivityWait(
   serverId: string,
   sessionName: string,
-  opts?: { header?: string; question?: string; nowMs?: number },
+  opts?: { header?: string; question?: string; suppressedAuto?: boolean; nowMs?: number },
 ): void {
   const sid = serverId.trim();
   const sname = sessionName.trim();
@@ -180,6 +181,7 @@ export function recordPendingLiveActivityWait(
     sessionName: sname,
     ...(opts?.header?.trim() ? { header: opts.header.trim() } : {}),
     ...(opts?.question?.trim() ? { question: opts.question.trim() } : {}),
+    ...(opts?.suppressedAuto ? { suppressedAuto: true } : {}),
     updatedAt: opts?.nowMs ?? Date.now(),
   });
   while (unresolvedWaitByServerSession.size > MAX_DIGEST_ENTRIES) {
@@ -426,7 +428,10 @@ async function buildContentStateForUser(
   const subSessions: ScopedSubSession[] = [];
   const subParentByKey = new Map<string, string | null>();
   const suppressedAutoSubKeys = new Set<string>();
-  const rawPendingQuestionMap = new Map<string, LiveActivityPendingQuestionLike & { serverId: string }>();
+  const rawPendingQuestionMap = new Map<
+    string,
+    LiveActivityPendingQuestionLike & { serverId: string; suppressedAuto?: boolean }
+  >();
 
   for (const bridgeSnap of bridgeSnapshots) {
     if (!enabledServerSet.has(bridgeSnap.serverId)) continue;
@@ -476,9 +481,18 @@ async function buildContentStateForUser(
       if (qServerId !== bridgeSnap.serverId) continue;
       const parent = subParentByKey.get(`${qServerId}\u0000${sessionName}`) ?? null;
       if (!isSessionAllowedByAccess(access, sessionName, parent)) continue;
+      const suppressedAuto = Boolean(
+        q.suppressedAuto
+        || isAutoCreatedSubSessionName(sessionName)
+        || suppressedAutoSubKeys.has(`${qServerId}\u0000${sessionName}`),
+      );
+      if (suppressedAuto) {
+        suppressedAutoSubKeys.add(`${qServerId}\u0000${sessionName}`);
+      }
       rawPendingQuestionMap.set(`${qServerId}\u0000${sessionName}`, {
         serverId: qServerId,
         sessionName,
+        ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(q.questions ? { questions: q.questions } : {}),
       });
     }
@@ -500,9 +514,15 @@ async function buildContentStateForUser(
     const parent = subParentByKey.get(key) ?? null;
     if (!isSessionAllowedByAccess(access, entry.sessionName, parent)) continue;
     if (!rawPendingQuestionMap.has(key)) {
+      const suppressedAuto = Boolean(
+        entry.suppressedAuto
+        || isAutoCreatedSubSessionName(entry.sessionName)
+        || suppressedAutoSubKeys.has(key),
+      );
       rawPendingQuestionMap.set(key, {
         serverId: entry.serverId,
         sessionName: entry.sessionName,
+        ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(entry.header || entry.question
           ? {
               questions: [
@@ -627,13 +647,15 @@ async function buildContentStateForUser(
     });
 
   const alertSubSessions = subSessions.map((sub) => (
-    sub.state === 'permission' && !isSubWaitingAlertAllowed(sub.serverId, sub.sessionName)
+    sub.state === 'permission' && (sub.suppressedAuto || !isSubWaitingAlertAllowed(sub.serverId, sub.sessionName))
       ? { ...sub, state: 'idle' }
       : sub
   ));
-  const alertRunningSubs = runningSubs.filter((sub) => isSubRunningStartAllowed(sub.serverId, sub.sessionName));
+  const alertRunningSubs = runningSubs.filter(
+    (sub) => !sub.suppressedAuto && isSubRunningStartAllowed(sub.serverId, sub.sessionName),
+  );
   const alertPendingQuestions = pendingQuestions.filter(
-    (q) => !isSubSessionName(q.sessionName) || isSubWaitingAlertAllowed(q.serverId, q.sessionName),
+    (q) => !q.suppressedAuto && (!isSubSessionName(q.sessionName) || isSubWaitingAlertAllowed(q.serverId, q.sessionName)),
   );
 
   const alertProjection = buildLiveActivityProjection(

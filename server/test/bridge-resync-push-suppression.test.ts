@@ -368,13 +368,23 @@ describe('WsBridge — link-restore resync must not push', () => {
       expect.objectContaining({ session: 'deck_sub_manual2', type: 'ask.question' }),
     ]);
 
-    // Auto-created pair/clone ask.question (sync'd or auto-named) must NOT populate bridge Live Activity pendingQuestions,
-    // while regular manual sub-session still records pendingQuestions for silent Live Activity state.
+    // Auto-created pair/clone ask.question STILL preserves pendingQuestions + suppressedAuto metadata
+    // (including non-clone pair sub-sessions running before permission state) so silent Live Activity
+    // content-state keeps waiting counts accurate without triggering alerts.
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'pair_custom_1',
+      sessionType: 'codex-sdk',
+      parentSession: SESSION,
+      state: 'running',
+      pairCreatedMetadata: { autoCreated: true, source: 'pair_create', createdBy: SESSION, reason: 'explicit_create', createdAt: 1 },
+    }));
+    await flush();
     daemon.emit('message', JSON.stringify({
       type: TIMELINE_MESSAGES.EVENT,
       event: {
         eventId: 'evt-pair-auto-ask-1',
-        sessionId: 'deck_sub_pair_auto_1',
+        sessionId: 'deck_sub_pair_custom_1',
         ts: Date.now(),
         seq: 4,
         epoch: 1,
@@ -387,7 +397,13 @@ describe('WsBridge — link-restore resync must not push', () => {
     }));
     await flush();
     const laSnap = bridge.getLiveActivitySessionsSnapshot();
-    expect(laSnap.pendingQuestions?.some((q) => q.sessionName === 'deck_sub_pair_auto_1')).toBe(false);
-    expect(laSnap.pendingQuestions?.some((q) => q.sessionName === 'deck_sub_manual2')).toBe(true);
+    expect(laSnap.pendingQuestions?.find((q) => q.sessionName === 'deck_sub_pair_custom_1')).toMatchObject({
+      sessionName: 'deck_sub_pair_custom_1',
+      suppressedAuto: true,
+    });
+    expect(laSnap.pendingQuestions?.find((q) => q.sessionName === 'deck_sub_manual2')).toMatchObject({
+      sessionName: 'deck_sub_manual2',
+    });
+    expect(laSnap.pendingQuestions?.find((q) => q.sessionName === 'deck_sub_manual2')?.suppressedAuto).toBeUndefined();
   });
 });

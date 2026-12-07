@@ -1484,6 +1484,7 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 },
       { status: 200 },
       { status: 200 },
+      { status: 200 },
     ]);
 
     // 1. Default prefs: update token gets silent update WITHOUT aps.alert; push_to_start only is skipped
@@ -1616,6 +1617,7 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 },
       { status: 200 },
       { status: 200 },
+      { status: 200 },
     ]);
 
     // 1. State-only debounce with ONLY a muted sub-session (running + pending question) and push_to_start token -> NO push-to-start alert
@@ -1710,14 +1712,16 @@ describe('Live Activity remote push & registration', () => {
       body: '1 running',
     });
 
-    // 4. Auto-created pair/clone sub-sessions stay suppressed from push-to-start EVEN when user opts into 'subsession'
+    // 4. Auto-created non-clone pair sub running + ask.question (no permission state):
+    //    - push_to_start MUST stay suppressed EVEN when user opts into 'subsession'
+    //    - existing update token MUST reflect waitingCount: 1, runningCount: 0 silently (no aps.alert)
     resetLiveActivityPushForTesting();
     registerLiveActivityBridgeProvider({
       getUserServerSnapshots: () => [{
         serverId: 'srv-1',
         mainSessions: [{ name: 'deck_proj_brain', label: 'Main Brain', agentType: 'codex-sdk', state: 'idle' }],
         subSessions: [{ sessionName: 'deck_sub_pair_auto_xyz', label: 'Auto Pair', type: 'codex-sdk', state: 'running', parentSession: 'deck_proj_brain', suppressedAuto: true }],
-        pendingQuestions: [{ serverId: 'srv-1', sessionName: 'deck_sub_pair_auto_xyz', questions: [{ question: 'Internal pair question?' }] }],
+        pendingQuestions: [{ serverId: 'srv-1', sessionName: 'deck_sub_pair_auto_xyz', suppressedAuto: true, questions: [{ question: 'Internal pair question?' }] }],
       }],
       hasActiveMobileSocketForUser: () => false,
     });
@@ -1734,6 +1738,29 @@ describe('Live Activity remote push & registration', () => {
     const autoSkipped = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-auto-pair' });
     expect(autoSkipped).toEqual({ dispatched: 0, skipped: 'idle_no_update_token' });
     expect(calls).toHaveLength(2);
+
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+      push_token_notification_type_lists: [],
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    const autoSilentUpdate = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-auto-pair' });
+    expect(autoSilentUpdate).toEqual({ dispatched: 1 });
+    expect(calls).toHaveLength(3);
+    const autoUpdateAps = calls[2]!.body.aps as Record<string, unknown>;
+    expect(autoUpdateAps.event).toBe('update');
+    expect(autoUpdateAps.alert).toBeUndefined();
+    expect(calls[2]!.headers['apns-priority']).toBe('5');
+    expect(autoUpdateAps['content-state']).toMatchObject({
+      runningCount: 0,
+      waitingCount: 1,
+      urgentPrompt: 'Internal pair question?',
+    });
 
     // 5. Regular sub-session opted in via device token preference ONLY CAN push-to-start in state-only path
     resetLiveActivityPushForTesting();
@@ -1758,8 +1785,8 @@ describe('Live Activity remote push & registration', () => {
     }]);
     const optedInStart = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-token-optin' });
     expect(optedInStart).toEqual({ dispatched: 1 });
-    expect(calls).toHaveLength(3);
-    expect((calls[2]!.body.aps as Record<string, unknown>).alert).toEqual({
+    expect(calls).toHaveLength(4);
+    expect((calls[3]!.body.aps as Record<string, unknown>).alert).toEqual({
       title: 'Worker 1',
       body: 'Approve opted-in sub?',
     });
@@ -1776,6 +1803,7 @@ describe('Live Activity remote push & registration', () => {
       JPUSH_MASTER_SECRET: 'jpush-master-secret',
     } as any;
     const calls = makeFakeHttp2Client([
+      { status: 200 },
       { status: 200 },
       { status: 200 },
       { status: 200 },
