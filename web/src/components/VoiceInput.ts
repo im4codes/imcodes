@@ -5167,7 +5167,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
 
     const stillCurrentOwner = !!owner
       && isOwnerCurrent(owner)
-      && (!session || (!session.aborted && (_nativeSession === session || !hadCaptureStarted)));
+      && (!session || (!session.aborted && (_nativeSession === null || _nativeSession === session || !hadCaptureStarted)));
     if (stillCurrentOwner && owner?.pendingInitialPcm) {
       await owner.pendingInitialPcm.promise;
     } else if (

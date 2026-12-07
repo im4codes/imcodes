@@ -5901,6 +5901,71 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(streamingBridge.prewarm).not.toHaveBeenCalled();
       expect(streamingBridge.start).not.toHaveBeenCalled();
       expect(transcribePcm).not.toHaveBeenCalled();
+
+      // Case 6 (Round 3 P0): Apple emits listeningState 'started' BEFORE platformBridge.start() Promise settles ->
+      // normal stopListening({abort:false}) -> start() resolves (clearing _nativeSession=null in stale-start cleanup) ->
+      // stop MUST still await Apple transcribeSystemPcm, deliver merged final text once, remove listeners, and retire owner
+      await VoiceInput.stopListening({ abort: true });
+      platformBridge.start.mockClear();
+      platformBridge.stop.mockClear();
+      transcribeSystemPcm.mockClear();
+      const removeSpies6: Array<ReturnType<typeof vi.fn>> = [];
+      platformBridge.addListener.mockImplementation(async (eventName: string, cb: (ev: any) => void) => {
+        platformListeners[eventName] = cb;
+        const remove = vi.fn(async () => undefined);
+        removeSpies6.push(remove);
+        return { remove };
+      });
+      let resolveSystemPcm6!: (v: { text: string }) => void;
+      transcribeSystemPcm.mockImplementationOnce(() => new Promise((res) => { resolveSystemPcm6 = res; }));
+      let resolveStart6!: (v: Record<string, never>) => void;
+      platformBridge.start.mockReturnValueOnce(new Promise((res) => { resolveStart6 = res; }));
+
+      const c6 = await startRemoteAndTriggerMidHoldOffline();
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(platformBridge.start).toHaveBeenCalledTimes(1);
+      expect(transcribeSystemPcm).toHaveBeenCalledTimes(1);
+
+      // Native plugin fires listeningState 'started' BEFORE start() Promise resolves
+      platformListeners.listeningState?.({ status: 'started' });
+      expect(VoiceInput.isListening()).toBe(true);
+
+      let stop6Done = false;
+      const stop6P = VoiceInput.stopListening({ abort: false }).then(() => { stop6Done = true; });
+      await vi.advanceTimersByTimeAsync(0);
+      // Resolve start() while stop is draining -> triggers startListeningInternal stale-start cleanup (_nativeSession = null)
+      resolveStart6({});
+      await vi.advanceTimersByTimeAsync(10);
+      // stop MUST still wait for unresolved Apple transcribeSystemPcm instead of returning early!
+      expect(stop6Done).toBe(false);
+
+      resolveSystemPcm6({ text: '异步启动完成补录。' });
+      await stop6P;
+      expect(stop6Done).toBe(true);
+      expect(c6.errors).toEqual([]);
+      const final6RecoveryEmissions = c6.results.filter((r) => r.isFinal && r.text.includes('异步启动完成补录'));
+      expect(final6RecoveryEmissions).toHaveLength(1);
+      expect(c6.results[c6.results.length - 1]).toEqual({ text: '第一句。异步启动完成补录。', isFinal: true });
+      expect(c6.listeningStates[c6.listeningStates.length - 1]).toBe(false);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(removeSpies6.length).toBeGreaterThan(0);
+      for (const remove of removeSpies6) {
+        expect(remove).toHaveBeenCalledTimes(1);
+      }
+
+      // Subsequent fresh local start works cleanly with zero leaked old owner
+      const freshResults: Array<{ text: string; isFinal: boolean }> = [];
+      resetRemoteVoiceClientForTesting({ primaryDeviceId: null, providers: [], fetchedAt: Date.now() });
+      const freshStartP = VoiceInput.startListening((t, f) => freshResults.push({ text: t, isFinal: f }));
+      await expect(freshStartP).resolves.toBe(true);
+      platformListeners.partialResults?.({ matches: ['新会话正常'], isFinal: true });
+      expect(freshResults).toEqual([{ text: '新会话正常', isFinal: true }]);
+      expect(c6.results.some((r) => r.text.includes('新会话正常'))).toBe(false);
+      await VoiceInput.stopListening({ abort: false });
+      expect(streamingBridge.prewarm).not.toHaveBeenCalled();
+      expect(streamingBridge.start).not.toHaveBeenCalled();
+      expect(transcribePcm).not.toHaveBeenCalled();
     } finally {
       delete (streamingBridge as Record<string, unknown>).transcribePcm;
       delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
