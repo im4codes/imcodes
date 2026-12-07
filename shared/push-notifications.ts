@@ -441,14 +441,8 @@ export function classifyTaskPairNotificationType(
     return null;
   }
 
-  // Task paused / awaiting decision:
+  // Task paused (manual pause only; awaiting_brain_decision / NEEDS_DECISION are internal Brain states and never prompt the user):
   if (v === 'PAUSE' || scheduling?.manual === true) {
-    return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
-  }
-  if (s === 'awaiting_brain_decision' && fs !== 'awaiting_brain_decision') {
-    return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
-  }
-  if (v === 'NEEDS_DECISION') {
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
 

@@ -19863,7 +19863,7 @@ export class WsBridge {
     if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE) {
       body = `任务完成 (DONE) · ${taskTitle}`;
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED) {
-      body = `任务暂停 / 等待决策 (PAUSED) · ${taskTitle}`;
+      body = `任务暂停 (PAUSED) · ${taskTitle}`;
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT) {
       const v = (verb ?? '').toUpperCase();
       const s = (toStatus ?? '').toLowerCase();

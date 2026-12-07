@@ -62,7 +62,7 @@ vi.mock('react-i18next', () => ({
         'settings.push_group_task_pair': 'Task Lifecycle',
         'settings.push_task_pair_done_title': 'Task Done (DONE)',
         'settings.push_task_pair_done_desc': 'Notify when task is done',
-        'settings.push_task_pair_paused_title': 'Task Paused / Awaiting Decision (PAUSED)',
+        'settings.push_task_pair_paused_title': 'Task Paused (PAUSED)',
         'settings.push_task_pair_paused_desc': 'Notify when task is paused',
         'settings.push_task_pair_audit_title': 'Audit & Intermediate Steps (Audit & Rework)',
         'settings.push_task_pair_audit_desc': 'Intermediate steps',
@@ -136,7 +136,7 @@ describe('SettingsPage push notification settings', () => {
     const sessionErrorCb = screen.getByLabelText('Session Errors & Exceptions') as HTMLInputElement;
     const subsessionCb = screen.getByLabelText('Sub-Session Notifications') as HTMLInputElement;
     const taskPairDoneCb = screen.getByLabelText('Task Done (DONE)') as HTMLInputElement;
-    const taskPairPausedCb = screen.getByLabelText('Task Paused / Awaiting Decision (PAUSED)') as HTMLInputElement;
+    const taskPairPausedCb = screen.getByLabelText('Task Paused (PAUSED)') as HTMLInputElement;
     const taskPairAuditCb = screen.getByLabelText('Audit & Intermediate Steps (Audit & Rework)') as HTMLInputElement;
     const remoteDesktopCb = screen.getByLabelText('Remote Desktop Auto-Unlock Alert') as HTMLInputElement;
 

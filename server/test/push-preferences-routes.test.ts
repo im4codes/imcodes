@@ -975,11 +975,13 @@ describe('push preferences and registration routes', () => {
       expect(classifyTaskPairNotificationType({ toStatus: 'done', fromStatus: 'done' })).toBeNull();
     });
 
-    it('returns task_pair_paused for manual pause or awaiting decision', () => {
+    it('returns task_pair_paused only for manual pause and suppresses awaiting_brain_decision / NEEDS_DECISION', () => {
       expect(classifyTaskPairNotificationType({ verb: 'PAUSE', effect: 'scheduled' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
       expect(classifyTaskPairNotificationType({ scheduling: { manual: true, epoch: 2 } })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
-      expect(classifyTaskPairNotificationType({ toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
-      expect(classifyTaskPairNotificationType({ verb: 'NEEDS_DECISION' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
+      expect(classifyTaskPairNotificationType({ toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'BLOCKED', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'NEEDS_INPUT', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'NEEDS_DECISION' })).toBeNull();
     });
 
     it('returns task_pair_audit for intermediate audit states', () => {
@@ -1083,6 +1085,9 @@ describe('push preferences and registration routes', () => {
       // 1st copy (executor)
       await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', pausePayload);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [, fetchInit] = fetchSpy.mock.calls[0]!;
+      expect(String(fetchInit?.body ?? '')).toContain('任务暂停 (PAUSED) · Task Pause Test');
+      expect(String(fetchInit?.body ?? '')).not.toContain('等待决策');
 
       // 2nd copy (auditor)
       await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'auditor-session', pausePayload);
@@ -1091,6 +1096,23 @@ describe('push preferences and registration routes', () => {
       // 3rd copy (brain)
       await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'brain-session', pausePayload);
       expect(fetchSpy).toHaveBeenCalledTimes(1); // STILL 1, suppressed!
+
+      // Internal Brain-decision states / NEEDS_DECISION must never send user pushes
+      await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', {
+        taskId: 'tsk_brain_wait',
+        verb: 'NEEDS_INPUT',
+        fromStatus: 'working',
+        toStatus: 'awaiting_brain_decision',
+        title: 'Brain Wait',
+        round: 1,
+      });
+      await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'brain-session', {
+        taskId: 'tsk_brain_dec',
+        verb: 'NEEDS_DECISION',
+        title: 'Needs Decision',
+        round: 1,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
 
       fetchSpy.mockRestore();
     });
