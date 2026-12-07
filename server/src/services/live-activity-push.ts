@@ -10,6 +10,8 @@ import {
 } from '../../../shared/live-activity.js';
 import {
   isPushEnabledForServer,
+  isPushTypeAllowedForPayload,
+  isSubSessionPushEvent,
   isValidLiveActivityToken,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
@@ -41,6 +43,7 @@ import logger from '../util/logger.js';
 export interface LiveActivityTokenRow {
   user_status?: string | null;
   push_enabled_server_ids?: string[] | null;
+  push_notification_types?: string[] | null;
   token: string;
   token_kind: LiveActivityTokenKind | string;
   bundle_id: string;
@@ -259,8 +262,14 @@ function isUnregisteredPushError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { unregistered?: unknown }).unregistered === true);
 }
 
-function extractAttentionAlert(event?: LiveActivityPushEventInput): LiveActivityApnsAlert | undefined {
+function extractAttentionAlert(
+  event?: LiveActivityPushEventInput,
+  userNotificationTypes?: string[] | null,
+): LiveActivityApnsAlert | undefined {
   if (!event?.attachAlert || !event.title?.trim()) return undefined;
+  if (Array.isArray(userNotificationTypes) && !isPushTypeAllowedForPayload(userNotificationTypes, event)) {
+    return undefined;
+  }
   return {
     title: event.title.trim(),
     body: (event.body ?? '').trim(),
@@ -641,6 +650,7 @@ async function dispatchLiveActivityForUserSerialized(
     tokenRows = await db.query<LiveActivityTokenRow>(
       `SELECT usr.status AS user_status,
               usr.push_enabled_server_ids,
+              usr.push_notification_types,
               la.token,
               la.token_kind,
               la.bundle_id,
@@ -687,7 +697,7 @@ async function dispatchLiveActivityForUserSerialized(
     return { dispatched: 0, skipped: 'muted_server' };
   }
 
-  const attentionAlert = extractAttentionAlert(input.pushEvent);
+  const attentionAlert = extractAttentionAlert(input.pushEvent, tokenRows[0]!.push_notification_types);
   const isActive =
     contentState.runningCount > 0
     || contentState.waitingCount > 0
@@ -699,8 +709,11 @@ async function dispatchLiveActivityForUserSerialized(
 
   const updateTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_UPDATE);
   const pushToStartTokens = validRows.filter((r) => r.token_kind === LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START);
-  const startEligible = isActive || (
-    Boolean(attentionAlert) && input.pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
+  const suppressedSubSessionPush = Boolean(
+    input.pushEvent && isSubSessionPushEvent(input.pushEvent) && !attentionAlert,
+  );
+  const startEligible = !suppressedSubSessionPush && (
+    isActive || (Boolean(attentionAlert) && input.pushEvent?.type !== PUSH_NOTIFICATION_TYPE_TASK_COMPLETE)
   );
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);

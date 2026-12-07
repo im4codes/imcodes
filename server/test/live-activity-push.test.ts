@@ -6,11 +6,14 @@ import { Hono } from 'hono';
 import {
   APNS_MAX_PAYLOAD_BYTES,
   APNS_PUSH_TYPE_LIVE_ACTIVITY,
+  DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_APNS_TOPIC_SUFFIX,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+  PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_RELAY_KIND_LIVE_ACTIVITY,
   isValidLiveActivityToken,
@@ -1456,5 +1459,139 @@ describe('Live Activity remote push & registration', () => {
       setLiveActivityTransportTimeoutMsForTesting(15_000);
       setApnsHttp2TimeoutMsForTesting(10_000);
     }
+  });
+
+  it('suppresses Live Activity alert banners and push-to-start for deck_sub_* by default while preserving silent content-state updates and honoring subsession opt-in', async () => {
+    const { dispatchLiveActivityForUser } = await import('../src/services/live-activity-push.js');
+    const env = {
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+    } as any;
+
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [{ serverId: 'srv-1', taskId: 'tsk_1', title: 'Build', status: 'working', isTerminal: false, startedAt: 1_700_000_000_000 }],
+      brains: [],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: 1_700_000_010_000,
+    });
+
+    const calls = makeFakeHttp2Client([
+      { status: 200 },
+      { status: 200 },
+      { status: 200 },
+    ]);
+
+    // 1. Default prefs: update token gets silent update WITHOUT aps.alert; push_to_start only is skipped
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    const silentRes = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-la-sub',
+      pushEvent: {
+        userId: 'user-la-sub',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        title: 'Sub Done',
+        body: 'Should not show banner',
+        attachAlert: true,
+        data: { serverId: 'srv-1', session: 'deck_sub_worker1' },
+      },
+    });
+    expect(silentRes).toEqual({ dispatched: 1 });
+    expect(calls).toHaveLength(1);
+    const silentAps = calls[0]!.body.aps as Record<string, unknown>;
+    expect(silentAps.event).toBe('update');
+    expect(silentAps.alert).toBeUndefined();
+    expect(calls[0]!.headers['apns-priority']).toBe('5');
+
+    // Only push_to_start token + suppressed sub-session event -> skip push-to-start alert completely
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      token: VALID_TOKEN_160,
+      token_kind: 'push_to_start',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    const ptsSkipped = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-la-sub',
+      pushEvent: {
+        userId: 'user-la-sub',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        title: 'Sub Done',
+        body: 'Should not push-to-start',
+        attachAlert: true,
+        data: { serverId: 'srv-1', session: 'deck_sub_worker1' },
+      },
+    });
+    expect(ptsSkipped).toEqual({ dispatched: 0, skipped: 'idle_no_update_token' });
+    expect(calls).toHaveLength(1);
+
+    // 2. task_pair_done with deck_sub_* attaches alert even without subsession opt-in
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-la-sub',
+      pushEvent: {
+        userId: 'user-la-sub',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+        title: 'Pair Done',
+        body: 'Accepted',
+        attachAlert: true,
+        data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'task_pair.event' },
+      },
+    });
+    expect(calls).toHaveLength(2);
+    expect((calls[1]!.body.aps as Record<string, unknown>).alert).toMatchObject({
+      title: 'Pair Done',
+      body: 'Accepted',
+    });
+
+    // 3. Opting into subsession restores alert on regular deck_sub_* Live Activity updates
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
+    await dispatchLiveActivityForUser(mockDb as unknown as Database, env, {
+      userId: 'user-la-sub',
+      pushEvent: {
+        userId: 'user-la-sub',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        title: 'Sub Done',
+        body: 'Banner allowed',
+        attachAlert: true,
+        data: { serverId: 'srv-1', session: 'deck_sub_worker1' },
+      },
+    });
+    expect(calls).toHaveLength(3);
+    expect((calls[2]!.body.aps as Record<string, unknown>).alert).toMatchObject({
+      title: 'Sub Done',
+      body: 'Banner allowed',
+    });
+    expect(calls[2]!.headers['apns-priority']).toBe('10');
   });
 });

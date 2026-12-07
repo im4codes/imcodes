@@ -2620,6 +2620,8 @@
     "push_waiting_input_desc": "当 Agent 向您提出问题并等待您的确认或输入时发送通知",
     "push_session_error_title": "运行报错与异常",
     "push_session_error_desc": "当任务执行过程中出现未捕获的严重错误或异常时发送通知",
+    "push_subsession_title": "子会话通知",
+    "push_subsession_desc": "默认仅发送主会话通知；开启后也将接收普通子会话的完成、等待输入与报错通知",
     "push_group_task_pair": "任务流转 (Task Lifecycle)",
     "push_task_pair_done_title": "任务结束与达成 (DONE)",
     "push_task_pair_done_desc": "任务最终完成或被 Brain 验收合并时通知（默认开启）",

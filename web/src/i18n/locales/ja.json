@@ -2620,6 +2620,8 @@
     "push_waiting_input_desc": "Agentから質問があり、ユーザーの確認や入力を待っているときに通知を送信します",
     "push_session_error_title": "エラーと例外",
     "push_session_error_desc": "タスク実行中に重大なエラーや例外が発生したときに通知を送信します",
+    "push_subsession_title": "サブセッション通知",
+    "push_subsession_desc": "デフォルトではメインセッションのみ通知します。有効にすると通常のサブセッションの通知も受信します",
     "push_group_task_pair": "タスクライフサイクル",
     "push_task_pair_done_title": "タスク完了 (DONE)",
     "push_task_pair_done_desc": "タスクが最終承認・完了したときに通知します（デフォルト有効）",

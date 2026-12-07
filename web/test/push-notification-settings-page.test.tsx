@@ -10,6 +10,7 @@ import {
 } from '../src/push-notifications.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
@@ -54,6 +55,8 @@ vi.mock('react-i18next', () => ({
         'settings.push_waiting_input_desc': 'Send push when asking a question',
         'settings.push_session_error_title': 'Session Errors & Exceptions',
         'settings.push_session_error_desc': 'Send push on error',
+        'settings.push_subsession_title': 'Sub-Session Notifications',
+        'settings.push_subsession_desc': 'Also push idle, question, and error notifications for sub-sessions (main sessions only by default)',
         'settings.push_group_task_pair': 'Task Lifecycle',
         'settings.push_task_pair_done_title': 'Task Done (DONE)',
         'settings.push_task_pair_done_desc': 'Notify when task is done',
@@ -125,15 +128,17 @@ describe('SettingsPage push notification settings', () => {
     const taskCompleteCb = screen.getByLabelText('Task Complete / Session Idle') as HTMLInputElement;
     const waitingInputCb = screen.getByLabelText('Waiting for User Input / Question') as HTMLInputElement;
     const sessionErrorCb = screen.getByLabelText('Session Errors & Exceptions') as HTMLInputElement;
+    const subsessionCb = screen.getByLabelText('Sub-Session Notifications') as HTMLInputElement;
     const taskPairDoneCb = screen.getByLabelText('Task Done (DONE)') as HTMLInputElement;
     const taskPairPausedCb = screen.getByLabelText('Task Paused / Awaiting Decision (PAUSED)') as HTMLInputElement;
     const taskPairAuditCb = screen.getByLabelText('Audit & Intermediate Steps (Audit & Rework)') as HTMLInputElement;
     const remoteDesktopCb = screen.getByLabelText('Remote Desktop Auto-Unlock Alert') as HTMLInputElement;
 
-    // Default states: 6 checked, 1 (audit) unchecked
+    // Default states: 6 checked, 2 (subsession + audit) unchecked
     expect(taskCompleteCb.checked).toBe(true);
     expect(waitingInputCb.checked).toBe(true);
     expect(sessionErrorCb.checked).toBe(true);
+    expect(subsessionCb.checked).toBe(false);
     expect(taskPairDoneCb.checked).toBe(true);
     expect(taskPairPausedCb.checked).toBe(true);
     expect(taskPairAuditCb.checked).toBe(false); // default OFF per requirements
@@ -185,6 +190,20 @@ describe('SettingsPage push notification settings', () => {
       const body = JSON.parse(lastCall[1].body as string);
       expect(body.types).not.toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
       expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
+    });
+
+    // Turn ON subsession opt-in toggle
+    const subsessionCb = screen.getByLabelText('Sub-Session Notifications') as HTMLInputElement;
+    expect(subsessionCb.checked).toBe(false);
+    fireEvent.click(subsessionCb);
+    expect(subsessionCb.checked).toBe(true);
+
+    await waitFor(() => {
+      const calls = apiFetchMock.mock.calls;
+      const lastCall = calls[calls.length - 1];
+      expect(lastCall[0]).toBe('/api/push/preferences');
+      const body = JSON.parse(lastCall[1].body as string);
+      expect(body.types).toContain(PUSH_NOTIFICATION_TYPE_SUBSESSION);
     });
   });
 

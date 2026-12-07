@@ -2620,6 +2620,8 @@
     "push_waiting_input_desc": "Agent가 질문을 하여 사용자의 확인이나 입력을 기다릴 때 알림을 전송합니다",
     "push_session_error_title": "실행 오류 및 예외",
     "push_session_error_desc": "작업 실행 중 치명적인 오류나 예외가 발생했을 때 알림을 전송합니다",
+    "push_subsession_title": "하위 세션 알림",
+    "push_subsession_desc": "기본적으로 기본 세션 알림만 전송됩니다. 활성화하면 일반 하위 세션의 알림도 수신합니다",
     "push_group_task_pair": "작업 라이프사이클",
     "push_task_pair_done_title": "작업 완료 (DONE)",
     "push_task_pair_done_desc": "작업이 최종 승인 및 완료되었을 때 알림을 보냅니다 (기본 켜짐)",

@@ -43,6 +43,7 @@ import {
   isLiveActivityTokenKind,
   isPushPlatform,
   isPushNotificationType,
+  isPushTypeAllowedForPayload,
   isValidLiveActivityToken,
   LIVE_ACTIVITY_FENCE_TTL_MS,
   normalizeAndValidateLiveActivityBundleId,
@@ -1175,16 +1176,15 @@ export async function dispatchPush(
     : (Array.isArray(rows[0].push_notification_types) ? rows[0].push_notification_types : DEFAULT_PUSH_NOTIFICATION_TYPES);
 
   const matchingTokens = tokens.filter((t) => {
-    if (!payload.type) return true;
     const allowed = Array.isArray(t.notification_types)
       ? t.notification_types
       : (DEFAULT_PUSH_NOTIFICATION_TYPES as readonly string[]);
-    return allowed.includes(payload.type);
+    return isPushTypeAllowedForPayload(allowed, payload);
   });
 
   const desktopAllowed = userNotificationTypes !== null
-    ? (!payload.type || userNotificationTypes.includes(payload.type))
-    : (matchingTokens.length > 0 || !payload.type);
+    ? isPushTypeAllowedForPayload(userNotificationTypes, payload)
+    : matchingTokens.length > 0;
   const streamAllowed = desktopAllowed;
 
   const hasLiveActivityTokens = Boolean(rows[0].has_live_activity_tokens);

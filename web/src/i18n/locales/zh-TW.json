@@ -2620,6 +2620,8 @@
     "push_waiting_input_desc": "當 Agent 向您提出問題並等待您的確認或輸入時發送通知",
     "push_session_error_title": "執行報錯與異常",
     "push_session_error_desc": "當任務執行過程中出現未擷取的嚴重錯誤或異常時發送通知",
+    "push_subsession_title": "子工作階段通知",
+    "push_subsession_desc": "預設僅發送主工作階段通知；開啟後也將接收一般子工作階段的完成、等待輸入與報錯通知",
     "push_group_task_pair": "任務流轉 (Task Lifecycle)",
     "push_task_pair_done_title": "任務結束與達成 (DONE)",
     "push_task_pair_done_desc": "任務最終完成或被 Brain 驗收合併時通知（預設開啟）",

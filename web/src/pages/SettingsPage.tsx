@@ -39,6 +39,7 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   resolveEffectivePushEnabledServerIds,
   type PushNotificationType,
 } from '@shared/push-notifications.js';
@@ -2018,6 +2019,20 @@ export function SettingsPage({
                     <div style={checkboxTextWrapStyle}>
                       <div style={checkboxTitleStyle}>{t('settings.push_session_error_title')}</div>
                       <div style={checkboxDescStyle}>{t('settings.push_session_error_desc')}</div>
+                    </div>
+                  </label>
+
+                  <label class="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      aria-label={t('settings.push_subsession_title')}
+                      checked={pushPreferences.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION)}
+                      onChange={() => togglePushType(PUSH_NOTIFICATION_TYPE_SUBSESSION)}
+                      style={checkboxStyle}
+                    />
+                    <div style={checkboxTextWrapStyle}>
+                      <div style={checkboxTitleStyle}>{t('settings.push_subsession_title')}</div>
+                      <div style={checkboxDescStyle}>{t('settings.push_subsession_desc')}</div>
                     </div>
                   </label>
                 </div>

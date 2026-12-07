@@ -19293,6 +19293,12 @@ export class WsBridge {
 
     const sessionName = String(msg.session ?? msg.sessionId ?? '');
     const eventType = String(msg.type ?? '');
+    if (this.isSuppressedIdlePushSession(sessionName)) return;
+    if (sessionName.startsWith(SUBSESSION_NAME_PREFIX)) {
+      const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
+      const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
+      if (subRow && isExecutionCloneRow(subRow)) return;
+    }
     const daemonLabel = msg.label ? String(msg.label) : undefined;
     const daemonParentLabel = msg.parentLabel ? String(msg.parentLabel) : undefined;
     const daemonProject = msg.project ? String(msg.project) : undefined;
@@ -19310,12 +19316,6 @@ export class WsBridge {
     const extraPushData: Record<string, string> = {};
     switch (eventType) {
       case 'session.idle': {
-        if (this.isSuppressedIdlePushSession(sessionName)) return;
-        if (sessionName.startsWith(SUBSESSION_NAME_PREFIX)) {
-          const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
-          const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
-          if (subRow && isExecutionCloneRow(subRow)) return;
-        }
         title = titleParts.join(' · ');
         ({ text: body, eventId: assistantEventId } = this.resolveLatestAssistantForPush(sessionName, daemonLastText));
         body = body || 'Task complete — ready for input';

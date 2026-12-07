@@ -2620,6 +2620,8 @@
     "push_waiting_input_desc": "Send notification when an Agent asks a question and is waiting for your response or confirmation",
     "push_session_error_title": "Session Errors & Exceptions",
     "push_session_error_desc": "Send notification when an uncaught critical error or exception occurs during execution",
+    "push_subsession_title": "Sub-Session Notifications",
+    "push_subsession_desc": "Disabled by default (only main sessions send notifications); enable to also receive notifications from regular sub-sessions",
     "push_group_task_pair": "Task Lifecycle",
     "push_task_pair_done_title": "Task Done (DONE)",
     "push_task_pair_done_desc": "Notify when a task pair is accepted and completed (default ON)",

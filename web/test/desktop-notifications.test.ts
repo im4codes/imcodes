@@ -3,10 +3,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_PUSH_NOTIFICATION_TYPES,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
 } from '@shared/push-notifications.js';
 import {
   canReceiveDesktopNotifications,
@@ -217,5 +221,72 @@ describe('desktop-notifications', () => {
     expect(navEvents).toEqual([{ serverId: 'srv-2', session: 'deck_other_brain' }]);
     expect(refreshEvents.length).toBeGreaterThanOrEqual(1);
     expect(notif!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses deck_sub_* notifications by default, exempts task_pair_done, and allows sub-sessions when opted in', () => {
+    setLocalPushEnabledServers(['srv-1']);
+    setLocalPushNotificationPreferences(DEFAULT_PUSH_NOTIFICATION_TYPES);
+    setLocalDesktopNotificationsEnabled(true);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+
+    for (const notificationType of [
+      PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+      undefined,
+    ]) {
+      expect(
+        shouldShowDesktopNotification({
+          eventId: `evt-sub-off-${String(notificationType ?? 'untyped')}`,
+          title: 'Sub',
+          body: 'Suppressed by default',
+          notificationType,
+          serverId: 'srv-1',
+          session: 'deck_sub_worker1',
+          ts: 1,
+        }),
+      ).toBe(false);
+    }
+
+    // Main sessions stay enabled by default
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-main-on',
+        title: 'Main',
+        body: 'Allowed',
+        notificationType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        ts: 2,
+      }),
+    ).toBe(true);
+
+    // Task pair lifecycle notifications remain allowed even if session happens to be deck_sub_*
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-pair-on',
+        title: 'Pair Done',
+        body: 'Allowed',
+        notificationType: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+        serverId: 'srv-1',
+        session: 'deck_sub_worker1',
+        eventType: 'task_pair.event',
+        ts: 3,
+      }),
+    ).toBe(true);
+
+    // Opting into subsession enables regular deck_sub_* notifications
+    setLocalPushNotificationPreferences([...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION]);
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-sub-on',
+        title: 'Sub Enabled',
+        body: 'Allowed',
+        notificationType: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        serverId: 'srv-1',
+        session: 'deck_sub_worker1',
+        ts: 4,
+      }),
+    ).toBe(true);
   });
 });

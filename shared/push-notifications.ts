@@ -160,6 +160,7 @@ export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE = 'task_pair_done';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED = 'task_pair_paused';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT = 'task_pair_audit';
 export const PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP = 'remote_desktop';
+export const PUSH_NOTIFICATION_TYPE_SUBSESSION = 'subsession';
 
 export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_COMPLETE
@@ -168,7 +169,8 @@ export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
-  | typeof PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+  | typeof PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+  | typeof PUSH_NOTIFICATION_TYPE_SUBSESSION;
 
 export const PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -178,10 +180,63 @@ export const PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
 ] as const;
 
 export function isPushNotificationType(value: unknown): value is PushNotificationType {
   return typeof value === 'string' && (PUSH_NOTIFICATION_TYPES as readonly string[]).includes(value as PushNotificationType);
+}
+
+/** True when a session identifier represents a sub-session (`deck_sub_*`). */
+export function isSubSessionName(sessionName?: string | null): boolean {
+  return typeof sessionName === 'string' && sessionName.trim().startsWith('deck_sub_');
+}
+
+/**
+ * True when a push payload represents a session-level notification originating
+ * from a sub-session (`deck_sub_*`), excluding lifecycle/security alerts.
+ */
+export function isSubSessionPushEvent(payload: {
+  type?: PushNotificationType | string | null;
+  data?: Record<string, string> | null;
+  session?: string | null;
+  eventType?: string | null;
+}): boolean {
+  const sessionName = typeof payload.session === 'string' && payload.session.trim()
+    ? payload.session
+    : payload.data?.session;
+  if (!isSubSessionName(sessionName)) return false;
+
+  const rawEventType = payload.eventType ?? payload.data?.type;
+  if (rawEventType === 'task_pair.event') return false;
+
+  if (
+    payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE
+    || payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
+    || payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
+    || payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+/** Evaluate whether `allowedTypes` permits dispatching `payload` (type + sub-session opt-in). */
+export function isPushTypeAllowedForPayload(
+  allowedTypes: readonly string[],
+  payload: {
+    type?: PushNotificationType | string | null;
+    data?: Record<string, string> | null;
+    session?: string | null;
+    eventType?: string | null;
+  },
+): boolean {
+  if (payload.type && !allowedTypes.includes(payload.type)) return false;
+  if (isSubSessionPushEvent(payload) && !allowedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION)) {
+    return false;
+  }
+  return true;
 }
 
 /** APNs interactive notification category IDs and action identifiers for ask.question. */
@@ -203,11 +258,11 @@ export function shouldBypassServerPushMute(type?: PushNotificationType | null): 
 
 /**
  * Default enabled notification types:
- * - Basic: task_complete, waiting_input, session_error
+ * - Basic: task_complete, waiting_input, session_error (main sessions only by default)
  * - Task Lifecycle: task_pair_done (DONE), task_pair_paused (PAUSED)
  * - Security: remote_desktop (Highest Security Alert)
  *
- * NOTE: task_pair_audit (intermediate audit/rework steps) is DISABLED by default.
+ * NOTE: task_pair_audit and subsession notifications are DISABLED by default.
  */
 export const DEFAULT_PUSH_NOTIFICATION_TYPES: readonly PushNotificationType[] = [
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,

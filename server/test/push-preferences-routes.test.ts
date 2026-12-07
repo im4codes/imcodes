@@ -4,11 +4,14 @@ import { Hono } from 'hono';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   DEFAULT_PUSH_ENABLED_SERVER_IDS,
+  PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_JPUSH,
   classifyTaskPairNotificationType,
@@ -1299,6 +1302,165 @@ describe('push preferences and registration routes', () => {
         expect(fetchSpy).not.toHaveBeenCalled();
       } finally {
         notifySpy.mockRestore();
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('suppresses deck_sub_* session notifications by default across mobile, SSE stream, and desktop (including web-only null prefs), exempts task_pair_*, and allows sub-sessions when opted in', async () => {
+      const { globalTaskHub } = await import('../src/services/global-task-hub.js');
+      const { pushStreamHub } = await import('../src/services/push-stream-hub.js');
+      const notifySpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue();
+      const notifyStreamSpy = vi.spyOn(globalTaskHub, 'notifyPushStream');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      const sseFrames: string[] = [];
+      const unsub = pushStreamHub.subscribe('user-sub-test', {
+        send: (frame) => { sseFrames.push(frame); return true; },
+        close: () => {},
+      });
+      const mockEnv = { DB: mockDb, PUSH_RELAY_URL: 'http://relay.local' } as any;
+
+      try {
+        // 1. Default prefs (no 'subsession') suppress task_complete, waiting_input, session_error, and untyped session pushes for deck_sub_*
+        for (const eventType of [
+          PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+          PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+          undefined,
+        ]) {
+          mockDb.query.mockResolvedValueOnce([{
+            user_status: 'active',
+            token: 'jpush-sub-off',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          }]);
+          await dispatchPush({
+            userId: 'user-sub-test',
+            serverId: 'srv-1',
+            title: 'Sub',
+            body: 'Suppressed',
+            type: eventType,
+            data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: eventType === undefined ? 'session.idle' : eventType },
+          }, mockEnv);
+        }
+
+        // Web-only user with push_notification_types: null falls back to defaults (also suppressed)
+        mockDb.query.mockResolvedValueOnce([{
+          user_status: 'active',
+          token: null,
+          platform: null,
+          notification_types: null,
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: null,
+        }]);
+        await dispatchPush({
+          userId: 'user-sub-test',
+          serverId: 'srv-1',
+          title: 'Web-only sub',
+          body: 'Suppressed for null prefs',
+          type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
+        }, mockEnv);
+
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(notifyStreamSpy).not.toHaveBeenCalled();
+        expect(sseFrames).toHaveLength(0);
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        // 2. Main session deck_proj_brain and task_pair_* / remote_desktop still fire under default prefs even with deck_sub_* session
+        mockDb.query.mockResolvedValueOnce([{
+          user_status: 'active',
+          token: 'jpush-main-on',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }]);
+        mockDb.query.mockResolvedValueOnce([{ badge_count: 1 }]);
+        await dispatchPush({
+          userId: 'user-sub-test',
+          serverId: 'srv-1',
+          title: 'Main',
+          body: 'Main done',
+          type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'session.idle' },
+        }, mockEnv);
+
+        mockDb.query.mockResolvedValueOnce([{
+          user_status: 'active',
+          token: 'jpush-pair-on',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }]);
+        mockDb.query.mockResolvedValueOnce([{ badge_count: 2 }]);
+        await dispatchPush({
+          userId: 'user-sub-test',
+          serverId: 'srv-1',
+          title: 'Pair Done',
+          body: 'Accepted',
+          type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+          data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'task_pair.event' },
+        }, mockEnv);
+
+        mockDb.query.mockResolvedValueOnce([{
+          user_status: 'active',
+          token: 'jpush-rd-on',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        }]);
+        mockDb.query.mockResolvedValueOnce([{ badge_count: 3 }]);
+        await dispatchPush({
+          userId: 'user-sub-test',
+          serverId: 'srv-1',
+          title: 'Remote Unlock',
+          body: 'Unlocked',
+          type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+          data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'remote_desktop.unlocked' },
+        }, mockEnv);
+
+        expect(notifySpy).toHaveBeenCalledTimes(3);
+        expect(notifyStreamSpy).toHaveBeenCalledTimes(3);
+        expect(sseFrames).toHaveLength(3);
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+        // 3. Opting into PUSH_NOTIFICATION_TYPE_SUBSESSION allows regular deck_sub_* session notifications
+        notifySpy.mockClear();
+        notifyStreamSpy.mockClear();
+        sseFrames.length = 0;
+        fetchSpy.mockClear();
+
+        const enabledTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
+        mockDb.query.mockResolvedValueOnce([{
+          user_status: 'active',
+          token: 'jpush-sub-on',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: enabledTypes,
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: enabledTypes,
+        }]);
+        mockDb.query.mockResolvedValueOnce([{ badge_count: 4 }]);
+        await dispatchPush({
+          userId: 'user-sub-test',
+          serverId: 'srv-1',
+          title: 'Sub Ready',
+          body: 'Sub done',
+          type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+          data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
+        }, mockEnv);
+
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifyStreamSpy).toHaveBeenCalledTimes(1);
+        expect(sseFrames).toHaveLength(1);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        unsub();
+        notifySpy.mockRestore();
+        notifyStreamSpy.mockRestore();
         fetchSpy.mockRestore();
       }
     });

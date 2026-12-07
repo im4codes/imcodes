@@ -2620,6 +2620,8 @@
     "push_waiting_input_desc": "Enviar notificación cuando un Agent hace una pregunta y está esperando tu respuesta o confirmación",
     "push_session_error_title": "Errores y excepciones de sesión",
     "push_session_error_desc": "Enviar notificación cuando ocurra un error crítico o excepción durante la ejecución",
+    "push_subsession_title": "Notificaciones de subsesiones",
+    "push_subsession_desc": "Desactivado por defecto (solo notifican las sesiones principales); actívalo para recibir notificaciones de subsesiones",
     "push_group_task_pair": "Ciclo de vida de tareas",
     "push_task_pair_done_title": "Tarea finalizada (DONE)",
     "push_task_pair_done_desc": "Notificar cuando una tarea sea aceptada y completada (activado por defecto)",
