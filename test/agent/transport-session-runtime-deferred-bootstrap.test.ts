@@ -83,9 +83,14 @@ describe('TransportSessionRuntime deferred launch bootstrap', () => {
   });
 
   it('initialize does not spend the context budget a second time when the launch already gave up on the bootstrap', async () => {
+    vi.stubEnv('IMCODES_TRANSPORT_CONTEXT_BUDGET_MS', '1500');
     const provider = makeProvider();
     const runtime = new TransportSessionRuntime(provider, 'deck_deferred_init');
     const resolver = vi.fn(() => new Promise<TransportContextBootstrap>(() => { /* backed-up store: never answers */ }));
+    const refreshSpy = vi.spyOn(
+      runtime as unknown as { refreshContextBootstrap: (options?: unknown) => Promise<unknown> },
+      'refreshContextBootstrap',
+    );
     runtime.setContextBootstrapResolver(resolver);
     runtime.deferContextBootstrap(new Promise<TransportContextBootstrap>(() => { /* still running */ }));
 
@@ -93,8 +98,9 @@ describe('TransportSessionRuntime deferred launch bootstrap', () => {
     await runtime.initialize({ sessionKey: 'deck_deferred_init' });
     const elapsed = Date.now() - startedAt;
 
+    expect(refreshSpy).not.toHaveBeenCalled();
     expect(resolver).not.toHaveBeenCalled();
-    expect(elapsed).toBeLessThan(120);
+    expect(elapsed).toBeLessThan(1_000);
     await runtime.kill();
   });
 
