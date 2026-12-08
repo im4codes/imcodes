@@ -23627,4 +23627,50 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       vi.unstubAllGlobals();
     }
   }, 20000);
+
+  it('sets data-non-developer-mode="true" on .layout only when nonDeveloperMode is enabled and keeps Cloud Docs buttons mounted and clickable', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    nonDevMockState.value = 'developer';
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      const desktopCloudBtn = await screen.findByTestId('desktop-cloud-docs-btn');
+      const mobileCloudBtn = await screen.findByTestId('mobile-cloud-docs-btn');
+      const layout = () => view.container.querySelector('.layout') as HTMLElement;
+
+      expect(layout()).toBeTruthy();
+      expect(layout().getAttribute('data-non-developer-mode')).toBeNull();
+
+      await act(async () => {
+        nonDevMockState.set('non_developer');
+      });
+      await waitFor(() => {
+        expect(layout().getAttribute('data-non-developer-mode')).toBe('true');
+      });
+
+      expect(screen.getByTestId('desktop-cloud-docs-btn')).toBe(desktopCloudBtn);
+      expect(screen.getByTestId('mobile-cloud-docs-btn')).toBe(mobileCloudBtn);
+      expect(mobileCloudBtn.getAttribute('aria-pressed')).toBe('false');
+
+      fireEvent.click(mobileCloudBtn);
+      await waitFor(() => {
+        expect(mobileCloudBtn.getAttribute('aria-pressed')).toBe('true');
+        expect(desktopCloudBtn.getAttribute('aria-pressed')).toBe('true');
+      });
+
+      await act(async () => {
+        nonDevMockState.set('developer');
+      });
+      await waitFor(() => {
+        expect(layout().getAttribute('data-non-developer-mode')).toBeNull();
+      });
+    } finally {
+      nonDevMockState.value = 'developer';
+      view.unmount();
+    }
+  }, 15000);
 });

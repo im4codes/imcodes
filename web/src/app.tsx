@@ -16393,6 +16393,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     <div
       ref={layoutRef}
       class={`layout${isMobile ? ' layout-mobile' : ''}${isMobile && isExpandedMobile ? ' layout-mobile-expanded' : ''}${mobileRemoteSurfaceActive ? ' layout-mobile-remote-surface-active' : ''}`}
+      data-non-developer-mode={nonDeveloperMode ? 'true' : undefined}
       key={selectedServerId ?? ''}
     >
       {/* Desktop flow: the vertical rail is a real root flex child, docked on either side of MainContent. */}

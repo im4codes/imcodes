@@ -40,6 +40,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     const sessionControlsPath = resolve(here, '../src/components/SessionControls.tsx');
     const subSessionBarPath = resolve(here, '../src/components/SubSessionBar.tsx');
     const subSessionWindowPath = resolve(here, '../src/components/SubSessionWindow.tsx');
+    const useNonDeveloperModePath = resolve(here, '../src/hooks/useNonDeveloperMode.ts');
     const prefsPath = resolve(here, '../src/constants/prefs.ts');
 
     const compiled = await build({
@@ -51,6 +52,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           import { SessionControls } from ${JSON.stringify(sessionControlsPath)};
           import { SubSessionBar } from ${JSON.stringify(subSessionBarPath)};
           import { SubSessionWindow } from ${JSON.stringify(subSessionWindowPath)};
+          import { useNonDeveloperMode } from ${JSON.stringify(useNonDeveloperModePath)};
           import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(prefsPath)};
 
           const prefMap = new Map();
@@ -163,8 +165,13 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
           function MainHarness({ isMobile }) {
             const [session, setSession] = useState(mainSession);
+            const { enabled: nonDeveloperMode } = useNonDeveloperMode();
             return (
-              <div class={isMobile ? 'layout layout-mobile' : 'layout'} style={{ width: '100%', height: '100vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <div
+                class={isMobile ? 'layout layout-mobile' : 'layout'}
+                data-non-developer-mode={nonDeveloperMode ? 'true' : undefined}
+                style={{ width: '100%', height: '100vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+              >
                 <main class="main" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                   <div style={{ flex: 1, minHeight: 0 }} />
                   <SessionControls
@@ -526,6 +533,132 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       await desktopToggle.press('Space');
       await expect.poll(() => desktopToggle.getAttribute('aria-pressed')).toBe('true');
       expect(await desktopIcon.innerHTML()).toBe(ordinaryIcon);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('keeps mobile header with Cloud Docs, segmented tabs, and floating composer unclipped at 375px when data-non-developer-mode="true"', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const shellHtml = `<!doctype html>
+      <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>${css}</style>
+        </head>
+        <body style="margin:0;background:#080b10;color:#f1f4f7;">
+          <div class="layout layout-mobile" data-non-developer-mode="true" style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
+            <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
+              <div class="mobile-server-bar has-shared-return">
+                <button class="mobile-sidebar-toggle" type="button">≡</button>
+                <div class="mobile-server-switcher-wrap">
+                  <button type="button" class="mobile-server-btn">
+                    <span class="mobile-server-btn-icon">☁</span>
+                    <span class="mobile-server-btn-name">Production Primary Server</span>
+                    <span class="mobile-server-latency">48ms</span>
+                    <span class="mobile-server-btn-chevron">▾</span>
+                  </button>
+                </div>
+                <button type="button" class="mobile-shared-return-btn">←</button>
+                <div class="mobile-server-actions">
+                  <div class="mobile-remote-desktop-group" data-testid="mobile-remote-desktop-group">
+                    <button type="button" class="view-toggle daemon-remote-desktop-btn">🖥</button>
+                    <button type="button" class="controlled-nodes-quick-trigger">▾</button>
+                  </div>
+                  <button type="button" class="view-toggle">📁<span class="file-badge">4</span></button>
+                  <button type="button" class="view-toggle">🌐</button>
+                  <button type="button" class="view-toggle global-task-mode-entry-btn mobile-task-mode-btn" data-testid="mobile-task-mode-btn">✓<span class="global-task-mode-badge">2</span></button>
+                  <button type="button" class="view-toggle mobile-cloud-docs-marquee-btn" data-testid="mobile-cloud-docs-btn" aria-pressed="false">📄</button>
+                  <button type="button" class="view-toggle">⌨</button>
+                </div>
+              </div>
+              <div class="tab-bar" role="tablist">
+                <div class="tab-wrap"><button class="tab brain active" role="tab">cd</button></div>
+                <div class="tab-wrap"><button class="tab" role="tab">aip</button></div>
+                <div class="tab-wrap"><button class="tab" role="tab">dj</button></div>
+                <button class="tab-add-btn" type="button">＋</button>
+              </div>
+              <div class="chat-view" style="flex:1;min-height:0;"></div>
+              <div class="session-usage-footer">
+                <div class="session-usage-stats">
+                  <span style="margin-left:auto;display:flex;gap:6px;align-items:center;">
+                    <button type="button" data-testid="nondev-mode-toggle" class="shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode is-on" aria-pressed="true">N</button>
+                  </span>
+                </div>
+              </div>
+              <div class="controls-wrapper">
+                <div class="controls">
+                  <div class="composer-mobile-side-actions">
+                    <button type="button" class="btn btn-voice btn-attachment-mobile-stacked">＋</button>
+                  </div>
+                  <div class="controls-composer controls-composer-with-trailing controls-composer-voice-ready">
+                    <div class="controls-input controls-input-with-trailing controls-input-with-trailing-2" contenteditable="false" data-placeholder="Hold to talk"></div>
+                    <div class="controls-composer-trailing-actions">
+                      <button type="button" class="btn btn-voice btn-voice-embedded-compact">🎤</button>
+                      <button type="button" class="btn btn-primary btn-send-embedded-compact">↑</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="subcard-bar subcard-bar-mobile">
+                <div class="subsession-bar">
+                  <button type="button" class="subsession-card mobile open"><span class="subsession-card-icon">cc</span><span class="subsession-card-label">Ag3</span></button>
+                  <button type="button" class="subsession-card mobile"><span class="subsession-card-icon">cx</span><span class="subsession-card-label">Cx1</span></button>
+                </div>
+              </div>
+            </main>
+          </div>
+        </body>
+      </html>`;
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const page = await browser.newPage({ ...devices['iPhone 13 mini'], viewport: { width: 375, height: 812 } });
+      await page.setContent(shellHtml);
+
+      const metrics = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const header = document.querySelector('.mobile-server-bar') as HTMLElement;
+        const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
+        const cloudBtn = document.querySelector('[data-testid="mobile-cloud-docs-btn"]') as HTMLElement;
+        const nonDevBtn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
+        const composer = document.querySelector('.controls-composer') as HTMLElement;
+        const tabBar = document.querySelector('.tab-bar') as HTMLElement;
+        const subBar = document.querySelector('.subsession-bar') as HTMLElement;
+
+        return {
+          vw,
+          docOverflow: document.documentElement.scrollWidth > vw,
+          headerRight: Math.round(header.getBoundingClientRect().right),
+          actionsRight: Math.round(actions.getBoundingClientRect().right),
+          cloudRect: cloudBtn.getBoundingClientRect(),
+          nonDevRect: nonDevBtn.getBoundingClientRect(),
+          composerRadius: getComputedStyle(composer).borderRadius,
+          tabBarRadius: getComputedStyle(tabBar).borderRadius,
+          subBarRadius: getComputedStyle(subBar).borderRadius,
+          mainBg: getComputedStyle(document.querySelector('.main') as HTMLElement).backgroundColor,
+        };
+      });
+
+      expect(metrics.docOverflow).toBe(false);
+      expect(metrics.headerRight).toBeLessThanOrEqual(metrics.vw + 1);
+      expect(metrics.actionsRight).toBeLessThanOrEqual(metrics.vw + 1);
+      expect(metrics.cloudRect.width).toBeGreaterThan(16);
+      expect(metrics.cloudRect.height).toBeGreaterThan(16);
+      expect(metrics.cloudRect.right).toBeLessThanOrEqual(metrics.vw + 1);
+      expect(metrics.nonDevRect.width).toBeGreaterThan(16);
+      expect(metrics.nonDevRect.right).toBeLessThanOrEqual(metrics.vw + 1);
+      expect(metrics.composerRadius).toBe('26px');
+      expect(metrics.tabBarRadius).toBe('14px');
+      expect(metrics.subBarRadius).toBe('14px');
+      expect(metrics.mainBg).toBe('rgb(8, 11, 16)');
     } finally {
       await browser.close();
     }
