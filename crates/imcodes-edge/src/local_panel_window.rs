@@ -1953,14 +1953,49 @@ pub fn spawn_aidesk_local_ui_background_tasks(
 // Desktop Profile Dir & HTTP Panel Probe
 // ---------------------------------------------------------------------------
 
+fn is_windows_drive_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_windows_target_absolute(path: &str) -> bool {
+    if is_windows_drive_absolute(path) {
+        return true;
+    }
+    let rest = if let Some(s) = path.strip_prefix(r"\\") {
+        s
+    } else if let Some(s) = path.strip_prefix("//") {
+        s
+    } else {
+        return false;
+    };
+    let mut parts = rest.split(['\\', '/']).filter(|part| !part.is_empty());
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first == "?" {
+        let Some(second) = parts.next() else {
+            return false;
+        };
+        if second.eq_ignore_ascii_case("UNC") {
+            return matches!((parts.next(), parts.next()), (Some(_), Some(_)));
+        }
+        return is_windows_drive_absolute(second);
+    }
+    if first == "." {
+        return false;
+    }
+    parts.next().is_some()
+}
+
 fn is_absolute_for_target_os(path: &str, is_windows: bool) -> bool {
-    if is_windows {
-        let bytes = path.as_bytes();
-        let has_drive = bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/');
-        has_drive || path.starts_with(r"\\") || path.starts_with("//")
+    if is_windows == cfg!(windows) {
+        Path::new(path).is_absolute()
+    } else if is_windows {
+        is_windows_target_absolute(path)
     } else {
         path.starts_with('/')
     }
@@ -1978,23 +2013,27 @@ pub fn resolve_browser_profile_dir_and_source(
         }
     }
     let root = home_or_local_app_data?;
-    if is_windows {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    if is_windows == cfg!(windows) || is_windows {
         Some((
-            root.join("IM.codes")
+            root.join(if is_windows { "IM.codes" } else { ".imcodes" })
                 .join("local-panel")
                 .join("browser-profile"),
             false,
         ))
     } else {
-        // Explicit `/` join keeps POSIX target paths host-independent even when tested on Windows.
-        let root_str = root.to_string_lossy();
-        Some((
-            PathBuf::from(format!(
-                "{}/.imcodes/local-panel/browser-profile",
-                root_str.trim_end_matches('/')
-            )),
-            false,
-        ))
+        // Only used when resolving a POSIX profile path on a non-POSIX host (e.g. unit tests on Windows);
+        // keep relative roots relative so downstream safety checks still reject them.
+        let base = root.to_string_lossy();
+        let trimmed_base = base.trim_end_matches('/');
+        let joined = if trimmed_base.is_empty() && base.starts_with('/') {
+            "/.imcodes/local-panel/browser-profile".to_string()
+        } else {
+            format!("{trimmed_base}/.imcodes/local-panel/browser-profile")
+        };
+        Some((PathBuf::from(joined), false))
     }
 }
 
@@ -5356,6 +5395,45 @@ mod tests {
                 .join("local-panel")
                 .join("browser-profile"))
         );
+
+        // Empty root must fail closed (never turn into `/.imcodes/...`), and drive-relative or
+        // incomplete UNC overrides must not be accepted as absolute on Windows targets.
+        assert_eq!(resolve_browser_profile_dir(None, Some(Path::new("")), false), None);
+        assert_eq!(resolve_browser_profile_dir(None, Some(Path::new("")), true), None);
+        assert_eq!(
+            resolve_browser_profile_dir(
+                Some(r"\\server"),
+                Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+                true,
+            ),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                .join("IM.codes")
+                .join("local-panel")
+                .join("browser-profile"))
+        );
+        assert_eq!(
+            resolve_browser_profile_dir(
+                Some(r"C:relative"),
+                Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+                true,
+            ),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                .join("IM.codes")
+                .join("local-panel")
+                .join("browser-profile"))
+        );
+        assert_eq!(
+            resolve_browser_profile_dir(
+                Some(r"\\server\share\panel-profile"),
+                Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+                true,
+            ),
+            Some(PathBuf::from(r"\\server\share\panel-profile"))
+        );
+        let rel_home =
+            resolve_browser_profile_dir(None, Some(Path::new("relative-home")), false).unwrap();
+        assert!(!rel_home.is_absolute());
+        assert!(prepare_browser_profile_dir_with(&rel_home, false, None, false).is_err());
     }
 
     #[tokio::test]
@@ -5805,9 +5883,16 @@ mod tests {
             assert_eq!(leaf_mode, 0o700);
         }
 
-        // Reject unsafe relative override
+        // Reject unsafe relative and parent-traversal overrides
         assert!(prepare_browser_profile_dir_with(
             Path::new("relative/profile"),
+            true,
+            None,
+            false
+        )
+        .is_err());
+        assert!(prepare_browser_profile_dir_with(
+            &existing_parent.join("nested").join("..").join("escaped"),
             true,
             None,
             false
@@ -5926,6 +6011,25 @@ mod tests {
             true,
             &everyone_write
         ));
+        let auth_users_write = vec![
+            WindowsSidAce {
+                sid: "S-1-5-18".into(),
+                is_deny: false,
+                access_mask: 0x001F_01FF,
+                inherit_only: false,
+            },
+            WindowsSidAce {
+                sid: "S-1-5-11".into(), // Authenticated Users
+                is_deny: false,
+                access_mask: 0x0012_00A9 | 0x0002, // RX + FILE_WRITE_DATA
+                inherit_only: false,
+            },
+        ];
+        assert!(!are_windows_sid_aces_protected(
+            Some("S-1-5-18"),
+            true,
+            &auth_users_write
+        ));
         // Unprivileged owner or missing/NULL DACL MUST fail closed
         assert!(!are_windows_sid_aces_protected(
             Some("S-1-5-21-100-200-300-1001"),
@@ -5989,21 +6093,6 @@ mod tests {
             .unwrap_err(),
             "aidesk_sidecar_dir_unprotected"
         );
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                verify_aidesk_local_ui_dir_with(
-                    &vdir,
-                    "win32",
-                    "x64",
-                    Some(&signer),
-                    &auth,
-                    1_002_000,
-                )
-                .unwrap_err(),
-                "aidesk_sidecar_dir_unprotected"
-            );
-        }
         let _ = fs::remove_dir_all(&vdir);
 
         // 3. lockdown_windows_sidecar_dir_with prefers S-1-5-18 and falls back to S-1-5-32-544
