@@ -1,0 +1,330 @@
+import {
+  TASK_PAIR_NOTICE_VERB,
+  TASK_PAIR_STATUSES,
+  type TaskPairEventPayload,
+  type TaskPairStatus,
+} from '@shared/task-pair.js';
+import { normalizeTaskPairEventVerb } from './task-pair-event-action.js';
+
+export interface TaskPairMergedEventEntry {
+  eventId: string;
+  payload: Record<string, unknown>;
+  ts?: number;
+}
+
+export interface TaskPairProgressionStep {
+  key: string;
+  label: string;
+  badgeClass: string;
+  status?: TaskPairStatus;
+  isRework: boolean;
+  isPassed: boolean;
+  p0Count?: number;
+  p0Delta?: number;
+}
+
+export type TaskPairProgressionTrailEntry =
+  | { key: string; kind: 'step'; step: TaskPairProgressionStep }
+  | { key: string; kind: 'ellipsis' };
+
+export interface TaskPairProgressionModel {
+  rawCount: number;
+  hasRework: boolean;
+  trail: TaskPairProgressionTrailEntry[];
+  latest: TaskPairProgressionStep;
+}
+
+type TranslateFn = (key: string, opts?: Record<string, unknown>) => string;
+
+const SKIPPABLE_REWORK_INTERMEDIATE_STATUSES = new Set<TaskPairStatus>([
+  'queued',
+  'working',
+  'in_audit',
+  'awaiting_audit',
+]);
+
+const MAX_DISPLAYED_REWORK_ROUNDS = 3;
+const NOTICE_LEAD_P0_RE = /(?:^|[\s,])p0\s*=\s*(\d+)\b/iu;
+
+function isTaskPairStatus(value: unknown): value is TaskPairStatus {
+  return typeof value === 'string' && (TASK_PAIR_STATUSES as readonly string[]).includes(value);
+}
+
+function finiteNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.trunc(value);
+}
+
+function resolveStatusDisplay(t: TranslateFn, itemPayload: Record<string, unknown>) {
+  const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
+  const itemVerb = normalizeTaskPairEventVerb(itemEvent.verb);
+  const status = isTaskPairStatus(itemEvent.toStatus) ? itemEvent.toStatus : undefined;
+  const label = status
+    ? t(`taskPair.status.${status}`)
+    : itemVerb === TASK_PAIR_NOTICE_VERB
+      ? t('taskPair.card_notice_status')
+      : t('taskPair.card_unknown_status');
+  const badgeClass = status ?? 'unknown';
+  return { status, label, badgeClass, itemVerb, itemEvent };
+}
+
+function extractExplicitVerdictP0(
+  itemPayload: Record<string, unknown>,
+  itemEvent: Partial<TaskPairEventPayload>,
+  isRework: boolean,
+  isPassed: boolean,
+): number | undefined {
+  if (!isRework && !isPassed) return undefined;
+
+  const counts = itemEvent.severityCounts as Record<string, unknown> | undefined;
+  if (counts && typeof counts === 'object') {
+    const fromUpper = finiteNonNegativeInt(counts.P0);
+    if (fromUpper !== undefined) return fromUpper;
+    const fromLower = finiteNonNegativeInt(counts.p0);
+    if (fromLower !== undefined) return fromLower;
+  }
+
+  const lastAudit = itemEvent.lastAudit;
+  if (lastAudit && typeof lastAudit === 'object') {
+    const expectedVerb = isRework ? 'REWORK' : 'PASS';
+    if (lastAudit.verb === expectedVerb) {
+      const fromSummary = finiteNonNegativeInt(lastAudit.counts?.p0);
+      if (fromSummary !== undefined) return fromSummary;
+    }
+  }
+
+  if (isRework) {
+    const noticeText = typeof itemPayload.noticeText === 'string'
+      ? itemPayload.noticeText
+      : typeof (itemPayload as Record<string, unknown>).rawText === 'string'
+        ? (itemPayload as Record<string, unknown>).rawText as string
+        : '';
+    const leadLine = noticeText.split('\n', 1)[0] ?? '';
+    const match = leadLine.match(NOTICE_LEAD_P0_RE);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+    }
+  }
+
+  return undefined;
+}
+
+interface RawProgressionStep {
+  label: string;
+  badgeClass: string;
+  status?: TaskPairStatus;
+  isRework: boolean;
+  isPassed: boolean;
+  explicitP0?: number;
+  round?: number;
+  deliveryRound?: number;
+  isNextRoundReset: boolean;
+  verdictHeld: boolean;
+  blockingIncludesP0: boolean;
+  p0Count?: number;
+  p0Delta?: number;
+}
+
+function isSameReworkRound(prev: RawProgressionStep, curr: RawProgressionStep): boolean {
+  if (prev.round !== undefined && curr.round !== undefined && prev.round !== curr.round) {
+    return false;
+  }
+  if (prev.explicitP0 !== undefined && curr.explicitP0 !== undefined && prev.explicitP0 !== curr.explicitP0) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Build the collapsed header status progression for a TaskPairEventChip.
+ *
+ * Non-rework tasks preserve `[first] -> ... -> [prev] -> [latest]` when steps > 3.
+ * When any rework round is present, intermediate noise (`queued`, `working`,
+ * `in_audit`, `awaiting_audit`) is omitted with `...`, key verdict/terminal
+ * transitions are preserved (capping rework rounds to 3), and P0 counts plus
+ * round-over-round deltas are attached to verdict steps when available.
+ */
+export function buildTaskPairProgression(
+  mergedList: readonly TaskPairMergedEventEntry[],
+  t: TranslateFn,
+): TaskPairProgressionModel {
+  const rawSteps: RawProgressionStep[] = [];
+
+  for (const entry of mergedList) {
+    const { status, label, badgeClass, itemVerb, itemEvent } = resolveStatusDisplay(t, entry.payload);
+    const isRework = status === 'rework' || (!status && itemVerb === 'REWORK');
+    const isPassed = status === 'passed' || (!status && itemVerb === 'PASS');
+    const explicitP0 = extractExplicitVerdictP0(entry.payload, itemEvent, isRework, isPassed);
+    const round = typeof itemEvent.round === 'number' && Number.isFinite(itemEvent.round)
+      ? Math.trunc(itemEvent.round)
+      : undefined;
+    const deliveryRound = typeof itemEvent.deliveryRound === 'number' && Number.isFinite(itemEvent.deliveryRound)
+      ? Math.trunc(itemEvent.deliveryRound)
+      : undefined;
+    const isNextRoundReset = itemVerb === 'NEXT_ROUND';
+    const verdictHeld = itemEvent.verdictJudgement === 'inconsistent' || itemEvent.verdictJudgement === 'missing_severity';
+    const blockingIncludesP0 = !Array.isArray(itemEvent.blocking)
+      || itemEvent.blocking.length === 0
+      || itemEvent.blocking.includes('P0');
+
+    const candidate: RawProgressionStep = {
+      label,
+      badgeClass,
+      status,
+      isRework,
+      isPassed,
+      explicitP0,
+      round,
+      deliveryRound,
+      isNextRoundReset,
+      verdictHeld,
+      blockingIncludesP0,
+    };
+
+    const prev = rawSteps[rawSteps.length - 1];
+    if (prev && prev.badgeClass === candidate.badgeClass && prev.label === candidate.label) {
+      if (prev.isRework && candidate.isRework) {
+        if (isSameReworkRound(prev, candidate)) {
+          if (candidate.explicitP0 !== undefined) prev.explicitP0 = candidate.explicitP0;
+          if (prev.round === undefined && candidate.round !== undefined) prev.round = candidate.round;
+          if (candidate.isNextRoundReset) prev.isNextRoundReset = true;
+          continue;
+        }
+      } else {
+        if (candidate.explicitP0 !== undefined) prev.explicitP0 = candidate.explicitP0;
+        if (candidate.isNextRoundReset) prev.isNextRoundReset = true;
+        continue;
+      }
+    }
+
+    rawSteps.push(candidate);
+  }
+
+  let hasSeenRework = false;
+  let prevVerdictP0: number | undefined;
+  let prevDeliveryRound: number | undefined;
+
+  for (const step of rawSteps) {
+    if (
+      step.isNextRoundReset
+      || (step.deliveryRound !== undefined && prevDeliveryRound !== undefined && step.deliveryRound !== prevDeliveryRound)
+    ) {
+      prevVerdictP0 = undefined;
+    }
+    if (step.deliveryRound !== undefined) {
+      prevDeliveryRound = step.deliveryRound;
+    }
+
+    if (step.isRework) {
+      hasSeenRework = true;
+      step.p0Count = step.explicitP0;
+      if (step.p0Count !== undefined && prevVerdictP0 !== undefined) {
+        step.p0Delta = step.p0Count - prevVerdictP0;
+      }
+      prevVerdictP0 = step.p0Count;
+    } else if (step.isPassed && hasSeenRework) {
+      let resolvedP0 = step.explicitP0;
+      if (resolvedP0 === undefined && prevVerdictP0 !== undefined && !step.verdictHeld && step.blockingIncludesP0) {
+        resolvedP0 = 0;
+      }
+      step.p0Count = resolvedP0;
+      if (step.p0Count !== undefined && prevVerdictP0 !== undefined) {
+        step.p0Delta = step.p0Count - prevVerdictP0;
+      }
+      prevVerdictP0 = step.p0Count;
+    }
+  }
+
+  const toPublicStep = (step: RawProgressionStep, key: string): TaskPairProgressionStep => ({
+    key,
+    label: step.label,
+    badgeClass: step.badgeClass,
+    status: step.status,
+    isRework: step.isRework,
+    isPassed: step.isPassed,
+    p0Count: step.p0Count,
+    p0Delta: step.p0Delta,
+  });
+
+  const rawCount = rawSteps.length;
+  const hasRework = hasSeenRework;
+  const latestRaw = rawSteps[rawCount - 1]!;
+
+  if (!hasRework) {
+    const latest = toPublicStep(latestRaw, `step-${rawCount - 1}`);
+    const trail: TaskPairProgressionTrailEntry[] = rawCount > 3
+      ? [
+          { key: 'step-first', kind: 'step', step: toPublicStep(rawSteps[0]!, 'step-first') },
+          { key: 'step-ellipsis', kind: 'ellipsis' },
+          { key: 'step-prev', kind: 'step', step: toPublicStep(rawSteps[rawCount - 2]!, 'step-prev') },
+        ]
+      : rawSteps.slice(0, -1).map((step, index) => ({
+          key: `step-${index}`,
+          kind: 'step',
+          step: toPublicStep(step, `step-${index}`),
+        }));
+    return { rawCount, hasRework: false, trail, latest };
+  }
+
+  const lastIndex = rawCount - 1;
+  const keyIndices: number[] = [];
+  for (let idx = 0; idx < rawCount; idx += 1) {
+    const step = rawSteps[idx]!;
+    const isLatest = idx === lastIndex;
+    const isKeyStatus = step.status !== undefined && !SKIPPABLE_REWORK_INTERMEDIATE_STATUSES.has(step.status);
+    if (isLatest || isKeyStatus) {
+      keyIndices.push(idx);
+    }
+  }
+
+  const hadLeadingSkipped = keyIndices.length > 0 && keyIndices[0]! > 0;
+  const reworkKeyPositions = keyIndices
+    .map((rawIdx, keyPos) => (rawSteps[rawIdx]!.isRework ? keyPos : -1))
+    .filter((pos) => pos >= 0);
+
+  const selectedEntries: TaskPairProgressionTrailEntry[] = [];
+  if (hadLeadingSkipped) {
+    selectedEntries.push({ key: 'ellipsis-leading', kind: 'ellipsis' });
+  }
+
+  if (reworkKeyPositions.length > MAX_DISPLAYED_REWORK_ROUNDS) {
+    const firstReworkPos = reworkKeyPositions[0]!;
+    const prevReworkPos = reworkKeyPositions[reworkKeyPositions.length - 2]!;
+    for (let pos = 0; pos <= firstReworkPos; pos += 1) {
+      const rawIdx = keyIndices[pos]!;
+      selectedEntries.push({
+        key: `step-${rawIdx}`,
+        kind: 'step',
+        step: toPublicStep(rawSteps[rawIdx]!, `step-${rawIdx}`),
+      });
+    }
+    selectedEntries.push({ key: 'ellipsis-rework', kind: 'ellipsis' });
+    for (let pos = prevReworkPos; pos < keyIndices.length; pos += 1) {
+      const rawIdx = keyIndices[pos]!;
+      selectedEntries.push({
+        key: `step-${rawIdx}`,
+        kind: 'step',
+        step: toPublicStep(rawSteps[rawIdx]!, `step-${rawIdx}`),
+      });
+    }
+  } else {
+    for (const rawIdx of keyIndices) {
+      selectedEntries.push({
+        key: `step-${rawIdx}`,
+        kind: 'step',
+        step: toPublicStep(rawSteps[rawIdx]!, `step-${rawIdx}`),
+      });
+    }
+  }
+
+  const lastSelected = selectedEntries[selectedEntries.length - 1];
+  const latest = lastSelected && lastSelected.kind === 'step'
+    ? lastSelected.step
+    : toPublicStep(latestRaw, `step-${lastIndex}`);
+  const trail = lastSelected && lastSelected.kind === 'step'
+    ? selectedEntries.slice(0, -1)
+    : selectedEntries;
+
+  return { rawCount, hasRework: true, trail, latest };
+}

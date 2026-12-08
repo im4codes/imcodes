@@ -1,4 +1,9 @@
 import { normalizeTaskPairEventVerb, taskPairEventAction } from '../task-pair-event-action.js';
+import {
+  buildTaskPairProgression,
+  type TaskPairMergedEventEntry,
+  type TaskPairProgressionStep,
+} from '../task-pair-progression.js';
 import { TaskPairEventDecisions } from './TaskPairEventDecisions.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel } from '@shared/task-pair-display.js';
 import { useTranslation } from 'react-i18next';
@@ -65,11 +70,7 @@ function safePayloadValue(value: unknown, key?: string): unknown {
   return value;
 }
 
-export interface TaskPairMergedEventEntry {
-  eventId: string;
-  payload: Record<string, unknown>;
-  ts?: number;
-}
+export type { TaskPairMergedEventEntry };
 
 function formatClockTime(timestamp: number | undefined, language?: string): string {
   return typeof timestamp === 'number' && Number.isFinite(timestamp)
@@ -183,28 +184,34 @@ export function TaskPairEventChip({
     ? mergedEvents
     : [{ eventId, payload, ts: timestamp }];
   const mergedCount = mergedList.length;
-  const progressionSteps: Array<{ label: string; badgeClass: string }> = [];
-  for (const entry of mergedList) {
-    const meta = resolveStatusMeta(t, entry.payload);
-    const prev = progressionSteps[progressionSteps.length - 1];
-    if (!prev || prev.badgeClass !== meta.badgeClass || prev.label !== meta.label) {
-      progressionSteps.push({ label: meta.label, badgeClass: meta.badgeClass });
+  const progression = buildTaskPairProgression(mergedList, t);
+  const renderStepBadges = (step: TaskPairProgressionStep, fallbackLabel = step.label) => {
+    if (step.p0Count === undefined && step.p0Delta === undefined) return fallbackLabel;
+    const p0Aria = step.p0Count !== undefined ? t('taskPair.progression_p0_aria', { count: step.p0Count }) : '';
+    let deltaNode = null;
+    if (step.p0Delta !== undefined) {
+      const tone = step.p0Delta < 0 ? 'improved' : step.p0Delta > 0 ? 'worsened' : 'unchanged';
+      const deltaOpts = step.p0Delta === 0 ? undefined : { count: Math.abs(step.p0Delta) };
+      const deltaText = t(`taskPair.progression_delta_${tone}`, deltaOpts);
+      const deltaAria = t(`taskPair.progression_delta_${tone}_aria`, deltaOpts);
+      deltaNode = (
+        <span class={`task-pair-progression-delta is-${tone}`} title={deltaAria} aria-label={deltaAria}>
+          {deltaText}
+        </span>
+      );
     }
-  }
-  const visibleTrailSteps: Array<
-    | { key: string; kind: 'step'; label: string; badgeClass: string }
-    | { key: string; kind: 'ellipsis' }
-  > = progressionSteps.length > 3
-    ? [
-        { key: 'step-first', kind: 'step', ...progressionSteps[0]! },
-        { key: 'step-ellipsis', kind: 'ellipsis' },
-        { key: 'step-prev', kind: 'step', ...progressionSteps[progressionSteps.length - 2]! },
-      ]
-    : progressionSteps.slice(0, -1).map((step, index) => ({
-        key: `step-${index}`,
-        kind: 'step',
-        ...step,
-      }));
+    return (
+      <>
+        <span class="task-pair-progression-step-label">{fallbackLabel}</span>
+        {step.p0Count !== undefined && (
+          <span class="task-pair-progression-p0" title={p0Aria} aria-label={p0Aria}>
+            {t('taskPair.progression_p0', { count: step.p0Count })}
+          </span>
+        )}
+        {deltaNode}
+      </>
+    );
+  };
   const hasRoleMetadata = (typeof event.executor === 'string' && event.executor.length > 0)
     || (typeof event.auditor === 'string' && event.auditor.length > 0);
   const showRoles = !isAggregate && (normalizedVerb !== TASK_PAIR_NOTICE_VERB || hasRoleMetadata);
@@ -495,22 +502,26 @@ export function TaskPairEventChip({
                 >{mergedCount}</span>
               )}
             </span>
-            <span class="task-pair-card-progression" data-progression-count={progressionSteps.length}>
-              {progressionSteps.length > 1 && (
+            <span class="task-pair-card-progression" data-progression-count={progression.rawCount}>
+              {progression.trail.length > 0 && (
                 <span class="task-pair-card-progression-trail">
-                  {visibleTrailSteps.map((entry, index) => (
+                  {progression.trail.map((entry, index) => (
                     <span class="task-pair-card-progression-entry" key={entry.key}>
                       {index > 0 && <span class="task-pair-progression-arrow" aria-hidden="true">→</span>}
                       {entry.kind === 'ellipsis'
-                        ? <span class="task-pair-progression-ellipsis" aria-hidden="true">…</span>
-                        : <span class={`task-pair-progression-step status-${entry.badgeClass}`}>{entry.label}</span>}
+                        ? <span class="task-pair-progression-ellipsis" title={t('taskPair.progression_omitted')} aria-hidden="true">…</span>
+                        : <span class={`task-pair-progression-step status-${entry.step.badgeClass}`}>{renderStepBadges(entry.step)}</span>}
                     </span>
                   ))}
                 </span>
               )}
               <span class="task-pair-progression-latest">
-                {progressionSteps.length > 1 && <span class="task-pair-progression-arrow task-pair-progression-arrow--latest" aria-hidden="true">→</span>}
-                <span class={`task-pair-chip-status status-${statusBadgeClass}`}>{status}</span>
+                {progression.trail.length > 0 && <span class="task-pair-progression-arrow task-pair-progression-arrow--latest" aria-hidden="true">→</span>}
+                <span class={`task-pair-chip-status status-${statusBadgeClass}`}>
+                  {progression.latest.badgeClass === statusBadgeClass
+                    ? renderStepBadges(progression.latest, status)
+                    : status}
+                </span>
               </span>
             </span>
             <span class="task-pair-card-meta">

@@ -22413,10 +22413,46 @@ button.quick-agent-delegation-preset.active {
 .task-pair-progression-latest { display: inline-flex; flex: 0 0 auto; max-width: 100%; align-items: center; gap: 4px; }
 .task-pair-progression-arrow { flex: 0 0 auto; color: #64748b; font-size: 10px; line-height: 1; user-select: none; }
 .task-pair-progression-ellipsis { display: inline-flex; flex: 0 0 auto; align-items: center; padding: 0 4px; border: 1px dashed rgba(148, 163, 184, 0.32); border-radius: 7px; color: #94a3b8; background: rgba(30, 41, 59, 0.32); font-size: 10px; font-weight: 700; line-height: 1.35; opacity: 0.82; user-select: none; }
+.task-pair-progression-step-label { min-width: 0; }
+.task-pair-progression-p0,
+.task-pair-progression-delta {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: 5px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.task-pair-progression-p0 {
+  border: 1px solid color-mix(in srgb, currentColor 36%, transparent);
+  background: rgba(2, 6, 23, 0.32);
+  color: currentColor;
+}
+.task-pair-progression-delta.is-improved {
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  background: rgba(6, 78, 59, 0.48);
+  color: #6ee7b7;
+}
+.task-pair-progression-delta.is-worsened {
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(127, 29, 29, 0.48);
+  color: #fca5a5;
+}
+.task-pair-progression-delta.is-unchanged {
+  border: 1px solid rgba(148, 163, 184, 0.38);
+  background: rgba(30, 41, 59, 0.5);
+  color: #cbd5e1;
+}
 .task-pair-progression-step,
 .task-pair-card-history-status {
   display: inline-flex;
   align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
   max-width: 100%;
   padding: 0 5px;
   border-radius: 7px;
@@ -22456,7 +22492,7 @@ button.quick-agent-delegation-preset.active {
   line-clamp: 2;
 }
 .task-pair-card-meta { display: inline-flex; min-width: 0; flex: 0 0 auto; align-items: center; gap: 5px; margin-left: auto; }
-.task-pair-event-card .task-pair-chip-status { flex: 0 0 auto; max-width: 100%; white-space: nowrap; overflow-wrap: anywhere; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
+.task-pair-event-card .task-pair-chip-status { display: inline-flex; align-items: center; gap: 3px; flex-wrap: wrap; flex: 0 0 auto; max-width: 100%; white-space: nowrap; overflow-wrap: anywhere; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
 .task-pair-card-time { flex: 0 0 auto; color: #94a3b8; font-size: 10px; white-space: nowrap; }
 .task-pair-card-brain-notice { display: block; margin-top: 2px; color: #94a3b8; font-size: 10px; }
 .task-pair-card-brain-notice.is-no_session, .task-pair-card-brain-notice.is-failed { color: #fca5a5; }

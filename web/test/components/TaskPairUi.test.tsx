@@ -1855,7 +1855,7 @@ describe('TaskPairEventChip status colours', () => {
       { eventId: 'ev-1', ts: t0, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
       { eventId: 'ev-2', ts: t0 + 60_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'STARTED', toStatus: 'working', writer: 'exec' } },
       { eventId: 'ev-3', ts: t0 + 120_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', writer: 'exec' } },
-      { eventId: 'ev-4', ts: t0 + 180_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'REWORK', toStatus: 'rework', writer: 'auditor', noticeText: 'Check Pair tsk_m1 boundary' } },
+      { eventId: 'ev-4', ts: t0 + 180_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'PASS', toStatus: 'passed', writer: 'auditor', noticeText: 'Check Pair tsk_m1 boundary' } },
     ];
     const { container } = render(
       <TaskPairEventChip
@@ -1872,7 +1872,7 @@ describe('TaskPairEventChip status colours', () => {
     expect(pastSteps).toEqual(['taskPair.status.working', 'taskPair.status.in_audit']);
     const latestStep = card.querySelectorAll('.task-pair-chip-status');
     expect(latestStep).toHaveLength(1);
-    expect(latestStep[0]!.textContent).toBe('taskPair.status.rework');
+    expect(latestStep[0]!.textContent).toBe('taskPair.status.passed');
     expect(card.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(2);
     expect(card.querySelector('.task-pair-card-history')).toBeNull();
 
@@ -1883,14 +1883,14 @@ describe('TaskPairEventChip status colours', () => {
       'taskPair.status.working',
       'taskPair.status.working',
       'taskPair.status.in_audit',
-      'taskPair.status.rework',
+      'taskPair.status.passed',
     ]);
     // Raw tsk_... IDs remain redacted in history summary snippets too
     expect(card.querySelector('.task-pair-card-history-note')?.textContent).not.toContain('tsk_m1');
     expect(card.querySelector('.task-pair-card-history-note')?.textContent).toContain('Check Pair boundary');
   });
 
-  it('collapses middle progression steps with an ellipsis when distinct steps exceed 3 while keeping full history', () => {
+  it('collapses middle progression steps with an ellipsis when non-rework distinct steps exceed 3 while keeping full history', () => {
     const t0 = Date.UTC(2026, 0, 2, 3, 30, 0);
     const makeStep = (idx: number, verb: string, toStatus: string) => ({
       eventId: `col-${idx}`,
@@ -1903,9 +1903,9 @@ describe('TaskPairEventChip status colours', () => {
       [[makeStep(1, 'DISPATCH', 'working')], [], 'taskPair.status.working', 0],
       [[makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit')], ['taskPair.status.working'], 'taskPair.status.in_audit', 1],
       [
-        [makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit'), makeStep(3, 'REWORK', 'rework')],
+        [makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit'), makeStep(3, 'PASS', 'passed')],
         ['taskPair.status.working', 'taskPair.status.in_audit'],
-        'taskPair.status.rework',
+        'taskPair.status.passed',
         2,
       ],
     ] as const) {
@@ -1925,12 +1925,12 @@ describe('TaskPairEventChip status colours', () => {
       expect(card.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(expectedArrows);
     }
 
-    // 4 distinct steps: collapses the 1 middle step
+    // 4 distinct steps without rework: collapses the 1 middle step
     const fourSteps = [
       makeStep(1, 'QUEUE', 'queued'),
       makeStep(2, 'DISPATCH', 'working'),
       makeStep(3, 'READY_FOR_AUDIT', 'in_audit'),
-      makeStep(4, 'REWORK', 'rework'),
+      makeStep(4, 'PASS', 'passed'),
     ];
     const fourView = render(
       <TaskPairEventChip
@@ -1947,16 +1947,16 @@ describe('TaskPairEventChip status colours', () => {
       'taskPair.status.in_audit',
     ]);
     expect(fourCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
-    expect(fourCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.rework');
+    expect(fourCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.passed');
     expect(fourCard.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(3);
 
-    // 6+ distinct steps (with consecutive duplicate statuses included): shows [first] -> ... -> [prev] -> [latest] and keeps all merged events in expanded history
+    // 6+ distinct non-rework steps (with consecutive duplicate statuses included): shows [first] -> ... -> [prev] -> [latest] and keeps all merged events in expanded history
     const sixPlusEvents = [
       makeStep(1, 'QUEUE', 'queued'),
       makeStep(2, 'DISPATCH', 'working'),
       makeStep(3, 'STARTED', 'working'),
       makeStep(4, 'READY_FOR_AUDIT', 'in_audit'),
-      makeStep(5, 'REWORK', 'rework'),
+      makeStep(5, 'NEEDS_INPUT', 'awaiting_brain_decision'),
       makeStep(6, 'WORKING', 'working'),
       makeStep(7, 'READY_FOR_AUDIT', 'in_audit'),
       makeStep(8, 'PASS', 'passed'),
@@ -1986,6 +1986,119 @@ describe('TaskPairEventChip status colours', () => {
 
     fireEvent.click(manyCard.querySelector('.task-pair-card-toggle')!);
     expect(manyCard.querySelectorAll('.task-pair-card-history-item')).toHaveLength(8);
+  });
+
+  it('shows P0 counts, round deltas, and key milestone collapse when rework occurs while preserving full expanded history', () => {
+    const t0 = Date.UTC(2026, 0, 2, 3, 45, 0);
+    const step = (idx: number, verb: string, toStatus: string, extra: Record<string, unknown> = {}) => ({
+      eventId: `rw-${idx}`,
+      ts: t0 + idx * 60_000,
+      payload: { taskId: 'tsk_rw', title: 'Rework delta task', verb, toStatus, writer: 'auditor', ...extra },
+    });
+
+    // 1. Single rework with P0 count omits working/in_audit noise via ellipsis
+    const singleRework = [
+      step(1, 'DISPATCH', 'working'),
+      step(2, 'READY_FOR_AUDIT', 'in_audit'),
+      step(3, 'REWORK', 'rework', { round: 1, severityCounts: { P0: 5, P1: 1, P2: 0, P3: 0, P4: 0 } }),
+    ];
+    const singleView = render(
+      <TaskPairEventChip eventId="rw-3" timestamp={singleRework[2]!.ts} payload={singleRework[2]!.payload} mergedEvents={singleRework} />,
+    );
+    const singleCard = singleView.container.querySelector('.task-pair-event-card')!;
+    expect(singleCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    expect(singleCard.querySelectorAll('.task-pair-progression-step')).toHaveLength(0);
+    expect(singleCard.querySelector('.task-pair-chip-status .task-pair-progression-step-label')?.textContent).toBe('taskPair.status.rework');
+    expect(singleCard.querySelector('.task-pair-chip-status .task-pair-progression-p0')?.textContent).toContain('"count":5');
+    expect(singleCard.querySelector('.task-pair-progression-delta')).toBeNull();
+
+    // 2. Multi-round rework (R1 P0:5 -> R2 P0:2 (-3) -> R3 P0:0 (-2) -> passed P0:0 (0) -> done)
+    const multiRound = [
+      step(1, 'QUEUE', 'queued'),
+      step(2, 'DISPATCH', 'working'),
+      step(3, 'READY_FOR_AUDIT', 'in_audit'),
+      step(4, 'REWORK', 'rework', { round: 1, severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(5, 'WORKING', 'working'),
+      step(6, 'READY_FOR_AUDIT', 'in_audit'),
+      step(7, 'REWORK', 'rework', { round: 2, severityCounts: { P0: 2, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(8, 'WORKING', 'working'),
+      step(9, 'READY_FOR_AUDIT', 'in_audit'),
+      step(10, 'REWORK', 'rework', { round: 3, severityCounts: { P0: 0, P1: 1, P2: 0, P3: 0, P4: 0 } }),
+      step(11, 'WORKING', 'working'),
+      step(12, 'READY_FOR_AUDIT', 'in_audit'),
+      step(13, 'PASS', 'passed', { severityCounts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(14, 'DONE', 'done', { severityCounts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+    ];
+    const multiView = render(
+      <TaskPairEventChip eventId="rw-14" timestamp={multiRound[13]!.ts} payload={multiRound[13]!.payload} mergedEvents={multiRound} />,
+    );
+    const multiCard = multiView.container.querySelector('.task-pair-event-card')!;
+    expect(multiCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    const pastPills = [...multiCard.querySelectorAll('.task-pair-progression-step')];
+    expect(pastPills).toHaveLength(4);
+    expect(pastPills.map((el) => el.querySelector('.task-pair-progression-step-label')?.textContent)).toEqual([
+      'taskPair.status.rework',
+      'taskPair.status.rework',
+      'taskPair.status.rework',
+      'taskPair.status.passed',
+    ]);
+    expect(pastPills[0]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":5');
+    expect(pastPills[0]!.querySelector('.task-pair-progression-delta')).toBeNull();
+    expect(pastPills[1]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":2');
+    expect(pastPills[1]!.querySelector('.task-pair-progression-delta.is-improved')?.textContent).toContain('"count":3');
+    expect(pastPills[2]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":0');
+    expect(pastPills[2]!.querySelector('.task-pair-progression-delta.is-improved')?.textContent).toContain('"count":2');
+    expect(pastPills[3]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":0');
+    expect(pastPills[3]!.querySelector('.task-pair-progression-delta.is-unchanged')?.textContent).toBe('taskPair.progression_delta_unchanged');
+    expect(multiCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.done');
+    fireEvent.click(multiCard.querySelector('.task-pair-card-toggle')!);
+    expect(multiCard.querySelectorAll('.task-pair-card-history-item')).toHaveLength(14);
+
+    // 3. 4+ rework rounds + worsened P0 (+1) + P0 >= 100 boundary
+    const fourPlus = [
+      step(1, 'WORKING', 'working'),
+      step(2, 'REWORK', 'rework', { round: 1, severityCounts: { P0: 105, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(3, 'WORKING', 'working'),
+      step(4, 'REWORK', 'rework', { round: 2, severityCounts: { P0: 50, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(5, 'WORKING', 'working'),
+      step(6, 'REWORK', 'rework', { round: 3, severityCounts: { P0: 10, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(7, 'WORKING', 'working'),
+      step(8, 'REWORK', 'rework', { round: 4, severityCounts: { P0: 11, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      step(9, 'PASS', 'passed'),
+    ];
+    const fourPlusView = render(
+      <TaskPairEventChip eventId="rw-9" timestamp={fourPlus[8]!.ts} payload={fourPlus[8]!.payload} mergedEvents={fourPlus} />,
+    );
+    const fourPlusCard = fourPlusView.container.querySelector('.task-pair-event-card')!;
+    expect(fourPlusCard.querySelectorAll('.task-pair-progression-ellipsis')).toHaveLength(2);
+    const cappedReworks = [...fourPlusCard.querySelectorAll('.task-pair-progression-step')];
+    expect(cappedReworks).toHaveLength(3);
+    expect(cappedReworks[0]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":105');
+    expect(cappedReworks[1]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":10');
+    expect(cappedReworks[1]!.querySelector('.task-pair-progression-delta.is-improved')?.textContent).toContain('"count":40');
+    expect(cappedReworks[2]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":11');
+    expect(cappedReworks[2]!.querySelector('.task-pair-progression-delta.is-worsened')?.textContent).toContain('"count":1');
+    expect(fourPlusCard.querySelector('.task-pair-chip-status .task-pair-progression-p0')?.textContent).toContain('"count":0');
+    expect(fourPlusCard.querySelector('.task-pair-chip-status .task-pair-progression-delta.is-improved')?.textContent).toContain('"count":11');
+
+    // 4. Legacy rework without severityCounts + identical consecutive rework echoes
+    const legacyEcho = [
+      step(1, 'WORKING', 'working'),
+      step(2, 'REWORK', 'rework', { noticeText: 'Check Pair tsk_legacy boundary' }),
+      step(3, 'REWORK', 'rework', { noticeText: 'Check Pair tsk_legacy boundary' }),
+    ];
+    const legacyView = render(
+      <TaskPairEventChip eventId="rw-leg" timestamp={legacyEcho[2]!.ts} payload={legacyEcho[2]!.payload} mergedEvents={legacyEcho} />,
+    );
+    const legacyCard = legacyView.container.querySelector('.task-pair-event-card')!;
+    expect(legacyCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('2');
+    expect(legacyCard.querySelector('.task-pair-progression-p0')).toBeNull();
+    expect(legacyCard.querySelector('.task-pair-progression-delta')).toBeNull();
+    expect(legacyCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.rework');
+    expect(css).toContain('.task-pair-progression-p0');
+    expect(css).toContain('.task-pair-progression-delta.is-improved');
+    expect(css).toContain('.task-pair-progression-delta.is-worsened');
+    expect(css).toContain('.task-pair-progression-delta.is-unchanged');
   });
 
   it('applies display redaction to structured auditDetails summaries/reasons/validation in merged history when noticeText is absent', () => {
