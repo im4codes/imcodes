@@ -68,7 +68,7 @@ function installedRustTargets() {
 }
 
 const FORBIDDEN_WINDOWS_DYNAMIC_CRT_DLL_RE =
-  /^(?:vcruntime\d+(?:_\d+)?|msvcp\d+(?:_\d+)?|concrt\d+(?:_\d+)?|vcomp\d+)(?:d)?\.dll$/i;
+  /^(?:vcruntime|msvcp|concrt|vcomp)\d+.*\.dll$/i;
 
 export function buildEncodedRustflagsForTriple(
   triple,

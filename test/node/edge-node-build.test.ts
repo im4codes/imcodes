@@ -169,13 +169,21 @@ describe('build-edge-node Windows static CRT + PE import guard', () => {
     ]);
     expect(() => assertWindowsBinaryHasNoDynamicCrtImports(cleanPe64, 'imcodes-edge.exe')).not.toThrow();
 
-    for (const forbidden of ['VCRUNTIME140.dll', 'vcruntime140_1.dll', 'MSVCP140.dll']) {
+    for (const forbidden of [
+      'VCRUNTIME140.dll',
+      'vcruntime140_1.dll',
+      'vcruntime140_threads.dll',
+      'MSVCP140.dll',
+      'msvcp140_atomic_wait.dll',
+      'msvcp140_codecvt_ids.dll',
+      'concrt140.dll',
+    ]) {
       const badPe = buildSyntheticPe({
         pe64: true,
         imports: ['KERNEL32.dll', forbidden],
       });
       expect(() => assertWindowsBinaryHasNoDynamicCrtImports(badPe, 'imcodes-edge.exe')).toThrow(
-        new RegExp(forbidden, 'i'),
+        new RegExp(forbidden.replace('.', '\\.'), 'i'),
       );
     }
 
