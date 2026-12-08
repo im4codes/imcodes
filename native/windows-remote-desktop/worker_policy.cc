@@ -144,17 +144,25 @@ bool ShouldQueuePendingUnlockRequest(bool secret_configured,
   return secret_configured && controller_present && session_locked;
 }
 
-PendingUnlockDecision EvaluatePendingUnlock(const PendingUnlockState& pending,
-                                            int64_t now_ms,
-                                            bool secret_configured,
-                                            bool session_found_and_open,
-                                            bool session_controlling,
-                                            int session_input_epoch,
-                                            bool input_ready,
-                                            bool session_locked) {
+PendingUnlockDecision EvaluatePendingUnlock(
+    const PendingUnlockState& pending,
+    int64_t now_monotonic_ms,
+    int64_t now_unix_ms,
+    bool secret_configured,
+    bool session_found_and_open,
+    bool session_controlling,
+    int session_input_epoch,
+    int64_t session_expires_at_unix_ms,
+    int64_t session_lease_expires_at_unix_ms,
+    bool input_ready,
+    bool session_locked) {
+  const bool authority_alive =
+      now_unix_ms < session_expires_at_unix_ms &&
+      now_unix_ms < session_lease_expires_at_unix_ms;
   if (!pending.active() || !secret_configured || !session_found_and_open ||
       !session_controlling || session_input_epoch != pending.input_epoch ||
-      !session_locked || now_ms > pending.deadline_ms) {
+      !authority_alive || !session_locked ||
+      now_monotonic_ms > pending.deadline_ms) {
     return PendingUnlockDecision::kNone;
   }
   return input_ready ? PendingUnlockDecision::kExecute

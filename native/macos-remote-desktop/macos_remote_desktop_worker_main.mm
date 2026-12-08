@@ -1356,6 +1356,7 @@ void WorkerTransportSink::SignalTerminal(std::string_view reason) {
 
 void WorkerTransportSink::OnSessionTerminal(
     const rd::common::TerminalError& error) {
+  unlock_state_.CancelPending();
   const char* reason = "worker_failed";
   switch (error.code) {
     case rd::common::TerminalErrorCode::kProtocolViolation:
@@ -1911,6 +1912,7 @@ void WorkerTransportSink::OnQualityTarget(
 
 void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
                                         bool configured, std::string sign_in) {
+  const rd::common::TransportTime now = SampleNow();
   const auto authority =
       emitter_ != nullptr ? emitter_->SnapshotAuthority() : std::nullopt;
   const bool has_control_authority =
@@ -1918,6 +1920,12 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
       authority->mode == imcodes::rd::kControlMode &&
       session_ != nullptr &&
       session_->state() == rd::common::SessionState::kControlling;
+  const int current_input_epoch =
+      authority.has_value() ? authority->input_epoch : -1;
+  const bool authority_alive =
+      authority.has_value() &&
+      now.unix_ms < authority->expires_at_ms &&
+      now.unix_ms < authority->lease_expires_at_ms;
   const bool on_lock_screen =
       std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
                   macos::kNativeSessionStateLocked) == 0;
@@ -1925,16 +1933,16 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
   const macos::UnlockReplyResolution resolution =
       unlock_state_.ResolveUnlockReply(
           request_id, configured, !sign_in.empty(), has_control_authority,
-          on_lock_screen, &changed);
-  // Typed only for a request_id this route asked for, only while control
-  // authority holds, and only if the Mac is still locked.
+          current_input_epoch, authority_alive, on_lock_screen, &changed);
+  // Typed only for a request_id this route asked for, only while the same
+  // control authority epoch and lease hold, and only if the Mac is locked.
   if (resolution == macos::UnlockReplyResolution::kTypeSecret) {
     std::string decoded;
     if (macos::DecodeBase64Url(sign_in, &decoded)) {
       TypeSignIn(decoded);
       std::cerr << "macos_remote_desktop_worker_unlock_typed\n";
       unlock_state_.typed = true;
-      unlock_state_.typed_at_ms = SampleNow().monotonic_ms;
+      unlock_state_.typed_at_ms = now.monotonic_ms;
     }
     WipeString(&decoded);
   }
@@ -2266,7 +2274,13 @@ void WorkerTransportSink::HandleDataChannelMessage(
       }
       // Same bounds as Windows: only on the lock screen, only with a stored
       // secret, one attempt in flight, at most ten a minute.
-      const std::int64_t now_ms = SampleNow().monotonic_ms;
+      const rd::common::TransportTime now = SampleNow();
+      const std::int64_t now_ms = now.monotonic_ms;
+      if (now.unix_ms >= authority->expires_at_ms ||
+          now.unix_ms >= authority->lease_expires_at_ms) {
+        (void)SendControlRejected(kind, imcodes::rd::kRejectNotPermitted);
+        return;
+      }
       std::erase_if(unlock_state_.attempts_ms, [now_ms](std::int64_t at) {
         return now_ms - at >= 60'000;
       });
@@ -2280,7 +2294,8 @@ void WorkerTransportSink::HandleDataChannelMessage(
           !unlock_requester_(true, &request_id)) {
         (void)SendControlRejected(kind, imcodes::rd::kRejectUnlockUnavailable);
       } else {
-        unlock_state_.BeginManualAttempt(request_id, now_ms);
+        unlock_state_.BeginManualAttempt(request_id, authority->input_epoch,
+                                         now_ms);
       }
       accepted = true;
     }
@@ -2403,11 +2418,13 @@ class SessionSeamAdapter final : public macos::HostCommandSessionSeam {
                                       {now_unix_ms, now_monotonic_ms})) {
       return false;
     }
+    const int previous_input_epoch = authority_.input_epoch;
     authority_ = bound;
     if (emitter_ != nullptr)
       emitter_->BindAuthority(authority_);
     if (transport_sink_ != nullptr) {
       if (bound.mode != imcodes::rd::kControlMode ||
+          bound.input_epoch != previous_input_epoch ||
           session_->state() != rd::common::SessionState::kControlling) {
         transport_sink_->CancelPendingUnlock();
       }

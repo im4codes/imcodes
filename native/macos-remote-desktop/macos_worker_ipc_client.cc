@@ -981,18 +981,22 @@ bool RouteUnlockState::ApplyConfigured(bool next_configured) noexcept {
 }
 
 void RouteUnlockState::BeginManualAttempt(std::uint64_t request_id,
+                                          int input_epoch,
                                           std::int64_t now_ms) {
   attempts_ms.push_back(now_ms);
   pending_request_id = request_id;
+  pending_input_epoch = input_epoch;
 }
 
 void RouteUnlockState::CancelPending() noexcept {
   pending_request_id.reset();
+  pending_input_epoch.reset();
 }
 
 UnlockReplyResolution RouteUnlockState::ResolveUnlockReply(
     std::uint64_t reply_request_id, bool reply_configured,
-    bool reply_has_secret, bool has_control_authority, bool on_lock_screen,
+    bool reply_has_secret, bool has_control_authority,
+    int current_input_epoch, bool authority_alive, bool on_lock_screen,
     bool* configured_changed) noexcept {
   const bool changed = ApplyConfigured(reply_configured);
   if (configured_changed != nullptr) {
@@ -1002,8 +1006,13 @@ UnlockReplyResolution RouteUnlockState::ResolveUnlockReply(
       *pending_request_id != reply_request_id) {
     return UnlockReplyResolution::kConfiguredOnly;
   }
+  const bool matches_epoch =
+      pending_input_epoch.has_value() &&
+      *pending_input_epoch == current_input_epoch;
   pending_request_id.reset();
-  if (reply_has_secret && has_control_authority && on_lock_screen) {
+  pending_input_epoch.reset();
+  if (reply_has_secret && has_control_authority && matches_epoch &&
+      authority_alive && on_lock_screen) {
     return UnlockReplyResolution::kTypeSecret;
   }
   return UnlockReplyResolution::kConsumedNoType;

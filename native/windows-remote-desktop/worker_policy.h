@@ -179,16 +179,21 @@ bool ShouldQueuePendingUnlockRequest(bool secret_configured,
 
 /**
  * Resolve a queued manual unlock request bound to its requesting session's
- * control authority (`session_id`, `input_epoch`) on a later maintenance tick.
+ * control authority (`session_id`, `input_epoch`, grant/lease expiry) on a
+ * later maintenance tick.
  */
-PendingUnlockDecision EvaluatePendingUnlock(const PendingUnlockState& pending,
-                                            int64_t now_ms,
-                                            bool secret_configured,
-                                            bool session_found_and_open,
-                                            bool session_controlling,
-                                            int session_input_epoch,
-                                            bool input_ready,
-                                            bool session_locked);
+PendingUnlockDecision EvaluatePendingUnlock(
+    const PendingUnlockState& pending,
+    int64_t now_monotonic_ms,
+    int64_t now_unix_ms,
+    bool secret_configured,
+    bool session_found_and_open,
+    bool session_controlling,
+    int session_input_epoch,
+    int64_t session_expires_at_unix_ms,
+    int64_t session_lease_expires_at_unix_ms,
+    bool input_ready,
+    bool session_locked);
 
 // The clipboard belongs to the signed-in user's own desktop and must never be
 // readable while the sign-in/lock desktop is up, whatever launched the worker.

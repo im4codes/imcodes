@@ -198,32 +198,43 @@ TEST(WorkerPolicyTest,
 
   const PendingUnlockState pending{"session-a", /*input_epoch=*/2,
                                    /*deadline_ms=*/5'000};
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'000, true, true, true, 2, false,
-                                  true),
+  constexpr int64_t kNowUnix = 10'000;
+  constexpr int64_t kGrantExp = 60'000;
+  constexpr int64_t kLeaseExp = 30'000;
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'000, kNowUnix, true, true, true,
+                                  2, kGrantExp, kLeaseExp, false, true),
             PendingUnlockDecision::kWait);
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, true, true, true, 2, true,
-                                  true),
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kNowUnix, true, true, true,
+                                  2, kGrantExp, kLeaseExp, true, true),
             PendingUnlockDecision::kExecute);
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 5'001, true, true, true, 2, true,
-                                  true),
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 5'001, kNowUnix, true, true, true,
+                                  2, kGrantExp, kLeaseExp, true, true),
             PendingUnlockDecision::kNone);
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, true, true, true, 2, true,
-                                  false),
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kNowUnix, true, true, true,
+                                  2, kGrantExp, kLeaseExp, true, false),
             PendingUnlockDecision::kNone);
   // Original requesting session closed or lost control (even if another
   // controlling session still exists elsewhere): pending unlock MUST drop.
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, true, false, false, -1, true,
-                                  true),
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kNowUnix, true, false, false,
+                                  -1, kGrantExp, kLeaseExp, true, true),
             PendingUnlockDecision::kNone);
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, true, true, false, 2, true,
-                                  true),
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kNowUnix, true, true, false,
+                                  2, kGrantExp, kLeaseExp, true, true),
             PendingUnlockDecision::kNone);
   // Original session bumped input_epoch (authority rotated): MUST drop.
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, true, true, true, 3, true,
-                                  true),
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kNowUnix, true, true, true,
+                                  3, kGrantExp, kLeaseExp, true, true),
             PendingUnlockDecision::kNone);
-  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, false, true, true, 2, true,
-                                  true),
+  // Lease or grant expired before session->Tick runs: MUST drop instead of
+  // executing unlock under an expired lease/grant.
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kLeaseExp, true, true, true,
+                                  2, kGrantExp, kLeaseExp, true, true),
+            PendingUnlockDecision::kNone);
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kGrantExp, true, true, true,
+                                  2, kGrantExp, kLeaseExp + 40'000, true, true),
+            PendingUnlockDecision::kNone);
+  EXPECT_EQ(EvaluatePendingUnlock(pending, 4'500, kNowUnix, false, true, true,
+                                  2, kGrantExp, kLeaseExp, true, true),
             PendingUnlockDecision::kNone);
 }
 

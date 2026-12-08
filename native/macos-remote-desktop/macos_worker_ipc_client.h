@@ -336,17 +336,20 @@ enum class UnlockReplyResolution {
 struct RouteUnlockState {
   bool configured = false;
   std::optional<std::uint64_t> pending_request_id;
+  std::optional<int> pending_input_epoch;
   bool typed = false;
   std::int64_t typed_at_ms = 0;
   bool typed_succeeded = false;
   std::vector<std::int64_t> attempts_ms;
 
   bool ApplyConfigured(bool next_configured) noexcept;
-  void BeginManualAttempt(std::uint64_t request_id, std::int64_t now_ms);
+  void BeginManualAttempt(std::uint64_t request_id, int input_epoch,
+                          std::int64_t now_ms);
   void CancelPending() noexcept;
   [[nodiscard]] UnlockReplyResolution ResolveUnlockReply(
       std::uint64_t reply_request_id, bool reply_configured,
-      bool reply_has_secret, bool has_control_authority, bool on_lock_screen,
+      bool reply_has_secret, bool has_control_authority,
+      int current_input_epoch, bool authority_alive, bool on_lock_screen,
       bool* configured_changed) noexcept;
 };
 

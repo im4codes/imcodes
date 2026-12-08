@@ -1300,8 +1300,11 @@ class WorkerRuntime {
    */
   bool RequestUnlockOnSignaling(const std::string& session_id) {
     const auto found = sessions_.find(session_id);
+    const int64_t now_unix_ms = NowMs();
     if (found == sessions_.end() || found->second->closed() ||
-        !found->second->controlling()) {
+        !found->second->controlling() ||
+        now_unix_ms >= found->second->authority().expires_at_ms ||
+        now_unix_ms >= found->second->authority().lease_expires_at_ms) {
       if (pending_manual_unlock_.session_id == session_id) {
         pending_manual_unlock_.clear();
       }
@@ -1338,10 +1341,15 @@ class WorkerRuntime {
     const bool open = found != sessions_.end() && !found->second->closed();
     const bool controlling = open && found->second->controlling();
     const int epoch = open ? found->second->authority().input_epoch : -1;
+    const int64_t expires_at =
+        open ? found->second->authority().expires_at_ms : 0;
+    const int64_t lease_expires_at =
+        open ? found->second->authority().lease_expires_at_ms : 0;
     const PendingUnlockDecision decision = EvaluatePendingUnlock(
         pending_manual_unlock_, static_cast<int64_t>(GetTickCount64()),
-        UnlockSecret::Configured(), open, controlling, epoch,
-        g_input_desktop_ready.load(), session_locked_);
+        NowMs(), UnlockSecret::Configured(), open, controlling, epoch,
+        expires_at, lease_expires_at, g_input_desktop_ready.load(),
+        session_locked_);
     if (decision == PendingUnlockDecision::kWait) return;
     pending_manual_unlock_.clear();
     if (decision != PendingUnlockDecision::kExecute) return;
