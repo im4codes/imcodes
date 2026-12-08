@@ -2099,6 +2099,58 @@ describe('TaskPairEventChip status colours', () => {
     expect(css).toContain('.task-pair-progression-delta.is-improved');
     expect(css).toContain('.task-pair-progression-delta.is-worsened');
     expect(css).toContain('.task-pair-progression-delta.is-unchanged');
+    expect(css).toContain('.task-pair-progression-step.status-paused');
+    expect(css).toContain('.task-pair-chip-status.status-paused');
+
+    // 5. Text-only PASS with explicit blocking=P1 and non-zero p0=2 + PAUSE/RESUME across rework rounds
+    const pauseAndTextPass = [
+      step(1, 'WORKING', 'working'),
+      step(2, 'REWORK', 'rework', { noticeText: 'Audited pair rework status=rework blocking=P1 p0=4' }),
+      step(3, 'PAUSE', 'rework', {
+        fromStatus: 'rework',
+        effect: 'scheduled',
+        severityCounts: { P0: 4, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: [] },
+      }),
+      step(4, 'RESUME', 'rework', {
+        fromStatus: 'rework',
+        effect: 'recorded',
+        severityCounts: { P0: 4, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 2, manual: false, resumePending: true, dependsOn: [] },
+      }),
+      step(5, 'PASS', 'passed', { noticeText: 'Audited pair PASS status=passed blocking=P1 p0=2' }),
+    ];
+    const pausePassView = render(
+      <TaskPairEventChip
+        eventId="rw-pp"
+        timestamp={pauseAndTextPass[4]!.ts}
+        payload={pauseAndTextPass[4]!.payload}
+        mergedEvents={pauseAndTextPass}
+      />,
+    );
+    const pausePassCard = pausePassView.container.querySelector('.task-pair-event-card')!;
+    const pausePassSteps = [...pausePassCard.querySelectorAll('.task-pair-progression-step')];
+    expect(pausePassSteps.map((el) => el.querySelector('.task-pair-progression-step-label')?.textContent ?? el.textContent)).toEqual([
+      'taskPair.status.rework',
+      'taskPair.status.paused',
+    ]);
+    expect(pausePassSteps[0]!.querySelector('.task-pair-progression-p0')?.textContent).toContain('"count":4');
+    expect(pausePassSteps[1]!.querySelector('.task-pair-progression-p0')).toBeNull();
+    expect(pausePassCard.querySelector('.task-pair-chip-status .task-pair-progression-p0')?.textContent).toContain('"count":2');
+    expect(pausePassCard.querySelector('.task-pair-chip-status .task-pair-progression-delta.is-improved')?.textContent).toContain('"count":2');
+
+    // When PAUSE is the latest event during rework, latest pill shows Paused (not rework/working)
+    const pausedTail = pauseAndTextPass.slice(0, 3);
+    const pausedTailView = render(
+      <TaskPairEventChip
+        eventId="rw-pt"
+        timestamp={pausedTail[2]!.ts}
+        payload={pausedTail[2]!.payload}
+        mergedEvents={pausedTail}
+      />,
+    );
+    const pausedTailCard = pausedTailView.container.querySelector('.task-pair-event-card')!;
+    expect(pausedTailCard.querySelector('.task-pair-chip-status.status-paused')?.textContent).toBe('taskPair.status.paused');
   });
 
   it('applies display redaction to structured auditDetails summaries/reasons/validation in merged history when noticeText is absent', () => {

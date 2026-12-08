@@ -22469,6 +22469,8 @@ button.quick-agent-delegation-preset.active {
 .task-pair-progression-step.status-working, .task-pair-card-history-status.status-working { --step-text: var(--status-active-text); --step-border: var(--status-active-border); --step-bg: var(--status-active-bg); }
 .task-pair-progression-step.status-in_audit, .task-pair-card-history-status.status-in_audit { --step-text: var(--status-audit-text); --step-border: var(--status-audit-border); --step-bg: var(--status-audit-bg); }
 .task-pair-progression-step.status-awaiting_audit, .task-pair-card-history-status.status-awaiting_audit { --step-text: var(--supervision-waiting-text); --step-border: var(--supervision-waiting-border); --step-bg: var(--supervision-waiting-bg); }
+.task-pair-progression-step.status-paused, .task-pair-card-history-status.status-paused { --step-text: #e2e8f0; --step-border: rgba(148, 163, 184, 0.55); --step-bg: rgba(71, 85, 105, 0.34); }
+.task-pair-chip-status.status-paused { --task-pair-status-text: #e2e8f0; --task-pair-status-border: rgba(148, 163, 184, 0.55); --task-pair-status-bg: rgba(71, 85, 105, 0.34); }
 .task-pair-progression-step.status-awaiting_brain_decision, .task-pair-card-history-status.status-awaiting_brain_decision { --step-text: #fde68a; --step-border: #d6a84e; --step-bg: rgba(120, 53, 15, 0.24); }
 .task-pair-progression-step.status-rework, .task-pair-card-history-status.status-rework { --step-text: var(--status-rework-text); --step-border: var(--status-rework-border); --step-bg: rgba(146, 64, 14, 0.2); }
 .task-pair-progression-step.status-passed, .task-pair-card-history-status.status-passed { --step-text: var(--status-pass-text); --step-border: var(--status-pass-border); --step-bg: rgba(6, 95, 70, 0.2); }

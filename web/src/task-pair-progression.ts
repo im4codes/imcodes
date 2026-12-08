@@ -1,9 +1,11 @@
 import {
   TASK_PAIR_NOTICE_VERB,
   TASK_PAIR_STATUSES,
+  TASK_PAIR_TERMINAL_STATUSES,
   type TaskPairEventPayload,
   type TaskPairStatus,
 } from '@shared/task-pair.js';
+import { taskPairWaitKind, type TaskPairScheduling } from '@shared/task-pair-suspension.js';
 import { normalizeTaskPairEventVerb } from './task-pair-event-action.js';
 
 export interface TaskPairMergedEventEntry {
@@ -19,6 +21,7 @@ export interface TaskPairProgressionStep {
   status?: TaskPairStatus;
   isRework: boolean;
   isPassed: boolean;
+  isPaused: boolean;
   p0Count?: number;
   p0Delta?: number;
 }
@@ -44,7 +47,9 @@ const SKIPPABLE_REWORK_INTERMEDIATE_STATUSES = new Set<TaskPairStatus>([
 ]);
 
 const MAX_DISPLAYED_REWORK_ROUNDS = 3;
-const NOTICE_LEAD_P0_RE = /(?:^|[\s,])p0\s*=\s*(\d+)\b/iu;
+const HEADER_PREFIX_RE = /^\s*\[IM\.codes task\b[^\]]*\]\s*/u;
+const NOTICE_LEAD_P0_RE = /(?:^|[\s,])p0\s*(?::|=)\s*(\d+)\b/iu;
+const NOTICE_LEAD_BLOCKING_RE = /(?:^|[\s,])blocking\s*(?::|=)\s*(P[0-4](?:\s*,\s*P[0-4])*)/iu;
 
 function isTaskPairStatus(value: unknown): value is TaskPairStatus {
   return typeof value === 'string' && (TASK_PAIR_STATUSES as readonly string[]).includes(value);
@@ -55,22 +60,59 @@ function finiteNonNegativeInt(value: unknown): number | undefined {
   return Math.trunc(value);
 }
 
+function extractNoticeLeadLine(itemPayload: Record<string, unknown>): string {
+  const rawNotice = typeof itemPayload.noticeText === 'string'
+    ? itemPayload.noticeText
+    : typeof itemPayload.rawText === 'string'
+      ? itemPayload.rawText.replace(HEADER_PREFIX_RE, '')
+      : '';
+  return rawNotice.split(/\r?\n/u, 1)[0] ?? '';
+}
+
 function resolveStatusDisplay(t: TranslateFn, itemPayload: Record<string, unknown>) {
   const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
   const itemVerb = normalizeTaskPairEventVerb(itemEvent.verb);
   const status = isTaskPairStatus(itemEvent.toStatus) ? itemEvent.toStatus : undefined;
-  const label = status
-    ? t(`taskPair.status.${status}`)
-    : itemVerb === TASK_PAIR_NOTICE_VERB
-      ? t('taskPair.card_notice_status')
-      : t('taskPair.card_unknown_status');
-  const badgeClass = status ?? 'unknown';
-  return { status, label, badgeClass, itemVerb, itemEvent };
+  const isTerminal = status ? TASK_PAIR_TERMINAL_STATUSES.includes(status) : false;
+  const waitKind = taskPairWaitKind({
+    scheduling: itemEvent.scheduling as TaskPairScheduling | undefined,
+    status,
+  });
+  const isPaused = itemVerb === 'PAUSE'
+    || (!isTerminal && (waitKind === 'paused' || (itemVerb !== 'QUEUE' && waitKind === 'waiting_dependencies')));
+  const isResume = itemVerb === 'RESUME' && !isPaused;
+  const label = isPaused
+    ? t('taskPair.status.paused')
+    : status
+      ? t(`taskPair.status.${status}`)
+      : itemVerb === TASK_PAIR_NOTICE_VERB
+        ? t('taskPair.card_notice_status')
+        : t('taskPair.card_unknown_status');
+  const badgeClass = isPaused ? 'paused' : (status ?? 'unknown');
+  return { status, label, badgeClass, itemVerb, itemEvent, isPaused, isResume };
+}
+
+function extractBlockingIncludesP0(
+  itemEvent: Partial<TaskPairEventPayload>,
+  leadLine: string,
+): boolean {
+  if (Array.isArray(itemEvent.blocking) && itemEvent.blocking.length > 0) {
+    return itemEvent.blocking.includes('P0');
+  }
+  const match = leadLine.match(NOTICE_LEAD_BLOCKING_RE);
+  if (match) {
+    const levels = match[1]!
+      .split(',')
+      .map((level) => level.trim().toUpperCase())
+      .filter(Boolean);
+    if (levels.length > 0) return levels.includes('P0');
+  }
+  return true;
 }
 
 function extractExplicitVerdictP0(
-  itemPayload: Record<string, unknown>,
   itemEvent: Partial<TaskPairEventPayload>,
+  leadLine: string,
   isRework: boolean,
   isPassed: boolean,
 ): number | undefined {
@@ -93,18 +135,10 @@ function extractExplicitVerdictP0(
     }
   }
 
-  if (isRework) {
-    const noticeText = typeof itemPayload.noticeText === 'string'
-      ? itemPayload.noticeText
-      : typeof (itemPayload as Record<string, unknown>).rawText === 'string'
-        ? (itemPayload as Record<string, unknown>).rawText as string
-        : '';
-    const leadLine = noticeText.split('\n', 1)[0] ?? '';
-    const match = leadLine.match(NOTICE_LEAD_P0_RE);
-    if (match) {
-      const parsed = Number(match[1]);
-      if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
-    }
+  const match = leadLine.match(NOTICE_LEAD_P0_RE);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
   }
 
   return undefined;
@@ -116,6 +150,8 @@ interface RawProgressionStep {
   status?: TaskPairStatus;
   isRework: boolean;
   isPassed: boolean;
+  isPaused: boolean;
+  isResume: boolean;
   explicitP0?: number;
   round?: number;
   deliveryRound?: number;
@@ -141,9 +177,10 @@ function isSameReworkRound(prev: RawProgressionStep, curr: RawProgressionStep): 
  *
  * Non-rework tasks preserve `[first] -> ... -> [prev] -> [latest]` when steps > 3.
  * When any rework round is present, intermediate noise (`queued`, `working`,
- * `in_audit`, `awaiting_audit`) is omitted with `...`, key verdict/terminal
- * transitions are preserved (capping rework rounds to 3), and P0 counts plus
- * round-over-round deltas are attached to verdict steps when available.
+ * `in_audit`, `awaiting_audit`, and non-verdict `RESUME` echoes) is omitted with
+ * `...`, key verdict/pause/terminal transitions are preserved (capping rework
+ * rounds to 3), and P0 counts plus round-over-round deltas are attached to
+ * verdict steps when available.
  */
 export function buildTaskPairProgression(
   mergedList: readonly TaskPairMergedEventEntry[],
@@ -152,10 +189,21 @@ export function buildTaskPairProgression(
   const rawSteps: RawProgressionStep[] = [];
 
   for (const entry of mergedList) {
-    const { status, label, badgeClass, itemVerb, itemEvent } = resolveStatusDisplay(t, entry.payload);
-    const isRework = status === 'rework' || (!status && itemVerb === 'REWORK');
-    const isPassed = status === 'passed' || (!status && itemVerb === 'PASS');
-    const explicitP0 = extractExplicitVerdictP0(entry.payload, itemEvent, isRework, isPassed);
+    const {
+      status,
+      label,
+      badgeClass,
+      itemVerb,
+      itemEvent,
+      isPaused,
+      isResume,
+    } = resolveStatusDisplay(t, entry.payload);
+    // Scheduling projections (PAUSE / RESUME) keep the prior lifecycle toStatus
+    // and inherit lastVerdict counts; never treat them as new audit verdicts.
+    const isRework = !isPaused && !isResume && (status === 'rework' || (!status && itemVerb === 'REWORK'));
+    const isPassed = !isPaused && !isResume && (status === 'passed' || (!status && itemVerb === 'PASS'));
+    const leadLine = extractNoticeLeadLine(entry.payload);
+    const explicitP0 = extractExplicitVerdictP0(itemEvent, leadLine, isRework, isPassed);
     const round = typeof itemEvent.round === 'number' && Number.isFinite(itemEvent.round)
       ? Math.trunc(itemEvent.round)
       : undefined;
@@ -164,9 +212,7 @@ export function buildTaskPairProgression(
       : undefined;
     const isNextRoundReset = itemVerb === 'NEXT_ROUND';
     const verdictHeld = itemEvent.verdictJudgement === 'inconsistent' || itemEvent.verdictJudgement === 'missing_severity';
-    const blockingIncludesP0 = !Array.isArray(itemEvent.blocking)
-      || itemEvent.blocking.length === 0
-      || itemEvent.blocking.includes('P0');
+    const blockingIncludesP0 = extractBlockingIncludesP0(itemEvent, leadLine);
 
     const candidate: RawProgressionStep = {
       label,
@@ -174,6 +220,8 @@ export function buildTaskPairProgression(
       status,
       isRework,
       isPassed,
+      isPaused,
+      isResume,
       explicitP0,
       round,
       deliveryRound,
@@ -191,7 +239,7 @@ export function buildTaskPairProgression(
           if (candidate.isNextRoundReset) prev.isNextRoundReset = true;
           continue;
         }
-      } else {
+      } else if (prev.isPaused === candidate.isPaused && prev.isResume === candidate.isResume) {
         if (candidate.explicitP0 !== undefined) prev.explicitP0 = candidate.explicitP0;
         if (candidate.isNextRoundReset) prev.isNextRoundReset = true;
         continue;
@@ -243,6 +291,7 @@ export function buildTaskPairProgression(
     status: step.status,
     isRework: step.isRework,
     isPassed: step.isPassed,
+    isPaused: step.isPaused,
     p0Count: step.p0Count,
     p0Delta: step.p0Delta,
   });
@@ -272,7 +321,8 @@ export function buildTaskPairProgression(
   for (let idx = 0; idx < rawCount; idx += 1) {
     const step = rawSteps[idx]!;
     const isLatest = idx === lastIndex;
-    const isKeyStatus = step.status !== undefined && !SKIPPABLE_REWORK_INTERMEDIATE_STATUSES.has(step.status);
+    const isKeyStatus = step.isPaused
+      || (!step.isResume && step.status !== undefined && !SKIPPABLE_REWORK_INTERMEDIATE_STATUSES.has(step.status));
     if (isLatest || isKeyStatus) {
       keyIndices.push(idx);
     }

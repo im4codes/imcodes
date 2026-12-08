@@ -517,9 +517,9 @@ export function TaskPairEventChip({
               )}
               <span class="task-pair-progression-latest">
                 {progression.trail.length > 0 && <span class="task-pair-progression-arrow task-pair-progression-arrow--latest" aria-hidden="true">→</span>}
-                <span class={`task-pair-chip-status status-${statusBadgeClass}`}>
-                  {progression.latest.badgeClass === statusBadgeClass
-                    ? renderStepBadges(progression.latest, status)
+                <span class={`task-pair-chip-status status-${progression.latest.isPaused ? progression.latest.badgeClass : statusBadgeClass}`}>
+                  {progression.latest.isPaused || progression.latest.badgeClass === statusBadgeClass
+                    ? renderStepBadges(progression.latest, progression.latest.isPaused ? progression.latest.label : status)
                     : status}
                 </span>
               </span>

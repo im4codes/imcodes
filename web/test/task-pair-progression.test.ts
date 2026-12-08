@@ -135,4 +135,128 @@ describe('buildTaskPairProgression', () => {
     ]);
     expect(model.latest).toMatchObject({ status: 'rework', p0Count: 3, p0Delta: undefined });
   });
+
+  it('preserves explicit P0 and blocking levels on text-only PASS notices across rounds', () => {
+    const model = buildTaskPairProgression([
+      entry('1', { verb: 'WORKING', toStatus: 'working' }),
+      entry('2', { verb: 'REWORK', toStatus: 'rework', noticeText: 'Audited pair rework status=rework blocking=P1 p0=4' }),
+      entry('3', { verb: 'PASS', toStatus: 'passed', noticeText: 'Audited pair PASS status=passed blocking=P1 p0=2' }),
+      entry('4', { verb: 'REWORK', toStatus: 'rework', noticeText: 'Audited pair rework status=rework blocking=P0 p0=1' }),
+      entry('5', { verb: 'PASS', toStatus: 'passed', noticeText: 'Audited pair PASS status=passed p0=0' }),
+    ], tEn);
+
+    expect(model.trail.map((item) => (
+      item.kind === 'ellipsis'
+        ? '…'
+        : { status: item.step.status, p0: item.step.p0Count, delta: item.step.p0Delta }
+    ))).toEqual([
+      '…',
+      { status: 'rework', p0: 4, delta: undefined },
+      { status: 'passed', p0: 2, delta: -2 },
+      { status: 'rework', p0: 1, delta: -1 },
+    ]);
+    expect(model.latest).toMatchObject({ status: 'passed', p0Count: 0, p0Delta: -1 });
+
+    // Non-P0 blocking text-only PASS without explicit p0= must not fabricate P0:0
+    const nonP0NoCount = buildTaskPairProgression([
+      entry('1', { verb: 'REWORK', toStatus: 'rework', noticeText: 'Audited pair rework status=rework blocking=P1 p0=3' }),
+      entry('2', { verb: 'PASS', toStatus: 'passed', noticeText: 'Audited pair PASS status=passed blocking=P1' }),
+    ], tEn);
+    expect(nonP0NoCount.latest).toMatchObject({ status: 'passed', p0Count: undefined, p0Delta: undefined });
+  });
+
+  it('keeps PAUSE as a distinct key milestone across rework without turning PAUSE or RESUME into fake P0 verdicts', () => {
+    const pausedLatest = buildTaskPairProgression([
+      entry('1', { verb: 'WORKING', toStatus: 'working' }),
+      entry('2', { verb: 'READY_FOR_AUDIT', toStatus: 'in_audit' }),
+      entry('3', { verb: 'REWORK', toStatus: 'rework', round: 1, severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      entry('4', {
+        verb: 'PAUSE',
+        fromStatus: 'rework',
+        toStatus: 'rework',
+        effect: 'scheduled',
+        severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: [] },
+      }),
+    ], tEn);
+    expect(pausedLatest.trail.map((item) => (
+      item.kind === 'ellipsis' ? '…' : { label: item.step.label, p0: item.step.p0Count, delta: item.step.p0Delta }
+    ))).toEqual([
+      '…',
+      { label: 'Rework', p0: 5, delta: undefined },
+    ]);
+    expect(pausedLatest.latest).toMatchObject({
+      label: 'Paused',
+      badgeClass: 'paused',
+      isPaused: true,
+      p0Count: undefined,
+      p0Delta: undefined,
+    });
+
+    const resumedLatest = buildTaskPairProgression([
+      entry('1', { verb: 'WORKING', toStatus: 'working' }),
+      entry('2', { verb: 'REWORK', toStatus: 'rework', round: 1, severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      entry('3', {
+        verb: 'PAUSE',
+        fromStatus: 'rework',
+        toStatus: 'rework',
+        effect: 'scheduled',
+        severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: ['tsk_dep'] },
+      }),
+      entry('4', {
+        verb: 'RESUME',
+        fromStatus: 'rework',
+        toStatus: 'rework',
+        effect: 'recorded',
+        severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 2, manual: false, resumePending: true, dependsOn: [] },
+      }),
+    ], tEn);
+    expect(resumedLatest.trail.map((item) => (
+      item.kind === 'ellipsis' ? '…' : { label: item.step.label, p0: item.step.p0Count, delta: item.step.p0Delta }
+    ))).toEqual([
+      '…',
+      { label: 'Rework', p0: 5, delta: undefined },
+      { label: 'Paused', p0: undefined, delta: undefined },
+    ]);
+    expect(resumedLatest.latest).toMatchObject({
+      label: 'Rework',
+      badgeClass: 'rework',
+      isPaused: false,
+      p0Count: undefined,
+      p0Delta: undefined,
+    });
+
+    const roundTwoAfterPause = buildTaskPairProgression([
+      entry('1', { verb: 'READY_FOR_AUDIT', toStatus: 'in_audit' }),
+      entry('2', { verb: 'REWORK', toStatus: 'rework', round: 1, severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      entry('3', {
+        verb: 'PAUSE',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        effect: 'scheduled',
+        severityCounts: { P0: 5, P1: 0, P2: 0, P3: 0, P4: 0 },
+        scheduling: { epoch: 1, manual: true, resumePending: false, dependsOn: [] },
+      }),
+      entry('4', {
+        verb: 'RESUME',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        effect: 'recorded',
+        scheduling: { epoch: 2, manual: false, resumePending: false, dependsOn: [] },
+      }),
+      entry('5', { verb: 'REWORK', toStatus: 'rework', round: 2, severityCounts: { P0: 2, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      entry('6', { verb: 'PASS', toStatus: 'passed', noticeText: 'Audited pair PASS status=passed p0=0' }),
+    ], tEn);
+    expect(roundTwoAfterPause.trail.map((item) => (
+      item.kind === 'ellipsis' ? '…' : { label: item.step.label, p0: item.step.p0Count, delta: item.step.p0Delta }
+    ))).toEqual([
+      '…',
+      { label: 'Rework', p0: 5, delta: undefined },
+      { label: 'Paused', p0: undefined, delta: undefined },
+      { label: 'Rework', p0: 2, delta: -3 },
+    ]);
+    expect(roundTwoAfterPause.latest).toMatchObject({ label: 'Audit passed', p0Count: 0, p0Delta: -2 });
+  });
 });
