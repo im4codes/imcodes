@@ -476,7 +476,14 @@ imcodes_install() {
 
   chmod 700 "$imcodes_binary"
   echo "IM.codes: installing..."
-  "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
+  case "${'${'}IMCODES_INSTALL_REMOTE_DESKTOP:-}" in
+    0|1)
+      IMCODES_INSTALL_REMOTE_DESKTOP="$IMCODES_INSTALL_REMOTE_DESKTOP" "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
+      ;;
+    *)
+      "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
+      ;;
+  esac
 }
 
 imcodes_install

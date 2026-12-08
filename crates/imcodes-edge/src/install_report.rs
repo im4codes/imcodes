@@ -86,6 +86,7 @@ pub struct InstallSuccessFacts<'a> {
     pub ref_name: Option<&'a str>,
     pub server_url: &'a str,
     pub publisher_trust_error: Option<&'a str>,
+    pub remote_desktop_warning: Option<&'a str>,
 }
 
 pub fn is_chinese(locale: &str) -> bool {
@@ -421,6 +422,14 @@ pub fn controlled_node_install_status(locale: &str) -> &'static str {
     }
 }
 
+pub fn remote_desktop_install_status(locale: &str) -> &'static str {
+    if is_chinese(locale) {
+        "正在安装远程桌面组件..."
+    } else {
+        "Installing Remote Desktop component..."
+    }
+}
+
 pub fn sanitize_owner_name(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let mut cleaned = String::with_capacity(raw.len());
@@ -731,6 +740,12 @@ pub fn format_install_success(locale: &str, facts: &InstallSuccessFacts<'_>) -> 
             lines.push(format!("   {err}"));
             lines.push("   基础功能（终端、命令、文件传输）不受影响，可以先远程连上来再修。".to_string());
         }
+        if let Some(err) = facts.remote_desktop_warning.filter(|s| !s.is_empty()) {
+            lines.push(String::new());
+            lines.push("⚠️  远程桌面组件安装失败（不影响受控节点注册与在线）：".to_string());
+            lines.push(format!("   {err}"));
+            lines.push("   可稍后在 IM.codes 网页端点击安装远程桌面组件。".to_string());
+        }
     } else {
         lines.push("✅ IM.codes registered successfully".to_string());
         lines.push(String::new());
@@ -752,6 +767,12 @@ pub fn format_install_success(locale: &str, facts: &InstallSuccessFacts<'_>) -> 
             lines.push(format!("   {err}"));
             lines.push("   Terminal, commands and file transfer still work, so you can".to_string());
             lines.push("   connect remotely and fix this from there.".to_string());
+        }
+        if let Some(err) = facts.remote_desktop_warning.filter(|s| !s.is_empty()) {
+            lines.push(String::new());
+            lines.push("⚠️  Remote Desktop component install failed (node enrollment succeeded):".to_string());
+            lines.push(format!("   {err}"));
+            lines.push("   You can retry installing Remote Desktop from the IM.codes web app.".to_string());
         }
     }
     lines.push(RULE.to_string());
@@ -1924,6 +1945,7 @@ mod tests {
                 ref_name: None,
                 server_url: "https://im.example.com",
                 publisher_trust_error: Some("cert blocked"),
+                remote_desktop_warning: None,
             },
         );
         assert!(zh_ok.contains("✅ IM.codes 注册成功"));

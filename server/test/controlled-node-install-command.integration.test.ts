@@ -664,7 +664,7 @@ describe('the copied one-liner pins its own transport', () => {
 });
 
 describe('generated installer runs against a loopback HTTP origin', () => {
-  const PAYLOAD = '#!/bin/sh\necho "ARGS=$*"\necho "STDIN=$(cat)"\necho INSTALLED-OK\n';
+  const PAYLOAD = '#!/bin/sh\necho "ARGS=$*"\necho "RD_ENV=${IMCODES_INSTALL_REMOTE_DESKTOP:-unset}"\necho "STDIN=$(cat)"\necho INSTALLED-OK\n';
   let server: Server;
   let origin: string;
   let dir: string;
@@ -742,14 +742,18 @@ describe('generated installer runs against a loopback HTTP origin', () => {
   });
 
   /** Bounded run: a hang fails the test rather than stalling the suite. */
-  function runScript(script: string, abi: { glibc?: string; kernel?: string; glibcxx?: string; arch?: string } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
+  function runScript(
+    script: string,
+    abi: { glibc?: string; kernel?: string; glibcxx?: string; arch?: string } = {},
+    preShellAssign = '',
+  ): Promise<{ stdout: string; stderr: string; code: number }> {
     return new Promise((resolve) => {
       const path = join(dir, 'installer.sh');
       const lib = join(dir, 'test-libstdcpp');
       // Explicit Linux ABI fixture, not the old uname shim that returned Linux
       // even for -m/-r. The renderer's detection and real grep/awk still run.
       const rendered = script.replace('/lib64/libstdc++.so.6', `'${lib}'`);
-      const commands = `id() { echo 0; }\nuname() { case "$1" in -m) echo '${abi.arch ?? 'x86_64'}';; -r) echo '${abi.kernel ?? '6.8.0'}';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc ${abi.glibc ?? '2.35'}'; }\n`;
+      const commands = `${preShellAssign}id() { echo 0; }\nuname() { case "$1" in -m) echo '${abi.arch ?? 'x86_64'}';; -r) echo '${abi.kernel ?? '6.8.0'}';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc ${abi.glibc ?? '2.35'}'; }\n`;
       void writeFile(lib, `GLIBCXX_${abi.glibcxx ?? '3.4.21'}`).then(() => writeFile(path, commands + rendered)).then(() => {
         execFile('sh', [path], { timeout: 20_000, encoding: 'utf8' }, (error, stdout, stderr) => {
           resolve({
@@ -788,6 +792,26 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     expect(run.stdout).toContain('"ownerName":"Alice { } \\"Desk\\""');
     expect(run.stdout).toContain('INSTALLED-OK');
     expect(run.code).toBe(0);
+  }, 40_000);
+
+  it('forwards only whitelisted 0/1 IMCODES_INSTALL_REMOTE_DESKTOP values to the installer binary', async () => {
+    for (const [assign, expected] of [
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1'\n", 'RD_ENV=1'],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='0'\n", 'RD_ENV=0'],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", 'RD_ENV=unset'],
+    ] as const) {
+      const { body } = renderControlledNodeInstallScript({
+        serverUrl: origin,
+        installCode: freshCode(),
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      });
+      const run = await runScript(body, {}, assign);
+      expect(run.code, run.stderr).toBe(0);
+      expect(run.stdout).toContain(expected);
+      expect(run.stdout).not.toContain('PWNED');
+    }
   }, 40_000);
 
   it('executes edge installer on linux x86_64 and aarch64 without glibc checks and rejects mismatched arch', async () => {

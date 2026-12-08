@@ -49,7 +49,121 @@ enum InstallOutcome {
     CompletedJson {
         binary_path: String,
         service_path: String,
+        remote_desktop_installed: bool,
     },
+}
+
+fn parse_truthy_env_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn env_install_remote_desktop_opt_in() -> bool {
+    parse_truthy_env_flag(std::env::var("IMCODES_INSTALL_REMOTE_DESKTOP").ok().as_deref())
+}
+
+fn should_install_remote_desktop_on_install(
+    os: &str,
+    arch: &str,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+) -> bool {
+    if !feature_enabled || no_rd_flag {
+        return false;
+    }
+    match (os, arch) {
+        ("win" | "windows", "x64") => true,
+        ("mac" | "macos" | "darwin", "arm64" | "x64") => true,
+        ("linux", "x64") => with_rd_flag || env_opt_in,
+        _ => false,
+    }
+}
+
+fn format_install_json_value(
+    binary_path: &str,
+    service_path: &str,
+    remote_desktop_installed: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "binaryPath": binary_path,
+        "servicePath": service_path,
+        "remoteDesktopInstalled": remote_desktop_installed,
+    })
+}
+
+async fn install_remote_desktop_on_install(
+    cfg: &EdgeConfig,
+    cred: Option<ControlledNodeCredential>,
+    locale: &str,
+    interactive_console: bool,
+    json_output: bool,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+) -> Result<bool, String> {
+    if !should_install_remote_desktop_on_install(
+        crate::config::runtime_os(),
+        crate::config::runtime_arch(),
+        feature_enabled,
+        with_rd_flag,
+        no_rd_flag,
+        env_opt_in,
+    ) {
+        return Ok(false);
+    }
+    let Some(cred) = cred else {
+        return Ok(false);
+    };
+    if !json_output {
+        let status_msg = crate::install_report::remote_desktop_install_status(locale);
+        if interactive_console {
+            println!("{status_msg}");
+        } else {
+            eprintln!("{status_msg}");
+        }
+    }
+    let timeout_res = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        remote_desktop::artifact::install_or_refresh_platform_worker_cancellable(
+            &cfg.state_dir,
+            &cred,
+            None,
+            &|| false,
+        ),
+    )
+    .await;
+    match timeout_res {
+        Ok(outcome) if outcome.install_error_code.is_none() => Ok(true),
+        Ok(outcome) => {
+            let code = outcome.install_error_code.unwrap_or("unknown");
+            let msg = if outcome.reason.is_empty() {
+                code.to_string()
+            } else {
+                format!("{code}: {}", outcome.reason)
+            };
+            if !json_output && !interactive_console {
+                eprintln!(
+                    "IM.codes: warning: remote desktop installation failed ({msg}); you can install it from the IM.codes web UI."
+                );
+            }
+            Err(msg)
+        }
+        Err(_) => {
+            let msg = "remote desktop installation timed out after 120s".to_string();
+            if !json_output && !interactive_console {
+                eprintln!(
+                    "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
+                );
+            }
+            Err(msg)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +222,8 @@ async fn execute_install_with<
     FPersistCred,
     FCopyBin,
     FMigrate,
+    FInstallRd,
+    FutInstallRd,
     FClearLease,
     FInstallSvc,
     FWaitLease,
@@ -130,6 +246,7 @@ async fn execute_install_with<
     persist_cred: &FPersistCred,
     copy_bin: &FCopyBin,
     migrate_legacy: &FMigrate,
+    install_rd: FInstallRd,
     clear_lease: &FClearLease,
     install_svc: &FInstallSvc,
     wait_lease: FWaitLease,
@@ -145,6 +262,8 @@ where
     FPersistCred: Fn(&ControlledNodeCredential) -> Result<(), String>,
     FCopyBin: Fn() -> Result<(), String>,
     FMigrate: Fn(),
+    FInstallRd: FnOnce(Option<ControlledNodeCredential>) -> FutInstallRd,
+    FutInstallRd: Future<Output = Result<bool, String>>,
     FClearLease: Fn(),
     FInstallSvc: Fn() -> Result<PathBuf, String>,
     FWaitLease: FnOnce(u64) -> FutWaitLease,
@@ -193,6 +312,7 @@ where
 
     persist_trust(trust_peers).map_err(InstallError::classified)?;
 
+    let mut redeemed_cred: Option<ControlledNodeCredential> = None;
     let should_redeem = explicit_payload.is_some()
         || (!cfg.credential_path.exists() && embedded_payload.is_some());
     if should_redeem {
@@ -202,12 +322,23 @@ where
                 .map_err(InstallError::classified)?;
             persist_cred(&cred)
                 .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
+            redeemed_cred = Some(cred);
         }
     }
 
     copy_bin()
         .map_err(|e| InstallError::classified(format!("failed to copy clean executable: {e}")))?;
     migrate_legacy();
+
+    let rd_cred = if redeemed_cred.is_some() {
+        redeemed_cred.clone()
+    } else {
+        load_cred().ok()
+    };
+    let (remote_desktop_installed, remote_desktop_warning) = match install_rd(rd_cred).await {
+        Ok(installed) => (installed, None),
+        Err(warn_msg) => (false, Some(warn_msg)),
+    };
 
     let not_before_ms = now_epoch_ms();
     clear_lease();
@@ -222,8 +353,11 @@ where
     }
 
     if interactive_console {
-        let cred = load_cred()
-            .map_err(|e| InstallError::classified(format!("credential error after install: {e}")))?;
+        let cred = match redeemed_cred {
+            Some(c) => c,
+            None => load_cred()
+                .map_err(|e| InstallError::classified(format!("credential error after install: {e}")))?,
+        };
         let success_block = format_install_success(
             locale,
             &InstallSuccessFacts {
@@ -232,6 +366,7 @@ where
                 ref_name: cred.ref_name.as_deref(),
                 server_url: &cred.server_url,
                 publisher_trust_error: None,
+                remote_desktop_warning: remote_desktop_warning.as_deref(),
             },
         );
         let (pub_key, fp) = load_pf_identity(&cred.server_id);
@@ -245,6 +380,7 @@ where
         Ok(InstallOutcome::CompletedJson {
             binary_path: target_bin.to_string_lossy().into_owned(),
             service_path: service_path.to_string_lossy().into_owned(),
+            remote_desktop_installed,
         })
     }
 }
@@ -292,17 +428,21 @@ fn read_explicit_enrollment_payload(
     }
 }
 
-fn print_usage() {
-    println!(
+fn usage_text() -> String {
+    format!(
         "imcodes-edge {DAEMON_VERSION}\n\
 USAGE:\n\
   imcodes-edge --version\n\
   imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
-  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--no-os-register] [--json]\n\
+  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--with-remote-desktop | --no-remote-desktop] [--no-os-register] [--json]\n\
   imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
   imcodes-edge [--headless] [--credential PATH] [--state-dir DIR]"
-    );
+    )
+}
+
+fn print_usage() {
+    println!("{}", usage_text());
 }
 
 fn parse_trust_peer_spec(spec: &str) -> Result<(String, String), String> {
@@ -486,6 +626,8 @@ async fn main() {
     let no_os_register = args.iter().any(|a| a == "--no-os-register");
     let json_output = args.iter().any(|a| a == "--json");
     let health_watchdog = args.iter().any(|a| a == "--health-watchdog");
+    let with_remote_desktop = args.iter().any(|a| a == "--with-remote-desktop");
+    let no_remote_desktop = args.iter().any(|a| a == "--no-remote-desktop");
     let headless =
         args.iter().any(|a| a == "--headless") || (!is_install_cmd && !health_watchdog);
 
@@ -549,7 +691,9 @@ async fn main() {
             | "--no-os-register"
             | "--foreground"
             | "--json"
-            | "--health-watchdog" => {
+            | "--health-watchdog"
+            | "--with-remote-desktop"
+            | "--no-remote-desktop" => {
                 idx += 1;
             }
             other => {
@@ -684,7 +828,11 @@ async fn main() {
             None
         };
         let service_dir_ref = service_dir.as_deref();
+        let cfg_for_rd = cfg.clone();
         let cfg_for_wait = cfg.clone();
+        let locale_for_rd = locale.clone();
+        let feature_enabled = remote_desktop::is_remote_desktop_feature_enabled();
+        let env_opt_in = env_install_remote_desktop_opt_in();
         let outcome = execute_install_with(
             &cfg,
             platform,
@@ -718,6 +866,20 @@ async fn main() {
             &|| {
                 let _ =
                     remote_desktop::artifact::migrate_legacy_linux_worker_if_present(&cfg.state_dir);
+            },
+            |cred| async move {
+                install_remote_desktop_on_install(
+                    &cfg_for_rd,
+                    cred,
+                    &locale_for_rd,
+                    interactive_console,
+                    json_output,
+                    feature_enabled,
+                    with_remote_desktop,
+                    no_remote_desktop,
+                    env_opt_in,
+                )
+                .await
             },
             &|| {
                 if !no_os_register {
@@ -754,14 +916,15 @@ async fn main() {
             Ok(InstallOutcome::CompletedJson {
                 binary_path,
                 service_path,
+                remote_desktop_installed,
             }) => {
                 println!(
                     "{}",
-                    serde_json::json!({
-                        "ok": true,
-                        "binaryPath": binary_path,
-                        "servicePath": service_path,
-                    })
+                    format_install_json_value(
+                        &binary_path,
+                        &service_path,
+                        remote_desktop_installed,
+                    )
                 );
             }
             Err(err) => {
@@ -909,6 +1072,7 @@ mod tests {
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| Ok(()),
             &|| {},
+            &|_| async { Ok(false) },
             &|| {},
             &|| {
                 svc_calls.fetch_add(1, Ordering::SeqCst);
@@ -966,6 +1130,7 @@ mod tests {
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| Ok(()),
             &|| {},
+            &|_| async { Ok(false) },
             &|| {},
             &|| Ok(PathBuf::from("/etc/systemd/system/edge-ctl.service")),
             |_| async { Ok(()) },
@@ -1011,6 +1176,7 @@ mod tests {
                 &|_| Ok(()),
                 &|| Ok(()),
                 &|| {},
+                &|_| async { Ok(true) },
                 &|| {},
                 &|| Ok(dir.join("svc")),
                 |_| {
@@ -1023,7 +1189,13 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(wait_calls.load(Ordering::SeqCst), 0);
-            assert!(matches!(out, InstallOutcome::CompletedJson { .. }));
+            assert!(matches!(
+                out,
+                InstallOutcome::CompletedJson {
+                    remote_desktop_installed: true,
+                    ..
+                }
+            ));
 
             let interactive_wait_calls = AtomicUsize::new(0);
             let interactive_out = execute_install_with(
@@ -1042,6 +1214,7 @@ mod tests {
                 &|_| Ok(()),
                 &|| Ok(()),
                 &|| {},
+                &|_| async { Ok(true) },
                 &|| {},
                 &|| Ok(dir.join("svc")),
                 |_| {
@@ -1103,6 +1276,7 @@ mod tests {
                 &|_| Ok(()),
                 &|| Ok(()),
                 &|| {},
+                &|_| async { Ok(false) },
                 &|| {},
                 &|| Ok(dir.join("svc")),
                 |_| async { Ok(()) },
@@ -1113,5 +1287,220 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.cause, expected, "raw={}", err.raw_error);
         }
+    }
+
+    #[test]
+    fn remote_desktop_install_gating_respects_platform_flags_and_env() {
+        // Windows (x64) and macOS (arm64, x64) install RD by default.
+        for (os, arch) in [
+            ("windows", "x64"),
+            ("win", "x64"),
+            ("macos", "arm64"),
+            ("macos", "x64"),
+            ("mac", "arm64"),
+            ("mac", "x64"),
+            ("darwin", "arm64"),
+            ("darwin", "x64"),
+        ] {
+            assert!(
+                should_install_remote_desktop_on_install(os, arch, true, false, false, false),
+                "expected default ON for {os}/{arch}"
+            );
+            assert!(
+                !should_install_remote_desktop_on_install(os, arch, true, false, true, false),
+                "expected --no-remote-desktop OFF for {os}/{arch}"
+            );
+            assert!(
+                !should_install_remote_desktop_on_install(os, arch, false, false, false, false),
+                "expected feature disabled OFF for {os}/{arch}"
+            );
+            assert!(
+                !should_install_remote_desktop_on_install(os, arch, false, true, false, true),
+                "expected feature disabled to beat opt-in for {os}/{arch}"
+            );
+        }
+
+        // Linux x64 is optional: OFF by default, ON with flag or env, overridden by --no-remote-desktop / feature_enabled=false.
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, false, false, false));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, true, false, false));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, false, false, true));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, true, true, true));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", false, true, false, true));
+
+        // Unsupported arch (e.g., linux/arm64) always skips cleanly.
+        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, false, false, false));
+        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, true, false, true));
+        assert!(!should_install_remote_desktop_on_install("win", "arm64", true, true, false, true));
+
+        // Env flag parser accepts 1/true/yes/on and rejects 0/false/other.
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_truthy_env_flag(Some(truthy)));
+        }
+        for falsy in ["", "0", "false", "no", "off", "random"] {
+            assert!(!parse_truthy_env_flag(Some(falsy)));
+        }
+        assert!(!parse_truthy_env_flag(None));
+    }
+
+    #[tokio::test]
+    async fn execute_install_runs_rd_after_cred_before_service_and_keeps_failure_non_fatal() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_rd_order_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let payload = sample_payload();
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+
+        // 1. Order check & success in JSON mode: redeem -> persist_cred -> copy_bin -> install_rd (receives cred) -> install_svc
+        let out_ok = execute_install_with(
+            &cfg,
+            InstallPlatform::Darwin,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| {
+                events.lock().unwrap().push("redeem");
+                async { Ok(sample_cred()) }
+            },
+            &|_| Ok(()),
+            &|_| {
+                events.lock().unwrap().push("persist_cred");
+                Ok(())
+            },
+            &|| {
+                events.lock().unwrap().push("copy_bin");
+                Ok(())
+            },
+            &|| {},
+            |cred| {
+                events.lock().unwrap().push("install_rd");
+                assert_eq!(cred.as_ref().and_then(|c| c.node_id.as_deref()), Some("1234567890"));
+                async { Ok(true) }
+            },
+            &|| {},
+            &|| {
+                events.lock().unwrap().push("install_svc");
+                Ok(dir.join("svc"))
+            },
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["redeem", "persist_cred", "copy_bin", "install_rd", "install_svc"]
+        );
+        assert_eq!(
+            out_ok,
+            InstallOutcome::CompletedJson {
+                binary_path: target_bin.to_string_lossy().into_owned(),
+                service_path: dir.join("svc").to_string_lossy().into_owned(),
+                remote_desktop_installed: true,
+            }
+        );
+
+        // 2. Non-fatal RD failure in JSON mode -> enrollment & service still succeed, single-line valid JSON reports remoteDesktopInstalled: false.
+        let svc_calls_on_rd_err = AtomicUsize::new(0);
+        let out_fail_json = execute_install_with(
+            &cfg,
+            InstallPlatform::Windows,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Err("download_failed: network unreachable".to_string()) },
+            &|| {},
+            &|| {
+                svc_calls_on_rd_err.fetch_add(1, Ordering::SeqCst);
+                Ok(dir.join("svc"))
+            },
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(svc_calls_on_rd_err.load(Ordering::SeqCst), 1);
+        let InstallOutcome::CompletedJson {
+            binary_path,
+            service_path,
+            remote_desktop_installed,
+        } = out_fail_json
+        else {
+            panic!("expected CompletedJson");
+        };
+        assert!(!remote_desktop_installed);
+        let line = format_install_json_value(&binary_path, &service_path, remote_desktop_installed).to_string();
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["remoteDesktopInstalled"], serde_json::Value::Bool(false));
+
+        // 3. Non-fatal RD failure in interactive mode -> install succeeds with bilingual warning in success block.
+        let out_fail_interactive = execute_install_with(
+            &cfg,
+            InstallPlatform::Windows,
+            "zh-CN",
+            true,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Err("not_available: rd artifact missing".to_string()) },
+            &|| {},
+            &|| Ok(dir.join("svc")),
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        let InstallOutcome::CompletedInteractive { success_block, .. } = out_fail_interactive else {
+            panic!("expected CompletedInteractive");
+        };
+        assert!(success_block.contains("IM.codes 注册成功"));
+        assert!(success_block.contains("远程桌面组件安装失败"));
+        assert!(success_block.contains("not_available: rd artifact missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_help_retains_single_line_install_json_contract_with_rd_flags() {
+        let help = usage_text();
+        let install_line = help
+            .lines()
+            .find(|line| line.contains("imcodes-edge install"))
+            .expect("install line in usage");
+        assert!(install_line.contains("--with-remote-desktop"));
+        assert!(install_line.contains("--no-remote-desktop"));
+        assert!(install_line.contains("--json"));
     }
 }
