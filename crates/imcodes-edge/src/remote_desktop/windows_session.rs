@@ -22,15 +22,16 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ACTIVE_USER_DESKTOP: &str = r"winsta0\default";
 pub const WINLOGON_DESKTOP: &str = r"winsta0\Winlogon";
 pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 pub const SYSTEM_PIPE_SECURITY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
-#[allow(dead_code)]
 pub const WINDOWS_RD_FIREWALL_RULE_NAME: &str = "imcodes-remote-desktop-worker";
+pub const WINDOWS_RD_FIREWALL_RULE_DESCRIPTION: &str = "IM.codes Remote Desktop Worker";
 pub const WINDOWS_RD_FIREWALL_TIMEOUT: Duration = Duration::from_secs(8);
 pub const WORKER_LOG_FILENAME: &str = "remote-desktop-worker.log";
 pub const WORKER_LOG_MAX_BYTES: u64 = 1024 * 1024;
@@ -234,14 +235,182 @@ pub fn open_worker_log_file_for_stdio(log_path: &Path) -> Result<File, String> {
         .map_err(|e| format!("worker_log_open:{e}"))
 }
 
+/// Appends one bounded JSONL diagnostic event from the host daemon directly into
+/// `<state_dir>\logs\remote-desktop-worker.log` without inheriting any cross-session
+/// file handles into the child worker process.
+pub fn append_worker_diagnostic_event(state_dir: &Path, event: &str, details: serde_json::Value) {
+    let log_path = worker_log_path(state_dir);
+    let Ok(mut file) = open_worker_log_file_for_stdio(&log_path) else {
+        return;
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut obj = serde_json::Map::new();
+    obj.insert("version".to_string(), serde_json::json!(1));
+    obj.insert("timestampMs".to_string(), serde_json::json!(ts_ms));
+    obj.insert("event".to_string(), serde_json::json!(event));
+    if let serde_json::Value::Object(extra) = details {
+        for (k, v) in extra {
+            if !matches!(k.as_str(), "version" | "timestampMs" | "event") {
+                obj.insert(k, v);
+            }
+        }
+    }
+    if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj)) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallRuleSnapshot {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub program: Option<String>,
+    pub direction_inbound: bool,
+    pub action_allow: bool,
+    pub enabled: bool,
+    pub profile_any: bool,
+    pub protocol_any: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallPlan {
+    pub remove_rule_names: Vec<String>,
+    pub ensure_allow_rule: bool,
+    pub allow_rule_name: String,
+    pub blocking_admin_conflicts: Vec<String>,
+}
+
+pub fn normalize_windows_exe_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"');
+    let replaced = trimmed.replace('/', "\\");
+    if replaced.len() > 3 && replaced.ends_with('\\') {
+        replaced.trim_end_matches('\\').to_string()
+    } else {
+        replaced
+    }
+}
+
+pub fn is_query_user_rule_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("tcp query user{") || lower.starts_with("udp query user{")
+}
+
+pub fn is_imcodes_managed_rule_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == WINDOWS_RD_FIREWALL_RULE_NAME {
+        return true;
+    }
+    if let Some(suffix) = lower.strip_prefix("imcodes-remote-desktop-worker-") {
+        return suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn fnv1a_32_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.to_ascii_lowercase().as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Path-scoped Windows Defender Firewall reconciliation planner:
+/// - Never selects or removes rules whose `program` differs from `target_exe`
+///   (even if `name` or `display_name` collides with `imcodes-remote-desktop-worker`).
+/// - Removes only (a) Windows auto-generated `Query User` rules (`TCP/UDP Query User{...}`)
+///   and (b) IM.codes' own stale/misconfigured managed rules matching `target_exe`.
+/// - Preserves any custom non-`Query User` administrator deny rule matching `target_exe`
+///   and records it in `blocking_admin_conflicts` without overriding it.
+pub fn plan_windows_firewall_reconcile(
+    rules: &[FirewallRuleSnapshot],
+    target_exe: &str,
+) -> FirewallPlan {
+    let norm_target = normalize_windows_exe_path(target_exe);
+    let mut remove_rule_names = Vec::new();
+    let mut blocking_admin_conflicts = Vec::new();
+    let mut has_valid_managed_allow = false;
+    let mut other_exe_owns_base_name = false;
+
+    for rule in rules {
+        let same_exe = rule
+            .program
+            .as_deref()
+            .map(|p| normalize_windows_exe_path(p).eq_ignore_ascii_case(&norm_target))
+            .unwrap_or(false);
+
+        if !same_exe {
+            if rule.name.eq_ignore_ascii_case(WINDOWS_RD_FIREWALL_RULE_NAME) {
+                other_exe_owns_base_name = true;
+            }
+            continue;
+        }
+
+        if is_query_user_rule_name(&rule.name) {
+            remove_rule_names.push(rule.name.clone());
+            continue;
+        }
+
+        let is_managed = is_imcodes_managed_rule_name(&rule.name)
+            && (rule.action_allow || rule.description == WINDOWS_RD_FIREWALL_RULE_DESCRIPTION);
+        if is_managed {
+            let exact_allow = rule.direction_inbound
+                && rule.action_allow
+                && rule.enabled
+                && rule.profile_any
+                && rule.protocol_any;
+            if exact_allow && !has_valid_managed_allow {
+                has_valid_managed_allow = true;
+            } else {
+                remove_rule_names.push(rule.name.clone());
+            }
+            continue;
+        }
+
+        if !rule.action_allow && rule.direction_inbound && rule.enabled {
+            let conflict_id = if !rule.name.is_empty() {
+                rule.name.clone()
+            } else {
+                rule.display_name.clone()
+            };
+            blocking_admin_conflicts.push(conflict_id);
+        }
+    }
+
+    let allow_rule_name = if other_exe_owns_base_name {
+        format!(
+            "{WINDOWS_RD_FIREWALL_RULE_NAME}-{}",
+            fnv1a_32_hex(&norm_target)
+        )
+    } else {
+        WINDOWS_RD_FIREWALL_RULE_NAME.to_string()
+    };
+
+    let ensure_allow_rule = !has_valid_managed_allow && blocking_admin_conflicts.is_empty();
+
+    FirewallPlan {
+        remove_rule_names,
+        ensure_allow_rule,
+        allow_rule_name,
+        blocking_admin_conflicts,
+    }
+}
+
 /// Static PowerShell script used by `ensure_windows_rd_firewall_allowed`.
 /// Receives the target binary path via `IMCODES_FW_EXE` env var (no string interpolation).
+/// Never removes rules by shared display name across different programs and preserves any
+/// explicit non-`Query User` administrator deny rules while logging conflicts.
 pub fn build_windows_firewall_ensure_script() -> &'static str {
     r#"$ErrorActionPreference = 'SilentlyContinue'
 $exeRaw = $env:IMCODES_FW_EXE
 if ([string]::IsNullOrWhiteSpace($exeRaw)) { exit 0 }
-$exe = [System.IO.Path]::GetFullPath($exeRaw).TrimEnd('\')
+$exe = [System.IO.Path]::GetFullPath($exeRaw).Trim().Trim('"').TrimEnd('\')
 $ruleName = 'imcodes-remote-desktop-worker'
+$ruleDesc = 'IM.codes Remote Desktop Worker'
 
 try {
   Get-CimInstance Win32_Process -Filter "Name='rundll32.exe'" | ForEach-Object {
@@ -253,61 +422,69 @@ try {
 } catch {}
 
 try {
-  $fw = New-Object -ComObject HNetCfg.FwPolicy2
-  $rules = @($fw.Rules)
-  $matchingAllow = 0
-  $needsCleanup = $false
-  foreach ($r in $rules) {
-    $app = $r.ApplicationName
-    if (-not $app) { continue }
-    $normApp = [System.Environment]::ExpandEnvironmentVariables($app).Trim().Trim('"')
-    try { $normApp = [System.IO.Path]::GetFullPath($normApp).TrimEnd('\') } catch {}
-    $sameExe = [string]::Equals($normApp, $exe, [System.StringComparison]::OrdinalIgnoreCase)
-    $sameName = [string]::Equals($r.Name, $ruleName, [System.StringComparison]::OrdinalIgnoreCase)
-    if ($sameExe -and $r.Action -eq 0) {
-      $needsCleanup = $true
-    } elseif ($sameName) {
-      if ($sameExe -and $r.Direction -eq 1 -and $r.Action -eq 1 -and $r.Enabled -and (($r.Profiles -band 7) -eq 7) -and $r.Protocol -eq 256) {
-        $matchingAllow++
+  Import-Module NetSecurity -ErrorAction Stop
+  $filters = @(Get-NetFirewallApplicationFilter -ErrorAction Stop)
+  $sameExeIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $otherExeOwnsBaseName = $false
+  foreach ($f in $filters) {
+    $p = $f.Program
+    if (-not $p) { continue }
+    $np = [System.Environment]::ExpandEnvironmentVariables($p).Trim().Trim('"')
+    try { $np = [System.IO.Path]::GetFullPath($np).TrimEnd('\') } catch {}
+    $id = [string]$f.InstanceID
+    if ([string]::Equals($np, $exe, [System.StringComparison]::OrdinalIgnoreCase)) {
+      [void]$sameExeIds.Add($id)
+    } elseif ([string]::Equals($id, $ruleName, [System.StringComparison]::OrdinalIgnoreCase)) {
+      $otherExeOwnsBaseName = $true
+    }
+  }
+
+  $hasValidAllow = $false
+  $hasAdminConflict = $false
+  $removeIds = New-Object 'System.Collections.Generic.List[string]'
+
+  foreach ($id in $sameExeIds) {
+    $r = Get-NetFirewallRule -Name $id -ErrorAction SilentlyContinue
+    if (-not $r) { continue }
+    $isQueryUser = ($r.Name -imatch '^(TCP|UDP) Query User\{')
+    $isManaged = ($r.Name -imatch '^imcodes-remote-desktop-worker(-[0-9a-f]{8})?$') -and ($r.Action -eq 'Allow' -or [string]::Equals($r.Description, $ruleDesc, [System.StringComparison]::Ordinal))
+    if ($isQueryUser) {
+      $removeIds.Add($r.Name)
+    } elseif ($isManaged) {
+      $pf = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $r -ErrorAction SilentlyContinue
+      $protoAny = ($null -ne $pf -and [string]::Equals([string]$pf.Protocol, 'Any', [System.StringComparison]::OrdinalIgnoreCase))
+      $profileStr = [string]$r.Profile
+      $profileAny = ($profileStr -imatch 'Any') -or (($profileStr -imatch 'Domain') -and ($profileStr -imatch 'Private') -and ($profileStr -imatch 'Public'))
+      $exact = ($r.Direction -eq 'Inbound') -and ($r.Action -eq 'Allow') -and ($r.Enabled -eq 'True') -and $profileAny -and $protoAny
+      if ($exact -and (-not $hasValidAllow)) {
+        $hasValidAllow = $true
       } else {
-        $needsCleanup = $true
+        $removeIds.Add($r.Name)
       }
+    } elseif (($r.Action -eq 'Block') -and ($r.Direction -eq 'Inbound') -and ($r.Enabled -eq 'True')) {
+      $hasAdminConflict = $true
+      [Console]::Error.WriteLine(('IMCODES_FW_CONFLICT:' + $r.Name))
     }
   }
-  if (-not $needsCleanup -and $matchingAllow -eq 1) {
-    exit 0
+
+  foreach ($rid in $removeIds) {
+    Remove-NetFirewallRule -Name $rid -ErrorAction SilentlyContinue
   }
-  $namesToRemove = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($r in $rules) {
-    $app = $r.ApplicationName
-    $sameExe = $false
-    if ($app) {
-      $normApp = [System.Environment]::ExpandEnvironmentVariables($app).Trim().Trim('"')
-      try { $normApp = [System.IO.Path]::GetFullPath($normApp).TrimEnd('\') } catch {}
-      $sameExe = [string]::Equals($normApp, $exe, [System.StringComparison]::OrdinalIgnoreCase)
+
+  if ((-not $hasValidAllow) -and (-not $hasAdminConflict)) {
+    $targetRuleName = if ($otherExeOwnsBaseName) {
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($exe.ToLowerInvariant())
+      $hash = ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+      $ruleName + '-' + $hash.Substring(0, 8)
+    } else {
+      $ruleName
     }
-    $sameName = [string]::Equals($r.Name, $ruleName, [System.StringComparison]::OrdinalIgnoreCase)
-    if (($sameExe -and $r.Action -eq 0) -or $sameName) {
-      [void]$namesToRemove.Add($r.Name)
-    }
+    New-NetFirewallRule -Name $targetRuleName -DisplayName $ruleName -Description $ruleDesc -Direction Inbound -Action Allow -Profile Any -Protocol Any -Program $exe -Enabled True -ErrorAction Stop | Out-Null
   }
-  foreach ($n in $namesToRemove) {
-    for ($i = 0; $i -lt 32; $i++) {
-      $still = @($fw.Rules | Where-Object { [string]::Equals($_.Name, $n, [System.StringComparison]::OrdinalIgnoreCase) })
-      if ($still.Count -eq 0) { break }
-      $fw.Rules.Remove($n)
-    }
-  }
-  $rule = New-Object -ComObject HNetCfg.FWRule
-  $rule.Name = $ruleName
-  $rule.ApplicationName = $exe
-  $rule.Direction = 1
-  $rule.Action = 1
-  $rule.Protocol = 256
-  $rule.Profiles = 0x7fffffff
-  $rule.Enabled = $true
-  $fw.Rules.Add($rule)
-} catch {}
+} catch {
+  [Console]::Error.WriteLine(('IMCODES_FW_ERROR:' + $_.Exception.Message))
+}
 exit 0"#
 }
 
@@ -340,18 +517,28 @@ pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
     .env("IMCODES_FW_EXE", worker_exe.as_os_str())
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
     .kill_on_drop(true)
     .creation_flags(0x0800_0000);
 
     match tokio::time::timeout(WINDOWS_RD_FIREWALL_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => {}
         Ok(Ok(out)) => {
-            eprintln!(
-                "[imcodes-edge][rd-firewall] non-fatal exit code={:?} worker={}",
-                out.status.code(),
-                worker_exe.display()
-            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if line.starts_with("IMCODES_FW_CONFLICT:") || line.starts_with("IMCODES_FW_ERROR:") {
+                    eprintln!(
+                        "[imcodes-edge][rd-firewall] {line} worker={}",
+                        worker_exe.display()
+                    );
+                }
+            }
+            if !out.status.success() {
+                eprintln!(
+                    "[imcodes-edge][rd-firewall] non-fatal exit code={:?} worker={}",
+                    out.status.code(),
+                    worker_exe.display()
+                );
+            }
         }
         Ok(Err(err)) => {
             eprintln!(
@@ -483,14 +670,12 @@ pub fn build_worker_command_line(
 #[cfg(windows)]
 mod win32 {
     use super::{
-        build_worker_command_line, open_worker_log_file_for_stdio, select_console_session_plan,
-        ConsoleSessionPlan, WtsSessionCandidate, WtsSessionState, LOCAL_SYSTEM_SID,
-        SYSTEM_PIPE_SECURITY_SDDL,
+        build_worker_command_line, select_console_session_plan, ConsoleSessionPlan,
+        WtsSessionCandidate, WtsSessionState, LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
     };
     use std::ffi::c_void;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
@@ -515,12 +700,8 @@ mod win32 {
     const TOKEN_SESSION_ID_CLASS: i32 = 12;
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
-    const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
-    const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
     const SW_HIDE: WORD = 0;
-    const HANDLE_FLAG_INHERIT: DWORD = 0x0000_0001;
-    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const INFINITE: DWORD = 0xFFFF_FFFF;
     const SDDL_REVISION_1: DWORD = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
@@ -566,13 +747,6 @@ mod win32 {
 
     #[repr(C)]
     #[allow(non_snake_case)]
-    struct STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW,
-        lpAttributeList: LPVOID,
-    }
-
-    #[repr(C)]
-    #[allow(non_snake_case)]
     struct PROCESS_INFORMATION {
         hProcess: HANDLE,
         hThread: HANDLE,
@@ -590,23 +764,6 @@ mod win32 {
         fn WTSGetActiveConsoleSessionId() -> DWORD;
         fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
-        fn SetHandleInformation(hObject: HANDLE, dwMask: DWORD, dwFlags: DWORD) -> BOOL;
-        fn InitializeProcThreadAttributeList(
-            lpAttributeList: LPVOID,
-            dwAttributeCount: DWORD,
-            dwFlags: DWORD,
-            lpSize: *mut usize,
-        ) -> BOOL;
-        fn UpdateProcThreadAttribute(
-            lpAttributeList: LPVOID,
-            dwFlags: DWORD,
-            Attribute: usize,
-            lpValue: *const c_void,
-            cbSize: usize,
-            lpPreviousValue: LPVOID,
-            lpReturnSize: *mut usize,
-        ) -> BOOL;
-        fn DeleteProcThreadAttributeList(lpAttributeList: LPVOID);
     }
 
     #[link(name = "advapi32")]
@@ -746,78 +903,6 @@ mod win32 {
         }
     }
 
-    struct ProcThreadAttrListGuard {
-        buf: Vec<u8>,
-        initialized: bool,
-    }
-
-    impl ProcThreadAttrListGuard {
-        fn for_single_handle(handle: HANDLE) -> Result<(Self, *mut HANDLE), String> {
-            let mut size: usize = 0;
-            unsafe {
-                let _ = InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
-            }
-            if size == 0 {
-                return Err(format!(
-                    "init_proc_thread_attr_size_failed:{}",
-                    io::Error::last_os_error()
-                ));
-            }
-            let mut guard = Self {
-                buf: vec![0u8; size],
-                initialized: false,
-            };
-            let ok = unsafe {
-                InitializeProcThreadAttributeList(
-                    guard.buf.as_mut_ptr().cast::<c_void>(),
-                    1,
-                    0,
-                    &mut size,
-                )
-            };
-            if ok == 0 {
-                return Err(format!(
-                    "init_proc_thread_attr_failed:{}",
-                    io::Error::last_os_error()
-                ));
-            }
-            guard.initialized = true;
-            let boxed_handle = Box::new(handle);
-            let ok = unsafe {
-                UpdateProcThreadAttribute(
-                    guard.buf.as_mut_ptr().cast::<c_void>(),
-                    0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    (&*boxed_handle as *const HANDLE).cast::<c_void>(),
-                    std::mem::size_of::<HANDLE>(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                return Err(format!(
-                    "update_proc_thread_attr_failed:{}",
-                    io::Error::last_os_error()
-                ));
-            }
-            Ok((guard, Box::into_raw(boxed_handle)))
-        }
-
-        fn as_ptr(&mut self) -> LPVOID {
-            self.buf.as_mut_ptr().cast::<c_void>()
-        }
-    }
-
-    impl Drop for ProcThreadAttrListGuard {
-        fn drop(&mut self) {
-            if self.initialized {
-                unsafe {
-                    DeleteProcThreadAttributeList(self.buf.as_mut_ptr().cast::<c_void>());
-                }
-            }
-        }
-    }
-
     #[derive(Clone)]
     pub struct SystemSessionWorkerProcess {
         process_handle: Arc<OwnedHandle>,
@@ -851,6 +936,10 @@ mod win32 {
     }
 
     impl PreparedSystemSessionLaunch {
+        pub fn plan(&self) -> ConsoleSessionPlan {
+            self.plan
+        }
+
         pub fn create_secured_named_pipe(&self, pipe_path: &str) -> Result<NamedPipeServer, String> {
             let sddl_wide = to_wide_null(SYSTEM_PIPE_SECURITY_SDDL);
             let mut sd_ptr: LPVOID = ptr::null_mut();
@@ -886,12 +975,13 @@ mod win32 {
             .map_err(|e| format!("named_pipe_create:{e}"))
         }
 
+        /// Spawns the console-session worker using `CreateProcessAsUserW` with
+        /// `bInheritHandles = 0` (`FALSE`) as required by Windows across WTS sessions.
         pub fn spawn_worker(
             self,
             worker_exe: &Path,
             pipe_path: &str,
             nonce: &str,
-            log_path: Option<&Path>,
         ) -> Result<SystemSessionWorkerProcess, String> {
             let mut raw_env: LPVOID = ptr::null_mut();
             let env_ok =
@@ -913,80 +1003,31 @@ mod win32 {
             // CreateProcessAsUserW requires mutable UTF-16 lpCommandLine.
             let mut cmd_wide = to_wide_null(&cmd_str);
 
-            let log_file = log_path.and_then(|p| match open_worker_log_file_for_stdio(p) {
-                Ok(file) => Some(file),
-                Err(err) => {
-                    eprintln!(
-                        "[imcodes-edge][rd-worker-log] non-fatal open error={err} path={}",
-                        p.display()
-                    );
-                    None
-                }
-            });
-
-            let mut attr_setup: Option<(ProcThreadAttrListGuard, *mut HANDLE, HANDLE)> = None;
-            if let Some(ref file) = log_file {
-                let raw_handle = file.as_raw_handle().cast::<c_void>();
-                let inherit_ok = unsafe {
-                    SetHandleInformation(raw_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
-                };
-                if inherit_ok != 0 {
-                    match ProcThreadAttrListGuard::for_single_handle(raw_handle) {
-                        Ok((guard, boxed_ptr)) => {
-                            attr_setup = Some((guard, boxed_ptr, raw_handle));
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[imcodes-edge][rd-worker-log] non-fatal attr error={err}"
-                            );
-                        }
-                    }
-                }
-            }
-
-            let mut si_ex = STARTUPINFOEXW {
-                StartupInfo: STARTUPINFOW {
-                    cb: if attr_setup.is_some() {
-                        std::mem::size_of::<STARTUPINFOEXW>() as DWORD
-                    } else {
-                        std::mem::size_of::<STARTUPINFOW>() as DWORD
-                    },
-                    lpReserved: ptr::null_mut(),
-                    lpDesktop: desktop_wide.as_mut_ptr(),
-                    lpTitle: ptr::null_mut(),
-                    dwX: 0,
-                    dwY: 0,
-                    dwXSize: 0,
-                    dwYSize: 0,
-                    dwXCountChars: 0,
-                    dwYCountChars: 0,
-                    dwFillAttribute: 0,
-                    dwFlags: if attr_setup.is_some() {
-                        STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES
-                    } else {
-                        STARTF_USESHOWWINDOW
-                    },
-                    wShowWindow: SW_HIDE,
-                    cbReserved2: 0,
-                    lpReserved2: ptr::null_mut(),
-                    hStdInput: ptr::null_mut(),
-                    hStdOutput: attr_setup.as_ref().map(|x| x.2).unwrap_or(ptr::null_mut()),
-                    hStdError: attr_setup.as_ref().map(|x| x.2).unwrap_or(ptr::null_mut()),
-                },
-                lpAttributeList: ptr::null_mut(),
+            let mut si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+                lpReserved: ptr::null_mut(),
+                lpDesktop: desktop_wide.as_mut_ptr(),
+                lpTitle: ptr::null_mut(),
+                dwX: 0,
+                dwY: 0,
+                dwXSize: 0,
+                dwYSize: 0,
+                dwXCountChars: 0,
+                dwYCountChars: 0,
+                dwFillAttribute: 0,
+                dwFlags: STARTF_USESHOWWINDOW,
+                wShowWindow: SW_HIDE,
+                cbReserved2: 0,
+                lpReserved2: ptr::null_mut(),
+                hStdInput: ptr::null_mut(),
+                hStdOutput: ptr::null_mut(),
+                hStdError: ptr::null_mut(),
             };
 
             let mut creation_flags = CREATE_NO_WINDOW;
             if !env_guard.0.is_null() {
                 creation_flags |= CREATE_UNICODE_ENVIRONMENT;
             }
-            let b_inherit: BOOL = if let Some((ref mut guard, _, _)) = attr_setup {
-                si_ex.lpAttributeList = guard.as_ptr();
-                creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
-                1
-            } else {
-                0
-            };
 
             let mut pi = PROCESS_INFORMATION {
                 hProcess: ptr::null_mut(),
@@ -995,6 +1036,7 @@ mod win32 {
                 dwThreadId: 0,
             };
 
+            // Microsoft CreateProcessAsUserW docs require bInheritHandles == FALSE across sessions.
             let ok = unsafe {
                 CreateProcessAsUserW(
                     self.primary_token.as_raw(),
@@ -1002,30 +1044,19 @@ mod win32 {
                     cmd_wide.as_mut_ptr(),
                     ptr::null(),
                     ptr::null(),
-                    b_inherit,
+                    0,
                     creation_flags,
                     env_guard.0,
                     ptr::null(),
-                    (&mut si_ex as *mut STARTUPINFOEXW).cast::<STARTUPINFOW>(),
+                    &mut si,
                     &mut pi,
                 )
             };
-            let spawn_err = if ok == 0 {
-                Some(io::Error::last_os_error())
-            } else {
-                None
-            };
-
-            if let Some((guard, boxed_ptr, _)) = attr_setup {
-                drop(guard);
-                unsafe {
-                    drop(Box::from_raw(boxed_ptr));
-                }
-            }
-            drop(log_file);
-
-            if let Some(err) = spawn_err {
-                return Err(format!("create_process_as_user_failed:{err}"));
+            if ok == 0 {
+                return Err(format!(
+                    "create_process_as_user_failed:{}",
+                    io::Error::last_os_error()
+                ));
             }
 
             let _thread_guard = OwnedHandle::from_raw(pi.hThread);
@@ -1484,19 +1515,112 @@ mod tests {
     }
 
     #[test]
-    fn firewall_script_cleans_block_rules_popup_and_uses_env_var_idempotently() {
+    fn firewall_planner_preserves_custom_admin_deny_and_same_name_other_program_rules() {
+        let target_exe = r"C:\ProgramData\imcodes-node\remote-desktop-worker\win32-x64\imcodes-remote-desktop-worker.exe";
+        let unrelated_exe = r"D:\CorpTools\imcodes-remote-desktop-worker.exe";
+
+        // Case 1: Simulated table with:
+        // - Windows auto-generated Query User Block rules for our exact exe -> MUST remove
+        // - Unrelated program sharing the exact DisplayName AND Name -> MUST preserve untouched
+        // - Stale IM.codes rule on different profile -> MUST refresh via scoped path rule
+        let rules_with_query_user = vec![
+            FirewallRuleSnapshot {
+                name: format!("TCP Query User{{11111111-2222-3333-4444-555555555555}}{target_exe}"),
+                display_name: "imcodes-remote-desktop-worker".to_string(),
+                description: String::new(),
+                program: Some(target_exe.to_string()),
+                direction_inbound: true,
+                action_allow: false,
+                enabled: true,
+                profile_any: false,
+                protocol_any: false,
+            },
+            FirewallRuleSnapshot {
+                name: format!("UDP Query User{{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}}{target_exe}"),
+                display_name: "imcodes-remote-desktop-worker".to_string(),
+                description: String::new(),
+                program: Some(target_exe.to_string()),
+                direction_inbound: true,
+                action_allow: false,
+                enabled: true,
+                profile_any: false,
+                protocol_any: false,
+            },
+            FirewallRuleSnapshot {
+                name: "imcodes-remote-desktop-worker".to_string(),
+                display_name: "imcodes-remote-desktop-worker".to_string(),
+                description: "Corp app".to_string(),
+                program: Some(unrelated_exe.to_string()),
+                direction_inbound: true,
+                action_allow: false,
+                enabled: true,
+                profile_any: true,
+                protocol_any: true,
+            },
+        ];
+        let plan1 = plan_windows_firewall_reconcile(&rules_with_query_user, target_exe);
+        assert_eq!(plan1.remove_rule_names.len(), 2);
+        assert!(plan1.remove_rule_names[0].starts_with("TCP Query User{"));
+        assert!(plan1.remove_rule_names[1].starts_with("UDP Query User{"));
+        assert!(plan1
+            .remove_rule_names
+            .iter()
+            .all(|n| n != "imcodes-remote-desktop-worker"));
+        assert!(plan1.ensure_allow_rule);
+        assert!(plan1.allow_rule_name.starts_with("imcodes-remote-desktop-worker-"));
+        assert!(plan1.blocking_admin_conflicts.is_empty());
+
+        // Case 2: Explicit administrator custom deny rule on exact target_exe (NOT Query User)
+        // MUST be preserved untouched and reported in blocking_admin_conflicts; no Allow rule forced.
+        let rules_with_admin_deny = vec![FirewallRuleSnapshot {
+            name: "CorpPolicy_BlockRemoteDesktop".to_string(),
+            display_name: "Block IM.codes RD".to_string(),
+            description: "IT policy".to_string(),
+            program: Some(target_exe.to_string()),
+            direction_inbound: true,
+            action_allow: false,
+            enabled: true,
+            profile_any: true,
+            protocol_any: true,
+        }];
+        let plan2 = plan_windows_firewall_reconcile(&rules_with_admin_deny, target_exe);
+        assert!(plan2.remove_rule_names.is_empty());
+        assert!(!plan2.ensure_allow_rule);
+        assert_eq!(
+            plan2.blocking_admin_conflicts,
+            vec!["CorpPolicy_BlockRemoteDesktop".to_string()]
+        );
+
+        // Case 3: Idempotent steady-state when clean Inbound Allow already exists -> no-op.
+        let clean_rules = vec![FirewallRuleSnapshot {
+            name: "imcodes-remote-desktop-worker".to_string(),
+            display_name: "imcodes-remote-desktop-worker".to_string(),
+            description: WINDOWS_RD_FIREWALL_RULE_DESCRIPTION.to_string(),
+            program: Some(target_exe.to_ascii_lowercase()),
+            direction_inbound: true,
+            action_allow: true,
+            enabled: true,
+            profile_any: true,
+            protocol_any: true,
+        }];
+        let plan3 = plan_windows_firewall_reconcile(&clean_rules, target_exe);
+        assert!(plan3.remove_rule_names.is_empty());
+        assert!(!plan3.ensure_allow_rule);
+        assert!(plan3.blocking_admin_conflicts.is_empty());
+
+        // Case 4: Verify generated PowerShell script enforces the same invariants cleanly.
         let script = build_windows_firewall_ensure_script();
         assert!(script.contains("$env:IMCODES_FW_EXE"));
-        assert!(script.contains("HNetCfg.FwPolicy2"));
-        assert!(script.contains("HNetCfg.FWRule"));
+        assert!(script.contains("^(TCP|UDP) Query User\\{"));
+        assert!(script.contains("Get-NetFirewallApplicationFilter"));
+        assert!(script.contains("Remove-NetFirewallRule -Name $rid"));
+        assert!(script.contains("IMCODES_FW_CONFLICT:"));
         assert!(script.contains("FirewallControlPanel\\.dll"));
-        assert!(script.contains("imcodes-remote-desktop-worker"));
-        assert!(script.contains("$rule.Profiles = 0x7fffffff"));
-        assert!(script.contains("if (-not $needsCleanup -and $matchingAllow -eq 1)"));
+        assert!(!script.contains("FwPolicy2"));
     }
 
     #[test]
-    fn worker_log_helper_creates_appends_and_rotates_under_state_dir() {
+    fn worker_log_helper_creates_appends_rotates_and_records_host_jsonl_events() {
         let dir = std::env::temp_dir().join(format!("rd_win_log_{}", Uuid::new_v4()));
         let log_path = worker_log_path(&dir);
         assert_eq!(
@@ -1504,23 +1628,29 @@ mod tests {
             dir.join("logs").join("remote-desktop-worker.log")
         );
 
-        {
-            use std::io::Write;
-            let mut f = open_worker_log_file_for_stdio(&log_path).expect("create log file");
-            writeln!(f, "line1").unwrap();
-        }
-        {
-            use std::io::Write;
-            let mut f = open_worker_log_file_for_stdio(&log_path).expect("append log file");
-            writeln!(f, "line2").unwrap();
-        }
+        append_worker_diagnostic_event(
+            &dir,
+            "spawn_verified",
+            serde_json::json!({ "pid": 4242, "desktop": r"winsta0\default" }),
+        );
+        append_worker_diagnostic_event(
+            &dir,
+            "handshake_ready",
+            serde_json::json!({ "pid": 4242 }),
+        );
         let contents = fs::read_to_string(&log_path).unwrap();
-        assert_eq!(contents, "line1\nline2\n");
+        let lines: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["event"], "spawn_verified");
+        assert_eq!(lines[0]["pid"], 4242);
+        assert_eq!(lines[1]["event"], "handshake_ready");
 
         // Exceed 1 MiB threshold -> next open rotates cleanly to .log.1
         fs::write(&log_path, vec![b'x'; (WORKER_LOG_MAX_BYTES as usize) + 16]).unwrap();
         {
-            use std::io::Write;
             let mut f = open_worker_log_file_for_stdio(&log_path).expect("rotate log file");
             writeln!(f, "after_rotate").unwrap();
         }

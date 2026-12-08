@@ -822,7 +822,21 @@ async fn ensure_worker_started(
                         crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(msg) => {
                             send_current_outbound(&inner_ev, msg);
                         }
-                        crate::remote_desktop::ipc::WorkerInboundOutcome::Crash(_crash) => {
+                        crate::remote_desktop::ipc::WorkerInboundOutcome::Crash(crash) => {
+                            #[cfg(target_os = "windows")]
+                            crate::remote_desktop::windows_session::append_worker_diagnostic_event(
+                                &inner_ev.cfg.state_dir,
+                                "crash_frame",
+                                serde_json::json!({
+                                    "connectionGeneration": gen_id,
+                                    "workerPid": crash.pid,
+                                    "exceptionCode": crash.exception_code,
+                                    "module": crash.module,
+                                    "moduleOffset": crash.module_offset,
+                                }),
+                            );
+                            #[cfg(not(target_os = "windows"))]
+                            let _ = crash;
                             cleanup_worker_generation_and_fail_sessions(
                                 &inner_ev,
                                 Some(gen_id),
@@ -840,6 +854,16 @@ async fn ensure_worker_started(
                     } else {
                         REMOTE_DESKTOP_TERMINAL_WORKER_FAILED
                     };
+                    #[cfg(target_os = "windows")]
+                    crate::remote_desktop::windows_session::append_worker_diagnostic_event(
+                        &inner_ev.cfg.state_dir,
+                        "pipe_close",
+                        serde_json::json!({
+                            "connectionGeneration": gen_id,
+                            "reason": reason,
+                            "terminalReason": term_reason,
+                        }),
+                    );
                     cleanup_worker_generation_and_fail_sessions(
                         &inner_ev,
                         Some(gen_id),

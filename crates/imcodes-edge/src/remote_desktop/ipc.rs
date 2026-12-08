@@ -2917,7 +2917,21 @@ pub async fn spawn_windows_named_pipe_worker(
     let pipe_path = windows_pipe_path(pipe_suffix);
     let nonce = generate_nonce_b64url();
     let log_path = super::windows_session::worker_log_path(state_dir);
-    let prepared = super::windows_session::prepare_system_session_launch()?;
+    let prepared = match super::windows_session::prepare_system_session_launch() {
+        Ok(p) => p,
+        Err(err) => {
+            super::windows_session::append_worker_diagnostic_event(
+                state_dir,
+                "spawn_failed",
+                serde_json::json!({
+                    "connectionGeneration": connection_generation,
+                    "stage": "prepare_system_session_launch",
+                    "error": err,
+                }),
+            );
+            return Err(err);
+        }
+    };
 
     let server = match prepared.as_ref() {
         Some(system_launch) => system_launch.create_secured_named_pipe(&pipe_path)?,
@@ -2929,15 +2943,55 @@ pub async fn spawn_windows_named_pipe_worker(
     };
 
     let (exit_tx, exit_rx) = watch::channel(false);
+    let state_dir_exit = state_dir.to_path_buf();
     let (child_pid, launch_guard) = match prepared {
         Some(system_launch) => {
-            let proc_handle =
-                system_launch.spawn_worker(worker_exe, &pipe_path, &nonce, Some(&log_path))?;
+            let plan = system_launch.plan();
+            let proc_handle = match system_launch.spawn_worker(worker_exe, &pipe_path, &nonce) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    super::windows_session::append_worker_diagnostic_event(
+                        state_dir,
+                        "spawn_failed",
+                        serde_json::json!({
+                            "connectionGeneration": connection_generation,
+                            "stage": "spawn_system_worker",
+                            "sessionId": plan.session_id(),
+                            "desktop": plan.desktop(),
+                            "secureConsole": plan.secure_console(),
+                            "error": err,
+                        }),
+                    );
+                    return Err(err);
+                }
+            };
             let pid = proc_handle.pid();
+            super::windows_session::append_worker_diagnostic_event(
+                state_dir,
+                "spawn_verified",
+                serde_json::json!({
+                    "connectionGeneration": connection_generation,
+                    "workerPid": pid,
+                    "mode": "system_console",
+                    "sessionId": plan.session_id(),
+                    "desktop": plan.desktop(),
+                    "secureConsole": plan.secure_console(),
+                    "stdio": "ignored_cross_session",
+                }),
+            );
             let wait_handle = proc_handle.clone();
             let exit_tx_wait = exit_tx.clone();
             let wait_task = tokio::task::spawn_blocking(move || {
                 wait_handle.wait_exit();
+                super::windows_session::append_worker_diagnostic_event(
+                    &state_dir_exit,
+                    "process_exit",
+                    serde_json::json!({
+                        "connectionGeneration": connection_generation,
+                        "workerPid": pid,
+                        "mode": "system_console",
+                    }),
+                );
                 let _ = exit_tx_wait.send(true);
             });
             let guard = PendingWorkerLaunchGuard::new(
@@ -2956,20 +3010,65 @@ pub async fn spawn_windows_named_pipe_worker(
                 .stdout(stdout_cfg)
                 .stderr(stderr_cfg)
                 .creation_flags(0x0800_0000);
-            let mut child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    let err = format!("windows_worker_spawn:{e}");
+                    super::windows_session::append_worker_diagnostic_event(
+                        state_dir,
+                        "spawn_failed",
+                        serde_json::json!({
+                            "connectionGeneration": connection_generation,
+                            "stage": "spawn_same_session_fallback",
+                            "error": err,
+                        }),
+                    );
+                    return Err(err);
+                }
+            };
             let pid = child.id();
+            super::windows_session::append_worker_diagnostic_event(
+                state_dir,
+                "spawn_verified",
+                serde_json::json!({
+                    "connectionGeneration": connection_generation,
+                    "workerPid": pid,
+                    "mode": "same_session_fallback",
+                    "stdio": "redirected_same_session",
+                }),
+            );
             let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let exit_tx_wait = exit_tx.clone();
             let wait_task = tokio::spawn(async move {
                 tokio::select! {
                     res = child.wait() => {
-                        if res.is_ok() {
+                        if let Ok(status) = res {
+                            super::windows_session::append_worker_diagnostic_event(
+                                &state_dir_exit,
+                                "process_exit",
+                                serde_json::json!({
+                                    "connectionGeneration": connection_generation,
+                                    "workerPid": pid,
+                                    "mode": "same_session_fallback",
+                                    "exitCode": status.code(),
+                                }),
+                            );
                             let _ = exit_tx_wait.send(true);
                         }
                     }
                     Ok(()) = &mut cancel_rx => {
                         let _ = child.start_kill();
                         let _ = child.wait().await;
+                        super::windows_session::append_worker_diagnostic_event(
+                            &state_dir_exit,
+                            "process_exit",
+                            serde_json::json!({
+                                "connectionGeneration": connection_generation,
+                                "workerPid": pid,
+                                "mode": "same_session_fallback",
+                                "cancelled": true,
+                            }),
+                        );
                         let _ = exit_tx_wait.send(true);
                     }
                 }
@@ -2989,6 +3088,15 @@ pub async fn spawn_windows_named_pipe_worker(
         .map_err(|_| "named_pipe_connect_timeout".to_string())
         .and_then(|res| res.map_err(|e| format!("named_pipe_connect:{e}")))
     {
+        super::windows_session::append_worker_diagnostic_event(
+            state_dir,
+            "pipe_connect_error",
+            serde_json::json!({
+                "connectionGeneration": connection_generation,
+                "workerPid": child_pid,
+                "error": err,
+            }),
+        );
         launch_guard.cancel_and_wait(Duration::from_secs(2)).await;
         return Err(err);
     }
@@ -3020,8 +3128,27 @@ pub async fn spawn_windows_named_pipe_worker(
         .map_err(|_| "named_pipe_handshake_dropped".to_string())
         .and_then(|res| res)
     {
-        Ok(pid) => pid,
+        Ok(pid) => {
+            super::windows_session::append_worker_diagnostic_event(
+                state_dir,
+                "handshake_ready",
+                serde_json::json!({
+                    "connectionGeneration": connection_generation,
+                    "workerPid": pid.or(child_pid),
+                }),
+            );
+            pid
+        }
         Err(err) => {
+            super::windows_session::append_worker_diagnostic_event(
+                state_dir,
+                "handshake_failed",
+                serde_json::json!({
+                    "connectionGeneration": connection_generation,
+                    "workerPid": child_pid,
+                    "error": err,
+                }),
+            );
             launch_guard.cancel_and_wait(Duration::from_secs(2)).await;
             return Err(err);
         }
