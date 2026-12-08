@@ -577,7 +577,13 @@ import {
   type PendingSharedSessionUpload,
   type SharedPayload,
 } from './services/share-receiver.js';
-import { buildLiveActivityProjection, normalizeLiveActivityCount } from '@shared/live-activity.js';
+import {
+  buildLiveActivityProjection,
+  mergeCrossServerActiveBrains,
+  normalizeLiveActivityCount,
+  shouldSuppressLiveActivityCompletionAlert,
+  type LiveActivitySwitchTrackerSnapshot,
+} from '@shared/live-activity.js';
 import {
   getNativeProLiveActivityPreferences,
   hasNativeProPlugin,
@@ -586,6 +592,7 @@ import {
   resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
   setNativeProLiveActivityPreferences,
+  shouldSkipNativeProLiveActivityUpdate,
   subscribeNativeProEvents,
   updateNativeProLiveActivity,
 } from './pro-extension.js';
@@ -15389,8 +15396,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return map;
   }, [globalTaskSnapshot.servers, unifiedServers]));
   const lastNativeProLiveActivityKeyRef = useRef('');
+  const lastNativeProLiveActivityStateRef = useRef<LiveActivitySwitchTrackerSnapshot | null>(null);
   useEffect(() => {
     if (!hasNativeProPlugin()) return;
+    if (shouldSkipNativeProLiveActivityUpdate(selectedServerId, sessionsLoaded)) return;
     const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     const sid = selectedServerId?.trim() || '';
     const locale = resolveAppPreferredLiveActivityLocale({
@@ -15409,16 +15418,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const detailKind = useHintDetail ? hint?.detailKind : (brainText ? 'reply' : hint?.detailKind);
         return {
           ...session,
+          ...(sid ? { serverId: sid } : {}),
           ...(detail ? { detail } : {}),
           ...(detail && detailKind ? { detailKind } : {}),
           ...(hint?.startedAt !== undefined ? { startedAt: hint.startedAt } : {}),
         };
       });
-    const runningMain = visibleMainSessionsWithDetail.filter((session) => isWorkingSessionState(session.state));
+    const mergedMainSessions = mergeCrossServerActiveBrains({
+      selectedServerId: sid,
+      selectedMainSessions: visibleMainSessionsWithDetail,
+      globalBrains: globalTaskSnapshot.brains,
+      getBrainDetail: (serverId, sessionName) => globalTaskSnapshot.latestBrainTexts[brainKey(serverId, sessionName)]?.text,
+      isIncognitoSession: isIncognitoMainSessionName,
+    });
+    const runningMain = mergedMainSessions.filter((session) => isWorkingSessionState(session.state));
     const runningSubs = subSessions.filter((session) => isWorkingSessionState(session.state));
     const projection = buildLiveActivityProjection(
       {
-        visibleMainSessions: visibleMainSessionsWithDetail,
+        visibleMainSessions: mergedMainSessions,
         subSessions,
         runningMain,
         runningSubs,
@@ -15445,10 +15462,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || projection.activeItems[0]?.label
       || undefined;
     const activeItems = projection.activeItems;
+    const suppressCompletionAlert = shouldSuppressLiveActivityCompletionAlert(
+      lastNativeProLiveActivityStateRef.current,
+      {
+        serverId: sid || null,
+        runningCount,
+        waitingCount,
+        activeItems,
+      },
+    );
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
     const timer = setTimeout(() => {
       lastNativeProLiveActivityKeyRef.current = snapshotKey;
+      lastNativeProLiveActivityStateRef.current = {
+        serverId: sid || null,
+        runningCount,
+        waitingCount,
+        activeItems,
+      };
       void updateNativeProLiveActivity({
         runningCount,
         totalCount,
@@ -15457,12 +15489,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(activeLabel ? { activeLabel } : {}),
         ...(urgentPrompt ? { urgentPrompt } : {}),
         ...(locale ? { locale } : {}),
+        ...(suppressCompletionAlert ? { suppressCompletionAlert: true } : {}),
         activeItems,
         updatedAt: Date.now(),
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
+  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
   const hasRunningTask = useMemo(() => (
     activeGlobalTasks.length > 0

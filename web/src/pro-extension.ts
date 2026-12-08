@@ -2,8 +2,10 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import {
   buildLiveActivityActiveItems,
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
+  mergeCrossServerActiveBrains,
   normalizeLiveActivityCount,
   sanitizeLiveActivityItem,
+  shouldSuppressLiveActivityCompletionAlert,
   type LiveActivityActiveBrainLike,
   type LiveActivityActiveMainSessionLike,
   type LiveActivityActiveSubSessionLike,
@@ -12,6 +14,7 @@ import {
   type LiveActivityItem,
   type LiveActivityPendingQuestionLike,
   type LiveActivityStage,
+  type LiveActivitySwitchTrackerSnapshot,
 } from '@shared/live-activity.js';
 import { isNative, isValidServerUrl } from './native.js';
 
@@ -66,6 +69,18 @@ export type NativeProEventPayload =
   | { event: 'liveActivityPreferencesChanged'; payload: { mainSessionsOnly: boolean } };
 
 export const buildNativeProActiveItems = buildLiveActivityActiveItems;
+export {
+  mergeCrossServerActiveBrains,
+  shouldSuppressLiveActivityCompletionAlert,
+  type LiveActivitySwitchTrackerSnapshot,
+};
+
+export function shouldSkipNativeProLiveActivityUpdate(
+  selectedServerId: string | null | undefined,
+  sessionsLoaded: boolean,
+): boolean {
+  return Boolean(selectedServerId?.trim()) && !sessionsLoaded;
+}
 
 export type NativeProHapticKind = 'success' | 'warning' | 'step';
 
@@ -252,6 +267,11 @@ export async function updateNativeProLiveActivity(
       normalizedSnapshot.completedCount = completedCount;
     } else {
       delete normalizedSnapshot.completedCount;
+    }
+    if (snapshot.suppressCompletionAlert === true) {
+      normalizedSnapshot.suppressCompletionAlert = true;
+    } else {
+      delete normalizedSnapshot.suppressCompletionAlert;
     }
     await plugin.updateLiveActivity(normalizedSnapshot);
   } catch {

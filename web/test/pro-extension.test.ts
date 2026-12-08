@@ -1897,4 +1897,232 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(runningMainWithReply.urgentPrompt).toBeUndefined();
     expect(runningMainWithReply.activeItems.find((i) => i.sessionName === 'deck_run_only')?.detail).toBe('Checking test results');
   });
+
+  it('guards mid-switch unhydrated state, retains cross-server active Brains without duplication, and sets suppressCompletionAlert only on server switch', async () => {
+    const {
+      buildLiveActivityProjection,
+      mergeCrossServerActiveBrains,
+      shouldSuppressLiveActivityCompletionAlert,
+    } = await import('../../shared/live-activity.js');
+    const {
+      shouldSkipNativeProLiveActivityUpdate,
+      updateNativeProLiveActivity,
+    } = await import('../src/pro-extension.js');
+
+    // 1. Mid-switch hydration guard
+    expect(shouldSkipNativeProLiveActivityUpdate('srv-b', false)).toBe(true);
+    expect(shouldSkipNativeProLiveActivityUpdate('srv-b', true)).toBe(false);
+    expect(shouldSkipNativeProLiveActivityUpdate(null, false)).toBe(false);
+    expect(shouldSkipNativeProLiveActivityUpdate('   ', false)).toBe(false);
+
+    // 2. Cross-server active/permission Brain retention when switching to idle Server B
+    const globalBrains = [
+      {
+        serverId: 'srv-a',
+        serverName: 'Alpha Box',
+        sessionName: 'deck_alpha_brain',
+        label: 'Alpha Brain',
+        projectName: 'Alpha',
+        agentType: 'claude-code-sdk',
+        state: 'running',
+      },
+      {
+        serverId: 'srv-c',
+        serverName: 'Gamma Box',
+        sessionName: 'deck_gamma_brain',
+        label: 'Gamma Brain',
+        projectName: 'Gamma',
+        agentType: 'codex-sdk',
+        state: 'permission',
+      },
+      {
+        serverId: 'srv-d',
+        serverName: 'Idle Box',
+        sessionName: 'deck_idle_brain',
+        label: 'Idle Brain',
+        projectName: 'Idle',
+        agentType: 'codex-sdk',
+        state: 'idle',
+      },
+      {
+        serverId: 'srv-a',
+        serverName: 'Alpha Box',
+        sessionName: 'deck_incog_brain',
+        label: 'Secret Brain',
+        projectName: 'Secret',
+        agentType: 'claude-code-sdk',
+        state: 'running',
+      },
+      {
+        serverId: 'srv-b',
+        serverName: 'Beta Box',
+        sessionName: 'deck_beta_local',
+        label: 'Beta Local',
+        projectName: 'Beta',
+        agentType: 'claude-code-sdk',
+        state: 'running', // Stale global snapshot says running while selected server local state is idle!
+      },
+    ];
+
+    const mergedOnServerB = mergeCrossServerActiveBrains({
+      selectedServerId: 'srv-b',
+      selectedMainSessions: [
+        { name: 'deck_beta_local', label: 'Beta Local', project: 'Beta', agentType: 'claude-code-sdk', state: 'idle' },
+      ],
+      globalBrains,
+      getBrainDetail: (serverId, sessionName) => (
+        serverId === 'srv-a' && sessionName === 'deck_alpha_brain' ? 'Running cross-server build' : undefined
+      ),
+      isIncognitoSession: (serverId, sessionName) => serverId === 'srv-a' && sessionName === 'deck_incog_brain',
+    });
+
+    // Must not duplicate (srv-b, deck_beta_local), must keep local idle state, must skip idle & incognito brains
+    expect(mergedOnServerB.map((s) => `${s.serverId}:${s.name}:${s.state}`)).toEqual([
+      'srv-b:deck_beta_local:idle',
+      'srv-a:deck_alpha_brain:running',
+      'srv-c:deck_gamma_brain:permission',
+    ]);
+
+    const projOnServerB = buildLiveActivityProjection({
+      selectedServerId: 'srv-b',
+      visibleMainSessions: mergedOnServerB,
+      subSessions: [],
+      runningMain: mergedOnServerB.filter((s) => s.state === 'running'),
+      runningSubs: [],
+      pendingQuestions: [],
+      globalBrains,
+      serverNamesById: { 'srv-b': 'Beta Box' },
+    });
+    expect(projOnServerB.runningCount).toBe(1);
+    expect(projOnServerB.waitingCount).toBe(1);
+    expect(projOnServerB.activeItems).toEqual([
+      {
+        label: 'Gamma Brain',
+        badge: 'cx',
+        colorHex: '#d97706',
+        state: 'waiting',
+        stage: 'waiting',
+        isAbnormal: true,
+        serverId: 'srv-c',
+        serverName: 'Gamma Box',
+        sessionName: 'deck_gamma_brain',
+      },
+      {
+        label: 'Alpha Brain',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        detail: 'Running cross-server build',
+        serverId: 'srv-a',
+        serverName: 'Alpha Box',
+        sessionName: 'deck_alpha_brain',
+      },
+    ]);
+
+    // Deduplication check when selectedMainSessions already contains explicit serverId entries
+    const dedupMerged = mergeCrossServerActiveBrains({
+      selectedServerId: 'srv-b',
+      selectedMainSessions: [
+        { serverId: 'srv-a', name: 'deck_alpha_brain', label: 'Alpha Fresh', agentType: 'claude-code-sdk', state: 'idle' },
+      ],
+      globalBrains: [
+        { serverId: 'srv-a', serverName: 'Alpha Box', sessionName: 'deck_alpha_brain', label: 'Alpha Brain', agentType: 'claude-code-sdk', state: 'running' },
+      ],
+    });
+    expect(dedupMerged).toHaveLength(1);
+    expect(dedupMerged[0]).toMatchObject({ serverId: 'srv-a', name: 'deck_alpha_brain', state: 'idle' });
+
+    // 3. suppressCompletionAlert boundaries:
+    // a) Initial app startup (null -> srv-a with 0 active) stays clean
+    expect(shouldSuppressLiveActivityCompletionAlert(null, {
+      serverId: 'srv-a',
+      runningCount: 0,
+      waitingCount: 0,
+      activeItems: [],
+    })).toBe(false);
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      { serverId: null, runningCount: 0, waitingCount: 0, activeItems: [] },
+      { serverId: 'srv-a', runningCount: 0, waitingCount: 0, activeItems: [] },
+    )).toBe(false);
+
+    // b) Server A (regular non-brain session running) -> idle Server B sets suppressCompletionAlert: true
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      {
+        serverId: 'srv-a',
+        runningCount: 1,
+        waitingCount: 0,
+        activeItems: [{ serverId: 'srv-a' }],
+      },
+      {
+        serverId: 'srv-b',
+        runningCount: 0,
+        waitingCount: 0,
+        activeItems: [],
+      },
+    )).toBe(true);
+
+    // c) Same-server real completion (Server A active -> Server A idle) MUST NOT suppress
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      {
+        serverId: 'srv-a',
+        runningCount: 1,
+        waitingCount: 0,
+        activeItems: [{ serverId: 'srv-a' }],
+      },
+      {
+        serverId: 'srv-a',
+        runningCount: 0,
+        waitingCount: 0,
+        activeItems: [],
+      },
+    )).toBe(false);
+
+    // d) Switching Server A -> Server B while cross-server Brain stays active does NOT suppress;
+    //    subsequent genuine completion of Server A's Brain while on Server B does NOT suppress either
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a' }] },
+      { serverId: 'srv-b', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a' }] },
+    )).toBe(false);
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      { serverId: 'srv-b', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-a' }] },
+      { serverId: 'srv-b', runningCount: 0, waitingCount: 0, activeItems: [] },
+    )).toBe(false);
+
+    // e) Switching Server A (where only Server C's cross-server Brain was active) -> Server B idle when Server C actually completes
+    expect(shouldSuppressLiveActivityCompletionAlert(
+      { serverId: 'srv-a', runningCount: 1, waitingCount: 0, activeItems: [{ serverId: 'srv-c' }] },
+      { serverId: 'srv-b', runningCount: 0, waitingCount: 0, activeItems: [] },
+    )).toBe(false);
+
+    // 4. updateNativeProLiveActivity forwards suppressCompletionAlert only when true
+    const updateLiveActivity = vi.fn(async () => undefined);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { updateLiveActivity } },
+    });
+    await updateNativeProLiveActivity({
+      runningCount: 0,
+      waitingCount: 0,
+      activeItems: [],
+      suppressCompletionAlert: true,
+      updatedAt: 2001,
+    });
+    expect(updateLiveActivity).toHaveBeenLastCalledWith({
+      runningCount: 0,
+      waitingCount: 0,
+      activeItems: [],
+      suppressCompletionAlert: true,
+      updatedAt: 2001,
+    });
+
+    await updateNativeProLiveActivity({
+      runningCount: 0,
+      waitingCount: 0,
+      activeItems: [],
+      suppressCompletionAlert: false,
+      updatedAt: 2002,
+    });
+    const lastPayload = updateLiveActivity.mock.calls[1]![0] as Record<string, unknown>;
+    expect('suppressCompletionAlert' in lastPayload).toBe(false);
+  });
 });

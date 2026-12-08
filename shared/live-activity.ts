@@ -4,6 +4,7 @@ import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { isGlobalTaskAttentionNeeded, isGlobalTaskTerminalStatus } from './global-task-mode.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { isSubSessionName } from './push-notifications.js';
+import { isWorkingSessionState } from './session-activity-types.js';
 
 export interface AgentBadgeConfig {
   label: string;
@@ -116,6 +117,7 @@ export interface LiveActivityContentState {
   locale?: string;
   featuredIndex?: number;
   activeItems?: LiveActivityItem[];
+  suppressCompletionAlert?: boolean;
   updatedAt: number;
 }
 
@@ -163,6 +165,10 @@ export interface LiveActivityActiveBrainLike {
   serverId: string;
   sessionName: string;
   agentType?: string | null;
+  serverName?: string | null;
+  projectName?: string | null;
+  label?: string | null;
+  state?: string | null;
 }
 
 export interface LiveActivityActiveTaskLike {
@@ -1093,6 +1099,101 @@ export function buildLiveActivityProjection(
     ...(attentionDetail ? { attentionDetail } : {}),
     ...(urgentPrompt ? { urgentPrompt } : {}),
   };
+}
+
+export interface LiveActivitySwitchTrackerSnapshot {
+  serverId: string | null;
+  runningCount: number;
+  waitingCount: number;
+  activeItems: ReadonlyArray<Pick<LiveActivityItem, 'serverId'>>;
+}
+
+/**
+ * Merge active/permission cross-server Brain sessions from `globalBrains` into
+ * the selected server's `selectedMainSessions`, deduplicating by `(serverId, name)`
+ * and preserving the selected server's local live state without duplication.
+ */
+export function mergeCrossServerActiveBrains<T extends LiveActivityActiveMainSessionLike>(params: {
+  selectedServerId?: string | null;
+  selectedMainSessions: ReadonlyArray<T>;
+  globalBrains?: ReadonlyArray<LiveActivityActiveBrainLike>;
+  getBrainDetail?: (serverId: string, sessionName: string) => string | undefined;
+  isIncognitoSession?: (serverId: string, sessionName: string) => boolean;
+}): Array<T | LiveActivityActiveMainSessionLike> {
+  const sid = params.selectedServerId?.trim() || '';
+  const merged: Array<T | LiveActivityActiveMainSessionLike> = [];
+  const mainByServerAndName = new Map<string, T | LiveActivityActiveMainSessionLike>();
+
+  for (const session of params.selectedMainSessions) {
+    const name = session.name?.trim() || '';
+    if (!name) continue;
+    const scopedServerId = session.serverId?.trim() || sid;
+    if (scopedServerId && params.isIncognitoSession?.(scopedServerId, name)) continue;
+    const normalized = scopedServerId && !session.serverId
+      ? { ...session, serverId: scopedServerId }
+      : session;
+    if (scopedServerId) {
+      mainByServerAndName.set(buildServerScopedKey(scopedServerId, name), normalized);
+    }
+    merged.push(normalized);
+  }
+
+  for (const brain of params.globalBrains ?? []) {
+    const brainServerId = brain.serverId?.trim() || '';
+    const brainSessionName = brain.sessionName?.trim() || '';
+    if (!brainServerId || !brainSessionName) continue;
+    if (sid && brainServerId === sid) continue;
+    if (params.isIncognitoSession?.(brainServerId, brainSessionName)) continue;
+    const dedupKey = buildServerScopedKey(brainServerId, brainSessionName);
+    if (mainByServerAndName.has(dedupKey)) continue;
+
+    const state = brain.state?.trim().toLowerCase() || '';
+    if (!isWorkingSessionState(state) && state !== 'permission') continue;
+
+    const serverName = cleanLiveActivityServerName(brain.serverName);
+    const rawDetail = params.getBrainDetail?.(brainServerId, brainSessionName);
+    const detail = typeof rawDetail === 'string' && rawDetail.trim() ? rawDetail : undefined;
+    const entry: LiveActivityActiveMainSessionLike = {
+      serverId: brainServerId,
+      ...(serverName ? { serverName } : {}),
+      name: brainSessionName,
+      label: brain.label,
+      project: brain.projectName,
+      agentType: brain.agentType,
+      state,
+      ...(detail ? { detail, detailKind: 'reply' as const } : {}),
+    };
+    mainByServerAndName.set(dedupKey, entry);
+    merged.push(entry);
+  }
+
+  return merged;
+}
+
+/**
+ * Return `true` only when switching away from a previously active server caused
+ * active items belonging to that prior server to drop to zero on the new server
+ * (never on same-server real completions or initial startup).
+ */
+export function shouldSuppressLiveActivityCompletionAlert(
+  prev: LiveActivitySwitchTrackerSnapshot | null | undefined,
+  next: LiveActivitySwitchTrackerSnapshot,
+): boolean {
+  if (!prev) return false;
+  const prevServerId = prev.serverId?.trim() || null;
+  const nextServerId = next.serverId?.trim() || null;
+  if (!prevServerId || prevServerId === nextServerId) return false;
+
+  const nextIsIdle = next.runningCount <= 0 && next.waitingCount <= 0 && next.activeItems.length === 0;
+  if (!nextIsIdle) return false;
+
+  const prevHasActive = prev.runningCount > 0 || prev.waitingCount > 0 || prev.activeItems.length > 0;
+  if (!prevHasActive) return false;
+
+  if (prev.activeItems.length > 0) {
+    return prev.activeItems.some((item) => (item.serverId?.trim() || prevServerId) === prevServerId);
+  }
+  return true;
 }
 
 /**
