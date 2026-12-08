@@ -8203,10 +8203,8 @@ time.sleep(30)
                 }
             }
 
-            let base = std::env::temp_dir().join(format!(
-                "imcodes_bs_{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ));
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let base = PathBuf::from(format!("/tmp/ibs_{short_id}"));
             let bs_sock = base.join("bootstrap.sock");
             let runtime_root = base.join("gs");
             let bs_listener = bind_macos_bootstrap_listener(&bs_sock, 0o600).unwrap();
@@ -8251,7 +8249,7 @@ time.sleep(30)
             let grant_line = read_bounded_jsonl_line(&mut ar_buf, 16 * 1024)
                 .await
                 .unwrap()
-                .unwrap();
+                .expect("expected bootstrap grant JSONL line from bs_task");
             let grant_val: Value = serde_json::from_str(&grant_line).unwrap();
             let (_peer, grant, _guard, worker_listener) = bs_task.await.unwrap().unwrap();
             assert_eq!(grant_val["socketPath"], grant.socket_path);
@@ -8977,7 +8975,7 @@ time.sleep(30)
         }
 
         let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
-        let base = std::env::temp_dir().join(format!("r5_{short_id}"));
+        let base = PathBuf::from(format!("/tmp/r5_{short_id}"));
         fs::create_dir_all(&base).unwrap();
         let plist_path = base.join("cc.imcodes.node.remote-desktop-agent.plist");
         let bs_sock_path = base.join("bs.sock");
