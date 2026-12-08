@@ -93,7 +93,7 @@ pub async fn handle_inbound_text_frame(
     out_tx: &mpsc::UnboundedSender<Value>,
     shutdown_tx: &watch::Sender<bool>,
 ) -> InboundDecision {
-    handle_inbound_text_frame_with_probe_mode(
+    handle_inbound_text_frame_with_cred_watch(
         txt,
         session,
         auth_tx,
@@ -108,6 +108,7 @@ pub async fn handle_inbound_text_frame(
         out_tx,
         shutdown_tx,
         crate::service::is_upgrade_probe_process(),
+        None,
     )
     .await
 }
@@ -128,6 +129,44 @@ async fn handle_inbound_text_frame_with_probe_mode(
     out_tx: &mpsc::UnboundedSender<Value>,
     shutdown_tx: &watch::Sender<bool>,
     is_upgrade_probe: bool,
+) -> InboundDecision {
+    handle_inbound_text_frame_with_cred_watch(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        is_upgrade_probe,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    is_upgrade_probe: bool,
+    cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
 ) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
@@ -205,9 +244,15 @@ async fn handle_inbound_text_frame_with_probe_mode(
             .await;
         }
         if cred_snapshot.node_id.is_none() {
-            let mut guard = cred_shared.lock().await;
-            guard.node_id = Some(valid_node.to_string());
-            let _ = persist_credential_and_identity(cfg, &guard);
+            let updated_cred = {
+                let mut guard = cred_shared.lock().await;
+                guard.node_id = Some(valid_node.to_string());
+                let _ = persist_credential_and_identity(cfg, &guard);
+                guard.clone()
+            };
+            if let Some(tx) = cred_watch_tx {
+                let _ = tx.send(updated_cred);
+            }
         }
         if let Some(urls_arr) = parsed.get("serverUrls").and_then(|v| v.as_array()) {
             let urls: Vec<String> = urls_arr
@@ -341,13 +386,34 @@ pub async fn run_ws_loop(
     cfg: EdgeConfig,
     initial_cred: ControlledNodeCredential,
     bridge: Arc<dyn RemoteDesktopBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+) -> ConnectionExitReason {
+    run_ws_loop_with_state(
+        cfg,
+        Arc::new(Mutex::new(initial_cred)),
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn run_ws_loop_with_state(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
 ) -> ConnectionExitReason {
     #[allow(deprecated)] // ring avoids aws-lc-rs CMake/NASM build requirements across musl/Windows targets
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let cred_shared = Arc::new(Mutex::new(initial_cred.clone()));
+    let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::new();
     let file_state = Arc::new(FileTransferState::new(
         initial_cred.server_id.clone(),
@@ -362,6 +428,9 @@ pub async fn run_ws_loop(
         if *shutdown_rx.borrow() {
             exec_worker.cancel_all().await;
             return ConnectionExitReason::Shutdown;
+        }
+        if let Some(ref tx) = ws_state_tx {
+            let _ = tx.send("connecting".to_string());
         }
 
         let cred_snapshot = cred_shared.lock().await.clone();
@@ -534,7 +603,7 @@ pub async fn run_ws_loop(
                                 Some(Ok(Message::Text(txt))) => {
                                     last_inbound = Instant::now();
                                     let was_auth = session_auth.authenticated;
-                                    let decision = handle_inbound_text_frame(
+                                    let decision = handle_inbound_text_frame_with_cred_watch(
                                         &txt,
                                         &mut session_auth,
                                         &auth_tx,
@@ -548,10 +617,15 @@ pub async fn run_ws_loop(
                                         &bridge,
                                         &out_tx,
                                         &shutdown_tx,
+                                        crate::service::is_upgrade_probe_process(),
+                                        cred_watch_tx.as_ref(),
                                     )
                                     .await;
                                     if !was_auth && session_auth.authenticated {
                                         backoff_ms = INITIAL_BACKOFF_MS;
+                                        if let Some(ref tx) = ws_state_tx {
+                                            let _ = tx.send("connected".to_string());
+                                        }
                                     }
                                     if decision == InboundDecision::Reconnect {
                                         authority_revoked = true;
@@ -595,6 +669,9 @@ pub async fn run_ws_loop(
                 }
 
                 let _ = auth_tx.send(false);
+                if let Some(ref tx) = ws_state_tx {
+                    let _ = tx.send("disconnected".to_string());
+                }
                 if permanent_close.is_some() {
                     bridge.on_auth_revoked();
                 } else if !authority_revoked {
@@ -1794,6 +1871,94 @@ mod tests {
             .expect("shutdown join timeout")
             .unwrap();
         assert_eq!(exit, ConnectionExitReason::Shutdown);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ack_adopts_missing_node_id_and_notifies_cred_watch() {
+        let dir = std::env::temp_dir().join(format!("imcodes-ws-adopt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_internal_1".into(),
+            server_url: "https://im.example.test".into(),
+            node_id: None,
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let (cred_watch_tx, cred_watch_rx) = watch::channel(cred.clone());
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            cred.server_id.clone(),
+            cred.server_url.clone(),
+            cfg.clone(),
+        ));
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let pf_manager = Arc::new(
+            PortForwardManager::new(
+                cfg.state_dir.clone(),
+                out_tx.clone(),
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+
+        let ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": ABI_PROFILE_EDGE,
+            "serverId": "srv_internal_1",
+            "nodeId": "5287571491",
+            "daemonVersion": DAEMON_VERSION,
+        })
+        .to_string();
+
+        let decision = handle_inbound_text_frame_with_cred_watch(
+            &ack,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            Some(&cred_watch_tx),
+        )
+        .await;
+        assert_eq!(decision, InboundDecision::Continue);
+        assert_eq!(
+            cred_watch_rx.borrow().node_id.as_deref(),
+            Some("5287571491")
+        );
+        assert_eq!(
+            cred_shared.lock().await.node_id.as_deref(),
+            Some("5287571491")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

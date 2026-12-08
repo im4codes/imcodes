@@ -33,7 +33,7 @@ use crate::port_forward::crypto::{
     PORT_FORWARD_TRUSTED_PEERS_BASENAME,
 };
 use crate::service::install_service_definition;
-use crate::ws_client::{run_ws_loop, ConnectionExitReason};
+use crate::ws_client::{run_ws_loop_with_state, ConnectionExitReason};
 use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -1310,32 +1310,87 @@ async fn main() {
         service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
     }
 
+    let cred_shared = Arc::new(tokio::sync::Mutex::new(cred.clone()));
+    let (cred_watch_tx, mut cred_watch_rx) = watch::channel(cred.clone());
+    let (ws_state_tx, ws_state_rx) = watch::channel("connecting".to_string());
     let bridge = Arc::new(EdgeRemoteDesktopBridge::new(
         cfg.clone(),
-        Arc::new(tokio::sync::Mutex::new(cred.clone())),
+        Arc::clone(&cred_shared),
     ));
     let dyn_bridge: Arc<dyn RemoteDesktopBridge> = bridge.clone();
     let panel_callbacks: Arc<dyn local_panel::LocalPanelCallbacks> = Arc::new(
-        local_panel::EdgeLocalPanelCallbacks::new(cred.clone(), dyn_bridge.clone()),
+        local_panel::EdgeLocalPanelCallbacks::new(
+            cfg.state_dir.clone(),
+            cred_watch_rx.clone(),
+            dyn_bridge.clone(),
+            ws_state_rx,
+        ),
     );
-    let panel_addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_panel::LOCAL_PANEL_PORT));
-    let _local_panel_server = match local_panel::start_local_panel(
-        panel_addr,
-        panel_callbacks,
-        shutdown_rx.clone(),
+    let mut panel_shutdown_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        // Wait until a validated public nodeId is available (matching Node's startLocalManagement
+        // semantics: legacy credentials without nodeId stay unready until WS heartbeat_ack adopts it).
+        loop {
+            if *panel_shutdown_rx.borrow() {
+                return;
+            }
+            let ready = cred_watch_rx
+                .borrow()
+                .node_id
+                .as_deref()
+                .is_some_and(crate::enrollment::is_valid_node_id);
+            if ready {
+                break;
+            }
+            tokio::select! {
+                changed = panel_shutdown_rx.changed() => {
+                    if changed.is_err() || *panel_shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                res = cred_watch_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let panel_addr =
+            std::net::SocketAddr::from(([127, 0, 0, 1], local_panel::LOCAL_PANEL_PORT));
+        let server = match local_panel::start_local_panel(
+            panel_addr,
+            panel_callbacks,
+            panel_shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(server) => {
+                eprintln!("imcodes-edge: local panel listening on {}", server.url());
+                server
+            }
+            Err(err) => {
+                eprintln!("imcodes-edge: warning: local panel unavailable on {panel_addr}: {err}");
+                return;
+            }
+        };
+        while !*panel_shutdown_rx.borrow() {
+            if panel_shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        server.shutdown().await;
+    });
+    match run_ws_loop_with_state(
+        cfg,
+        cred_shared,
+        dyn_bridge,
+        shutdown_rx,
+        shutdown_tx,
+        Some(cred_watch_tx),
+        Some(ws_state_tx),
     )
     .await
     {
-        Ok(server) => {
-            eprintln!("imcodes-edge: local panel listening on {}", server.url());
-            Some(server)
-        }
-        Err(err) => {
-            eprintln!("imcodes-edge: warning: local panel unavailable on {panel_addr}: {err}");
-            None
-        }
-    };
-    match run_ws_loop(cfg, cred, dyn_bridge, shutdown_rx, shutdown_tx).await {
         ConnectionExitReason::Shutdown => {}
         ConnectionExitReason::PermanentClose { code, reason } => {
             eprintln!("imcodes-edge: permanent ws close {code}: {reason}");

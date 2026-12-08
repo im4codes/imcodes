@@ -1,5 +1,5 @@
 use crate::config::DAEMON_VERSION;
-use crate::enrollment::ControlledNodeCredential;
+use crate::enrollment::{is_valid_node_id, ControlledNodeCredential};
 use crate::extension::RemoteDesktopBridge;
 use crate::remote_desktop::{constant_time_eq, LocalPanelConnection, LocalTrafficHistory};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -8,7 +8,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -102,7 +104,7 @@ pub struct LocalPanelState {
 }
 
 pub trait LocalPanelCallbacks: Send + Sync {
-    fn public_node_id(&self) -> String;
+    fn public_node_id(&self) -> Option<String>;
     fn server_url(&self) -> String;
     fn status(&self) -> BoxFuture<'_, LocalPanelState>;
     fn set_paused(&self, paused: bool) -> BoxFuture<'_, Result<(), String>>;
@@ -135,30 +137,85 @@ pub trait LocalPanelCallbacks: Send + Sync {
 }
 
 pub struct EdgeLocalPanelCallbacks {
-    cred: ControlledNodeCredential,
+    state_dir: PathBuf,
+    cred_rx: watch::Receiver<ControlledNodeCredential>,
     bridge: Arc<dyn RemoteDesktopBridge>,
+    ws_state_rx: watch::Receiver<String>,
 }
 
 impl EdgeLocalPanelCallbacks {
-    pub fn new(cred: ControlledNodeCredential, bridge: Arc<dyn RemoteDesktopBridge>) -> Self {
-        Self { cred, bridge }
+    pub fn new(
+        state_dir: PathBuf,
+        cred_rx: watch::Receiver<ControlledNodeCredential>,
+        bridge: Arc<dyn RemoteDesktopBridge>,
+        ws_state_rx: watch::Receiver<String>,
+    ) -> Self {
+        Self {
+            state_dir,
+            cred_rx,
+            bridge,
+            ws_state_rx,
+        }
     }
 }
 
 impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
-    fn public_node_id(&self) -> String {
-        self.cred.server_id.clone()
+    fn public_node_id(&self) -> Option<String> {
+        self.cred_rx
+            .borrow()
+            .node_id
+            .as_deref()
+            .filter(|id| is_valid_node_id(id))
+            .map(str::to_string)
     }
 
     fn server_url(&self) -> String {
-        self.cred.server_url.clone()
+        self.cred_rx.borrow().server_url.clone()
     }
 
     fn status(&self) -> BoxFuture<'_, LocalPanelState> {
-        let public_node_id = self.cred.server_id.clone();
+        let cred = self.cred_rx.borrow().clone();
+        let public_node_id = cred
+            .node_id
+            .as_deref()
+            .filter(|id| is_valid_node_id(id))
+            .unwrap_or("")
+            .to_string();
+        let ws_conn_state = self.ws_state_rx.borrow().clone();
+        let parsed_url = url::Url::parse(&cred.server_url).ok();
+        let server_host = parsed_url
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .map(str::to_string);
+        let server_origin = parsed_url
+            .as_ref()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization());
         let bridge = Arc::clone(&self.bridge);
         Box::pin(async move {
             let snap = bridge.local_status_snapshot().await;
+            let mut daemon = json!({
+                "available": true,
+                "installed": true,
+                "bound": true,
+                "running": true,
+                "connectionState": ws_conn_state,
+                "autostart": "unavailable",
+                "runtimeSource": "none",
+                "version": DAEMON_VERSION,
+                "pid": std::process::id(),
+                "canControl": false,
+                "canBind": false,
+                "canViewLogs": true,
+            });
+            if let Value::Object(ref mut map) = daemon {
+                if let Some(host) = server_host {
+                    map.insert("serverHost".into(), Value::String(host));
+                }
+                if let Some(origin) = server_origin {
+                    map.insert("serverOrigin".into(), Value::String(origin));
+                }
+            }
             LocalPanelState {
                 public_node_id,
                 paused: snap.paused,
@@ -168,7 +225,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 version: Some(DAEMON_VERSION.to_string()),
                 permissions: None,
                 server_connection: None,
-                daemon: None,
+                daemon: Some(daemon),
             }
         })
     }
@@ -188,6 +245,116 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
         let id = id.to_string();
         Box::pin(async move { bridge.disconnect_local_session(&id).await })
     }
+
+    fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
+        let state_dir = self.state_dir.clone();
+        Box::pin(async move { read_bounded_tail_log(&state_dir) })
+    }
+}
+
+fn open_safe_contained_regular_file(
+    state_dir: &Path,
+    parts: &[&str],
+) -> Option<(std::fs::File, u64)> {
+    let mut cur = state_dir.to_path_buf();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let is_last = idx + 1 == parts.len();
+        if is_last {
+            if !meta.is_file() {
+                return None;
+            }
+            let file = std::fs::File::open(&cur).ok()?;
+            let opened_meta = file.metadata().ok()?;
+            if !opened_meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+                    return None;
+                }
+            }
+            return Some((file, opened_meta.len()));
+        } else if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+fn read_bounded_tail_log(state_dir: &Path) -> Result<LocalDaemonLogs, OpenError> {
+    const CANDIDATES: &[(&[&str], &str)] = &[
+        (&["logs", "edge-node.log"], "logs/edge-node.log"),
+        (&["edge-node.log"], "edge-node.log"),
+        (&["edge-node.err.log"], "edge-node.err.log"),
+        (&["logs", "daemon.log"], "logs/daemon.log"),
+        (&["daemon.log"], "daemon.log"),
+    ];
+
+    for (parts, label) in CANDIDATES {
+        let Some((mut file, total_bytes)) = open_safe_contained_regular_file(state_dir, parts) else {
+            continue;
+        };
+        if total_bytes == 0 {
+            return Ok(LocalDaemonLogs {
+                text: String::new(),
+                truncated: false,
+                source: Some((*label).to_string()),
+            });
+        }
+        let max_bytes = DAEMON_LOGS_MAX_CHARS as u64;
+        let truncated = total_bytes > max_bytes;
+        let read_bytes = total_bytes.min(max_bytes) as usize;
+        let start_offset = total_bytes.saturating_sub(read_bytes as u64);
+        if file.seek(SeekFrom::Start(start_offset)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(read_bytes);
+        let mut remaining = read_bytes;
+        let mut chunk = [0u8; 8192];
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            match file.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    remaining -= n;
+                }
+                Err(_) => break,
+            }
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let slice = if truncated {
+            if let Some(pos) = raw.find('\n') {
+                if pos + 1 < raw.len() {
+                    &raw[pos + 1..]
+                } else {
+                    raw.as_ref()
+                }
+            } else {
+                raw.as_ref()
+            }
+        } else {
+            raw.as_ref()
+        };
+        return Ok(LocalDaemonLogs {
+            text: redact_remote_desktop_local_secrets(slice, true),
+            truncated,
+            source: Some((*label).to_string()),
+        });
+    }
+
+    Ok(LocalDaemonLogs {
+        text: String::new(),
+        truncated: false,
+        source: None,
+    })
 }
 
 #[derive(Clone)]
@@ -831,6 +998,7 @@ fn status_reason(code: u16) -> &'static str {
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -908,100 +1076,141 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         return;
     }
 
-    if req.method == "GET" && req.path == LOCAL_PANEL_ROOT_PATH {
-        let session = issue_panel_session(&state);
-        let public_node_id = state.callbacks.public_node_id();
-        let server_url = state.callbacks.server_url();
-        let html = render_local_panel_html(&public_node_id, &server_url, &session.csrf);
-        let set_cookie = format!(
-            "{LOCAL_PANEL_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
-            session.id
-        );
-        write_response(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            &[("Set-Cookie", &set_cookie)],
-            html.as_bytes(),
-        )
-        .await;
-        return;
+    #[derive(Clone, Copy)]
+    enum RouteKind {
+        Root,
+        OpenWindow,
+        State,
+        DaemonLogs,
+        Action,
+        OpenExternal,
+        OpenSettings,
     }
 
-    if req.method == "POST" && req.path == LOCAL_PANEL_OPEN_WINDOW_PATH {
-        if req.has_header("origin")
-            || req.single_header(LOCAL_PANEL_OPEN_WINDOW_HEADER) != Some("1")
-        {
-            reply_text(&mut stream, 403, "forbidden").await;
+    let route = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", LOCAL_PANEL_ROOT_PATH) => RouteKind::Root,
+        ("POST", LOCAL_PANEL_OPEN_WINDOW_PATH) => RouteKind::OpenWindow,
+        ("GET", LOCAL_PANEL_STATE_PATH) => RouteKind::State,
+        ("GET", LOCAL_PANEL_DAEMON_LOGS_PATH) => RouteKind::DaemonLogs,
+        ("POST", LOCAL_PANEL_ACTION_PATH) => RouteKind::Action,
+        ("POST", LOCAL_PANEL_OPEN_EXTERNAL_PATH) => RouteKind::OpenExternal,
+        ("POST", LOCAL_PANEL_OPEN_SETTINGS_PATH) => RouteKind::OpenSettings,
+        _ => {
+            if body_too_large {
+                reply_text(&mut stream, 413, "payload_too_large").await;
+            } else {
+                reply_text(&mut stream, 404, "not_found").await;
+            }
             return;
         }
-        handle_open_window(&mut stream, &state).await;
-        return;
-    }
-
-    let is_known_auth_route = (req.method == "GET"
-        && (req.path == LOCAL_PANEL_STATE_PATH || req.path == LOCAL_PANEL_DAEMON_LOGS_PATH))
-        || (req.method == "POST"
-            && (req.path == LOCAL_PANEL_ACTION_PATH
-                || req.path == LOCAL_PANEL_OPEN_EXTERNAL_PATH
-                || req.path == LOCAL_PANEL_OPEN_SETTINGS_PATH));
-
-    if !is_known_auth_route {
-        reply_text(&mut stream, 404, "not_found").await;
-        return;
-    }
-
-    let Some(session) = validate_panel_session(&state, req.single_header("cookie")) else {
-        reply_text(&mut stream, 401, "unauthorized").await;
-        return;
     };
 
-    if req.method == "GET" && req.path == LOCAL_PANEL_STATE_PATH {
-        let snapshot = state.callbacks.status().await;
-        let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
-        reply_json(&mut stream, 200, &val).await;
-        return;
-    }
-
-    if req.method == "GET" && req.path == LOCAL_PANEL_DAEMON_LOGS_PATH {
-        match state.callbacks.daemon_logs().await {
-            Err(OpenError::NotImplemented) => reply_text(&mut stream, 501, "not_implemented").await,
-            Err(OpenError::Failed(_)) => reply_text(&mut stream, 500, "logs_failed").await,
-            Ok(logs) => {
-                let sanitized = redact_remote_desktop_local_secrets(&logs.text, true);
-                let text = truncate_tail_chars(&sanitized, DAEMON_LOGS_MAX_CHARS);
-                let resp = LocalDaemonLogs {
-                    text,
-                    truncated: logs.truncated || sanitized.chars().count() > DAEMON_LOGS_MAX_CHARS,
-                    source: logs
-                        .source
-                        .map(|s| redact_remote_desktop_local_secrets(&s, false)),
-                };
-                let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
-                reply_json(&mut stream, 200, &val).await;
+    // Route-level auth/Origin/CSRF checks before executing any route or checking body size,
+    // preserving Host/401/403 precedence while still enforcing body size before any handler runs.
+    let session = match route {
+        RouteKind::Root => None,
+        RouteKind::OpenWindow => {
+            if req.has_header("origin")
+                || req.single_header(LOCAL_PANEL_OPEN_WINDOW_HEADER) != Some("1")
+            {
+                reply_text(&mut stream, 403, "forbidden").await;
+                return;
             }
+            None
         }
-        return;
-    }
+        RouteKind::State | RouteKind::DaemonLogs => {
+            let Some(session) = validate_panel_session(&state, req.single_header("cookie")) else {
+                reply_text(&mut stream, 401, "unauthorized").await;
+                return;
+            };
+            Some(session)
+        }
+        RouteKind::Action | RouteKind::OpenExternal | RouteKind::OpenSettings => {
+            let Some(session) = validate_panel_session(&state, req.single_header("cookie")) else {
+                reply_text(&mut stream, 401, "unauthorized").await;
+                return;
+            };
+            let origin_ok = req.single_header("origin") == Some(state.expected_origin.as_str());
+            let csrf_ok = req
+                .single_header(LOCAL_PANEL_CSRF_HEADER)
+                .is_some_and(|hdr| constant_time_eq(session.csrf.as_bytes(), hdr.as_bytes()));
+            if !origin_ok || !csrf_ok {
+                reply_text(&mut stream, 403, "forbidden").await;
+                return;
+            }
+            Some(session)
+        }
+    };
+    let _ = session;
 
-    // Mutating routes require exact Origin + constant-time CSRF header match.
-    let origin_ok = req.single_header("origin") == Some(state.expected_origin.as_str());
-    let csrf_ok = req
-        .single_header(LOCAL_PANEL_CSRF_HEADER)
-        .is_some_and(|hdr| constant_time_eq(session.csrf.as_bytes(), hdr.as_bytes()));
-    if !origin_ok || !csrf_ok {
-        reply_text(&mut stream, 403, "forbidden").await;
-        return;
-    }
-
+    // Unified global request body limit across every route before route execution.
     if body_too_large {
-        let msg = if req.path == LOCAL_PANEL_ACTION_PATH {
-            "invalid_action"
-        } else {
-            "invalid_target"
-        };
-        reply_text(&mut stream, 400, msg).await;
+        reply_text(&mut stream, 413, "payload_too_large").await;
         return;
+    }
+
+    match route {
+        RouteKind::Root => {
+            let Some(public_node_id) = state.callbacks.public_node_id() else {
+                reply_text(&mut stream, 503, "not_ready").await;
+                return;
+            };
+            let session = issue_panel_session(&state);
+            let server_url = state.callbacks.server_url();
+            let html = render_local_panel_html(&public_node_id, &server_url, &session.csrf);
+            let set_cookie = format!(
+                "{LOCAL_PANEL_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+                session.id
+            );
+            write_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                &[("Set-Cookie", &set_cookie)],
+                html.as_bytes(),
+            )
+            .await;
+            return;
+        }
+        RouteKind::OpenWindow => {
+            handle_open_window(&mut stream, &state).await;
+            return;
+        }
+        RouteKind::State => {
+            let Some(public_node_id) = state.callbacks.public_node_id() else {
+                reply_text(&mut stream, 503, "not_ready").await;
+                return;
+            };
+            let mut snapshot = state.callbacks.status().await;
+            snapshot.public_node_id = public_node_id;
+            let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+            reply_json(&mut stream, 200, &val).await;
+            return;
+        }
+        RouteKind::DaemonLogs => {
+            match state.callbacks.daemon_logs().await {
+                Err(OpenError::NotImplemented) => {
+                    reply_text(&mut stream, 501, "not_implemented").await
+                }
+                Err(OpenError::Failed(_)) => reply_text(&mut stream, 500, "logs_failed").await,
+                Ok(logs) => {
+                    let sanitized = redact_remote_desktop_local_secrets(&logs.text, true);
+                    let text = truncate_tail_chars(&sanitized, DAEMON_LOGS_MAX_CHARS);
+                    let resp = LocalDaemonLogs {
+                        text,
+                        truncated: logs.truncated
+                            || sanitized.chars().count() > DAEMON_LOGS_MAX_CHARS,
+                        source: logs
+                            .source
+                            .map(|s| redact_remote_desktop_local_secrets(&s, false)),
+                    };
+                    let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
+                    reply_json(&mut stream, 200, &val).await;
+                }
+            }
+            return;
+        }
+        RouteKind::Action | RouteKind::OpenExternal | RouteKind::OpenSettings => {}
     }
 
     let body_json: Option<Value> = serde_json::from_slice(&req.body).ok();
@@ -1213,8 +1422,8 @@ mod tests {
     }
 
     impl LocalPanelCallbacks for TestCallbacks {
-        fn public_node_id(&self) -> String {
-            self.public_id.clone()
+        fn public_node_id(&self) -> Option<String> {
+            Some(self.public_id.clone())
         }
 
         fn server_url(&self) -> String {
@@ -1636,11 +1845,11 @@ mod tests {
             log_level: "info".into(),
             headless: true,
         };
-        let cred = ControlledNodeCredential {
+        let cred_missing_node = ControlledNodeCredential {
             version: 2,
-            server_id: "srv_edge_panel".into(),
+            server_id: "srv_internal_secret_id".into(),
             server_url: "https://im.example.test/".into(),
-            node_id: Some("1234567890".into()),
+            node_id: None,
             token: "tok".into(),
             install_id: "inst".into(),
             abi_profile: "edge".into(),
@@ -1652,10 +1861,17 @@ mod tests {
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
             crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
                 cfg,
-                Arc::new(Mutex::new(cred.clone())),
+                Arc::new(Mutex::new(cred_missing_node.clone())),
             ),
         );
-        let callbacks = Arc::new(EdgeLocalPanelCallbacks::new(cred, bridge.clone()));
+        let (cred_tx, cred_rx) = watch::channel(cred_missing_node.clone());
+        let (ws_tx, ws_rx) = watch::channel("connecting".to_string());
+        let callbacks = Arc::new(EdgeLocalPanelCallbacks::new(
+            dir.clone(),
+            cred_rx,
+            bridge.clone(),
+            ws_rx,
+        ));
         let (_tx, rx) = watch::channel(false);
         let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, rx)
             .await
@@ -1663,13 +1879,111 @@ mod tests {
         let addr = server.local_addr();
         let host = format!("127.0.0.1:{}", addr.port());
 
+        // Missing public node_id stays unready (503) and never substitutes server_id
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 503);
+        assert_eq!(body, "not_ready");
+
+        // Adopting public node_id after WS auth makes panel ready with public node_id (not server_id)
+        let mut cred_adopted = cred_missing_node.clone();
+        cred_adopted.node_id = Some("5287571491".into());
+        let _ = cred_tx.send(cred_adopted);
+        let _ = ws_tx.send("connected".to_string());
+
         let (code, hdrs, html) = send_raw_http(
             addr,
             &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
         )
         .await;
         assert_eq!(code, 200);
+        assert!(html.contains("\"publicNodeId\":\"5287571491\""));
+        assert!(html.contains("aideskNode=5287571491&aideskAction=manage"));
+        assert!(html.contains("aideskNode=5287571491&aideskAction=share"));
+        assert!(!html.contains("srv_internal_secret_id"));
         let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // /api/state reflects public nodeId + daemon.canViewLogs + live connectionState
+        let (code, _, state_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let state_json: Value = serde_json::from_str(&state_body).unwrap();
+        assert_eq!(state_json["publicNodeId"], "5287571491");
+        assert_eq!(state_json["daemon"]["canViewLogs"], true);
+        assert_eq!(state_json["daemon"]["connectionState"], "connected");
+
+        // Production GET /api/daemon/logs: missing log -> empty text
+        let (code, _, empty_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let empty_json: Value = serde_json::from_str(&empty_logs).unwrap();
+        assert_eq!(empty_json["text"], "");
+        assert_eq!(empty_json["truncated"], false);
+
+        // Symlink log file is ignored safely; normal regular log is redacted
+        let log_path = dir.join("edge-node.log");
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.txt");
+            std::fs::write(&outside, b"should_never_be_read\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &log_path).unwrap();
+            let (code, _, sym_logs) = send_raw_http(
+                addr,
+                &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 200);
+            assert!(!sym_logs.contains("should_never_be_read"));
+            let _ = std::fs::remove_file(&log_path);
+        }
+
+        std::fs::write(
+            &log_path,
+            b"boot ok\nconnect https://im.codes/bind/secret_bind Bearer tok_abc123\n",
+        )
+        .unwrap();
+        let (code, _, norm_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let norm_json: Value = serde_json::from_str(&norm_logs).unwrap();
+        assert_eq!(norm_json["truncated"], false);
+        assert_eq!(norm_json["source"], "edge-node.log");
+        let norm_text = norm_json["text"].as_str().unwrap();
+        assert!(!norm_text.contains("secret_bind"));
+        assert!(!norm_text.contains("tok_abc123"));
+        assert!(norm_text.contains("/bind/[REDACTED]"));
+        assert!(norm_text.contains("Bearer [REDACTED]"));
+
+        // Oversized log (>65536 bytes) returns bounded tail with truncated=true and clean line start
+        let mut large_log = "first-line-should-be-dropped-before-tail\n".to_string();
+        large_log.push_str(&"A".repeat(DAEMON_LOGS_MAX_CHARS + 512));
+        large_log.push_str("\ntail line password=secret_pw_99\n");
+        std::fs::write(&log_path, large_log.as_bytes()).unwrap();
+        let (code, _, trunc_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let trunc_json: Value = serde_json::from_str(&trunc_logs).unwrap();
+        assert_eq!(trunc_json["truncated"], true);
+        let trunc_text = trunc_json["text"].as_str().unwrap();
+        assert!(!trunc_text.contains("first-line-should-be-dropped"));
+        assert!(!trunc_text.contains("secret_pw_99"));
+        assert!(trunc_text.contains("tail line"));
+        assert!(trunc_text.len() <= DAEMON_LOGS_MAX_CHARS);
 
         // Pause via HTTP updates persisted EdgeRemoteDesktopBridge capabilities
         let pause_body = r#"{"action":"pause"}"#;
@@ -1685,19 +1999,6 @@ mod tests {
         assert!(bridge
             .capabilities()
             .contains(&crate::remote_desktop::REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string()));
-
-        // Oversized body rejected cleanly
-        let huge = "a".repeat(MAX_BODY_BYTES + 10);
-        let (code, _, body) = send_raw_http(
-            addr,
-            &format!(
-                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{huge}",
-                huge.len()
-            ),
-        )
-        .await;
-        assert_eq!(code, 400);
-        assert_eq!(body, "invalid_action");
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1759,5 +2060,101 @@ mod tests {
         assert_eq!(code, 502);
 
         srv2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn global_body_limit_rejects_oversized_requests_across_all_routes_preserving_auth_precedence() {
+        let (_tx, rx) = watch::channel(false);
+        let cb = Arc::new(TestCallbacks::default());
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), cb.clone(), rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        let huge_len = MAX_BODY_BYTES + 1;
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "GET /",
+                format!("GET / HTTP/1.1\r\nHost: {host}\r\nContent-Length: {huge_len}\r\n\r\n"),
+            ),
+            (
+                "POST /open-window",
+                format!(
+                    "POST /open-window HTTP/1.1\r\nHost: {host}\r\n{LOCAL_PANEL_OPEN_WINDOW_HEADER}: 1\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "GET /api/state",
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "GET /api/daemon/logs",
+                format!(
+                    "GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /api/action",
+                format!(
+                    "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /open-external",
+                format!(
+                    "POST /open-external HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
+                "POST /open-settings",
+                format!(
+                    "POST /open-settings HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+        ];
+        for (label, req) in cases {
+            let (code, _, body) = send_raw_http(addr, &req).await;
+            assert_eq!(code, 413, "route {label} must reject oversized body with 413");
+            assert_eq!(body, "payload_too_large");
+        }
+        assert_eq!(cb.open_window_calls.load(Ordering::Acquire), 0);
+        assert_eq!(cb.stop_all_calls.load(Ordering::Acquire), 0);
+
+        // Preserve Host (421), cookie (401), and CSRF/Origin (403) precedence even when oversized
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: evil.test:43751\r\nContent-Length: {huge_len}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 421);
+
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nContent-Length: {huge_len}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: bad_csrf\r\nContent-Length: {huge_len}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        server.shutdown().await;
     }
 }
