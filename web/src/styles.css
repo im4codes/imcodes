@@ -6199,7 +6199,7 @@ html.native-ios-mac .chat-dl-btn {
 .mobile-server-menu-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: max-content; align-content: start; flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(125, 211, 252, 0.28) transparent; }
 .mobile-server-menu-language { flex: 0 0 auto; min-width: 0; padding: 10px 12px; border-top: 1px solid #334155; background: #1e293b; }
 .controls-task-pair-title { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: #e2e8f0; }
-.controls-task-pair-status-badge { box-sizing: border-box; flex: 0 0 80px; width: 80px; min-width: 0; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 6px; border: 1px solid rgb(125 211 252 / 28%); border-radius: 999px; background: rgb(15 23 42 / 64%); color: #bae6fd; font-size: 10px; line-height: 1.35; }
+.controls-task-pair-status-badge { box-sizing: border-box; flex: 0 0 auto; min-width: 64px; max-width: 148px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 7px; border: 1px solid rgb(125 211 252 / 28%); border-radius: 999px; background: rgb(15 23 42 / 64%); color: #bae6fd; font-size: 10px; line-height: 1.35; }
 .layout-mobile .sidebar { display: none; }
 .layout-mobile .mobile-server-bar { display: flex; }
 .layout-mobile .mobile-sidebar-toggle { display: block; }
@@ -22383,7 +22383,7 @@ button.quick-agent-delegation-preset.active {
 }
 .task-pair-card-hover-preview-head { display: flex; min-width: 0; align-items: center; gap: 7px; padding: 9px 12px 7px; border-bottom: 1px solid rgba(34, 211, 238, 0.16); }
 .task-pair-card-hover-preview-head strong { font-size: 15px; min-width: 0; flex: 1 1 auto; color: #e0f2fe; overflow-wrap: anywhere; }
-.task-pair-card-hover-preview-head .task-pair-chip-status { flex: 0 0 auto; max-width: 42%; overflow-wrap: anywhere; }
+.task-pair-card-hover-preview-head .task-pair-chip-status { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; flex-wrap: nowrap; min-width: 0; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-pair-card-hover-preview-head time { flex: 0 0 auto; color: #94a3b8; font-size: 10px; white-space: nowrap; }
 .task-pair-card-hover-preview-body { display: flex; min-width: 0; flex-direction: column; gap: 6px; overflow: auto; padding: 9px 12px 11px; overflow-wrap: anywhere; }
 .task-pair-card-hover-preview-event { color: #c4b5fd; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
@@ -22407,13 +22407,13 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-heading { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; }
 .task-pair-card-kicker { color: var(--chrome-accent); font-size: 9px; font-weight: 800; letter-spacing: .12em; line-height: 1.2; text-transform: uppercase; white-space: nowrap; }
 .task-pair-card-merge-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border: 1px solid rgba(103, 232, 249, 0.48); border-radius: 999px; color: #cffafe; background: rgba(8, 145, 178, 0.34); font-size: 9px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
-.task-pair-card-progression { display: inline-flex; flex: 1 1 0%; max-width: 100%; align-items: center; gap: 3px 4px; flex-wrap: wrap; }
+.task-pair-card-progression { display: inline-flex; flex: 1 1 auto; min-width: 0; max-width: 100%; align-items: center; gap: 3px 4px; flex-wrap: wrap; }
 .task-pair-card-progression-trail { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
 .task-pair-card-progression-entry { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; }
-.task-pair-progression-latest { display: inline-flex; flex: 0 0 auto; max-width: 100%; align-items: center; gap: 4px; }
+.task-pair-progression-latest { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; align-items: center; gap: 4px; }
 .task-pair-progression-arrow { flex: 0 0 auto; color: #64748b; font-size: 10px; line-height: 1; user-select: none; }
 .task-pair-progression-ellipsis { display: inline-flex; flex: 0 0 auto; align-items: center; padding: 0 4px; border: 1px dashed rgba(148, 163, 184, 0.32); border-radius: 7px; color: #94a3b8; background: rgba(30, 41, 59, 0.32); font-size: 10px; font-weight: 700; line-height: 1.35; opacity: 0.82; user-select: none; }
-.task-pair-progression-step-label { min-width: 0; }
+.task-pair-progression-step-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-pair-progression-p0,
 .task-pair-progression-delta {
   display: inline-flex;
@@ -22452,7 +22452,9 @@ button.quick-agent-delegation-preset.active {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex-wrap: wrap;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
   max-width: 100%;
   padding: 0 5px;
   border-radius: 7px;
@@ -22462,7 +22464,9 @@ button.quick-agent-delegation-preset.active {
   font-size: 10px;
   font-weight: 600;
   line-height: 1.35;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .task-pair-progression-step { opacity: 0.78; }
 .task-pair-progression-step.status-queued, .task-pair-card-history-status.status-queued { --step-text: #cbd5e1; --step-border: rgba(148, 163, 184, 0.48); --step-bg: rgba(71, 85, 105, 0.24); }
@@ -22494,7 +22498,7 @@ button.quick-agent-delegation-preset.active {
   line-clamp: 2;
 }
 .task-pair-card-meta { display: inline-flex; min-width: 0; flex: 0 0 auto; align-items: center; gap: 5px; margin-left: auto; }
-.task-pair-event-card .task-pair-chip-status { display: inline-flex; align-items: center; gap: 3px; flex-wrap: wrap; flex: 0 0 auto; max-width: 100%; white-space: nowrap; overflow-wrap: anywhere; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
+.task-pair-event-card .task-pair-chip-status { display: inline-flex; align-items: center; gap: 3px; flex-wrap: nowrap; flex: 0 0 auto; min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
 .task-pair-card-time { flex: 0 0 auto; color: #94a3b8; font-size: 10px; white-space: nowrap; }
 .task-pair-card-brain-notice { display: block; margin-top: 2px; color: #94a3b8; font-size: 10px; }
 .task-pair-card-brain-notice.is-no_session, .task-pair-card-brain-notice.is-failed { color: #fca5a5; }
@@ -22546,6 +22550,9 @@ button.quick-agent-delegation-preset.active {
   .task-pair-event-card { padding: 7px 10px; }
   .task-pair-card-toggle { gap: 4px; }
   .task-pair-card-top-row { gap: 4px 6px; }
+  .task-pair-card-heading { order: 1; }
+  .task-pair-card-meta { order: 2; }
+  .task-pair-card-progression { order: 3; flex: 1 0 100%; width: 100%; min-width: 0; }
   .task-pair-event-card .task-pair-chip-status { align-self: center; }
 }
 /* The body changes main axis on compact layouts. Row-sized 100% bases must
@@ -22891,6 +22898,7 @@ button.quick-agent-delegation-preset.active {
    reused rather than duplicated), with a hover lift for affordance. */
 .task-pair-status-row {
   position: relative;
+  min-width: 0;
   display: grid; gap: 4px; margin: 6px 0 0; padding: 8px 9px; border-radius: 10px; font-size: 11px;
   background: color-mix(in srgb, var(--task-pair-status-border, var(--border-color, rgba(128, 128, 128, 0.35))) 7%, var(--chrome-panel, #0d1422) 93%);
   border: 1px solid color-mix(in srgb, var(--task-pair-status-border, var(--border-color, rgba(128, 128, 128, 0.35))) 45%, transparent);
@@ -22952,14 +22960,16 @@ button.quick-agent-delegation-preset.active {
    classes (.task-pair-chip--STATUS) already set, so the colour system is
    defined exactly once and shared across both UIs. */
 .task-pair-status-badge {
-  display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 1.5;
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; min-width: 0; max-width: 100%; box-sizing: border-box;
+  padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 1.5;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   color: var(--task-pair-status-text, inherit);
   border: 1px solid var(--task-pair-status-border, var(--border-color, rgba(128, 128, 128, 0.35)));
   background: var(--task-pair-status-bg, color-mix(in srgb, var(--task-pair-status-text, currentColor) 14%, transparent));
 }
 .task-pair-status-badge--sm { padding: 1px 6px; font-size: 9px; }
-.task-pair-status-badge-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-.task-pair-status-round-badge { padding: 1px 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); font-size: 9px; font-family: ui-monospace, SFMono-Regular, monospace; opacity: .75; }
+.task-pair-status-badge-dot { display: inline-block; flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.task-pair-status-round-badge { flex-shrink: 0; white-space: nowrap; padding: 1px 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); font-size: 9px; font-family: ui-monospace, SFMono-Regular, monospace; opacity: .75; }
 
 .task-pair-role-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); background: color-mix(in srgb, var(--chrome-accent, #22d3ee) 6%, transparent); font-size: 10px; }
 .task-pair-role-chip--muted { opacity: .6; font-style: italic; border-style: dashed; }
@@ -31015,6 +31025,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
 
 .global-task-status-badge {
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 1px 5px;
   border-radius: 5px;
   font-weight: 600;

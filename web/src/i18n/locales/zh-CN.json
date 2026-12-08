@@ -5580,7 +5580,7 @@
     "card_expand": "查看详情",
     "card_collapse": "收起详情",
     "card_payload": "事件数据",
-    "card_kicker": "任务对事件",
+    "card_kicker": "任务对",
     "card_merged_count": "已合并 {{count}} 条事件",
     "card_merged_history": "历史事件记录（{{count}}）",
     "card_untitled": "未命名任务",

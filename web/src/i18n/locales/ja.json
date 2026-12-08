@@ -5580,7 +5580,7 @@
     "card_expand": "詳細を表示",
     "card_collapse": "詳細を隠す",
     "card_payload": "イベントデータ",
-    "card_kicker": "タスクペアイベント",
+    "card_kicker": "ペア",
     "card_merged_count": "{{count}}件のイベントを統合",
     "card_merged_history": "イベント履歴（{{count}}）",
     "card_untitled": "無題のタスク",

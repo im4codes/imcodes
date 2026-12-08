@@ -5580,7 +5580,7 @@
     "card_expand": "Ver detalles",
     "card_collapse": "Ocultar detalles",
     "card_payload": "Datos del evento",
-    "card_kicker": "Evento de par de tareas",
+    "card_kicker": "Par",
     "card_merged_count": "{{count}} eventos combinados",
     "card_merged_history": "Historial de eventos ({{count}})",
     "card_untitled": "Tarea sin título",

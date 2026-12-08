@@ -3922,4 +3922,71 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     rerender(<TaskPairStatusPanel events={[eStarted, eOldDaemonPause]} serverId="srv-sync" />);
     expect(container.querySelector('.task-pair-status-group-paused')).not.toBeNull();
   });
+
+  it('streamlines taskPair.card_kicker consistently across all 7 locale files', () => {
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const expectedKickers: Record<string, string> = {
+      en: 'Pair',
+      'zh-CN': '任务对',
+      'zh-TW': '任務對',
+      ja: 'ペア',
+      ko: '페어',
+      es: 'Par',
+      ru: 'Пара',
+    };
+    for (const [locale, expected] of Object.entries(expectedKickers)) {
+      const json = JSON.parse(readFileSync(join(webRoot, `src/i18n/locales/${locale}.json`), 'utf8')) as {
+        taskPair?: { card_kicker?: string };
+      };
+      expect(json.taskPair?.card_kicker, `locale ${locale} taskPair.card_kicker`).toBe(expected);
+    }
+  });
+
+  it('keeps status badges single-line without squeezing progression trails on narrow viewports', () => {
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(webRoot, 'src/styles.css'), 'utf8');
+
+    const progressionRule = /\.task-pair-card-progression\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(progressionRule).not.toContain('flex: 1 1 0%');
+    expect(progressionRule).toContain('flex: 1 1 auto;');
+    expect(progressionRule).toContain('min-width: 0;');
+
+    const stepRule = /\.task-pair-progression-step,\s*\.task-pair-card-history-status\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(stepRule).toContain('flex-wrap: nowrap;');
+    expect(stepRule).toContain('white-space: nowrap;');
+    expect(stepRule).not.toContain('flex-wrap: wrap;');
+    expect(stepRule).not.toContain('overflow-wrap: anywhere;');
+
+    const chipStatusRule = /\.task-pair-event-card \.task-pair-chip-status\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(chipStatusRule).toContain('flex-wrap: nowrap;');
+    expect(chipStatusRule).toContain('white-space: nowrap;');
+    expect(chipStatusRule).not.toContain('flex-wrap: wrap;');
+    expect(chipStatusRule).not.toContain('overflow-wrap: anywhere;');
+
+    const stepLabelRule = /\.task-pair-progression-step-label\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(stepLabelRule).toContain('white-space: nowrap;');
+    expect(stepLabelRule).toContain('text-overflow: ellipsis;');
+
+    const panelBadgeRule = /\.task-pair-status-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(panelBadgeRule).toContain('flex-shrink: 0;');
+    expect(panelBadgeRule).toContain('white-space: nowrap;');
+
+    const panelRoundBadgeRule = /\.task-pair-status-round-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(panelRoundBadgeRule).toContain('flex-shrink: 0;');
+    expect(panelRoundBadgeRule).toContain('white-space: nowrap;');
+
+    const controlsBadgeRule = /\.controls-task-pair-status-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(controlsBadgeRule).not.toContain('width: 80px;');
+    expect(controlsBadgeRule).toContain('flex: 0 0 auto;');
+    expect(controlsBadgeRule).toContain('white-space: nowrap;');
+
+    const globalStatusRule = /\.global-task-status-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(globalStatusRule).toContain('flex-shrink: 0;');
+    expect(globalStatusRule).toContain('white-space: nowrap;');
+
+    const mobile640Match = /@media\s*\(max-width:\s*640px\)\s*\{\s*\.task-pair-event-card\s*\{[\s\S]*?\.task-pair-card-progression\s*\{[^}]*\}/.exec(css);
+    expect(mobile640Match?.[0]).toContain('.task-pair-card-heading { order: 1; }');
+    expect(mobile640Match?.[0]).toContain('.task-pair-card-meta { order: 2; }');
+    expect(mobile640Match?.[0]).toMatch(/\.task-pair-card-progression\s*\{[^}]*order:\s*3;[^}]*flex:\s*1 0 100%;/);
+  });
 });

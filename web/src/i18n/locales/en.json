@@ -5580,7 +5580,7 @@
     "card_expand": "View details",
     "card_collapse": "Hide details",
     "card_payload": "Event payload",
-    "card_kicker": "Task pair event",
+    "card_kicker": "Pair",
     "card_merged_count": "Merged {{count}} task events",
     "card_merged_history": "Event history ({{count}})",
     "card_untitled": "Untitled task",
