@@ -176,6 +176,7 @@ describe('PC App local controlled-node IPC', () => {
       const encoded = args[args.length - 1]!;
       const decoded = Buffer.from(encoded, 'base64').toString('utf16le');
       expect(decoded).toContain('$env:IMCODES_NODE_INSTALL_SCRIPT');
+      expect(decoded).toContain('-ImcodesNonInteractive');
       expect(decoded).not.toContain(dir);
       expect(extraEnv?.IMCODES_NODE_INSTALL_SCRIPT).toContain('.ps1');
       throw new Error('The operation was canceled by the user (1223)');

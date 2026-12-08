@@ -100,31 +100,135 @@ pub fn is_chinese(locale: &str) -> bool {
     }
 }
 
-pub fn detect_locale_from_env<'a>(vars: impl IntoIterator<Item = Option<&'a str>>) -> String {
-    for val in vars.into_iter().flatten() {
+pub fn resolve_installer_locale<'a>(
+    env_vars: impl IntoIterator<Item = Option<&'a str>>,
+    platform_ui_locale: Option<&str>,
+) -> String {
+    for val in env_vars.into_iter().flatten() {
         let trimmed = val.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("C") && !trimmed.eq_ignore_ascii_case("POSIX") {
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("C")
+            && !trimmed.eq_ignore_ascii_case("POSIX")
+        {
             let first = trimmed.split(':').next().unwrap_or(trimmed).trim();
             if !first.is_empty() {
                 return first.to_string();
             }
         }
     }
+    if let Some(ui) = platform_ui_locale.map(str::trim).filter(|s| !s.is_empty()) {
+        return ui.to_string();
+    }
     "en-US".to_string()
 }
 
 pub fn detect_installer_locale() -> String {
+    let vars: Vec<Option<String>> = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
+        .into_iter()
+        .map(|k| std::env::var(k).ok())
+        .collect();
     #[cfg(target_os = "windows")]
-    {
-        if let Some(win_locale) = windows_platform::user_ui_locale() {
-            return win_locale;
+    let platform_ui = windows_platform::user_ui_locale();
+    #[cfg(not(target_os = "windows"))]
+    let platform_ui: Option<String> = None;
+
+    resolve_installer_locale(vars.iter().map(|v| v.as_deref()), platform_ui.as_deref())
+}
+
+pub fn is_system_protected_unix_dir(path: &Path) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/etc",
+        "/var/lib",
+        "/usr",
+        "/opt",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library/LaunchDaemons",
+        "/Library/Application Support",
+    ];
+    let norm = normalize_path_for_compare(path, InstallPlatform::Linux);
+    SYSTEM_PREFIXES.iter().any(|prefix| {
+        norm == *prefix || norm.starts_with(&format!("{prefix}/"))
+    })
+}
+
+#[cfg(unix)]
+pub fn unix_path_writable_via_ancestor(path: &Path) -> bool {
+    let mut probe = Some(path);
+    while let Some(cur) = probe {
+        if cur.exists() {
+            if let Some(s) = cur.to_str() {
+                if let Ok(cstr) = std::ffi::CString::new(s) {
+                    return unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
+                }
+            }
+            return false;
+        }
+        probe = cur.parent();
+    }
+    false
+}
+
+/// Checks before token redemption or any write whether the current install requires
+/// administrator/root privileges that the process lacks.
+pub fn requires_elevation_before_writes_with(
+    platform: InstallPlatform,
+    register_with_os: bool,
+    elevated: bool,
+    state_dir: &Path,
+    cred_path: &Path,
+    target_bin_dir: Option<&Path>,
+    service_dir_override: Option<&Path>,
+    dir_writable: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if elevated {
+        return false;
+    }
+    match platform {
+        InstallPlatform::Windows => register_with_os,
+        InstallPlatform::Darwin | InstallPlatform::Linux => {
+            let mut dirs: Vec<&Path> = vec![state_dir];
+            if let Some(p) = cred_path.parent() {
+                dirs.push(p);
+            }
+            if let Some(bin_dir) = target_bin_dir {
+                dirs.push(bin_dir);
+            }
+            if register_with_os {
+                if let Some(svc_dir) = service_dir_override {
+                    dirs.push(svc_dir);
+                }
+            }
+            dirs.into_iter()
+                .any(|d| is_system_protected_unix_dir(d) || !dir_writable(d))
         }
     }
-    let vars = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
-        .into_iter()
-        .map(|k| std::env::var(k).ok());
-    let values: Vec<Option<String>> = vars.collect();
-    detect_locale_from_env(values.iter().map(|v| v.as_deref()))
+}
+
+pub fn requires_elevation_before_writes(
+    platform: InstallPlatform,
+    register_with_os: bool,
+    state_dir: &Path,
+    cred_path: &Path,
+    target_bin_dir: Option<&Path>,
+    service_dir_override: Option<&Path>,
+) -> bool {
+    let elevated = is_process_elevated();
+    #[cfg(unix)]
+    let checker = &unix_path_writable_via_ancestor;
+    #[cfg(not(unix))]
+    let checker = &|_: &Path| true;
+    requires_elevation_before_writes_with(
+        platform,
+        register_with_os,
+        elevated,
+        state_dir,
+        cred_path,
+        target_bin_dir,
+        service_dir_override,
+        checker,
+    )
 }
 
 pub fn init_installer_console() {
@@ -282,6 +386,7 @@ pub fn is_installer_launch(
                 | "--trust-peer"
                 | "--log-level"
                 | "--json"
+                | "--non-interactive"
         ) || a.starts_with("--trust-peer=")
     }) {
         return false;
@@ -444,6 +549,15 @@ pub fn classify_install_failure(error: &str) -> InstallFailureCause {
     {
         return InstallFailureCause::NotElevated;
     }
+    if msg.contains("publisher trust") {
+        return InstallFailureCause::PublisherTrust;
+    }
+    if msg.contains("manual recovery required") || msg.contains("journal is corrupt") {
+        return InstallFailureCause::JournalRecovery;
+    }
+    if msg.contains("did not authenticate after installation") {
+        return InstallFailureCause::ServiceOffline;
+    }
     if msg.contains("enrollment blob")
         || msg.contains("enrollment trailer")
         || msg.contains("missing enrollment")
@@ -453,44 +567,47 @@ pub fn classify_install_failure(error: &str) -> InstallFailureCause {
     {
         return InstallFailureCause::EnrollmentMissing;
     }
-    if msg.contains("redeem_failed")
-        || msg.contains("enrollment redeem")
-        || msg.contains("redeem_http_401")
-        || msg.contains("redeem_http_403")
-        || msg.contains("redeem_http_404")
-        || msg.contains("redeem_http_409")
-        || msg.contains("redeem_http_410")
-        || msg.contains("redeem_abi_mismatch")
-        || msg.contains("redeem_origin_mismatch")
-        || msg.contains("redeem_redirect_forbidden")
-        || msg.contains("401")
-        || msg.contains("409")
-    {
-        return InstallFailureCause::EnrollmentRejected;
-    }
-    if msg.contains("enotfound")
+    // Check network/transport failures BEFORE rejection matching so wrapped errors
+    // (e.g. `enrollment redeem failed: redeem_request_failed:...`) classify accurately.
+    if msg.contains("redeem_request_failed")
+        || msg.contains("http_client_build")
+        || msg.contains("enotfound")
         || msg.contains("econnrefused")
         || msg.contains("etimedout")
         || msg.contains("econnreset")
         || msg.contains("fetch failed")
         || msg.contains("getaddrinfo")
-        || msg.contains("redeem_request_failed")
         || msg.contains("dns error")
         || msg.contains("connection refused")
         || msg.contains("timed out")
         || msg.contains("network is unreachable")
         || msg.contains("error sending request")
+        || msg.contains("failed to lookup address")
+        || msg.contains("connection reset")
+        || msg.contains("tcp connect error")
     {
         return InstallFailureCause::ServerUnreachable;
     }
-    if msg.contains("manual recovery required") || msg.contains("journal is corrupt") {
-        return InstallFailureCause::JournalRecovery;
-    }
-    if msg.contains("publisher trust") {
-        return InstallFailureCause::PublisherTrust;
-    }
-    if msg.contains("did not authenticate after installation") {
-        return InstallFailureCause::ServiceOffline;
+    if msg.contains("redeem_failed")
+        || msg.contains("redeem_http_400")
+        || msg.contains("redeem_http_401")
+        || msg.contains("redeem_http_403")
+        || msg.contains("redeem_http_404")
+        || msg.contains("redeem_http_409")
+        || msg.contains("redeem_http_410")
+        || msg.contains("redeem_http_422")
+        || msg.contains("redeem_abi_mismatch")
+        || msg.contains("redeem_origin_mismatch")
+        || msg.contains("redeem_redirect_forbidden")
+        || msg.contains("redeem_unexpected_plaintext_token")
+        || msg.contains("redeem_missing_server_id")
+        || msg.contains("redeem_invalid_node_id")
+        || msg.contains(" 401")
+        || msg.contains(" 409")
+        || msg.starts_with("401")
+        || msg.starts_with("409")
+    {
+        return InstallFailureCause::EnrollmentRejected;
     }
     InstallFailureCause::Unknown
 }
@@ -833,7 +950,10 @@ pub fn warn_before_install_with(
 
 pub fn warn_before_install(locale: &str, facts: &InstallConsentFacts<'_>) -> bool {
     let mut stdout = std::io::stdout().lock();
-    let mut input = ConsoleKeyReader::new(std::io::stdin().is_terminal());
+    let mut input = ConsoleKeyReader::open(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    );
     warn_before_install_with(
         &mut stdout,
         locale,
@@ -846,6 +966,7 @@ pub fn warn_before_install(locale: &str, facts: &InstallConsentFacts<'_>) -> boo
 
 /// Runs the pre-write security warning & countdown when interactive consent is required,
 /// returning `Ok(false)` (cancelled) before any callback write step executes.
+#[cfg(test)]
 pub fn run_before_writes_with<F, E>(
     out: &mut dyn Write,
     locale: &str,
@@ -892,16 +1013,13 @@ pub fn hold_console_for_reader_with(
 }
 
 pub fn hold_console_for_reader(installer_launch: bool, locale: &str) {
-    let mode = console_hold_mode(
-        installer_launch,
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-    );
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    let mut input = ConsoleKeyReader::open(std::io::stdin().is_terminal(), stdout_is_tty);
+    let mode = console_hold_mode(installer_launch, input.is_interactive(), stdout_is_tty);
     if mode == ConsoleHoldMode::None {
         return;
     }
     let mut stdout = std::io::stdout().lock();
-    let mut input = ConsoleKeyReader::new(std::io::stdin().is_terminal());
     hold_console_for_reader_with(
         &mut stdout,
         locale,
@@ -913,7 +1031,7 @@ pub fn hold_console_for_reader(installer_launch: bool, locale: &str) {
             while Instant::now() < deadline {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 let slice = rem.min(Duration::from_millis(100));
-                match input.poll_key(slice) {
+                match input.poll_enter(slice) {
                     KeyPoll::KeyPressed | KeyPoll::Closed => return true,
                     KeyPoll::None => {}
                 }
@@ -921,6 +1039,12 @@ pub fn hold_console_for_reader(installer_launch: bool, locale: &str) {
             false
         },
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFilter {
+    AnyKey,
+    EnterOrInterrupt,
 }
 
 struct ConsoleKeyReader {
@@ -932,53 +1056,74 @@ struct ConsoleKeyReader {
 }
 
 impl ConsoleKeyReader {
-    fn new(stdin_is_tty: bool) -> Self {
+    fn open(stdin_is_tty: bool, stdout_is_tty: bool) -> Self {
         #[cfg(unix)]
         {
             let guard = if stdin_is_tty {
-                unix_platform::RawTermGuard::enter(libc::STDIN_FILENO)
+                unix_platform::RawTermGuard::enter_stdin()
+            } else if stdout_is_tty {
+                unix_platform::RawTermGuard::enter_controlling_tty()
             } else {
                 None
             };
             Self {
-                interactive: stdin_is_tty,
+                interactive: guard.is_some(),
                 guard,
             }
         }
         #[cfg(target_os = "windows")]
         {
             let guard = if stdin_is_tty {
-                windows_platform::RawConsoleGuard::enter()
+                windows_platform::RawConsoleGuard::enter_stdin()
+            } else if stdout_is_tty {
+                windows_platform::RawConsoleGuard::enter_conin()
             } else {
                 None
             };
             Self {
-                interactive: stdin_is_tty && guard.is_some(),
+                interactive: guard.is_some(),
                 guard,
             }
         }
         #[cfg(all(not(unix), not(target_os = "windows")))]
         {
+            let _ = stdout_is_tty;
             Self {
                 interactive: stdin_is_tty,
             }
         }
     }
 
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
     fn poll_key(&mut self, timeout: Duration) -> KeyPoll {
+        self.poll_with_filter(timeout, KeyFilter::AnyKey)
+    }
+
+    fn poll_enter(&mut self, timeout: Duration) -> KeyPoll {
+        self.poll_with_filter(timeout, KeyFilter::EnterOrInterrupt)
+    }
+
+    fn poll_with_filter(&mut self, timeout: Duration, filter: KeyFilter) -> KeyPoll {
         if !self.interactive {
             std::thread::sleep(timeout);
             return KeyPoll::Closed;
         }
         #[cfg(unix)]
         {
-            let _ = &self.guard;
-            unix_platform::poll_stdin_key(timeout)
+            if let Some(ref guard) = self.guard {
+                guard.poll_key(timeout, filter)
+            } else {
+                std::thread::sleep(timeout);
+                KeyPoll::Closed
+            }
         }
         #[cfg(target_os = "windows")]
         {
             if let Some(ref guard) = self.guard {
-                guard.poll_key(timeout)
+                guard.poll_key(timeout, filter)
             } else {
                 std::thread::sleep(timeout);
                 KeyPoll::Closed
@@ -986,6 +1131,7 @@ impl ConsoleKeyReader {
         }
         #[cfg(all(not(unix), not(target_os = "windows")))]
         {
+            let _ = filter;
             std::thread::sleep(timeout);
             KeyPoll::Closed
         }
@@ -994,31 +1140,122 @@ impl ConsoleKeyReader {
 
 #[cfg(unix)]
 mod unix_platform {
-    use super::KeyPoll;
-    use std::time::Duration;
+    use super::{KeyFilter, KeyPoll};
+    use std::time::{Duration, Instant};
 
     pub struct RawTermGuard {
         fd: libc::c_int,
+        owned: bool,
         saved: libc::termios,
     }
 
     impl RawTermGuard {
-        pub fn enter(fd: libc::c_int) -> Option<Self> {
+        pub fn enter_stdin() -> Option<Self> {
+            Self::enter_fd(libc::STDIN_FILENO, false)
+        }
+
+        pub fn enter_controlling_tty() -> Option<Self> {
+            let fd = unsafe {
+                libc::open(
+                    b"/dev/tty\0".as_ptr() as *const libc::c_char,
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            if unsafe { libc::isatty(fd) } != 1 {
+                unsafe { libc::close(fd) };
+                return None;
+            }
+            Self::enter_fd(fd, true)
+        }
+
+        fn enter_fd(fd: libc::c_int, owned: bool) -> Option<Self> {
             unsafe {
                 let mut saved: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(fd, &mut saved) != 0 {
+                    if owned {
+                        let _ = libc::close(fd);
+                    }
                     return None;
                 }
                 let mut raw = saved;
-                // Keep ISIG enabled so Ctrl+C continues generating SIGINT cleanly.
-                raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+                // Disable ISIG too so Ctrl+C (0x03) is handled as a clean keypress cancellation
+                // and Drop always restores terminal mode before exiting.
+                raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
                 raw.c_cc[libc::VMIN] = 0;
                 raw.c_cc[libc::VTIME] = 0;
                 if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
+                    if owned {
+                        let _ = libc::close(fd);
+                    }
                     return None;
                 }
                 let _ = libc::tcflush(fd, libc::TCIFLUSH);
-                Some(Self { fd, saved })
+                Some(Self { fd, owned, saved })
+            }
+        }
+
+        pub fn poll_key(&self, timeout: Duration, filter: KeyFilter) -> KeyPoll {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        if Instant::now() >= deadline {
+                            return KeyPoll::None;
+                        }
+                        continue;
+                    }
+                    return KeyPoll::Closed;
+                }
+                if rc == 0 {
+                    return KeyPoll::None;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return KeyPoll::Closed;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    let mut buf = [0u8; 64];
+                    let n = unsafe {
+                        libc::read(
+                            self.fd,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
+                    };
+                    if n <= 0 {
+                        return KeyPoll::Closed;
+                    }
+                    let bytes = &buf[..n as usize];
+                    match filter {
+                        KeyFilter::AnyKey => return KeyPoll::KeyPressed,
+                        KeyFilter::EnterOrInterrupt => {
+                            if bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04)) {
+                                return KeyPoll::KeyPressed;
+                            }
+                            if Instant::now() >= deadline {
+                                return KeyPoll::None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if (pfd.revents & libc::POLLHUP) != 0 {
+                    return KeyPoll::Closed;
+                }
+                return KeyPoll::None;
             }
         }
     }
@@ -1027,55 +1264,17 @@ mod unix_platform {
         fn drop(&mut self) {
             unsafe {
                 let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+                if self.owned {
+                    let _ = libc::close(self.fd);
+                }
             }
         }
-    }
-
-    pub fn poll_stdin_key(timeout: Duration) -> KeyPoll {
-        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                return KeyPoll::None;
-            }
-            return KeyPoll::Closed;
-        }
-        if rc == 0 {
-            return KeyPoll::None;
-        }
-        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            return KeyPoll::Closed;
-        }
-        if (pfd.revents & libc::POLLIN) != 0 {
-            let mut buf = [0u8; 32];
-            let n = unsafe {
-                libc::read(
-                    libc::STDIN_FILENO,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n > 0 {
-                return KeyPoll::KeyPressed;
-            }
-            return KeyPoll::Closed;
-        }
-        if (pfd.revents & libc::POLLHUP) != 0 {
-            return KeyPoll::Closed;
-        }
-        KeyPoll::None
     }
 }
 
 #[cfg(target_os = "windows")]
 mod windows_platform {
-    use super::KeyPoll;
+    use super::{KeyFilter, KeyPoll};
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
 
@@ -1083,11 +1282,18 @@ mod windows_platform {
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION_CLASS: i32 = 20;
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
     const ENABLE_LINE_INPUT: u32 = 0x0002;
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const KEY_EVENT: u16 = 0x0001;
+    const VK_RETURN: u16 = 0x0D;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     const ERROR_ACCESS_DENIED: u32 = 5;
@@ -1135,6 +1341,15 @@ mod windows_platform {
         ) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
         fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
     }
 
     #[link(name = "advapi32")]
@@ -1212,31 +1427,61 @@ mod windows_platform {
 
     pub struct RawConsoleGuard {
         handle: Handle,
+        owned: bool,
         saved_mode: u32,
     }
 
     impl RawConsoleGuard {
-        pub fn enter() -> Option<Self> {
+        pub fn enter_stdin() -> Option<Self> {
+            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            Self::enter_handle(handle, false)
+        }
+
+        pub fn enter_conin() -> Option<Self> {
+            let name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            Self::enter_handle(handle, true)
+        }
+
+        fn enter_handle(handle: Handle, owned: bool) -> Option<Self> {
             unsafe {
-                let handle = GetStdHandle(STD_INPUT_HANDLE);
                 if handle.is_null() || handle == (-1isize) as Handle {
                     return None;
                 }
                 let mut mode: u32 = 0;
                 if GetConsoleMode(handle, &mut mode) == 0 {
+                    if owned {
+                        let _ = CloseHandle(handle);
+                    }
                     return None;
                 }
-                let raw_mode = mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
-                let _ = SetConsoleMode(handle, raw_mode);
+                let raw_mode = mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+                if SetConsoleMode(handle, raw_mode) == 0 {
+                    if owned {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
+                }
                 let _ = FlushConsoleInputBuffer(handle);
                 Some(Self {
                     handle,
+                    owned,
                     saved_mode: mode,
                 })
             }
         }
 
-        pub fn poll_key(&self, timeout: Duration) -> KeyPoll {
+        pub fn poll_key(&self, timeout: Duration, filter: KeyFilter) -> KeyPoll {
             let deadline = Instant::now() + timeout;
             loop {
                 let rem_ms = deadline
@@ -1268,8 +1513,18 @@ mod windows_platform {
                     if rec.event_type == KEY_EVENT {
                         let key_down = rec.data[0] != 0;
                         let vk = (rec.data[1] >> 16) as u16;
+                        let uchar = (rec.data[2] >> 16) as u16;
                         if key_down && !is_modifier_only_vk(vk) {
-                            return KeyPoll::KeyPressed;
+                            match filter {
+                                KeyFilter::AnyKey => return KeyPoll::KeyPressed,
+                                KeyFilter::EnterOrInterrupt => {
+                                    if vk == VK_RETURN
+                                        || matches!(uchar, 0x0D | 0x0A | 0x03 | 0x04)
+                                    {
+                                        return KeyPoll::KeyPressed;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1284,6 +1539,9 @@ mod windows_platform {
         fn drop(&mut self) {
             unsafe {
                 let _ = SetConsoleMode(self.handle, self.saved_mode);
+                if self.owned {
+                    let _ = CloseHandle(self.handle);
+                }
             }
         }
     }
@@ -1306,13 +1564,110 @@ mod tests {
         assert!(!is_chinese("zhx"));
 
         assert_eq!(
-            detect_locale_from_env([Some("C"), Some(""), Some("zh_CN.UTF-8")]),
+            resolve_installer_locale([Some("C"), Some(""), Some("zh_CN.UTF-8")], Some("en-US")),
             "zh_CN.UTF-8"
         );
+        // Explicit English env MUST override Chinese Windows UI locale.
         assert_eq!(
-            detect_locale_from_env([None, Some("POSIX")]),
-            "en-US"
+            resolve_installer_locale([Some("en_US.UTF-8"), None], Some("zh-CN")),
+            "en_US.UTF-8"
         );
+        // Unset / C / POSIX falls back to Windows UI locale.
+        assert_eq!(
+            resolve_installer_locale([None, Some("POSIX")], Some("zh-CN")),
+            "zh-CN"
+        );
+        // No env and no UI locale defaults to en-US.
+        assert_eq!(resolve_installer_locale([None, Some("C")], None), "en-US");
+    }
+
+    #[test]
+    fn elevation_check_guards_unix_system_dirs_without_blocking_user_services() {
+        // Non-root Unix writing to system state dir or system service dir requires elevation.
+        assert!(requires_elevation_before_writes_with(
+            InstallPlatform::Linux,
+            true,
+            false,
+            Path::new("/etc/imcodes/node"),
+            Path::new("/etc/imcodes/node/credential.json"),
+            None,
+            None,
+            &|_| true,
+        ));
+        assert!(requires_elevation_before_writes_with(
+            InstallPlatform::Linux,
+            true,
+            false,
+            Path::new("/home/alice/.imcodes/node"),
+            Path::new("/home/alice/.imcodes/node/credential.json"),
+            None,
+            Some(Path::new("/etc/systemd/system")),
+            &|_| true,
+        ));
+        assert!(requires_elevation_before_writes_with(
+            InstallPlatform::Darwin,
+            true,
+            false,
+            Path::new("/Library/Application Support/imcodes-node"),
+            Path::new("/Library/Application Support/imcodes-node/credential.json"),
+            None,
+            Some(Path::new("/Library/LaunchDaemons")),
+            &|_| true,
+        ));
+        // Non-writable custom dir requires elevation even when outside system prefixes.
+        assert!(requires_elevation_before_writes_with(
+            InstallPlatform::Linux,
+            true,
+            false,
+            Path::new("/custom/locked/node"),
+            Path::new("/custom/locked/node/credential.json"),
+            None,
+            None,
+            &|p| !p.starts_with("/custom/locked"),
+        ));
+        // Non-root user-level install into writable $HOME dirs does NOT require root.
+        assert!(!requires_elevation_before_writes_with(
+            InstallPlatform::Linux,
+            true,
+            false,
+            Path::new("/home/alice/.imcodes/node"),
+            Path::new("/home/alice/.imcodes/node/credential.json"),
+            Some(Path::new("/home/alice/.imcodes/node")),
+            Some(Path::new("/home/alice/.config/systemd/user")),
+            &|_| true,
+        ));
+        // Already-root skips elevation requirement.
+        assert!(!requires_elevation_before_writes_with(
+            InstallPlatform::Linux,
+            true,
+            true,
+            Path::new("/etc/imcodes/node"),
+            Path::new("/etc/imcodes/node/credential.json"),
+            None,
+            Some(Path::new("/etc/systemd/system")),
+            &|_| false,
+        ));
+        // Windows requires Admin iff register_with_os == true and not elevated.
+        assert!(requires_elevation_before_writes_with(
+            InstallPlatform::Windows,
+            true,
+            false,
+            Path::new(r"C:\ProgramData\IM.codes\node"),
+            Path::new(r"C:\ProgramData\IM.codes\node\credential.json"),
+            None,
+            None,
+            &|_| true,
+        ));
+        assert!(!requires_elevation_before_writes_with(
+            InstallPlatform::Windows,
+            false,
+            false,
+            Path::new(r"C:\temp\node"),
+            Path::new(r"C:\temp\node\credential.json"),
+            None,
+            None,
+            &|_| true,
+        ));
     }
 
     #[test]
@@ -1542,8 +1897,22 @@ mod tests {
             InstallFailureCause::EnrollmentRejected
         );
         assert_eq!(
+            classify_install_failure("enrollment redeem failed: redeem_http_401:expired"),
+            InstallFailureCause::EnrollmentRejected
+        );
+        assert_eq!(
             classify_install_failure("redeem_request_failed:connection refused"),
             InstallFailureCause::ServerUnreachable
+        );
+        assert_eq!(
+            classify_install_failure(
+                "enrollment redeem failed: redeem_request_failed:error sending request for url (https://example.com)"
+            ),
+            InstallFailureCause::ServerUnreachable
+        );
+        assert_eq!(
+            classify_install_failure("enrollment redeem failed: redeem_http_500:internal error"),
+            InstallFailureCause::Unknown
         );
         assert_eq!(
             classify_install_failure("controlled node service did not authenticate after installation"),

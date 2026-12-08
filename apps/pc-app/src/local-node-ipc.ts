@@ -233,7 +233,7 @@ async function runElevatedInstallScript(
       '$script = $env:IMCODES_NODE_INSTALL_SCRIPT',
       'if ([string]::IsNullOrWhiteSpace($ps) -or [string]::IsNullOrWhiteSpace($script)) { exit 2 }',
       'if (-not (Test-Path -LiteralPath $script)) { exit 2 }',
-      '$argLine = \'-NoProfile -ExecutionPolicy Bypass -File "\' + $script + \'"\'',
+      '$argLine = \'-NoProfile -ExecutionPolicy Bypass -File "\' + $script + \'" -ImcodesNonInteractive\'',
       '$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs -PassThru -Wait',
       'if (-not $p) { exit 1 }',
       'exit $p.ExitCode',

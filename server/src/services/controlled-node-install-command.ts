@@ -539,6 +539,7 @@ foreach ($requiredStoreName in @('TrustedPeople', 'TrustedPublisher')) {
 }
 `;
   return String.raw`# IM.codes controlled-node installer.
+$script:ImcodesNonInteractive = ($args -contains '-ImcodesNonInteractive')
 function Invoke-ImcodesInstall {
   $ErrorActionPreference = 'Stop'
   $server = '__SERVER_URL__'
@@ -660,7 +661,11 @@ __PUBLISHER_TRUST_SCRIPT__
     $OutputEncoding = $utf8NoBom
     [Console]::OutputEncoding = $utf8NoBom
     $enrollJson = $payload.enrollment | ConvertTo-Json -Compress -Depth 4
-    $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__
+    if ($script:ImcodesNonInteractive) {
+      $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ --json
+    } else {
+      $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__
+    }
   } finally {
     $OutputEncoding = $prevOutputEncoding
     [Console]::OutputEncoding = $prevConsoleOutputEncoding

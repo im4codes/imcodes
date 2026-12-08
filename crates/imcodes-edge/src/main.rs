@@ -13,15 +13,16 @@ mod ws_client;
 use crate::config::{now_epoch_ms, resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION};
 use crate::enrollment::{
     extract_enrollment_from_executable, load_credential, persist_credential_and_identity,
-    redeem_enrollment_v2, validate_enrollment_payload, EnrollmentPayload,
+    redeem_enrollment_v2, validate_enrollment_payload, ControlledNodeCredential, EnrollmentPayload,
 };
 use crate::extension::RemoteDesktopBridge;
 use crate::install_report::{
-    clear_stale_health_lease, controlled_node_install_declined, controlled_node_install_status,
-    detect_installer_locale, format_install_failure, format_install_success,
-    format_port_forward_identity_line, hold_console_for_reader, init_installer_console,
-    is_installer_launch, is_process_elevated, wait_for_online_lease, warn_before_install,
-    InstallConsentFacts, InstallFailureCause, InstallPlatform, InstallSuccessFacts,
+    classify_install_failure, clear_stale_health_lease, controlled_node_install_declined,
+    controlled_node_install_status, detect_installer_locale, format_install_failure,
+    format_install_success, format_port_forward_identity_line, hold_console_for_reader,
+    init_installer_console, is_installer_launch, requires_elevation_before_writes,
+    wait_for_online_lease, warn_before_install, InstallConsentFacts, InstallFailureCause,
+    InstallPlatform, InstallSuccessFacts,
 };
 use crate::remote_desktop::bridge::EdgeRemoteDesktopBridge;
 use crate::port_forward::crypto::{
@@ -32,10 +33,212 @@ use crate::port_forward::crypto::{
 };
 use crate::service::install_service_definition;
 use crate::ws_client::{run_ws_loop, ConnectionExitReason};
+use std::future::Future;
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallOutcome {
+    Declined,
+    CompletedInteractive {
+        success_block: String,
+        port_forward_line: String,
+    },
+    CompletedJson {
+        binary_path: String,
+        service_path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallError {
+    raw_error: String,
+    cause: InstallFailureCause,
+}
+
+impl InstallError {
+    fn classified(raw_error: impl Into<String>) -> Self {
+        let raw_error = raw_error.into();
+        let cause = classify_install_failure(&raw_error);
+        Self { raw_error, cause }
+    }
+
+    fn with_cause(raw_error: impl Into<String>, cause: InstallFailureCause) -> Self {
+        Self {
+            raw_error: raw_error.into(),
+            cause,
+        }
+    }
+}
+
+fn persist_trust_peers(state_dir: &Path, trust_peers: &[(String, String)]) -> Result<(), String> {
+    if trust_peers.is_empty() {
+        return Ok(());
+    }
+    let trust_path = state_dir.join(PORT_FORWARD_TRUSTED_PEERS_BASENAME);
+    for (id, key) in trust_peers {
+        upsert_trusted_peer_public_key(&trust_path, id, key)
+            .map_err(|e| format!("failed to store --trust-peer {id}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn should_wait_for_online_lease(interactive_console: bool, platform: InstallPlatform) -> bool {
+    interactive_console && matches!(platform, InstallPlatform::Windows | InstallPlatform::Darwin)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_install_with<
+    FWarn,
+    FElev,
+    FRedeem,
+    FutRedeem,
+    FPersistTrust,
+    FPersistCred,
+    FCopyBin,
+    FMigrate,
+    FClearLease,
+    FInstallSvc,
+    FWaitLease,
+    FutWaitLease,
+    FLoadCred,
+    FLoadPf,
+>(
+    cfg: &EdgeConfig,
+    platform: InstallPlatform,
+    locale: &str,
+    interactive_console: bool,
+    target_bin: &Path,
+    trust_peers: &[(String, String)],
+    explicit_payload: Option<&EnrollmentPayload>,
+    embedded_payload: Option<&EnrollmentPayload>,
+    warn: &mut FWarn,
+    check_requires_elevation: &FElev,
+    redeem: FRedeem,
+    persist_trust: &FPersistTrust,
+    persist_cred: &FPersistCred,
+    copy_bin: &FCopyBin,
+    migrate_legacy: &FMigrate,
+    clear_lease: &FClearLease,
+    install_svc: &FInstallSvc,
+    wait_lease: FWaitLease,
+    load_cred: &FLoadCred,
+    load_pf_identity: &FLoadPf,
+) -> Result<InstallOutcome, InstallError>
+where
+    FWarn: FnMut(&InstallConsentFacts<'_>) -> bool,
+    FElev: Fn() -> bool,
+    FRedeem: FnOnce(EnrollmentPayload) -> FutRedeem,
+    FutRedeem: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersistTrust: Fn(&[(String, String)]) -> Result<(), String>,
+    FPersistCred: Fn(&ControlledNodeCredential) -> Result<(), String>,
+    FCopyBin: Fn() -> Result<(), String>,
+    FMigrate: Fn(),
+    FClearLease: Fn(),
+    FInstallSvc: Fn() -> Result<PathBuf, String>,
+    FWaitLease: FnOnce(u64) -> FutWaitLease,
+    FutWaitLease: Future<Output = Result<(), String>>,
+    FLoadCred: Fn() -> Result<ControlledNodeCredential, String>,
+    FLoadPf: Fn(&str) -> (String, Option<String>),
+{
+    let enrollment_payload = explicit_payload.cloned().or_else(|| embedded_payload.cloned());
+
+    if interactive_console && !cfg.credential_path.exists() && enrollment_payload.is_none() {
+        return Err(InstallError::with_cause(
+            "missing enrollment trailer or certificate in executable",
+            InstallFailureCause::EnrollmentMissing,
+        ));
+    }
+
+    // Security warning and cancelable countdown MUST run BEFORE any protected write,
+    // --trust-peer persistence, or one-time token redemption.
+    if interactive_console {
+        if let Some(ref payload) = enrollment_payload {
+            let facts = InstallConsentFacts {
+                server_url: Some(payload.server_url.as_str()),
+                owner_name: payload.owner_name.as_deref(),
+            };
+            if !warn(&facts) {
+                return Ok(InstallOutcome::Declined);
+            }
+        }
+    }
+
+    if check_requires_elevation() {
+        let msg = match platform {
+            InstallPlatform::Windows => {
+                "requires administrator / elevated privileges to install Windows service"
+            }
+            InstallPlatform::Darwin | InstallPlatform::Linux => {
+                "requires elevated privileges (root) for target system install path"
+            }
+        };
+        return Err(InstallError::with_cause(msg, InstallFailureCause::NotElevated));
+    }
+
+    if interactive_console {
+        println!("{}", controlled_node_install_status(locale));
+    }
+
+    persist_trust(trust_peers).map_err(InstallError::classified)?;
+
+    let should_redeem = explicit_payload.is_some()
+        || (!cfg.credential_path.exists() && embedded_payload.is_some());
+    if should_redeem {
+        if let Some(payload) = enrollment_payload {
+            let cred = redeem(payload)
+                .await
+                .map_err(InstallError::classified)?;
+            persist_cred(&cred)
+                .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
+        }
+    }
+
+    copy_bin()
+        .map_err(|e| InstallError::classified(format!("failed to copy clean executable: {e}")))?;
+    migrate_legacy();
+
+    let not_before_ms = now_epoch_ms();
+    clear_lease();
+
+    let service_path = install_svc()
+        .map_err(|e| InstallError::classified(format!("service installation failed: {e}")))?;
+
+    if should_wait_for_online_lease(interactive_console, platform) {
+        wait_lease(not_before_ms)
+            .await
+            .map_err(|e| InstallError::with_cause(e, InstallFailureCause::ServiceOffline))?;
+    }
+
+    if interactive_console {
+        let cred = load_cred()
+            .map_err(|e| InstallError::classified(format!("credential error after install: {e}")))?;
+        let success_block = format_install_success(
+            locale,
+            &InstallSuccessFacts {
+                display_name: cred.display_name.as_deref(),
+                node_id: cred.node_id.as_deref(),
+                ref_name: cred.ref_name.as_deref(),
+                server_url: &cred.server_url,
+                publisher_trust_error: None,
+            },
+        );
+        let (pub_key, fp) = load_pf_identity(&cred.server_id);
+        let port_forward_line =
+            format_port_forward_identity_line(&cred.server_id, &pub_key, fp.as_deref());
+        Ok(InstallOutcome::CompletedInteractive {
+            success_block,
+            port_forward_line,
+        })
+    } else {
+        Ok(InstallOutcome::CompletedJson {
+            binary_path: target_bin.to_string_lossy().into_owned(),
+            service_path: service_path.to_string_lossy().into_owned(),
+        })
+    }
+}
 
 fn fail_install(
     locale: &str,
@@ -86,7 +289,7 @@ fn print_usage() {
 USAGE:\n\
   imcodes-edge --version\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
-  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--no-os-register] [--json]\n\
+  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--no-os-register] [--non-interactive] [--json]\n\
   imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
   imcodes-edge [--headless] [--credential PATH] [--state-dir DIR]"
     );
@@ -272,6 +475,7 @@ async fn main() {
     let enroll_stdin = args.iter().any(|a| a == "--enroll-stdin");
     let no_os_register = args.iter().any(|a| a == "--no-os-register");
     let json_output = args.iter().any(|a| a == "--json");
+    let explicit_non_interactive = args.iter().any(|a| a == "--non-interactive");
     let headless = args.iter().any(|a| a == "--headless") || !is_install_cmd;
 
     let mut state_dir: Option<PathBuf> = None;
@@ -329,7 +533,12 @@ async fn main() {
                 log_level = args[idx + 1].clone();
                 idx += 2;
             }
-            "--enroll-stdin" | "--headless" | "--no-os-register" | "--foreground" | "--json" => {
+            "--enroll-stdin"
+            | "--headless"
+            | "--no-os-register"
+            | "--foreground"
+            | "--json"
+            | "--non-interactive" => {
                 idx += 1;
             }
             other => {
@@ -340,15 +549,6 @@ async fn main() {
     }
 
     let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, credential_path);
-    if !trust_peers.is_empty() {
-        let trust_path = resolved_state.join(PORT_FORWARD_TRUSTED_PEERS_BASENAME);
-        for (id, key) in &trust_peers {
-            if let Err(e) = upsert_trusted_peer_public_key(&trust_path, id, key) {
-                eprintln!("imcodes-edge: failed to store --trust-peer {id}: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
     let cfg = EdgeConfig {
         credential_path: resolved_cred,
         state_dir: resolved_state,
@@ -376,8 +576,11 @@ async fn main() {
         platform,
     );
     let is_install = is_install_cmd || installer_launch;
+    let non_interactive = json_output
+        || explicit_non_interactive
+        || std::env::var("IMCODES_NON_INTERACTIVE").ok().as_deref() == Some("1");
     let interactive_console =
-        installer_launch && !no_os_register && !json_output && std::io::stdout().is_terminal();
+        installer_launch && !no_os_register && !non_interactive && std::io::stdout().is_terminal();
 
     let locale = if interactive_console {
         init_installer_console();
@@ -404,6 +607,10 @@ async fn main() {
     };
 
     if !is_install {
+        if let Err(e) = persist_trust_peers(&cfg.state_dir, &trust_peers) {
+            eprintln!("imcodes-edge: {e}");
+            std::process::exit(1);
+        }
         if let Some(payload) = explicit_payload {
             let cred = match redeem_enrollment_v2(&payload).await {
                 Ok(c) => c,
@@ -430,71 +637,6 @@ async fn main() {
     }
 
     if is_install {
-        let enrollment_payload = explicit_payload.clone().or_else(|| embedded_payload.clone());
-
-        if interactive_console && !cfg.credential_path.exists() && enrollment_payload.is_none() {
-            fail_install(
-                &locale,
-                platform,
-                true,
-                "missing enrollment trailer or certificate in executable",
-                Some(InstallFailureCause::EnrollmentMissing),
-            );
-        }
-
-        // Security warning and cancelable countdown MUST run BEFORE any protected write or token redemption.
-        if interactive_console {
-            if let Some(ref payload) = enrollment_payload {
-                let facts = InstallConsentFacts {
-                    server_url: Some(payload.server_url.as_str()),
-                    owner_name: payload.owner_name.as_deref(),
-                };
-                if !warn_before_install(&locale, &facts) {
-                    println!("{}", controlled_node_install_declined(&locale));
-                    hold_console_for_reader(true, &locale);
-                    return;
-                }
-            }
-            if platform == InstallPlatform::Windows && !is_process_elevated() {
-                fail_install(
-                    &locale,
-                    platform,
-                    true,
-                    "requires administrator / elevated privileges to install Windows service",
-                    Some(InstallFailureCause::NotElevated),
-                );
-            }
-            println!("{}", controlled_node_install_status(&locale));
-        }
-
-        let should_redeem = explicit_payload.is_some()
-            || (!cfg.credential_path.exists() && embedded_payload.is_some());
-        if should_redeem {
-            if let Some(payload) = enrollment_payload {
-                let cred = match redeem_enrollment_v2(&payload).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        fail_install(
-                            &locale,
-                            platform,
-                            interactive_console,
-                            &format!("enrollment redeem failed: {e}"),
-                            None,
-                        );
-                    }
-                };
-                if let Err(e) = persist_credential_and_identity(&cfg, &cred) {
-                    fail_install(
-                        &locale,
-                        platform,
-                        interactive_console,
-                        &format!("failed to persist credential: {e}"),
-                        None,
-                    );
-                }
-            }
-        }
-
         let target_bin = bin_dest.unwrap_or_else(|| {
             cfg.state_dir.join(
                 current_exe
@@ -502,106 +644,99 @@ async fn main() {
                     .unwrap_or_else(|| std::ffi::OsStr::new("imcodes-edge")),
             )
         });
-        if target_bin != current_exe {
-            if let Err(e) = enrollment::copy_clean_executable(&current_exe, &target_bin) {
-                fail_install(
-                    &locale,
+        let target_bin_dir = if target_bin != current_exe {
+            target_bin.parent()
+        } else {
+            None
+        };
+        let service_dir_ref = service_dir.as_deref();
+        let cfg_for_wait = cfg.clone();
+        let outcome = execute_install_with(
+            &cfg,
+            platform,
+            &locale,
+            interactive_console,
+            &target_bin,
+            &trust_peers,
+            explicit_payload.as_ref(),
+            embedded_payload.as_ref(),
+            &mut |facts| warn_before_install(&locale, facts),
+            &|| {
+                requires_elevation_before_writes(
                     platform,
-                    interactive_console,
-                    &format!("failed to copy clean executable: {e}"),
-                    None,
+                    !no_os_register,
+                    &cfg.state_dir,
+                    &cfg.credential_path,
+                    target_bin_dir,
+                    service_dir_ref,
+                )
+            },
+            |payload| async move { redeem_enrollment_v2(&payload).await },
+            &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|cred| persist_credential_and_identity(&cfg, cred),
+            &|| {
+                if target_bin != current_exe {
+                    enrollment::copy_clean_executable(&current_exe, &target_bin)
+                } else {
+                    Ok(())
+                }
+            },
+            &|| {
+                let _ =
+                    remote_desktop::artifact::migrate_legacy_linux_worker_if_present(&cfg.state_dir);
+            },
+            &|| {
+                if !no_os_register {
+                    clear_stale_health_lease(&cfg);
+                }
+            },
+            &|| install_service_definition(&cfg, &target_bin, service_dir_ref, !no_os_register),
+            |not_before_ms| async move { wait_for_online_lease(&cfg_for_wait, not_before_ms).await },
+            &|| load_credential(&cfg.credential_path),
+            &|server_id| {
+                let _ = server_id;
+                let pf_id = load_or_create_port_forward_identity(
+                    &cfg.state_dir.join(PORT_FORWARD_IDENTITY_BASENAME),
+                );
+                let fp = compute_port_forward_identity_fingerprint(&pf_id.public_key_b64).ok();
+                (pf_id.public_key_b64, fp)
+            },
+        )
+        .await;
+
+        match outcome {
+            Ok(InstallOutcome::Declined) => {
+                println!("{}", controlled_node_install_declined(&locale));
+                hold_console_for_reader(true, &locale);
+            }
+            Ok(InstallOutcome::CompletedInteractive {
+                success_block,
+                port_forward_line,
+            }) => {
+                println!("{success_block}");
+                println!("{port_forward_line}");
+                hold_console_for_reader(true, &locale);
+            }
+            Ok(InstallOutcome::CompletedJson {
+                binary_path,
+                service_path,
+            }) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "binaryPath": binary_path,
+                        "servicePath": service_path,
+                    })
                 );
             }
-        }
-        let _ = remote_desktop::artifact::migrate_legacy_linux_worker_if_present(&cfg.state_dir);
-
-        let not_before_ms = now_epoch_ms();
-        if !no_os_register {
-            clear_stale_health_lease(&cfg);
-        }
-
-        match install_service_definition(
-            &cfg,
-            &target_bin,
-            service_dir.as_deref(),
-            !no_os_register,
-        ) {
-            Ok(service_path) => {
-                if !no_os_register
-                    && !json_output
-                    && matches!(platform, InstallPlatform::Windows | InstallPlatform::Darwin)
-                {
-                    if let Err(e) = wait_for_online_lease(&cfg, not_before_ms).await {
-                        fail_install(
-                            &locale,
-                            platform,
-                            interactive_console,
-                            &e,
-                            Some(InstallFailureCause::ServiceOffline),
-                        );
-                    }
-                }
-                if interactive_console {
-                    match load_credential(&cfg.credential_path) {
-                        Ok(cred) => {
-                            println!(
-                                "{}",
-                                format_install_success(
-                                    &locale,
-                                    &InstallSuccessFacts {
-                                        display_name: cred.display_name.as_deref(),
-                                        node_id: cred.node_id.as_deref(),
-                                        ref_name: cred.ref_name.as_deref(),
-                                        server_url: &cred.server_url,
-                                        publisher_trust_error: None,
-                                    },
-                                )
-                            );
-                            let pf_id = load_or_create_port_forward_identity(
-                                &cfg.state_dir.join(PORT_FORWARD_IDENTITY_BASENAME),
-                            );
-                            let fp = compute_port_forward_identity_fingerprint(
-                                &pf_id.public_key_b64,
-                            )
-                            .ok();
-                            println!(
-                                "{}",
-                                format_port_forward_identity_line(
-                                    &cred.server_id,
-                                    &pf_id.public_key_b64,
-                                    fp.as_deref(),
-                                )
-                            );
-                        }
-                        Err(e) => {
-                            fail_install(
-                                &locale,
-                                platform,
-                                true,
-                                &format!("credential error after install: {e}"),
-                                None,
-                            );
-                        }
-                    }
-                    hold_console_for_reader(true, &locale);
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "ok": true,
-                            "binaryPath": target_bin.to_string_lossy(),
-                            "servicePath": service_path.to_string_lossy(),
-                        })
-                    );
-                }
-            }
-            Err(e) => {
+            Err(err) => {
                 fail_install(
                     &locale,
                     platform,
                     interactive_console,
-                    &format!("service installation failed: {e}"),
-                    None,
+                    &err.raw_error,
+                    Some(err.cause),
                 );
             }
         }
@@ -656,6 +791,284 @@ async fn main() {
         ConnectionExitReason::PermanentClose { code, reason } => {
             eprintln!("imcodes-edge: permanent ws close {code}: {reason}");
             std::process::exit(3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_credential_path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use uuid::Uuid;
+
+    fn sample_payload() -> EnrollmentPayload {
+        EnrollmentPayload {
+            server_url: "https://im.example.com".to_string(),
+            enroll_token: "tok_abc".to_string(),
+            abi_profile: Some("edge".to_string()),
+            owner_name: Some("Alice".to_string()),
+        }
+    }
+
+    fn sample_cred() -> ControlledNodeCredential {
+        ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".to_string(),
+            server_url: "https://im.example.com".to_string(),
+            node_id: Some("1234567890".to_string()),
+            token: "node_tok".to_string(),
+            install_id: "inst_1".to_string(),
+            abi_profile: "edge".to_string(),
+            node_role: "controlled".to_string(),
+            ref_name: None,
+            display_name: Some("edge-host".to_string()),
+            enrolled_at: Some(1234),
+        }
+    }
+
+    #[tokio::test]
+    async fn install_decline_or_unix_elevation_failure_writes_zero_files_even_with_trust_peers() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_nowrite_{}", Uuid::new_v4()));
+        let state_dir = dir.join("node");
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&state_dir),
+            state_dir: state_dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = state_dir.join("imcodes-edge");
+        let trust_peers = vec![("srv_1".to_string(), "PUBKEY_1".to_string())];
+        let payload = sample_payload();
+
+        let redeem_calls = AtomicUsize::new(0);
+        let svc_calls = AtomicUsize::new(0);
+        let wait_calls = AtomicUsize::new(0);
+
+        // 1. Declined at warning countdown -> zero writes (including --trust-peer), zero redeem calls.
+        let declined = execute_install_with(
+            &cfg,
+            InstallPlatform::Linux,
+            "zh-CN",
+            true,
+            &target_bin,
+            &trust_peers,
+            Some(&payload),
+            None,
+            &mut |_| false,
+            &|| false,
+            |_| {
+                redeem_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(sample_cred()) }
+            },
+            &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|cred| persist_credential_and_identity(&cfg, cred),
+            &|| Ok(()),
+            &|| {},
+            &|| {},
+            &|| {
+                svc_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(state_dir.join("edge-ctl.service"))
+            },
+            |_| {
+                wait_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await;
+        assert_eq!(declined, Ok(InstallOutcome::Declined));
+        assert_eq!(redeem_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(svc_calls.load(Ordering::SeqCst), 0);
+        assert!(!state_dir.exists());
+
+        // 2. Non-root Unix system-dir elevation check fails BEFORE redeem or --trust-peer write.
+        let sys_state = PathBuf::from("/etc/imcodes/node");
+        let sys_cfg = EdgeConfig {
+            credential_path: default_credential_path(&sys_state),
+            state_dir: sys_state.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let elev_err = execute_install_with(
+            &sys_cfg,
+            InstallPlatform::Linux,
+            "en-US",
+            true,
+            &target_bin,
+            &trust_peers,
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| {
+                crate::install_report::requires_elevation_before_writes_with(
+                    InstallPlatform::Linux,
+                    true,
+                    false,
+                    &sys_state,
+                    &sys_cfg.credential_path,
+                    None,
+                    Some(Path::new("/etc/systemd/system")),
+                    &|_| true,
+                )
+            },
+            |_| {
+                redeem_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(sample_cred()) }
+            },
+            &|peers| persist_trust_peers(&cfg.state_dir, peers),
+            &|cred| persist_credential_and_identity(&cfg, cred),
+            &|| Ok(()),
+            &|| {},
+            &|| {},
+            &|| Ok(PathBuf::from("/etc/systemd/system/edge-ctl.service")),
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(elev_err.cause, InstallFailureCause::NotElevated);
+        assert_eq!(redeem_calls.load(Ordering::SeqCst), 0);
+        assert!(!state_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_interactive_windows_and_macos_skip_online_lease_wait_while_interactive_waits() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_lease_gate_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge.exe");
+        let payload = sample_payload();
+
+        for platform in [InstallPlatform::Windows, InstallPlatform::Darwin] {
+            let wait_calls = AtomicUsize::new(0);
+            let out = execute_install_with(
+                &cfg,
+                platform,
+                "en-US",
+                false,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                |_| async { Ok(sample_cred()) },
+                &|_| Ok(()),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|| {},
+                &|| {},
+                &|| Ok(dir.join("svc")),
+                |_| {
+                    wait_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                &|| Ok(sample_cred()),
+                &|_| ("PUB".into(), Some("fp".into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(wait_calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(out, InstallOutcome::CompletedJson { .. }));
+
+            let interactive_wait_calls = AtomicUsize::new(0);
+            let interactive_out = execute_install_with(
+                &cfg,
+                platform,
+                "zh-CN",
+                true,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                |_| async { Ok(sample_cred()) },
+                &|_| Ok(()),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|| {},
+                &|| {},
+                &|| Ok(dir.join("svc")),
+                |_| {
+                    interactive_wait_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                &|| Ok(sample_cred()),
+                &|_| ("PUB".into(), Some("fp".into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(interactive_wait_calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(interactive_out, InstallOutcome::CompletedInteractive { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn install_redeem_errors_preserve_server_unreachable_vs_rejected_vs_unknown() {
+        let dir = std::env::temp_dir().join(format!("imcodes_main_errcls_{}", Uuid::new_v4()));
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let payload = sample_payload();
+
+        let cases = [
+            (
+                "redeem_request_failed:error sending request for url (https://im.example.com)",
+                InstallFailureCause::ServerUnreachable,
+            ),
+            (
+                "redeem_http_401:invalid token",
+                InstallFailureCause::EnrollmentRejected,
+            ),
+            (
+                "redeem_http_500:upstream internal error",
+                InstallFailureCause::Unknown,
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let err = execute_install_with(
+                &cfg,
+                InstallPlatform::Linux,
+                "zh-CN",
+                true,
+                &target_bin,
+                &[],
+                Some(&payload),
+                None,
+                &mut |_| true,
+                &|| false,
+                move |_| async move { Err(raw.to_string()) },
+                &|_| Ok(()),
+                &|_| Ok(()),
+                &|| Ok(()),
+                &|| {},
+                &|| {},
+                &|| Ok(dir.join("svc")),
+                |_| async { Ok(()) },
+                &|| Ok(sample_cred()),
+                &|_| ("PUB".into(), Some("fp".into())),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.cause, expected, "raw={}", err.raw_error);
         }
     }
 }
