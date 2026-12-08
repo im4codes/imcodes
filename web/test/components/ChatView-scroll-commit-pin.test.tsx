@@ -2378,4 +2378,68 @@ describe('ChatView — scroll ownership across commits', () => {
       rowHeightSpy.mockRestore();
     }
   });
+
+  it('avoids virtualizer [data-virtual-key] DOM scans and redundant re-renders when scrolling within the active overscan slice, while updating when the slice changes', async () => {
+    const view = render(
+      <ChatView
+        events={events(60) as never}
+        loading={false}
+        hasOlderHistory={false}
+        sessionId={SESSION}
+        visible={true}
+      />,
+    );
+    const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    flushFrames();
+
+    // Scroll into mid-list and let initial range settle
+    fireEvent.wheel(scrollEl, { deltaY: -120 });
+    geometry.scrollTop = 2160;
+    fireEvent.scroll(scrollEl);
+    flushFrames();
+    const initialSliceKeys = [...scrollEl.querySelectorAll('[data-virtual-key]')].map(
+      (n) => (n as HTMLElement).dataset.virtualKey,
+    );
+    expect(initialSliceKeys.length).toBeGreaterThan(0);
+
+    // Count virtual-key DOM queries and ChatView renders via MutationObserver / querySelectorAll spy
+    const origQueryAll = scrollEl.querySelectorAll.bind(scrollEl);
+    let virtualKeyQueries = 0;
+    const querySpy = vi.spyOn(scrollEl, 'querySelectorAll').mockImplementation(((selector: string) => {
+      if (selector === '[data-virtual-key]') virtualKeyQueries += 1;
+      return origQueryAll(selector);
+    }) as typeof scrollEl.querySelectorAll);
+
+    const mutationRecords: MutationRecord[] = [];
+    const mo = new MutationObserver((records) => { mutationRecords.push(...records); });
+    mo.observe(scrollEl, { childList: true, attributes: true, subtree: true });
+
+    try {
+      // Scroll by 12px (well inside overscan=6 * 72px = 432px buffer):
+      // NO [data-virtual-key] DOM scan and NO virtualizer re-render!
+      geometry.scrollTop = 2148;
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+      geometry.scrollTop = 2136;
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+
+      expect(virtualKeyQueries).toBe(0);
+      expect(mutationRecords.length).toBe(0);
+
+      // Scroll far past overscan boundary -> slice changes cleanly
+      geometry.scrollTop = 720;
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+
+      const shiftedSliceKeys = [...origQueryAll('[data-virtual-key]')].map(
+        (n) => (n as HTMLElement).dataset.virtualKey,
+      );
+      expect(shiftedSliceKeys).not.toEqual(initialSliceKeys);
+    } finally {
+      mo.disconnect();
+      querySpy.mockRestore();
+    }
+  });
 });

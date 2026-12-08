@@ -648,7 +648,7 @@ import {
   shouldShowInitialConnectingGate,
 } from './server-selection.js';
 import { clearServerTabState, readLastRememberedServerId, readServerSession, writeServerSession } from './server-tab-state.js';
-import { installNativeAppResumeRefresh } from './app-resume-refresh.js';
+import { installNativeAppResumeRefresh, scheduleDeferredResumeTask } from './app-resume-refresh.js';
 import { resumeDirectFileTransfers } from './direct-file-transfer.js';
 import { isImeComposingKeyEvent } from './ime-keyboard.js';
 import { markServerDaemonActivity, markServerOffline, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS, touchServerHeartbeat } from './server-online-state.js';
@@ -3224,11 +3224,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!auth || !isNative()) return;
     void resetPushBadge();
+    let cancelDeferred = () => {};
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void resetPushBadge();
+      if (document.visibilityState === 'visible') {
+        cancelDeferred();
+        cancelDeferred = scheduleDeferredResumeTask(() => { void resetPushBadge(); }, 150);
+      } else {
+        cancelDeferred();
+        cancelDeferred = () => {};
+      }
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      cancelDeferred();
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [auth]);
@@ -3314,14 +3322,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       setPushPrefsHydrated(true);
     }
+    let cancelDeferredFetch = () => {};
     const onVisible = () => {
       if (document.visibilityState === 'visible' && typeof fetchPushNotificationSettings === 'function') {
-        void fetchPushNotificationSettings();
+        cancelDeferredFetch();
+        cancelDeferredFetch = scheduleDeferredResumeTask(() => { void fetchPushNotificationSettings(); }, 550);
+      } else {
+        cancelDeferredFetch();
+        cancelDeferredFetch = () => {};
       }
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       disposed = true;
+      cancelDeferredFetch();
       setPushPrefsHydrated(false);
       unsubscribeTypes();
       unsubscribe();
@@ -3489,9 +3503,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Rate-limited to avoid excessive token rotation from frequent tab switches.
   useEffect(() => {
     if (!auth) return;
-    const onVisible = () => { if (document.visibilityState === 'visible') void refreshSessionIfStale(2 * 60 * 1000); };
+    let cancelDeferred = () => {};
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        cancelDeferred();
+        cancelDeferred = scheduleDeferredResumeTask(() => { void refreshSessionIfStale(2 * 60 * 1000); }, 250);
+      } else {
+        cancelDeferred();
+        cancelDeferred = () => {};
+      }
+    };
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelDeferred();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [auth]);
 
   // Re-sync the session list — which carries the daemon-authoritative transport
@@ -3534,18 +3560,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         verifyInFlight = false;
       }
     };
+    let cancelDeferred = () => {};
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void verifyAuthStillValid('visibility_verify_401');
+        cancelDeferred();
+        cancelDeferred = scheduleDeferredResumeTask(() => { void verifyAuthStillValid('visibility_verify_401'); }, 400);
+      } else {
+        cancelDeferred();
+        cancelDeferred = () => {};
       }
     };
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelDeferred();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [auth, clearAuthState]);
 
   useEffect(() => {
     if (!auth) return;
     let lastSyncAt = 0;
+    let cancelDeferred = () => {};
     const syncHotwords = () => {
       const now = Date.now();
       if (now - lastSyncAt < 1500) return;
@@ -3553,12 +3588,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       void syncVoiceHotwordsFromServer();
     };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') syncHotwords();
+      if (document.visibilityState === 'visible') {
+        cancelDeferred();
+        cancelDeferred = scheduleDeferredResumeTask(syncHotwords, 700);
+      } else {
+        cancelDeferred();
+        cancelDeferred = () => {};
+      }
     };
     window.addEventListener('focus', syncHotwords);
     window.addEventListener('online', syncHotwords);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      cancelDeferred();
       window.removeEventListener('focus', syncHotwords);
       window.removeEventListener('online', syncHotwords);
       document.removeEventListener('visibilitychange', onVisible);
@@ -4513,8 +4555,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
   useEffect(() => {
     void checkForAppUpdate();
+    let cancelDeferred = () => {};
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') void checkForAppUpdate();
+      if (document.visibilityState === 'visible') {
+        cancelDeferred();
+        cancelDeferred = scheduleDeferredResumeTask(() => { void checkForAppUpdate(); }, 850);
+      } else {
+        cancelDeferred();
+        cancelDeferred = () => {};
+      }
     };
     const handleFocus = () => { void checkForAppUpdate(); };
     const handleUpdateRequired = (event: Event) => {
@@ -4548,6 +4597,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     window.addEventListener('error', handleError);
     window.addEventListener('unhandledrejection', handleUnhandledRejection);
     return () => {
+      cancelDeferred();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener(APP_UPDATE_REQUIRED_EVENT, handleUpdateRequired);

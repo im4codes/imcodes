@@ -7,6 +7,7 @@
  * bundling document preview UI or fallback parsers.
  */
 import { fetchOnlyOfficeStatus, type OnlyOfficeStatusResponse } from './api.js';
+import { isMobileDevice } from './mobile-device.js';
 
 declare global {
   interface Window {
@@ -314,9 +315,11 @@ export async function prewarmOnlyOfficeComponents(): Promise<void> {
 
 /**
  * Schedule ONLYOFFICE prewarming during browser idle time and return a cancellation handle.
+ * Skipped on mobile/native iOS/Android viewports to avoid eager hidden iframe memory/CPU overhead;
+ * Office previews still load and warm on demand when actually opened.
  */
 export function scheduleOnlyOfficePrewarm(): () => void {
-  if (typeof window === 'undefined') return () => {};
+  if (typeof window === 'undefined' || isMobileDevice()) return () => {};
   const win = window as Window & {
     requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
     cancelIdleCallback?: (id: number) => void;

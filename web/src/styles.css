@@ -28865,6 +28865,37 @@ html[data-native-platform="ios"] .shared-context-shell-tech *,
   backdrop-filter: none !important;
 }
 
+/* Pause ambient/decorative idle infinite animations on native iOS so scrolling
+   and typing run without continuous compositor churn, while keeping active
+   interactive spinners and voice recording indicators animated. */
+html[data-native-platform="ios"] .controls-wrapper-running::before,
+html[data-native-platform="ios"] .controls-queued-hint::after,
+html[data-native-platform="ios"] .controls-queued-pill::after,
+html[data-native-platform="ios"] .shortcut-btn-auto-active::before,
+html[data-native-platform="ios"] .shortcut-btn-auto-active::after,
+html[data-native-platform="ios"] .shortcut-btn-auto-active .shortcut-btn-auto-dot,
+html[data-native-platform="ios"] .shortcut-btn-tools.is-undecided,
+html[data-native-platform="ios"] .shortcut-btn-tools-bubble,
+html[data-native-platform="ios"] .controls-target-chip.is-active::before,
+html[data-native-platform="ios"] .delegation-reply-card[data-verdict]::before,
+html[data-native-platform="ios"] .global-task-mode-entry-btn,
+html[data-native-platform="ios"] .discussions-pulse,
+html[data-native-platform="ios"] .discussions-active-pulse,
+html[data-native-platform="ios"] .discussions-active-chip,
+html[data-native-platform="ios"] .discussions-active-text,
+html[data-native-platform="ios"] .cloud-docs-fab::before,
+html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
+html[data-native-platform="ios"] .supervision-task-console-task.activity-running,
+html[data-native-platform="ios"] .supervision-task-console-task.activity-audit-running,
+html[data-native-platform="ios"] .supervision-task-console-task.activity-idle,
+html[data-native-platform="ios"] .supervision-task-console-task.activity-needs_input {
+  animation: none;
+}
+
+html[data-native-platform="ios"] .discussions-pulse {
+  will-change: auto;
+}
+
 /* Preserve contrast and readability for translucent modals, floating controls, and tooltops
    when compositor blur is disabled. */
 html[data-native-platform="ios"] .openspec-auto-details-backdrop,
@@ -30157,6 +30188,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 
 .global-task-mode-overlay.is-transition-settled {
   animation: none;
+  will-change: auto;
 }
 
 .layout.is-pinching-task-mode .global-task-mode-overlay {

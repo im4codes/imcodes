@@ -806,4 +806,34 @@ describe('ChatView — server/tab switch active session & async media pin stabil
       rectSpy.mockRestore();
     }
   });
+
+  it('stops CHAT_MOUNT_SETTLE polling promptly after 6 steady ticks instead of polling the full 1500ms window', async () => {
+    const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+    try {
+      const chat = await renderSwitchableChat({
+        serverId: 'srv-1',
+        sessionId: 'deck_settle_steady',
+        visible: true,
+        events: [userEvent('s-1', 'hello', 500)],
+        initialScrollHeight: 1000,
+        initialClientHeight: 400,
+      });
+
+      const clearsBeforeSettle = clearSpy.mock.calls.length;
+      // 6 * 80ms = 480ms; wait 600ms (< 1500ms CHAT_MOUNT_SETTLE_MS) with steady geometry.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      });
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeSettle);
+
+      // Polling stopped early, so an external scrollHeight bump after settle does not rely on interval polling.
+      chat.setGeometry({ scrollHeight: 1120 });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 160));
+      });
+      expect(chat.scrollTop).toBe(600);
+    } finally {
+      clearSpy.mockRestore();
+    }
+  });
 });

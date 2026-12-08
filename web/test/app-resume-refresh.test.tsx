@@ -13,7 +13,7 @@ vi.mock('../src/api.js', () => ({
 import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { h } from 'preact';
 import type { WsClient } from '../src/ws-client.js';
-import { installNativeAppResumeRefresh } from '../src/app-resume-refresh.js';
+import { installNativeAppResumeRefresh, scheduleDeferredResumeTask } from '../src/app-resume-refresh.js';
 import {
   __resetTimelineCacheForTests,
   ingestTimelineEventForCache,
@@ -217,5 +217,34 @@ describe('native app resume refresh chain', () => {
     expect(reconnectNow).toHaveBeenCalledWith(true);
 
     removeListener();
+  });
+
+  it('staggers non-critical visibility resume tasks cleanly and cancels if hidden or superseded', async () => {
+    vi.useFakeTimers();
+    const task = vi.fn();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    const cancelFirst = scheduleDeferredResumeTask(task, 250);
+    // Not synchronous on the resume frame
+    expect(task).not.toHaveBeenCalled();
+
+    // Cancelled before firing (e.g. re-hidden or rapid visibility toggle)
+    cancelFirst();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(task).not.toHaveBeenCalled();
+
+    // Skips if document turns hidden before execution
+    scheduleDeferredResumeTask(task, 250);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(task).not.toHaveBeenCalled();
+
+    // Runs once visible after the stagger window
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    scheduleDeferredResumeTask(task, 250);
+    await vi.advanceTimersByTimeAsync(249);
+    expect(task).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(task).toHaveBeenCalledTimes(1);
   });
 });

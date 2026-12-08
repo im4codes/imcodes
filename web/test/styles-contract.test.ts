@@ -2775,6 +2775,12 @@ describe('styles.css regression contracts', () => {
 
     const swipeSettledRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-transition-settled\s*/) ?? '';
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
+    expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
+
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.delegation-reply-card\[data-verdict\]::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.discussions-pulse\s*\{[^}]*will-change:\s*auto/);
 
     const swipeScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(swipeScrimRule).toMatch(/pointer-events:\s*none/);

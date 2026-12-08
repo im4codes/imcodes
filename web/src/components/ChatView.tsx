@@ -2666,6 +2666,8 @@ interface VirtualizedViewItemsProps {
   onRowsRendered?: () => void;
   /** Optional ref filled with a fast scroll-position sync trigger when ChatView updates scrollTop programmatically. */
   syncScrollPositionRef?: { current: (() => void) | null };
+  /** Flush any pending pre-frame layout adjustment (e.g. MutationObserver reader shift) before sampling DOM viewport anchors. */
+  onBeforeViewportAnchorCapture?: () => void;
   renderItem: (item: ViewItem) => h.JSX.Element;
 }
 
@@ -2687,7 +2689,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, syncScrollPositionRef, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -2724,6 +2726,16 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   // shift into `biasRef` can never move the range and flip a boundary row in and
   // out of the DOM (which would shift the layout again and loop).
   const viewportAnchorRef = useRef<{ key: string; top: number } | null>(null);
+  const viewportAnchorDirtyRef = useRef(false);
+  const lastRenderedWindowRef = useRef<{
+    start: number;
+    end: number;
+    topSpacer: number;
+    bottomSpacer: number;
+    bias: number;
+    viewportHeight: number;
+    heights: number[];
+  } | null>(null);
   const resetKeyRef = useRef(resetKey);
   const touchingRef = useRef(false);
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2737,6 +2749,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   onProgrammaticScrollRef.current = onProgrammaticScroll;
   const onRowsRenderedRef = useRef(onRowsRendered);
   onRowsRenderedRef.current = onRowsRendered;
+  const onBeforeViewportAnchorCaptureRef = useRef(onBeforeViewportAnchorCapture);
+  onBeforeViewportAnchorCaptureRef.current = onBeforeViewportAnchorCapture;
 
   const resetVirtualizerStateForScope = (resetScrollTop: boolean) => {
     resetKeyRef.current = resetKey;
@@ -2746,6 +2760,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     nextEstimateAtRef.current = VIRTUAL_ESTIMATE_MIN_SAMPLES;
     biasRef.current = 0;
     viewportAnchorRef.current = null;
+    viewportAnchorDirtyRef.current = false;
+    lastRenderedWindowRef.current = null;
     itemKeysRef.current = null;
     resumeSnapshotRef.current = null;
     wasAtBottomRef.current = true;
@@ -2789,13 +2805,41 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
       if (following) {
         viewportAnchorRef.current = null;
+        viewportAnchorDirtyRef.current = false;
       } else {
-        captureViewportAnchor();
+        viewportAnchorDirtyRef.current = true;
       }
       scheduleIdleReconcile();
       if (rafRef.current !== null) return;
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
+        const prev = lastRenderedWindowRef.current;
+        if (
+          prev
+          && prev.viewportHeight === viewportRef.current
+          && prev.bias === biasRef.current
+        ) {
+          const nextRange = __computeVirtualChatRangeForTests(
+            prev.heights,
+            scrollTopRef.current - biasRef.current,
+            viewportRef.current,
+          );
+          if (
+            nextRange.start === prev.start
+            && nextRange.end === prev.end
+            && nextRange.topSpacer === prev.topSpacer
+            && nextRange.bottomSpacer === prev.bottomSpacer
+          ) {
+            return;
+          }
+        }
+        if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+          onBeforeViewportAnchorCaptureRef.current?.();
+          if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+            viewportAnchorDirtyRef.current = false;
+            captureViewportAnchor();
+          }
+        }
         setScrollRenderVersion((v) => v + 1);
       });
     };
@@ -2818,7 +2862,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     };
   }, [enabled, scrollRef]);
 
-  const captureViewportAnchor = () => {
+  const captureViewportAnchor = (shiftDelta = 0) => {
+    viewportAnchorDirtyRef.current = false;
     const root = scrollRef.current;
     if (!root) return;
     const rectScale = getDomRectToLayoutScale(root);
@@ -2826,9 +2871,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     viewportAnchorRef.current = null;
     for (const node of root.querySelectorAll<HTMLElement>('[data-virtual-key]')) {
       const rect = node.getBoundingClientRect();
-      if ((rect.bottom - rootTop) / rectScale <= 1) continue;
+      if ((rect.bottom - rootTop) / rectScale - shiftDelta <= 1) continue;
       const key = node.dataset.virtualKey;
-      if (key) viewportAnchorRef.current = { key, top: (rect.top - rootTop) / rectScale };
+      if (key) viewportAnchorRef.current = { key, top: (rect.top - rootTop) / rectScale - shiftDelta };
       break;
     }
   };
@@ -2861,7 +2906,12 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     }
     const x = topSpacerBaseRef.current + biasRef.current;
     const result = reconcileTopOffset(x, atTopRef.current, root.scrollTop);
-    if (!result) return;
+    if (!result) {
+      if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+        captureViewportAnchor();
+      }
+      return;
+    }
     biasRef.current += result.x - x;
     patchTopSpacer(result.x);
     if (result.scrollTopDelta !== 0) {
@@ -2898,6 +2948,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     absorbTopShiftRef.current = (delta: number) => {
       if (!topSpacerElRef.current) return delta;
       if (absorbPassCountRef.current >= MAX_VIRTUAL_ABSORB_PASSES) return 0;
+      if (viewportAnchorDirtyRef.current && !isFollowingRef.current?.()) {
+        captureViewportAnchor(delta);
+      }
       absorbPassCountRef.current += 1;
       biasRef.current -= delta;
       patchTopSpacer(topSpacerBaseRef.current + biasRef.current);
@@ -3125,7 +3178,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         pendingScaleFollowPinRef.current = true;
         wasAtBottomRef.current = true;
       } else {
-        if (!viewportAnchorRef.current) captureViewportAnchor();
+        if (viewportAnchorDirtyRef.current || !viewportAnchorRef.current) captureViewportAnchor();
         const savedAnchor = viewportAnchorRef.current;
         pendingScaleAnchorRef.current = savedAnchor;
         pendingScaleFollowPinRef.current = false;
@@ -3458,6 +3511,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     projectedBottomFromTopRef.current = false;
     biasRef.current = 0;
     viewportAnchorRef.current = null;
+    viewportAnchorDirtyRef.current = false;
+    lastRenderedWindowRef.current = null;
     return <>{items.map(renderItem)}</>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
@@ -3531,6 +3586,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   const range = __computeVirtualChatRangeForTests(heights, viewportTop, viewportRef.current);
   topSpacerBaseRef.current = range.topSpacer;
   atTopRef.current = range.start === 0;
+  lastRenderedWindowRef.current = {
+    start: range.start,
+    end: range.end,
+    topSpacer: range.topSpacer,
+    bottomSpacer: range.bottomSpacer,
+    bias: biasRef.current,
+    viewportHeight: viewportRef.current,
+    heights,
+  };
   const topStyle = topOffsetStyle(range.topSpacer + biasRef.current);
   return <>
     <div aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${topStyle.height}px`, marginTop: `${topStyle.marginTop}px`, flexShrink: 0 }} />
@@ -6169,6 +6233,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // frame: pin here (only while follow is engaged) and the viewport is at the
   // bottom in the first frame that can observe the new height. Coalesced by the
   // browser per microtask checkpoint, reads scrollHeight once, no per-frame work.
+  const flushPendingMutationAdjustmentRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!visible || preview) return undefined;
     const el = scrollRef.current;
@@ -6198,7 +6263,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return false;
     };
     const runAdjustment = () => {
+      if (frameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+      }
       frameId = null;
+      flushPendingMutationAdjustmentRef.current = null;
       if (el.clientHeight <= 0 || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
       if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
       // A reader's anchor row is re-aligned; only a follower is pinned.
@@ -6219,6 +6288,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (records.every(isSpacerOnlyRecord)) return;
       if (typeof requestAnimationFrame === 'function') {
         if (frameId !== null) return;
+        flushPendingMutationAdjustmentRef.current = runAdjustment;
         frameId = requestAnimationFrame(runAdjustment);
       } else {
         runAdjustment();
@@ -6226,6 +6296,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     });
     observer.observe(el, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'open', 'hidden', 'aria-expanded'] });
     return () => {
+      flushPendingMutationAdjustmentRef.current = null;
       if (frameId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(frameId);
         frameId = null;
@@ -6296,6 +6367,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     let lastScrollHeight = el.scrollHeight;
     let lastClientHeight = el.clientHeight;
     let seenRenderedRevision = latestRenderedRevisionRef.current;
+    let steadyTicks = 0;
+    const maxSteadyTicks = preview ? 2 : 6;
     const deadline = Date.now() + CHAT_MOUNT_SETTLE_MS;
     const timer = setInterval(() => {
       if (Date.now() > deadline) { clearInterval(timer); return; }
@@ -6310,6 +6383,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         seenRenderedRevision = latestRenderedRevisionRef.current;
         lastScrollHeight = nextScrollHeight;
         lastClientHeight = nextClientHeight;
+        steadyTicks = 0;
         return;
       }
       const maxTop = Math.max(0, nextScrollHeight - nextClientHeight);
@@ -6317,7 +6391,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const layoutChanged = nextScrollHeight !== lastScrollHeight || nextClientHeight !== lastClientHeight;
       lastScrollHeight = nextScrollHeight;
       lastClientHeight = nextClientHeight;
-      if (!layoutChanged && distance <= 1) return;
+      if (!layoutChanged && distance <= 1) {
+        steadyTicks += 1;
+        if (steadyTicks >= maxSteadyTicks) {
+          clearInterval(timer);
+        }
+        return;
+      }
+      steadyTicks = 0;
       scrollToBottom(false);
     }, CHAT_MOUNT_SETTLE_TICK_MS);
     return () => clearInterval(timer);
@@ -7177,6 +7258,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent() && !hasActiveScrollAnchorLock()}
             onProgrammaticScroll={markProgrammaticScroll}
             onRowsRendered={() => { syncPinnedTargetRef.current?.(); }}
+            onBeforeViewportAnchorCapture={() => { flushPendingMutationAdjustmentRef.current?.(); }}
             onTopOffsetReconciled={() => { if (!autoScrollRef.current && !hasActiveLocateSmooth()) captureReaderAnchor(); }}
             renderItem={(item) => {
             if (item.type === 'history-gap') {
