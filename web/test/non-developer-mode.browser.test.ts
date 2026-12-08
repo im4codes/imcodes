@@ -538,7 +538,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     }
   });
 
-  it('keeps mobile header with Cloud Docs, segmented tabs, and floating composer unclipped at 375px when data-non-developer-mode="true"', { timeout: 30000 }, async () => {
+  it('keeps mobile header buttons >=28px, unclipped, non-overlapping, and hit-testable at 375px and 393px (with and without shared-return + RD) when data-non-developer-mode="true"', { timeout: 30000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium, devices } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -546,7 +546,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const here = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
-    const shellHtml = `<!doctype html>
+    const buildShellHtml = (withSharedReturn: boolean) => `<!doctype html>
       <html>
         <head>
           <meta charset="utf-8">
@@ -556,7 +556,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
         <body style="margin:0;background:#080b10;color:#f1f4f7;">
           <div class="layout layout-mobile" data-non-developer-mode="true" style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
             <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
-              <div class="mobile-server-bar has-shared-return">
+              <div class="mobile-server-bar${withSharedReturn ? ' has-shared-return' : ''}">
                 <button class="mobile-sidebar-toggle" type="button">≡</button>
                 <div class="mobile-server-switcher-wrap">
                   <button type="button" class="mobile-server-btn">
@@ -566,17 +566,17 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                     <span class="mobile-server-btn-chevron">▾</span>
                   </button>
                 </div>
-                <button type="button" class="mobile-shared-return-btn">←</button>
+                ${withSharedReturn ? '<button type="button" class="mobile-shared-return-btn" data-testid="shared-return-quick-btn">←</button>' : ''}
                 <div class="mobile-server-actions">
                   <div class="mobile-remote-desktop-group" data-testid="mobile-remote-desktop-group">
-                    <button type="button" class="view-toggle daemon-remote-desktop-btn">🖥</button>
-                    <button type="button" class="controlled-nodes-quick-trigger">▾</button>
+                    <button type="button" class="view-toggle daemon-remote-desktop-btn" data-testid="mobile-rd-btn"><svg width="16" height="16" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/></svg></button>
+                    <button type="button" class="controlled-nodes-quick-trigger" data-testid="mobile-rd-quick-btn">▾</button>
                   </div>
-                  <button type="button" class="view-toggle">📁<span class="file-badge">4</span></button>
-                  <button type="button" class="view-toggle">🌐</button>
-                  <button type="button" class="view-toggle global-task-mode-entry-btn mobile-task-mode-btn" data-testid="mobile-task-mode-btn">✓<span class="global-task-mode-badge">2</span></button>
-                  <button type="button" class="view-toggle mobile-cloud-docs-marquee-btn" data-testid="mobile-cloud-docs-btn" aria-pressed="false">📄</button>
-                  <button type="button" class="view-toggle">⌨</button>
+                  <button type="button" class="view-toggle" data-testid="mobile-files-btn">📁<span class="file-badge">4</span></button>
+                  <button type="button" class="view-toggle" data-testid="mobile-browser-btn">🌐</button>
+                  <button type="button" class="view-toggle global-task-mode-entry-btn mobile-task-mode-btn" data-testid="mobile-task-mode-btn"><svg width="16" height="16" viewBox="0 0 24 24"><path d="m3 7 2 2 3-4"/></svg><span class="global-task-mode-badge">2</span></button>
+                  <button type="button" class="view-toggle mobile-cloud-docs-marquee-btn" data-testid="mobile-cloud-docs-btn" aria-pressed="false"><svg width="17" height="17" viewBox="0 0 24 24"><path d="M5.5 3.5h7.25L18.5 9.25V20.5H5.5z"/></svg></button>
+                  <button type="button" class="view-toggle" data-testid="mobile-view-toggle-btn">⌨</button>
                 </div>
               </div>
               <div class="tab-bar" role="tablist">
@@ -620,45 +620,95 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
-      const page = await browser.newPage({ ...devices['iPhone 13 mini'], viewport: { width: 375, height: 812 } });
-      await page.setContent(shellHtml);
+      for (const viewport of [{ width: 375, height: 812 }, { width: 393, height: 852 }]) {
+        for (const withSharedReturn of [false, true]) {
+          const page = await browser.newPage({ ...devices['iPhone 13 mini'], viewport });
+          try {
+            await page.setContent(buildShellHtml(withSharedReturn));
 
-      const metrics = await page.evaluate(() => {
-        const vw = window.innerWidth;
-        const header = document.querySelector('.mobile-server-bar') as HTMLElement;
-        const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
-        const cloudBtn = document.querySelector('[data-testid="mobile-cloud-docs-btn"]') as HTMLElement;
-        const nonDevBtn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
-        const composer = document.querySelector('.controls-composer') as HTMLElement;
-        const tabBar = document.querySelector('.tab-bar') as HTMLElement;
-        const subBar = document.querySelector('.subsession-bar') as HTMLElement;
+            const metrics = await page.evaluate(() => {
+              const vw = window.innerWidth;
+              const header = document.querySelector('.mobile-server-bar') as HTMLElement;
+              const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
+              const serverBtn = document.querySelector('.mobile-server-btn') as HTMLElement;
+              const cloudBtn = document.querySelector('[data-testid="mobile-cloud-docs-btn"]') as HTMLElement;
+              const nonDevBtn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
+              const composer = document.querySelector('.controls-composer') as HTMLElement;
+              const tabBar = document.querySelector('.tab-bar') as HTMLElement;
+              const subBar = document.querySelector('.subsession-bar') as HTMLElement;
 
-        return {
-          vw,
-          docOverflow: document.documentElement.scrollWidth > vw,
-          headerRight: Math.round(header.getBoundingClientRect().right),
-          actionsRight: Math.round(actions.getBoundingClientRect().right),
-          cloudRect: cloudBtn.getBoundingClientRect(),
-          nonDevRect: nonDevBtn.getBoundingClientRect(),
-          composerRadius: getComputedStyle(composer).borderRadius,
-          tabBarRadius: getComputedStyle(tabBar).borderRadius,
-          subBarRadius: getComputedStyle(subBar).borderRadius,
-          mainBg: getComputedStyle(document.querySelector('.main') as HTMLElement).backgroundColor,
-        };
-      });
+              const headerButtons = Array.from(header.querySelectorAll('button')).map((el) => {
+                const r = el.getBoundingClientRect();
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                const hit = document.elementFromPoint(cx, cy);
+                const id = el.getAttribute('data-testid') || el.className;
+                return {
+                  id,
+                  width: r.width,
+                  height: r.height,
+                  left: r.left,
+                  right: r.right,
+                  top: r.top,
+                  bottom: r.bottom,
+                  hitInsideButton: Boolean(hit && (hit === el || el.contains(hit))),
+                };
+              });
 
-      expect(metrics.docOverflow).toBe(false);
-      expect(metrics.headerRight).toBeLessThanOrEqual(metrics.vw + 1);
-      expect(metrics.actionsRight).toBeLessThanOrEqual(metrics.vw + 1);
-      expect(metrics.cloudRect.width).toBeGreaterThan(16);
-      expect(metrics.cloudRect.height).toBeGreaterThan(16);
-      expect(metrics.cloudRect.right).toBeLessThanOrEqual(metrics.vw + 1);
-      expect(metrics.nonDevRect.width).toBeGreaterThan(16);
-      expect(metrics.nonDevRect.right).toBeLessThanOrEqual(metrics.vw + 1);
-      expect(metrics.composerRadius).toBe('26px');
-      expect(metrics.tabBarRadius).toBe('14px');
-      expect(metrics.subBarRadius).toBe('14px');
-      expect(metrics.mainBg).toBe('rgb(8, 11, 16)');
+              const overlaps: string[] = [];
+              for (let i = 0; i < headerButtons.length; i += 1) {
+                for (let j = i + 1; j < headerButtons.length; j += 1) {
+                  const a = headerButtons[i]!;
+                  const b = headerButtons[j]!;
+                  if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5
+                    && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) {
+                    overlaps.push(`${a.id}<->${b.id}`);
+                  }
+                }
+              }
+
+              return {
+                vw,
+                docOverflow: document.documentElement.scrollWidth > vw,
+                headerRight: Math.round(header.getBoundingClientRect().right),
+                actionsRight: Math.round(actions.getBoundingClientRect().right),
+                serverBtnWidth: serverBtn.getBoundingClientRect().width,
+                cloudRect: cloudBtn.getBoundingClientRect(),
+                nonDevRect: nonDevBtn.getBoundingClientRect(),
+                headerButtons,
+                overlaps,
+                composerRadius: getComputedStyle(composer).borderRadius,
+                tabBarRadius: getComputedStyle(tabBar).borderRadius,
+                subBarRadius: getComputedStyle(subBar).borderRadius,
+                mainBg: getComputedStyle(document.querySelector('.main') as HTMLElement).backgroundColor,
+              };
+            });
+
+            expect(metrics.docOverflow).toBe(false);
+            expect(metrics.headerRight).toBeLessThanOrEqual(metrics.vw + 1);
+            expect(metrics.actionsRight).toBeLessThanOrEqual(metrics.vw + 1);
+            expect(metrics.serverBtnWidth).toBeGreaterThanOrEqual(80);
+            expect(metrics.overlaps).toEqual([]);
+            for (const btn of metrics.headerButtons) {
+              expect(btn.width, `${viewport.width}px shared=${withSharedReturn} ${btn.id} width >= 28`).toBeGreaterThanOrEqual(27.9);
+              expect(btn.height, `${viewport.width}px shared=${withSharedReturn} ${btn.id} height >= 28`).toBeGreaterThanOrEqual(27.9);
+              expect(btn.left, `${viewport.width}px shared=${withSharedReturn} ${btn.id} left >= 0`).toBeGreaterThanOrEqual(-0.5);
+              expect(btn.right, `${viewport.width}px shared=${withSharedReturn} ${btn.id} right <= vw`).toBeLessThanOrEqual(metrics.vw + 0.5);
+              expect(btn.hitInsideButton, `${viewport.width}px shared=${withSharedReturn} ${btn.id} center hit`).toBe(true);
+            }
+            expect(metrics.cloudRect.width).toBeGreaterThanOrEqual(27.9);
+            expect(metrics.cloudRect.height).toBeGreaterThanOrEqual(27.9);
+            expect(metrics.nonDevRect.width).toBeGreaterThanOrEqual(26);
+            expect(metrics.nonDevRect.right).toBeLessThanOrEqual(metrics.vw + 1);
+            expect(metrics.composerRadius).toBe('26px');
+            expect(metrics.tabBarRadius).toBe('14px');
+            expect(metrics.subBarRadius).toBe('14px');
+            expect(metrics.mainBg).toBe('rgb(8, 11, 16)');
+          } finally {
+            await page.close();
+          }
+        }
+      }
     } finally {
       await browser.close();
     }
