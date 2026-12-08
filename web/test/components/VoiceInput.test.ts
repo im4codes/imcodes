@@ -3890,41 +3890,160 @@ describe('Web Mobile final drain', () => {
     }
   });
 
-  it('serializes subsequent start behind an in-flight recovery stop when a primed capture is cancelled mid-recovery', async () => {
+  it('serializes subsequent start behind an in-flight recovery stop past 1500ms cancel budget until recovery completes', async () => {
+    vi.useFakeTimers();
     try {
       vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
       await VoiceInput.prewarm({ requestPermission: false });
 
-      const recoveryStopDef = deferred<void>();
-      let recoveryStopCompleted = false;
+      const stopDef = deferred<void>();
+      let stopDone = false;
       speechApi.start
         .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
         .mockImplementationOnce(async () => {
-          expect(recoveryStopCompleted).toBe(true);
+          expect(stopDone).toBe(true);
           listeners.listeningState?.({ status: 'started' });
           return {};
         });
-      speechApi.stop.mockImplementationOnce(() => recoveryStopDef.promise.then(() => {
-        recoveryStopCompleted = true;
+      speechApi.stop.mockImplementationOnce(() => stopDef.promise.then(() => {
+        stopDone = true;
       }));
 
-      // Prime hits already-running and awaits deferred recovery stop()
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
-      await waitFor(() => expect(speechApi.stop).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
 
-      // Cancel prime while recovery stop() is still unresolved, then immediately start a fresh session
       VoiceInput.cancelVoiceGesturePrime();
-      const nextStart = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
-      await new Promise((r) => setTimeout(r, 20));
-      // Must NOT overlap a new start() before recovery stop() finishes
+      const nextAfterCancel = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
+      await vi.advanceTimersByTimeAsync(1_800);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
       expect(speechApi.start).toHaveBeenCalledTimes(1);
 
-      recoveryStopDef.resolve();
-      await expect(nextStart).resolves.toBe(true);
+      stopDef.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(nextAfterCancel).resolves.toBe(true);
       expect(speechApi.start).toHaveBeenCalledTimes(2);
-      expect(VoiceInput.isListening()).toBe(true);
     } finally {
       await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('serializes subsequent start behind an in-flight recovery stop past 2000ms unstarted stopListening budget', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const stopDef = deferred<void>();
+      let stopDone = false;
+      speechApi.start
+        .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
+        .mockImplementationOnce(async () => {
+          expect(stopDone).toBe(true);
+          listeners.listeningState?.({ status: 'started' });
+          return {};
+        });
+      speechApi.stop.mockImplementationOnce(() => stopDef.promise.then(() => {
+        stopDone = true;
+      }));
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+
+      const stopP = VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+
+      const nextAfterStop = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
+      await vi.advanceTimersByTimeAsync(100);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      stopDef.resolve();
+      await stopP;
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(nextAfterStop).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('avoids duplicate stop dispatch on scope mismatch mid-recovery and serializes past 1500ms', async () => {
+    vi.useFakeTimers();
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    try {
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const stopDef = deferred<void>();
+      let stopDone = false;
+      speechApi.start
+        .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
+        .mockImplementationOnce(async () => {
+          expect(stopDone).toBe(true);
+          listeners.listeningState?.({ status: 'started' });
+          return {};
+        });
+      speechApi.stop.mockImplementationOnce(() => stopDef.promise.then(() => {
+        stopDone = true;
+      }));
+
+      hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-a', baseUrl: 'https://srv.example' });
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+
+      hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-b', baseUrl: 'https://srv.example' });
+      const nextAfterMismatch = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
+      await vi.advanceTimersByTimeAsync(1_800);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      stopDef.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(nextAfterMismatch).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('bounds a permanently hung recovery stop at the 3500ms recovery deadline and allows subsequent start', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      speechApi.start
+        .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
+        .mockImplementationOnce(async () => {
+          listeners.listeningState?.({ status: 'started' });
+          return {};
+        });
+      speechApi.stop.mockImplementationOnce(() => new Promise(() => {}));
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+
+      VoiceInput.cancelVoiceGesturePrime();
+      const nextAfterHung = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
+      await vi.advanceTimersByTimeAsync(3_400);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(nextAfterHung).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
       vi.unstubAllGlobals();
     }
   });

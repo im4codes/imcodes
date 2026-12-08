@@ -3509,15 +3509,19 @@ function beginNativeSessionAbort(
   shouldStopNative: boolean,
 ): Promise<void> {
   const priorPendingStop = _pendingStop;
-  const recoveryStopWait = session?.inFlightRecoveryStop
-    ? session.inFlightRecoveryStop.catch(() => {})
-    : Promise.resolve();
+  const recoveryStop = session?.inFlightRecoveryStop ?? null;
+  const hasInFlightRecoveryStop = Boolean(recoveryStop);
+  const recoveryStopWait = recoveryStop ? recoveryStop.catch(() => {}) : Promise.resolve();
+  const dispatchAbortStop = Boolean(shouldStopNative && session && !session.abortSent && !hasInFlightRecoveryStop);
+  const abortBudgetMs = hasInFlightRecoveryStop
+    ? Math.max(NATIVE_ABORT_DRAIN_MS, NATIVE_PREWARM_CALL_TIMEOUT_MS + 250)
+    : NATIVE_ABORT_DRAIN_MS;
   const owner = session?.owner ?? _activeOwner;
   if (session) {
     session.aborted = true;
     session.retired = true;
     session.abortPendingStart?.();
-    if (shouldStopNative || session.inFlightRecoveryStop) {
+    if (dispatchAbortStop || hasInFlightRecoveryStop) {
       session.stopStarted = true;
     }
     if (_nativeSession === session) {
@@ -3532,7 +3536,7 @@ function beginNativeSessionAbort(
   // Detach listener handles immediately in parallel so a hung prior stop/start/stop
   // cannot leave old native listeners attached across an abort timeout.
   const detachPromise = cleanupSessionListeners(session).catch(() => {});
-  const stopCallPromise = shouldStopNative && session
+  const stopCallPromise = dispatchAbortStop && session
     ? dispatchNativeAbortStop(session)
     : Promise.resolve();
   const priorStopWait = priorPendingStop ? priorPendingStop.catch(() => {}) : Promise.resolve();
@@ -3555,7 +3559,7 @@ function beginNativeSessionAbort(
             abortTimer = null;
             console.warn('[voice] native abort drain timed out; releasing session');
             resolve();
-          }, NATIVE_ABORT_DRAIN_MS);
+          }, abortBudgetMs);
         }),
       ]);
     } finally {
@@ -3567,7 +3571,7 @@ function beginNativeSessionAbort(
     }
   })();
 
-  _pendingStopMaxWaitMs = NATIVE_ABORT_DRAIN_MS + 500;
+  _pendingStopMaxWaitMs = abortBudgetMs + 500;
   _pendingStop = boundedAbort;
   void boundedAbort.finally(() => {
     if (_pendingStop === boundedAbort) {
@@ -5199,6 +5203,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     return;
   }
 
+  const hasInFlightRecovery = Boolean(session?.inFlightRecoveryStop);
   if (session) {
     session.stopStarted = true;
     if (!hadCaptureStarted) {
@@ -5208,6 +5213,9 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
   }
 
   const drainTimeoutMs = getNativeStopDrainTimeoutMs(session);
+  const unstartedWaitBudgetMs = hasInFlightRecovery
+    ? Math.max(NATIVE_UNSTARTED_STOP_DRAIN_MS, NATIVE_PREWARM_CALL_TIMEOUT_MS + 250)
+    : NATIVE_UNSTARTED_STOP_DRAIN_MS;
 
   let stopPromise!: Promise<void>;
   stopPromise = (async () => {
@@ -5263,7 +5271,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       if (nativeCancelCalls.length > 0) {
         await withTimeout(
           Promise.allSettled(nativeCancelCalls),
-          NATIVE_UNSTARTED_STOP_DRAIN_MS,
+          unstartedWaitBudgetMs,
           'Unstarted speech stop settle timed out',
         ).catch(() => {
           console.warn('[voice] unstarted stop settle timed out; releasing session');
@@ -5317,7 +5325,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
 
   _pendingStopMaxWaitMs = hadCaptureStarted || owner?.pendingInitialPcm || owner?.unstartedBufferedPcm
     ? drainTimeoutMs + NATIVE_UNSTARTED_STOP_DRAIN_MS + 1_000
-    : NATIVE_UNSTARTED_STOP_DRAIN_MS + 500;
+    : unstartedWaitBudgetMs + 500;
   _pendingStop = stopPromise;
   try {
     await stopPromise;
