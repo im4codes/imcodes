@@ -5968,17 +5968,125 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(300);
     await resetUnfocused();
 
-    // 4. Touch pointerup -> WKWebView drops focus before click -> genuine click reinforces focus reliably
+    // 4. Touch pointerup -> WKWebView drops focus / shifts layout + blurs before click ->
+    // paired click preserves pre-focus middle caret instead of moving to end or shifted coords;
+    // DOM focus+selection already present still receives genuine-gesture focus({ preventScroll: true });
+    // failed pointerup focus keeps confirmation alive for compat-shield click.
     voiceMock.needsPointerDownGesturePrime.mockReturnValue(false);
-    dispatchPointer(input, 'pointerdown', 180, 500, 230);
-    await vi.advanceTimersByTimeAsync(50);
-    dispatchPointer(input, 'pointerup', 180, 500, 230);
-    expect(document.activeElement).toBe(input);
-    // Simulate WKWebView dropping focus between pointerup and click (e.g. .subcard-bar shift)
-    input.blur();
-    expect(document.activeElement).not.toBe(input);
-    fireEvent.click(input, { clientX: 180, clientY: 500, detail: 1 });
-    expect(document.activeElement).toBe(input);
-    expect(input.getAttribute('contenteditable')).toBe('true');
+    const zoom = 1.25;
+    applyUiScale(125);
+    const draft = 'hello world middle';
+    input.textContent = draft;
+    const textNode = input.firstChild as Text;
+    const origCreateRange = document.createRange.bind(document);
+    const origInputGetRect = input.getBoundingClientRect;
+    const origRootGetRect = document.documentElement.getBoundingClientRect;
+    document.documentElement.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 312, bottom: 600, width: 312, height: 600, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    input.getBoundingClientRect = () => ({
+      left: 10, top: 490, right: 290, bottom: 530, width: 280, height: 40, x: 10, y: 490, toJSON: () => ({}),
+    } as DOMRect);
+    const createRangeSpy = vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const r = origCreateRange();
+      r.getClientRects = (() => {
+        if (r.startContainer === textNode && r.endContainer === textNode) {
+          if (r.startOffset === 0 && r.endOffset === draft.length) {
+            return [{ left: 20, top: 500, right: 20 + draft.length * 10, bottom: 520, width: draft.length * 10, height: 20, x: 20, y: 500, toJSON: () => ({}) }] as unknown as DOMRectList;
+          }
+          if (r.endOffset > r.startOffset) {
+            const l = 20 + r.startOffset * 10;
+            return [{ left: l, top: 500, right: l + 10, bottom: 520, width: 10, height: 20, x: l, y: 500, toJSON: () => ({}) }] as unknown as DOMRectList;
+          }
+        }
+        return [] as unknown as DOMRectList;
+      }) as unknown as () => DOMRectList;
+      return r;
+    });
+    const origInputFocus = input.focus.bind(input);
+    const focusSpy = vi.spyOn(input, 'focus');
+    // x=82 hits index 6 (20 + 6*10 = 80..90); shifted click x=172 hits index 15 (20 + 15*10 = 170..180)
+    const tapX = 82 * zoom;
+    const tapY = 510 * zoom;
+    const shiftedX = 172 * zoom;
+    const shiftedY = 510 * zoom;
+    try {
+      // 4a. Non-empty middle tap: pointerup focuses at offset 6, then blur + layout shift before click -> click restores focus + caret 6
+      dispatchPointer(input, 'pointerdown', tapX, tapY, 230, 'touch');
+      await vi.advanceTimersByTimeAsync(50);
+      dispatchPointer(input, 'pointerup', tapX, tapY, 230, 'touch');
+      expect(document.activeElement).toBe(input);
+      expect(window.getSelection()?.focusNode).toBe(textNode);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+
+      // Simulate WKWebView layout shift + full blur + cleared selection between pointerup and click
+      input.blur();
+      fireEvent.blur(input);
+      window.getSelection()?.removeAllRanges();
+      expect(document.activeElement).not.toBe(input);
+
+      fireEvent.click(input, { clientX: shiftedX, clientY: shiftedY, detail: 1 });
+      expect(document.activeElement).toBe(input);
+      expect(input.getAttribute('contenteditable')).toBe('true');
+      expect(window.getSelection()?.focusNode).toBe(textNode);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+      await resetUnfocused();
+
+      // 4b. DOM activeElement + selection already inside input: touchend & click still run genuine-gesture focus({ preventScroll: true })
+      // and keep pre-focus caret 6; subsequent focused tap moves caret normally to shifted offset 15.
+      focusSpy.mockClear();
+      dispatchPointer(input, 'pointerdown', tapX, tapY, 231, 'touch');
+      await vi.advanceTimersByTimeAsync(50);
+      dispatchPointer(input, 'pointerup', tapX, tapY, 231, 'touch');
+      expect(document.activeElement).toBe(input);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+      const callsAfterPointerUp = focusSpy.mock.calls.length;
+      expect(callsAfterPointerUp).toBeGreaterThanOrEqual(1);
+
+      fireEvent.touchEnd(input);
+      expect(focusSpy.mock.calls.length).toBe(callsAfterPointerUp + 1);
+      expect(focusSpy.mock.calls[callsAfterPointerUp]?.[0]).toEqual({ preventScroll: true });
+      expect(window.getSelection()?.focusOffset).toBe(6);
+
+      fireEvent.click(input, { clientX: shiftedX, clientY: shiftedY, detail: 1 });
+      expect(focusSpy.mock.calls.length).toBe(callsAfterPointerUp + 2);
+      expect(focusSpy.mock.calls[callsAfterPointerUp + 1]?.[0]).toEqual({ preventScroll: true });
+      expect(window.getSelection()?.focusNode).toBe(textNode);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+
+      // Next focused tap at (shiftedX, shiftedY) is normal focused caret placement (confirmation was consumed) -> lands at 15
+      fireEvent.click(input, { clientX: shiftedX, clientY: shiftedY, detail: 1 });
+      expect(window.getSelection()?.focusNode).toBe(textNode);
+      expect(window.getSelection()?.focusOffset).toBe(15);
+      await resetUnfocused();
+
+      // 4c. First pointerup focus fails (activeElement stays unfocused) -> shield keeps confirmation alive and shifted click outside composer applies focus + caret 6
+      focusSpy.mockImplementationOnce(() => {});
+      dispatchPointer(input, 'pointerdown', tapX, tapY, 232, 'touch');
+      await vi.advanceTimersByTimeAsync(50);
+      dispatchPointer(input, 'pointerup', tapX, tapY, 232, 'touch');
+      expect(document.activeElement).not.toBe(input);
+
+      focusSpy.mockImplementation(origInputFocus);
+      const outside = document.createElement('div');
+      document.body.appendChild(outside);
+      try {
+        const compatClick = new MouseEvent('click', { bubbles: true, cancelable: true, clientX: shiftedX, clientY: shiftedY, detail: 1 });
+        outside.dispatchEvent(compatClick);
+        expect(compatClick.defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(input);
+        expect(input.getAttribute('contenteditable')).toBe('true');
+        expect(window.getSelection()?.focusNode).toBe(textNode);
+        expect(window.getSelection()?.focusOffset).toBe(6);
+      } finally {
+        outside.remove();
+      }
+    } finally {
+      focusSpy.mockRestore();
+      createRangeSpy.mockRestore();
+      input.getBoundingClientRect = origInputGetRect;
+      document.documentElement.getBoundingClientRect = origRootGetRect;
+      applyUiScale(100);
+    }
   });
 });

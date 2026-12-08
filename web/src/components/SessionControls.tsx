@@ -4863,12 +4863,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return true;
   }, [clearDeferredPrimeCancel, scheduleDeferredPrimeCancel, updateComposerFocused]);
 
-  const confirmPendingTouchFocus = useCallback((consume: boolean) => {
+  const confirmPendingTouchFocus = useCallback((consume: boolean): boolean => {
     const confirm = pendingTouchClickFocusConfirmRef.current;
-    if (!confirm) return;
-    if (consume) {
-      pendingTouchClickFocusConfirmRef.current = null;
-    }
+    if (!confirm) return false;
     const el = divRef.current;
     if (
       !el
@@ -4880,32 +4877,43 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       || suppressComposerClickFocusRef.current
     ) {
       pendingTouchClickFocusConfirmRef.current = null;
-      return;
+      return false;
     }
-    if (document.activeElement !== el) {
+    if (consume) {
+      pendingTouchClickFocusConfirmRef.current = null;
+    }
+    if (document.activeElement !== el || el.getAttribute('contenteditable') !== 'true') {
       const refocused = focusComposerForTyping(
         confirm.caret === null ? { moveCursorToEnd: true } : undefined,
       );
       if (refocused && confirm.caret) {
         applyContentEditableCaretTarget(el, confirm.caret);
       }
-      return;
+      return refocused;
+    }
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+    if (!composerFocusedRef.current) {
+      updateComposerFocused(true);
     }
     const sel = typeof window !== 'undefined' ? window.getSelection() : null;
     const hasSelectionInEl = Boolean(sel && sel.rangeCount > 0 && sel.focusNode && el.contains(sel.focusNode));
-    if (!hasSelectionInEl) {
-      try {
-        el.focus({ preventScroll: true });
-      } catch {
-        el.focus();
-      }
-      if (confirm.caret) {
+    if (confirm.caret) {
+      const matchesConfirmCaret = hasSelectionInEl
+        && sel!.isCollapsed
+        && sel!.focusNode === confirm.caret.node
+        && sel!.focusOffset === confirm.caret.offset;
+      if (!matchesConfirmCaret) {
         applyContentEditableCaretTarget(el, confirm.caret);
-      } else {
-        moveCaretToEnd(el);
       }
+    } else if (!hasSelectionInEl) {
+      moveCaretToEnd(el);
     }
-  }, [focusComposerForTyping]);
+    return true;
+  }, [focusComposerForTyping, updateComposerFocused]);
 
   // Keep external inputRef and focus handler in sync so external callers can enter typing mode.
   useEffect(() => {
@@ -9826,7 +9834,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     const onCompatMouseDown = (ev: MouseEvent) => {
       const el = divRef.current;
-      if (el && document.activeElement === el) {
+      if (!el) return;
+      const targetInsideEl = ev.target instanceof Node && el.contains(ev.target);
+      if (document.activeElement === el || (pendingTouchClickFocusConfirmRef.current !== null && !targetInsideEl)) {
         ev.preventDefault();
       }
     };
@@ -9877,42 +9887,40 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearTimeout(suppressComposerClickTimerRef.current);
       suppressComposerClickTimerRef.current = null;
     }
-    if (pointerType === 'touch') {
-      armTouchTapCompatMouseShield();
-    }
-    const focused = focusComposerForTyping({ moveCursorToEnd: true });
-    if (!focused) {
-      pendingTouchClickFocusConfirmRef.current = null;
-      didPrimeVoiceGestureRef.current = false;
-      clearDeferredPrimeCancel();
-      cancelVoiceInputGesturePrime();
-      return;
-    }
     const el = divRef.current;
-    let appliedTapCaret: { node: Node; offset: number } | null = null;
-    if (
+    const resolvedTapCaret = (
       el
       && tapCoords
       && !tapState?.moved
       && !imeComposingRef.current
       && (el.textContent?.length ?? 0) > 0
-      && el.getAttribute('contenteditable') === 'true'
-    ) {
-      const targetCaret = tapCoords.preFocusCaret ?? tapState?.preFocusCaret ?? null;
-      const applied = targetCaret ? applyContentEditableCaretTarget(el, targetCaret) : false;
-      if (applied) {
-        appliedTapCaret = targetCaret;
-      } else if (!(tapCoords.x === 0 && tapCoords.y === 0)) {
-        placeContentEditableCaretAtPoint(el, tapCoords.x, tapCoords.y);
-      }
-    }
+    )
+      ? (
+          tapCoords.preFocusCaret
+          ?? tapState?.preFocusCaret
+          ?? (!(tapCoords.x === 0 && tapCoords.y === 0)
+            ? resolveContentEditableCaretAtPoint(el, tapCoords.x, tapCoords.y)
+            : null)
+        )
+      : null;
     if (pointerType === 'touch') {
       pendingTouchClickFocusConfirmRef.current = {
         until: Date.now() + 600,
-        caret: appliedTapCaret,
+        caret: resolvedTapCaret,
       };
+      armTouchTapCompatMouseShield();
     } else {
       pendingTouchClickFocusConfirmRef.current = null;
+    }
+    const focused = focusComposerForTyping({ moveCursorToEnd: true });
+    if (!focused) {
+      didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
+      return;
+    }
+    if (el && resolvedTapCaret && el.getAttribute('contenteditable') === 'true') {
+      applyContentEditableCaretTarget(el, resolvedTapCaret);
     }
   }, [armTouchTapCompatMouseShield, clearDeferredPrimeCancel, focusComposerForTyping]);
 
@@ -12835,6 +12843,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // Mobile browsers/WebViews often collapse the soft keyboard without blurring
       // document.activeElement. Exit edit mode explicitly so Hold-to-Talk recovers.
       pendingMobileInitialEndFocusRef.current = null;
+      pendingTouchClickFocusConfirmRef.current = null;
       hadKeyboardOpen = false;
       wasKbOpen = false;
       updateComposerFocused(false);
@@ -15460,6 +15469,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 pendingTouchClickFocusConfirmRef.current = null;
                 return;
               }
+              if (confirmPendingTouchFocus(true)) {
+                pendingMobileInitialEndFocusRef.current = null;
+                return;
+              }
               const shouldMoveInitialMobileToEnd = pendingMobileInitialEndFocusRef.current !== null;
               pendingMobileInitialEndFocusRef.current = null;
               const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 640;
@@ -15468,14 +15481,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 || !composerFocusedRef.current
                 || el.getAttribute('contenteditable') !== 'true'
               ) {
-                pendingTouchClickFocusConfirmRef.current = null;
                 focusComposerForTyping(
                   shouldMoveInitialMobileToEnd || isMobileViewport
                     ? { moveCursorToEnd: true }
                     : undefined,
                 );
-              } else {
-                confirmPendingTouchFocus(true);
               }
               const clickX = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.x : event.clientX;
               const clickY = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.y : event.clientY;
