@@ -4,12 +4,12 @@ use crate::config::{
 #[allow(unused_imports)]
 use crate::config::{LEGACY_SERVICE_LINUX_UNIT, SERVICE_LINUX_UNIT};
 use crate::enrollment::atomic_write_compact_json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaseRecord {
     pub version: u32,
