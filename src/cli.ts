@@ -862,8 +862,24 @@ program
   .argument('<url>', 'Bind URL from the IM.codes dashboard (https://app.im.codes/bind/<api-key>)')
   .argument('[device-name]', 'Friendly name for this device (default: hostname)')
   .option('--force', 'Re-bind even if already bound (replaces existing server entry)')
-  .action(async (url: string, deviceName?: string, opts?: { force?: boolean }) => {
-    await bindFlow(url, deviceName, { force: opts?.force });
+  .option('--skip-controlled-node', 'Skip automatic local controlled-node setup during bind')
+  .option('--no-controlled-node', 'Skip automatic local controlled-node setup during bind')
+  .option('--with-remote-desktop', 'Install optional remote desktop support on Linux alongside controlled node')
+  .action(async (
+    url: string,
+    deviceName?: string,
+    opts?: {
+      force?: boolean;
+      skipControlledNode?: boolean;
+      controlledNode?: boolean;
+      withRemoteDesktop?: boolean;
+    },
+  ) => {
+    await bindFlow(url, deviceName, {
+      force: opts?.force,
+      skipControlledNode: Boolean(opts?.skipControlledNode || opts?.controlledNode === false),
+      withRemoteDesktop: Boolean(opts?.withRemoteDesktop),
+    });
   });
 
 program

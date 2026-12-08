@@ -90,6 +90,7 @@ export function scanImportedApiPaths(
 export function isNonDaemonApiUse(use: ApiPathUse): boolean {
   const exceptions: Record<string, readonly string[]> = {
     'src/bind/bind-flow.ts': ['/api/bind/verify', '/api/bind/direct', '/api/bind/rebind'], // body proof / account API key
+    'src/bind/bind-controlled-node.ts': ['/api/auth/user/me', '/api/enroll/v2/ticket'], // account API key
     'src/node/local-daemon-control.ts': ['/api/bind/verify', '/api/bind/direct', '/api/bind/rebind'], // body proof / account API key
     'src/node/enrollment.ts': ['/api/enroll/v2/redeem', '/api/enroll/v2/direct'], // one-use enrollment ticket / authenticated direct desktop enroll
     'src/node/remote-desktop-local-panel.ts': ['/api/auth/token-exchange'], // single-use desktop setup auth nonce exchange

@@ -20,6 +20,10 @@ import {
 } from '../daemon/port-forward-crypto.js';
 import { PORT_FORWARD_IDENTITY_BASENAME } from '../daemon/port-forward-trust-cli.js';
 import { WELCOME_SENTINEL_FILENAME } from '../../shared/welcome-sdk-order.js';
+import {
+  installLocalControlledNodeOnBind,
+  type InstallLocalControlledNodeDeps,
+} from './bind-controlled-node.js';
 
 /** Resolve the instance state directory lazily so scoped daemons never read or
  * write the default user's credentials when IMCODES_HOME is overridden. */
@@ -50,11 +54,18 @@ export async function clearStaleWelcomeSentinel(sentinelPath: string, serverId: 
   return true;
 }
 
+export interface BindFlowOptions {
+  force?: boolean;
+  skipControlledNode?: boolean;
+  withRemoteDesktop?: boolean;
+  controlledNodeDeps?: InstallLocalControlledNodeDeps;
+}
+
 /**
  * Main entry point.
  * Usage: imcodes bind https://app.im.codes/bind/<apiKey> [device-name]
  */
-export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { force?: boolean }): Promise<void> {
+export async function bindFlow(bindUrl: string, deviceName?: string, opts?: BindFlowOptions): Promise<void> {
   // Parse the bind URL
   let url: URL;
   try {
@@ -104,6 +115,18 @@ export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { f
       console.log(`\nRe-bound! Device "${serverName}" updated.`);
       await ensureServiceInstalled();
       restartDaemon();
+      await installLocalControlledNodeOnBind(
+        {
+          workerUrl,
+          apiKey,
+          serverId: existing.serverId,
+          isRebind: true,
+          force: opts?.force,
+          skipControlledNode: opts?.skipControlledNode,
+          withRemoteDesktop: opts?.withRemoteDesktop,
+        },
+        opts?.controlledNodeDeps,
+      );
       return;
     }
     // Token invalid (server deleted) — fall through to normal bind but keep same serverId not possible,
@@ -143,6 +166,18 @@ export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { f
   logger.info({ serverId, serverName }, 'Daemon bound');
 
   await ensureServiceInstalled();
+  await installLocalControlledNodeOnBind(
+    {
+      workerUrl,
+      apiKey,
+      serverId,
+      isRebind: false,
+      force: opts?.force,
+      skipControlledNode: opts?.skipControlledNode,
+      withRemoteDesktop: opts?.withRemoteDesktop,
+    },
+    opts?.controlledNodeDeps,
+  );
 
   console.log(`\nBound! Device "${serverName}" (${serverId}) is ready.`);
   console.log(`Port-forward identity key: ${pfIdentity.publicKeyB64} (${pfFingerprint})`);
