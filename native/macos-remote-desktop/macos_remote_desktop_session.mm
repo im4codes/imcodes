@@ -338,8 +338,10 @@ class MacosRemoteDesktopSession::Impl final
  public:
   Impl(MacosRemoteDesktopSessionDependencies dependencies,
        MacosRemoteDesktopSessionEventSink event_sink,
-       std::shared_ptr<void> owned = {})
+       std::shared_ptr<void> owned = {},
+       std::function<void()> on_input_activity = {})
       : owned_(std::move(owned)),
+        on_input_activity_(std::move(on_input_activity)),
         dependencies_(dependencies),
         core_(dependencies_.adapters),
         transport_core_(*this, quality_ladder_),
@@ -994,6 +996,7 @@ class MacosRemoteDesktopSession::Impl final
     std::lock_guard lock(mutex_);
     const common::InputResult result = core_.ApplyPointerMove(move);
     FinalizeIfCoreTerminatedLocked(MacosSessionEndReason::kAdapterFailure);
+    NotifyInputActivityIfApplied(result);
     return result;
   }
 
@@ -1001,6 +1004,7 @@ class MacosRemoteDesktopSession::Impl final
     std::lock_guard lock(mutex_);
     const common::InputResult result = core_.ApplyKey(transition);
     FinalizeIfCoreTerminatedLocked(MacosSessionEndReason::kAdapterFailure);
+    NotifyInputActivityIfApplied(result);
     return result;
   }
 
@@ -1008,6 +1012,7 @@ class MacosRemoteDesktopSession::Impl final
     std::lock_guard lock(mutex_);
     const common::InputResult result = core_.ApplyButton(transition);
     FinalizeIfCoreTerminatedLocked(MacosSessionEndReason::kAdapterFailure);
+    NotifyInputActivityIfApplied(result);
     return result;
   }
 
@@ -1015,6 +1020,7 @@ class MacosRemoteDesktopSession::Impl final
     std::lock_guard lock(mutex_);
     const common::InputResult result = core_.ClickButton(transition);
     FinalizeIfCoreTerminatedLocked(MacosSessionEndReason::kAdapterFailure);
+    NotifyInputActivityIfApplied(result);
     return result;
   }
 
@@ -1022,6 +1028,7 @@ class MacosRemoteDesktopSession::Impl final
     std::lock_guard lock(mutex_);
     const common::InputResult result = core_.ApplyWheel(input);
     FinalizeIfCoreTerminatedLocked(MacosSessionEndReason::kAdapterFailure);
+    NotifyInputActivityIfApplied(result);
     return result;
   }
 
@@ -1029,6 +1036,7 @@ class MacosRemoteDesktopSession::Impl final
     std::lock_guard lock(mutex_);
     const common::InputResult result = core_.ApplyText(input);
     FinalizeIfCoreTerminatedLocked(MacosSessionEndReason::kAdapterFailure);
+    NotifyInputActivityIfApplied(result);
     return result;
   }
 
@@ -1849,8 +1857,15 @@ class MacosRemoteDesktopSession::Impl final
     event_sink_(event);
   }
 
+  void NotifyInputActivityIfApplied(common::InputResult result) noexcept {
+    if (result == common::InputResult::kApplied && on_input_activity_) {
+      on_input_activity_();
+    }
+  }
+
   // Owned adapters precede SessionCore so the core is destroyed first.
   std::shared_ptr<void> owned_;
+  std::function<void()> on_input_activity_;
   MacosRemoteDesktopSessionDependencies dependencies_;
   common::SessionCore core_;
   MacosSessionQualityLadder quality_ladder_;
@@ -1982,6 +1997,7 @@ class OwnedProductionAdapters final {
             configuration.disclosure != nullptr
                 ? *configuration.disclosure
                 : static_cast<common::DisclosureAdapter&>(local_disclosure_)),
+        uses_local_disclosure_(configuration.disclosure == nullptr),
         permissions_(configuration.worker_generation),
         sender_(std::move(configuration.pinned_libwebrtc_sender_backend)),
         lifecycle_(
@@ -2052,6 +2068,12 @@ class OwnedProductionAdapters final {
     return deps;
   }
 
+  void NotifyInputActivity() noexcept {
+    if (uses_local_disclosure_) {
+      local_disclosure_.NotifyInputActivity();
+    }
+  }
+
  private:
   // Asks a capture that can scale in the compositor (CGDisplayStream) to
   // deliver frames at the size the encoder is now configured for, so the worker
@@ -2083,6 +2105,7 @@ class OwnedProductionAdapters final {
   NSPasteboardClipboardAdapter clipboard_;
   MacosLocalDisclosureAdapter local_disclosure_;
   common::DisclosureAdapter& disclosure_;
+  const bool uses_local_disclosure_;
   MacosSessionMonitor monitor_;
   MacosPermissionReadiness permissions_;
   H264BridgeMediaSender sender_;
@@ -2141,8 +2164,14 @@ MacosRemoteDesktopSession::CreateWithPinnedLibwebrtcSender(
       std::move(configuration), stop_relay);
   const MacosRemoteDesktopSessionDependencies dependencies =
       owned->Dependencies();
-  auto impl =
-      std::make_shared<Impl>(dependencies, std::move(event_sink), owned);
+  const std::weak_ptr<OwnedProductionAdapters> weak_owned = owned;
+  auto impl = std::make_shared<Impl>(
+      dependencies, std::move(event_sink), owned,
+      [weak_owned]() {
+        if (const auto adapters = weak_owned.lock()) {
+          adapters->NotifyInputActivity();
+        }
+      });
   const std::weak_ptr<Impl> weak = impl;
   stop_relay->Bind(generation, [weak]() {
     if (const auto self = weak.lock())

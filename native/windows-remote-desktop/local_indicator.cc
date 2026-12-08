@@ -36,16 +36,22 @@ constexpr UINT kDispatchInputMessage = WM_APP + 3;
 constexpr UINT kProbeInputMessage = WM_APP + 4;
 constexpr UINT kReadClipboardMessage = WM_APP + 5;
 constexpr UINT kMovePointerMessage = WM_APP + 6;
+constexpr UINT kActivityMessage = WM_APP + 7;
 constexpr UINT_PTR kAutoCollapseTimer = 1;
+constexpr UINT_PTR kActivityTimer = 2;
 // Logical (96-dpi) geometry. Every consumer scales it through Scaled(); the
 // window used to be laid out in raw pixels while only the fonts scaled, so at
 // 200% the text overflowed a window that had stayed 368x148.
 constexpr int kExpandedWidth = 368;
 constexpr int kExpandedHeight = 148;
-constexpr int kCollapsedWidth = 54;
-constexpr int kCollapsedHeight = 38;
+constexpr int kCollapsedWidth = common::kLocalIndicatorIdleWidth;
+constexpr int kCollapsedHeight = common::kLocalIndicatorCollapsedHeight;
 constexpr int kCornerMargin = 14;
 constexpr int kLogoLogicalSize = 20;
+
+std::int64_t MonotonicNowMs() {
+  return static_cast<std::int64_t>(GetTickCount64());
+}
 // The product name is a compile-time constant on purpose. Nothing a remote
 // requester sends may ever reach this window -- see the note on Update().
 constexpr wchar_t kSurfaceName[] = L"Remote Desktop";
@@ -249,7 +255,8 @@ bool ReadCollapsedPreference() {
   const LONG result = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath,
                                    kCollapsedValue, RRF_RT_REG_DWORD, nullptr,
                                    &value, &size);
-  return result == ERROR_SUCCESS && value != 0;
+  if (result != ERROR_SUCCESS) return true;
+  return value != 0;
 }
 
 void WriteCollapsedPreference(bool collapsed) {
@@ -314,6 +321,84 @@ void DrawRoundedFill(HDC dc, const RECT& rect, int radius, COLORREF fill,
   DeleteObject(pen);
 }
 
+void FillSolidRect(HDC dc, const RECT& rect, COLORREF color) {
+  const HBRUSH brush = CreateSolidBrush(color);
+  FillRect(dc, &rect, brush);
+  DeleteObject(brush);
+}
+
+void DrawTinyRobot(HDC dc, int x, int y, UINT dpi, int frame, bool active,
+                   const Palette& palette) {
+  static constexpr int kAntennaDy[4] = {0, -2, -1, 0};
+  static constexpr int kEyeDx[4] = {0, 1, 0, -1};
+  static constexpr int kRightArmDy[4] = {0, -2, -4, -2};
+  static constexpr int kLeftArmDy[4] = {0, -1, 0, -2};
+  const int f = active ? (frame & 3) : 0;
+  const int ant_dy = active ? Scaled(dpi, kAntennaDy[f]) : 0;
+  const int eye_dx = active ? Scaled(dpi, kEyeDx[f]) : 0;
+  const int rarm_dy = active ? Scaled(dpi, kRightArmDy[f]) : 0;
+  const int larm_dy = active ? Scaled(dpi, kLeftArmDy[f]) : 0;
+
+  const COLORREF accent =
+      (active && (f % 2 == 1)) ? palette.title : palette.border;
+  // Antenna stem + bulb.
+  const int cx = x + Scaled(dpi, 11);
+  const int stem_w = std::max(1, Scaled(dpi, 2));
+  FillSolidRect(dc, RECT{cx - stem_w / 2, y + Scaled(dpi, 3) + ant_dy,
+                         cx + (stem_w + 1) / 2, y + Scaled(dpi, 6)},
+                palette.border);
+  const int orb_r = std::max(2, Scaled(dpi, 2));
+  const HBRUSH orb_brush = CreateSolidBrush(accent);
+  const HPEN orb_pen = CreatePen(PS_SOLID, 1, accent);
+  const HGDIOBJ old_b = SelectObject(dc, orb_brush);
+  const HGDIOBJ old_p = SelectObject(dc, orb_pen);
+  Ellipse(dc, cx - orb_r, y + Scaled(dpi, 1) + ant_dy, cx + orb_r + 1,
+          y + Scaled(dpi, 1) + ant_dy + orb_r * 2 + 1);
+  SelectObject(dc, old_b);
+  SelectObject(dc, old_p);
+  DeleteObject(orb_brush);
+  DeleteObject(orb_pen);
+
+  // Articulated left/right robot arms beside the head.
+  const int arm_w = std::max(2, Scaled(dpi, 2));
+  const int arm_h = std::max(3, Scaled(dpi, 5));
+  FillSolidRect(dc,
+                RECT{x + Scaled(dpi, 1), y + Scaled(dpi, 10) + larm_dy,
+                     x + Scaled(dpi, 1) + arm_w,
+                     y + Scaled(dpi, 10) + larm_dy + arm_h},
+                palette.border);
+  FillSolidRect(dc,
+                RECT{x + Scaled(dpi, 19), y + Scaled(dpi, 10) + rarm_dy,
+                     x + Scaled(dpi, 19) + arm_w,
+                     y + Scaled(dpi, 10) + rarm_dy + arm_h},
+                accent);
+
+  // Rounded robot head.
+  const RECT head{x + Scaled(dpi, 4), y + Scaled(dpi, 6), x + Scaled(dpi, 18),
+                  y + Scaled(dpi, 18)};
+  DrawRoundedFill(dc, head, Scaled(dpi, 5), palette.surface, palette.border);
+
+  // Visor eyes (blink briefly on frame 2 while active).
+  const int eye_w = std::max(2, Scaled(dpi, 2));
+  const int eye_h = (active && f == 2) ? std::max(1, Scaled(dpi, 1))
+                                       : std::max(2, Scaled(dpi, 3));
+  const int eye_y = y + Scaled(dpi, 10) + (active && f == 2 ? Scaled(dpi, 1) : 0);
+  FillSolidRect(dc,
+                RECT{x + Scaled(dpi, 7) + eye_dx, eye_y,
+                     x + Scaled(dpi, 7) + eye_dx + eye_w, eye_y + eye_h},
+                accent);
+  FillSolidRect(dc,
+                RECT{x + Scaled(dpi, 13) + eye_dx, eye_y,
+                     x + Scaled(dpi, 13) + eye_dx + eye_w, eye_y + eye_h},
+                accent);
+
+  // Tiny status chin bar.
+  FillSolidRect(dc,
+                RECT{x + Scaled(dpi, 8), y + Scaled(dpi, 15),
+                     x + Scaled(dpi, 14), y + Scaled(dpi, 16)},
+                palette.border);
+}
+
 }  // namespace
 
 LocalIndicator::LocalIndicator() = default;
@@ -373,6 +458,12 @@ bool LocalIndicator::MovePointer(int x, int y) {
   return request.accepted;
 }
 
+void LocalIndicator::NotifyInputActivity() {
+  last_activity_ms_.store(MonotonicNowMs(), std::memory_order_release);
+  const HWND window = window_.load();
+  if (window) PostMessageW(window, kActivityMessage, 0, 0);
+}
+
 bool LocalIndicator::InputAvailable() {
   const HWND window = window_.load();
   return window && SendMessageW(window, kProbeInputMessage, 0, 0) == TRUE;
@@ -430,7 +521,7 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       return 1;
     case WM_LBUTTONUP: {
       if (collapsed_) {
-        SetCollapsed(false, true);
+        SetCollapsed(false, false);
         if (viewers_.load() > 0) {
           SetTimer(window, kAutoCollapseTimer,
                    common::kLocalIndicatorAutoCollapseDelayMs, nullptr);
@@ -456,6 +547,20 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
         if (viewers_.load() > 0 && !confirming_stop_.load()) {
           SetCollapsed(true, false);
         }
+        return 0;
+      }
+      if (wparam == kActivityTimer) {
+        const std::int64_t now = MonotonicNowMs();
+        if (!common::LocalIndicatorActivityActive(
+                last_activity_ms_.load(std::memory_order_acquire), now)) {
+          KillTimer(window, kActivityTimer);
+          activity_timer_running_ = false;
+          if (collapsed_ &&
+              DesiredCollapsedWidth() != presented_collapsed_width_) {
+            AnchorToCorner(window);
+          }
+        }
+        InvalidateRect(window, nullptr, FALSE);
         return 0;
       }
       break;
@@ -533,12 +638,7 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
     case kUpdateMessage: {
       const int viewers = viewers_.load();
       const int controllers = controllers_.load();
-      if (viewers > 0 &&
-          (viewers != presented_viewers_ || controllers != presented_controllers_)) {
-        SetCollapsed(false, false);
-        SetTimer(window, kAutoCollapseTimer,
-                 common::kLocalIndicatorAutoCollapseDelayMs, nullptr);
-      } else if (viewers == 0) {
+      if (viewers == 0) {
         KillTimer(window, kAutoCollapseTimer);
       }
       presented_viewers_ = viewers;
@@ -546,6 +646,9 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       RefreshWindow();
       return 0;
     }
+    case kActivityMessage:
+      NotifyInputActivityOnUiThread(window);
+      return 0;
     case kDispatchInputMessage: {
       auto* request = reinterpret_cast<InputDispatchRequest*>(lparam);
       if (!request || !request->inputs || request->count == 0 ||
@@ -556,6 +659,9 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       request->accepted =
           SendInput(request->count, request->inputs, request->size);
       request->error = GetLastError();
+      if (request->accepted > 0) {
+        NotifyInputActivityOnUiThread(window);
+      }
       return request->accepted;
     }
     case kProbeInputMessage: {
@@ -579,6 +685,9 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
         reveal.type = INPUT_MOUSE;
         reveal.mi.dwFlags = MOUSEEVENTF_MOVE;
         SendInput(1, &reveal, sizeof(INPUT));
+      }
+      if (request->accepted) {
+        NotifyInputActivityOnUiThread(window);
       }
       return request->accepted ? TRUE : FALSE;
     }
@@ -719,14 +828,41 @@ void LocalIndicator::RefreshWindow() {
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+int LocalIndicator::DesiredCollapsedWidth() const {
+  const std::uint32_t viewers =
+      static_cast<std::uint32_t>(std::max(0, viewers_.load()));
+  const std::uint32_t controllers =
+      static_cast<std::uint32_t>(std::max(0, controllers_.load()));
+  const bool activity_active = common::LocalIndicatorActivityActive(
+      last_activity_ms_.load(std::memory_order_acquire), MonotonicNowMs());
+  return common::LocalIndicatorCollapsedWidth(viewers, controllers,
+                                              activity_active);
+}
+
+void LocalIndicator::NotifyInputActivityOnUiThread(HWND window) {
+  last_activity_ms_.store(MonotonicNowMs(), std::memory_order_release);
+  if (!window) return;
+  if (collapsed_ && DesiredCollapsedWidth() != presented_collapsed_width_) {
+    AnchorToCorner(window);
+  }
+  if (!activity_timer_running_) {
+    activity_timer_running_ = true;
+    SetTimer(window, kActivityTimer, common::kLocalIndicatorActivityTickMs,
+             nullptr);
+    InvalidateRect(window, nullptr, FALSE);
+  }
+}
+
 void LocalIndicator::AnchorToCorner(HWND window) {
   if (!window) return;
   MONITORINFO info{};
   info.cbSize = sizeof(info);
   if (!GetMonitorInfoW(ActiveMonitor(), &info)) return;
   const UINT dpi = WindowDpi(window);
-  const int width = Scaled(dpi, collapsed_ ? kCollapsedWidth : kExpandedWidth);
+  const int collapsed_width = DesiredCollapsedWidth();
+  const int width = Scaled(dpi, collapsed_ ? collapsed_width : kExpandedWidth);
   const int height = Scaled(dpi, collapsed_ ? kCollapsedHeight : kExpandedHeight);
+  if (collapsed_) presented_collapsed_width_ = collapsed_width;
   const int margin = Scaled(dpi, kCornerMargin);
   const int x = std::max(info.rcWork.left, info.rcWork.right - width - margin);
   const int y = std::max(info.rcWork.top, info.rcWork.bottom - height - margin);
@@ -764,28 +900,47 @@ void LocalIndicator::PaintWindow(HWND window) {
     const HFONT arrow_font = CreateUiFont(window, 13, FW_BOLD);
     const HGDIOBJ old_font = SelectObject(dc, arrow_font);
     SetTextColor(dc, palette.border);
-    RECT arrow{Scaled(dpi, 3), Scaled(dpi, 5), Scaled(dpi, 23),
+    RECT arrow{Scaled(dpi, 3), Scaled(dpi, 5), Scaled(dpi, 19),
                Scaled(dpi, 33)};
     static_assert(common::LocalIndicatorExpandChevron(
         common::LocalIndicatorEdge::kRight) == '<');
     DrawTextW(dc, L"<", -1, &arrow,
               DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    const std::int64_t now_ms = MonotonicNowMs();
+    const std::int64_t last_activity =
+        last_activity_ms_.load(std::memory_order_acquire);
+    const bool activity_active =
+        common::LocalIndicatorActivityActive(last_activity, now_ms);
+    const int frame = common::LocalIndicatorActivityFrame(last_activity, now_ms);
     const std::string badge = common::LocalIndicatorBadgeText(
         static_cast<std::uint32_t>(std::max(0, viewers_.load())));
-    if (!badge.empty()) {
-      RECT bubble{Scaled(dpi, 26), Scaled(dpi, 7), Scaled(dpi, 51),
-                  Scaled(dpi, 31)};
-      DrawRoundedFill(dc, bubble, Scaled(dpi, 12), palette.border,
-                      palette.border);
-      SetTextColor(dc, palette.surface);
-      const std::wstring value(badge.begin(), badge.end());
-      DrawTextW(dc, value.c_str(), -1, &bubble,
-                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-    } else if (!DrawBrandLogo(dc, Scaled(dpi, 30), Scaled(dpi, 10),
+    const bool show_active_pill =
+        viewers_.load() > 0 || controllers_.load() > 0 || activity_active;
+    if (show_active_pill) {
+      DrawTinyRobot(dc, Scaled(dpi, 20), Scaled(dpi, 8), dpi, frame,
+                    activity_active, palette);
+      if (!badge.empty()) {
+        RECT bubble{Scaled(dpi, 46), Scaled(dpi, 7), Scaled(dpi, 70),
+                    Scaled(dpi, 31)};
+        DrawRoundedFill(dc, bubble, Scaled(dpi, 12), palette.border,
+                        palette.border);
+        SetTextColor(dc, palette.surface);
+        const std::wstring value(badge.begin(), badge.end());
+        DrawTextW(dc, value.c_str(), -1, &bubble,
+                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+      } else {
+        const HBRUSH mark = CreateSolidBrush(palette.border);
+        const HGDIOBJ old_mark = SelectObject(dc, mark);
+        Ellipse(dc, Scaled(dpi, 54), Scaled(dpi, 15), Scaled(dpi, 62),
+                Scaled(dpi, 23));
+        SelectObject(dc, old_mark);
+        DeleteObject(mark);
+      }
+    } else if (!DrawBrandLogo(dc, Scaled(dpi, 28), Scaled(dpi, 10),
                               Scaled(dpi, 18))) {
       const HBRUSH mark = CreateSolidBrush(palette.border);
       const HGDIOBJ old_mark = SelectObject(dc, mark);
-      Ellipse(dc, Scaled(dpi, 35), Scaled(dpi, 15), Scaled(dpi, 43),
+      Ellipse(dc, Scaled(dpi, 33), Scaled(dpi, 15), Scaled(dpi, 41),
               Scaled(dpi, 23));
       SelectObject(dc, old_mark);
       DeleteObject(mark);

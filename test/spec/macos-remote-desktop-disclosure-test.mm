@@ -59,6 +59,10 @@ public:
     visible = false;
   }
 
+  void NotifyInputActivity() noexcept override {
+    ++activity_count;
+  }
+
   void Fire(macos::MacosDisclosureEvent event, std::uint64_t event_generation) {
     visible = false;
     if (event_sink) {
@@ -80,6 +84,7 @@ public:
   std::uint64_t generation = 0;
   int show_count = 0;
   int hide_count = 0;
+  int activity_count = 0;
 };
 
 } // namespace
@@ -272,6 +277,10 @@ int main() {
           "backend receives only viewer/controller counts");
   Require(disclosure.ProbeReadiness() == common::ReadinessState::kReady,
           "readiness becomes ready only after visibility confirmation");
+  const int activity_before = backend_ptr->activity_count;
+  disclosure.NotifyInputActivity();
+  Require(backend_ptr->activity_count == activity_before + 1,
+          "input activity reaches the visible disclosure backend");
 
   backend_ptr->Fire(macos::MacosDisclosureEvent::kLocalStop, 41);
   Require(stopped_generations == std::vector<std::uint64_t>{41},

@@ -463,6 +463,7 @@ class DisclosureSupervisor {
               std::uint32_t viewers,
               std::uint32_t controllers) noexcept;
   void Terminate() noexcept;
+  void NotifyInputActivity() noexcept;
   [[nodiscard]] int descriptor() const noexcept { return stdout_read_; }
 
   // Drains available bytes and applies every complete event line. Returns
@@ -483,6 +484,7 @@ class DisclosureSupervisor {
   std::uint64_t generation_ = 0;
   std::uint32_t viewers_ = 0;
   std::uint32_t controllers_ = 0;
+  std::int64_t last_activity_signal_ms_ = 0;
 };
 
 // The one on-screen disclosure, shared by every viewer of this worker. Each
@@ -551,6 +553,11 @@ class DisclosureRoster {
     if (admission_ != nullptr)
       (void)admission_->Apply(macos::DisclosureEvent::kClosed, generation_);
   }
+  void NotifyInputActivity() noexcept {
+    if (supervisor_ != nullptr) {
+      supervisor_->NotifyInputActivity();
+    }
+  }
 
  private:
   struct RouteCount {
@@ -594,6 +601,7 @@ class RouteDisclosure final : public rd::common::DisclosureAdapter {
     return roster_->Show(this, viewers, controllers);
   }
   bool SetConnected(bool connected) { return roster_->SetConnected(this, connected); }
+  void NotifyInputActivity() noexcept { roster_->NotifyInputActivity(); }
   void Hide() noexcept override { roster_->Hide(this); }
 
  private:
@@ -1102,6 +1110,16 @@ void DisclosureSupervisor::Terminate() noexcept {
   generation_ = 0;
   viewers_ = 0;
   controllers_ = 0;
+  last_activity_signal_ms_ = 0;
+}
+
+void DisclosureSupervisor::NotifyInputActivity() noexcept {
+  if (child_ <= 0) return;
+  const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now_ms - last_activity_signal_ms_ < 120) return;
+  last_activity_signal_ms_ = now_ms;
+  (void)::kill(child_, SIGUSR1);
 }
 
 bool DisclosureSupervisor::Drain(
@@ -2307,6 +2325,11 @@ void WorkerTransportSink::HandleDataChannelMessage(
 
   if (!accepted || !activity())
     return;
+  if (disclosure_ != nullptr &&
+      (message.kind == imcodes::rd::DataChannelMessageKind::kPointer ||
+       message.kind == imcodes::rd::DataChannelMessageKind::kKeyboard)) {
+    disclosure_->NotifyInputActivity();
+  }
   if (acknowledge)
     (void)SendInputAck(message.correlation.sequence);
 }

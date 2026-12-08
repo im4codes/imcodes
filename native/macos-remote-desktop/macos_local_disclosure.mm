@@ -10,6 +10,7 @@
 
 #include <dispatch/dispatch.h>
 
+#include <chrono>
 #include <functional>
 #include <mutex>
 #include <utility>
@@ -25,10 +26,21 @@ using IMCodesDisclosureEventSink =
 // like the Windows client-area math.
 static const CGFloat kIMCodesIndicatorExpandedWidth = 368.0;
 static const CGFloat kIMCodesIndicatorExpandedHeight = 148.0;
-static const CGFloat kIMCodesIndicatorCollapsedWidth = 54.0;
-static const CGFloat kIMCodesIndicatorCollapsedHeight = 38.0;
+static const CGFloat kIMCodesIndicatorCollapsedWidth =
+    imcodes::remote_desktop::common::kLocalIndicatorIdleWidth;
+static const CGFloat kIMCodesIndicatorActiveWidth =
+    imcodes::remote_desktop::common::kLocalIndicatorActiveWidth;
+static const CGFloat kIMCodesIndicatorCollapsedHeight =
+    imcodes::remote_desktop::common::kLocalIndicatorCollapsedHeight;
 static const CGFloat kIMCodesIndicatorCornerMargin = 14.0;
 static const CGFloat kIMCodesIndicatorLogoSize = 20.0;
+
+static std::int64_t IMCodesMonotonicNowMs() noexcept {
+  return static_cast<std::int64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 static NSString *const kIMCodesIndicatorCollapsedKey =
     @"RemoteDesktopIndicatorCollapsed";
 // The canonical brand mark (web/public/imcodes-brand-logo.png), shipped in
@@ -63,6 +75,8 @@ static NSImage *IMCodesIndicatorLogo() {
 @property(nonatomic) BOOL stopping;
 @property(nonatomic) std::uint32_t viewers;
 @property(nonatomic) std::uint32_t controllers;
+@property(nonatomic) std::int64_t lastActivityMs;
+@property(nonatomic) int activityFrame;
 @property(nonatomic, weak) IMCodesLocalDisclosureController *owner;
 - (NSRect)collapseRect;
 - (NSRect)stopRect;
@@ -78,6 +92,8 @@ static NSImage *IMCodesIndicatorLogo() {
   NSTextField *_controllerLabel;
   IMCodesIndicatorView *_indicatorView;
   NSUInteger _autoCollapseGeneration;
+  NSTimer *_activityTimer;
+  CGFloat _presentedCollapsedWidth;
 }
 
 @property(nonatomic, strong) NSWindow *window;
@@ -93,6 +109,7 @@ static NSImage *IMCodesIndicatorLogo() {
 - (void)anchorToCorner;
 - (void)hideWithoutEvent;
 - (void)scheduleAutoCollapse;
+- (void)recordInputActivity;
 
 @end
 
@@ -142,15 +159,29 @@ static NSImage *IMCodesIndicatorLogo() {
   [_window invalidateCursorRectsForView:_indicatorView];
 }
 
+- (CGFloat)desiredCollapsedWidth {
+  if (_indicatorView == nil) return kIMCodesIndicatorCollapsedWidth;
+  const BOOL active =
+      imcodes::remote_desktop::common::LocalIndicatorActivityActive(
+          _indicatorView.lastActivityMs, IMCodesMonotonicNowMs());
+  return static_cast<CGFloat>(
+      imcodes::remote_desktop::common::LocalIndicatorCollapsedWidth(
+          _indicatorView.viewers, _indicatorView.controllers, active));
+}
+
 - (void)anchorToCorner {
   if (_window == nil) {
     return;
   }
   const BOOL collapsed = _indicatorView.collapsed;
+  const CGFloat collapsedWidth = [self desiredCollapsedWidth];
   const CGFloat width =
-      collapsed ? kIMCodesIndicatorCollapsedWidth : kIMCodesIndicatorExpandedWidth;
+      collapsed ? collapsedWidth : kIMCodesIndicatorExpandedWidth;
   const CGFloat height =
       collapsed ? kIMCodesIndicatorCollapsedHeight : kIMCodesIndicatorExpandedHeight;
+  if (collapsed) {
+    _presentedCollapsedWidth = collapsedWidth;
+  }
   // The screen the operator is looking at: the one holding the pointer.
   NSScreen *screen = nil;
   const NSPoint mouse = [NSEvent mouseLocation];
@@ -197,7 +228,57 @@ static NSImage *IMCodesIndicatorLogo() {
   }
 }
 
+- (void)recordInputActivity {
+  if (_indicatorView == nil) return;
+  const std::int64_t now = IMCodesMonotonicNowMs();
+  _indicatorView.lastActivityMs = now;
+  _indicatorView.activityFrame =
+      imcodes::remote_desktop::common::LocalIndicatorActivityFrame(now, now);
+  if (_indicatorView.collapsed &&
+      [self desiredCollapsedWidth] != _presentedCollapsedWidth) {
+    [self anchorToCorner];
+  }
+  if (_activityTimer == nil) {
+    _activityTimer = [NSTimer
+        scheduledTimerWithTimeInterval:
+            imcodes::remote_desktop::common::kLocalIndicatorActivityTickMs /
+            1000.0
+                                target:self
+                              selector:@selector(onActivityTimer:)
+                              userInfo:nil
+                               repeats:YES];
+  }
+  [_indicatorView setNeedsDisplay:YES];
+}
+
+- (void)onActivityTimer:(NSTimer *)timer {
+  (void)timer;
+  if (_indicatorView == nil) {
+    [_activityTimer invalidate];
+    _activityTimer = nil;
+    return;
+  }
+  const std::int64_t now = IMCodesMonotonicNowMs();
+  const BOOL active =
+      imcodes::remote_desktop::common::LocalIndicatorActivityActive(
+          _indicatorView.lastActivityMs, now);
+  _indicatorView.activityFrame =
+      imcodes::remote_desktop::common::LocalIndicatorActivityFrame(
+          _indicatorView.lastActivityMs, now);
+  if (!active) {
+    [_activityTimer invalidate];
+    _activityTimer = nil;
+    if (_indicatorView.collapsed &&
+        [self desiredCollapsedWidth] != _presentedCollapsedWidth) {
+      [self anchorToCorner];
+    }
+  }
+  [_indicatorView setNeedsDisplay:YES];
+}
+
 - (void)hideWithoutEvent {
+  [_activityTimer invalidate];
+  _activityTimer = nil;
   _suppressCloseEvent = YES;
   [_window orderOut:nil];
   [_window close];
@@ -262,6 +343,76 @@ static NSImage *IMCodesIndicatorLogo() {
   return YES;
 }
 
+static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
+                                 NSColor *border, NSColor *surface) {
+  static constexpr CGFloat kAntennaDy[4] = {0.0, -2.0, -1.0, 0.0};
+  static constexpr CGFloat kEyeDx[4] = {0.0, 1.0, 0.0, -1.0};
+  static constexpr CGFloat kRightArmDy[4] = {0.0, -2.0, -4.0, -2.0};
+  static constexpr CGFloat kLeftArmDy[4] = {0.0, -1.0, 0.0, -2.0};
+  const int f = active ? (frame & 3) : 0;
+  const CGFloat antDy = active ? kAntennaDy[f] : 0.0;
+  const CGFloat eyeDx = active ? kEyeDx[f] : 0.0;
+  const CGFloat rarmDy = active ? kRightArmDy[f] : 0.0;
+  const CGFloat larmDy = active ? kLeftArmDy[f] : 0.0;
+
+  NSColor *accent = (active && (f % 2 == 1))
+      ? [NSColor colorWithSRGBRed:227.0 / 255.0
+                            green:247.0 / 255.0
+                             blue:255.0 / 255.0
+                            alpha:1.0]
+      : border;
+
+  const CGFloat x = NSMinX(box);
+  const CGFloat y = NSMinY(box);
+
+  // Antenna stem + orb.
+  [border setFill];
+  NSRectFill(NSMakeRect(x + 10.0, y + 3.0 + antDy, 2.0, 3.0));
+  [accent setFill];
+  [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x + 9.0, y + 0.5 + antDy,
+                                                     4.0, 4.0)] fill];
+
+  // Articulated left/right wave arms.
+  [border setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x + 1.0, y + 10.0 + larmDy,
+                                                      2.5, 5.0)
+                                   xRadius:1.0
+                                   yRadius:1.0] fill];
+  [accent setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x + 18.5, y + 10.0 + rarmDy,
+                                                      2.5, 5.0)
+                                   xRadius:1.0
+                                   yRadius:1.0] fill];
+
+  // Rounded robot head.
+  NSBezierPath *head = [NSBezierPath
+      bezierPathWithRoundedRect:NSMakeRect(x + 4.0, y + 6.0, 14.0, 12.0)
+                        xRadius:3.0
+                        yRadius:3.0];
+  [surface setFill];
+  [head fill];
+  [border setStroke];
+  head.lineWidth = 1.25;
+  [head stroke];
+
+  // Scanning/blinking visor eyes.
+  const CGFloat eyeH = (active && f == 2) ? 1.5 : 3.0;
+  const CGFloat eyeY = y + 10.0 + (active && f == 2 ? 0.75 : 0.0);
+  [accent setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x + 7.0 + eyeDx, eyeY,
+                                                      2.5, eyeH)
+                                   xRadius:0.8
+                                   yRadius:0.8] fill];
+  [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x + 12.5 + eyeDx, eyeY,
+                                                      2.5, eyeH)
+                                   xRadius:0.8
+                                   yRadius:0.8] fill];
+
+  // Subtle status chin line.
+  [border setFill];
+  NSRectFill(NSMakeRect(x + 8.0, y + 15.0, 6.0, 1.0));
+}
+
 - (void)drawRect:(NSRect)dirty {
   (void)dirty;
   const NSRect client = self.bounds;
@@ -278,7 +429,7 @@ static NSImage *IMCodesIndicatorLogo() {
 
   if (self.collapsed) {
     // The window is pinned to the right edge, so '<' always points into the
-    // screen. It is permanently visible beside (never under) the count badge.
+    // screen. Disjoint x-ranges separate the chevron, tiny robot, and badge.
     const char chevron =
         imcodes::remote_desktop::common::LocalIndicatorExpandChevron(
             imcodes::remote_desktop::common::LocalIndicatorEdge::kRight);
@@ -288,20 +439,35 @@ static NSImage *IMCodesIndicatorLogo() {
           NSFontAttributeName : [NSFont boldSystemFontOfSize:18.0],
           NSForegroundColorAttributeName : border,
         }];
+    const BOOL activityActive =
+        imcodes::remote_desktop::common::LocalIndicatorActivityActive(
+            self.lastActivityMs, IMCodesMonotonicNowMs());
     const std::string badge =
         imcodes::remote_desktop::common::LocalIndicatorBadgeText(self.viewers);
-    if (!badge.empty()) {
-      const NSRect bubble = NSMakeRect(25.0, 7.0, 25.0, 24.0);
-      [self fillRounded:bubble radius:24.0 fill:border border:border];
-      NSMutableParagraphStyle *centered = [[NSMutableParagraphStyle alloc] init];
-      centered.alignment = NSTextAlignmentCenter;
-      NSString *value = [NSString stringWithUTF8String:badge.c_str()];
-      [value drawInRect:NSMakeRect(25.0, 10.0, 25.0, 18.0)
-          withAttributes:@{
-            NSFontAttributeName : [NSFont boldSystemFontOfSize:11.0],
-            NSForegroundColorAttributeName : surface,
-            NSParagraphStyleAttributeName : centered,
-          }];
+    if (self.viewers > 0 || self.controllers > 0 || activityActive) {
+      IMCodesDrawTinyRobot(NSMakeRect(22.0, 8.0, 22.0, 22.0),
+                           self.activityFrame, activityActive, border, surface);
+      if (!badge.empty()) {
+        const NSRect bubble = NSMakeRect(47.0, 7.0, 25.0, 24.0);
+        [self fillRounded:bubble radius:24.0 fill:border border:border];
+        NSMutableParagraphStyle *centered = [[NSMutableParagraphStyle alloc] init];
+        centered.alignment = NSTextAlignmentCenter;
+        NSString *value = [NSString stringWithUTF8String:badge.c_str()];
+        [value drawInRect:NSMakeRect(47.0, 10.0, 25.0, 18.0)
+            withAttributes:@{
+              NSFontAttributeName : [NSFont boldSystemFontOfSize:11.0],
+              NSForegroundColorAttributeName : surface,
+              NSParagraphStyleAttributeName : centered,
+            }];
+      } else {
+        [border setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(54.0, 15.0, 8.0, 8.0)]
+            fill];
+      }
+    } else if (![self drawLogoInRect:NSMakeRect(28.0, 10.0, 18.0, 18.0)]) {
+      [border setFill];
+      [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(33.0, 15.0, 8.0, 8.0)]
+          fill];
     }
     return;
   }
@@ -397,7 +563,7 @@ static NSImage *IMCodesIndicatorLogo() {
     return;
   }
   if (self.collapsed) {
-    [owner applyCollapsed:NO persist:YES];
+    [owner applyCollapsed:NO persist:NO];
     [owner scheduleAutoCollapse];
     return;
   }
@@ -536,13 +702,14 @@ public:
           controller_.viewerLabel = viewer;
           controller_.controllerLabel = controller;
           controller_.indicatorView = indicator;
-          indicator.collapsed = [[NSUserDefaults standardUserDefaults]
-              boolForKey:kIMCodesIndicatorCollapsedKey];
+          box_->controller = controller_;
+          NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+          id savedCollapsed = [defaults objectForKey:kIMCodesIndicatorCollapsedKey];
+          indicator.collapsed = savedCollapsed != nil
+              ? [defaults boolForKey:kIMCodesIndicatorCollapsedKey]
+              : YES;
         }
 
-        const std::uint32_t previousViewers = controller_.indicatorView.viewers;
-        const std::uint32_t previousControllers =
-            controller_.indicatorView.controllers;
         controller_.viewerLabel.stringValue =
             [NSString stringWithFormat:@"Viewers: %u", viewers];
         controller_.controllerLabel.stringValue =
@@ -550,11 +717,6 @@ public:
         controller_.indicatorView.viewers = viewers;
         controller_.indicatorView.controllers = controllers;
         controller_.indicatorView.stopping = NO;
-        if (viewers > 0 && (viewers != previousViewers ||
-                            controllers != previousControllers)) {
-          [controller_ applyCollapsed:NO persist:NO];
-          [controller_ scheduleAutoCollapse];
-        }
         // Re-anchor on every show: the screen layout may have changed since.
         [controller_ anchorToCorner];
         [controller_.indicatorView setNeedsDisplay:YES];
@@ -570,8 +732,19 @@ public:
     });
   }
 
+  void NotifyInputActivity() noexcept override {
+    const std::weak_ptr<ControllerBox> weak_box = box_;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      const std::shared_ptr<ControllerBox> locked = weak_box.lock();
+      if (locked != nullptr && locked->controller != nil) {
+        [locked->controller recordInputActivity];
+      }
+    });
+  }
+
   void Hide() noexcept override {
     RunVoidOnMainThreadSync([this]() noexcept {
+      box_->controller = nil;
       if (controller_ != nil) {
         [controller_ hideWithoutEvent];
         controller_ = nil;
@@ -580,7 +753,11 @@ public:
   }
 
 private:
+  struct ControllerBox {
+    __strong IMCodesLocalDisclosureController *controller = nil;
+  };
   __strong IMCodesLocalDisclosureController *controller_ = nil;
+  std::shared_ptr<ControllerBox> box_ = std::make_shared<ControllerBox>();
 };
 
 std::unique_ptr<MacosLocalDisclosureBackend> CreateSystemBackend() {
@@ -747,6 +924,19 @@ public:
     }
   }
 
+  void NotifyInputActivity() noexcept {
+    {
+      std::lock_guard lock(state_->mutex);
+      if (!state_->alive || !state_->active || !state_->visible ||
+          state_->stop_dispatched) {
+        return;
+      }
+    }
+    if (backend_ != nullptr) {
+      backend_->NotifyInputActivity();
+    }
+  }
+
   void ReportProcessCrash(std::uint64_t generation) noexcept {
     if (FailClosed(state_, generation) && backend_ != nullptr) {
       backend_->Hide();
@@ -824,6 +1014,10 @@ bool MacosLocalDisclosureAdapter::Show(std::uint32_t viewers,
 }
 
 void MacosLocalDisclosureAdapter::Hide() noexcept { impl_->Hide(); }
+
+void MacosLocalDisclosureAdapter::NotifyInputActivity() noexcept {
+  impl_->NotifyInputActivity();
+}
 
 DisclosureStartupOutcome RunDisclosureStartup(
     MacosLocalDisclosureAdapter& adapter,

@@ -77,6 +77,32 @@ NSDictionary *StatusPresentation(NSDictionary *state, NSInteger http_status) {
     @"badge" : [NSString stringWithUTF8String:badge.c_str()],
   };
 }
+
+NSImage *IMCodesMenuBarRobotImage(NSColor *color) {
+  NSImage *image = [NSImage imageWithSize:NSMakeSize(14.0, 14.0)
+                                  flipped:YES
+                           drawingHandler:^BOOL(NSRect dstRect) {
+    (void)dstRect;
+    [color setFill];
+    NSRectFill(NSMakeRect(6.25, 1.5, 1.5, 2.0));
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(5.5, 0.25, 3.0, 2.5)] fill];
+    NSBezierPath *head = [NSBezierPath
+        bezierPathWithRoundedRect:NSMakeRect(2.0, 3.5, 10.0, 8.0)
+                          xRadius:2.2
+                          yRadius:2.2];
+    head.lineWidth = 1.25;
+    [color setStroke];
+    [head stroke];
+    [color setFill];
+    NSRectFill(NSMakeRect(4.25, 6.25, 2.0, 2.25));
+    NSRectFill(NSMakeRect(7.75, 6.25, 2.0, 2.25));
+    NSRectFill(NSMakeRect(0.25, 6.0, 1.5, 3.5));
+    NSRectFill(NSMakeRect(12.25, 6.0, 1.5, 3.5));
+    return YES;
+  }];
+  [image setTemplate:NO];
+  return image;
+}
 }
 
 @interface AiDeskLocalStateClient : NSObject
@@ -215,6 +241,7 @@ NSDictionary *StatusPresentation(NSDictionary *state, NSInteger http_status) {
         dispatch_async(dispatch_get_main_queue(), ^{
           self.statusFetchInFlight = NO;
           if (error != nil || state == nil) {
+            self.statusItem.button.image = nil;
             self.statusItem.button.attributedTitle = [[NSAttributedString alloc]
                 initWithString:@"■" attributes:@{
                   NSForegroundColorAttributeName: [NSColor secondaryLabelColor]
@@ -231,11 +258,20 @@ NSDictionary *StatusPresentation(NSDictionary *state, NSInteger http_status) {
               : [NSColor systemBlueColor];
           NSString *glyph = presentation[@"glyph"];
           NSString *badge = presentation[@"badge"];
-          NSString *title = badge.length > 0
-              ? [NSString stringWithFormat:@"%@ %@", glyph, badge]
-              : glyph;
-          self.statusItem.button.attributedTitle = [[NSAttributedString alloc]
-              initWithString:title attributes:@{NSForegroundColorAttributeName: color}];
+          if ([colorKey isEqualToString:@"control"]) {
+            self.statusItem.button.image = IMCodesMenuBarRobotImage(color);
+            self.statusItem.button.imagePosition = NSImageLeft;
+            self.statusItem.button.attributedTitle = [[NSAttributedString alloc]
+                initWithString:(badge.length > 0 ? badge : @"")
+                    attributes:@{NSForegroundColorAttributeName: color}];
+          } else {
+            self.statusItem.button.image = nil;
+            NSString *title = badge.length > 0
+                ? [NSString stringWithFormat:@"%@ %@", glyph, badge]
+                : glyph;
+            self.statusItem.button.attributedTitle = [[NSAttributedString alloc]
+                initWithString:title attributes:@{NSForegroundColorAttributeName: color}];
+          }
           [NSApp dockTile].badgeLabel = badge.length > 0 ? badge : nil;
         });
       }];

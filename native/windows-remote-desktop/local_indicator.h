@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -48,6 +49,7 @@ class LocalIndicator {
   void UpdateAccessPaused(bool paused);
   UINT DispatchInput(UINT count, LPINPUT inputs, int size);
   bool MovePointer(int x, int y);
+  void NotifyInputActivity();
   bool InputAvailable();
   DWORD ClipboardSequence() const;
   std::optional<std::u16string> ReadClipboardText(
@@ -64,6 +66,8 @@ class LocalIndicator {
   void PaintWindow(HWND window);
   void AnchorToCorner(HWND window);
   void SetCollapsed(bool collapsed, bool persist);
+  void NotifyInputActivityOnUiThread(HWND window);
+  int DesiredCollapsedWidth() const;
   void RequestStopAll();
 
   StopAll stop_all_;
@@ -76,12 +80,15 @@ class LocalIndicator {
   std::wstring bound_desktop_;
   bool start_complete_ = false;
   bool start_ok_ = false;
-  bool collapsed_ = false;
+  bool collapsed_ = true;
+  int presented_collapsed_width_ = 54;
   int presented_viewers_ = 0;
   int presented_controllers_ = 0;
+  bool activity_timer_running_ = false;
   bool wts_registered_ = false;
   std::atomic<int> viewers_{0};
   std::atomic<int> controllers_{0};
+  std::atomic<std::int64_t> last_activity_ms_{0};
   std::atomic<bool> access_paused_{false};
   std::atomic<bool> stopping_{false};
   std::atomic<bool> confirming_stop_{false};

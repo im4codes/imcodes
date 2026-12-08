@@ -18,6 +18,7 @@
 #include <sysexits.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,12 @@
 namespace {
 
 namespace macos = imcodes::remote_desktop::macos;
+
+volatile std::sig_atomic_t g_disclosure_activity_ping = 0;
+
+void OnDisclosureActivitySignal(int) noexcept {
+  g_disclosure_activity_ping = 1;
+}
 
 constexpr char kProbeArgument[] = "--imcodes-remote-desktop-probe";
 constexpr char kViewersArgument[] = "--viewers";
@@ -133,6 +140,11 @@ int RunDisclosure(std::uint32_t viewers,
                          "macos_remote_desktop_disclosure_probe_ok\n");
           },
           .run_visible_loop = [&]() {
+            struct sigaction sa {};
+            sa.sa_handler = &OnDisclosureActivitySignal;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_RESTART;
+            (void)::sigaction(SIGUSR1, &sa, nullptr);
             // Real long-running AppKit event loop. Polling with a bounded
             // timeout keeps ownership of local Stop and parent death here.
             @autoreleasepool {
@@ -141,16 +153,24 @@ int RunDisclosure(std::uint32_t viewers,
                          NSApplicationActivationPolicyAccessory];
             }
             while (!stop_requested && !window_gone) {
+              if (g_disclosure_activity_ping != 0) {
+                g_disclosure_activity_ping = 0;
+                adapter.NotifyInputActivity();
+              }
               @autoreleasepool {
                 NSEvent* event = [NSApp
                     nextEventMatchingMask:NSEventMaskAny
                                 untilDate:[NSDate
                                               dateWithTimeIntervalSinceNow:
-                                                  0.25]
+                                                  0.12]
                                    inMode:NSDefaultRunLoopMode
                                   dequeue:YES];
                 if (event != nil)
                   [NSApp sendEvent:event];
+              }
+              if (g_disclosure_activity_ping != 0) {
+                g_disclosure_activity_ping = 0;
+                adapter.NotifyInputActivity();
               }
               if (!adapter.IsVisible())
                 window_gone = true;

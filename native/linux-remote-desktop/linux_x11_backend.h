@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -114,6 +115,9 @@ class X11InputAdapter final : public common::InputAdapter {
   bool EmitText(std::string_view text) override;
   void ReleaseAllEmittedState() noexcept override;
   std::size_t ReleaseLatchedModifiers() noexcept override;
+  void SetActivityCallback(std::function<void()> callback) noexcept {
+    on_activity_ = std::move(callback);
+  }
 
   /** Count of keys and buttons this adapter currently holds down. */
   [[nodiscard]] std::size_t held_count() const noexcept {
@@ -144,6 +148,7 @@ class X11InputAdapter final : public common::InputAdapter {
   std::shared_ptr<X11Connection> connection_;
   std::set<std::uint32_t> held_keys_;
   std::set<std::uint32_t> held_buttons_;
+  std::function<void()> on_activity_;
   // The keysym currently mapped onto that scratch keycode, so a run of the
   // same non-layout character does not re-remap on every keystroke. NoSymbol
   // (0) until first used; always a real X11 keysym constant, never a raw
@@ -246,12 +251,14 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   bool Show(std::uint32_t viewers, std::uint32_t controllers) override;
   void Hide() noexcept override;
   void SetAccessPaused(bool paused) noexcept;
+  void NotifyActivity() noexcept;
 
  private:
   void DestroyWindow() noexcept;
   void RedrawLoop();
   void Draw();
   void ResizeDisclosure();
+  [[nodiscard]] int DesiredWidth() const noexcept;
 
   std::shared_ptr<X11Connection> connection_;
   unsigned long window_ = 0;   // X11 Window; kept opaque so Xlib stays out of this header.
@@ -265,6 +272,9 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   std::atomic<bool> access_paused_{false};
   std::atomic<bool> collapsed_{true};
   std::atomic<std::int64_t> collapse_deadline_ms_{0};
+  std::atomic<std::int64_t> last_activity_ms_{0};
+  int presented_width_ = 54;
+  int last_activity_frame_ = -1;
 };
 
 }  // namespace imcodes::remote_desktop::linux_platform

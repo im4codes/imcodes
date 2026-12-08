@@ -126,10 +126,10 @@ class LinuxPlatformAdapters {
   std::unique_ptr<X11CaptureAdapter> x11_capture_;
   std::unique_ptr<VncCaptureAdapter> vnc_capture_;
   common::CaptureAdapter* capture_ = nullptr;
+  std::unique_ptr<X11DisclosureAdapter> disclosure_;
   std::unique_ptr<X11InputAdapter> input_;
   std::unique_ptr<X11ClipboardAdapter> clipboard_;
   std::unique_ptr<X11DisplayAdapter> display_;
-  std::unique_ptr<X11DisclosureAdapter> disclosure_;
   std::unique_ptr<LinuxSessionMonitor> session_monitor_;
 };
 
