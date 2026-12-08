@@ -712,6 +712,138 @@ describe('VoiceInput', () => {
       vi.useRealTimers();
     }
   });
+
+  it('VoiceOverlay + VoiceInput: sends immediately when Pro polishTranscript stalls 1500ms, polishes asynchronously when idle after stop, and never overwrites manual edits', async () => {
+    vi.useFakeTimers();
+    const pendingPolish = deferred<{ text: string }>();
+    const polishTranscript = vi.fn(() => pendingPolish.promise);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          polishTranscript,
+        },
+      },
+    });
+
+    try {
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const { VoiceOverlay } = await import('../../src/components/VoiceOverlay.js');
+
+      // 1. Direct Send while listening must NOT wait for 1500ms Pro polish
+      const directView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['direct send words'], isFinal: true });
+
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(onSend).toHaveBeenCalledWith('direct send words');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(polishTranscript).not.toHaveBeenCalled();
+      directView.unmount();
+      cleanup();
+
+      // 2. Stop -> background polish starts non-blockingly -> tapping Send BEFORE polish resolves still fires immediately without 1500ms stall
+      onSend.mockClear();
+      onClose.mockClear();
+      polishTranscript.mockClear();
+      const stallPolish = deferred<{ text: string }>();
+      polishTranscript.mockReturnValueOnce(stallPolish.promise);
+
+      const pausedSendView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['uh raw words'], isFinal: true });
+
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+      expect(polishTranscript).toHaveBeenCalledWith({ text: 'uh raw words' });
+
+      // Tapping Send while stallPolish is STILL unresolved fires synchronously with zero AI wait
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(onSend).toHaveBeenCalledWith('uh raw words');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      stallPolish.resolve({ text: 'Polished too late' });
+      await vi.advanceTimersByTimeAsync(0);
+      pausedSendView.unmount();
+      cleanup();
+
+      // 3. When user stays idle after stopping, async Pro polish updates the textarea and sends polished text cleanly
+      onSend.mockClear();
+      onClose.mockClear();
+      polishTranscript.mockClear();
+      const idlePolish = deferred<{ text: string }>();
+      polishTranscript.mockReturnValueOnce(idlePolish.promise);
+
+      const idleView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['um check the build'], isFinal: true });
+
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      const ta = document.querySelector('.voice-overlay-text') as HTMLTextAreaElement;
+      expect(ta.value).toBe('um check the build');
+
+      idlePolish.resolve({ text: 'Check the build.' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ta.value).toBe('Check the build.');
+
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledWith('Check the build.');
+      idleView.unmount();
+      cleanup();
+
+      // 4. Manual edit while background polish is in-flight cancels/discards stale polish result
+      onSend.mockClear();
+      onClose.mockClear();
+      polishTranscript.mockClear();
+      const editRacePolish = deferred<{ text: string }>();
+      polishTranscript.mockReturnValueOnce(editRacePolish.promise);
+
+      const editView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['initial voice'], isFinal: true });
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+
+      const editTa = document.querySelector('.voice-overlay-text') as HTMLTextAreaElement;
+      editTa.value = 'initial voice user edit';
+      fireEvent.input(editTa);
+      editRacePolish.resolve({ text: 'Initial voice.' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(editTa.value).toBe('initial voice user edit');
+      editView.unmount();
+      cleanup();
+
+      // 5. Notepad openReview preserves synchronous Pro polish before showing review transcript
+      polishTranscript.mockReset();
+      polishTranscript.mockResolvedValueOnce({ text: 'Polished notepad summary.' });
+      const notepadView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      fireEvent.click(document.querySelector('.voice-notepad-toggle') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      listeners.partialResults?.({ matches: ['notepad raw notes'], isFinal: true });
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      const reviewTa = document.querySelector('.voice-notepad-review-transcript') as HTMLTextAreaElement;
+      expect(reviewTa).not.toBeNull();
+      expect(reviewTa.value).toBe('Polished notepad summary.');
+      notepadView.unmount();
+    } finally {
+      pendingPolish.resolve({ text: '' });
+      cleanup();
+      await VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });
 
 

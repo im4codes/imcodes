@@ -279,6 +279,8 @@ export function VoiceOverlay({
   const pendingResumeAfterStopRef = useRef(false);
   const pendingResumeWaiterRef = useRef<Promise<void> | null>(null);
   const openSeqRef = useRef(0);
+  const voicePolishTokenRef = useRef(0);
+  const lastPolishedSnapshotRef = useRef<string | null>(null);
   // Track listening state in a ref so event handlers always see current value
   const listeningRef = useRef(false);
   // Guard: true while a programmatic write (partial callback) is in progress
@@ -480,6 +482,8 @@ export function VoiceOverlay({
     if (!open) {
       openRef.current = false;
       openSeqRef.current++;
+      voicePolishTokenRef.current++;
+      lastPolishedSnapshotRef.current = null;
       stoppingTokenRef.current = null;
       stopErrorTokenRef.current = null;
       pendingResumeAfterStopRef.current = false;
@@ -489,6 +493,8 @@ export function VoiceOverlay({
     }
     openRef.current = true;
     openSeqRef.current++;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     stoppingTokenRef.current = null;
     stopErrorTokenRef.current = null;
     pendingResumeAfterStopRef.current = false;
@@ -599,6 +605,8 @@ export function VoiceOverlay({
       notepadRef.current = false;
       openRef.current = false;
       openSeqRef.current++;
+      voicePolishTokenRef.current++;
+      lastPolishedSnapshotRef.current = null;
       engineSwitchSeqRef.current++;
       sessionTokenRef.current++;
       startingTokenRef.current = null;
@@ -696,6 +704,8 @@ export function VoiceOverlay({
     if (!openRef.current || startingTokenRef.current !== null) return;
     const ta = taRef.current;
     if (!ta) return;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     micGesturePrimedRef.current = false;
     const token = ++sessionTokenRef.current;
     startingTokenRef.current = token;
@@ -868,6 +878,8 @@ export function VoiceOverlay({
    */
   const openReview = useCallback(async () => {
     pendingResumeAfterStopRef.current = false;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     clearRestartTimer();
     const reviewOpenSeq = openSeqRef.current;
     if (!await commitAndStop(true) || !openRef.current || openSeqRef.current !== reviewOpenSeq) return;
@@ -897,10 +909,78 @@ export function VoiceOverlay({
     await startSession(newPos);
   }, [commitAndStop, startSession]);
 
+  const scheduleBackgroundPolishIfIdle = useCallback(() => {
+    if (
+      !openRef.current
+      || notepadRef.current
+      || reviewRef.current
+      || voiceSendPendingRef.current
+      || pendingResumeAfterStopRef.current
+      || listeningRef.current
+      || startingTokenRef.current !== null
+      || pendingFlushRef.current !== null
+    ) {
+      return;
+    }
+    if (!hasNativeProPlugin()) return;
+    const ta = taRef.current;
+    if (!ta) return;
+    const rawSnapshot = ta.value;
+    const trimmedSnapshot = rawSnapshot.trim();
+    if (!trimmedSnapshot) return;
+    if (lastPolishedSnapshotRef.current === rawSnapshot) return;
+
+    lastPolishedSnapshotRef.current = rawSnapshot;
+    const polishToken = ++voicePolishTokenRef.current;
+    const polishOpenSeq = openSeqRef.current;
+    const hadTrailingSpace = /\s$/.test(rawSnapshot);
+    const leadingWsMatch = rawSnapshot.match(/^\s*/);
+    const leadingWs = leadingWsMatch ? leadingWsMatch[0] : '';
+
+    void polishTranscriptViaNativePro(trimmedSnapshot, resolvePolishContext())
+      .then((polished) => {
+        if (!openRef.current || openSeqRef.current !== polishOpenSeq) return;
+        if (voicePolishTokenRef.current !== polishToken) return;
+        if (notepadRef.current || reviewRef.current || voiceSendPendingRef.current) return;
+        if (listeningRef.current || startingTokenRef.current !== null || pendingFlushRef.current !== null) return;
+        const liveTa = taRef.current;
+        if (!liveTa || liveTa.value !== rawSnapshot) return;
+        const nextTrimmed = polished.trim();
+        if (!nextTrimmed || nextTrimmed === trimmedSnapshot) return;
+
+        const nextValue = `${leadingWs}${nextTrimmed}${hadTrailingSpace ? ' ' : ''}`;
+        const prevSelStart = liveTa.selectionStart ?? rawSnapshot.length;
+        const prevSelEnd = liveTa.selectionEnd ?? prevSelStart;
+        const wasAtEnd = prevSelStart === rawSnapshot.length && prevSelEnd === rawSnapshot.length;
+
+        programmaticWriteRef.current = true;
+        liveTa.value = nextValue;
+        programmaticWriteRef.current = false;
+
+        lastPolishedSnapshotRef.current = nextValue;
+        if (insertPosRef.current === rawSnapshot.length) {
+          insertPosRef.current = nextValue.length;
+        } else {
+          insertPosRef.current = Math.min(insertPosRef.current, nextValue.length);
+        }
+        setHasText(!!nextValue.trim());
+        syncStreamMirror(insertPosRef.current, 0);
+        if (document.activeElement === liveTa) {
+          const nextCursor = wasAtEnd ? nextValue.length : Math.min(prevSelStart, nextValue.length);
+          const nextCursorEnd = wasAtEnd ? nextValue.length : Math.min(prevSelEnd, nextValue.length);
+          liveTa.setSelectionRange(nextCursor, nextCursorEnd);
+        }
+        saveDraft();
+      })
+      .catch(() => {});
+  }, [resolvePolishContext, saveDraft, syncStreamMirror]);
+
   const handleRetry = useCallback(async () => {
     if (voiceRetryPendingRef.current) return;
     voiceRetryPendingRef.current = true;
     pendingResumeAfterStopRef.current = false;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     try {
       clearRestartTimer();
       restartPausedRef.current = false;
@@ -929,6 +1009,7 @@ export function VoiceOverlay({
       const committed = await commitAndStop(true);
       waveformRef.current?.reset();
       if (!committed) return;
+      scheduleBackgroundPolishIfIdle();
     } else {
       if (voiceRetryPendingRef.current) return;
       restartPausedRef.current = false;
@@ -967,7 +1048,7 @@ export function VoiceOverlay({
       const pos = ta ? (ta.selectionStart ?? ta.value.length) : 0;
       void startSession(pos);
     }
-  }, [startSession, commitAndStop, clearRestartTimer, openReview]);
+  }, [startSession, commitAndStop, clearRestartTimer, openReview, scheduleBackgroundPolishIfIdle]);
 
   const handleNotepadToggle = useCallback(() => {
     const next = !notepadRef.current;
@@ -1065,6 +1146,8 @@ export function VoiceOverlay({
     }
 
     pendingResumeAfterStopRef.current = false;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     clearRestartTimer();
     await commitAndStop(true);
     if (!openRef.current || openSeqRef.current !== openSeq || engineSwitchSeqRef.current !== switchSeq || reviewRef.current) {
@@ -1116,6 +1199,8 @@ export function VoiceOverlay({
     }
     voiceSendPendingRef.current = true;
     pendingResumeAfterStopRef.current = false;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     const sendOpenSeq = openSeqRef.current;
     try {
       clearRestartTimer();
@@ -1123,18 +1208,14 @@ export function VoiceOverlay({
         if (!await commitAndStop(true)) return;
       }
       if (!openRef.current || openSeqRef.current !== sendOpenSeq) return;
-      const rawTranscript = (taRef.current?.value ?? '').trim();
-      if (!rawTranscript) return;
-      const transcript = hasNativeProPlugin()
-        ? (await polishTranscriptViaNativePro(rawTranscript, resolvePolishContext())).trim() || rawTranscript
-        : rawTranscript;
-      if (!openRef.current || openSeqRef.current !== sendOpenSeq) return;
+      const transcript = (taRef.current?.value ?? '').trim();
+      if (!transcript) return;
       if (onSend(transcript) === 'accepted') {
         if (draftActiveRef.current) settleDraft();
         onClose();
       }
     } finally { voiceSendPendingRef.current = false; }
-  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, resolvePolishContext, settleDraft]);
+  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, settleDraft]);
 
   const endMicPress = useCallback((pointerId: number, cancelled = false) => {
     if (micPointerRef.current !== pointerId) return;
@@ -1147,7 +1228,9 @@ export function VoiceOverlay({
       heldRef.current = false;
       suppressMicClickRef.current = true;
       lastMicTapRef.current = null;
-      void commitAndStop(true);
+      void commitAndStop(true).then((committed) => {
+        if (committed) scheduleBackgroundPolishIfIdle();
+      });
     } else {
       // Short presses still toggle on click, with no speculative capture left
       // behind if the click is suppressed, lost, or interpreted as double-tap send.
@@ -1157,7 +1240,7 @@ export function VoiceOverlay({
         lastMicTapRef.current = null;
       }
     }
-  }, [cancelMicGesturePrime, commitAndStop]);
+  }, [cancelMicGesturePrime, commitAndStop, scheduleBackgroundPolishIfIdle]);
 
   const handleReviewSend = useCallback(async () => {
     const current = reviewRef.current;
@@ -1269,6 +1352,8 @@ export function VoiceOverlay({
     // device and is offered again the next time voice input opens here.
     saveDraft();
     clearRestartTimer();
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     pendingResumeAfterStopRef.current = false;
     pendingResumeWaiterRef.current = null;
     stopErrorTokenRef.current = null;
@@ -1288,6 +1373,8 @@ export function VoiceOverlay({
     syncStreamMirror();
     // Ignore programmatic writes from partial callbacks
     if (programmaticWriteRef.current) return;
+    voicePolishTokenRef.current++;
+    lastPolishedSnapshotRef.current = null;
     // User typed/pasted/deleted — commit current voice segment and stop
     if (listeningRef.current || startingTokenRef.current !== null || restartTimerRef.current) {
       pendingResumeAfterStopRef.current = false;
