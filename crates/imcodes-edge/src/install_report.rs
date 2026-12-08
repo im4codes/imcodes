@@ -9,7 +9,7 @@ use crate::service::LeaseRecord;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const CONTROLLED_NODE_INSTALL_WARNING_SECONDS: u32 = 30;
@@ -135,27 +135,38 @@ pub fn detect_installer_locale() -> String {
     resolve_installer_locale(vars.iter().map(|v| v.as_deref()), platform_ui.as_deref())
 }
 
-pub fn is_system_protected_unix_dir(path: &Path) -> bool {
-    const SYSTEM_PREFIXES: &[&str] = &[
-        "/etc",
-        "/var/lib",
-        "/usr",
-        "/opt",
-        "/bin",
-        "/sbin",
-        "/System",
-        "/Library/LaunchDaemons",
-        "/Library/Application Support",
-    ];
-    let norm = normalize_path_for_compare(path, InstallPlatform::Linux);
-    SYSTEM_PREFIXES.iter().any(|prefix| {
-        norm == *prefix || norm.starts_with(&format!("{prefix}/"))
-    })
+#[cfg(unix)]
+fn resolve_unix_abs_path(path: &Path) -> Option<PathBuf> {
+    let base = if path.is_relative() {
+        std::env::current_dir().ok()?.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut resolved = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::RootDir => resolved.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(seg) => resolved.push(seg),
+            Component::Prefix(_) => {}
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
 }
 
 #[cfg(unix)]
 pub fn unix_path_writable_via_ancestor(path: &Path) -> bool {
-    let mut probe = Some(path);
+    let Some(abs) = resolve_unix_abs_path(path) else {
+        return false;
+    };
+    let mut probe = Some(abs.as_path());
     while let Some(cur) = probe {
         if cur.exists() {
             if let Some(s) = cur.to_str() {
@@ -195,13 +206,10 @@ pub fn requires_elevation_before_writes_with(
             if let Some(bin_dir) = target_bin_dir {
                 dirs.push(bin_dir);
             }
-            if register_with_os {
-                if let Some(svc_dir) = service_dir_override {
-                    dirs.push(svc_dir);
-                }
+            if let Some(svc_dir) = service_dir_override {
+                dirs.push(svc_dir);
             }
-            dirs.into_iter()
-                .any(|d| is_system_protected_unix_dir(d) || !dir_writable(d))
+            dirs.into_iter().any(|d| !dir_writable(d))
         }
     }
 }
@@ -386,7 +394,6 @@ pub fn is_installer_launch(
                 | "--trust-peer"
                 | "--log-level"
                 | "--json"
-                | "--non-interactive"
         ) || a.starts_with("--trust-peer=")
     }) {
         return false;
@@ -1583,7 +1590,7 @@ mod tests {
 
     #[test]
     fn elevation_check_guards_unix_system_dirs_without_blocking_user_services() {
-        // Non-root Unix writing to system state dir or system service dir requires elevation.
+        // Non-root Unix writing to non-writable system dirs requires elevation.
         assert!(requires_elevation_before_writes_with(
             InstallPlatform::Linux,
             true,
@@ -1592,7 +1599,7 @@ mod tests {
             Path::new("/etc/imcodes/node/credential.json"),
             None,
             None,
-            &|_| true,
+            &|p| !p.starts_with("/etc"),
         ));
         assert!(requires_elevation_before_writes_with(
             InstallPlatform::Linux,
@@ -1602,28 +1609,18 @@ mod tests {
             Path::new("/home/alice/.imcodes/node/credential.json"),
             None,
             Some(Path::new("/etc/systemd/system")),
-            &|_| true,
+            &|p| !p.starts_with("/etc"),
         ));
-        assert!(requires_elevation_before_writes_with(
-            InstallPlatform::Darwin,
-            true,
-            false,
-            Path::new("/Library/Application Support/imcodes-node"),
-            Path::new("/Library/Application Support/imcodes-node/credential.json"),
-            None,
-            Some(Path::new("/Library/LaunchDaemons")),
-            &|_| true,
-        ));
-        // Non-writable custom dir requires elevation even when outside system prefixes.
-        assert!(requires_elevation_before_writes_with(
+        // Writable custom directory (even under /opt or /etc in custom test env) MUST be allowed.
+        assert!(!requires_elevation_before_writes_with(
             InstallPlatform::Linux,
-            true,
             false,
-            Path::new("/custom/locked/node"),
-            Path::new("/custom/locked/node/credential.json"),
+            false,
+            Path::new("/opt/writable-custom/node"),
+            Path::new("/opt/writable-custom/node/credential.json"),
+            Some(Path::new("/opt/writable-custom/bin")),
             None,
-            None,
-            &|p| !p.starts_with("/custom/locked"),
+            &|_| true,
         ));
         // Non-root user-level install into writable $HOME dirs does NOT require root.
         assert!(!requires_elevation_before_writes_with(
@@ -1668,6 +1665,60 @@ mod tests {
             None,
             &|_| true,
         ));
+
+        // Real filesystem checks via production `requires_elevation_before_writes` on Unix:
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!("imcodes_elev_real_{}", Uuid::new_v4()));
+            let writable_custom = base.join("custom/nested/node");
+            fs::create_dir_all(&base).unwrap();
+
+            // 1. Relative nonexistent state dir + single-component relative credential path -> resolved via cwd (writable).
+            assert!(unix_path_writable_via_ancestor(Path::new(
+                "nonexistent-rel-imcodes-dir/sub"
+            )));
+            assert!(unix_path_writable_via_ancestor(
+                Path::new("cred.json").parent().unwrap()
+            ));
+
+            // 2. Nonexistent nested dir under writable absolute dir -> allowed.
+            assert!(!requires_elevation_before_writes(
+                InstallPlatform::current(),
+                false,
+                &writable_custom,
+                &writable_custom.join("credential.json"),
+                Some(&writable_custom),
+                None,
+            ));
+
+            // 3. When running non-root, real read-only directory (0o555) triggers NotElevated,
+            //    and real /etc/systemd/system triggers NotElevated when writable-check fails.
+            if !crate::config::is_effective_root() {
+                let locked = base.join("locked");
+                fs::create_dir_all(&locked).unwrap();
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+                let locked_child = locked.join("node");
+                assert!(requires_elevation_before_writes(
+                    InstallPlatform::current(),
+                    true,
+                    &locked_child,
+                    &locked_child.join("credential.json"),
+                    None,
+                    None,
+                ));
+                assert!(requires_elevation_before_writes(
+                    InstallPlatform::current(),
+                    true,
+                    &writable_custom,
+                    &writable_custom.join("credential.json"),
+                    None,
+                    Some(Path::new("/etc/systemd/system")),
+                ));
+                let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 
     #[test]

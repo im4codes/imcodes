@@ -661,7 +661,20 @@ __PUBLISHER_TRUST_SCRIPT__
     $OutputEncoding = $utf8NoBom
     [Console]::OutputEncoding = $utf8NoBom
     $enrollJson = $payload.enrollment | ConvertTo-Json -Compress -Depth 4
+    $useJsonFlag = $false
     if ($script:ImcodesNonInteractive) {
+      # Older published edge binaries do not accept --json on install and exit 2;
+      # probe --help before passing --json so PC App stays compatible during rollouts.
+      try {
+        $installHelp = (& $binary --help 2>&1 | Out-String)
+        if ($installHelp -match 'imcodes-edge install[^\r\n]*--json') {
+          $useJsonFlag = $true
+        }
+      } catch {
+        $useJsonFlag = $false
+      }
+    }
+    if ($useJsonFlag) {
       $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ --json
     } else {
       $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__

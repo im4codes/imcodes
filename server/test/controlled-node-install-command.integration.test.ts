@@ -182,10 +182,13 @@ describe('rendered installer script', () => {
     expect(win).toContain('-NoExit');
     // A freshly downloaded exe is blocked by the Mark of the Web otherwise.
     expect(win).toContain('Unblock-File');
-    // Interactive `irm | iex` stays interactive by default; only explicit PC App `-ImcodesNonInteractive` passes `--json`.
+    // Interactive `irm | iex` stays interactive by default; only explicit PC App `-ImcodesNonInteractive`
+    // probes `--help` and passes `--json` when the binary advertises support (safe fallback for older binaries).
     expect(win).toContain("$script:ImcodesNonInteractive = ($args -contains '-ImcodesNonInteractive')");
     expect(win).toContain('if ($script:ImcodesNonInteractive)');
+    expect(win).toContain("if ($installHelp -match 'imcodes-edge install[^\\r\\n]*--json')");
     expect(win).toContain('& $binary install --enroll-stdin --json');
+    expect(win).toContain('& $binary install --enroll-stdin\n');
   });
 
   it('installs and validates the ticket-bound self-signed publisher before executing the SEA', () => {

@@ -85,6 +85,15 @@ fn persist_trust_peers(state_dir: &Path, trust_peers: &[(String, String)]) -> Re
     Ok(())
 }
 
+fn is_interactive_console(
+    installer_launch: bool,
+    no_os_register: bool,
+    json_output: bool,
+    stdout_is_tty: bool,
+) -> bool {
+    installer_launch && !no_os_register && !json_output && stdout_is_tty
+}
+
 fn should_wait_for_online_lease(interactive_console: bool, platform: InstallPlatform) -> bool {
     interactive_console && matches!(platform, InstallPlatform::Windows | InstallPlatform::Darwin)
 }
@@ -289,7 +298,7 @@ fn print_usage() {
 USAGE:\n\
   imcodes-edge --version\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
-  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--no-os-register] [--non-interactive] [--json]\n\
+  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--no-os-register] [--json]\n\
   imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
   imcodes-edge [--headless] [--credential PATH] [--state-dir DIR]"
     );
@@ -475,7 +484,6 @@ async fn main() {
     let enroll_stdin = args.iter().any(|a| a == "--enroll-stdin");
     let no_os_register = args.iter().any(|a| a == "--no-os-register");
     let json_output = args.iter().any(|a| a == "--json");
-    let explicit_non_interactive = args.iter().any(|a| a == "--non-interactive");
     let headless = args.iter().any(|a| a == "--headless") || !is_install_cmd;
 
     let mut state_dir: Option<PathBuf> = None;
@@ -533,12 +541,7 @@ async fn main() {
                 log_level = args[idx + 1].clone();
                 idx += 2;
             }
-            "--enroll-stdin"
-            | "--headless"
-            | "--no-os-register"
-            | "--foreground"
-            | "--json"
-            | "--non-interactive" => {
+            "--enroll-stdin" | "--headless" | "--no-os-register" | "--foreground" | "--json" => {
                 idx += 1;
             }
             other => {
@@ -576,11 +579,12 @@ async fn main() {
         platform,
     );
     let is_install = is_install_cmd || installer_launch;
-    let non_interactive = json_output
-        || explicit_non_interactive
-        || std::env::var("IMCODES_NON_INTERACTIVE").ok().as_deref() == Some("1");
-    let interactive_console =
-        installer_launch && !no_os_register && !non_interactive && std::io::stdout().is_terminal();
+    let interactive_console = is_interactive_console(
+        installer_launch,
+        no_os_register,
+        json_output,
+        std::io::stdout().is_terminal(),
+    );
 
     let locale = if interactive_console {
         init_installer_console();
@@ -827,6 +831,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interactive_console_mode_matches_acceptance_contract() {
+        assert!(is_interactive_console(true, false, false, true));
+        assert!(!is_interactive_console(false, false, false, true));
+        assert!(!is_interactive_console(true, true, false, true));
+        assert!(!is_interactive_console(true, false, true, true));
+        assert!(!is_interactive_console(true, false, false, false));
+    }
+
     #[tokio::test]
     async fn install_decline_or_unix_elevation_failure_writes_zero_files_even_with_trust_peers() {
         let dir = std::env::temp_dir().join(format!("imcodes_main_nowrite_{}", Uuid::new_v4()));
@@ -912,7 +925,7 @@ mod tests {
                     &sys_cfg.credential_path,
                     None,
                     Some(Path::new("/etc/systemd/system")),
-                    &|_| true,
+                    &|p| !p.starts_with("/etc"),
                 )
             },
             |_| {
