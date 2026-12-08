@@ -48,8 +48,9 @@ const SKIPPABLE_REWORK_INTERMEDIATE_STATUSES = new Set<TaskPairStatus>([
 
 const MAX_DISPLAYED_REWORK_ROUNDS = 3;
 const HEADER_PREFIX_RE = /^\s*\[IM\.codes task\b[^\]]*\]\s*/u;
-const NOTICE_LEAD_P0_RE = /(?:^|[\s,])p0\s*(?::|=)\s*(\d+)\b/iu;
-const NOTICE_LEAD_BLOCKING_RE = /(?:^|[\s,])blocking\s*(?::|=)\s*(P[0-4](?:\s*,\s*P[0-4])*)/iu;
+const ANCHORED_VERDICT_LINE_RE = /^\s*Auditor\s+\S+\s+verdict:\s*(PASS|REWORK)\b(.*)$/iu;
+const NOTICE_LEAD_P0_RE = /(?:^|[\s,(;])p0\s*(?::|=)\s*(\d+)\b/iu;
+const NOTICE_LEAD_BLOCKING_RE = /(?:^|[\s,(;])blocking\s*(?::|=)\s*(P[0-4](?:\s*,\s*P[0-4])*)/iu;
 
 function isTaskPairStatus(value: unknown): value is TaskPairStatus {
   return typeof value === 'string' && (TASK_PAIR_STATUSES as readonly string[]).includes(value);
@@ -60,13 +61,28 @@ function finiteNonNegativeInt(value: unknown): number | undefined {
   return Math.trunc(value);
 }
 
-function extractNoticeLeadLine(itemPayload: Record<string, unknown>): string {
+function extractNoticeVerdictSegments(
+  itemPayload: Record<string, unknown>,
+  isRework: boolean,
+  isPassed: boolean,
+): string[] {
   const rawNotice = typeof itemPayload.noticeText === 'string'
     ? itemPayload.noticeText
     : typeof itemPayload.rawText === 'string'
       ? itemPayload.rawText.replace(HEADER_PREFIX_RE, '')
       : '';
-  return rawNotice.split(/\r?\n/u, 1)[0] ?? '';
+  if (!rawNotice) return [];
+  const lines = rawNotice.split(/\r?\n/u, 2);
+  const leadLine = lines[0] ?? '';
+  const segments = [leadLine];
+  if ((isRework || isPassed) && lines[1]) {
+    const verdictMatch = lines[1].match(ANCHORED_VERDICT_LINE_RE);
+    const expectedVerb = isRework ? 'REWORK' : 'PASS';
+    if (verdictMatch && verdictMatch[1]!.toUpperCase() === expectedVerb && verdictMatch[2]) {
+      segments.push(verdictMatch[2]);
+    }
+  }
+  return segments;
 }
 
 function resolveStatusDisplay(t: TranslateFn, itemPayload: Record<string, unknown>) {
@@ -94,25 +110,27 @@ function resolveStatusDisplay(t: TranslateFn, itemPayload: Record<string, unknow
 
 function extractBlockingIncludesP0(
   itemEvent: Partial<TaskPairEventPayload>,
-  leadLine: string,
+  verdictSegments: readonly string[],
 ): boolean {
   if (Array.isArray(itemEvent.blocking) && itemEvent.blocking.length > 0) {
     return itemEvent.blocking.includes('P0');
   }
-  const match = leadLine.match(NOTICE_LEAD_BLOCKING_RE);
-  if (match) {
-    const levels = match[1]!
-      .split(',')
-      .map((level) => level.trim().toUpperCase())
-      .filter(Boolean);
-    if (levels.length > 0) return levels.includes('P0');
+  for (const segment of verdictSegments) {
+    const match = segment.match(NOTICE_LEAD_BLOCKING_RE);
+    if (match) {
+      const levels = match[1]!
+        .split(',')
+        .map((level) => level.trim().toUpperCase())
+        .filter(Boolean);
+      if (levels.length > 0) return levels.includes('P0');
+    }
   }
   return true;
 }
 
 function extractExplicitVerdictP0(
   itemEvent: Partial<TaskPairEventPayload>,
-  leadLine: string,
+  verdictSegments: readonly string[],
   isRework: boolean,
   isPassed: boolean,
 ): number | undefined {
@@ -135,10 +153,12 @@ function extractExplicitVerdictP0(
     }
   }
 
-  const match = leadLine.match(NOTICE_LEAD_P0_RE);
-  if (match) {
-    const parsed = Number(match[1]);
-    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+  for (const segment of verdictSegments) {
+    const match = segment.match(NOTICE_LEAD_P0_RE);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+    }
   }
 
   return undefined;
@@ -202,8 +222,8 @@ export function buildTaskPairProgression(
     // and inherit lastVerdict counts; never treat them as new audit verdicts.
     const isRework = !isPaused && !isResume && (status === 'rework' || (!status && itemVerb === 'REWORK'));
     const isPassed = !isPaused && !isResume && (status === 'passed' || (!status && itemVerb === 'PASS'));
-    const leadLine = extractNoticeLeadLine(entry.payload);
-    const explicitP0 = extractExplicitVerdictP0(itemEvent, leadLine, isRework, isPassed);
+    const verdictSegments = extractNoticeVerdictSegments(entry.payload, isRework, isPassed);
+    const explicitP0 = extractExplicitVerdictP0(itemEvent, verdictSegments, isRework, isPassed);
     const round = typeof itemEvent.round === 'number' && Number.isFinite(itemEvent.round)
       ? Math.trunc(itemEvent.round)
       : undefined;
@@ -212,7 +232,7 @@ export function buildTaskPairProgression(
       : undefined;
     const isNextRoundReset = itemVerb === 'NEXT_ROUND';
     const verdictHeld = itemEvent.verdictJudgement === 'inconsistent' || itemEvent.verdictJudgement === 'missing_severity';
-    const blockingIncludesP0 = extractBlockingIncludesP0(itemEvent, leadLine);
+    const blockingIncludesP0 = extractBlockingIncludesP0(itemEvent, verdictSegments);
 
     const candidate: RawProgressionStep = {
       label,

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import en from '../src/i18n/locales/en.json';
 import zhCN from '../src/i18n/locales/zh-CN.json';
+import { buildPassDoneNoticeMessage } from '../../src/daemon/task-pairs/messages.js';
+import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
+import type { TaskPairState } from '@shared/task-pair.js';
 import { buildTaskPairProgression, type TaskPairMergedEventEntry } from '../src/task-pair-progression.js';
 
 function makeTranslator(locale: Record<string, unknown>) {
@@ -258,5 +261,61 @@ describe('buildTaskPairProgression', () => {
       { label: 'Rework', p0: 2, delta: -3 },
     ]);
     expect(roundTwoAfterPause.latest).toMatchObject({ label: 'Audit passed', p0Count: 0, p0Delta: -2 });
+  });
+
+  it('extracts P0 and blocking from real two-line buildPassDoneNoticeMessage notices parsed by parseTaskPairNotification', () => {
+    const basePair: TaskPairState = {
+      taskId: 'tsk_real_pass',
+      project: 'imcodes',
+      title: 'Real two-line PASS notice',
+      brief: 'Previous verdict: REWORK (p0=99 p1=0 p2=0 p3=0 p4=0).',
+      executor: 'deck_exec',
+      auditor: 'deck_aud',
+      brain: 'deck_brain',
+      status: 'passed',
+      round: 2,
+      blocking: ['P1'],
+      createdAt: 1,
+      updatedAt: 2,
+      lastVerdict: {
+        verdict: 'PASS',
+        verb: 'PASS',
+        round: 2,
+        counts: { P0: 2, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        recordedAt: 2,
+      },
+    };
+    const rawNotice = buildPassDoneNoticeMessage(basePair);
+    const parsedPass = parseTaskPairNotification(rawNotice);
+    expect(parsedPass).toBeDefined();
+    expect(parsedPass!.payload.severityCounts).toBeUndefined();
+
+    const model = buildTaskPairProgression([
+      entry('1', { verb: 'WORKING', toStatus: 'working' }),
+      entry('2', { verb: 'REWORK', toStatus: 'rework', round: 1, severityCounts: { P0: 4, P1: 1, P2: 0, P3: 0, P4: 0 } }),
+      { eventId: '3', payload: parsedPass!.payload, ts: 1_700_000_000_100 },
+      entry('4', { verb: 'REWORK', toStatus: 'rework', round: 2, severityCounts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+    ], tEn);
+
+    expect(model.trail.map((item) => (
+      item.kind === 'ellipsis' ? '…' : { status: item.step.status, p0: item.step.p0Count, delta: item.step.p0Delta }
+    ))).toEqual([
+      '…',
+      { status: 'rework', p0: 4, delta: undefined },
+      { status: 'passed', p0: 2, delta: -2 },
+    ]);
+    expect(model.latest).toMatchObject({ status: 'rework', p0Count: 1, p0Delta: -1 });
+
+    // Body prose on lines 3+ (e.g. "Previous verdict: ... p0=99") must never leak into line 1-2 parsing
+    const bodyNoisePass = parseTaskPairNotification(
+      '[IM.codes task tsk_noise "Noise"]\nAudited pair passed: executor deck_exec.\nAuditor deck_aud verdict: PASS (blocking=P1).\nPrevious verdict: REWORK (p0=99 p1=0 p2=0 p3=0 p4=0).',
+    );
+    expect(bodyNoisePass).toBeDefined();
+    const noiseModel = buildTaskPairProgression([
+      entry('1', { verb: 'REWORK', toStatus: 'rework', round: 1, severityCounts: { P0: 4, P1: 0, P2: 0, P3: 0, P4: 0 } }),
+      { eventId: '2', payload: bodyNoisePass!.payload, ts: 1_700_000_000_200 },
+    ], tEn);
+    expect(noiseModel.latest).toMatchObject({ status: 'passed', p0Count: undefined, p0Delta: undefined });
   });
 });
