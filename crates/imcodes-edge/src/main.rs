@@ -12,7 +12,9 @@ mod service;
 mod upgrade;
 mod ws_client;
 
-use crate::config::{now_epoch_ms, resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION};
+use crate::config::{
+    default_credential_path, now_epoch_ms, resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION,
+};
 use crate::enrollment::{
     extract_enrollment_from_executable, load_credential, persist_credential_and_identity,
     redeem_enrollment_v2, validate_enrollment_payload, ControlledNodeCredential, EnrollmentPayload,
@@ -930,6 +932,56 @@ fn handle_port_forward_cli(args: &[String]) -> i32 {
     }
 }
 
+pub fn resolve_open_local_panel_cli_state_dir_with<FExists, FWritable>(
+    explicit_state: Option<PathBuf>,
+    explicit_cred: Option<PathBuf>,
+    is_windows: bool,
+    is_service: bool,
+    local_app_data: Option<&Path>,
+    default_resolved_state: PathBuf,
+    has_file: FExists,
+    can_write_dir: FWritable,
+) -> PathBuf
+where
+    FExists: Fn(&Path) -> bool,
+    FWritable: Fn(&Path) -> bool,
+{
+    if explicit_state.is_some() || explicit_cred.is_some() {
+        return resolve_default_edge_paths(explicit_state, explicit_cred).0;
+    }
+    if is_windows && !is_service {
+        if let Some(lad) = local_app_data {
+            let desktop_dir = lad.join("IM.codes").join("node");
+            let desktop_has_cred = has_file(&default_credential_path(&desktop_dir));
+            let service_has_cred = has_file(&default_credential_path(&default_resolved_state));
+            // Align with the service default directory whenever the caller can share it,
+            // falling back to LOCALAPPDATA only for user-mode installs or unprivileged fallback.
+            if (desktop_has_cred && !service_has_cred) || !can_write_dir(&default_resolved_state) {
+                return desktop_dir;
+            }
+        }
+    }
+    default_resolved_state
+}
+
+fn dir_appears_writable_for_lock(dir: &Path) -> bool {
+    if !dir.exists() {
+        return false;
+    }
+    let probe = dir.join(format!(".imcodes-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1038,17 +1090,22 @@ async fn main() {
             eprintln!("imcodes-edge: --open-local-panel cannot be combined with install");
             std::process::exit(2);
         }
-        let user_state = state_dir.unwrap_or_else(|| {
-            #[cfg(windows)]
-            {
-                if !crate::remote_desktop::windows_session::is_service_process() {
-                    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-                        return PathBuf::from(local_app_data).join("IM.codes").join("node");
-                    }
-                }
-            }
-            resolve_default_edge_paths(None, credential_path).0
-        });
+        let default_resolved = resolve_default_edge_paths(None, None).0;
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(windows)]
+        let is_service = crate::remote_desktop::windows_session::is_service_process();
+        #[cfg(not(windows))]
+        let is_service = false;
+        let user_state = resolve_open_local_panel_cli_state_dir_with(
+            state_dir,
+            credential_path,
+            cfg!(windows),
+            is_service,
+            local_app_data.as_deref(),
+            default_resolved,
+            |p| p.is_file(),
+            dir_appears_writable_for_lock,
+        );
         let _outcome = local_panel_window::open_local_panel_cli(&user_state).await;
         return;
     }
@@ -2562,5 +2619,88 @@ mod tests {
         let joined_unconf_err = unconf_stderr.join("\n");
         assert!(joined_unconf_err.contains("termination_unconfirmed"));
         assert!(joined_unconf_err.contains("elevated child EPERM"));
+    }
+
+    #[test]
+    fn cli_local_panel_state_dir_aligns_with_service_or_desktop_user_mode() {
+        let svc_dir = PathBuf::from(r"C:\ProgramData\IM.codes\node");
+        let lad = PathBuf::from(r"C:\Users\Alice\AppData\Local");
+        let desktop_dir = lad.join("IM.codes").join("node");
+
+        // 1. Explicit --state-dir overrides default selection.
+        let explicit = PathBuf::from("/tmp/custom-panel-state");
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                Some(explicit.clone()),
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir.clone(),
+                |_| false,
+                |_| false,
+            ),
+            explicit
+        );
+
+        // 2. Service mode uses service default state dir.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                true,
+                Some(&lad),
+                svc_dir.clone(),
+                |_| false,
+                |_| true,
+            ),
+            svc_dir
+        );
+
+        // 3. Desktop shortcut with writable service dir & service cred aligns on service dir.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir.clone(),
+                |p| p == svc_dir.join("credential.json"),
+                |_| true,
+            ),
+            svc_dir
+        );
+
+        // 4. Desktop shortcut with unwritable service dir falls back to LOCALAPPDATA/IM.codes/node.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir.clone(),
+                |p| p == svc_dir.join("credential.json"),
+                |_| false,
+            ),
+            desktop_dir
+        );
+
+        // 5. Desktop user-mode install (LOCALAPPDATA credential only) selects LOCALAPPDATA.
+        assert_eq!(
+            resolve_open_local_panel_cli_state_dir_with(
+                None,
+                None,
+                true,
+                false,
+                Some(&lad),
+                svc_dir,
+                |p| p == desktop_dir.join("credential.json"),
+                |_| true,
+            ),
+            desktop_dir
+        );
     }
 }

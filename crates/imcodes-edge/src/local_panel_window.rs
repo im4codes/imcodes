@@ -444,22 +444,33 @@ impl LocalPanelWindowStore for FileWindowRecordStore {
     }
 }
 
-/// Advisory lock file in `state_dir` coordinating concurrent CLI (`--open-local-panel`)
-/// and daemon (`POST /open-window`) launches so only one window/fallback is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockAcquireError {
+    Busy,
+    Unavailable(String),
+}
+
+/// Advisory lock file in `state_dir` coordinating concurrent launches within an owner
+/// directory; fails closed if the lock cannot be acquired (`Busy` -> `LaunchInProgress`,
+/// `Unavailable` -> error).
 struct StateDirWindowLockGuard {
     path: PathBuf,
-    acquired: bool,
 }
 
 impl StateDirWindowLockGuard {
-    fn acquire(state_dir: &Path, timeout: Duration) -> Self {
-        let _ = fs::create_dir_all(state_dir);
+    fn acquire(state_dir: &Path, timeout: Duration) -> Result<Self, LockAcquireError> {
+        if is_symlink_path(state_dir) {
+            return Err(LockAcquireError::Unavailable(
+                "window_lock_state_dir_symlink".to_string(),
+            ));
+        }
+        fs::create_dir_all(state_dir)
+            .map_err(|e| LockAcquireError::Unavailable(format!("window_lock_mkdir:{e}")))?;
         let lock_path = state_dir.join(LOCAL_PANEL_WINDOW_LOCK_FILE);
         if is_symlink_path(&lock_path) {
-            return Self {
-                path: lock_path,
-                acquired: false,
-            };
+            return Err(LockAcquireError::Unavailable(
+                "window_lock_symlink_refused".to_string(),
+            ));
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -471,10 +482,7 @@ impl StateDirWindowLockGuard {
                 Ok(mut f) => {
                     use std::io::Write;
                     let _ = writeln!(f, "{}", std::process::id());
-                    return Self {
-                        path: lock_path,
-                        acquired: true,
-                    };
+                    return Ok(Self { path: lock_path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Recover stale lock left behind by a crashed launcher (>30s old).
@@ -487,18 +495,14 @@ impl StateDirWindowLockGuard {
                         }
                     }
                     if std::time::Instant::now() >= deadline {
-                        return Self {
-                            path: lock_path,
-                            acquired: false,
-                        };
+                        return Err(LockAcquireError::Busy);
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(_) => {
-                    return Self {
-                        path: lock_path,
-                        acquired: false,
-                    };
+                Err(e) => {
+                    return Err(LockAcquireError::Unavailable(format!(
+                        "window_lock_open:{e}"
+                    )));
                 }
             }
         }
@@ -507,9 +511,7 @@ impl StateDirWindowLockGuard {
 
 impl Drop for StateDirWindowLockGuard {
     fn drop(&mut self) {
-        if self.acquired {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1062,100 +1064,256 @@ pub fn next_sidecar_refresh_delay_ms(reason: AideskLocalUiRefreshReason, failure
     delay.min(SIDECAR_REFRESH_SETTLED_INTERVAL_MS)
 }
 
-pub fn is_windows_icacls_output_protected(output: &str) -> bool {
-    let mut saw_ace = false;
-    for raw_line in output.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Successfully processed")
-            || trimmed.starts_with("Failed processing")
-        {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsSidAce {
+    pub sid: String,
+    pub is_deny: bool,
+    pub access_mask: u32,
+    pub inherit_only: bool,
+}
+
+/// Locale-independent well-known privileged SIDs matching `lockdown_windows_sidecar_dir`:
+/// `S-1-5-18` (LocalSystem) and `S-1-5-32-544` (BUILTIN\Administrators), regardless of OS UI language.
+pub fn is_privileged_windows_sid(sid: &str) -> bool {
+    let norm = sid.trim();
+    norm.eq_ignore_ascii_case("S-1-5-18") || norm.eq_ignore_ascii_case("S-1-5-32-544")
+}
+
+/// Win32 file/directory access mask bits that grant write, create, append, delete, or ACL mutation.
+/// Read+Execute (`RX`, e.g. `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` = `0x0012_00A9` or
+/// `GENERIC_READ | GENERIC_EXECUTE` = `0xA000_0000`) has zero bits set here.
+const WIN_UNSAFE_WRITE_ACCESS_MASK: u32 = 0x0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0010 // FILE_WRITE_EA
+    | 0x0040 // FILE_DELETE_CHILD
+    | 0x0100 // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// Evaluates directory security strictly from Win32 kernel SIDs and ACCESS_MASK bitflags
+/// (zero dependence on localized Windows display names such as `BUILTIN\Administrators`).
+pub fn are_windows_sid_aces_protected(
+    owner_sid: Option<&str>,
+    dacl_present: bool,
+    aces: &[WindowsSidAce],
+) -> bool {
+    if !dacl_present || aces.is_empty() {
+        return false;
+    }
+    let Some(owner) = owner_sid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !is_privileged_windows_sid(owner) {
+        return false;
+    }
+    let mut saw_privileged_allow = false;
+    for ace in aces {
+        if ace.is_deny {
             continue;
         }
-        // icacls format: "<optional path> <PRINCIPAL>:(OI)(CI)(RX)"
-        let Some(colon_pos) = trimmed.rfind(":(") else {
-            continue;
-        };
-        let prefix = trimmed[..colon_pos].trim();
-        let perms_part = &trimmed[colon_pos + 1..];
-        if !perms_part.starts_with('(') {
+        if is_privileged_windows_sid(&ace.sid) {
+            saw_privileged_allow = true;
             continue;
         }
-        // Extract principal (strip leading path on the first line by looking for known
-        // Windows account prefix or last whitespace boundary after drive/dir path).
-        let principal = if let Some(idx) = prefix.rfind("NT AUTHORITY\\") {
-            &prefix[idx..]
-        } else if let Some(idx) = prefix.rfind("BUILTIN\\") {
-            &prefix[idx..]
-        } else if let Some(idx) = prefix.rfind("CREATOR OWNER") {
-            &prefix[idx..]
-        } else if let Some(idx) = prefix.rfind("Everyone") {
-            &prefix[idx..]
-        } else if let Some(idx) = prefix.rfind(' ') {
-            &prefix[idx + 1..]
-        } else {
-            prefix
-        };
-        saw_ace = true;
-        let p_upper = principal.trim().to_ascii_uppercase();
-        let is_privileged = matches!(
-            p_upper.as_str(),
-            "NT AUTHORITY\\SYSTEM"
-                | "BUILTIN\\ADMINISTRATORS"
-                | "CREATOR OWNER"
-                | "S-1-5-18"
-                | "S-1-5-32-544"
-        );
-        if is_privileged {
-            continue;
-        }
-        // Check all parenthesized tokens after ':' for any write/modify/full/delete/take-ownership rights.
-        let mut rest = perms_part;
-        while let Some(open) = rest.find('(') {
-            let after_open = &rest[open + 1..];
-            let Some(close) = after_open.find(')') else {
-                return false;
-            };
-            let token = after_open[..close].trim();
-            for item in token.split(',') {
-                let perm = item.trim().to_ascii_uppercase();
-                // Inheritance flags & read-only tokens are safe; anything else with write/modify/full fails closed.
-                if matches!(
-                    perm.as_str(),
-                    "OI" | "CI" | "IO" | "NP" | "I" | "RX" | "R" | "RD" | "REA" | "X" | "RC" | "S" | "N" | ""
-                ) {
-                    continue;
-                }
-                return false;
-            }
-            rest = &after_open[close + 1..];
+        // Any non-privileged SID holding any write/create/delete/ACL-mutation right fails closed.
+        if (ace.access_mask & WIN_UNSAFE_WRITE_ACCESS_MASK) != 0 {
+            return false;
         }
     }
-    saw_ace
+    saw_privileged_allow
+}
+
+#[cfg(windows)]
+mod win32_acl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            p_object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            p_security_descriptor: *const c_void,
+            p_control: *mut u16,
+            lpdw_revision: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            p_acl: *const c_void,
+            p_acl_information: *mut AclSizeInformation,
+            n_acl_information_length: u32,
+            dw_acl_information_class: u32,
+        ) -> i32;
+        fn GetAce(p_acl: *const c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+        fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
+        fn IsValidSid(sid: *const c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn sid_ptr_to_string(sid: *const c_void) -> Option<String> {
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return None;
+        }
+        let mut wide_ptr: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut wide_ptr) == 0 || wide_ptr.is_null() {
+            return None;
+        }
+        let _guard = LocalMemGuard(wide_ptr as *mut c_void);
+        let mut len = 0usize;
+        while len < 256 && *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(wide_ptr, len);
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    pub fn is_dir_protected_via_win32_sid(dir: &Path) -> bool {
+        let wide_path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut owner_ptr: *mut c_void = ptr::null_mut();
+        let mut dacl_ptr: *mut c_void = ptr::null_mut();
+        let mut sd_ptr: *mut c_void = ptr::null_mut();
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_ptr,
+                ptr::null_mut(),
+                &mut dacl_ptr,
+                ptr::null_mut(),
+                &mut sd_ptr,
+            )
+        };
+        if err != 0 || sd_ptr.is_null() {
+            return false;
+        }
+        let _sd_guard = LocalMemGuard(sd_ptr);
+
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        if unsafe { GetSecurityDescriptorControl(sd_ptr, &mut control, &mut revision) } == 0 {
+            return false;
+        }
+        let dacl_present = (control & SE_DACL_PRESENT) != 0 && !dacl_ptr.is_null();
+        if !dacl_present {
+            return false;
+        }
+
+        let owner_sid = unsafe { sid_ptr_to_string(owner_ptr) };
+        let mut info = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                dacl_ptr,
+                &mut info,
+                std::mem::size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        } == 0
+        {
+            return false;
+        }
+
+        let mut aces = Vec::with_capacity(info.ace_count as usize);
+        for idx in 0..info.ace_count {
+            let mut raw_ace: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(dacl_ptr, idx, &mut raw_ace) } == 0 || raw_ace.is_null() {
+                return false;
+            }
+            let header = unsafe { &*(raw_ace as *const AceHeader) };
+            match header.ace_type {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE => {
+                    if (header.ace_size as usize) < std::mem::size_of::<AccessAce>() {
+                        return false;
+                    }
+                    let ace = unsafe { &*(raw_ace as *const AccessAce) };
+                    let sid_ptr = (&ace.sid_start as *const u32) as *const c_void;
+                    let Some(sid) = (unsafe { sid_ptr_to_string(sid_ptr) }) else {
+                        return false;
+                    };
+                    aces.push(WindowsSidAce {
+                        sid,
+                        is_deny: header.ace_type == ACCESS_DENIED_ACE_TYPE,
+                        access_mask: ace.mask,
+                        inherit_only: (header.ace_flags & INHERIT_ONLY_ACE) != 0,
+                    });
+                }
+                _ => {
+                    // Fail closed on unrecognized allow/callback ACE types.
+                    return false;
+                }
+            }
+        }
+        are_windows_sid_aces_protected(owner_sid.as_deref(), dacl_present, &aces)
+    }
 }
 
 #[cfg(windows)]
 fn is_windows_sidecar_dir_protected(dir: &Path) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if is_symlink_path(dir) || !dir.is_dir() {
         return false;
     }
-    let sys_root = std::env::var("SystemRoot")
-        .or_else(|_| std::env::var("WINDIR"))
-        .unwrap_or_else(|_| r"C:\Windows".to_string());
-    let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
-    let Ok(out) = std::process::Command::new(icacls)
-        .arg(dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    is_windows_icacls_output_protected(&String::from_utf8_lossy(&out.stdout))
+    win32_acl::is_dir_protected_via_win32_sid(dir)
 }
 
 #[cfg(not(windows))]
@@ -3632,27 +3790,133 @@ fn create_platform_adapter(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerOpenWindowResult {
+    Opened,
+    InProgress,
+    Failed,
+    NotRunning,
+    Unsupported,
+}
+
+async fn request_server_open_window(port: u16, timeout: Duration) -> ServerOpenWindowResult {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let fut = async move {
+        let mut stream = match TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(_) => return ServerOpenWindowResult::NotRunning,
+        };
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{hdr}: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            path = crate::local_panel::LOCAL_PANEL_OPEN_WINDOW_PATH,
+            host = LOCAL_PANEL_HOST,
+            hdr = crate::local_panel::LOCAL_PANEL_OPEN_WINDOW_HEADER,
+        );
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return ServerOpenWindowResult::NotRunning;
+        }
+        let _ = stream.shutdown().await;
+        let mut raw = Vec::with_capacity(1024);
+        let mut buf = [0u8; 512];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() >= 16 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let Some(first_line) = text.lines().next() else {
+            return ServerOpenWindowResult::NotRunning;
+        };
+        let Some(code) = first_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+        else {
+            return ServerOpenWindowResult::NotRunning;
+        };
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.trim())
+            .unwrap_or("");
+        match code {
+            200..=299 => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                    if v.get("reason").and_then(|r| r.as_str()) == Some("in_progress") {
+                        return ServerOpenWindowResult::InProgress;
+                    }
+                }
+                ServerOpenWindowResult::Opened
+            }
+            404 | 501 => ServerOpenWindowResult::Unsupported,
+            _ => ServerOpenWindowResult::Failed,
+        }
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .unwrap_or(ServerOpenWindowResult::InProgress)
+}
+
+async fn open_local_panel_window_locked_with<FPanel, FPanelFut>(
+    state_dir: &Path,
+    platform: &dyn PanelWindowPlatform,
+    panel_running: FPanel,
+    lock_timeout: Duration,
+    locate_timeout_ms: u64,
+) -> Result<LocalPanelWindowOutcome, String>
+where
+    FPanel: FnOnce() -> FPanelFut,
+    FPanelFut: std::future::Future<Output = bool>,
+{
+    let lock_dir = state_dir.to_path_buf();
+    let lock_res = tokio::task::spawn_blocking(move || {
+        StateDirWindowLockGuard::acquire(&lock_dir, lock_timeout)
+    })
+    .await
+    .map_err(|e| format!("window_lock_join:{e}"))?;
+    let _lock = match lock_res {
+        Ok(guard) => guard,
+        Err(LockAcquireError::Busy) => {
+            return Ok(LocalPanelWindowOutcome {
+                reason: LocalPanelWindowReason::LaunchInProgress,
+                mechanism: None,
+                trail: Vec::new(),
+            });
+        }
+        Err(LockAcquireError::Unavailable(err)) => {
+            return Err(err);
+        }
+    };
+    let store = FileWindowRecordStore::new(state_dir.to_path_buf());
+    Ok(open_local_panel_window_with(
+        platform,
+        &store,
+        panel_running,
+        now_epoch_ms,
+        locate_timeout_ms,
+    )
+    .await)
+}
+
 pub async fn open_local_panel_window_for_server(
     state_dir: &Path,
 ) -> Result<LocalPanelWindowOutcome, String> {
-    let lock_dir = state_dir.to_path_buf();
-    let _lock = tokio::task::spawn_blocking(move || {
-        StateDirWindowLockGuard::acquire(&lock_dir, Duration::from_secs(4))
-    })
-    .await
-    .ok();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
     let platform = create_platform_adapter(&exe, Some(state_dir));
-    let store = FileWindowRecordStore::new(state_dir.to_path_buf());
-    let outcome = open_local_panel_window_with(
+    let outcome = open_local_panel_window_locked_with(
+        state_dir,
         platform.as_ref(),
-        &store,
         || async { true },
-        now_epoch_ms,
+        Duration::from_secs(4),
         3_000,
     )
-    .await;
-    drop(_lock);
+    .await?;
     eprintln!(
         "imcodes-edge: local panel window reason={} mechanism={:?}",
         outcome.reason.as_str(),
@@ -3680,25 +3944,55 @@ pub async fn open_default_desktop_browser(url: &str) -> Result<(), String> {
     }
 }
 
-pub async fn open_local_panel_cli(state_dir: &Path) -> LocalPanelWindowOutcome {
-    let lock_dir = state_dir.to_path_buf();
-    let _lock = tokio::task::spawn_blocking(move || {
-        StateDirWindowLockGuard::acquire(&lock_dir, Duration::from_secs(4))
-    })
-    .await
-    .ok();
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
-    let platform = create_platform_adapter(&exe, Some(state_dir));
-    let store = FileWindowRecordStore::new(state_dir.to_path_buf());
-    let outcome = open_local_panel_window_with(
-        platform.as_ref(),
-        &store,
-        || probe_local_panel(LOCAL_PANEL_PORT, Duration::from_millis(1_500)),
-        now_epoch_ms,
-        3_000,
-    )
-    .await;
-    drop(_lock);
+pub async fn open_local_panel_cli_with_port(
+    state_dir: &Path,
+    port: u16,
+    lock_timeout: Duration,
+) -> LocalPanelWindowOutcome {
+    // Route desktop CLI launches through the running panel service's single-owner /open-window
+    // endpoint first so tray/GUI clicks and desktop shortcuts share one session owner and state dir.
+    let outcome = match request_server_open_window(port, Duration::from_secs(9)).await {
+        ServerOpenWindowResult::Opened => LocalPanelWindowOutcome {
+            reason: LocalPanelWindowReason::FocusedExisting,
+            mechanism: None,
+            trail: Vec::new(),
+        },
+        ServerOpenWindowResult::InProgress => LocalPanelWindowOutcome {
+            reason: LocalPanelWindowReason::LaunchInProgress,
+            mechanism: None,
+            trail: Vec::new(),
+        },
+        ServerOpenWindowResult::Failed => LocalPanelWindowOutcome {
+            reason: LocalPanelWindowReason::LaunchFailed,
+            mechanism: None,
+            trail: Vec::new(),
+        },
+        ServerOpenWindowResult::NotRunning => LocalPanelWindowOutcome {
+            reason: LocalPanelWindowReason::NoPanel,
+            mechanism: None,
+            trail: Vec::new(),
+        },
+        ServerOpenWindowResult::Unsupported => {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
+            let platform = create_platform_adapter(&exe, Some(state_dir));
+            match open_local_panel_window_locked_with(
+                state_dir,
+                platform.as_ref(),
+                || probe_local_panel(port, Duration::from_millis(1_500)),
+                lock_timeout,
+                3_000,
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(_) => LocalPanelWindowOutcome {
+                    reason: LocalPanelWindowReason::LaunchFailed,
+                    mechanism: None,
+                    trail: Vec::new(),
+                },
+            }
+        }
+    };
 
     match outcome.reason {
         LocalPanelWindowReason::NoPanel => {
@@ -3723,6 +4017,10 @@ pub async fn open_local_panel_cli(state_dir: &Path) -> LocalPanelWindowOutcome {
         _ => {}
     }
     outcome
+}
+
+pub async fn open_local_panel_cli(state_dir: &Path) -> LocalPanelWindowOutcome {
+    open_local_panel_cli_with_port(state_dir, LOCAL_PANEL_PORT, Duration::from_secs(4)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -5496,15 +5794,75 @@ mod tests {
 
     #[tokio::test]
     async fn sidecar_protection_and_atomic_swap_recovery_and_cleanup() {
-        // 1. icacls parser verifies non-admin write ACEs fail closed
-        let safe_acl = r#"C:\ProgramData\imcodes\aidesk-local-ui\win32-x64 NT AUTHORITY\SYSTEM:(OI)(CI)(F)
-                                                               BUILTIN\Administrators:(OI)(CI)(F)
-                                                               NT AUTHORITY\Authenticated Users:(OI)(CI)(RX)
-Successfully processed 1 files; Failed processing 0 files"#;
-        assert!(is_windows_icacls_output_protected(safe_acl));
-        let unsafe_acl = r#"C:\ProgramData\imcodes\aidesk-local-ui\win32-x64 NT AUTHORITY\SYSTEM:(OI)(CI)(F)
-                                                               BUILTIN\Users:(OI)(CI)(M)"#;
-        assert!(!is_windows_icacls_output_protected(unsafe_acl));
+        // 1. Locale-independent SID/ACCESS_MASK evaluator works across any localized Windows UI
+        // (e.g. Chinese/German/English SYSTEM S-1-5-18 + Administrators S-1-5-32-544 + RX S-1-5-11)
+        let localized_protected_aces = vec![
+            WindowsSidAce {
+                sid: "S-1-5-18".into(),
+                is_deny: false,
+                access_mask: 0x001F_01FF, // Full Control (FILE_ALL_ACCESS)
+                inherit_only: false,
+            },
+            WindowsSidAce {
+                sid: "S-1-5-32-544".into(),
+                is_deny: false,
+                access_mask: 0x1000_0000, // GENERIC_ALL (localized Administrators group)
+                inherit_only: false,
+            },
+            WindowsSidAce {
+                sid: "S-1-5-11".into(),
+                is_deny: false,
+                access_mask: 0x0012_00A9, // Authenticated Users Read+Execute (RX)
+                inherit_only: false,
+            },
+        ];
+        assert!(are_windows_sid_aces_protected(
+            Some("S-1-5-18"),
+            true,
+            &localized_protected_aces
+        ));
+        assert!(are_windows_sid_aces_protected(
+            Some("S-1-5-32-544"),
+            true,
+            &localized_protected_aces
+        ));
+
+        // Unprivileged Users/Everyone with write/modify/full/delete MUST fail closed
+        let mut users_modify = localized_protected_aces.clone();
+        users_modify.push(WindowsSidAce {
+            sid: "S-1-5-32-545".into(), // BUILTIN\Users
+            is_deny: false,
+            access_mask: 0x0013_01BF, // Modify
+            inherit_only: false,
+        });
+        assert!(!are_windows_sid_aces_protected(
+            Some("S-1-5-18"),
+            true,
+            &users_modify
+        ));
+        let mut everyone_write = localized_protected_aces.clone();
+        everyone_write.push(WindowsSidAce {
+            sid: "S-1-1-0".into(), // Everyone
+            is_deny: false,
+            access_mask: 0x4000_0000, // GENERIC_WRITE
+            inherit_only: false,
+        });
+        assert!(!are_windows_sid_aces_protected(
+            Some("S-1-5-18"),
+            true,
+            &everyone_write
+        ));
+        // Unprivileged owner or missing/NULL DACL MUST fail closed
+        assert!(!are_windows_sid_aces_protected(
+            Some("S-1-5-21-100-200-300-1001"),
+            true,
+            &localized_protected_aces
+        ));
+        assert!(!are_windows_sid_aces_protected(
+            Some("S-1-5-18"),
+            false,
+            &localized_protected_aces
+        ));
 
         // 2. verify_aidesk_local_ui_dir_with_protection refuses cached record when unprotected
         let vdir = std::env::temp_dir().join(format!("imcodes_prot_v_{}", Uuid::new_v4()));
@@ -5718,5 +6076,153 @@ Successfully processed 1 files; Failed processing 0 files"#;
 
         origin_task.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_lock_contention_and_cli_server_delegation_coordinate_single_owner() {
+        use crate::local_panel::{start_local_panel, LocalPanelCallbacks, LocalPanelState, OpenError};
+        use futures_util::future::BoxFuture;
+        use std::sync::Arc;
+
+        // 1. Held lock timeout MUST fail closed as LaunchInProgress WITHOUT calling platform launch.
+        let lock_dir = std::env::temp_dir().join(format!("imcodes_lock_busy_{}", Uuid::new_v4()));
+        let held = StateDirWindowLockGuard::acquire(&lock_dir, Duration::from_secs(1)).unwrap();
+        let busy_plat = MockPlatform::default();
+        let busy_out = open_local_panel_window_locked_with(
+            &lock_dir,
+            &busy_plat,
+            || async { true },
+            Duration::from_millis(80),
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(busy_out.reason, LocalPanelWindowReason::LaunchInProgress);
+        assert_eq!(busy_plat.app_calls.load(Ordering::Acquire), 0);
+        drop(held);
+
+        // 2. Symlink lock file MUST fail closed as Err WITHOUT calling platform launch.
+        #[cfg(unix)]
+        {
+            let target = lock_dir.join("real-target");
+            fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, lock_dir.join(LOCAL_PANEL_WINDOW_LOCK_FILE)).unwrap();
+            let sym_plat = MockPlatform::default();
+            assert!(open_local_panel_window_locked_with(
+                &lock_dir,
+                &sym_plat,
+                || async { true },
+                Duration::from_millis(80),
+                100,
+            )
+            .await
+            .is_err());
+            assert_eq!(sym_plat.app_calls.load(Ordering::Acquire), 0);
+            let _ = fs::remove_file(lock_dir.join(LOCAL_PANEL_WINDOW_LOCK_FILE));
+        }
+
+        // 3. Concurrent CLI launches + tray POST /open-window route through ONE running server
+        // owner (different CLI state_dir never splits ownership, and platform launches once).
+        struct OwnerCallbacks {
+            owner_dir: PathBuf,
+            plat: Arc<MockPlatform>,
+            launch_delay: Duration,
+        }
+        impl LocalPanelCallbacks for OwnerCallbacks {
+            fn public_node_id(&self) -> Option<String> {
+                Some("1234567890".into())
+            }
+            fn server_url(&self) -> String {
+                "https://panel.example".into()
+            }
+            fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+                Box::pin(async {
+                    LocalPanelState {
+                        public_node_id: "1234567890".into(),
+                        paused: false,
+                        connections: Vec::new(),
+                        traffic: None,
+                        device_name: None,
+                        version: None,
+                        permissions: None,
+                        server_connection: None,
+                        daemon: None,
+                    }
+                })
+            }
+            fn set_paused(&self, _paused: bool) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(&self, _id: &str) -> BoxFuture<'_, Result<bool, String>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn open_window(&self) -> BoxFuture<'_, Result<(), OpenError>> {
+                let dir = self.owner_dir.clone();
+                let plat = Arc::clone(&self.plat);
+                let d = self.launch_delay;
+                Box::pin(async move {
+                    tokio::time::sleep(d).await;
+                    let out = open_local_panel_window_locked_with(
+                        &dir,
+                        plat.as_ref(),
+                        || async { true },
+                        Duration::from_secs(2),
+                        200,
+                    )
+                    .await
+                    .map_err(OpenError::Failed)?;
+                    if out.reason == LocalPanelWindowReason::LaunchFailed {
+                        Err(OpenError::Failed("launch_failed".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        let owner_dir = lock_dir.join("service-owner");
+        let separate_cli_dir = lock_dir.join("desktop-cli-never-used-when-delegated");
+        let shared_plat = Arc::new(MockPlatform::default());
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let srv = start_local_panel(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(OwnerCallbacks {
+                owner_dir: owner_dir.clone(),
+                plat: Arc::clone(&shared_plat),
+                launch_delay: Duration::from_millis(80),
+            }),
+            stop_rx,
+        )
+        .await
+        .unwrap();
+        let port = srv.local_addr().port();
+
+        let (cli_a, cli_b) = tokio::join!(
+            open_local_panel_cli_with_port(&separate_cli_dir, port, Duration::from_secs(1)),
+            open_local_panel_cli_with_port(&separate_cli_dir, port, Duration::from_secs(1)),
+        );
+        assert_eq!(cli_a.reason, LocalPanelWindowReason::FocusedExisting);
+        assert_eq!(cli_b.reason, LocalPanelWindowReason::FocusedExisting);
+        assert_eq!(
+            shared_plat.app_calls.load(Ordering::Acquire),
+            1,
+            "concurrent CLI calls must coalesce on the running service owner and open only once"
+        );
+        assert!(
+            !separate_cli_dir.join(LOCAL_PANEL_WINDOW_STATE_FILE).exists(),
+            "CLI must not maintain a conflicting separate window state when server handles /open-window"
+        );
+
+        // Next sequential CLI call reuses the recorded window inside owner_dir (still 1 app_calls).
+        let cli_c =
+            open_local_panel_cli_with_port(&separate_cli_dir, port, Duration::from_secs(1)).await;
+        assert_eq!(cli_c.reason, LocalPanelWindowReason::FocusedExisting);
+        assert_eq!(shared_plat.app_calls.load(Ordering::Acquire), 1);
+
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&lock_dir);
     }
 }
