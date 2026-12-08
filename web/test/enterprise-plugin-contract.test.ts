@@ -27,6 +27,9 @@ const notifyAppReadyMock = vi.fn();
 const downloadMock = vi.fn();
 const setBundleMock = vi.fn();
 const nextBundleMock = vi.fn();
+const getNextBundleMock = vi.fn();
+const setMultiDelayMock = vi.fn();
+const cancelDelayMock = vi.fn();
 const currentBundleMock = vi.fn();
 const resetBundleMock = vi.fn();
 const deleteBundleMock = vi.fn();
@@ -77,6 +80,9 @@ vi.mock('@capgo/capacitor-updater', () => ({
     download: (...args: unknown[]) => downloadMock(...args),
     set: (...args: unknown[]) => setBundleMock(...args),
     next: (...args: unknown[]) => nextBundleMock(...args),
+    getNextBundle: (...args: unknown[]) => getNextBundleMock(...args),
+    setMultiDelay: (...args: unknown[]) => setMultiDelayMock(...args),
+    cancelDelay: (...args: unknown[]) => cancelDelayMock(...args),
     current: (...args: unknown[]) => currentBundleMock(...args),
     reset: (...args: unknown[]) => resetBundleMock(...args),
     delete: (...args: unknown[]) => deleteBundleMock(...args),
@@ -105,6 +111,9 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     downloadMock.mockResolvedValue({ id: 'bundle-next' });
     setBundleMock.mockResolvedValue(undefined);
     nextBundleMock.mockResolvedValue(undefined);
+    getNextBundleMock.mockResolvedValue(null);
+    setMultiDelayMock.mockResolvedValue(undefined);
+    cancelDelayMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
     resetBundleMock.mockResolvedValue(undefined);
     deleteBundleMock.mockResolvedValue(undefined);

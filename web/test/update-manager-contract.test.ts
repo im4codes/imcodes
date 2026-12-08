@@ -15,6 +15,9 @@ const notifyAppReadyMock = vi.fn();
 const downloadMock = vi.fn();
 const setBundleMock = vi.fn();
 const nextBundleMock = vi.fn();
+const getNextBundleMock = vi.fn();
+const setMultiDelayMock = vi.fn();
+const cancelDelayMock = vi.fn();
 const currentBundleMock = vi.fn();
 const resetBundleMock = vi.fn();
 const deleteBundleMock = vi.fn();
@@ -33,6 +36,9 @@ vi.mock('@capgo/capacitor-updater', () => ({
     download: (...args: unknown[]) => downloadMock(...args),
     set: (...args: unknown[]) => setBundleMock(...args),
     next: (...args: unknown[]) => nextBundleMock(...args),
+    getNextBundle: (...args: unknown[]) => getNextBundleMock(...args),
+    setMultiDelay: (...args: unknown[]) => setMultiDelayMock(...args),
+    cancelDelay: (...args: unknown[]) => cancelDelayMock(...args),
     current: (...args: unknown[]) => currentBundleMock(...args),
     reset: (...args: unknown[]) => resetBundleMock(...args),
     delete: (...args: unknown[]) => deleteBundleMock(...args),
@@ -62,6 +68,9 @@ describe('update manager', () => {
     downloadMock.mockResolvedValue({ id: 'bundle-2' });
     setBundleMock.mockResolvedValue(undefined);
     nextBundleMock.mockResolvedValue(undefined);
+    getNextBundleMock.mockResolvedValue(null);
+    setMultiDelayMock.mockResolvedValue(undefined);
+    cancelDelayMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '', status: 'success' }, native: '1.2' });
     resetBundleMock.mockResolvedValue(undefined);
     deleteBundleMock.mockResolvedValue(undefined);
@@ -1841,6 +1850,12 @@ describe('update manager', () => {
     manifestBuildTime = '2026-12-01T00:00:00.000Z';
     downloadMock.mockResolvedValueOnce({ id: 'bundle-v2' });
 
+    let queuedBundleInNative: { id: string } | null = null;
+    getNextBundleMock.mockImplementation(async () => queuedBundleInNative);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      queuedBundleInNative = id === 'builtin' ? null : { id };
+    });
+
     resume({ isActive: true });
     await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-v2' }));
     expect(setBundleMock).not.toHaveBeenCalled();
@@ -1893,7 +1908,7 @@ describe('update manager', () => {
     expect(setBundleMock).not.toHaveBeenCalled();
     expect(nextBundleMock).not.toHaveBeenCalled();
 
-    // Subsequent cold launch when server advances to v4 STILL uses set() immediately
+    // Subsequent cold launch when server advances to v4 aligns lingering native next (bundle-v3 -> bundle-v4) and uses set() immediately
     vi.resetModules();
     manifestVersion = 4;
     manifestSha = 'c'.repeat(64);
@@ -1902,7 +1917,7 @@ describe('update manager', () => {
     const { initUpdateManager: initColdUpgrade } = await import('../src/update-manager.js');
     await initColdUpgrade();
     await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-v4' }));
-    expect(nextBundleMock).not.toHaveBeenCalled();
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-v4' });
     expect(storedByKey.get('deck_ota_version:public:https://resume-ota.example.com')).toBe('4');
   });
 
@@ -1959,6 +1974,11 @@ describe('update manager', () => {
     const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
 
     // 1. Resume on server A queues bundle-a-10 via next()
+    let serverAQueuedBundle: { id: string } | null = null;
+    getNextBundleMock.mockImplementation(async () => serverAQueuedBundle);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      serverAQueuedBundle = id === 'builtin' ? null : { id };
+    });
     downloadMock.mockResolvedValueOnce({ id: 'bundle-a-10' });
     resume({ isActive: true });
     await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-10' }));
@@ -2087,6 +2107,7 @@ describe('update manager', () => {
     vi.resetModules();
     deleteBundleMock.mockClear();
     setBundleMock.mockClear();
+    nextBundleMock.mockClear();
     const updaterMod = await import('@capgo/capacitor-updater');
     const savedNext = (updaterMod.CapacitorUpdater as any).next;
     (updaterMod.CapacitorUpdater as any).next = undefined;
@@ -2103,6 +2124,23 @@ describe('update manager', () => {
     } finally {
       (updaterMod.CapacitorUpdater as any).next = savedNext;
     }
+
+    // 3. CapacitorUpdater.setMultiDelay rejects or unavailable -> MUST NOT call next(), cleans candidate bundle & next_owner
+    vi.resetModules();
+    deleteBundleMock.mockClear();
+    setBundleMock.mockClear();
+    nextBundleMock.mockClear();
+    setMultiDelayMock.mockRejectedValueOnce(new Error('delay unavailable'));
+    const { initUpdateManager: initDelayReject } = await import('../src/update-manager.js');
+    await initDelayReject();
+    const resumeDelayReject = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-delay-reject' });
+    resumeDelayReject({ isActive: true });
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-delay-reject' }));
+    expect(nextBundleMock).not.toHaveBeenCalled();
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!).bundleId).toBe('prior-active');
   });
 
   it('poisons an incompatible queued bundle promoted on cold start and clears next_owner so the poisoned version is not re-downloaded', async () => {
@@ -2198,5 +2236,471 @@ describe('update manager', () => {
     await initAfterPoison();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(downloadMock).not.toHaveBeenCalled();
+  });
+
+  it('uses kill-only delay with next() so background/foreground cycles never reload, promotes on cold start via getNextBundle(), and updates next safely on subsequent cold set()', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    // Stateful Capgo 8.43.11 native simulator matching iOS CapacitorUpdaterPlugin.swift & CapgoUpdater.swift:
+    // - set() updates current & increments reloadCount, WITHOUT clearing NEXT_VERSION
+    // - next() updates nextBundle WITHOUT reloading
+    // - appMovedToBackground() runs installNext() whenever delayConditions is empty and next.id !== current.id
+    // - delete(id) rejects if id === current.id || id === nextBundle?.id
+    // - coldLaunch() strips { kind: 'kill' } delay while keeping currentBundle unchanged and nextBundle queued
+    const bundlesOnDisk = new Set<string>(['builtin']);
+    let currentBundle: { id: string; version: string; status: string } = { id: 'builtin', version: '', status: 'success' };
+    let nextBundle: { id: string; version: string; status: string } | null = null;
+    let delayConditions: Array<{ kind: string; value?: string }> = [];
+    let reloadCount = 0;
+    const callOrder: string[] = [];
+
+    downloadMock.mockImplementation(async ({ version }: { url: string; version: string; checksum: string }) => {
+      const id = `bundle-capgo-v${version}`;
+      bundlesOnDisk.add(id);
+      return { id, version, status: 'pending' };
+    });
+    currentBundleMock.mockImplementation(async () => ({ bundle: { ...currentBundle }, native: '1.5' }));
+    getNextBundleMock.mockImplementation(async () => (nextBundle ? { ...nextBundle } : null));
+    setMultiDelayMock.mockImplementation(async ({ delayConditions: nextDelays }: { delayConditions: Array<{ kind: string; value?: string }> }) => {
+      callOrder.push(`setMultiDelay:${nextDelays.map((d) => d.kind).join(',')}`);
+      delayConditions = [...nextDelays];
+    });
+    cancelDelayMock.mockImplementation(async () => {
+      callOrder.push('cancelDelay');
+      delayConditions = [];
+    });
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      callOrder.push(`next:${id}`);
+      if (id !== 'builtin' && !bundlesOnDisk.has(id)) {
+        throw new Error(`Set next version failed. id ${id} does not exist.`);
+      }
+      nextBundle = { id, version: id === 'builtin' ? '' : id.replace('bundle-capgo-v', ''), status: 'pending' };
+    });
+    setBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      callOrder.push(`set:${id}`);
+      if (id !== 'builtin' && !bundlesOnDisk.has(id)) {
+        throw new Error(`Update failed, id ${id} doesn't exist`);
+      }
+      // Native set() changes current and reloads immediately; it does NOT clear NEXT_VERSION!
+      currentBundle = { id, version: id === 'builtin' ? '' : id.replace('bundle-capgo-v', ''), status: 'pending' };
+      reloadCount += 1;
+    });
+    deleteBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      if (id === 'builtin' || id === currentBundle.id || nextBundle?.id === id) {
+        throw new Error(`Delete failed, id ${id} cannot be deleted`);
+      }
+      bundlesOnDisk.delete(id);
+    });
+    resetBundleMock.mockImplementation(async () => {
+      currentBundle = { id: 'builtin', version: '', status: 'success' };
+      nextBundle = null;
+      reloadCount += 1;
+    });
+    const appMovedToBackground = () => {
+      delayConditions = delayConditions.filter((c) => c.kind === 'kill');
+      if (delayConditions.length === 0 && nextBundle && nextBundle.id !== currentBundle.id) {
+        currentBundle = { ...nextBundle };
+        nextBundle = null;
+        reloadCount += 1;
+      }
+    };
+    const coldLaunch = async () => {
+      delayConditions = delayConditions.filter((c) => c.kind !== 'kill');
+      vi.resetModules();
+      const mod = await import('../src/update-manager.js');
+      await mod.initUpdateManager();
+    };
+
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    getServerUrlMock.mockResolvedValue('https://capgo-sim.example.com');
+    let manifestVersion = 1;
+    let manifestSha = '0'.repeat(64);
+    let manifestBuildTime = '2026-11-30T00:00:00.000Z';
+    const buildTimeByBundleId = new Map<string, string>([
+      ['builtin', '2026-11-30T00:00:00.000Z'],
+      ['bundle-capgo-v2', '2026-12-01T00:00:00.000Z'],
+      ['bundle-capgo-v3', '2026-12-02T00:00:00.000Z'],
+      ['bundle-capgo-v4', '2026-12-03T00:00:00.000Z'],
+    ]);
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: currentBundle.id,
+            buildTime: buildTimeByBundleId.get(currentBundle.id) ?? '2026-11-30T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: manifestVersion,
+          sha256: manifestSha,
+          url: '/api/updates/bundle.zip',
+          buildTime: manifestBuildTime,
+          edition: 'public',
+        }),
+      };
+    }));
+
+    // Initial cold boot at v1 (builtin): nothing queued, zero reloads
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(reloadCount).toBe(0);
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+
+    // 1. Foreground resume discovers v2 -> MUST arm setMultiDelay([{ kind: 'kill' }]) BEFORE next({ id: 'bundle-capgo-v2' })
+    manifestVersion = 2;
+    manifestSha = 'a'.repeat(64);
+    manifestBuildTime = '2026-12-01T00:00:00.000Z';
+    callOrder.length = 0;
+    resume({ isActive: true });
+    await waitFor(() => expect(nextBundle?.id).toBe('bundle-capgo-v2'));
+    expect(callOrder.indexOf('setMultiDelay:kill')).toBeLessThan(callOrder.indexOf('next:bundle-capgo-v2'));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(reloadCount).toBe(0);
+
+    // 2. User switches app to background and back to foreground multiple times:
+    //    Capgo appMovedToBackground() must keep kill delay, NOT promote v2, and NOT reload!
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('builtin');
+    expect(reloadCount).toBe(0);
+    expect(nextBundle?.id).toBe('bundle-capgo-v2');
+    resume({ isActive: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('builtin');
+    expect(reloadCount).toBe(0);
+
+    // 3. Server publishes v3 on another resume: queues v3 under kill delay and deletes old v2 cleanly
+    manifestVersion = 3;
+    manifestSha = 'b'.repeat(64);
+    manifestBuildTime = '2026-12-02T00:00:00.000Z';
+    resume({ isActive: true });
+    await waitFor(() => expect(nextBundle?.id).toBe('bundle-capgo-v3'));
+    await waitFor(() => expect(bundlesOnDisk.has('bundle-capgo-v2')).toBe(false));
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('builtin');
+    expect(reloadCount).toBe(0);
+
+    // 4. App kill + cold launch: Capgo load() strips kill delay while initialLoad() stays on builtin and nextBundle stays v3.
+    //    reconcilePendingNextBundleOnColdStart() promotes v3 via set(), reloading into v3 -> next boot confirms v3!
+    await coldLaunch();
+    await waitFor(() => expect(currentBundle.id).toBe('bundle-capgo-v3'));
+    expect(reloadCount).toBe(1);
+
+    // Reloaded WebView boots in bundle-capgo-v3:
+    vi.resetModules();
+    const { initUpdateManager: initReloadedV3 } = await import('../src/update-manager.js');
+    await initReloadedV3();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://capgo-sim.example.com')).toBe('3'));
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!).bundleId).toBe('bundle-capgo-v3');
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('bundle-capgo-v3');
+    expect(reloadCount).toBe(1);
+
+    // 5. Cold start on v3 when server publishes v4: updates NEXT_VERSION before set('bundle-capgo-v4') so subsequent
+    //    backgrounding does NOT downgrade v4 back to v3!
+    manifestVersion = 4;
+    manifestSha = 'c'.repeat(64);
+    manifestBuildTime = '2026-12-03T00:00:00.000Z';
+    vi.resetModules();
+    const { initUpdateManager: initColdV4 } = await import('../src/update-manager.js');
+    await initColdV4();
+    await waitFor(() => expect(currentBundle.id).toBe('bundle-capgo-v4'));
+    expect(nextBundle?.id).toBe('bundle-capgo-v4');
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('bundle-capgo-v4');
+  });
+
+  it('preserves nextOwner & kill delay when native next cancel fails, and cleanly recovers via getNextBundle() on cold start when server changes', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    const bundlesOnDisk = new Set<string>(['builtin']);
+    let currentBundle = { id: 'builtin', version: '', status: 'success' };
+    let nextBundle: { id: string; version: string; status: string } | null = null;
+    let delayConditions: Array<{ kind: string }> = [];
+    let reloadCount = 0;
+
+    downloadMock.mockImplementation(async ({ version }: { version: string }) => {
+      const id = `bundle-srv-a-v${version}`;
+      bundlesOnDisk.add(id);
+      return { id, version, status: 'pending' };
+    });
+    currentBundleMock.mockImplementation(async () => ({ bundle: { ...currentBundle }, native: '1.5' }));
+    getNextBundleMock.mockImplementation(async () => (nextBundle ? { ...nextBundle } : null));
+    setMultiDelayMock.mockImplementation(async ({ delayConditions: nextDelays }: { delayConditions: Array<{ kind: string }> }) => {
+      delayConditions = [...nextDelays];
+    });
+    cancelDelayMock.mockImplementation(async () => {
+      delayConditions = [];
+    });
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      nextBundle = { id, version: id === 'builtin' ? '' : id, status: 'pending' };
+    });
+    deleteBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      if (nextBundle?.id === id || currentBundle.id === id) {
+        throw new Error('Cannot delete active/next bundle');
+      }
+      bundlesOnDisk.delete(id);
+    });
+    resetBundleMock.mockImplementation(async () => {
+      reloadCount += 1;
+    });
+
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    getServerUrlMock.mockResolvedValue('https://alpha-srv.example.com');
+    let serverReachable = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }),
+        };
+      }
+      if (!serverReachable) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 12,
+          sha256: 'f'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+
+    // 1. Resume on Server A queues bundle-srv-a-v12
+    resume({ isActive: true });
+    await waitFor(() => expect(nextBundle?.id).toBe('bundle-srv-a-v12'));
+    expect(delayConditions).toEqual([{ kind: 'kill' }]);
+
+    // 2. Switch to Server B (unreachable manifest) while native next('builtin') fails:
+    //    MUST preserve nextOwner AND keep kill delay (NOT wipe tracking while bundle-srv-a-v12 is still in native queue!)
+    getServerUrlMock.mockResolvedValue('https://beta-srv.example.com');
+    serverReachable = false;
+    nextBundleMock.mockRejectedValueOnce(new Error('native next locked'));
+    resume({ isActive: true });
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'builtin' }));
+    expect(nextBundle?.id).toBe('bundle-srv-a-v12');
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-srv-a-v12');
+    expect(delayConditions).toEqual([{ kind: 'kill' }]);
+    expect(bundlesOnDisk.has('bundle-srv-a-v12')).toBe(true);
+    expect(reloadCount).toBe(0);
+
+    // 3. Cold start on Server B while native getNextBundle() STILL returns bundle-srv-a-v12 (and next() works again):
+    //    reconcileActiveOtaBundle() clears Server A cache, cancels native queue to 'builtin', deletes zip, clears nextOwner, ZERO reload!
+    delayConditions = [];
+    vi.resetModules();
+    const { initUpdateManager: initRecoveryCold } = await import('../src/update-manager.js');
+    await initRecoveryCold();
+    await waitFor(() => expect(storedByKey.get('deck_ota_next_owner')).toBe(''));
+    expect(nextBundle?.id).toBe('builtin');
+    expect(bundlesOnDisk.has('bundle-srv-a-v12')).toBe(false);
+    expect(reloadCount).toBe(0);
+    expect(resetBundleMock).not.toHaveBeenCalled();
+  });
+
+  it('enforces final server/generation checks with zero awaits before set()/next() during pending-next reconciliation and deferred async races', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    // Part A: applyNow=true with pre-existing queued native next bundle; server switches during Preferences.set('deck_ota_active_owner').
+    // Must reconcile queued next BEFORE final check, abort BEFORE calling set(), clean candidate bundle, and preserve zero awaits before set().
+    let queuedInNative: { id: string } | null = { id: 'old-queued-alpha' };
+    getNextBundleMock.mockImplementation(async () => queuedInNative);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      queuedInNative = id === 'builtin' ? null : { id };
+    });
+    storedByKey.set('deck_ota_next_owner', JSON.stringify({
+      origin: 'https://alpha-race.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 5,
+      bundleId: 'old-queued-alpha',
+    }));
+    storedByKey.set('deck_ota_bundle_meta:old-queued-alpha', JSON.stringify({
+      origin: 'https://alpha-race.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 5,
+      buildTime: '2026-12-01T00:00:00.000Z',
+    }));
+
+    let releaseOwnerWrite!: () => void;
+    let pausedOnActiveWrite = false;
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (key === 'deck_ota_active_owner' && value.includes('bundle-alpha-v10') && !pausedOnActiveWrite) {
+        pausedOnActiveWrite = true;
+        await new Promise<void>((resolve) => {
+          releaseOwnerWrite = resolve;
+        });
+      }
+      storedByKey.set(key, value);
+    });
+
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://alpha-race.example.com');
+    // Force reconcilePendingNextBundleOnColdStart to skip old-queued-alpha by making buildTime older/equal, leaving checkForUpdate(true) with a stale queue test
+    // OR switch origin during cold promotion check: here we keep old-queued-alpha older than local builtin? Let's test via checkForUpdate(true) after failed cancel!
+    // Make initial reconcile's cancel fail once so native still holds old-queued-alpha entering checkForUpdate(true).
+    nextBundleMock.mockRejectedValueOnce(new Error('transient cancel fail'));
+    storedByKey.set('deck_ota_bundle_meta:old-queued-alpha', JSON.stringify({
+      origin: 'https://alpha-race.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 5,
+      buildTime: '2026-11-29T00:00:00.000Z',
+    }));
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-v10' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 10,
+          sha256: '1'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(pausedOnActiveWrite).toBe(true));
+
+    // Switch server while applyNow=true pauses on active_owner write -> final check MUST abort BEFORE set()!
+    getServerUrlMock.mockResolvedValue('https://beta-race.example.com');
+    releaseOwnerWrite();
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v10' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // Part B: applyNow=false server switch WHILE awaiting setMultiDelay(): MUST NOT call next() and MUST preserve prior nextOwner!
+    vi.resetModules();
+    storedByKey.clear();
+    downloadMock.mockClear();
+    nextBundleMock.mockClear();
+    setBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    queuedInNative = { id: 'prior-next-keep' };
+    storedByKey.set('deck_ota_next_owner', JSON.stringify({
+      origin: 'https://alpha-race.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 5,
+      bundleId: 'prior-next-keep',
+    }));
+    storedByKey.set('deck_ota_bundle_meta:prior-next-keep', JSON.stringify({
+      origin: 'https://alpha-race.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 5,
+      buildTime: '2026-11-29T00:00:00.000Z',
+    }));
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      queuedInNative = id === 'builtin' ? null : { id };
+    });
+
+    let releaseDelayPause!: () => void;
+    let pausedOnDelay = false;
+    setMultiDelayMock.mockImplementationOnce(async () => {
+      pausedOnDelay = true;
+      await new Promise<void>((resolve) => {
+        releaseDelayPause = resolve;
+      });
+    });
+
+    getServerUrlMock.mockResolvedValue('https://alpha-race.example.com');
+    const { initUpdateManager: initResumeRace } = await import('../src/update-manager.js');
+    // Reset queuedInNative cleanly for this check: simulate prior-next already queued right before resume
+    queuedInNative = null;
+    await initResumeRace();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalled());
+    setBundleMock.mockClear();
+    nextBundleMock.mockClear();
+    downloadMock.mockClear();
+
+    // Now set prior-next-keep on native and trigger resume for v11, pausing on setMultiDelay:
+    queuedInNative = { id: 'prior-next-keep' };
+    storedByKey.set('deck_ota_next_owner', JSON.stringify({
+      origin: 'https://alpha-race.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 5,
+      bundleId: 'prior-next-keep',
+    }));
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-v11' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 11,
+          sha256: '2'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const resumeRace = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    resumeRace({ isActive: true });
+    await waitFor(() => expect(pausedOnDelay).toBe(true));
+
+    // Switch selected server while paused in setMultiDelay -> re-check MUST abort before calling next('bundle-alpha-v11') and restore prior-next-keep!
+    getServerUrlMock.mockResolvedValue('https://beta-race.example.com');
+    releaseDelayPause();
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v11' }));
+    expect(nextBundleMock).not.toHaveBeenCalledWith({ id: 'bundle-alpha-v11' });
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('prior-next-keep');
   });
 });
