@@ -26,6 +26,7 @@ const getServerUrlMock = vi.fn();
 const notifyAppReadyMock = vi.fn();
 const downloadMock = vi.fn();
 const setBundleMock = vi.fn();
+const nextBundleMock = vi.fn();
 const currentBundleMock = vi.fn();
 const resetBundleMock = vi.fn();
 const deleteBundleMock = vi.fn();
@@ -75,6 +76,7 @@ vi.mock('@capgo/capacitor-updater', () => ({
     notifyAppReady: (...args: unknown[]) => notifyAppReadyMock(...args),
     download: (...args: unknown[]) => downloadMock(...args),
     set: (...args: unknown[]) => setBundleMock(...args),
+    next: (...args: unknown[]) => nextBundleMock(...args),
     current: (...args: unknown[]) => currentBundleMock(...args),
     reset: (...args: unknown[]) => resetBundleMock(...args),
     delete: (...args: unknown[]) => deleteBundleMock(...args),
@@ -102,6 +104,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     notifyAppReadyMock.mockResolvedValue(undefined);
     downloadMock.mockResolvedValue({ id: 'bundle-next' });
     setBundleMock.mockResolvedValue(undefined);
+    nextBundleMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
     resetBundleMock.mockResolvedValue(undefined);
     deleteBundleMock.mockResolvedValue(undefined);
@@ -213,10 +216,43 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resume({ isActive: true });
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('3'));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-next' }));
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
     expect(downloadMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).origin).toBe('https://beta.example.com');
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
 
-    // Universal 'public' shell connecting to an 'enterprise' server accepts & installs enterprise OTA under :enterprise:<origin>
+    // Cold launch confirms beta bundle-next -> :public:beta.example.com = '3'
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-next', version: '3' } });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'b-beta-3',
+            buildTime: '2026-05-02T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 3,
+          sha256: '3'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initBetaCold } = await import('../src/update-manager.js');
+    await initBetaCold();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('3'));
+    const resumeAfterBeta = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+
+    // Universal 'public' shell connecting to an 'enterprise' server queues enterprise OTA via next() and confirms under :enterprise:<origin> on cold start
     getServerUrlMock.mockResolvedValue('https://ent.example.com');
     downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-99' });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -241,9 +277,39 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         }),
       };
     }));
-    resume({ isActive: true });
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('99'));
+    resumeAfterBeta({ isActive: true });
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-99' }));
     expect(downloadMock).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).edition).toBe('enterprise');
+
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-ent-99', version: '99' } });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'b-ent-99',
+            buildTime: '2026-05-05T00:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 99,
+          sha256: '9'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-05T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initEntCold } = await import('../src/update-manager.js');
+    await initEntCold();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('99'));
+    const resumeAfterEnt = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
 
     // Invalid/unknown manifest edition fails closed (warns, refuses install)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -269,7 +335,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         }),
       };
     }));
-    resume({ isActive: true });
+    resumeAfterEnt({ isActive: true });
     await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('invalid edition')));
     expect(downloadMock).toHaveBeenCalledTimes(3);
   });
@@ -379,7 +445,16 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resume({ isActive: true });
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('4'));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-may2' }));
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!)).toEqual({
+      origin: 'https://beta.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 4,
+      bundleId: 'bundle-beta-may2',
+    });
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
     expect(downloadMock).toHaveBeenCalledTimes(2);
     expect(downloadMock).toHaveBeenLastCalledWith({
       url: 'https://beta.example.com/api/updates/beta.zip',
@@ -546,9 +621,40 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resumeRoundTrip({ isActive: true });
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v7-reapplied' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v7-reapplied' }));
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
     expect(downloadMock).toHaveBeenCalledTimes(2);
-    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-alpha-v7-reapplied');
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('');
+
+    // Cold launch promotes bundle-alpha-v7-reapplied and confirms v7 for alpha
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-alpha-v7-reapplied', version: '7' } });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'alpha-may3-v7',
+            buildTime: '2026-05-03T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/alpha7.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initRoundTripCold } = await import('../src/update-manager.js');
+    await initRoundTripCold();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7'));
 
     // 8. Server switches A -> B while Preferences.set('deck_ota_bundle_meta:...') is in flight:
     //    must NOT call CapacitorUpdater.set or record A's version, and must clean up bundle-next!
