@@ -2367,5 +2367,50 @@ mod tests {
         let joined_interactive_out = interactive_stdout.join("\n");
         assert!(joined_interactive_out.contains("sudo_required"));
         assert!(joined_interactive_out.contains(&manual_cmd));
+
+        // 4. --json mode with TerminationUnconfirmed emits explicit non-fatal diagnostic on stderr while keeping stdout empty.
+        let mut unconf_stdout = Vec::<String>::new();
+        let mut unconf_stderr = Vec::<String>::new();
+        let unconf_res = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| async {
+                Some(LinuxDesktopProvisionResult::Err {
+                    reason: LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+                    detail: Some(
+                        "elevated child EPERM; may still be finishing".to_string(),
+                    ),
+                })
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| unconf_stdout.push(line.to_string()),
+            &mut |line| unconf_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(unconf_res, Ok(true));
+        assert!(unconf_stdout.is_empty());
+        let joined_unconf_err = unconf_stderr.join("\n");
+        assert!(joined_unconf_err.contains("termination_unconfirmed"));
+        assert!(joined_unconf_err.contains("elevated child EPERM"));
     }
 }
