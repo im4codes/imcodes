@@ -52,14 +52,19 @@ describe('imcodes-edge compiled Rust binary integration', () => {
 
     const hostKey = detectHostTargetKey();
     targetSpec = EDGE_TARGETS[hostKey];
+    const smoke =
+      (hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT)
+      || (hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY);
     distDir = join(REPO_ROOT, 'dist-edge');
     binaryPath = join(distDir, targetSpec.fileName);
-    manifestPath = `${binaryPath}.manifest.json`;
+    const realManifestPath = `${binaryPath}.manifest.json`;
+    const smokeMetaPath = `${binaryPath}.smoke.json`;
 
-    if (!existsSync(binaryPath) || !existsSync(manifestPath)) {
-      const smoke =
-        (hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT)
-        || (hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY);
+    if (existsSync(binaryPath) && existsSync(realManifestPath)) {
+      manifestPath = realManifestPath;
+    } else if (smoke && existsSync(binaryPath) && existsSync(smokeMetaPath)) {
+      manifestPath = smokeMetaPath;
+    } else {
       const built = await buildEdgeArtifact({ targetKey: hostKey, outDir: distDir, smoke });
       binaryPath = built.artifactPath;
       manifestPath = built.manifestPath;
@@ -770,14 +775,14 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         targetVersion: pkgVersion,
       }));
 
-      if (process.platform === 'win32') {
-        // Build step produces an unsigned --smoke artifact on Windows CI without a
-        // release .manifest.json, so Windows safe-self-upgrade now attempts the real
-        // /api/enroll/v2/node-artifact fetch and fails closed on HTTP 503.
+      if (!manifestPath.endsWith('.manifest.json')) {
+        // Unsigned --smoke artifacts (Windows or macOS CI without signing secrets) lack a
+        // release .manifest.json, so safe-self-upgrade hits the real /api/enroll/v2/node-artifact
+        // endpoint and fails closed on HTTP 503.
         const blocked = await waitFor(
           () => msgs.find((m) => m.type === 'daemon.upgrade_blocked'),
           10_000,
-          'windows daemon.upgrade_blocked artifact_http_503',
+          'smoke daemon.upgrade_blocked artifact_http_503',
         );
         expect(blocked.reason).toBe('artifact_http_503');
         expect(artifactRouteHitCount).toBe(0);
@@ -786,7 +791,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         expect(resultRec.ok).toBe(false);
         expect(resultRec.rolledBack).toBe(false);
         expect(resultRec.reason).toBe('artifact_http_503');
-        firstWs!.close(4003, 'win_smoke_done');
+        firstWs!.close(4003, 'smoke_upgrade_blocked_done');
         await firstExit;
       } else {
         await waitFor(
