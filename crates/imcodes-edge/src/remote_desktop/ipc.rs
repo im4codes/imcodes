@@ -1423,6 +1423,105 @@ pub(crate) fn ensure_macos_global_launch_agent_plist_with(
 
 #[cfg(unix)]
 #[allow(dead_code)]
+pub(crate) struct BootstrapSocketCleanupGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl BootstrapSocketCleanupGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BootstrapSocketCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn ensure_macos_global_launch_agent_loaded_with(
+    plist_path: &Path,
+    plist_changed: bool,
+    runner: &dyn MacosSystemCommandRunner,
+) -> Result<(), String> {
+    let plist_str = plist_path
+        .to_str()
+        .ok_or_else(|| "macos_remote_desktop_launch_agent_invalid_plist_path".to_string())?;
+    let service_target = format!("loginwindow/{MACOS_RD_LAUNCH_AGENT_BUNDLE_ID}");
+    if !plist_changed
+        && runner
+            .run(MACOS_LAUNCHCTL_PATH, &["print", &service_target])
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    let _ = runner
+        .run(MACOS_LAUNCHCTL_PATH, &["bootout", &service_target])
+        .await;
+    let _ = runner
+        .run(MACOS_LAUNCHCTL_PATH, &["unload", "-S", "LoginWindow", plist_str])
+        .await;
+    runner
+        .run(MACOS_LAUNCHCTL_PATH, &["load", "-S", "LoginWindow", plist_str])
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("macos_remote_desktop_launch_agent_load_failed:{e}"))
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn retire_macos_global_launch_agent_with(
+    plist_path: &Path,
+    bootstrap_socket_path: &Path,
+    active_aqua_uid: Option<u32>,
+    runner: &dyn MacosSystemCommandRunner,
+) -> Result<bool, String> {
+    let existed = match std::fs::symlink_metadata(plist_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("macos_remote_desktop_launch_agent_invalid_plist_path".to_string());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("macos_remote_desktop_launch_agent_stat:{e}")),
+    };
+    if !existed {
+        let _ = std::fs::remove_file(bootstrap_socket_path);
+        return Ok(false);
+    }
+    if let Some(uid) = active_aqua_uid.filter(|&u| u > 0) {
+        let gui_target = format!("gui/{uid}/{MACOS_RD_LAUNCH_AGENT_BUNDLE_ID}");
+        let _ = runner
+            .run(MACOS_LAUNCHCTL_PATH, &["bootout", &gui_target])
+            .await;
+    }
+    if let Some(plist_str) = plist_path.to_str() {
+        let _ = runner
+            .run(MACOS_LAUNCHCTL_PATH, &["unload", "-S", "LoginWindow", plist_str])
+            .await;
+    }
+    let lw_target = format!("loginwindow/{MACOS_RD_LAUNCH_AGENT_BUNDLE_ID}");
+    let _ = runner
+        .run(MACOS_LAUNCHCTL_PATH, &["bootout", &lw_target])
+        .await;
+    if let Err(e) = std::fs::remove_file(plist_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("macos_remote_desktop_launch_agent_retire:{e}"));
+        }
+    }
+    let _ = std::fs::remove_file(bootstrap_socket_path);
+    Ok(true)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn exchange_macos_bootstrap_once_with(
     bootstrap_listener: tokio::net::UnixListener,
@@ -3235,8 +3334,8 @@ async fn pump_framed_stream<R, W>(
                                     break;
                                 };
                                 let t = env.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                if !graphical_readiness_accepted {
-                                    if t != MACOS_IPC_MSG_GRAPHICAL_READINESS {
+                                if t == MACOS_IPC_MSG_GRAPHICAL_READINESS {
+                                    if !hs.require_graphical_readiness {
                                         *closed_flag.lock().unwrap() = true;
                                         let _ = closed_tx.send(true);
                                         let _ = event_tx.send(WorkerEvent::Disconnected(
@@ -3274,6 +3373,14 @@ async fn pump_framed_stream<R, W>(
                                     }
                                     graphical_readiness_accepted = true;
                                     continue;
+                                }
+                                if !graphical_readiness_accepted {
+                                    *closed_flag.lock().unwrap() = true;
+                                    let _ = closed_tx.send(true);
+                                    let _ = event_tx.send(WorkerEvent::Disconnected(
+                                        "ipc_invalid_frame".to_string(),
+                                    ));
+                                    break;
                                 }
                                 match t {
                                     MACOS_IPC_MSG_WORKER_MESSAGE => {
@@ -4802,6 +4909,16 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                         if !session.is_valid_non_root_principal() {
                             return Err("macos_remote_desktop_invalid_graphical_session".to_string());
                         }
+                        if let MacosLaunchSessionContext::RootAquaUser(ref aqua) = session {
+                            let runner = RealMacosSystemCommandRunner;
+                            retire_macos_global_launch_agent_with(
+                                Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH),
+                                Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
+                                Some(aqua.uid),
+                                &runner,
+                            )
+                            .await?;
+                        }
                         let target_uid = session.target_uid();
                         let session_type = session.session_type();
                         let session_asid = session.audit_session_id();
@@ -4976,39 +5093,39 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                             Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
                             0o666,
                         )?;
+                        let _bootstrap_cleanup = BootstrapSocketCleanupGuard::new(PathBuf::from(
+                            MACOS_RD_BOOTSTRAP_SOCKET_PATH,
+                        ));
                         let plist_path = Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH);
                         let plist_changed = ensure_macos_global_launch_agent_plist_with(
                             plist_path,
                             &agent_exe,
                             &RealMacosResponsibleAppVerifier,
                         )?;
-                        if plist_changed {
-                            let _ = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH)
-                                .args(["load", "-S", "LoginWindow"])
-                                .arg(plist_path)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status()
-                                .await;
-                        }
+                        let cmd_runner = RealMacosSystemCommandRunner;
+                        ensure_macos_global_launch_agent_loaded_with(
+                            plist_path,
+                            plist_changed,
+                            &cmd_runner,
+                        )
+                        .await?;
                         let mut ledger = MacosBootstrapLedger::new(PathBuf::from(
                             MACOS_RD_GRAPHICAL_RUNTIME_ROOT,
                         ));
                         let verifier = RealMacosBootstrapPeerVerifier;
-                        let exchange_res = exchange_macos_bootstrap_once_with(
-                            bootstrap_listener,
-                            Path::new(MACOS_RD_GRAPHICAL_RUNTIME_ROOT),
-                            worker_generation,
-                            &challenge,
-                            None,
-                            Duration::from_millis(18_000),
-                            &verifier,
-                            &mut ledger,
-                        )
-                        .await;
-                        let _ = std::fs::remove_file(MACOS_RD_BOOTSTRAP_SOCKET_PATH);
-                        let (peer, grant, uds_guard, worker_listener) = exchange_res?;
+                        let (peer, grant, uds_guard, worker_listener) =
+                            exchange_macos_bootstrap_once_with(
+                                bootstrap_listener,
+                                Path::new(MACOS_RD_GRAPHICAL_RUNTIME_ROOT),
+                                worker_generation,
+                                &challenge,
+                                None,
+                                Duration::from_millis(18_000),
+                                &verifier,
+                                &mut ledger,
+                            )
+                            .await?;
+                        drop(_bootstrap_cleanup);
                         let launch_guard = MacosLaunchLifecycleGuard::new(uds_guard);
                         let worker_verifier = RealMacosWorkerPeerVerifier;
                         let mut h = accept_uds_worker_with_verifier(
@@ -7984,6 +8101,108 @@ time.sleep(30)
                 }
                 other => panic!("expected WorkerEvent::Line after readiness, got {other:?}"),
             }
+
+            // Second route PREPARE on the SAME LoginWindow worker emits another graphical_readiness
+            // frame and MUST be accepted without closing the shared worker connection.
+            worker_handle
+                .send(json!({"type": REMOTE_DESKTOP_MSG_PREPARE, "requestId": "req_lw_2", "sessionId": "sess_lw_2", "capability": "screen.control.v1"}))
+                .unwrap();
+            let host_cmd_line_2 =
+                read_bounded_jsonl_line(&mut wr_buf, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let host_cmd_val_2: Value = serde_json::from_str(&host_cmd_line_2).unwrap();
+            assert_eq!(host_cmd_val_2["command"]["sessionId"], "sess_lw_2");
+
+            ww.write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": MACOS_IPC_MSG_GRAPHICAL_READINESS,
+                        "ipcVersion": 1,
+                        "workerGeneration": 3,
+                        "uid": my_uid,
+                        "auditSessionId": asid,
+                        "pidVersion": pv,
+                        "sessionType": MACOS_RD_SESSION_TYPE_LOGIN_WINDOW,
+                        "launchChallenge": bs_chal,
+                        "capture": true,
+                        "encoder": true,
+                        "input": true,
+                        "clipboard": false,
+                        "display": false,
+                        "disclosure": true,
+                        "graphicalSession": true,
+                        "cleanupReachable": true,
+                    }),
+                    MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            ww.write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": MACOS_IPC_MSG_WORKER_MESSAGE,
+                        "ipcVersion": 1,
+                        "workerGeneration": 3,
+                        "message": { "type": "remote_desktop.mode_state", "sessionId": "sess_lw_2" },
+                    }),
+                    MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let ev2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev2 {
+                WorkerEvent::Line(txt) => {
+                    let inner: Value = serde_json::from_str(&txt).unwrap();
+                    assert_eq!(inner["sessionId"], "sess_lw_2");
+                }
+                other => panic!("expected WorkerEvent::Line for 2nd route after readiness, got {other:?}"),
+            }
+
+            // A tampered subsequent readiness frame (wrong pidVersion) MUST still fail closed
+            ww.write_all(
+                &frame_jsonl(
+                    &json!({
+                        "type": MACOS_IPC_MSG_GRAPHICAL_READINESS,
+                        "ipcVersion": 1,
+                        "workerGeneration": 3,
+                        "uid": my_uid,
+                        "auditSessionId": asid,
+                        "pidVersion": pv + 999,
+                        "sessionType": MACOS_RD_SESSION_TYPE_LOGIN_WINDOW,
+                        "launchChallenge": bs_chal,
+                        "capture": true,
+                        "encoder": true,
+                        "input": true,
+                        "clipboard": false,
+                        "display": false,
+                        "disclosure": true,
+                        "graphicalSession": true,
+                        "cleanupReachable": true,
+                    }),
+                    MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            match tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                WorkerEvent::Disconnected(r) => assert_eq!(r, "ipc_invalid_frame"),
+                other => panic!("expected ipc_invalid_frame on tampered 3rd readiness, got {other:?}"),
+            }
+
             drop(worker_handle);
             let _ = fs::remove_dir_all(&base);
         }
@@ -8260,6 +8479,144 @@ time.sleep(30)
             other => panic!("expected WorkerEvent::Line for global Aqua, got {other:?}"),
         }
         drop(ga_h);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_global_launch_agent_load_retry_and_loginwindow_to_aqua_retirement() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        struct MockLaunchctlRunner {
+            is_loaded: Arc<AtomicBool>,
+            fail_load_once: Arc<AtomicBool>,
+            load_attempts: Arc<AtomicUsize>,
+            calls: Arc<StdMutex<Vec<(String, Vec<String>)>>>,
+        }
+        impl MacosSystemCommandRunner for MockLaunchctlRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+            ) -> BoxFuture<'static, Result<String, String>> {
+                let prog = program.to_string();
+                let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((prog, owned_args.clone()));
+                let is_loaded = Arc::clone(&self.is_loaded);
+                let fail_once = Arc::clone(&self.fail_load_once);
+                let attempts = Arc::clone(&self.load_attempts);
+                Box::pin(async move {
+                    match owned_args.first().map(String::as_str) {
+                        Some("print") => {
+                            if is_loaded.load(AtomicOrdering::SeqCst) {
+                                Ok("loginwindow/cc.imcodes.node.remote-desktop-agent = {}".to_string())
+                            } else {
+                                Err("not loaded".to_string())
+                            }
+                        }
+                        Some("load") => {
+                            attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                            if fail_once.swap(false, AtomicOrdering::SeqCst) {
+                                Err("launchd_busy".to_string())
+                            } else {
+                                is_loaded.store(true, AtomicOrdering::SeqCst);
+                                Ok(String::new())
+                            }
+                        }
+                        _ => Ok(String::new()),
+                    }
+                })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("imcodes_r4_la_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let plist_path = base.join("cc.imcodes.node.remote-desktop-agent.plist");
+        let bs_sock_path = base.join("remote-desktop-bootstrap.sock");
+        fs::write(&plist_path, "<plist/>").unwrap();
+        fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let is_loaded = Arc::new(AtomicBool::new(false));
+        let fail_load_once = Arc::new(AtomicBool::new(true));
+        let load_attempts = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let runner = MockLaunchctlRunner {
+            is_loaded: Arc::clone(&is_loaded),
+            fail_load_once,
+            load_attempts: Arc::clone(&load_attempts),
+            calls: Arc::clone(&calls),
+        };
+
+        // 1. First load failure MUST propagate error; bootstrap cleanup guard removes socket!
+        {
+            fs::write(&bs_sock_path, b"sock-placeholder").unwrap();
+            let _guard = BootstrapSocketCleanupGuard::new(bs_sock_path.clone());
+            let err = ensure_macos_global_launch_agent_loaded_with(&plist_path, false, &runner)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("macos_remote_desktop_launch_agent_load_failed:"));
+        }
+        assert!(
+            !bs_sock_path.exists(),
+            "bootstrap socket placeholder must be cleaned up on load error"
+        );
+        assert_eq!(load_attempts.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Retry even with plist_changed=false MUST check `print`, see !loaded, and retry `load`!
+        ensure_macos_global_launch_agent_loaded_with(&plist_path, false, &runner)
+            .await
+            .unwrap();
+        assert_eq!(load_attempts.load(AtomicOrdering::SeqCst), 2);
+        assert!(is_loaded.load(AtomicOrdering::SeqCst));
+
+        // 3. Subsequent LoginWindow attempt with plist_changed=false & loaded=true skips redundant reload
+        ensure_macos_global_launch_agent_loaded_with(&plist_path, false, &runner)
+            .await
+            .unwrap();
+        assert_eq!(load_attempts.load(AtomicOrdering::SeqCst), 2);
+
+        // 4. Transition LoginWindow -> Aqua (RootAquaUser) retires global plist, boots out gui/<uid>,
+        // unloads LoginWindow, and removes stale bootstrap socket.
+        fs::write(&bs_sock_path, b"sock-stale").unwrap();
+        calls.lock().unwrap().clear();
+        let retired = retire_macos_global_launch_agent_with(
+            &plist_path,
+            &bs_sock_path,
+            Some(501),
+            &runner,
+        )
+        .await
+        .unwrap();
+        assert!(retired);
+        assert!(!plist_path.exists());
+        assert!(!bs_sock_path.exists());
+        let recorded = calls.lock().unwrap().clone();
+        assert!(recorded.iter().any(|(p, a)| {
+            p == MACOS_LAUNCHCTL_PATH
+                && a == &["bootout", "gui/501/cc.imcodes.node.remote-desktop-agent"]
+        }));
+        assert!(recorded.iter().any(|(p, a)| {
+            p == MACOS_LAUNCHCTL_PATH
+                && a.len() == 4
+                && a[0] == "unload"
+                && a[1] == "-S"
+                && a[2] == "LoginWindow"
+        }));
+
+        // 5. Idempotent second retirement returns false cleanly when plist is already gone
+        assert!(!retire_macos_global_launch_agent_with(
+            &plist_path,
+            &bs_sock_path,
+            Some(501),
+            &runner,
+        )
+        .await
+        .unwrap());
 
         let _ = fs::remove_dir_all(&base);
     }
