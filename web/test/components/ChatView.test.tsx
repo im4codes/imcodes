@@ -2933,7 +2933,9 @@ describe('ChatView', () => {
     visualViewportMock.height = 620;
     emitVisualViewport('resize');
 
-    expect(scrollTopValue).toBe(1000);
+    await waitFor(() => {
+      expect(scrollTopValue).toBe(1000);
+    });
   });
 
   it('keeps the chat pinned to bottom when the mobile keyboard closes', async () => {
@@ -4765,5 +4767,80 @@ describe('ChatView', () => {
 
     expect(onAskAnswer).toHaveBeenCalledTimes(1);
     expect(onAskAnswer).toHaveBeenCalledWith('', '[Env] Staging', 'evt-cv-empty-1');
+  });
+
+  it('coalesces rapid visualViewport resize frames via requestAnimationFrame and skips synchronous focusin scrollHeight read when auto-following', async () => {
+    const events = [
+      { eventId: 'vv-1', type: 'user.message', ts: 1_700_000_050_000, payload: { text: 'first' } },
+      { eventId: 'vv-2', type: 'assistant.text', ts: 1_700_000_050_001, payload: { text: 'second' } },
+    ];
+    let scrollHeightReads = 0;
+    let scrollHeightValue = 900;
+    const { container } = render(
+      <ChatView
+        events={events as any}
+        loading={false}
+        sessionId="deck_vv_raf"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+    let scrollTopValue = 400;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value) => { scrollTopValue = value; },
+    });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 300 });
+    Object.defineProperty(scrollEl, 'scrollHeight', {
+      configurable: true,
+      get: () => {
+        scrollHeightReads += 1;
+        return scrollHeightValue;
+      },
+    });
+    await waitFor(() => expect(scrollTopValue).toBe(900));
+
+    // While auto-following bottom, focusin must not force a synchronous scrollHeight layout read.
+    const readsAtBottom = scrollHeightReads;
+    document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(scrollHeightReads).toBe(readsAtBottom);
+
+    // Switch out of auto-follow to test reader-anchor restore on coalesced visualViewport resize frames.
+    scrollTopValue = 200;
+    fireEvent.wheel(scrollEl, { deltaY: -20 });
+    scrollEl.dispatchEvent(new Event('scroll'));
+    const readsBeforeFocus = scrollHeightReads;
+
+    document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const readsAfterFocus = scrollHeightReads;
+    expect(readsAfterFocus).toBeGreaterThan(readsBeforeFocus);
+
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextId++;
+      rafQueue.push({ id, cb });
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    try {
+      visualViewportMock.height = 700;
+      emitVisualViewport('resize');
+      visualViewportMock.height = 560;
+      emitVisualViewport('resize');
+      visualViewportMock.height = 460;
+      emitVisualViewport('resize');
+
+      // Multiple visualViewport resize events schedule only one animation frame before measurement.
+      expect(rafQueue).toHaveLength(1);
+      expect(scrollHeightReads).toBe(readsAfterFocus);
+
+      rafQueue[0].cb(16);
+      expect(scrollHeightReads).toBe(readsAfterFocus + 1);
+      expect(scrollTopValue).toBe(200);
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
   });
 });

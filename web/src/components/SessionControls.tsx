@@ -6606,9 +6606,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
 
+  const mobileComposerStyleRef = useRef<{
+    root: HTMLDivElement;
+    innerWidth: number;
+    lineHeight: number;
+    verticalPadding: number;
+    multilineThreshold: number;
+  } | null>(null);
+  const mobileComposerMetricsSnapshotRef = useRef<{
+    root: HTMLDivElement;
+    text: string;
+    childCount: number;
+    trailingCount: number;
+    innerWidth: number;
+  } | null>(null);
+  const responsiveMetricsWidthRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 0,
+  );
+
   const syncMobileComposerMetrics = useCallback(() => {
     if (typeof window === 'undefined' || window.innerWidth > 640) {
-      setMobileComposerMultiline(false);
+      mobileComposerMetricsSnapshotRef.current = null;
+      setMobileComposerMultiline((prev) => (prev ? false : prev));
       return;
     }
     // Skip the reflow while an IME is composing: reading scrollHeight to flip the
@@ -6619,15 +6638,41 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (imeComposingRef.current || mobileComposerExpandedRef.current) return;
     const root = divRef.current;
     if (!root) return;
-    const computed = window.getComputedStyle(root);
-    const lineHeight = Number.parseFloat(computed.lineHeight || '') || 20;
-    const verticalPadding = (Number.parseFloat(computed.paddingTop || '') || 0)
-      + (Number.parseFloat(computed.paddingBottom || '') || 0);
+    const innerWidth = window.innerWidth;
+    const childCount = root.childNodes.length;
+    const cachedStyle = mobileComposerStyleRef.current;
+    let verticalPadding: number;
+    let multilineThreshold: number;
+    if (
+      cachedStyle
+      && cachedStyle.root === root
+      && cachedStyle.innerWidth === innerWidth
+      && cachedStyle.verticalPadding > 0
+    ) {
+      verticalPadding = cachedStyle.verticalPadding;
+      multilineThreshold = cachedStyle.multilineThreshold;
+    } else {
+      const computed = window.getComputedStyle(root);
+      const lineHeight = Number.parseFloat(computed.lineHeight || '') || 20;
+      verticalPadding = (Number.parseFloat(computed.paddingTop || '') || 0)
+        + (Number.parseFloat(computed.paddingBottom || '') || 0);
+      multilineThreshold = lineHeight + verticalPadding + Math.max(lineHeight * 0.65, 12);
+      if (verticalPadding > 0) {
+        mobileComposerStyleRef.current = {
+          root,
+          innerWidth,
+          lineHeight,
+          verticalPadding,
+          multilineThreshold,
+        };
+      }
+    }
     // When real styles are active (verticalPadding > 0) and the composer has no
     // child nodes at all, empty placeholder text must never trigger multiline.
     // (Keeps unstyled jsdom metric mocks where verticalPadding === 0 intact.)
-    if (verticalPadding > 0 && root.childNodes.length === 0) {
-      setMobileComposerMultiline(false);
+    if (verticalPadding > 0 && childCount === 0) {
+      mobileComposerMetricsSnapshotRef.current = null;
+      setMobileComposerMultiline((prev) => (prev ? false : prev));
       return;
     }
     const hasEmbeddedVoice = VoiceInput.isAvailable();
@@ -6636,11 +6681,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const singleLineTrailingCount = (serverId ? 1 : 0)
       + (hasEmbeddedVoice ? 1 : 0)
       + (compactInlineActive ? 1 : 0);
+    const text = root.textContent ?? '';
+    const prevSnapshot = mobileComposerMetricsSnapshotRef.current;
+    if (
+      verticalPadding > 0
+      && prevSnapshot
+      && prevSnapshot.root === root
+      && prevSnapshot.text === text
+      && prevSnapshot.childCount === childCount
+      && prevSnapshot.trailingCount === singleLineTrailingCount
+      && prevSnapshot.innerWidth === innerWidth
+    ) {
+      return;
+    }
     // Require real second-line clearance beyond single-line font/ascender/subpixel
     // variance (mobile 16px * 1.45 = 23.2px + 14px padding = 37.2px for 1 line vs
     // 60.4px for 2 lines; ~52.3px avoids both false positives and late flips).
-    const multilineThreshold = lineHeight + verticalPadding + Math.max(lineHeight * 0.65, 12);
-    let measuredScrollHeight = root.scrollHeight;
+    let measuredScrollHeight: number;
     if (singleLineTrailingCount > 0) {
       // Measure against the single-line trailing padding so removing the embedded
       // attachment button in multiline mode does not reclaim padding-right width
@@ -6660,9 +6717,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         } finally {
           root.className = prevClassName;
         }
+      } else {
+        measuredScrollHeight = root.scrollHeight;
       }
+    } else {
+      measuredScrollHeight = root.scrollHeight;
     }
-    setMobileComposerMultiline(measuredScrollHeight > multilineThreshold);
+    if (verticalPadding > 0) {
+      mobileComposerMetricsSnapshotRef.current = {
+        root,
+        text,
+        childCount,
+        trailingCount: singleLineTrailingCount,
+        innerWidth,
+      };
+    }
+    const nextMultiline = measuredScrollHeight > multilineThreshold;
+    setMobileComposerMultiline((prev) => (prev === nextMultiline ? prev : nextMultiline));
   }, [serverId]);
 
   const fillInput = useCallback((text: string, focus = true) => {
@@ -10685,7 +10756,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         && !imeComposingRef.current
         && (el.textContent?.length ?? 0) > 0
         && !(tapX === 0 && tapY === 0)
-        ? (resolveContentEditableCaretAtPoint(el, tapX, tapY) ?? tapState?.preFocusCaret ?? null)
+        ? (tapState?.preFocusCaret ?? resolveContentEditableCaretAtPoint(el, tapX, tapY) ?? null)
         : null;
       const tapCoords = !cancelled
         ? { x: tapX, y: tapY, preFocusCaret }
@@ -12106,14 +12177,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const syncResponsiveLayout = () => {
-      const nextCompact = window.innerWidth <= 640;
+      const currentWidth = window.innerWidth;
+      const nextCompact = currentWidth <= 640;
       const nextTouchMobile = isMobileDevice();
+      const widthChanged = currentWidth !== responsiveMetricsWidthRef.current;
+      responsiveMetricsWidthRef.current = currentWidth;
       if (nextCompact !== mobileLayoutRef.current || nextTouchMobile !== touchMobileDeviceRef.current) {
         mobileLayoutRef.current = nextCompact;
         touchMobileDeviceRef.current = nextTouchMobile;
         setResponsiveLayoutTick((tick) => tick + 1);
       }
-      if (nextCompact) syncMobileComposerMetrics();
+      if (nextCompact && widthChanged) syncMobileComposerMetrics();
     };
     return subscribeDeviceLayoutChange(syncResponsiveLayout, { includeResize: true });
   }, [syncMobileComposerMetrics]);

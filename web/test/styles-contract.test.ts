@@ -1768,7 +1768,7 @@ describe('styles.css regression contracts', () => {
     expect(bubbleTimeRule).toMatch(/font-size:\s*10px/);
   });
 
-  it('disables compositor backdrop-filter blur under Mac iOS-on-Mac / desktop classes across all blurred selectors without affecting normal browsers or mobile', () => {
+  it('disables compositor backdrop-filter blur under Mac iOS-on-Mac / desktop classes and mobile Capacitor iOS across all blurred selectors without affecting normal browsers or Android', () => {
     const blurRuleRe = /([^{}]+)\{([^{}]*backdrop-filter:\s*blur\([^{}]*)\}/g;
     const blurredSelectors: string[] = [];
     for (const match of cssWithoutComments.matchAll(blurRuleRe)) {
@@ -1782,33 +1782,53 @@ describe('styles.css regression contracts', () => {
     const disableBlockMatch = cssWithoutComments.match(
       /(:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)[^\{]+)\{([^}]*backdrop-filter:\s*none[^}]*)\}/,
     );
-    expect(disableBlockMatch, 'native-ios-mac / native-mac-desktop backdrop-filter: none block missing').toBeTruthy();
+    expect(disableBlockMatch, 'native-ios-mac / native-mac-desktop / ios backdrop-filter: none block missing').toBeTruthy();
     expect(disableBlockMatch![2]).toMatch(/-webkit-backdrop-filter:\s*none/);
     expect(disableBlockMatch![2]).toMatch(/backdrop-filter:\s*none/);
 
-    const overriddenSelectors = new Set(
+    const macOverriddenSelectors = new Set(
       disableBlockMatch![1]
         .split(/,(?![^()]*\))/)
         .map((s) => s.trim().replace(/^:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+/, '').replace(/\s+/g, ' ')),
     );
+    const iosOverriddenSelectors = new Set(
+      disableBlockMatch![1]
+        .split(/,(?![^()]*\))/)
+        .map((s) => s.trim().replace(/^html\[data-native-platform="ios"\]\s+/, '').replace(/\s+/g, ' ')),
+    );
     for (const selector of blurredSelectors) {
-      expect(overriddenSelectors.has(selector), `Missing backdrop-filter: none override for ${selector}`).toBe(true);
+      expect(macOverriddenSelectors.has(selector), `Missing Mac backdrop-filter: none override for ${selector}`).toBe(true);
+      expect(iosOverriddenSelectors.has(selector), `Missing mobile iOS backdrop-filter: none override for ${selector}`).toBe(true);
     }
 
     // SharedContextManagementPanel uses inline backdropFilter styles inside .shared-context-shell-tech.
     expect(cssWithoutComments).toMatch(
-      /:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.shared-context-shell-tech\s+\*\s*\{[^}]*backdrop-filter:\s*none\s*!important/,
+      /html\[data-native-platform="ios"\]\s+\.shared-context-shell-tech\s+\*,\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.shared-context-shell-tech\s+\*\s*\{[^}]*backdrop-filter:\s*none\s*!important/,
     );
 
-    // remote-desktop-workspace.css context menu must also disable backdrop-filter under Mac host classes.
+    // remote-desktop-workspace.css context menu must also disable backdrop-filter under Mac & mobile iOS host selectors.
     const rdCss = readFileSync(resolve(__dirname, '../src/components/remote-desktop-workspace.css'), 'utf8');
     expect(rdCss).toMatch(
-      /:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.remote-desktop-wall-context-menu\s*\{[^}]*backdrop-filter:\s*none/,
+      /html\[data-native-platform="ios"\]\s+\.remote-desktop-wall-context-menu,\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.remote-desktop-wall-context-menu\s*\{[^}]*backdrop-filter:\s*none/,
+    );
+
+    // global-task-mode-brief.css modal backdrop must also disable backdrop-filter under Mac & mobile iOS host selectors.
+    const gtCss = readFileSync(resolve(__dirname, '../src/components/global-task-mode-brief.css'), 'utf8');
+    expect(gtCss).toMatch(
+      /html\[data-native-platform="ios"\]\s+\.global-task-brief-hud-backdrop,\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.global-task-brief-hud-backdrop\s*\{[^}]*backdrop-filter:\s*none/,
     );
 
     // Root background aligns with #080d16 under native-ios-mac / native-mac-desktop only.
     expect(cssWithoutComments).toMatch(
       /:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\),\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+body,\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+#app\s*\{[^}]*background-color:\s*var\(--chrome-bg\)/,
+    );
+
+    // Mobile Capacitor iOS disables continuous idle conic-gradient orbit animation and heavy multi-layer box-shadows on the composer.
+    expect(cssWithoutComments).toMatch(
+      /html\[data-native-platform="ios"\]\s+\.controls-composer-voice-ready:not\(\.controls-composer-voice-holding\)::after\s*\{[^}]*animation:\s*none/,
+    );
+    expect(cssWithoutComments).toMatch(
+      /html\[data-native-platform="ios"\]\s+\.controls-composer-voice-pending\s+\.controls-input\s*\{[^}]*box-shadow:/,
     );
   });
 

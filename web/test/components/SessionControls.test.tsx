@@ -14283,4 +14283,58 @@ afterEach(() => {
       }
     });
   });
+
+  it('caches mobile composer computed styles and avoids redundant scrollHeight reflows on vertical-only viewport resize', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    const origGetComputedStyle = window.getComputedStyle;
+    let scrollHeightReads = 0;
+    let getComputedStyleReads = 0;
+    const { container } = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-mobile-reflow-cache"
+        activeSession={makeTransportSession({ name: 'transport-mobile-reflow-cache' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.style.lineHeight = '23.2px';
+    input.style.paddingTop = '7px';
+    input.style.paddingBottom = '7px';
+    Object.defineProperty(input, 'scrollHeight', {
+      configurable: true,
+      get: () => {
+        scrollHeightReads += 1;
+        return 37;
+      },
+    });
+    const styleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((elt, pseudo) => {
+      if (elt === input) getComputedStyleReads += 1;
+      return origGetComputedStyle.call(window, elt, pseudo);
+    });
+
+    try {
+      // First styled input caches computed lineHeight/padding and measures scrollHeight at most once.
+      input.textContent = 'hello';
+      fireEvent.input(input);
+      expect(getComputedStyleReads).toBe(1);
+      expect(scrollHeightReads).toBe(1);
+      expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
+
+      // Vertical-only resize (soft keyboard animation) must not trigger composer reflows.
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 520 });
+      fireEvent(window, new Event('resize'));
+      expect(getComputedStyleReads).toBe(1);
+      expect(scrollHeightReads).toBe(1);
+
+      // Clearing styled input (childNodes === 0) exits cleanly without extra getComputedStyle/scrollHeight reads.
+      input.textContent = '';
+      fireEvent.input(input);
+      expect(getComputedStyleReads).toBe(1);
+      expect(scrollHeightReads).toBe(1);
+    } finally {
+      styleSpy.mockRestore();
+    }
+  });
 });

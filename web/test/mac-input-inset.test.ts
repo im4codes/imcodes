@@ -193,6 +193,10 @@ describe('mac-input-inset unit & boundary behavior', () => {
     expect(source).toContain('assistant.trailingBarButtonGroups = []');
     expect(source).toContain('assistant.allowsHidingShortcuts = true');
     expect(source).toContain('stack.append(contentsOf: current.subviews)');
+    expect(source).toContain('suppressedInputChromeWebViewAssocKey');
+    expect(source).toContain('static func ensureInputChromeSuppressedIfNeeded(for webView: WKWebView?)');
+    expect(source).toContain('if let webView, !Self.isInputChromeSuppressed(for: webView)');
+    expect(source).toContain('if !assistant.leadingBarButtonGroups.isEmpty');
     expect(source).toContain('UIResponder.keyboardWillShowNotification');
     expect(source).toContain('UIResponder.keyboardWillChangeFrameNotification');
     expect(source).toContain('UIResponder.keyboardWillHideNotification');

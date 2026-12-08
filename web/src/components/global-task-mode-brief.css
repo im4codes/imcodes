@@ -162,6 +162,7 @@
   animation: gtHudFadeIn 150ms ease-out;
 }
 
+html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 :is(html.native-ios-mac, html.native-mac-desktop) .global-task-brief-hud-backdrop {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;

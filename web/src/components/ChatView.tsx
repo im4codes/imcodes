@@ -5237,33 +5237,51 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     let savedBottomOffset = 0;
     let savedWasNearBottom = true;
     let prevHeight = vv.height;
+    let resizeRafId: number | null = null;
     const onFocusIn = () => {
+      suppressLoadOlder();
+      if (autoScrollRef.current) {
+        savedBottomOffset = 0;
+        savedWasNearBottom = true;
+        return;
+      }
       const el = scrollRef.current;
       if (!el) return;
       savedBottomOffset = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
       savedWasNearBottom = savedBottomOffset < 150;
-      suppressLoadOlder();
     };
     const onResize = () => {
-      const el = scrollRef.current;
-      if (!el) return;
-      if (vv.height !== prevHeight) {
-        suppressLoadOlder();
+      if (vv.height === prevHeight) return;
+      suppressLoadOlder();
+      if (resizeRafId !== null) return;
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        const latestHeight = vv.height;
+        if (latestHeight === prevHeight) return;
+        const shrinking = latestHeight < prevHeight;
+        prevHeight = latestHeight;
+        const el = scrollRef.current;
+        if (!el) return;
         if (savedWasNearBottom || autoScrollRef.current) {
-          scheduleFollowFrame(() => scrollToBottom(false));
-        } else if (vv.height < prevHeight) {
-          const targetTop = Math.max(0, el.scrollHeight - el.clientHeight - savedBottomOffset);
+          scrollToBottom(false);
+        } else if (shrinking) {
+          const scrollHeight = el.scrollHeight;
+          const clientHeight = el.clientHeight;
+          const targetTop = Math.max(0, scrollHeight - clientHeight - savedBottomOffset);
           el.scrollTop = targetTop;
-          lastScrollTopRef.current = el.scrollTop;
-          lastScrollHeightRef.current = el.scrollHeight;
-          lastClientHeightRef.current = el.clientHeight;
+          lastScrollTopRef.current = targetTop;
+          lastScrollHeightRef.current = scrollHeight;
+          lastClientHeightRef.current = clientHeight;
         }
-      }
-      prevHeight = vv.height;
+      });
     };
     vv.addEventListener('resize', onResize);
     document.addEventListener('focusin', onFocusIn);
     return () => {
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+        resizeRafId = null;
+      }
       vv.removeEventListener('resize', onResize);
       document.removeEventListener('focusin', onFocusIn);
     };

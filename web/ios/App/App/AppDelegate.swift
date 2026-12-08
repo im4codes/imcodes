@@ -554,8 +554,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private func refreshMacHostSignal(_ webView: WKWebView) {
         self.configureMacHostAppearance(webView: webView)
         self.observeMacWindowBoundsIfNeeded()
-        Self.clearInputAssistantItems(for: webView)
-        Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+        Self.ensureInputChromeSuppressedIfNeeded(for: webView)
         let signalScript = buildNativeHostSignalScript()
         if !signalScript.isEmpty {
             webView.evaluateJavaScript(signalScript, completionHandler: nil)
@@ -573,8 +572,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             webView?.evaluateJavaScript(signalScript, completionHandler: nil)
         }
         guard #available(iOS 14.0, *) else { return }
-        Self.clearInputAssistantItems(for: webView)
-        Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+        Self.ensureInputChromeSuppressedIfNeeded(for: webView)
         webView?.scrollView.keyboardDismissMode = .interactive
     }
 
@@ -586,6 +584,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     private static var macSuppressedInputClassIds = Set<ObjectIdentifier>()
     private static var macInputAccessoryAssocKey: UInt8 = 0
+    private static var suppressedInputChromeWebViewAssocKey: UInt8 = 0
+
+    private static func isInputChromeSuppressed(for webView: WKWebView) -> Bool {
+        objc_getAssociatedObject(webView, &suppressedInputChromeWebViewAssocKey) != nil
+    }
+
+    /// Runs the one-time `WKWebView` input-chrome suppression sweep and marks `webView` so
+    /// subsequent keyboard frame/show/textDidBeginEditing notifications return in O(1) without
+    /// traversing hundreds of `WKCompositingView` subviews.
+    private static func ensureInputChromeSuppressedIfNeeded(for webView: WKWebView?) {
+        guard #available(iOS 14.0, *), let webView else { return }
+        if isInputChromeSuppressed(for: webView) {
+            return
+        }
+        clearInputAssistantItems(for: webView)
+        installMacEmptyInputAccessoryIfNeeded(for: webView)
+    }
 
     /// Suppresses WebKit's `WKContentView.inputAccessoryView` and `UITextInputAssistantItem`
     /// groups across all iOS/iPadOS/Mac-Designed-for-iPad targets using strictly public UIKit APIs.
@@ -602,6 +617,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         var firstResponderSubview: UIView?
         var didPatchAnyClass = false
+        var foundInputAccessoryClass = false
         var visited = Set<ObjectIdentifier>()
         var stack: [UIView] = webView.scrollView.subviews
         while let current = stack.popLast() {
@@ -611,12 +627,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             }
             let cls: AnyClass = type(of: current)
             let clsId = ObjectIdentifier(cls)
-            if cls !== UIView.self,
-               !macSuppressedInputClassIds.contains(clsId),
-               let accMethod = class_getInstanceMethod(cls, accSel),
-               method_getImplementation(accMethod) != baseAccImp {
+            if cls !== UIView.self && macSuppressedInputClassIds.contains(clsId) {
+                foundInputAccessoryClass = true
+            } else if cls !== UIView.self,
+                      let accMethod = class_getInstanceMethod(cls, accSel),
+                      method_getImplementation(accMethod) != baseAccImp {
                 macSuppressedInputClassIds.insert(clsId)
                 didPatchAnyClass = true
+                foundInputAccessoryClass = true
 
                 let accBlock: @convention(block) (AnyObject) -> UIView? = { responder in
                     guard ProcessInfo.processInfo.isiOSAppOnMac else {
@@ -667,6 +685,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             stack.append(contentsOf: current.subviews)
         }
 
+        if foundInputAccessoryClass {
+            objc_setAssociatedObject(
+                webView,
+                &suppressedInputChromeWebViewAssocKey,
+                NSNumber(value: true),
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+
         if didPatchAnyClass {
             clearInputAssistantItems(for: webView)
             firstResponderSubview?.reloadInputViews()
@@ -684,9 +711,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             let viewId = ObjectIdentifier(current)
             guard visited.insert(viewId).inserted else { continue }
             let assistant = current.inputAssistantItem
-            assistant.leadingBarButtonGroups = []
-            assistant.trailingBarButtonGroups = []
-            assistant.allowsHidingShortcuts = true
+            if !assistant.leadingBarButtonGroups.isEmpty {
+                assistant.leadingBarButtonGroups = []
+            }
+            if !assistant.trailingBarButtonGroups.isEmpty {
+                assistant.trailingBarButtonGroups = []
+            }
+            if !assistant.allowsHidingShortcuts {
+                assistant.allowsHidingShortcuts = true
+            }
             stack.append(contentsOf: current.subviews)
         }
     }
@@ -812,12 +845,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         ) { [weak self] notification in
             guard let self else { return }
             let webView = self.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
-            DispatchQueue.main.async { [weak self] in
-                let wv = self?.currentBridgeWebView()
-                Self.clearInputAssistantItems(for: wv)
-                Self.installMacEmptyInputAccessoryIfNeeded(for: wv)
+            Self.ensureInputChromeSuppressedIfNeeded(for: webView)
+            if let webView, !Self.isInputChromeSuppressed(for: webView) {
+                DispatchQueue.main.async { [weak self] in
+                    Self.ensureInputChromeSuppressedIfNeeded(for: self?.currentBridgeWebView())
+                }
             }
             self.handleMacKeyboardFrameNotification(notification)
         }
@@ -828,9 +860,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
-            let webView = self.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self.currentBridgeWebView())
             self.handleMacKeyboardFrameNotification(notification)
         }
 
@@ -840,9 +870,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
-            let webView = self.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self.currentBridgeWebView())
             self.handleMacKeyboardFrameNotification(notification)
         }
 
@@ -871,9 +899,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            let webView = self?.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self?.currentBridgeWebView())
         }
 
         let textViewBegin = center.addObserver(
@@ -881,9 +907,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            let webView = self?.currentBridgeWebView()
-            Self.clearInputAssistantItems(for: webView)
-            Self.installMacEmptyInputAccessoryIfNeeded(for: webView)
+            Self.ensureInputChromeSuppressedIfNeeded(for: self?.currentBridgeWebView())
         }
 
         keyboardObserverTokens = [

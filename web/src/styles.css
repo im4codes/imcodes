@@ -28801,11 +28801,55 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint,
 :is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-indicator,
 :is(html.native-ios-mac, html.native-mac-desktop) .task-mode-swipe-scrim,
-:is(html.native-ios-mac, html.native-mac-desktop) .task-mode-swipe-scrim.is-exit {
+:is(html.native-ios-mac, html.native-mac-desktop) .task-mode-swipe-scrim.is-exit,
+html[data-native-platform="ios"] .queue-append-success-toast,
+html[data-native-platform="ios"] .session-file-drop-overlay,
+html[data-native-platform="ios"] .agent-todos,
+html[data-native-platform="ios"] .openspec-auto-details-backdrop,
+html[data-native-platform="ios"] .voice-overlay-backdrop,
+html[data-native-platform="ios"] .voice-overlay-text,
+html[data-native-platform="ios"] .voice-hold-hud-atmosphere,
+html[data-native-platform="ios"] .voice-hold-hud-transcript,
+html[data-native-platform="ios"] .chat-tool-peek,
+html[data-native-platform="ios"] .chat-history-overlay,
+html[data-native-platform="ios"] .daemon-details-backdrop,
+html[data-native-platform="ios"] .session-settings-overlay,
+html[data-native-platform="ios"] .session-settings-footer,
+html[data-native-platform="ios"] .controlled-node-quick-menu,
+html[data-native-platform="ios"] .fb-lightbox-nav,
+html[data-native-platform="ios"] .fb-lightbox-actions,
+html[data-native-platform="ios"] .html-fullscreen-preview-close,
+html[data-native-platform="ios"] .html-fullscreen-preview-open-window,
+html[data-native-platform="ios"] .external-link-overlay,
+html[data-native-platform="ios"] .zoom-text-overlay,
+html[data-native-platform="ios"] .peer-audit-overlay,
+html[data-native-platform="ios"] .cron-manager--history .cron-manager-toolbar,
+html[data-native-platform="ios"] .remote-desktop-media-recovery,
+html[data-native-platform="ios"] .remote-desktop-touch-hint,
+html[data-native-platform="ios"] .download-transfer-center,
+html[data-native-platform="ios"] .capability-global-operation .capability-operation-card,
+html[data-native-platform="ios"] .task-pair-card-hover-preview,
+html[data-native-platform="ios"] .cloud-docs-modal-backdrop,
+html[data-native-platform="ios"] .server-switch-watermark-card,
+html[data-native-platform="ios"] .mobile-swipe-hud-card,
+html[data-native-platform="ios"] .mobile-swipe-edge-indicator,
+html[data-native-platform="ios"] .chat-tts-settings-popover,
+html[data-native-platform="ios"] .chat-sel-menu,
+html[data-native-platform="ios"] .menu-dropdown-models:has(.quick-sdk-model-split),
+html[data-native-platform="ios"] .client-downloads-overlay,
+html[data-native-platform="ios"] .pc-app-update-banner,
+html[data-native-platform="ios"] .qp::before,
+html[data-native-platform="ios"] .cc-preset-manager-overlay,
+html[data-native-platform="ios"] .controlled-nodes-mobile-menu-panel.is-desktop,
+html[data-native-platform="ios"] .pinch-task-mode-hint,
+html[data-native-platform="ios"] .pinch-task-mode-indicator,
+html[data-native-platform="ios"] .task-mode-swipe-scrim,
+html[data-native-platform="ios"] .task-mode-swipe-scrim.is-exit {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
 
+html[data-native-platform="ios"] .shared-context-shell-tech *,
 :is(html.native-ios-mac, html.native-mac-desktop) .shared-context-shell-tech * {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
@@ -28813,27 +28857,35 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 
 /* Preserve contrast and readability for translucent modals, floating controls, and tooltops
    when compositor blur is disabled. */
+html[data-native-platform="ios"] .openspec-auto-details-backdrop,
+html[data-native-platform="ios"] .peer-audit-overlay,
+html[data-native-platform="ios"] .cloud-docs-modal-backdrop,
 :is(html.native-ios-mac, html.native-mac-desktop) .openspec-auto-details-backdrop,
 :is(html.native-ios-mac, html.native-mac-desktop) .peer-audit-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-modal-backdrop {
   background: rgba(2, 6, 23, 0.88);
 }
 
+html[data-native-platform="ios"] .chat-sel-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .chat-sel-menu {
   background: rgba(15, 23, 42, 0.96);
 }
 
+html[data-native-platform="ios"] .voice-overlay-backdrop,
+html[data-native-platform="ios"] .zoom-text-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .voice-overlay-backdrop,
 :is(html.native-ios-mac, html.native-mac-desktop) .zoom-text-overlay {
   background: rgba(2, 6, 23, 0.90);
 }
 
+html[data-native-platform="ios"] .daemon-details-backdrop,
 :is(html.native-ios-mac, html.native-mac-desktop) .daemon-details-backdrop {
   background:
     radial-gradient(circle at 50% 76%, rgba(8, 145, 178, 0.16), transparent 44%),
     rgba(2, 6, 23, 0.88);
 }
 
+html[data-native-platform="ios"] .session-settings-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .session-settings-overlay {
   background:
     radial-gradient(circle at 14% 8%, rgba(34, 211, 238, 0.14), transparent 34%),
@@ -28841,6 +28893,7 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
     rgba(2, 6, 23, 0.92);
 }
 
+html[data-native-platform="ios"] .client-downloads-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .client-downloads-overlay {
   background:
     radial-gradient(circle at 16% 10%, rgba(34, 211, 238, 0.14), transparent 36%),
@@ -28848,6 +28901,7 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
     rgba(2, 6, 23, 0.92);
 }
 
+html[data-native-platform="ios"] .cc-preset-manager-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay {
   background:
     radial-gradient(circle at 14% 10%, rgba(34, 211, 238, 0.14), transparent 36%),
@@ -28855,49 +28909,64 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
     rgba(2, 6, 23, 0.92);
 }
 
+html[data-native-platform="ios"] .session-settings-footer,
 :is(html.native-ios-mac, html.native-mac-desktop) .session-settings-footer {
   background: linear-gradient(180deg, rgba(7, 16, 29, 0.95), rgba(6, 13, 25, 0.99));
 }
 
+html[data-native-platform="ios"] .external-link-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .external-link-overlay {
   background:
     radial-gradient(circle at 50% 0%, rgba(59, 130, 246, 0.18), transparent 34%),
     rgba(2, 6, 23, 0.88);
 }
 
+html[data-native-platform="ios"] .chat-tool-peek,
 :is(html.native-ios-mac, html.native-mac-desktop) .chat-tool-peek {
   background:
     linear-gradient(180deg, rgba(8, 47, 73, 0.96), rgba(2, 6, 23, 0.98)),
     repeating-linear-gradient(0deg, rgba(103, 232, 249, 0.05) 0 1px, transparent 1px 3px);
 }
 
+html[data-native-platform="ios"] .chat-history-overlay,
+html[data-native-platform="ios"] .fb-lightbox-actions,
 :is(html.native-ios-mac, html.native-mac-desktop) .chat-history-overlay,
 :is(html.native-ios-mac, html.native-mac-desktop) .fb-lightbox-actions {
   background: rgba(15, 23, 42, 0.92);
 }
 
+html[data-native-platform="ios"] .fb-lightbox-nav,
+html[data-native-platform="ios"] .html-fullscreen-preview-close,
+html[data-native-platform="ios"] .html-fullscreen-preview-open-window,
 :is(html.native-ios-mac, html.native-mac-desktop) .fb-lightbox-nav,
 :is(html.native-ios-mac, html.native-mac-desktop) .html-fullscreen-preview-close,
 :is(html.native-ios-mac, html.native-mac-desktop) .html-fullscreen-preview-open-window {
   background: rgba(15, 23, 42, 0.82);
 }
 
+html[data-native-platform="ios"] .cron-manager--history .cron-manager-toolbar,
 :is(html.native-ios-mac, html.native-mac-desktop) .cron-manager--history .cron-manager-toolbar {
   background: linear-gradient(180deg, rgba(2, 6, 23, 0.99) 72%, rgba(2, 6, 23, 0.94));
 }
 
+html[data-native-platform="ios"] .remote-desktop-media-recovery,
 :is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-media-recovery {
   background: rgb(4 19 30 / 92%);
 }
 
+html[data-native-platform="ios"] .remote-desktop-touch-hint,
 :is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-touch-hint {
   background: rgb(5 20 34 / 86%);
 }
 
+html[data-native-platform="ios"] .server-switch-watermark-card,
 :is(html.native-ios-mac, html.native-mac-desktop) .server-switch-watermark-card {
   background: rgba(13, 20, 34, 0.94);
 }
 
+html[data-native-platform="ios"] .mobile-swipe-hud-card,
+html[data-native-platform="ios"] .mobile-swipe-hud-card.is-server,
+html[data-native-platform="ios"] .mobile-swipe-hud-card.is-session,
 :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card,
 :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-server,
 :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-session {
@@ -28909,16 +28978,35 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
   background-size: 100% 100%, 18px 18px, 18px 18px, 100% 100%;
 }
 
+html[data-native-platform="ios"] .voice-hold-hud-transcript,
 :is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-transcript {
   background: linear-gradient(180deg, rgba(12, 24, 48, 0.94) 0%, rgba(8, 17, 36, 0.97) 100%);
 }
 
+html[data-native-platform="ios"] .voice-hold-hud-zone-cancel .voice-hold-hud-transcript,
 :is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-zone-cancel .voice-hold-hud-transcript {
   background: linear-gradient(180deg, rgba(44, 12, 22, 0.95) 0%, rgba(28, 8, 16, 0.98) 100%);
 }
 
+html[data-native-platform="ios"] .voice-hold-hud-zone-edit .voice-hold-hud-transcript,
 :is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-zone-edit .voice-hold-hud-transcript {
   background: linear-gradient(180deg, rgba(8, 38, 28, 0.95) 0%, rgba(6, 26, 20, 0.98) 100%);
+}
+
+/* Mobile Capacitor iOS: stop continuous idle conic-gradient mask animation and multi-layer
+   blur shadows on the composer when not actively holding for voice capture. */
+html[data-native-platform="ios"] .controls-composer-voice-ready:not(.controls-composer-voice-holding)::after {
+  animation: none;
+}
+
+html[data-native-platform="ios"] .controls-composer-voice-ready:not(.controls-composer-voice-holding) .controls-input {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+html[data-native-platform="ios"] .controls-composer-voice-pending .controls-input {
+  box-shadow:
+    0 0 0 1px rgba(56, 189, 248, 0.42),
+    0 0 12px rgba(34, 211, 238, 0.24);
 }
 
 @media (prefers-color-scheme: light) {
@@ -28952,10 +29040,14 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
     background: rgba(14, 165, 233, 0.12);
   }
 
+  html[data-native-platform="ios"] .server-switch-watermark-card,
   :is(html.native-ios-mac, html.native-mac-desktop) .server-switch-watermark-card {
     background: rgba(255, 255, 255, 0.94);
   }
 
+  html[data-native-platform="ios"] .mobile-swipe-hud-card,
+  html[data-native-platform="ios"] .mobile-swipe-hud-card.is-server,
+  html[data-native-platform="ios"] .mobile-swipe-hud-card.is-session,
   :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card,
   :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-server,
   :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-session {
