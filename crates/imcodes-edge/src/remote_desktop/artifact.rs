@@ -930,7 +930,7 @@ fn verify_windows_authenticode_with_program(
     if cancel.is_cancelled() {
         return Err("authenticode_cancelled_or_timed_out".to_string());
     }
-    let ps_cmd = crate::upgrade::windows_authenticode_trust_ps_script(path);
+    let ps_cmd = crate::upgrade::windows_authenticode_trust_ps_script(path, expected_signer_sha256);
     let out = run_bounded_command_with_timeout_cancellable(
         program,
         &[
@@ -5395,6 +5395,19 @@ mod tests {
         pe[0x180 + 6..0x180 + 8].copy_from_slice(&0x0002u16.to_le_bytes());
         let fake_exe = dir.join("imcodes-remote-desktop.exe");
         fs::write(&fake_exe, &pe).unwrap();
+
+        // Also verify artifact.rs shares the upgrade.rs pin-gated Authenticode script helper.
+        let pin = "5aedf20057238b95a27f714a1c8d7b038f42a0233189625d2f2c1fa251870b9a";
+        let ps_unpinned = crate::upgrade::windows_authenticode_trust_ps_script_with_pin(
+            &fake_exe,
+            &"a".repeat(64),
+            Some(pin),
+        );
+        assert!(!ps_unpinned.contains("TrustedPeople"));
+        let ps_pinned =
+            crate::upgrade::windows_authenticode_trust_ps_script_with_pin(&fake_exe, pin, Some(pin));
+        assert!(ps_pinned.contains("TrustedPeople"));
+        assert!(ps_pinned.contains("TrustedPublisher"));
 
         let fake_ps = dir.join("fake-powershell.sh");
         let pid_file = dir.join("ps.pid");

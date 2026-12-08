@@ -294,14 +294,102 @@ pub fn verify_windows_pe_has_pkcs_signature(pe_bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn windows_authenticode_trust_ps_script(exe_path: &Path) -> String {
+pub(crate) fn windows_authenticode_anchor_pin(
+    expected_signer_sha256: &str,
+    compiled_pin: Option<&str>,
+) -> Option<String> {
+    let expected = expected_signer_sha256.trim();
+    if !is_valid_sha256_hex(expected) {
+        return None;
+    }
+    let pin = compiled_pin?.trim();
+    if is_valid_sha256_hex(pin) && pin.eq_ignore_ascii_case(expected) {
+        Some(pin.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_authenticode_trust_ps_script(exe_path: &Path, anchor_pin: Option<&str>) -> String {
     let escaped = exe_path.to_string_lossy().replace('\'', "''");
-    format!(
-        "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
-         if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }}; \
-         $sha = [System.Security.Cryptography.SHA256]::Create(); \
-         try {{ $h = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }}; \
-         Write-Output $h"
+    match anchor_pin {
+        Some(pin_lower) => format!(
+            "$ErrorActionPreference = 'Stop'; \
+             function Get-CertSha($cert) {{ \
+               $sha = [System.Security.Cryptography.SHA256]::Create(); \
+               try {{ return [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }} \
+             }}; \
+             $pin = '{pin_lower}'; \
+             $sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+             if (-not $sig.SignerCertificate) {{ exit 11 }}; \
+             if ($sig.Status -ne 'Valid') {{ \
+               if ($sig.Status -ne 'UnknownError') {{ exit 11 }}; \
+               $signer = $sig.SignerCertificate; \
+               if ((Get-CertSha $signer) -cne $pin) {{ exit 11 }}; \
+               $nowUtc = [DateTime]::UtcNow; \
+               if ($nowUtc -lt $signer.NotBefore.ToUniversalTime() -or $nowUtc -gt $signer.NotAfter.ToUniversalTime()) {{ exit 11 }}; \
+               $hasEku = $false; \
+               foreach ($ext in $signer.Extensions) {{ \
+                 if ($ext.Oid.Value -eq '2.5.29.37') {{ \
+                   $eku = New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($ext, $ext.Critical); \
+                   foreach ($oid in $eku.EnhancedKeyUsages) {{ if ($oid.Value -eq '1.3.6.1.5.5.7.3.3') {{ $hasEku = $true }} }} \
+                 }} \
+               }}; \
+               if (-not $hasEku) {{ exit 11 }}; \
+               $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,[byte[]]$signer.RawData); \
+               try {{ \
+                 function Add-Pin([System.Security.Cryptography.X509Certificates.StoreLocation]$loc) {{ \
+                   foreach ($sn in @('TrustedPeople','TrustedPublisher')) {{ \
+                     $st = New-Object System.Security.Cryptography.X509Certificates.X509Store($sn, $loc); \
+                     try {{ \
+                       $st.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite); \
+                       $has = $false; \
+                       foreach ($c in $st.Certificates) {{ if ((Get-CertSha $c) -ceq $pin) {{ $has = $true; break }} }}; \
+                       if (-not $has) {{ $st.Add($leaf) }} \
+                     }} finally {{ $st.Close() }} \
+                   }} \
+                 }}; \
+                 try {{ Add-Pin ([System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine) }} \
+                 catch {{ Add-Pin ([System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser) }} \
+               }} finally {{ $leaf.Dispose() }}; \
+               $sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+               if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }} \
+             }}; \
+             $h = Get-CertSha $sig.SignerCertificate; \
+             if ($h -cne $pin) {{ exit 11 }}; \
+             Write-Output $h"
+        ),
+        None => format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+             if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }}; \
+             $sha = [System.Security.Cryptography.SHA256]::Create(); \
+             try {{ $h = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }}; \
+             Write-Output $h"
+        ),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_authenticode_trust_ps_script_with_pin(
+    exe_path: &Path,
+    expected_signer_sha256: &str,
+    compiled_pin: Option<&str>,
+) -> String {
+    let anchor_pin = windows_authenticode_anchor_pin(expected_signer_sha256, compiled_pin);
+    build_windows_authenticode_trust_ps_script(exe_path, anchor_pin.as_deref())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_authenticode_trust_ps_script(
+    exe_path: &Path,
+    expected_signer_sha256: &str,
+) -> String {
+    windows_authenticode_trust_ps_script_with_pin(
+        exe_path,
+        expected_signer_sha256,
+        crate::remote_desktop::artifact::compiled_windows_signer_pin(),
     )
 }
 
@@ -326,7 +414,7 @@ pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256
     }
     #[cfg(target_os = "windows")]
     {
-        let ps_cmd = windows_authenticode_trust_ps_script(exe_path);
+        let ps_cmd = windows_authenticode_trust_ps_script(exe_path, expected_signer_sha256);
         let out = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
             .stdout(Stdio::piped())
@@ -3502,6 +3590,69 @@ mod tests {
             verify_windows_pe_has_pkcs_signature(&pe).unwrap_err(),
             "missing_authenticode_signature"
         );
+    }
+
+    #[test]
+    fn windows_authenticode_trust_ps_script_gates_pin_anchoring_and_enforces_safety_checks() {
+        let pin = "5aedf20057238b95a27f714a1c8d7b038f42a0233189625d2f2c1fa251870b9a";
+        let upper_pin = pin.to_ascii_uppercase();
+        let other_pin = "b".repeat(64);
+        let exe = Path::new("C:\\Program Files\\IM.codes\\O'Connor\\aidesk-local-ui.exe");
+
+        // 1. Anchor pin gating: matches case-insensitively when valid 64-hex pin matches compiled pin;
+        // fails closed on None, empty/malformed, or mismatched pin.
+        assert_eq!(
+            windows_authenticode_anchor_pin(&upper_pin, Some(pin)).as_deref(),
+            Some(pin)
+        );
+        assert_eq!(windows_authenticode_anchor_pin(pin, None), None);
+        assert_eq!(windows_authenticode_anchor_pin(pin, Some(&other_pin)), None);
+        assert_eq!(windows_authenticode_anchor_pin("not-hex", Some("not-hex")), None);
+
+        // 2. Unpinned / mismatched script stays strictly fail-closed and never touches cert stores.
+        for script in [
+            windows_authenticode_trust_ps_script_with_pin(exe, pin, None),
+            windows_authenticode_trust_ps_script_with_pin(exe, pin, Some(&other_pin)),
+        ] {
+            assert!(script.contains("C:\\Program Files\\IM.codes\\O''Connor\\aidesk-local-ui.exe"));
+            assert!(script.contains("$sig.Status -ne 'Valid'"));
+            assert!(!script.contains("TrustedPeople"));
+            assert!(!script.contains("TrustedPublisher"));
+            assert!(!script.contains("X509Store"));
+            assert!(!script.contains("Import-Certificate"));
+        }
+
+        // 3. Pinned matching script anchors leaf cert into TrustedPeople + TrustedPublisher cleanly:
+        // fast-path on Valid, rejects non-UnknownError (incl. HashMismatch), checks SHA-256, validity
+        // window, EKU 1.3.6.1.5.5.7.3.3, strips via RawData, tries LocalMachine then CurrentUser,
+        // never touches Root or uses Import-Certificate, and re-verifies Status -ne 'Valid'.
+        let anchored = windows_authenticode_trust_ps_script_with_pin(exe, &upper_pin, Some(pin));
+        assert!(anchored.contains(&format!("$pin = '{pin}'")));
+        assert!(anchored.contains("if ($sig.Status -ne 'Valid')"));
+        assert!(anchored.contains("if ($sig.Status -ne 'UnknownError') { exit 11 }"));
+        assert!(anchored.contains("if ((Get-CertSha $signer) -cne $pin) { exit 11 }"));
+        assert!(anchored.contains("NotBefore.ToUniversalTime()"));
+        assert!(anchored.contains("NotAfter.ToUniversalTime()"));
+        assert!(anchored.contains("1.3.6.1.5.5.7.3.3"));
+        assert!(anchored.contains("X509Certificate2(,[byte[]]$signer.RawData)"));
+        assert!(anchored.contains("@('TrustedPeople','TrustedPublisher')"));
+        assert!(anchored.contains("StoreLocation]::LocalMachine"));
+        assert!(anchored.contains("StoreLocation]::CurrentUser"));
+        assert!(!anchored.contains("'Root'"));
+        assert!(!anchored.contains("Import-Certificate"));
+        let second_verify = anchored.rfind("Get-AuthenticodeSignature -LiteralPath").unwrap();
+        assert!(second_verify > anchored.find("StoreLocation]::CurrentUser").unwrap());
+        assert!(anchored[second_verify..].contains("if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { exit 11 }"));
+
+        // 4. Compiled default helper obeys compiled_windows_signer_pin().
+        let compiled_default = windows_authenticode_trust_ps_script(exe, &upper_pin);
+        if crate::remote_desktop::artifact::compiled_windows_signer_pin()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&upper_pin))
+        {
+            assert!(compiled_default.contains("TrustedPeople"));
+        } else {
+            assert!(!compiled_default.contains("TrustedPeople"));
+        }
     }
 
     #[test]
