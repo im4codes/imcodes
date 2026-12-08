@@ -49,6 +49,7 @@ function makeMintAndScriptFetch(options: {
   installCommand?: string;
   ticketStatus?: number;
   ticketBody?: Record<string, unknown>;
+  onTicket?: (body: Record<string, unknown>, callNumber: number) => { status: number; body?: Record<string, unknown> } | undefined;
   meStatus?: number;
   userId?: string;
   machinesStatus?: number;
@@ -67,6 +68,7 @@ function makeMintAndScriptFetch(options: {
   const scriptSha = options.expectedSha256 ?? sha256Hex(scriptBody);
   const installCommand = options.installCommand ?? `curl -fsSL https://app.example.test/i/${INSTALL_CODE} | sudo sh`;
   const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string; redirect?: RequestRedirect }> = [];
+  let ticketCallCount = 0;
 
   const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -131,8 +133,11 @@ function makeMintAndScriptFetch(options: {
     }
 
     if (url.endsWith('/api/enroll/v2/ticket')) {
-      const status = options.ticketStatus ?? 200;
-      const payload = options.ticketBody ?? {
+      ticketCallCount += 1;
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+      const custom = options.onTicket?.(parsedBody, ticketCallCount);
+      const status = custom?.status ?? options.ticketStatus ?? 200;
+      const payload = custom?.body ?? options.ticketBody ?? {
         installCode: INSTALL_CODE,
         installCommand,
         installScriptSha256: scriptSha,
@@ -244,7 +249,7 @@ describe('installLocalControlledNodeOnBind', () => {
   it('forwards IMCODES_INSTALL_REMOTE_DESKTOP=1 on Linux when withRemoteDesktop is true across root, interactive sudo, and sudo -n', async () => {
     for (const mode of ['root', 'tty_sudo', 'nopass_sudo'] as const) {
       const tempRoot = await makeTempDir();
-      const { fetchImpl } = makeMintAndScriptFetch();
+      const { fetchImpl, calls } = makeMintAndScriptFetch();
       const ran: Array<{ file: string; args: readonly string[]; extraEnv?: Record<string, string> }> = [];
       const runCommand: BindControlledNodeCommandRunner = async (file, args, opts) => {
         ran.push({ file, args, extraEnv: opts.extraEnv });
@@ -275,6 +280,12 @@ describe('installLocalControlledNodeOnBind', () => {
       );
 
       expect(outcome).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
+      const ticketCall = calls.find((c) => c.url.endsWith('/api/enroll/v2/ticket'));
+      expect(JSON.parse(ticketCall!.body!)).toMatchObject({
+        os: 'linux',
+        arch: 'x64',
+        withRemoteDesktop: true,
+      });
       if (mode === 'root') {
         expect(ran[0]!.file).toBe('/bin/sh');
         expect(ran[0]!.extraEnv).toEqual({ IMCODES_INSTALL_REMOTE_DESKTOP: '1' });
@@ -865,6 +876,115 @@ describe('installLocalControlledNodeOnBind', () => {
     );
     expect(notBuilt).toEqual({ status: 'failed', reason: 'executable_not_built' });
     expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it('retries ticket mint once without withRemoteDesktop on HTTP 400 from legacy server, does not retry non-400 errors, and omits withRemoteDesktop on non-x64/win/mac', async () => {
+    const tempRoot = await makeTempDir();
+
+    // 1. Legacy server rejecting strict withRemoteDesktop with HTTP 400 retries once cleanly and forwards env.
+    const legacyFetch = makeMintAndScriptFetch({
+      onTicket: (body, n) => (
+        n === 1 && body.withRemoteDesktop === true
+          ? { status: 400, body: { error: 'invalid_body' } }
+          : undefined
+      ),
+    });
+    const ran: Array<{ file: string; args: readonly string[]; extraEnv?: Record<string, string> }> = [];
+    const legacyOutcome = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 's_legacy', isRebind: false, withRemoteDesktop: true },
+      {
+        platform: 'linux',
+        arch: 'x64',
+        env: {},
+        tempRoot,
+        identityPaths: [join(tempRoot, 'none.json')],
+        fetchImpl: legacyFetch.fetchImpl,
+        runCommand: async (file, args, opts) => {
+          ran.push({ file, args, extraEnv: opts.extraEnv });
+        },
+        isRoot: () => true,
+        isScoped: () => false,
+        log: () => {},
+        warn: () => {},
+      },
+    );
+    expect(legacyOutcome).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
+    const legacyTickets = legacyFetch.calls.filter((c) => c.url.endsWith('/api/enroll/v2/ticket'));
+    expect(legacyTickets).toHaveLength(2);
+    expect(JSON.parse(legacyTickets[0]!.body!).withRemoteDesktop).toBe(true);
+    expect('withRemoteDesktop' in JSON.parse(legacyTickets[1]!.body!)).toBe(false);
+    expect(ran[0]!.extraEnv).toEqual({ IMCODES_INSTALL_REMOTE_DESKTOP: '1' });
+
+    // 2. Repeated 400 after retry (genuine validation failure) fails without infinite loop.
+    const persistent400 = makeMintAndScriptFetch({
+      ticketStatus: 400,
+      ticketBody: { error: 'invalid_body' },
+    });
+    const persistent400Outcome = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 's_bad', isRebind: false, withRemoteDesktop: true },
+      {
+        platform: 'linux',
+        arch: 'x64',
+        env: {},
+        tempRoot,
+        identityPaths: [join(tempRoot, 'none.json')],
+        fetchImpl: persistent400.fetchImpl,
+        runCommand: vi.fn(async () => {}),
+        isScoped: () => false,
+        log: () => {},
+        warn: () => {},
+      },
+    );
+    expect(persistent400Outcome).toEqual({ status: 'failed', reason: 'invalid_body' });
+    expect(persistent400.calls.filter((c) => c.url.endsWith('/api/enroll/v2/ticket'))).toHaveLength(2);
+
+    // 3. Non-400 error (e.g. 401/403/429) must NOT retry without withRemoteDesktop.
+    const authFail = makeMintAndScriptFetch({ ticketStatus: 401, ticketBody: { error: 'unauthorized' } });
+    const authOutcome = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 's_auth', isRebind: false, withRemoteDesktop: true },
+      {
+        platform: 'linux',
+        arch: 'x64',
+        env: {},
+        tempRoot,
+        identityPaths: [join(tempRoot, 'none.json')],
+        fetchImpl: authFail.fetchImpl,
+        runCommand: vi.fn(async () => {}),
+        isScoped: () => false,
+        log: () => {},
+        warn: () => {},
+      },
+    );
+    expect(authOutcome).toEqual({ status: 'failed', reason: 'unauthorized' });
+    expect(authFail.calls.filter((c) => c.url.endsWith('/api/enroll/v2/ticket'))).toHaveLength(1);
+
+    // 4. Windows, macOS, and Linux arm64 never send withRemoteDesktop even when withRemoteDesktop: true.
+    for (const host of [
+      { platform: 'win32' as const, arch: 'x64', script: '$ErrorActionPreference = "Stop"\nInvoke-ImcodesInstall\n' },
+      { platform: 'darwin' as const, arch: 'arm64', script: SH_SCRIPT },
+      { platform: 'linux' as const, arch: 'arm64', script: SH_SCRIPT },
+    ]) {
+      const m = makeMintAndScriptFetch({ scriptBody: host.script });
+      const res = await installLocalControlledNodeOnBind(
+        { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 's_other', isRebind: false, withRemoteDesktop: true },
+        {
+          platform: host.platform,
+          arch: host.arch,
+          env: {},
+          tempRoot,
+          identityPaths: [join(tempRoot, 'none.json')],
+          fetchImpl: m.fetchImpl,
+          runCommand: vi.fn(async () => {}),
+          isRoot: () => true,
+          isScoped: () => false,
+          log: () => {},
+          warn: () => {},
+        },
+      );
+      expect(res.status).toBe('installed');
+      const tc = m.calls.find((c) => c.url.endsWith('/api/enroll/v2/ticket'));
+      expect('withRemoteDesktop' in JSON.parse(tc!.body!)).toBe(false);
+    }
   });
 
   it('skips controlled-node setup cleanly during scoped bindFlow rebind without hitting /api/enroll/v2/ticket', async () => {

@@ -114,17 +114,9 @@ function renderShellScript(
   const expectOs = os === 'mac' ? 'mac' : 'linux';
   const curlProtocolFlags = curlTransportFlags(serverUrl);
   const httpsCurlProtocolFlags = curlTransportFlags('https://');
-  const installExecutionLine = (os === CONTROLLED_NODE_OS_LINUX && withRemoteDesktop)
+  const installExecutionLine = (os === CONTROLLED_NODE_OS_LINUX && arch === CONTROLLED_NODE_ARCH_X64 && withRemoteDesktop)
     ? `  ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}=1 "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ ${CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG} < "$imcodes_enroll"`
-    : String.raw`  case "${'${'}${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}:-}" in
-    0|1)
-      ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}="$${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}" "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
-      ;;
-    *)
-      unset ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}
-      "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
-      ;;
-  esac`;
+    : `  "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"`;
   // wget is the fallback when curl is absent, and follows redirects just as
   // readily.
   //

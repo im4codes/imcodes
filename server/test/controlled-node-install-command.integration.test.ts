@@ -800,27 +800,48 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     expect(run.code).toBe(0);
   }, 40_000);
 
-  it('forwards only whitelisted 0/1 IMCODES_INSTALL_REMOTE_DESKTOP values to the installer binary', async () => {
-    for (const [assign, envOverrides, expected] of [
-      ["IMCODES_INSTALL_REMOTE_DESKTOP='1'\n", undefined, 'RD_ENV=1'],
-      ["IMCODES_INSTALL_REMOTE_DESKTOP='0'\n", undefined, 'RD_ENV=0'],
-      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", undefined, 'RD_ENV=unset'],
-      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1' }, 'RD_ENV=1'],
-      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '0' }, 'RD_ENV=0'],
-      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: 'true' }, 'RD_ENV=unset'],
-      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1;echo PWNED' }, 'RD_ENV=unset'],
+  it('enforces unified Remote Desktop contract and blocks shell injection regardless of IMCODES_INSTALL_REMOTE_DESKTOP env', async () => {
+    for (const [assign, envOverrides] of [
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='0'\n", undefined],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", undefined],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '0' }],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1;echo PWNED' }],
     ] as const) {
-      const { body } = renderControlledNodeInstallScript({
+      const rd = renderControlledNodeInstallScript({
+        serverUrl: origin,
+        installCode: freshCode(),
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        withRemoteDesktop: true,
+      });
+      const rdRun = await runScript(rd.body, {}, assign, envOverrides);
+      expect(rdRun.code, rdRun.stderr).toBe(0);
+      expect(rdRun.stdout).toContain('ARGS=install --enroll-stdin --with-remote-desktop');
+      expect(rdRun.stdout).toContain('RD_ENV=1');
+      expect(rdRun.stdout).not.toContain('PWNED');
+    }
+
+    for (const [assign, envOverrides] of [
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1'\n", undefined],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", undefined],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1' }],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1;echo PWNED' }],
+    ] as const) {
+      const headless = renderControlledNodeInstallScript({
         serverUrl: origin,
         installCode: freshCode(),
         os: 'linux',
         arch: 'x64',
         abiProfile: CONTROLLED_NODE_ABI_EDGE,
       });
-      const run = await runScript(body, {}, assign, envOverrides);
-      expect(run.code, run.stderr).toBe(0);
-      expect(run.stdout).toContain(expected);
-      expect(run.stdout).not.toContain('PWNED');
+      expect(headless.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+      expect(headless.body).not.toContain('--with-remote-desktop');
+      const headlessRun = await runScript(headless.body, {}, assign, envOverrides);
+      expect(headlessRun.code, headlessRun.stderr).toBe(0);
+      expect(headlessRun.stdout).toContain('ARGS=install --enroll-stdin\n');
+      expect(headlessRun.stdout).not.toContain('--with-remote-desktop');
+      expect(headlessRun.stdout).not.toMatch(/^PWNED$/m);
     }
   }, 40_000);
 

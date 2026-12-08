@@ -714,34 +714,59 @@ export async function installLocalControlledNodeOnBind(
   let installCode = '';
   let expectedSha256 = '';
   let installCommand: string | undefined;
+  const includeLinuxRdTicketFlag = target.os === CONTROLLED_NODE_OS_LINUX
+    && target.arch === CONTROLLED_NODE_ARCH_X64
+    && input.withRemoteDesktop === true;
+  const mintTicket = (withRemoteDesktopFlag: boolean) => fetchBoundedJson<{
+    installCode?: unknown;
+    installScriptSha256?: unknown;
+    installCommand?: unknown;
+  }>(
+    fetchImpl,
+    origin,
+    `${origin}/api/enroll/v2/ticket`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${input.apiKey}`,
+        [EXPECTED_USER_ID_HEADER]: userId,
+      },
+      body: JSON.stringify({
+        version: 2,
+        os: target.os,
+        arch: target.arch,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        delivery: 'install_command',
+        hostServerId: input.serverId,
+        ...(withRemoteDesktopFlag ? { withRemoteDesktop: true } : {}),
+      }),
+    },
+    httpTimeoutMs,
+    true,
+  );
   try {
-    const minted = await fetchBoundedJson<{
+    let minted: {
       installCode?: unknown;
       installScriptSha256?: unknown;
       installCommand?: unknown;
-    }>(
-      fetchImpl,
-      origin,
-      `${origin}/api/enroll/v2/ticket`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${input.apiKey}`,
-          [EXPECTED_USER_ID_HEADER]: userId,
-        },
-        body: JSON.stringify({
-          version: 2,
-          os: target.os,
-          arch: target.arch,
-          abiProfile: CONTROLLED_NODE_ABI_EDGE,
-          delivery: 'install_command',
-          hostServerId: input.serverId,
-        }),
-      },
-      httpTimeoutMs,
-      true,
-    );
+    };
+    try {
+      minted = await mintTicket(includeLinuxRdTicketFlag);
+    } catch (err) {
+      // Backward compatibility: older servers reject unknown `withRemoteDesktop` in strict TICKET_BODY with HTTP 400.
+      // Retry once without `withRemoteDesktop`; `runBindControlledNodeScript` still forwards IMCODES_INSTALL_REMOTE_DESKTOP=1.
+      if (
+        includeLinuxRdTicketFlag
+        && err instanceof BoundedResponseError
+        && err.code === 'http_error'
+        && err.httpStatus === 400
+      ) {
+        minted = await mintTicket(false);
+      } else {
+        throw err;
+      }
+    }
     installCode = typeof minted?.installCode === 'string' ? minted.installCode.trim() : '';
     expectedSha256 = typeof minted?.installScriptSha256 === 'string' ? minted.installScriptSha256.trim().toLowerCase() : '';
     installCommand = typeof minted?.installCommand === 'string' && minted.installCommand.trim()
