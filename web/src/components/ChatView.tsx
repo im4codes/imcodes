@@ -3835,6 +3835,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const bannerToggleAtRef = useRef(0);
   const viewportTransitionUntilRef = useRef(0);
   const userScrollIntentSeqRef = useRef(0);
+  const invalidateKeyboardTransition = () => {
+    viewportTransitionUntilRef.current = 0;
+    userScrollIntentSeqRef.current += 1;
+  };
   const suppressLoadOlderUntilRef = useRef(Date.now() + 1200);
   // ── Programmatic-scroll guard ────────────────────────────────────────────
   // `scrollToBottom` writes `el.scrollTop` directly, which fires a synthetic
@@ -4857,6 +4861,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     if (pendingPinnedLocateIdRef.current === pin.id) return;
+    invalidateKeyboardTransition();
     pendingPinnedLocateIdRef.current = pin.id;
     pendingVisibleScrollToBottomRef.current = false;
     pendingEngageFollowRef.current = false;
@@ -5061,6 +5066,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const scrollToBottom = (engageFollow: boolean = true) => {
     if (engageFollow) {
       clearActiveLocateSmooth();
+      invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
       pointerScrollActiveRef.current = false;
@@ -5306,9 +5312,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!vv) return undefined;
     let savedBottomOffset = 0;
     let savedWasNearBottom = true;
+    let hasReaderSnapshot = false;
     let followEligibleOnFocus = false;
     let focusUserScrollSeq = userScrollIntentSeqRef.current;
-    let viewportShrinking = false;
     let lastClientHeightOnReconcile = scrollRef.current?.clientHeight ?? 0;
     let prevHeight = vv.height;
     let prevOffsetTop = vv.offsetTop ?? 0;
@@ -5324,6 +5330,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
     };
 
+    const canRestoreReaderSnapshot = (): boolean => (
+      hasReaderSnapshot
+      && !savedWasNearBottom
+      && !followEligibleOnFocus
+      && userScrollIntentSeqRef.current === focusUserScrollSeq
+    );
+
     const clearFollowUps = () => {
       if (followUpRafId !== null) {
         cancelAnimationFrame(followUpRafId);
@@ -5335,7 +5348,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     };
 
-    const reconcile = (forceFollowCheck: boolean) => {
+    const reconcile = (forceFollowCheck: boolean, viewportHeightChanged = false) => {
       const el = scrollRef.current;
       if (!el || !visibleRef.current || preview) return;
       if (isTouchInteracting() || hasActiveScrollAnchorLock()) return;
@@ -5350,17 +5363,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         lastClientHeightOnReconcile = el.clientHeight;
         return;
       }
-      const scrolledSinceFocus = userScrollIntentSeqRef.current !== focusUserScrollSeq;
-      if (
-        !savedWasNearBottom
-        && !followEligibleOnFocus
-        && !scrolledSinceFocus
-        && (viewportShrinking || (lastClientHeightOnReconcile > 0 && el.clientHeight < lastClientHeightOnReconcile))
-      ) {
-        const scrollHeight = el.scrollHeight;
-        const clientHeight = el.clientHeight;
+      if (!canRestoreReaderSnapshot()) {
+        hasReaderSnapshot = false;
+        return;
+      }
+      const scrollHeight = el.scrollHeight;
+      const clientHeight = el.clientHeight;
+      const targetTop = Math.max(0, scrollHeight - clientHeight - savedBottomOffset);
+      const clientHeightChanged = lastClientHeightOnReconcile > 0
+        && Math.abs(clientHeight - lastClientHeightOnReconcile) > 0.5;
+      if (viewportHeightChanged || clientHeightChanged || (forceFollowCheck && Math.abs(el.scrollTop - targetTop) > 0.5)) {
         lastClientHeightOnReconcile = clientHeight;
-        const targetTop = Math.max(0, scrollHeight - clientHeight - savedBottomOffset);
         if (Math.abs(el.scrollTop - targetTop) > 0.5) {
           markProgrammaticScroll();
           el.scrollTop = targetTop;
@@ -5374,17 +5387,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
     const scheduleSettlePass = () => {
       clearFollowUps();
+      const scheduledSeq = focusUserScrollSeq;
+      const runIfUninterrupted = () => {
+        if (isTouchInteracting() || userScrollIntentSeqRef.current !== scheduledSeq) {
+          hasReaderSnapshot = false;
+          return;
+        }
+        reconcile(true);
+      };
       followUpRafId = requestAnimationFrame(() => {
         followUpRafId = null;
-        if (!isTouchInteracting() && userScrollIntentSeqRef.current === focusUserScrollSeq) {
-          reconcile(true);
-        }
+        runIfUninterrupted();
       });
       settleTimerId = setTimeout(() => {
         settleTimerId = null;
-        if (!isTouchInteracting() && userScrollIntentSeqRef.current === focusUserScrollSeq) {
-          reconcile(true);
-        }
+        runIfUninterrupted();
       }, 240);
     };
 
@@ -5392,17 +5409,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (!isPotentialKeyboardFocusTarget(e.target)) return;
       suppressLoadOlder();
       viewportTransitionUntilRef.current = Date.now() + 600;
-      viewportShrinking = false;
       focusUserScrollSeq = userScrollIntentSeqRef.current;
       followEligibleOnFocus = autoScrollRef.current;
       if (autoScrollRef.current) {
         savedBottomOffset = 0;
         savedWasNearBottom = true;
+        hasReaderSnapshot = false;
         // Skip synchronous scrollHeight reads when already auto-following.
         if (settleTimerId !== null) clearTimeout(settleTimerId);
+        const scheduledSeq = focusUserScrollSeq;
         settleTimerId = setTimeout(() => {
           settleTimerId = null;
-          if (!isTouchInteracting() && userScrollIntentSeqRef.current === focusUserScrollSeq) {
+          if (!isTouchInteracting() && userScrollIntentSeqRef.current === scheduledSeq && autoScrollRef.current) {
             reconcile(true);
           }
         }, 240);
@@ -5413,6 +5431,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       lastClientHeightOnReconcile = el.clientHeight;
       savedBottomOffset = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
       savedWasNearBottom = savedBottomOffset < 150;
+      hasReaderSnapshot = !savedWasNearBottom;
     };
 
     const onViewportChange = (isResize: boolean) => {
@@ -5420,20 +5439,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const nextOffsetTop = vv.offsetTop ?? 0;
       if (isResize && nextHeight === prevHeight && nextOffsetTop === prevOffsetTop) return;
       suppressLoadOlder();
-      viewportTransitionUntilRef.current = Date.now() + 600;
+      if (autoScrollRef.current || canRestoreReaderSnapshot()) {
+        viewportTransitionUntilRef.current = Date.now() + 600;
+      }
       if (resizeRafId !== null) return;
       resizeRafId = requestAnimationFrame(() => {
         resizeRafId = null;
         const latestHeight = vv.height;
         const latestOffsetTop = vv.offsetTop ?? 0;
-        const shrinking = latestHeight < prevHeight;
-        const changed = latestHeight !== prevHeight || latestOffsetTop !== prevOffsetTop;
+        const heightChanged = latestHeight !== prevHeight;
+        const changed = heightChanged || latestOffsetTop !== prevOffsetTop;
         if (!changed) return;
         prevHeight = latestHeight;
         prevOffsetTop = latestOffsetTop;
-        viewportShrinking = shrinking;
-        reconcile(false);
-        if (shrinking || autoScrollRef.current) {
+        reconcile(false, heightChanged);
+        if (autoScrollRef.current || canRestoreReaderSnapshot()) {
           scheduleSettlePass();
         }
       });
@@ -5455,7 +5475,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       vv.removeEventListener('scroll', onViewportScroll);
       document.removeEventListener('focusin', onFocusIn);
     };
-  }, [preview]);
+  }, [preview, scrollScopeKey]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -5716,7 +5736,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     userScrollUpUntilRef.current = 0;
     userPointerOrKeyScrollUntilRef.current = 0;
     pointerScrollActiveRef.current = false;
-    viewportTransitionUntilRef.current = 0;
+    invalidateKeyboardTransition();
     lastScrollHeightRef.current = 0;
     lastClientHeightRef.current = 0;
     readerAnchorRef.current = null;
@@ -5941,7 +5961,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     userScrollUpUntilRef.current = 0;
     userPointerOrKeyScrollUntilRef.current = 0;
     pointerScrollActiveRef.current = false;
-    viewportTransitionUntilRef.current = 0;
+    invalidateKeyboardTransition();
     pendingVisibleScrollToBottomRef.current = false;
     pendingEngageFollowRef.current = false;
     pendingGrowthRepinRef.current = false;
@@ -6012,8 +6032,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // still dragging/wheeling toward older content, handleScroll must not
     // re-engage follow just because they are (briefly) still within the
     // re-engage band of the bottom - the next stream pin would snap them back.
-    viewportTransitionUntilRef.current = 0;
-    userScrollIntentSeqRef.current += 1;
+    invalidateKeyboardTransition();
     userScrollUpUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     if (preview || !autoScrollRef.current) return;
     const el = scrollRef.current;
@@ -6026,6 +6045,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (e.deltaY < 0) {
       handleUserScrollUpIntent();
     } else if (e.deltaY > 0) {
+      invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
     }
@@ -6072,6 +6092,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       handleUserScrollUpIntent();
     } else if (!touchScrollUpActiveRef.current && touchStartYRef.current - y > 6) {
       clearActiveLocateSmooth();
+      invalidateKeyboardTransition();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
     }
@@ -6130,8 +6151,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const onScrollbarTrack = e.clientX >= rect.left + el.clientWidth * rectScale;
     if (onScrollbarTrack || e.target === el) {
       clearActiveLocateSmooth();
-      viewportTransitionUntilRef.current = 0;
-      userScrollIntentSeqRef.current += 1;
+      invalidateKeyboardTransition();
       pointerScrollActiveRef.current = true;
       userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     }
@@ -7299,9 +7319,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               scrollToBottom(true);
             } else if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home' || (e.key === ' ' && e.shiftKey)) {
               clearActiveLocateSmooth();
+              invalidateKeyboardTransition();
               userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
             } else if (e.key === 'PageDown' || e.key === 'ArrowDown' || (e.key === ' ' && !e.shiftKey)) {
               clearActiveLocateSmooth();
+              invalidateKeyboardTransition();
               userScrollUpUntilRef.current = 0;
               userPointerOrKeyScrollUntilRef.current = 0;
             }

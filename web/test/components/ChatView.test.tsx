@@ -4997,10 +4997,35 @@ describe('ChatView', () => {
         expect(scrollTopValue).toBe(540);
       });
 
-      // 2. Re-engage bottom, focus input, shrink keyboard, then immediately wheel UP -> must disengage and NOT snap back.
-      clientHeightValue = 600;
+      // Keyboard closes WITHOUT any manual scrollTop assignment -> expands back to 600 and restores exact 300!
       visualViewportMock.height = 800;
       emitVisualViewport('resize');
+      await new Promise((r) => setTimeout(r, 80));
+      clientHeightValue = 600; // async --vvh expand settle
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(300);
+      });
+      expect(container.querySelector('.chat-scroll-btn')).not.toBeNull();
+
+      // Explicit PageUp keyboard scroll during active keyboard settle window invalidates pending snapshot restoration.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 500;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(500);
+      });
+      fireEvent.keyDown(scrollEl, { key: 'PageUp' });
+      scrollTopValue = 160;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      // Even if keyboard then closes asynchronously, pending snapshot was invalidated by PageUp -> stays at 160!
+      visualViewportMock.height = 800;
+      clientHeightValue = 600;
+      emitVisualViewport('resize');
+      await new Promise((r) => setTimeout(r, 290));
+      expect(scrollTopValue).toBe(160);
+
+      // 2. Re-engage bottom, focus input, shrink keyboard, then immediately wheel UP -> must disengage and NOT snap back.
       scrollTopValue = 800;
       scrollEl.dispatchEvent(new Event('scroll'));
       await waitFor(() => {
@@ -5020,6 +5045,30 @@ describe('ChatView', () => {
       // Wait past the 240ms settle timer + extra tick -> must stay near user's scrolled position, never snap to 980.
       await new Promise((r) => setTimeout(r, 290));
       expect(scrollTopValue).toBe(220);
+
+      // 3. Touch upward-intent drag during active focus + keyboard shrink disengages immediately and never snaps back.
+      visualViewportMock.height = 800;
+      clientHeightValue = 600;
+      emitVisualViewport('resize');
+      scrollTopValue = 800;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 480;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+
+      fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
+      fireEvent.touchMove(scrollEl, { touches: [{ clientY: 260 }] }); // dragging finger down = scrolling up
+      scrollTopValue = 240;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      fireEvent.touchEnd(scrollEl, { touches: [] });
+
+      await new Promise((r) => setTimeout(r, 290));
+      expect(scrollTopValue).toBe(240);
     } finally {
       visualViewportMock.height = 800;
       textarea.remove();

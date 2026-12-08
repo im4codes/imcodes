@@ -218,6 +218,63 @@ describe('ChatView — post-refresh re-pin to bottom', () => {
     }
   });
 
+  it('DOES re-pin when the pin banner toggles during an active focus/visualViewport keyboard shrink transition', async () => {
+    const vvListeners = new Map<string, Set<() => void>>();
+    const vvMock = {
+      height: 800,
+      offsetTop: 0,
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+        vvListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        vvListeners.get(type)?.delete(cb);
+      }),
+    };
+    const emitVv = (type: string) => {
+      for (const cb of [...(vvListeners.get(type) ?? [])]) cb();
+    };
+    vi.stubGlobal('visualViewport', vvMock);
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    try {
+      const chat = await renderPinnedChat();
+      await waitFor(() => expect(ioInstances.length).toBeGreaterThan(0));
+
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+      try {
+        // Active keyboard transition starts on focusin + visualViewport.resize.
+        textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        vvMock.height = 460;
+        act(() => { emitVv('resize'); });
+
+        // Last-sent bubble leaves top edge during keyboard shrink -> banner mounts (stamps bannerToggleAtRef).
+        act(() => {
+          ioInstances[ioInstances.length - 1].fire([{
+            isIntersecting: false,
+            boundingClientRect: { bottom: -10, top: -30 } as DOMRectReadOnly,
+            rootBounds: { top: 0, bottom: 500 } as DOMRectReadOnly,
+          }]);
+        });
+        expect(chat.container.querySelector('.chat-pinned-last-sent')).not.toBeNull();
+
+        // Viewport loses height cleanly without user scrolling up -> MUST re-pin to exact bottom despite banner toggle!
+        chat.shrinkViewport(140);
+        chat.setScrollTop(1000);
+        act(() => { fireResize(); });
+
+        await waitFor(() => expect(chat.scrollTop).toBe(1200));
+        expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
+      } finally {
+        nowSpy.mockRestore();
+      }
+    } finally {
+      textarea.remove();
+    }
+  });
+
   it('re-pins when a block mounts ABOVE the messages and grows the list (no images involved)', async () => {
     const chat = await renderPinnedChat();
 
