@@ -47,12 +47,43 @@ inline constexpr bool LocalIndicatorActivityActive(
          (now_ms - last_activity_ms) < kLocalIndicatorActivityWindowMs;
 }
 
+struct LocalIndicatorActivityState {
+  std::int64_t burst_start_ms = 0;
+  std::int64_t last_activity_ms = 0;
+
+  constexpr void RecordEvent(std::int64_t now_ms) noexcept {
+    if (now_ms <= 0) now_ms = 1;
+    if (!LocalIndicatorActivityActive(last_activity_ms, now_ms) ||
+        burst_start_ms <= 0 || now_ms < burst_start_ms) {
+      burst_start_ms = now_ms;
+    }
+    last_activity_ms = now_ms;
+  }
+
+  [[nodiscard]] constexpr bool IsActive(std::int64_t now_ms) const noexcept {
+    return LocalIndicatorActivityActive(last_activity_ms, now_ms);
+  }
+
+  [[nodiscard]] constexpr int Frame(std::int64_t now_ms) const noexcept {
+    if (!IsActive(now_ms) || burst_start_ms <= 0 || now_ms < burst_start_ms) {
+      return 0;
+    }
+    const std::int64_t elapsed = now_ms - burst_start_ms;
+    return static_cast<int>((elapsed / kLocalIndicatorActivityTickMs) %
+                            kLocalIndicatorActivityFrames);
+  }
+};
+
+inline constexpr int LocalIndicatorActivityFrame(
+    std::int64_t burst_start_ms, std::int64_t last_activity_ms,
+    std::int64_t now_ms) noexcept {
+  LocalIndicatorActivityState state{burst_start_ms, last_activity_ms};
+  return state.Frame(now_ms);
+}
+
 inline constexpr int LocalIndicatorActivityFrame(
     std::int64_t last_activity_ms, std::int64_t now_ms) noexcept {
-  if (!LocalIndicatorActivityActive(last_activity_ms, now_ms)) return 0;
-  const std::int64_t elapsed = now_ms - last_activity_ms;
-  return static_cast<int>((elapsed / kLocalIndicatorActivityTickMs) %
-                          kLocalIndicatorActivityFrames);
+  return LocalIndicatorActivityFrame(last_activity_ms, last_activity_ms, now_ms);
 }
 
 inline constexpr int LocalIndicatorCollapsedWidth(

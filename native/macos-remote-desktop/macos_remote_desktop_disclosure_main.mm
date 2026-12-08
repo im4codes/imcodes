@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <pthread.h>
 #include <string>
 
 #include "macos_disclosure_control.h"
@@ -98,6 +99,22 @@ int RunDisclosure(std::uint32_t viewers,
 
   bool stop_requested = false;
   bool window_gone = false;
+  // Install the optional input-activity signal handler BEFORE RunDisclosureStartup /
+  // RunDisclosureProcessAfterStartup emits Ready so early worker input cannot
+  // terminate the newly visible disclosure with the default SIGUSR1 action.
+  sigset_t unblock_mask{};
+  sigemptyset(&unblock_mask);
+  sigaddset(&unblock_mask, SIGUSR1);
+  (void)::pthread_sigmask(SIG_UNBLOCK, &unblock_mask, nullptr);
+  struct sigaction sa {};
+  sa.sa_handler = &OnDisclosureActivitySignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  const bool activity_signal_ready = ::sigaction(SIGUSR1, &sa, nullptr) == 0;
+  if (!activity_signal_ready) {
+    std::fprintf(stderr, "macos_remote_desktop_disclosure_activity_signal_unavailable\n");
+  }
+
   macos::MacosLocalDisclosureAdapter adapter(
       [&](std::uint64_t) noexcept { stop_requested = true; }, options);
 
@@ -140,11 +157,6 @@ int RunDisclosure(std::uint32_t viewers,
                          "macos_remote_desktop_disclosure_probe_ok\n");
           },
           .run_visible_loop = [&]() {
-            struct sigaction sa {};
-            sa.sa_handler = &OnDisclosureActivitySignal;
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = SA_RESTART;
-            (void)::sigaction(SIGUSR1, &sa, nullptr);
             // Real long-running AppKit event loop. Polling with a bounded
             // timeout keeps ownership of local Stop and parent death here.
             @autoreleasepool {
@@ -153,7 +165,7 @@ int RunDisclosure(std::uint32_t viewers,
                          NSApplicationActivationPolicyAccessory];
             }
             while (!stop_requested && !window_gone) {
-              if (g_disclosure_activity_ping != 0) {
+              if (activity_signal_ready && g_disclosure_activity_ping != 0) {
                 g_disclosure_activity_ping = 0;
                 adapter.NotifyInputActivity();
               }
@@ -168,7 +180,7 @@ int RunDisclosure(std::uint32_t viewers,
                 if (event != nil)
                   [NSApp sendEvent:event];
               }
-              if (g_disclosure_activity_ping != 0) {
+              if (activity_signal_ready && g_disclosure_activity_ping != 0) {
                 g_disclosure_activity_ping = 0;
                 adapter.NotifyInputActivity();
               }

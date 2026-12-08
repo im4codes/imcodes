@@ -250,13 +250,9 @@ struct PointerMoveRequest {
 };
 
 bool ReadCollapsedPreference() {
-  DWORD value = 0;
-  DWORD size = sizeof(value);
-  const LONG result = RegGetValueW(HKEY_CURRENT_USER, kRegistryPath,
-                                   kCollapsedValue, RRF_RT_REG_DWORD, nullptr,
-                                   &value, &size);
-  if (result != ERROR_SUCCESS) return true;
-  return value != 0;
+  // Always start compact on startup/upgrade: never restore a legacy
+  // persisted `IndicatorCollapsed = 0` expanded preference from older builds.
+  return true;
 }
 
 void WriteCollapsedPreference(bool collapsed) {
@@ -459,7 +455,6 @@ bool LocalIndicator::MovePointer(int x, int y) {
 }
 
 void LocalIndicator::NotifyInputActivity() {
-  last_activity_ms_.store(MonotonicNowMs(), std::memory_order_release);
   const HWND window = window_.load();
   if (window) PostMessageW(window, kActivityMessage, 0, 0);
 }
@@ -551,8 +546,7 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       }
       if (wparam == kActivityTimer) {
         const std::int64_t now = MonotonicNowMs();
-        if (!common::LocalIndicatorActivityActive(
-                last_activity_ms_.load(std::memory_order_acquire), now)) {
+        if (!activity_state_.IsActive(now)) {
           KillTimer(window, kActivityTimer);
           activity_timer_running_ = false;
           if (collapsed_ &&
@@ -640,6 +634,9 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       const int controllers = controllers_.load();
       if (viewers == 0) {
         KillTimer(window, kAutoCollapseTimer);
+        if (presented_viewers_ > 0 || presented_controllers_ > 0) {
+          SetCollapsed(true, false);
+        }
       }
       presented_viewers_ = viewers;
       presented_controllers_ = controllers;
@@ -833,14 +830,13 @@ int LocalIndicator::DesiredCollapsedWidth() const {
       static_cast<std::uint32_t>(std::max(0, viewers_.load()));
   const std::uint32_t controllers =
       static_cast<std::uint32_t>(std::max(0, controllers_.load()));
-  const bool activity_active = common::LocalIndicatorActivityActive(
-      last_activity_ms_.load(std::memory_order_acquire), MonotonicNowMs());
+  const bool activity_active = activity_state_.IsActive(MonotonicNowMs());
   return common::LocalIndicatorCollapsedWidth(viewers, controllers,
                                               activity_active);
 }
 
 void LocalIndicator::NotifyInputActivityOnUiThread(HWND window) {
-  last_activity_ms_.store(MonotonicNowMs(), std::memory_order_release);
+  activity_state_.RecordEvent(MonotonicNowMs());
   if (!window) return;
   if (collapsed_ && DesiredCollapsedWidth() != presented_collapsed_width_) {
     AnchorToCorner(window);
@@ -907,11 +903,8 @@ void LocalIndicator::PaintWindow(HWND window) {
     DrawTextW(dc, L"<", -1, &arrow,
               DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     const std::int64_t now_ms = MonotonicNowMs();
-    const std::int64_t last_activity =
-        last_activity_ms_.load(std::memory_order_acquire);
-    const bool activity_active =
-        common::LocalIndicatorActivityActive(last_activity, now_ms);
-    const int frame = common::LocalIndicatorActivityFrame(last_activity, now_ms);
+    const bool activity_active = activity_state_.IsActive(now_ms);
+    const int frame = activity_state_.Frame(now_ms);
     const std::string badge = common::LocalIndicatorBadgeText(
         static_cast<std::uint32_t>(std::max(0, viewers_.load())));
     const bool show_active_pill =

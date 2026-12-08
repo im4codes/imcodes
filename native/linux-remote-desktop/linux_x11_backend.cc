@@ -1675,44 +1675,44 @@ void DrawX11TinyRobot(Display* display, Window window, GC gc, int x, int y,
   XSetForeground(display, gc, foreground);
 }
 
-int X11DisclosureAdapter::DesiredWidth() const noexcept {
+void X11DisclosureAdapter::SnapshotActivity(std::int64_t now_ms,
+                                            bool* active,
+                                            int* frame) const noexcept {
+  std::lock_guard<std::mutex> lock(activity_mutex_);
+  *active = activity_state_.IsActive(now_ms);
+  *frame = activity_state_.Frame(now_ms);
+}
+
+int X11DisclosureAdapter::DesiredWidthLocked() const noexcept {
   if (!collapsed_.load()) return kDisclosureWidth;
-  const std::int64_t now_ms = NowMicroseconds() / 1000;
-  const std::int64_t last_activity =
-      last_activity_ms_.load(std::memory_order_acquire);
-  const bool activity_active =
-      common::LocalIndicatorActivityActive(last_activity, now_ms);
+  bool activity_active = false;
+  int frame = 0;
+  SnapshotActivity(NowMicroseconds() / 1000, &activity_active, &frame);
   return common::LocalIndicatorCollapsedWidth(viewers_.load(),
                                               controllers_.load(),
                                               activity_active);
 }
 
 void X11DisclosureAdapter::NotifyActivity() noexcept {
-  last_activity_ms_.store(NowMicroseconds() / 1000, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(activity_mutex_);
+  activity_state_.RecordEvent(NowMicroseconds() / 1000);
 }
 
-void X11DisclosureAdapter::Draw() {
+void X11DisclosureAdapter::DrawLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
-  std::string text;
-  {
-    std::lock_guard<std::mutex> lock(text_mutex_);
-    text = text_;
-  }
+  const std::string text = text_;
   GC gc = reinterpret_cast<GC>(gc_);
   const auto viewers = viewers_.load();
   const auto controllers = controllers_.load();
   const bool collapsed = collapsed_.load();
-  const std::int64_t now_ms = NowMicroseconds() / 1000;
-  const std::int64_t last_activity =
-      last_activity_ms_.load(std::memory_order_acquire);
-  const bool activity_active =
-      common::LocalIndicatorActivityActive(last_activity, now_ms);
-  const int frame =
-      common::LocalIndicatorActivityFrame(last_activity, now_ms);
-  const int width = DesiredWidth();
-  presented_width_ = width;
-  last_activity_frame_ = activity_active ? frame : -1;
+  bool activity_active = false;
+  int frame = 0;
+  SnapshotActivity(NowMicroseconds() / 1000, &activity_active, &frame);
+  // Draw strictly against the already-presented X11 window geometry; only
+  // ResizeDisclosureLocked / XCreateWindow updates actual_window_width_.
+  const int width = actual_window_width_;
+  last_drawn_frame_ = activity_active ? frame : -1;
   const unsigned long background = access_paused_.load()
       ? 0x747E89
       : controllers > 0
@@ -1727,7 +1727,8 @@ void X11DisclosureAdapter::Draw() {
     XDrawString(display, window_, gc, 7, kDisclosureHeight / 2 + 5,
                 arrow, 1);
     const std::string badge = common::LocalIndicatorBadgeText(viewers);
-    if (viewers > 0 || controllers > 0 || activity_active) {
+    if (width >= common::kLocalIndicatorActiveWidth &&
+        (viewers > 0 || controllers > 0 || activity_active)) {
       DrawX11TinyRobot(display, window_, gc, 20, 7, frame, activity_active,
                        background, kDisclosureForeground);
       if (!badge.empty()) {
@@ -1739,6 +1740,12 @@ void X11DisclosureAdapter::Draw() {
       } else {
         XFillArc(display, window_, gc, 54, 13, 8, 8, 0, 360 * 64);
       }
+    } else if (!badge.empty()) {
+      XFillArc(display, window_, gc, 26, 5, 24, 24, 0, 360 * 64);
+      XSetForeground(display, gc, background);
+      XDrawString(display, window_, gc, badge.size() > 1 ? 31 : 35,
+                  kDisclosureHeight / 2 + 5, badge.c_str(),
+                  static_cast<int>(badge.size()));
     } else {
       const char* idle = access_paused_.load() ? "||" : "ai";
       XDrawString(display, window_, gc, 28, kDisclosureHeight / 2 + 5, idle, 2);
@@ -1753,81 +1760,95 @@ void X11DisclosureAdapter::Draw() {
   XFlush(display);
 }
 
-void X11DisclosureAdapter::ResizeDisclosure() {
+void X11DisclosureAdapter::ResizeDisclosureLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
   const int screen = DefaultScreen(display);
-  const int width = DesiredWidth();
+  const int width = DesiredWidthLocked();
   XMoveResizeWindow(display, window_,
                     DisplayWidth(display, screen) - width - kDisclosureMargin,
                     kDisclosureMargin, width, kDisclosureHeight);
+  actual_window_width_ = width;
   XMapRaised(display, window_);
-  Draw();
+  DrawLocked();
 }
 
 void X11DisclosureAdapter::RedrawLoop() {
   Display* display = Dpy(connection_);
   while (running_.load(std::memory_order_relaxed)) {
-    // XCheckWindowEvent, not XNextEvent/XPending: this Display connection is
-    // shared with the capture/input/clipboard adapters (each running on its
-    // own thread), and a plain XNextEvent here would dequeue events
-    // belonging to THEM -- most dangerously the clipboard adapter's
-    // SelectionRequest events, silently breaking clipboard while this
-    // indicator is showing. XCheckWindowEvent only ever removes events for
-    // this exact window and mask, leaving everything else in the queue for
-    // its own owner to find.
-    XEvent event;
-    while (XCheckWindowEvent(display, window_, ExposureMask | ButtonPressMask,
-                             &event)) {
-      if (event.type == Expose) Draw();
-      if (event.type == ButtonPress && event.xbutton.button == Button1) {
-        const bool collapsed = collapsed_.load();
-        const int width = DesiredWidth();
-        if (collapsed || event.xbutton.x >= width - 30) {
-          collapsed_ = !collapsed;
-          collapse_deadline_ms_ = !collapsed && viewers_.load() > 0
-              ? NowMicroseconds() / 1000 +
-                    common::kLocalIndicatorAutoCollapseDelayMs
-              : 0;
-          ResizeDisclosure();
-          continue;
-        }
-        const pid_t child = fork();
-        if (child == 0) {
-          const pid_t launcher = fork();
-          if (launcher == 0) {
-            // The node decides how the panel opens (native window, app-mode browser, single instance); only when it cannot
-            // (older node, failure, no answer) does the indicator open the URL itself, as it always did.
-            if (common::RequestLocalManagementWindow()) _exit(0);
-            execlp("xdg-open", "xdg-open", common::kLocalManagementUrl,
-                   static_cast<char*>(nullptr));
-            _exit(127);
+    bool open_management = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      // XCheckWindowEvent, not XNextEvent/XPending: this Display connection is
+      // shared with the capture/input/clipboard adapters (each running on its
+      // own thread), and a plain XNextEvent here would dequeue events
+      // belonging to THEM -- most dangerously the clipboard adapter's
+      // SelectionRequest events, silently breaking clipboard while this
+      // indicator is showing. XCheckWindowEvent only ever removes events for
+      // this exact window and mask, leaving everything else in the queue for
+      // its own owner to find.
+      XEvent event;
+      bool saw_expose = false;
+      while (XCheckWindowEvent(display, window_, ExposureMask | ButtonPressMask,
+                               &event)) {
+        if (event.type == Expose) saw_expose = true;
+        if (event.type == ButtonPress && event.xbutton.button == Button1) {
+          const bool collapsed = collapsed_.load();
+          const int width = actual_window_width_;
+          if (collapsed || event.xbutton.x >= width - 30) {
+            collapsed_ = !collapsed;
+            collapse_deadline_ms_ = !collapsed && viewers_.load() > 0
+                ? NowMicroseconds() / 1000 +
+                      common::kLocalIndicatorAutoCollapseDelayMs
+                : 0;
+            ResizeDisclosureLocked();
+            saw_expose = false;
+            continue;
           }
-          _exit(launcher < 0 ? 127 : 0);
+          open_management = true;
         }
-        if (child > 0) waitpid(child, nullptr, 0);
+      }
+      if (saw_expose) {
+        if (DesiredWidthLocked() != actual_window_width_) {
+          ResizeDisclosureLocked();
+        } else {
+          DrawLocked();
+        }
+      }
+      const std::int64_t now_ms = NowMicroseconds() / 1000;
+      const std::int64_t deadline = collapse_deadline_ms_.load();
+      if (!collapsed_.load() && deadline > 0 &&
+          now_ms >= deadline && viewers_.load() > 0) {
+        collapsed_ = true;
+        collapse_deadline_ms_ = 0;
+        ResizeDisclosureLocked();
+      } else if (collapsed_.load()) {
+        bool activity_active = false;
+        int frame = 0;
+        SnapshotActivity(now_ms, &activity_active, &frame);
+        if (DesiredWidthLocked() != actual_window_width_) {
+          ResizeDisclosureLocked();
+        } else if (activity_active ? frame != last_drawn_frame_
+                                   : last_drawn_frame_ != -1) {
+          DrawLocked();
+        }
       }
     }
-    const std::int64_t now_ms = NowMicroseconds() / 1000;
-    const std::int64_t deadline = collapse_deadline_ms_.load();
-    if (!collapsed_.load() && deadline > 0 &&
-        now_ms >= deadline && viewers_.load() > 0) {
-      collapsed_ = true;
-      collapse_deadline_ms_ = 0;
-      ResizeDisclosure();
-    } else if (collapsed_.load()) {
-      const std::int64_t last_activity =
-          last_activity_ms_.load(std::memory_order_acquire);
-      const bool activity_active =
-          common::LocalIndicatorActivityActive(last_activity, now_ms);
-      const int frame =
-          common::LocalIndicatorActivityFrame(last_activity, now_ms);
-      if (DesiredWidth() != presented_width_) {
-        ResizeDisclosure();
-      } else if (activity_active ? frame != last_activity_frame_
-                                 : last_activity_frame_ != -1) {
-        Draw();
+    if (open_management) {
+      const pid_t child = fork();
+      if (child == 0) {
+        const pid_t launcher = fork();
+        if (launcher == 0) {
+          // The node decides how the panel opens (native window, app-mode browser, single instance); only when it cannot
+          // (older node, failure, no answer) does the indicator open the URL itself, as it always did.
+          if (common::RequestLocalManagementWindow()) _exit(0);
+          execlp("xdg-open", "xdg-open", common::kLocalManagementUrl,
+                 static_cast<char*>(nullptr));
+          _exit(127);
+        }
+        _exit(launcher < 0 ? 127 : 0);
       }
+      if (child > 0) waitpid(child, nullptr, 0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
@@ -1838,14 +1859,12 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   Display* display = Dpy(connection_);
   if (display == nullptr) return false;
 
-  {
-    std::lock_guard<std::mutex> lock(text_mutex_);
-    text_ = viewers == 0
-        ? (access_paused_.load() ? "||" : "ai")
-        : "\xE2\x97\x8F " + std::string(common::kAiDeskProductName) + ": " +
-              std::to_string(viewers) +
-              " viewer(s), " + std::to_string(controllers) + " controlling";
-  }
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  text_ = viewers == 0
+      ? (access_paused_.load() ? "||" : "ai")
+      : "\xE2\x97\x8F " + std::string(common::kAiDeskProductName) + ": " +
+            std::to_string(viewers) +
+            " viewer(s), " + std::to_string(controllers) + " controlling";
   viewers_.store(viewers);
   controllers_.store(controllers);
   if (viewers == 0) {
@@ -1854,13 +1873,13 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   }
 
   if (window_ != 0) {
-    ResizeDisclosure();
+    ResizeDisclosureLocked();
     return true;
   }
 
   const int screen = DefaultScreen(display);
   const int screen_width = DisplayWidth(display, screen);
-  const int width = DesiredWidth();
+  const int width = DesiredWidthLocked();
   const int x = screen_width - width - kDisclosureMargin;
   const int y = kDisclosureMargin;
 
@@ -1880,10 +1899,11 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
       kDisclosureHeight, 0, CopyFromParent, InputOutput, CopyFromParent,
       CWOverrideRedirect | CWBackPixel | CWEventMask, &attributes);
   if (window_ == 0) return false;
+  actual_window_width_ = width;
   gc_ = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(
       XCreateGC(display, window_, 0, nullptr)));
   XMapRaised(display, window_);
-  Draw();
+  DrawLocked();
 
   running_ = true;
   redraw_thread_ = std::thread(&X11DisclosureAdapter::RedrawLoop, this);
@@ -1897,17 +1917,22 @@ void X11DisclosureAdapter::Hide() noexcept {
 }
 
 void X11DisclosureAdapter::SetAccessPaused(bool paused) noexcept {
+  std::lock_guard<std::mutex> lock(state_mutex_);
   access_paused_ = paused;
   if (viewers_.load() == 0) {
-    std::lock_guard<std::mutex> lock(text_mutex_);
     text_ = paused ? "||" : "ai";
   }
-  Draw();
+  if (DesiredWidthLocked() != actual_window_width_) {
+    ResizeDisclosureLocked();
+  } else {
+    DrawLocked();
+  }
 }
 
 void X11DisclosureAdapter::DestroyWindow() noexcept {
   running_ = false;
   if (redraw_thread_.joinable()) redraw_thread_.join();
+  std::lock_guard<std::mutex> lock(state_mutex_);
   Display* display = Dpy(connection_);
   if (display != nullptr && window_ != 0) {
     if (gc_ != 0) XFreeGC(display, reinterpret_cast<GC>(gc_));

@@ -554,7 +554,8 @@ class DisclosureRoster {
       (void)admission_->Apply(macos::DisclosureEvent::kClosed, generation_);
   }
   void NotifyInputActivity() noexcept {
-    if (supervisor_ != nullptr) {
+    if (supervisor_ != nullptr && admission_ != nullptr &&
+        admission_->route_admissible()) {
       supervisor_->NotifyInputActivity();
     }
   }

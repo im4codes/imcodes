@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 
+#include "third_party/imcodes_remote_desktop/common/local_indicator_visuals.h"
 #include "third_party/imcodes_remote_desktop/worker_policy.h"
 
 namespace imcodes::rd {
@@ -88,7 +89,7 @@ class LocalIndicator {
   bool wts_registered_ = false;
   std::atomic<int> viewers_{0};
   std::atomic<int> controllers_{0};
-  std::atomic<std::int64_t> last_activity_ms_{0};
+  imcodes::remote_desktop::common::LocalIndicatorActivityState activity_state_{};
   std::atomic<bool> access_paused_{false};
   std::atomic<bool> stopping_{false};
   std::atomic<bool> confirming_stop_{false};

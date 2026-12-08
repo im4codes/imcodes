@@ -75,6 +75,7 @@ static NSImage *IMCodesIndicatorLogo() {
 @property(nonatomic) BOOL stopping;
 @property(nonatomic) std::uint32_t viewers;
 @property(nonatomic) std::uint32_t controllers;
+@property(nonatomic) std::int64_t burstStartMs;
 @property(nonatomic) std::int64_t lastActivityMs;
 @property(nonatomic) int activityFrame;
 @property(nonatomic, weak) IMCodesLocalDisclosureController *owner;
@@ -161,9 +162,9 @@ static NSImage *IMCodesIndicatorLogo() {
 
 - (CGFloat)desiredCollapsedWidth {
   if (_indicatorView == nil) return kIMCodesIndicatorCollapsedWidth;
-  const BOOL active =
-      imcodes::remote_desktop::common::LocalIndicatorActivityActive(
-          _indicatorView.lastActivityMs, IMCodesMonotonicNowMs());
+  const imcodes::remote_desktop::common::LocalIndicatorActivityState state{
+      _indicatorView.burstStartMs, _indicatorView.lastActivityMs};
+  const BOOL active = state.IsActive(IMCodesMonotonicNowMs());
   return static_cast<CGFloat>(
       imcodes::remote_desktop::common::LocalIndicatorCollapsedWidth(
           _indicatorView.viewers, _indicatorView.controllers, active));
@@ -231,9 +232,12 @@ static NSImage *IMCodesIndicatorLogo() {
 - (void)recordInputActivity {
   if (_indicatorView == nil) return;
   const std::int64_t now = IMCodesMonotonicNowMs();
-  _indicatorView.lastActivityMs = now;
-  _indicatorView.activityFrame =
-      imcodes::remote_desktop::common::LocalIndicatorActivityFrame(now, now);
+  imcodes::remote_desktop::common::LocalIndicatorActivityState state{
+      _indicatorView.burstStartMs, _indicatorView.lastActivityMs};
+  state.RecordEvent(now);
+  _indicatorView.burstStartMs = state.burst_start_ms;
+  _indicatorView.lastActivityMs = state.last_activity_ms;
+  _indicatorView.activityFrame = state.Frame(now);
   if (_indicatorView.collapsed &&
       [self desiredCollapsedWidth] != _presentedCollapsedWidth) {
     [self anchorToCorner];
@@ -259,12 +263,10 @@ static NSImage *IMCodesIndicatorLogo() {
     return;
   }
   const std::int64_t now = IMCodesMonotonicNowMs();
-  const BOOL active =
-      imcodes::remote_desktop::common::LocalIndicatorActivityActive(
-          _indicatorView.lastActivityMs, now);
-  _indicatorView.activityFrame =
-      imcodes::remote_desktop::common::LocalIndicatorActivityFrame(
-          _indicatorView.lastActivityMs, now);
+  const imcodes::remote_desktop::common::LocalIndicatorActivityState state{
+      _indicatorView.burstStartMs, _indicatorView.lastActivityMs};
+  const BOOL active = state.IsActive(now);
+  _indicatorView.activityFrame = state.Frame(now);
   if (!active) {
     [_activityTimer invalidate];
     _activityTimer = nil;
@@ -439,14 +441,16 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
           NSFontAttributeName : [NSFont boldSystemFontOfSize:18.0],
           NSForegroundColorAttributeName : border,
         }];
-    const BOOL activityActive =
-        imcodes::remote_desktop::common::LocalIndicatorActivityActive(
-            self.lastActivityMs, IMCodesMonotonicNowMs());
+    const std::int64_t now = IMCodesMonotonicNowMs();
+    const imcodes::remote_desktop::common::LocalIndicatorActivityState activityState{
+        self.burstStartMs, self.lastActivityMs};
+    const BOOL activityActive = activityState.IsActive(now);
+    const int frame = activityState.Frame(now);
     const std::string badge =
         imcodes::remote_desktop::common::LocalIndicatorBadgeText(self.viewers);
     if (self.viewers > 0 || self.controllers > 0 || activityActive) {
       IMCodesDrawTinyRobot(NSMakeRect(22.0, 8.0, 22.0, 22.0),
-                           self.activityFrame, activityActive, border, surface);
+                           frame, activityActive, border, surface);
       if (!badge.empty()) {
         const NSRect bubble = NSMakeRect(47.0, 7.0, 25.0, 24.0);
         [self fillRounded:bubble radius:24.0 fill:border border:border];
@@ -703,13 +707,13 @@ public:
           controller_.controllerLabel = controller;
           controller_.indicatorView = indicator;
           box_->controller = controller_;
-          NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-          id savedCollapsed = [defaults objectForKey:kIMCodesIndicatorCollapsedKey];
-          indicator.collapsed = savedCollapsed != nil
-              ? [defaults boolForKey:kIMCodesIndicatorCollapsedKey]
-              : YES;
+          // Always launch compact: never restore legacy persisted expanded state.
+          indicator.collapsed = YES;
         }
 
+        const std::uint32_t previousViewers = controller_.indicatorView.viewers;
+        const std::uint32_t previousControllers =
+            controller_.indicatorView.controllers;
         controller_.viewerLabel.stringValue =
             [NSString stringWithFormat:@"Viewers: %u", viewers];
         controller_.controllerLabel.stringValue =
@@ -717,6 +721,9 @@ public:
         controller_.indicatorView.viewers = viewers;
         controller_.indicatorView.controllers = controllers;
         controller_.indicatorView.stopping = NO;
+        if (viewers == 0 && (previousViewers > 0 || previousControllers > 0)) {
+          [controller_ applyCollapsed:YES persist:NO];
+        }
         // Re-anchor on every show: the screen layout may have changed since.
         [controller_ anchorToCorner];
         [controller_.indicatorView setNeedsDisplay:YES];

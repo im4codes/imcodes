@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../remote-desktop-common/latched_modifiers.h"
+#include "../remote-desktop-common/local_indicator_visuals.h"
 #include "../remote-desktop-common/platform_interfaces.h"
 #include "../remote-desktop-common/value_types.h"
 #include "linux_capability_probe.h"
@@ -256,25 +257,27 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
  private:
   void DestroyWindow() noexcept;
   void RedrawLoop();
-  void Draw();
-  void ResizeDisclosure();
-  [[nodiscard]] int DesiredWidth() const noexcept;
+  void DrawLocked();
+  void ResizeDisclosureLocked();
+  [[nodiscard]] int DesiredWidthLocked() const noexcept;
+  void SnapshotActivity(std::int64_t now_ms, bool* active, int* frame) const noexcept;
 
   std::shared_ptr<X11Connection> connection_;
+  mutable std::mutex state_mutex_;
+  mutable std::mutex activity_mutex_;
   unsigned long window_ = 0;   // X11 Window; kept opaque so Xlib stays out of this header.
   unsigned long gc_ = 0;       // X11 GC.
   std::thread redraw_thread_;
   std::atomic<bool> running_{false};
-  std::mutex text_mutex_;
   std::string text_;
   std::atomic<std::uint32_t> viewers_{0};
   std::atomic<std::uint32_t> controllers_{0};
   std::atomic<bool> access_paused_{false};
   std::atomic<bool> collapsed_{true};
   std::atomic<std::int64_t> collapse_deadline_ms_{0};
-  std::atomic<std::int64_t> last_activity_ms_{0};
-  int presented_width_ = 54;
-  int last_activity_frame_ = -1;
+  common::LocalIndicatorActivityState activity_state_{};
+  int actual_window_width_ = 54;
+  int last_drawn_frame_ = -1;
 };
 
 }  // namespace imcodes::remote_desktop::linux_platform
