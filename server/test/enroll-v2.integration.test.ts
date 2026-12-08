@@ -1016,6 +1016,207 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     }
   });
 
+  it('produces independent packages, trailers, and durable remote links for Linux x64 Headless vs Remote Desktop', async () => {
+    const app = buildApp({ controlledNodeTargetGroupEnabled: 'true' });
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const teamId = `grp_linux_rd_${hex(4)}`;
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [teamId, 'Linux RD Test Team', userId, Date.now()],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+      [teamId, userId, Date.now()],
+    );
+
+    // 1. Browser download: headless vs RD filename + GET /v2/download + POST /v2/install-payload
+    const browserHeadless = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+      }),
+    });
+    expect(browserHeadless.status).toBe(200);
+    const bhBody = await browserHeadless.json() as { ticket: string; filename: string; withRemoteDesktop?: boolean };
+    expect(bhBody.filename).toBe('imcodes-node-linux');
+    expect(bhBody.withRemoteDesktop).toBeUndefined();
+
+    const dlHeadless = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${bhBody.ticket}` },
+    });
+    expect(dlHeadless.status).toBe(200);
+    expect(dlHeadless.headers.get('content-disposition')).toBe('attachment; filename="imcodes-node-linux"');
+    const headlessTrailer = decodeEnrollmentTrailer(Buffer.from(await dlHeadless.arrayBuffer()))!;
+    expect(headlessTrailer.withRemoteDesktop).toBeUndefined();
+
+    const browserRd = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        withRemoteDesktop: true,
+      }),
+    });
+    expect(browserRd.status).toBe(200);
+    const brBody = await browserRd.json() as { ticket: string; filename: string; withRemoteDesktop?: boolean };
+    expect(brBody.filename).toBe('imcodes-node-linux-desktop');
+    expect(brBody.withRemoteDesktop).toBe(true);
+
+    const dlRd = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${brBody.ticket}` },
+    });
+    expect(dlRd.status).toBe(200);
+    expect(dlRd.headers.get('content-disposition')).toBe('attachment; filename="imcodes-node-linux-desktop"');
+    const rdTrailer = decodeEnrollmentTrailer(Buffer.from(await dlRd.arrayBuffer()))!;
+    expect(rdTrailer.withRemoteDesktop).toBe(true);
+
+    const payloadRdMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        withRemoteDesktop: true,
+      }),
+    });
+    const prBody = await payloadRdMint.json() as { ticket: string };
+    const installPayloadRes = await app.request('/api/enroll/v2/install-payload', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket: prBody.ticket, abiProfile: CONTROLLED_NODE_ABI_MODERN }),
+    });
+    expect(installPayloadRes.status).toBe(200);
+    const installPayload = await installPayloadRes.json() as { filename: string; enrollment: Record<string, unknown> };
+    expect(installPayload.filename).toBe('imcodes-node-linux-desktop');
+    expect(installPayload.enrollment.withRemoteDesktop).toBe(true);
+    expect(validateEnrollmentPayload(installPayload.enrollment).ok).toBe(true);
+
+    // 2. Durable remote_link independence (ungrouped + grouped) & independent revocation
+    const mintLink = async (opts: { withRemoteDesktop?: boolean; team?: string }) => {
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(opts.team ? { teamId: opts.team } : {}),
+          ...(opts.withRemoteDesktop ? { withRemoteDesktop: true } : {}),
+        }),
+      });
+      expect(res.status).toBe(200);
+      return await res.json() as { ticketId: string; ticket: string; filename: string; withRemoteDesktop?: boolean };
+    };
+
+    const ungroupedHeadless1 = await mintLink({});
+    const ungroupedRd1 = await mintLink({ withRemoteDesktop: true });
+    const ungroupedHeadless2 = await mintLink({});
+    const ungroupedRd2 = await mintLink({ withRemoteDesktop: true });
+    expect(ungroupedHeadless1.ticketId).not.toBe(ungroupedRd1.ticketId);
+    expect(ungroupedHeadless1.ticket).not.toBe(ungroupedRd1.ticket);
+    expect(ungroupedHeadless2.ticketId).toBe(ungroupedHeadless1.ticketId);
+    expect(ungroupedRd2.ticketId).toBe(ungroupedRd1.ticketId);
+    expect(ungroupedHeadless1.filename).toBe('imcodes-node-linux');
+    expect(ungroupedRd1.filename).toBe('imcodes-node-linux-desktop');
+
+    const groupedHeadless = await mintLink({ team: teamId });
+    const groupedRd = await mintLink({ team: teamId, withRemoteDesktop: true });
+    expect(groupedHeadless.ticketId).not.toBe(groupedRd.ticketId);
+    expect(groupedHeadless.ticketId).not.toBe(ungroupedHeadless1.ticketId);
+    expect(groupedRd.ticketId).not.toBe(ungroupedRd1.ticketId);
+
+    // GET /v2/tickets/remote-links exposes withRemoteDesktop accurately for all four independent links
+    const linksRes = await app.request('/api/enroll/v2/tickets/remote-links', {
+      headers: { authorization: `Bearer ${o.accountToken}` },
+    });
+    expect(linksRes.status).toBe(200);
+    const { links } = await linksRes.json() as {
+      links: Array<{ ticketId: string; withRemoteDesktop?: boolean; targetTeamId: string | null }>;
+    };
+    const byId = new Map(links.map((item) => [item.ticketId, item]));
+    expect(byId.get(ungroupedHeadless1.ticketId)?.withRemoteDesktop).toBe(false);
+    expect(byId.get(ungroupedRd1.ticketId)?.withRemoteDesktop).toBe(true);
+    expect(byId.get(groupedHeadless.ticketId)?.withRemoteDesktop).toBe(false);
+    expect(byId.get(groupedRd.ticketId)?.withRemoteDesktop).toBe(true);
+
+    // Revoking ungrouped headless link leaves ungrouped RD link & grouped links intact
+    const revokeHeadless = await app.request('/api/enroll/v2/ticket', {
+      method: 'DELETE',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(revokeHeadless.status).toBe(200);
+    expect(await revokeHeadless.json()).toEqual({ revoked: true });
+
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${ungroupedHeadless1.ticket}` },
+    })).status).toBe(401);
+
+    const rdStillActiveDl = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${ungroupedRd1.ticket}` },
+    });
+    expect(rdStillActiveDl.status).toBe(200);
+    expect(rdStillActiveDl.headers.get('content-disposition')).toBe('attachment; filename="imcodes-node-linux-desktop"');
+    expect(decodeEnrollmentTrailer(Buffer.from(await rdStillActiveDl.arrayBuffer()))?.withRemoteDesktop).toBe(true);
+
+    // Revoking grouped RD by mismatched ticketId edition filter fails closed; matching edition revokes cleanly
+    const mismatchById = await app.request('/api/enroll/v2/ticket', {
+      method: 'DELETE',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        ticketId: groupedRd.ticketId,
+        withRemoteDesktop: false,
+      }),
+    });
+    expect(mismatchById.status).toBe(200);
+    expect(await mismatchById.json()).toEqual({ revoked: false });
+
+    const matchById = await app.request('/api/enroll/v2/ticket', {
+      method: 'DELETE',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        ticketId: groupedRd.ticketId,
+        withRemoteDesktop: true,
+      }),
+    });
+    expect(matchById.status).toBe(200);
+    expect(await matchById.json()).toEqual({ revoked: true });
+
+    // Grouped headless link remained intact and can be revoked independently
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${groupedHeadless.ticket}` },
+    })).status).toBe(200);
+  });
+
   it('keeps the default and every unknown delivery on the short browser window', async () => {
     const app = buildApp();
     const userId = `u_${hex(4)}`;

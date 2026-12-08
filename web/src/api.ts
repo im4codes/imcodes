@@ -4663,6 +4663,8 @@ export interface ControlledNodeDownloadOptions {
   desktopWindow?: Window | null;
   /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
   teamId?: string;
+  /** Linux x64 only: request Remote Desktop Edition package instead of headless. */
+  withRemoteDesktop?: boolean;
 }
 
 /**
@@ -4723,9 +4725,12 @@ export async function downloadControlledNodeExecutable(
 
   try {
     const targetTeamId = opts.teamId?.trim() || undefined;
-    const ticket = targetTeamId
-      ? await mintControlledNodeExecutableTicket(selection, teamId, undefined, targetTeamId)
-      : await mintControlledNodeExecutableTicket(selection, teamId);
+    const withRemoteDesktop = opts.withRemoteDesktop === true;
+    const ticket = withRemoteDesktop
+      ? await mintControlledNodeExecutableTicket(selection, teamId, undefined, targetTeamId, { withRemoteDesktop: true })
+      : targetTeamId
+        ? await mintControlledNodeExecutableTicket(selection, teamId, undefined, targetTeamId)
+        : await mintControlledNodeExecutableTicket(selection, teamId);
     const url = buildControlledNodeBootstrapUrl(ticket.ticket, ticket.abiProfile);
     if (nativeRuntime) {
       const { Browser } = await import('@capacitor/browser');
@@ -4752,8 +4757,12 @@ export async function createControlledNodeRemoteInstallLink(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
   teamId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<{ url: string; expiresAt: number | null; ticketId: string }> {
   const { mintControlledNodeRemoteInstallLink } = await import('./api/machines.js');
+  if (options?.withRemoteDesktop) {
+    return mintControlledNodeRemoteInstallLink(selection, hostServerId, teamId, options);
+  }
   return teamId
     ? mintControlledNodeRemoteInstallLink(selection, hostServerId, teamId)
     : mintControlledNodeRemoteInstallLink(selection, hostServerId);
@@ -4773,8 +4782,12 @@ export async function revokeControlledNodeRemoteInstallLink(
   hostServerId?: string,
   teamId?: string,
   ticketId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<boolean> {
   const machines = await import('./api/machines.js');
+  if (options?.withRemoteDesktop) {
+    return machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, teamId, ticketId, options);
+  }
   if (ticketId) {
     return machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, undefined, ticketId);
   }

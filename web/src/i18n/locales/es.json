@@ -4711,7 +4711,7 @@
     "linux_edition_headless": "Edición sin entorno gráfico",
     "linux_edition_rd": "Edición Escritorio Remoto",
     "linux_edition_headless_desc": "Solo CLI ligero y agente del nodo (~3,7 MB, sin entorno de escritorio).",
-    "linux_edition_rd_desc": "Incluye el módulo de Escritorio Remoto y configura el escritorio al instalar con el comando (~23 MB).",
+    "linux_edition_rd_desc": "Paquete y enlace independientes para Escritorio Remoto: incluye el módulo y configura el escritorio (~23 MB).",
     "edition_rd_included": "Escritorio remoto incluido",
     "edition_headless_only": "Solo sin entorno gráfico",
     "auto_group_label": "Asignar grupo automáticamente",

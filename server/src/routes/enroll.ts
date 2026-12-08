@@ -78,6 +78,7 @@ import {
   CONTROLLED_NODE_TICKET_DELIVERY,
   CONTROLLED_NODE_TICKET_DELIVERY_VALUES,
   controlledNodeArtifactFilename,
+  controlledNodeArtifactFilenameForEdition,
   controlledNodeComputerUseHelperFilename,
   controlledNodeTicketTtlMs,
   controlledNodeTicketMaxConsumes,
@@ -274,8 +275,26 @@ const REVOKE_BY_ID_BODY = z
     arch: z.string().optional(),
     abiProfile: z.string().optional(),
     hostServerId: z.string().min(1).max(128).optional(),
+    withRemoteDesktop: z.boolean().optional(),
   })
   .strict();
+
+function resolveWithRemoteDesktopFlag(
+  os: string,
+  arch: string,
+  flag: boolean | undefined,
+): { ok: true; value: boolean } | { ok: false } {
+  if ((os === CONTROLLED_NODE_OS_WIN || os === CONTROLLED_NODE_OS_MAC) && flag === false) {
+    return { ok: false };
+  }
+  if (os === CONTROLLED_NODE_OS_LINUX && arch !== 'x64' && flag === true) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    value: os === CONTROLLED_NODE_OS_LINUX && arch === 'x64' && flag === true,
+  };
+}
 
 async function verifyTargetTeamAuthorizationInTx(
   tx: Database,
@@ -387,13 +406,11 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   if (!isControlledNodeOs(os) || !isControlledNodeArtifactArch(arch) || !isCanonicalControlledNodePair(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
-  if ((os === CONTROLLED_NODE_OS_WIN || os === CONTROLLED_NODE_OS_MAC) && parsed.data.withRemoteDesktop === false) {
+  const rdCheck = resolveWithRemoteDesktopFlag(os, arch, parsed.data.withRemoteDesktop);
+  if (!rdCheck.ok) {
     return c.json({ error: 'invalid_body' }, 400);
   }
-  if (os === CONTROLLED_NODE_OS_LINUX && arch !== 'x64' && parsed.data.withRemoteDesktop === true) {
-    return c.json({ error: 'invalid_body' }, 400);
-  }
-  const withRemoteDesktop = os === CONTROLLED_NODE_OS_LINUX && arch === 'x64' && parsed.data.withRemoteDesktop === true;
+  const withRemoteDesktop = rdCheck.value;
   if (hostServerId !== undefined) {
     // Only over a daemon this same user owns: the host link decides which entry
     // a browser will steer remote control to, so it must not be assignable to
@@ -497,15 +514,40 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   };
   const insertTicketRow = async (dbConn: Database): Promise<InsertedTicketRow | null> => {
     if (delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK) {
+      if (withRemoteDesktop) {
+        return dbConn.queryOne<InsertedTicketRow>(
+          `INSERT INTO controlled_node_enrollments_v2
+             (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, host_server_id, install_code_hash, abi_profile, abi_variants,
+              target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, $9, 0, $10, NULL, NULL, TRUE,
+                   $11, $12, NULL, $13, $14::jsonb, $15, $16, TRUE)
+           ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')), (COALESCE(stable_remote_binding_team_key, '')))
+             WHERE delivery = 'remote_link'
+               AND revoked_at IS NULL
+               AND encrypted_desktop_ticket IS NOT NULL
+           DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
+               target_team_id = COALESCE(EXCLUDED.target_team_id, controlled_node_enrollments_v2.target_team_id),
+               abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
+           RETURNING id, ticket_hash, encrypted_desktop_ticket AS issued_encrypted_ticket`,
+          [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
+           encryptedCode, encryptedTicket, delivery, maxConsumes, now,
+           hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants),
+           targetTeamId ?? null, targetTeamId ?? null],
+        );
+      }
       return targetTeamId !== undefined
         ? dbConn.queryOne<InsertedTicketRow>(
           `INSERT INTO controlled_node_enrollments_v2
              (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
-              encrypted_code, encrypted_ticket, encrypted_group_ticket, delivery, consumed_count,
-              max_consumes, ticket_expires_at, expires_at, reusable, created_at,
-              host_server_id, install_code_hash, abi_profile, abi_variants,
-              target_team_id, stable_remote_binding_team_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, 0, $10, NULL, NULL, TRUE, $11, $12, NULL, $13, $14::jsonb, $15, $16)
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, host_server_id, install_code_hash, abi_profile, abi_variants,
+              target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, NULL, $9, 0, $10, NULL, NULL, TRUE,
+                   $11, $12, NULL, $13, $14::jsonb, $15, $16, FALSE)
            ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')), stable_remote_binding_team_key)
              WHERE delivery = 'remote_link'
                AND revoked_at IS NULL
@@ -522,11 +564,12 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
         : dbConn.queryOne<InsertedTicketRow>(
           `INSERT INTO controlled_node_enrollments_v2
              (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
-              encrypted_code, encrypted_ticket, encrypted_group_ticket, delivery, consumed_count,
-              max_consumes, ticket_expires_at, expires_at, reusable, created_at,
-              host_server_id, install_code_hash, abi_profile, abi_variants,
-              target_team_id, stable_remote_binding_team_key)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, 0, $10, NULL, NULL, TRUE, $11, $12, NULL, $13, $14::jsonb, NULL, NULL)
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, host_server_id, install_code_hash, abi_profile, abi_variants,
+              target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, 0, $10, NULL, NULL, TRUE,
+                   $11, $12, NULL, $13, $14::jsonb, NULL, NULL, FALSE)
            ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')))
              WHERE delivery = 'remote_link'
                AND revoked_at IS NULL
@@ -545,13 +588,13 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
           encrypted_code, encrypted_ticket, encrypted_group_ticket, delivery, consumed_count,
           max_consumes, ticket_expires_at, expires_at, reusable, created_at,
           host_server_id, install_code_hash, abi_profile, abi_variants,
-          target_team_id, stable_remote_binding_team_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb, $16, NULL)
+          target_team_id, stable_remote_binding_team_key, with_remote_desktop)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb, $16, NULL, $17)
        RETURNING id, ticket_hash, NULL::text AS issued_encrypted_ticket`,
       [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
        encryptedCode, delivery, maxConsumes, ticketExpiresAt, now,
        hostServerId ?? null, installCodeHash, ticketProfile, JSON.stringify(abiVariants),
-       targetTeamId ?? null],
+       targetTeamId ?? null, withRemoteDesktop],
     );
   };
 
@@ -636,6 +679,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     )
     : null;
 
+  const responseFilename = controlledNodeArtifactFilenameForEdition(requestedDescriptor.filename, withRemoteDesktop);
   return c.json({
     ticketId: inserted.id,
     ticket: issuedTicket,
@@ -644,7 +688,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     arch,
     ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
     ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
-    filename: requestedDescriptor.filename,
+    filename: responseFilename,
     sizeBytes: requestedDescriptor.sizeBytes,
     sha256: requestedDescriptor.sha256,
     maxConsumes,
@@ -670,6 +714,7 @@ enrollRoutes.get(CONTROLLED_NODE_REMOTE_LINKS_SUBPATH, requireAuth(), async (c) 
     os: string;
     arch: string;
     abi_profile: unknown;
+    with_remote_desktop: boolean;
     host_server_id: string | null;
     target_team_id: string | null;
     stable_remote_binding_team_key: string | null;
@@ -677,7 +722,7 @@ enrollRoutes.get(CONTROLLED_NODE_REMOTE_LINKS_SUBPATH, requireAuth(), async (c) 
     member_role: string | null;
     created_at: string | number;
   }>(
-    `SELECT e.id, e.os, e.arch, e.abi_profile, e.host_server_id,
+    `SELECT e.id, e.os, e.arch, e.abi_profile, e.with_remote_desktop, e.host_server_id,
             e.target_team_id, e.stable_remote_binding_team_key,
             t.name AS team_name, tm.role AS member_role, e.created_at
        FROM controlled_node_enrollments_v2 e
@@ -686,7 +731,7 @@ enrollRoutes.get(CONTROLLED_NODE_REMOTE_LINKS_SUBPATH, requireAuth(), async (c) 
       WHERE e.owner_user_id = $1
         AND e.delivery = 'remote_link'
         AND e.revoked_at IS NULL
-        AND (e.encrypted_ticket IS NOT NULL OR e.encrypted_group_ticket IS NOT NULL)
+        AND (e.encrypted_ticket IS NOT NULL OR e.encrypted_group_ticket IS NOT NULL OR e.encrypted_desktop_ticket IS NOT NULL)
         AND e.host_server_id IS NOT DISTINCT FROM $2
       ORDER BY e.created_at ASC`,
     [userId, hostServerId],
@@ -728,6 +773,7 @@ enrollRoutes.get(CONTROLLED_NODE_REMOTE_LINKS_SUBPATH, requireAuth(), async (c) 
       os: row.os,
       arch: row.arch,
       abiProfile: normalizeControlledNodeAbiProfile(row.abi_profile) ?? CONTROLLED_NODE_ABI_MODERN,
+      withRemoteDesktop: Boolean(row.with_remote_desktop),
       hostServerId: row.host_server_id,
       targetTeamId: isVisibleActiveTeam ? row.target_team_id : null,
       teamName: isVisibleActiveTeam ? row.team_name : null,
@@ -754,7 +800,7 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
   const byIdParsed = REVOKE_BY_ID_BODY.safeParse(body);
   const now = Date.now();
   if (byIdParsed.success) {
-    const { ticketId, os, arch, hostServerId, abiProfile } = byIdParsed.data;
+    const { ticketId, os, arch, hostServerId, abiProfile, withRemoteDesktop } = byIdParsed.data;
     if (os !== undefined && !isControlledNodeOs(os)) return c.json({ error: 'invalid_body' }, 400);
     if (arch !== undefined && !isControlledNodeArtifactArch(arch)) return c.json({ error: 'invalid_body' }, 400);
     if (os !== undefined && arch !== undefined) {
@@ -764,6 +810,9 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
       if (!isCanonicalControlledNodePair(os, arch, normalizedAbi)) {
         return c.json({ error: 'invalid_body' }, 400);
       }
+      if (!resolveWithRemoteDesktopFlag(os, arch, withRemoteDesktop).ok) {
+        return c.json({ error: 'invalid_body' }, 400);
+      }
     }
     const revoked = await (c.env.DB as Database).queryOne<{ id: string; os: string; arch: string; host_server_id: string | null }>(
       `UPDATE controlled_node_enrollments_v2
@@ -771,13 +820,14 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
         WHERE id = $2
           AND owner_user_id = $3
           AND delivery = 'remote_link'
-          AND (encrypted_ticket IS NOT NULL OR encrypted_group_ticket IS NOT NULL)
+          AND (encrypted_ticket IS NOT NULL OR encrypted_group_ticket IS NOT NULL OR encrypted_desktop_ticket IS NOT NULL)
           AND revoked_at IS NULL
           AND ($4::text IS NULL OR os = $4)
           AND ($5::text IS NULL OR arch = $5)
           AND ($6::text IS NULL OR host_server_id IS NOT DISTINCT FROM $6)
+          AND ($7::boolean IS NULL OR with_remote_desktop = $7)
         RETURNING id, os, arch, host_server_id`,
-      [now, ticketId, userId, os ?? null, arch ?? null, hostServerId ?? null],
+      [now, ticketId, userId, os ?? null, arch ?? null, hostServerId ?? null, withRemoteDesktop ?? null],
     );
     if (revoked) {
       await logAudit({
@@ -796,39 +846,57 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
   const deleteAbiProfile = parsed.data.abiProfile === undefined
     ? CONTROLLED_NODE_ABI_EDGE
     : normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
+  const deleteRdCheck = resolveWithRemoteDesktopFlag(os, arch, parsed.data.withRemoteDesktop);
   if (parsed.data.delivery !== CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     || !isControlledNodeOs(os)
     || !isControlledNodeArtifactArch(arch)
-    || !isCanonicalControlledNodePair(os, arch, deleteAbiProfile)) {
+    || !isCanonicalControlledNodePair(os, arch, deleteAbiProfile)
+    || !deleteRdCheck.ok) {
     return c.json({ error: 'invalid_body' }, 400);
   }
+  const deleteWithRemoteDesktop = deleteRdCheck.value;
 
   const revoked = await (c.env.DB as Database).queryOne<{ id: string }>(
-    teamId !== undefined
+    deleteWithRemoteDesktop
       ? `UPDATE controlled_node_enrollments_v2
             SET revoked_at = $1
           WHERE owner_user_id = $2
             AND os = $3
             AND arch = $4
             AND host_server_id IS NOT DISTINCT FROM $5
-            AND stable_remote_binding_team_key = $6
+            AND stable_remote_binding_team_key IS NOT DISTINCT FROM $6
+            AND with_remote_desktop = TRUE
             AND delivery = 'remote_link'
-            AND encrypted_group_ticket IS NOT NULL
+            AND encrypted_desktop_ticket IS NOT NULL
             AND revoked_at IS NULL
           RETURNING id`
-      : `UPDATE controlled_node_enrollments_v2
-            SET revoked_at = $1
-          WHERE owner_user_id = $2
-            AND os = $3
-            AND arch = $4
-            AND host_server_id IS NOT DISTINCT FROM $5
-            AND stable_remote_binding_team_key IS NULL
-            AND delivery = 'remote_link'
-            AND encrypted_ticket IS NOT NULL
-            AND revoked_at IS NULL
-          RETURNING id`,
-    teamId !== undefined
-      ? [now, userId, os, arch, hostServerId ?? null, teamId]
+      : teamId !== undefined
+        ? `UPDATE controlled_node_enrollments_v2
+              SET revoked_at = $1
+            WHERE owner_user_id = $2
+              AND os = $3
+              AND arch = $4
+              AND host_server_id IS NOT DISTINCT FROM $5
+              AND stable_remote_binding_team_key = $6
+              AND with_remote_desktop = FALSE
+              AND delivery = 'remote_link'
+              AND encrypted_group_ticket IS NOT NULL
+              AND revoked_at IS NULL
+            RETURNING id`
+        : `UPDATE controlled_node_enrollments_v2
+              SET revoked_at = $1
+            WHERE owner_user_id = $2
+              AND os = $3
+              AND arch = $4
+              AND host_server_id IS NOT DISTINCT FROM $5
+              AND stable_remote_binding_team_key IS NULL
+              AND with_remote_desktop = FALSE
+              AND delivery = 'remote_link'
+              AND encrypted_ticket IS NOT NULL
+              AND revoked_at IS NULL
+            RETURNING id`,
+    deleteWithRemoteDesktop || teamId !== undefined
+      ? [now, userId, os, arch, hostServerId ?? null, teamId ?? null]
       : [now, userId, os, arch, hostServerId ?? null],
   );
   if (revoked) {
@@ -1204,6 +1272,7 @@ interface PreparedEnrollmentConsume {
   downloadArch: ControlledNodeArtifactArch;
   reservation: DownloadCommit;
   descriptor: ArtifactDescriptor;
+  filename: string;
   encryptionKey: string;
   enrollmentBlob: EnrollmentBlob;
 }
@@ -1290,10 +1359,14 @@ async function prepareVerifiedEnrollmentConsume(
   }
   let enrollCode: string;
   let serverUrl: string;
+  let withRemoteDesktop = false;
   try {
     const decrypted = decryptBotConfig(reservation.encryptedCode, encryptionKey);
     enrollCode = decrypted.enrollCode;
     serverUrl = decrypted.serverUrl;
+    withRemoteDesktop = downloadOs === CONTROLLED_NODE_OS_LINUX
+      && downloadArch === 'x64'
+      && decrypted.withRemoteDesktop === 'true';
     if (!enrollCode || !serverUrl || !isAllowedServerUrl(serverUrl)) {
       throw new Error('decrypted_ticket_payload_invalid');
     }
@@ -1337,12 +1410,14 @@ async function prepareVerifiedEnrollmentConsume(
     downloadArch,
     reservation,
     descriptor: v.descriptor,
+    filename: controlledNodeArtifactFilenameForEdition(v.descriptor.filename, withRemoteDesktop),
     encryptionKey,
     enrollmentBlob: {
       serverUrl,
       enrollToken: enrollCode,
       ...(profile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile: profile } : {}),
       ...(ownerName ? { ownerName } : {}),
+      ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
     },
   };
 }
@@ -1409,8 +1484,7 @@ async function consumeAndStream(c: Context, rawTicket: string, rawProfile?: unkn
   const prepared = await prepareVerifiedEnrollmentConsume(c, rawTicket, rawProfile);
   if (!prepared.ok) return prepared.response;
 
-  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, enrollmentBlob } = prepared;
-  const filename = descriptor.filename;
+  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, filename, enrollmentBlob } = prepared;
   const actualSize = descriptor.sizeBytes;
   let trailer: Buffer;
   try {
@@ -1535,7 +1609,7 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
   const prepared = await prepareVerifiedEnrollmentConsume(c, rawTicket, rawProfile);
   if (!prepared.ok) return prepared.response;
 
-  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, encryptionKey, enrollmentBlob } = prepared;
+  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, filename, encryptionKey, enrollmentBlob } = prepared;
   try {
     const committed = await commitAttempt(c.env.DB as Database, reservation, now);
     if (!committed) throw new Error('download_attempt_not_reserved');
@@ -1568,7 +1642,7 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
   const [artifactUrl, ...fallbackArtifactUrls] = [...external.map(({ url }) => url), originUrl];
   const payload: ControlledNodeInstallPayloadResponse = {
     artifactUrl,
-    filename: descriptor.filename,
+    filename,
     ...(fallbackArtifactUrls.length ? { fallbackArtifactUrls } : {}),
     sha256: descriptor.sha256,
     sizeBytes: descriptor.sizeBytes,

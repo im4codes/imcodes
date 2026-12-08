@@ -4549,4 +4549,115 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(container.textContent).not.toContain('Alpha Lab');
     expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).toBeNull();
   });
+
+  it('toggles Linux x64 between Headless and Remote Desktop editions independently across download, link, command, revoke, and stale links', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    installClipboardStub();
+    try {
+      listControlledNodeRemoteInstallLinks.mockResolvedValueOnce([
+      {
+        ticketId: 'stale-linux-rd-1',
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        withRemoteDesktop: true,
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'deleted',
+        createdAt: 1,
+      },
+    ]);
+    const view = renderInstallTab();
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="controlled-nodes-linux-edition-toggle"]')).not.toBeNull();
+    });
+
+    const firstLinuxCard = view.container.querySelector('.controlled-nodes-download-item.is-linux')!;
+    const metaEl = firstLinuxCard.querySelector('.controlled-nodes-artifact-meta')!;
+    expect(metaEl.textContent).toContain('imcodes-edge-linux');
+    expect(metaEl.textContent).not.toContain('imcodes-edge-linux-desktop');
+
+    // Stale remote link lists Linux RD edition and revokes with { withRemoteDesktop: true }.
+    const staleRow = view.container.querySelector('.controlled-nodes-stale-link-row')!;
+    expect(staleRow).not.toBeNull();
+    fireEvent.click(staleRow.querySelector('button')!);
+    await waitFor(() => {
+      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+        undefined,
+        undefined,
+        'stale-linux-rd-1',
+        { withRemoteDesktop: true },
+      );
+    });
+    revokeControlledNodeRemoteInstallLink.mockClear();
+
+    // Switch to Linux Remote Desktop Edition.
+    fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+    expect(view.getByTestId('controlled-nodes-linux-edition-rd').getAttribute('aria-checked')).toBe('true');
+    expect(metaEl.textContent).toContain('imcodes-edge-linux-desktop');
+
+    // Download passes withRemoteDesktop: true.
+    fireEvent.click(firstLinuxCard.querySelector('.controlled-nodes-download-btn')!);
+    await waitFor(() => {
+      expect(downloadControlledNodeExecutable).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+        '',
+        { desktopWindow: expect.any(Object), withRemoteDesktop: true },
+      );
+    });
+
+    // Copy install link passes withRemoteDesktop: true and renders copied state on RD only.
+    fireEvent.click(firstLinuxCard.querySelector('.controlled-nodes-copy-link-btn')!);
+    await waitFor(() => {
+      expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+        undefined,
+        undefined,
+        { withRemoteDesktop: true },
+      );
+      expect(firstLinuxCard.querySelector('.controlled-nodes-copy-link-btn')?.textContent)
+        .toBe('controlled_nodes.copy_install_link_copied');
+    });
+
+    // Copy install command passes withRemoteDesktop: true.
+    fireEvent.click(firstLinuxCard.querySelector('.controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+        undefined,
+        undefined,
+        { withRemoteDesktop: true },
+      );
+      expect(firstLinuxCard.querySelector('.controlled-nodes-copy-command-btn')?.textContent)
+        .toBe('controlled_nodes.copy_install_command_copied');
+    });
+
+    // Toggling back to Headless shows independent (uncopied) button state & imcodes-edge-linux filename.
+    fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+    expect(metaEl.textContent).toContain('imcodes-edge-linux');
+    expect(metaEl.textContent).not.toContain('imcodes-edge-linux-desktop');
+    expect(firstLinuxCard.querySelector('.controlled-nodes-copy-link-btn')?.textContent)
+      .toBe('controlled_nodes.copy_install_link');
+    expect(firstLinuxCard.querySelector('.controlled-nodes-copy-command-btn')?.textContent)
+      .toBe('controlled_nodes.copy_install_command');
+
+    // Switch back to RD and click Revoke Install Link -> passes withRemoteDesktop: true.
+    fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+    fireEvent.click(firstLinuxCard.querySelector('.controlled-nodes-revoke-link-btn')!);
+    await waitFor(() => {
+      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
+        { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+        undefined,
+        undefined,
+        undefined,
+        { withRemoteDesktop: true },
+      );
+    });
+    } finally {
+      removeClipboardStub();
+      confirmSpy.mockRestore();
+    }
+  });
 });

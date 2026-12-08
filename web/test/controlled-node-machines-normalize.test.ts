@@ -20,11 +20,14 @@ import {
   daemonRemoteDesktopMachine,
   listAvailableExecutables,
   listControllableMachines,
+  listControlledNodeRemoteInstallLinks,
   mintControlledNodeExecutableTicket,
   mintControlledNodeInstallCommand,
+  mintControlledNodeRemoteInstallLink,
+  revokeControlledNodeRemoteInstallLink,
   selectPreferredControlledNodeDownloadTargets,
 } from '../src/api/machines.js';
-import { configureExpectedUserId } from '../src/api.js';
+import { configureExpectedUserId, downloadControlledNodeExecutable } from '../src/api.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_ID_MIN } from '../../shared/controlled-node-identity.js';
 import { REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '../../shared/remote-desktop-access.js';
@@ -657,5 +660,114 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
     );
     const armReq = JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body) as Record<string, unknown>;
     expect('withRemoteDesktop' in armReq).toBe(false);
+  });
+
+  it('forwards withRemoteDesktop for Linux x64 download, remote link, list, and revoke without leaking to headless', async () => {
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-link-rd',
+      ticketId: 'tid-link-rd',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-desktop',
+      sizeBytes: 24_000_000,
+      sha256: VALID_SHA256,
+      expiresAt: null,
+      ownerUserId: 'user-rock',
+      delivery: 'remote_link',
+      withRemoteDesktop: true,
+    });
+    const link = await mintControlledNodeRemoteInstallLink(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      'team-rd',
+      { withRemoteDesktop: true },
+    );
+    expect(link.ticketId).toBe('tid-link-rd');
+    expect(JSON.parse((apiFetch.mock.calls[0]?.[1] as { body: string }).body)).toMatchObject({
+      os: 'linux',
+      arch: 'x64',
+      delivery: 'remote_link',
+      teamId: 'team-rd',
+      withRemoteDesktop: true,
+    });
+
+    apiFetch.mockResolvedValueOnce({
+      links: [
+        {
+          ticketId: 'tid-link-headless',
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          withRemoteDesktop: false,
+          hostServerId: null,
+          targetTeamId: null,
+          teamName: null,
+          teamStatus: 'ungrouped',
+          createdAt: 1,
+        },
+        {
+          ticketId: 'tid-link-rd',
+          os: 'linux',
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          withRemoteDesktop: true,
+          hostServerId: null,
+          targetTeamId: 'team-rd',
+          teamName: 'RD Team',
+          teamStatus: 'active',
+          createdAt: 2,
+        },
+      ],
+    });
+    const listed = await listControlledNodeRemoteInstallLinks();
+    expect(listed.map((item) => [item.ticketId, item.withRemoteDesktop])).toEqual([
+      ['tid-link-headless', false],
+      ['tid-link-rd', true],
+    ]);
+
+    apiFetch.mockResolvedValueOnce({ revoked: true });
+    expect(await revokeControlledNodeRemoteInstallLink(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      'team-rd',
+      undefined,
+      { withRemoteDesktop: true },
+    )).toBe(true);
+    expect(JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body)).toMatchObject({
+      os: 'linux',
+      arch: 'x64',
+      delivery: 'remote_link',
+      teamId: 'team-rd',
+      withRemoteDesktop: true,
+    });
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-browser-rd',
+      ticketId: 'tid-browser-rd',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-desktop',
+      sizeBytes: 24_000_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      withRemoteDesktop: true,
+    });
+    const fakeWin = { closed: false, location: { href: '' }, close: vi.fn() } as unknown as Window;
+    const dlTicket = await downloadControlledNodeExecutable(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      '',
+      { desktopWindow: fakeWin, withRemoteDesktop: true },
+    );
+    expect(dlTicket.filename).toBe('imcodes-edge-linux-desktop');
+    expect(JSON.parse((apiFetch.mock.calls[3]?.[1] as { body: string }).body)).toMatchObject({
+      os: 'linux',
+      arch: 'x64',
+      withRemoteDesktop: true,
+    });
   });
 });

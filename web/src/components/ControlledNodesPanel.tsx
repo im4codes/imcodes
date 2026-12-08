@@ -7,6 +7,8 @@ import {
 } from '@shared/controlled-node-abi.js';
 import {
   CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
+  controlledNodeArtifactFilename,
+  controlledNodeArtifactFilenameForEdition,
   isControlledNodeArtifactArch,
   isControlledNodeOs,
 } from '@shared/controlled-node-artifacts.js';
@@ -175,13 +177,35 @@ function formatPresenceTimestamp(value: number | undefined, formatter: Intl.Date
   return formatter.format(value);
 }
 
+function isLinuxX64Target(target: ControlledNodeArtifactSelection): boolean {
+  return target.os === 'linux' && target.arch === 'x64';
+}
+
+function artifactEditionKey(
+  target: ControlledNodeArtifactSelection,
+  withRemoteDesktop = false,
+): string {
+  const base = artifactSelectionKey(target);
+  return isLinuxX64Target(target) && withRemoteDesktop ? `${base}:desktop` : base;
+}
+
 function artifactMetaLine(
   artifact: ControlledNodeArtifactMetadata | undefined,
   t: (key: string, opts?: Record<string, string>) => string,
+  target?: ControlledNodeArtifactSelection,
+  withRemoteDesktop = false,
 ): string | null {
   if (!artifact) return null;
   const parts: string[] = [];
   parts.push(artifact.arch);
+  if (target && isLinuxX64Target(target)) {
+    const baseFilename = artifact.filename
+      || controlledNodeArtifactFilename(target.os, target.arch, target.abiProfile)
+      || undefined;
+    if (baseFilename) {
+      parts.push(controlledNodeArtifactFilenameForEdition(baseFilename, withRemoteDesktop));
+    }
+  }
   if (artifact.sizeBytes > 0) parts.push(formatByteSize(artifact.sizeBytes));
   if (parts.length === 0) return null;
   return t('controlled_nodes.artifact_meta', { detail: parts.join(' · ') });
@@ -1059,7 +1083,8 @@ export function ControlledNodesPanel({
   }, [machineScopeArgs, refreshPresence, t]);
 
   const onDownload = async (target: ControlledNodeArtifactSelection) => {
-    const key = artifactSelectionKey(target);
+    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+    const key = artifactEditionKey(target, withRemoteDesktop);
     setDownloadError(null);
     setDownloadingKey(key);
     let desktopWindow: Window | null = null;
@@ -1073,7 +1098,11 @@ export function ControlledNodesPanel({
       }
     }
     try {
-      const downloadOpts = effectiveInstallTeamId ? { desktopWindow, teamId: effectiveInstallTeamId } : { desktopWindow };
+      const downloadOpts = {
+        desktopWindow,
+        ...(effectiveInstallTeamId ? { teamId: effectiveInstallTeamId } : {}),
+        ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
+      };
       const ticket = await downloadControlledNodeExecutable(target, '', downloadOpts);
       const expiresAt = ticket.expiresAt;
       if (expiresAt !== null) {
@@ -1110,7 +1139,8 @@ export function ControlledNodesPanel({
    * the download ticket, so it can be read off a screen or dictated.
    */
   const onCopyInstallCommand = async (target: ControlledNodeArtifactSelection) => {
-    const key = artifactSelectionKey(target);
+    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+    const key = artifactEditionKey(target, withRemoteDesktop);
     if (commandKey) return;
     setDownloadError(null);
     setCommandKey(key);
@@ -1119,7 +1149,6 @@ export function ControlledNodesPanel({
       // page write to the clipboard while the tap still counts, and awaiting
       // the network spends that -- which is why this button worked on Android
       // and told iPhone users to check permissions they never lacked.
-      const withRemoteDesktop = target.os === 'linux' && target.arch === 'x64' && linuxX64WithRemoteDesktop;
       const pending = (withRemoteDesktop
         ? createControlledNodeInstallCommand(target, undefined, effectiveInstallTeamId || undefined, { withRemoteDesktop: true })
         : effectiveInstallTeamId
@@ -1152,15 +1181,18 @@ export function ControlledNodesPanel({
   };
 
   const onCopyInstallLink = async (target: ControlledNodeArtifactSelection) => {
-    const key = artifactSelectionKey(target);
+    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+    const key = artifactEditionKey(target, withRemoteDesktop);
     if (linkingKey) return;
     setDownloadError(null);
     setLinkingKey(key);
     try {
       // Same as the command button above: engage the clipboard inside the tap.
-      const minting = effectiveInstallTeamId
-        ? createControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId)
-        : createControlledNodeRemoteInstallLink(target);
+      const minting = withRemoteDesktop
+        ? createControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId || undefined, { withRemoteDesktop: true })
+        : effectiveInstallTeamId
+          ? createControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId)
+          : createControlledNodeRemoteInstallLink(target);
       const copyResult = new Promise<boolean>((resolve) => {
         copyToClipboardWhenReady(minting.then((minted) => minted.url), () => resolve(true), () => resolve(false));
       });
@@ -1198,15 +1230,20 @@ export function ControlledNodesPanel({
   };
 
   const onRevokeInstallLink = async (target: ControlledNodeArtifactSelection) => {
-    const key = artifactSelectionKey(target);
+    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+    const key = artifactEditionKey(target, withRemoteDesktop);
     if (revokingLinkKey || revokingStaleTicketId) return;
     if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
     setRevokingLinkKey(key);
     setDownloadError(null);
     try {
-      const revoked = await (effectiveInstallTeamId
-        ? revokeControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId)
-        : revokeControlledNodeRemoteInstallLink(target));
+      const revoked = await (withRemoteDesktop
+        ? revokeControlledNodeRemoteInstallLink(
+          target, undefined, effectiveInstallTeamId || undefined, undefined, { withRemoteDesktop: true },
+        )
+        : effectiveInstallTeamId
+          ? revokeControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId)
+          : revokeControlledNodeRemoteInstallLink(target));
       // Revocation targets the durable binding, never a bearer held in Web
       // state. Clear only non-secret presentation state for this artifact.
       setLinkExpiryByKey((prev) => {
@@ -1250,12 +1287,20 @@ export function ControlledNodesPanel({
     setDownloadError(null);
     try {
       const abi = normalizeControlledNodeAbiProfile(link.abiProfile) ?? CONTROLLED_NODE_ABI_MODERN;
-      const revoked = await revokeControlledNodeRemoteInstallLink(
-        { os: link.os, arch: link.arch, abiProfile: abi as ControlledNodeAbiProfile },
-        link.hostServerId ?? undefined,
-        undefined,
-        link.ticketId,
-      );
+      const revoked = link.withRemoteDesktop
+        ? await revokeControlledNodeRemoteInstallLink(
+          { os: link.os, arch: link.arch, abiProfile: abi as ControlledNodeAbiProfile },
+          link.hostServerId ?? undefined,
+          undefined,
+          link.ticketId,
+          { withRemoteDesktop: true },
+        )
+        : await revokeControlledNodeRemoteInstallLink(
+          { os: link.os, arch: link.arch, abiProfile: abi as ControlledNodeAbiProfile },
+          link.hostServerId ?? undefined,
+          undefined,
+          link.ticketId,
+        );
       if (!revoked) {
         setDownloadError(t('controlled_nodes.revoke_install_link_none'));
       } else {
@@ -2557,8 +2602,10 @@ export function ControlledNodesPanel({
         )}
         <div class="controlled-nodes-downloads">
           {visibleTargets.map((target) => {
-            const key = artifactSelectionKey(target);
-            const meta = artifactMetaLine(findArtifactForTarget(artifacts, target), t);
+            const isLinuxX64 = isLinuxX64Target(target);
+            const rowWithRemoteDesktop = isLinuxX64 && linuxX64WithRemoteDesktop;
+            const key = artifactEditionKey(target, rowWithRemoteDesktop);
+            const meta = artifactMetaLine(findArtifactForTarget(artifacts, target), t, target, rowWithRemoteDesktop);
             const expiry = ticketExpiryByKey[key];
             const isDownloading = downloadingKey === key;
             const isLinking = linkingKey === key;
@@ -2570,11 +2617,10 @@ export function ControlledNodesPanel({
             const linkExpiry = linkExpiryByKey[key];
             const rowBusy = isDownloading || isLinking || isRevokingLink || isCommanding;
             const platform = PLATFORM_PRESENTATION[target.os];
-            const isLinuxX64 = target.os === 'linux' && target.arch === 'x64';
             const isLinuxArm64 = target.os === 'linux' && target.arch === 'arm64';
             const includesRemoteDesktop = target.os === 'win' || target.os === 'mac';
             return (
-              <div key={key} class={`controlled-nodes-download-item is-${target.os}`}>
+              <div key={artifactSelectionKey(target)} class={`controlled-nodes-download-item is-${target.os}`}>
                 <div class="controlled-nodes-platform">
                   <span class="controlled-nodes-platform-glyph" aria-hidden="true">{platform.glyph}</span>
                   <div class="controlled-nodes-platform-copy">
@@ -2614,7 +2660,6 @@ export function ControlledNodesPanel({
                         data-testid="controlled-nodes-linux-edition-headless"
                         onClick={() => {
                           setLinuxX64WithRemoteDesktop(false);
-                          setCopiedCommandKey((current) => (current === key ? null : current));
                         }}
                       >
                         {t('controlled_nodes.linux_edition_headless')}
@@ -2627,7 +2672,6 @@ export function ControlledNodesPanel({
                         data-testid="controlled-nodes-linux-edition-rd"
                         onClick={() => {
                           setLinuxX64WithRemoteDesktop(true);
-                          setCopiedCommandKey((current) => (current === key ? null : current));
                         }}
                       >
                         {t('controlled_nodes.linux_edition_rd')}
@@ -2720,8 +2764,11 @@ export function ControlledNodesPanel({
             <div class="controlled-nodes-stale-links-list">
               {staleRemoteLinks.map((link) => {
                 const platformOs = isControlledNodeOs(link.os) ? link.os : null;
+                const editionDetail = platformOs === 'linux' && link.arch === 'x64'
+                  ? ` · ${t(link.withRemoteDesktop ? 'controlled_nodes.linux_edition_rd' : 'controlled_nodes.linux_edition_headless')}`
+                  : '';
                 const platformName = platformOs
-                  ? `${PLATFORM_PRESENTATION[platformOs].name} (${link.arch})`
+                  ? `${PLATFORM_PRESENTATION[platformOs].name} (${link.arch}${editionDetail})`
                   : `${link.os} (${link.arch})`;
                 const label = link.teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.DELETED
                   ? t('controlled_nodes.stale_link_deleted', { platform: platformName })

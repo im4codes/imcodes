@@ -53,6 +53,7 @@ const ENROLLMENT_PAYLOAD_KEYS = new Set([
   'enrollToken',
   'abiProfile',
   'ownerName',
+  'withRemoteDesktop',
 ]);
 
 function normalizeEnrollmentServerOrigin(raw: unknown): string | null {
@@ -103,9 +104,13 @@ export function validateEnrollmentPayload(raw: unknown): EnvelopeValidation<Enro
   if (r.ownerName !== undefined && typeof r.ownerName !== 'string') {
     return { ok: false, error: 'invalid_ownerName' };
   }
+  if (r.withRemoteDesktop !== undefined && typeof r.withRemoteDesktop !== 'boolean') {
+    return { ok: false, error: 'invalid_withRemoteDesktop' };
+  }
   const ownerName = typeof r.ownerName === 'string'
     ? sanitizeEnrollmentOwnerName(r.ownerName)
     : '';
+  const withRemoteDesktop = r.withRemoteDesktop === true;
   return {
     ok: true,
     value: {
@@ -113,6 +118,7 @@ export function validateEnrollmentPayload(raw: unknown): EnvelopeValidation<Enro
       enrollToken: r.enrollToken,
       ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
       ...(ownerName ? { ownerName } : {}),
+      ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
     },
   };
 }

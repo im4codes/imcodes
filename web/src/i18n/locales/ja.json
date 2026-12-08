@@ -4711,7 +4711,7 @@
     "linux_edition_headless": "ヘッドレス版",
     "linux_edition_rd": "リモートデスクトップ版",
     "linux_edition_headless_desc": "軽量の CLI とノードエージェントのみ（約 3.7 MB、デスクトップなし）。",
-    "linux_edition_rd_desc": "ワンラインインストール時にリモートデスクトップとデスクトップ環境を自動構成（約 23 MB）。",
+    "linux_edition_rd_desc": "独立したリモートデスクトップ版パッケージとリンク：遠隔操作ワーカーとデスクトップ環境を自動構成（約 23 MB）。",
     "edition_rd_included": "リモートデスクトップ同梱",
     "edition_headless_only": "ヘッドレス専用",
     "auto_group_label": "グループを自動割り当て",

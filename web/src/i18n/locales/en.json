@@ -4711,7 +4711,7 @@
     "linux_edition_headless": "Headless Edition",
     "linux_edition_rd": "Remote Desktop Edition",
     "linux_edition_headless_desc": "Lightweight CLI & agent node only (~3.7 MB, no desktop components).",
-    "linux_edition_rd_desc": "Includes Remote Desktop worker and auto-configures a desktop on one-line install (~23 MB).",
+    "linux_edition_rd_desc": "Independent Remote Desktop package & link: includes Remote Desktop worker and auto-configures a desktop (~23 MB).",
     "edition_rd_included": "Remote Desktop included",
     "edition_headless_only": "Headless only",
     "auto_group_label": "Auto-assign group",

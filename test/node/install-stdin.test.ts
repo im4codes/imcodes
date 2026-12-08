@@ -95,6 +95,37 @@ describe('shared controlled-node stdin enrollment schema', () => {
     });
   });
 
+  it('preserves withRemoteDesktop only when true and rejects non-boolean values', () => {
+    expect(validateEnrollmentPayload({
+      serverUrl: 'https://relay.example.com',
+      enrollToken: 'tok_rd',
+      withRemoteDesktop: true,
+    })).toEqual({
+      ok: true,
+      value: {
+        serverUrl: 'https://relay.example.com',
+        enrollToken: 'tok_rd',
+        withRemoteDesktop: true,
+      },
+    });
+    expect(validateEnrollmentPayload({
+      serverUrl: 'https://relay.example.com',
+      enrollToken: 'tok_headless',
+      withRemoteDesktop: false,
+    })).toEqual({
+      ok: true,
+      value: {
+        serverUrl: 'https://relay.example.com',
+        enrollToken: 'tok_headless',
+      },
+    });
+    expect(validateEnrollmentPayload({
+      serverUrl: 'https://relay.example.com',
+      enrollToken: 'tok_bad',
+      withRemoteDesktop: 'true',
+    })).toEqual({ ok: false, error: 'invalid_withRemoteDesktop' });
+  });
+
   it.each([
     ['empty string', ''],
     ['whitespace only', '   \n\t  '],

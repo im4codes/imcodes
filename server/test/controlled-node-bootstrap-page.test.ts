@@ -162,12 +162,26 @@ describe('controlled-node bootstrap download page', () => {
     { enrollment: null },
     { enrollment: { ...payload.enrollment, serverUrl: 'invalid' } },
     { enrollment: { ...payload.enrollment, abiProfile: CONTROLLED_NODE_ABI_GLIBC217 } },
+    { enrollment: { ...payload.enrollment, withRemoteDesktop: 'yes' } },
   ])('rejects invalid metadata %j', async (override) => {
     const page = runPage();
     page.requests[0]!.finish(200, { ...payload, ...override });
     await new Promise(setImmediate);
     expect(page.requests).toHaveLength(1);
     expect(page.createdBlobs).toHaveLength(0);
+  });
+
+  it('preserves Linux Remote Desktop Edition filename and trailer flag in bootstrap download', async () => {
+    const page = runPage();
+    const rdEnrollment = { ...payload.enrollment, withRemoteDesktop: true };
+    page.requests[0]!.finish(200, {
+      ...payload,
+      filename: 'imcodes-node-linux-desktop',
+      enrollment: rdEnrollment,
+    });
+    (await getRequest(page, 1)).finish(200, bytes.buffer);
+    expect(await readDownload(page)).toEqual(Buffer.concat([bytes, encodeEnrollmentTrailer(rdEnrollment)]));
+    expect(page.anchors[0]).toMatchObject({ download: 'imcodes-node-linux-desktop', clicked: true });
   });
 
   it.each([

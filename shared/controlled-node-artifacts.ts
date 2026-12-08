@@ -92,6 +92,23 @@ export function controlledNodeArtifactFilename(
   return (CONTROLLED_NODE_MODERN_FILENAMES as Record<string, string | undefined>)[key] ?? null;
 }
 
+/**
+ * Derive the user-visible download filename for a selected edition.
+ * Only Linux x64 Remote Desktop Edition adds a `-desktop` suffix (`imcodes-edge-linux`
+ * -> `imcodes-edge-linux-desktop`); headless, Windows, macOS, and arm64 stay unchanged.
+ */
+export function controlledNodeArtifactFilenameForEdition(
+  filename: string,
+  withRemoteDesktop = false,
+): string {
+  if (!withRemoteDesktop) return filename;
+  if (filename.toLowerCase().endsWith('.exe')) {
+    const base = filename.slice(0, -4);
+    return base.endsWith('-desktop') ? filename : `${base}-desktop.exe`;
+  }
+  return filename.endsWith('-desktop') ? filename : `${filename}-desktop`;
+}
+
 export const CONTROLLED_NODE_OS_ORDER: readonly ControlledNodeOs[] = [
   CONTROLLED_NODE_OS_WIN,
   CONTROLLED_NODE_OS_MAC,
@@ -588,6 +605,7 @@ export interface ControlledNodeRemoteLinkMetadata {
   os: string;
   arch: string;
   abiProfile: string;
+  withRemoteDesktop?: boolean;
   hostServerId: string | null;
   targetTeamId: string | null;
   teamName: string | null;

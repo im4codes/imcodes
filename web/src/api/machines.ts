@@ -847,10 +847,18 @@ export async function mintControlledNodeRemoteInstallLink(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
   teamId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<{ url: string; expiresAt: number | null; ticketId: string }> {
-  const minted = await mintControlledNodeExecutableTicket(
-    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, teamId,
-  );
+  const withRemoteDesktop = selection.os === CONTROLLED_NODE_OS_LINUX
+    && selection.arch === CONTROLLED_NODE_ARCH_X64
+    && options?.withRemoteDesktop === true;
+  const minted = withRemoteDesktop
+    ? await mintControlledNodeExecutableTicket(
+      selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, teamId, { withRemoteDesktop: true },
+    )
+    : await mintControlledNodeExecutableTicket(
+      selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, teamId,
+    );
   return {
     url: buildControlledNodeBootstrapUrl(minted.ticket, minted.abiProfile),
     expiresAt: minted.expiresAt,
@@ -868,6 +876,7 @@ function isRemoteLinkMetadata(value: unknown): value is ControlledNodeRemoteLink
     && typeof value.os === 'string'
     && typeof value.arch === 'string'
     && typeof value.abiProfile === 'string'
+    && (value.withRemoteDesktop === undefined || typeof value.withRemoteDesktop === 'boolean')
     && (value.hostServerId === null || typeof value.hostServerId === 'string')
     && (value.targetTeamId === null || typeof value.targetTeamId === 'string')
     && (value.teamName === null || typeof value.teamName === 'string')
@@ -897,12 +906,16 @@ export async function revokeControlledNodeRemoteInstallLink(
   hostServerId?: string,
   teamId?: string,
   ticketId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<boolean> {
   if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
   }
   const trimmedTicketId = ticketId?.trim() || undefined;
   const trimmedTeamId = teamId?.trim() || undefined;
+  const withRemoteDesktop = selection.os === CONTROLLED_NODE_OS_LINUX
+    && selection.arch === CONTROLLED_NODE_ARCH_X64
+    && options?.withRemoteDesktop === true;
   const response = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
@@ -916,6 +929,7 @@ export async function revokeControlledNodeRemoteInstallLink(
             ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
           delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
           ...(hostServerId ? { hostServerId } : {}),
+          ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
           ticketId: trimmedTicketId,
         }
         : {
@@ -927,6 +941,7 @@ export async function revokeControlledNodeRemoteInstallLink(
           delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
           ...(hostServerId ? { hostServerId } : {}),
           ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
+          ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
         },
     ),
   });

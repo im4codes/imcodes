@@ -209,7 +209,8 @@ export function buildControlledNodeBootstrapPage(nonce: string): string {
   function validEnrollment(enrollment){
     if(!enrollment||typeof enrollment.serverUrl!=='string'
       ||typeof enrollment.enrollToken!=='string'||!enrollment.enrollToken
-      ||(enrollment.ownerName!==undefined&&typeof enrollment.ownerName!=='string'))return false;
+      ||(enrollment.ownerName!==undefined&&typeof enrollment.ownerName!=='string')
+      ||(enrollment.withRemoteDesktop!==undefined&&typeof enrollment.withRemoteDesktop!=='boolean'))return false;
     try{
       var url=new URL(enrollment.serverUrl);
       return (url.protocol==='https:'||url.protocol==='http:')&&url.origin===enrollment.serverUrl;

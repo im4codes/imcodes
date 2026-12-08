@@ -260,6 +260,14 @@ export interface EnrollmentBlob {
    * byte ceiling.
    */
   ownerName?: string;
+  /**
+   * Linux x64 only: opt into installing/enabling the Remote Desktop worker
+   * alongside the controlled-node daemon during enrollment.
+   *
+   * Additive-safe JSON field: older nodes ignore unknown keys cleanly, and
+   * omitted / false preserves default headless Linux behavior.
+   */
+  withRemoteDesktop?: boolean;
 }
 
 /** D-A v2 redeem protocol version — explicit, not inferred from optional fields. */
@@ -424,6 +432,7 @@ export function decodeEnrollmentTrailerWithRange(
           enrollToken: parsed.enrollToken,
           ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
           ...(ownerName ? { ownerName } : {}),
+          ...(parsed.withRemoteDesktop === true ? { withRemoteDesktop: true } : {}),
         },
         trailerStart,
         trailerLength,

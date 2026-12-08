@@ -4711,7 +4711,7 @@
     "linux_edition_headless": "헤드리스 버전",
     "linux_edition_rd": "원격 데스크톱 버전",
     "linux_edition_headless_desc": "경량 CLI 및 노드 에이전트만 포함(약 3.7 MB, 데스크톱 없음).",
-    "linux_edition_rd_desc": "한 줄 명령 설치 시 원격 데스크톱 워커와 데스크톱 환경을 자동 구성합니다(약 23 MB).",
+    "linux_edition_rd_desc": "독립 원격 데스크톱 패키지 및 링크: 원격 데스크톱 워커와 데스크톱 환경을 자동 구성합니다(약 23 MB).",
     "edition_rd_included": "원격 데스크톱 포함",
     "edition_headless_only": "헤드리스 전용",
     "auto_group_label": "그룹 자동 지정",
