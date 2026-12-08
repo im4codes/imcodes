@@ -463,7 +463,22 @@ fn atomic_write_json_impl<T: Serialize>(path: &Path, value: &T, pretty: bool) ->
     atomic_write_bytes(path, &bytes, false)
 }
 
-pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+#[cfg(all(unix, test))]
+fn atomic_write_bytes_with_mode_hook(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
+    atomic_write_bytes_with_mode_inner(path, bytes, mode, before_rename)
+}
+
+fn atomic_write_bytes_with_mode_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir:{e}"))?;
     }
@@ -471,25 +486,57 @@ pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Res
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let tmp_name = format!("{file_name}.{}.tmp", std::process::id());
+    let tmp_name = format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
     let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path).map_err(|e| format!("create_tmp:{e}"))?;
+    let write_res: Result<(), String> = (|| {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true)
+                .create_new(true)
+                .mode(mode)
+                .custom_flags(libc::O_NOFOLLOW);
+            let f = opts.open(&tmp_path).map_err(|e| format!("create_tmp:{e}"))?;
+            // Tighten or align fd mode (via fchmod on the open fd) before writing any bytes
+            // so even under an arbitrary umask neither secret restriction nor explicit 0644 fails.
+            f.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod_tmp:{e}"))?;
+            f
+        };
+        #[cfg(not(unix))]
+        let mut f = {
+            let _ = mode;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("create_tmp:{e}"))?
+        };
         f.write_all(bytes).map_err(|e| format!("write_tmp:{e}"))?;
         f.sync_all().map_err(|e| format!("sync_tmp:{e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod_tmp:{e}"))?;
+    if let Some(hook) = before_rename {
+        hook(&tmp_path);
     }
-    let _ = mode;
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("rename_tmp:{e}"));
     }
     Ok(())
+}
+
+pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_bytes_with_mode_inner(path, bytes, mode, None)
 }
 
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], executable: bool) -> Result<(), String> {
@@ -680,6 +727,78 @@ mod tests {
                 "expected failure for payload {bad_json}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_secures_secret_temp_and_replaced_modes_from_creation_in_readable_dir() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_atomic_mode_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cred_path = dir.join("credential.json");
+        let observed_tmp_mode = Cell::new(None);
+        atomic_write_bytes_with_mode_hook(
+            &cred_path,
+            b"{\"token\":\"dummy-1\"}\n",
+            0o600,
+            Some(&|tmp_path| {
+                let m = fs::symlink_metadata(tmp_path).unwrap().permissions().mode() & 0o777;
+                observed_tmp_mode.set(Some(m));
+            }),
+        )
+        .unwrap();
+        assert_eq!(observed_tmp_mode.get(), Some(0o600));
+        assert_eq!(
+            fs::symlink_metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Replacing an existing secret file also keeps tmp and final strictly 0600 inside 0755 dir
+        let observed_replace_mode = Cell::new(None);
+        atomic_write_bytes_with_mode_hook(
+            &cred_path,
+            b"{\"token\":\"dummy-2\"}\n",
+            0o600,
+            Some(&|tmp_path| {
+                let m = fs::symlink_metadata(tmp_path).unwrap().permissions().mode() & 0o777;
+                observed_replace_mode.set(Some(m));
+            }),
+        )
+        .unwrap();
+        assert_eq!(observed_replace_mode.get(), Some(0o600));
+        assert_eq!(
+            fs::symlink_metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Non-secret selector uses explicit 0o644 without affecting credential.json
+        let selector_path = dir.join("current");
+        atomic_write_bytes_with_mode(&selector_path, b"sha256-test\n", 0o644).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&selector_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::symlink_metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Rename failure (destination is an existing directory) cleans up tmp file and preserves dir
+        let bad_target = dir.join("dir_target");
+        fs::create_dir_all(&bad_target).unwrap();
+        assert!(atomic_write_bytes(&bad_target, b"nope", false).is_err());
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files found: {leftover_tmps:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

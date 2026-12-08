@@ -345,6 +345,7 @@ impl EdgeRemoteDesktopBridge {
             self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
             *outbound = None;
         }
+        clear_node_context(&self.inner);
         self.terminate_all_sessions(REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED)
             .await;
     }
@@ -378,11 +379,17 @@ impl EdgeRemoteDesktopBridge {
         self.inner.node_context.lock().unwrap().clone()
     }
 
-    fn handle_node_context(&self, payload: &Value) {
+    fn handle_node_context(&self, payload: &Value, origin_epoch: u64) {
         let Ok(update) = validate_node_authority_context(payload) else {
             return;
         };
         let mut ctx = self.inner.node_context.lock().unwrap();
+        if origin_epoch == 0
+            || self.inner.shutting_down.load(Ordering::Acquire)
+            || self.inner.auth_epoch.load(Ordering::Acquire) != origin_epoch
+        {
+            return;
+        }
         match update {
             NodeAuthorityContextUpdate::Unavailable { daemon_generation } => {
                 let replaced = !ctx.authoritative_host_id.is_empty()
@@ -635,6 +642,12 @@ fn notify_fence_if_idle(inner: &BridgeInner, state: &FenceState) {
         let next = *inner.fence_clear_tx.borrow() + 1;
         let _ = inner.fence_clear_tx.send(next);
     }
+}
+
+fn clear_node_context(inner: &BridgeInner) {
+    let mut ctx = inner.node_context.lock().unwrap();
+    ctx.authoritative_host_id.clear();
+    ctx.daemon_generation = None;
 }
 
 fn try_enter_prepare(inner: &BridgeInner, session_id: &str) -> bool {
@@ -1698,6 +1711,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             auth_rx,
         });
         drop(outbound);
+        clear_node_context(&self.inner);
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let mut core = inner.core.lock().await;
@@ -1711,6 +1725,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
             *outbound = None;
         }
+        clear_node_context(&self.inner);
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let mut core = inner.core.lock().await;
@@ -1720,15 +1735,11 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
 
     fn on_auth_revoked(&self) {
         {
-            let mut ctx = self.inner.node_context.lock().unwrap();
-            ctx.authoritative_host_id.clear();
-            ctx.daemon_generation = None;
-        }
-        {
             let mut outbound = self.inner.outbound.lock().unwrap();
             self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
             *outbound = None;
         }
+        clear_node_context(&self.inner);
         {
             let mut state = self.inner.fence.lock().unwrap();
             if !state.prepare_counts.is_empty()
@@ -1783,12 +1794,6 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         out_tx: &mpsc::UnboundedSender<Value>,
         auth_rx: &watch::Receiver<bool>,
     ) -> bool {
-        if msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT
-            || msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
-        {
-            self.handle_node_context(payload);
-            return true;
-        }
         let origin_epoch = {
             let outbound = self.inner.outbound.lock().unwrap();
             let current_epoch = self.inner.auth_epoch.load(Ordering::Acquire);
@@ -1809,6 +1814,13 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             return msg_type.starts_with("remote_desktop.")
                 || msg_type == CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST
                 || msg_type == CONTROLLED_NODE_AUTO_UNLOCK_MSG;
+        }
+
+        if msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT
+            || msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
+        {
+            self.handle_node_context(payload, origin_epoch);
+            return true;
         }
 
         if msg_type == CONTROLLED_NODE_AUTO_UNLOCK_MSG {
@@ -3975,6 +3987,109 @@ mod tests {
         let _ = auth_tx.send(false);
         bridge.on_auth_revoked();
         tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_clears_on_disconnect_and_rejects_stale_or_unauth_channels() {
+        let dir = std::env::temp_dir().join(format!("rd_ctx_disc_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), cred);
+        let (out_tx1, _out_rx1) = mpsc::unbounded_channel();
+        let (_auth_tx1, auth_rx1) = watch::channel(true);
+
+        // Pre-auth notification before on_authenticated must NOT populate context
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_preauth",
+                "daemonGeneration": 99
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext::default()
+        );
+
+        // Authenticate connection 1 -> current updates context
+        bridge.on_authenticated(out_tx1.clone(), auth_rx1.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_conn1",
+                "daemonGeneration": 1
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "host_conn1");
+        assert_eq!(bridge.node_authority_context().daemon_generation, Some(1));
+
+        // Routine same-channel re-auth preserves current context
+        bridge.on_authenticated(out_tx1.clone(), auth_rx1.clone());
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "host_conn1");
+        assert_eq!(bridge.node_authority_context().daemon_generation, Some(1));
+
+        // Ordinary disconnect clears context and ignores stale channel frames
+        bridge.on_disconnected();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_stale_after_disc",
+                "daemonGeneration": 2
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        // Reconnect on connection 2 accepts fresh node_context.current, while channel 1 remains rejected
+        let (out_tx2, _out_rx2) = mpsc::unbounded_channel();
+        let (_auth_tx2, auth_rx2) = watch::channel(true);
+        bridge.on_authenticated(out_tx2.clone(), auth_rx2.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_stale_channel1",
+                "daemonGeneration": 3
+            }),
+            &out_tx1,
+            &auth_rx1,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_conn2",
+                "daemonGeneration": 4
+            }),
+            &out_tx2,
+            &auth_rx2,
+        ));
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "host_conn2");
+        assert_eq!(bridge.node_authority_context().daemon_generation, Some(4));
+
+        // Replacing connection via on_authenticated without prior disconnect also clears old context
+        let (out_tx3, _out_rx3) = mpsc::unbounded_channel();
+        let (_auth_tx3, auth_rx3) = watch::channel(true);
+        bridge.on_authenticated(out_tx3, auth_rx3);
         assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
         assert_eq!(bridge.node_authority_context().daemon_generation, None);
 
