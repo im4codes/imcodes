@@ -2826,74 +2826,29 @@ pub async fn spawn_linux_stdio_worker_with_env(
     })
 }
 
-/// Continuously verifies that an active ordinary-desktop session remains unlocked,
-/// active, and user-authenticated after launch; on any lock/disconnect/unknown transition,
-/// synchronously terminates the worker, closes outbound IPC, and emits `protected_desktop`.
+/// Builds `(stdout, stderr)` `Stdio` handles appending to `<state_dir>/logs/remote-desktop-worker.log`.
+/// Falls back to `Stdio::null()` if opening or cloning the log file fails so RD never blocks.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn spawn_ordinary_session_watchdog(
-    poll_interval: Duration,
-    session_check: RuntimeSessionCheckFn,
-    closed: Arc<StdMutex<bool>>,
-    outbound_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<Value>>>>,
-    closed_tx: Arc<watch::Sender<bool>>,
-    mut exit_rx: watch::Receiver<bool>,
-    event_tx: mpsc::UnboundedSender<WorkerEvent>,
-    terminate_fn: Arc<dyn Fn() + Send + Sync>,
-) -> (RuntimeSessionCheckFn, RuntimeRevokeFn) {
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-
-    let revoked_once = Arc::new(AtomicBool::new(false));
-    let revoke_action: RuntimeRevokeFn = {
-        let closed = Arc::clone(&closed);
-        let outbound_tx = Arc::clone(&outbound_tx);
-        let closed_tx = Arc::clone(&closed_tx);
-        let event_tx = event_tx.clone();
-        let terminate_fn = Arc::clone(&terminate_fn);
-        let revoked_once = Arc::clone(&revoked_once);
-        Arc::new(move || {
-            if revoked_once.swap(true, AtomicOrdering::AcqRel) {
-                return;
+fn worker_log_stdio_pair(log_path: &Path) -> (Stdio, Stdio) {
+    match super::windows_session::open_worker_log_file_for_stdio(log_path) {
+        Ok(stdout_file) => match stdout_file.try_clone() {
+            Ok(stderr_file) => (Stdio::from(stdout_file), Stdio::from(stderr_file)),
+            Err(err) => {
+                eprintln!(
+                    "[imcodes-edge][rd-worker-log] non-fatal stderr clone error={err} path={}",
+                    log_path.display()
+                );
+                (Stdio::from(stdout_file), Stdio::null())
             }
-            *closed.lock().unwrap() = true;
-            let _ = outbound_tx.lock().unwrap().take();
-            let _ = closed_tx.send(true);
-            terminate_fn();
-            let _ = event_tx.send(WorkerEvent::Disconnected("protected_desktop".to_string()));
-        })
-    };
-
-    let check_bg = Arc::clone(&session_check);
-    let revoke_bg = Arc::clone(&revoke_action);
-    let closed_bg = Arc::clone(&closed);
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume immediate first tick so first check occurs after `poll_interval`.
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if *closed_bg.lock().unwrap() || *exit_rx.borrow() {
-                        break;
-                    }
-                    if check_bg().is_err() {
-                        revoke_bg();
-                        break;
-                    }
-                }
-                res = exit_rx.changed() => {
-                    if res.is_err() || *exit_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = closed_tx.closed() => {
-                    break;
-                }
-            }
+        },
+        Err(err) => {
+            eprintln!(
+                "[imcodes-edge][rd-worker-log] non-fatal open error={err} path={}",
+                log_path.display()
+            );
+            (Stdio::null(), Stdio::null())
         }
-    });
-
-    (session_check, revoke_action)
+    }
 }
 
 /// RAII cancellation-safe guard owning an in-flight worker spawn prior to IPC handshake
@@ -2947,6 +2902,7 @@ impl Drop for PendingWorkerLaunchGuard {
 /// Spawns `imcodes-remote-desktop-worker.exe --pipe <path> --nonce <b64url>` and completes Named Pipe handshake on Windows.
 #[cfg(windows)]
 pub async fn spawn_windows_named_pipe_worker(
+    state_dir: &Path,
     worker_exe: &Path,
     pipe_suffix: &str,
     connection_generation: u64,
@@ -2956,12 +2912,15 @@ pub async fn spawn_windows_named_pipe_worker(
 ) -> Result<(WorkerSessionHandle, String), String> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
+    super::windows_session::ensure_windows_rd_firewall_allowed(worker_exe).await;
+
     let pipe_path = windows_pipe_path(pipe_suffix);
     let nonce = generate_nonce_b64url();
-    let prepared = super::windows_session::prepare_active_user_launch()?;
+    let log_path = super::windows_session::worker_log_path(state_dir);
+    let prepared = super::windows_session::prepare_system_session_launch()?;
 
     let server = match prepared.as_ref() {
-        Some(active_user) => active_user.create_secured_named_pipe(&pipe_path)?,
+        Some(system_launch) => system_launch.create_secured_named_pipe(&pipe_path)?,
         None => ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
@@ -2970,15 +2929,12 @@ pub async fn spawn_windows_named_pipe_worker(
     };
 
     let (exit_tx, exit_rx) = watch::channel(false);
-    let mut active_user_watchdog_ctx = None;
     let (child_pid, launch_guard) = match prepared {
-        Some(active_user) => {
-            let active_session_id = active_user.session_id();
-            let proc_handle = active_user.spawn_worker(worker_exe, &pipe_path, &nonce)?;
+        Some(system_launch) => {
+            let proc_handle =
+                system_launch.spawn_worker(worker_exe, &pipe_path, &nonce, Some(&log_path))?;
             let pid = proc_handle.pid();
             let wait_handle = proc_handle.clone();
-            let watchdog_handle = proc_handle.clone();
-            active_user_watchdog_ctx = Some((active_session_id, watchdog_handle));
             let exit_tx_wait = exit_tx.clone();
             let wait_task = tokio::task::spawn_blocking(move || {
                 wait_handle.wait_exit();
@@ -2993,11 +2949,12 @@ pub async fn spawn_windows_named_pipe_worker(
             (Some(pid), guard)
         }
         None => {
+            let (stdout_cfg, stderr_cfg) = worker_log_stdio_pair(&log_path);
             let mut cmd = tokio::process::Command::new(worker_exe);
             cmd.args(["--pipe", &pipe_path, "--nonce", &nonce])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(stdout_cfg)
+                .stderr(stderr_cfg)
                 .creation_flags(0x0800_0000);
             let mut child = cmd.spawn().map_err(|e| format!("windows_worker_spawn:{e}"))?;
             let pid = child.id();
@@ -3052,7 +3009,7 @@ pub async fn spawn_windows_named_pipe_worker(
         REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
         hello_timeout,
         outbound_rx,
-        event_tx.clone(),
+        event_tx,
         Arc::clone(&closed),
         Arc::clone(&closed_tx),
         ready_tx,
@@ -3071,28 +3028,6 @@ pub async fn spawn_windows_named_pipe_worker(
     };
     launch_guard.disarm();
     let outbound_tx_arc = Arc::new(StdMutex::new(Some(outbound_tx)));
-    let (session_check, revoke_action) =
-        if let Some((expected_session_id, watchdog_handle)) = active_user_watchdog_ctx {
-            let check: RuntimeSessionCheckFn = Arc::new(move || {
-                super::windows_session::verify_running_active_user_session(expected_session_id)
-            });
-            let term: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                watchdog_handle.terminate();
-            });
-            let (check, revoke) = spawn_ordinary_session_watchdog(
-                Duration::from_millis(250),
-                check,
-                Arc::clone(&closed),
-                Arc::clone(&outbound_tx_arc),
-                Arc::clone(&closed_tx),
-                exit_rx.clone(),
-                event_tx,
-                term,
-            );
-            (Some(check), Some(revoke))
-        } else {
-            (None, None)
-        };
     let handle = WorkerSessionHandle {
         outbound_tx: outbound_tx_arc,
         worker_pid: pid.or(child_pid),
@@ -3100,13 +3035,9 @@ pub async fn spawn_windows_named_pipe_worker(
         closed,
         closed_rx,
         exit_rx: Some(exit_rx),
-        session_check,
-        revoke_action,
+        session_check: None,
+        revoke_action: None,
     };
-    // Verify the session did not lock/disconnect right as handshake finished.
-    if let Err(err) = handle.enforce_runtime_session() {
-        return Err(err);
-    }
     Ok((handle, nonce))
 }
 
@@ -3290,6 +3221,7 @@ impl WorkerLauncher for PlatformWorkerLauncher {
             {
                 let suffix = format!("{}-{}", std::process::id(), connection_generation);
                 let (handle, nonce) = spawn_windows_named_pipe_worker(
+                    &self.state_dir,
                     &exe,
                     &suffix,
                     connection_generation,
@@ -4786,127 +4718,59 @@ sock.sendall((json.dumps(reply) + "\n").encode())
     }
 
     #[tokio::test]
-    async fn runtime_ordinary_session_watchdog_and_send_fail_closed_on_lock_transition() {
-        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+    async fn system_session_worker_stdio_captures_logs_and_skips_ordinary_lock_watchdog() {
+        let dir = std::env::temp_dir().join(format!("rd_win_stdio_{}", Uuid::new_v4()));
+        let log_path = super::super::windows_session::worker_log_path(&dir);
 
-        // Case 1: Background watchdog stops an already-running session automatically on Lock transition.
-        let lock_state = Arc::new(AtomicU8::new(0)); // 0 = valid, 1 = locked, 2 = unknown
-        let terminated = Arc::new(AtomicBool::new(false));
+        // Spawn real child process redirecting stdout + stderr via `worker_log_stdio_pair`.
+        let (stdout_cfg, stderr_cfg) = super::worker_log_stdio_pair(&log_path);
+        #[cfg(unix)]
+        let status = tokio::process::Command::new("sh")
+            .args(["-c", "echo worker_stdout_ok; echo worker_stderr_ok 1>&2"])
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .status()
+            .await
+            .unwrap();
+        #[cfg(windows)]
+        let status = tokio::process::Command::new("cmd")
+            .args(["/C", "echo worker_stdout_ok & echo worker_stderr_ok 1>&2"])
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let contents = fs::read_to_string(&log_path).expect("log file captured child stdio");
+        assert!(contents.contains("worker_stdout_ok"));
+        assert!(contents.contains("worker_stderr_ok"));
+
+        // Verify unguarded `WorkerSessionHandle` (System console worker contract) stays open without lock polling.
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
-        let outbound_tx_arc = Arc::new(StdMutex::new(Some(cmd_tx)));
         let closed = Arc::new(StdMutex::new(false));
-        let (closed_tx, closed_rx) = watch::channel(false);
-        let closed_tx_arc = Arc::new(closed_tx);
-        let (_exit_tx, exit_rx) = watch::channel(false);
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-
-        let state_check = Arc::clone(&lock_state);
-        let term_flag = Arc::clone(&terminated);
-        let (session_check, revoke_action) = super::spawn_ordinary_session_watchdog(
-            Duration::from_millis(15),
-            Arc::new(move || match state_check.load(AtomicOrdering::Acquire) {
-                0 => Ok(()),
-                1 => Err("session_locked"),
-                _ => Err("session_lock_state_unknown"),
-            }),
-            Arc::clone(&closed),
-            Arc::clone(&outbound_tx_arc),
-            Arc::clone(&closed_tx_arc),
-            exit_rx.clone(),
-            ev_tx,
-            Arc::new(move || {
-                term_flag.store(true, AtomicOrdering::Release);
-            }),
+        let (_closed_tx, closed_rx) = watch::channel(false);
+        let handle = WorkerSessionHandle::from_raw_with_close_for_test(
+            cmd_tx,
+            1,
+            Some(777),
+            closed,
+            closed_rx,
+            None,
         );
-        let handle = WorkerSessionHandle {
-            outbound_tx: outbound_tx_arc,
-            worker_pid: Some(777),
-            #[cfg(unix)]
-            worker_identity: None,
-            connection_generation: 1,
-            closed: Arc::clone(&closed),
-            closed_rx: closed_rx.clone(),
-            exit_rx: Some(exit_rx),
-            session_check: Some(session_check),
-            revoke_action: Some(revoke_action),
-        };
-
-        // While unlocked, commands flow cleanly.
         handle.send(serde_json::json!({"type": "ping"})).unwrap();
         assert_eq!(cmd_rx.recv().await.unwrap()["type"], "ping");
+        assert!(!handle.is_closed());
 
-        // Transition active session to Locked without sending any command:
-        // watchdog must terminate worker, close IPC, and emit protected_desktop.
-        lock_state.store(1, AtomicOrdering::Release);
-        match tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
-            .await
-            .expect("watchdog should emit disconnect quickly on lock")
-            .unwrap()
-        {
-            WorkerEvent::Disconnected(reason) => assert_eq!(reason, "protected_desktop"),
-            WorkerEvent::Line(l) => panic!("unexpected line after lock: {l}"),
-        }
-        assert!(terminated.load(AtomicOrdering::Acquire));
-        assert!(handle.is_closed());
-        assert!(*closed_rx.borrow());
-        assert!(handle.send(serde_json::json!({"type": "after_lock"})).is_err());
-        assert!(cmd_rx.try_recv().is_err());
+        // Strict SYSTEM + Administrators SDDL rejects ordinary user / broad SIDs.
+        assert!(!super::super::windows_session::is_authorized_system_pipe_principal(
+            "S-1-5-21-1000000000-2000000000-3000000000-1001"
+        ));
+        assert!(super::super::windows_session::is_authorized_system_pipe_principal(
+            "S-1-5-18"
+        ));
 
-        // Case 2: Synchronous `send()` before next watchdog tick blocks unknown/lock state immediately.
-        let lock_state2 = Arc::new(AtomicU8::new(0));
-        let terminated2 = Arc::new(AtomicBool::new(false));
-        let (cmd2_tx, mut cmd2_rx) = mpsc::unbounded_channel::<Value>();
-        let outbound2_arc = Arc::new(StdMutex::new(Some(cmd2_tx)));
-        let closed2 = Arc::new(StdMutex::new(false));
-        let (closed2_tx, closed2_rx) = watch::channel(false);
-        let closed2_tx_arc = Arc::new(closed2_tx);
-        let (_exit2_tx, exit2_rx) = watch::channel(false);
-        let (ev2_tx, mut ev2_rx) = mpsc::unbounded_channel();
-
-        let state_check2 = Arc::clone(&lock_state2);
-        let term_flag2 = Arc::clone(&terminated2);
-        let (session_check2, revoke_action2) = super::spawn_ordinary_session_watchdog(
-            Duration::from_secs(60),
-            Arc::new(move || match state_check2.load(AtomicOrdering::Acquire) {
-                0 => Ok(()),
-                1 => Err("session_locked"),
-                _ => Err("session_lock_state_unknown"),
-            }),
-            Arc::clone(&closed2),
-            Arc::clone(&outbound2_arc),
-            Arc::clone(&closed2_tx_arc),
-            exit2_rx.clone(),
-            ev2_tx,
-            Arc::new(move || {
-                term_flag2.store(true, AtomicOrdering::Release);
-            }),
-        );
-        let handle2 = WorkerSessionHandle {
-            outbound_tx: outbound2_arc,
-            worker_pid: Some(778),
-            #[cfg(unix)]
-            worker_identity: None,
-            connection_generation: 2,
-            closed: Arc::clone(&closed2),
-            closed_rx: closed2_rx,
-            exit_rx: Some(exit2_rx),
-            session_check: Some(session_check2),
-            revoke_action: Some(revoke_action2),
-        };
-
-        lock_state2.store(2, AtomicOrdering::Release);
-        assert_eq!(
-            handle2
-                .send(serde_json::json!({"type": "prepare_while_unknown"}))
-                .unwrap_err(),
-            "protected_desktop"
-        );
-        assert!(terminated2.load(AtomicOrdering::Acquire));
-        assert!(cmd2_rx.try_recv().is_err());
-        match ev2_rx.try_recv().unwrap() {
-            WorkerEvent::Disconnected(reason) => assert_eq!(reason, "protected_desktop"),
-            WorkerEvent::Line(l) => panic!("unexpected line: {l}"),
-        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

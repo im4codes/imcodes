@@ -2245,6 +2245,12 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             match fs::rename(&stage_dir, &dest_dir) {
                 Ok(_) => {
                     let _ = fs::remove_dir_all(&backup_dir);
+                    #[cfg(target_os = "windows")]
+                    {
+                        let promoted_exe = dest_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+                        super::windows_session::ensure_windows_rd_firewall_allowed(&promoted_exe)
+                            .await;
+                    }
                     WorkerInstallOutcome {
                         updated: true,
                         installed_version: Some(manifest.worker_version.clone()),
