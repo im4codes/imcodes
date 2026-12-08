@@ -99,20 +99,50 @@ int RunDisclosure(std::uint32_t viewers,
 
   bool stop_requested = false;
   bool window_gone = false;
-  // Install the optional input-activity signal handler BEFORE RunDisclosureStartup /
-  // RunDisclosureProcessAfterStartup emits Ready so early worker input cannot
-  // terminate the newly visible disclosure with the default SIGUSR1 action.
-  sigset_t unblock_mask{};
-  sigemptyset(&unblock_mask);
-  sigaddset(&unblock_mask, SIGUSR1);
-  (void)::pthread_sigmask(SIG_UNBLOCK, &unblock_mask, nullptr);
-  struct sigaction sa {};
-  sa.sa_handler = &OnDisclosureActivitySignal;
-  sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_RESTART;
-  const bool activity_signal_ready = ::sigaction(SIGUSR1, &sa, nullptr) == 0;
+  // Install the optional input-activity signal handler BEFORE unblocking
+  // SIGUSR1 and BEFORE RunDisclosureStartup / emit_ready; if installation fails,
+  // explicitly block/ignore SIGUSR1 before Ready so worker input signals cannot
+  // terminate the visible disclosure with SIG_DFL.
+  const macos::DisclosureActivitySignalMode signal_mode =
+      macos::ConfigureDisclosureActivitySignal({
+          .install_handler =
+              []() {
+                struct sigaction sa {};
+                sa.sa_handler = &OnDisclosureActivitySignal;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = SA_RESTART;
+                return ::sigaction(SIGUSR1, &sa, nullptr) == 0;
+              },
+          .set_signal_blocked =
+              [](bool block) {
+                sigset_t mask{};
+                sigemptyset(&mask);
+                sigaddset(&mask, SIGUSR1);
+                return ::pthread_sigmask(block ? SIG_BLOCK : SIG_UNBLOCK, &mask,
+                                         nullptr) == 0;
+              },
+          .ignore_signal =
+              []() {
+                struct sigaction sa {};
+                sa.sa_handler = SIG_IGN;
+                sigemptyset(&sa.sa_mask);
+                return ::sigaction(SIGUSR1, &sa, nullptr) == 0 ||
+                       std::signal(SIGUSR1, SIG_IGN) != SIG_ERR;
+              },
+      });
+  if (signal_mode == macos::DisclosureActivitySignalMode::kUnsafeAbort) {
+    std::fprintf(stderr,
+                 "macos_remote_desktop_disclosure_activity_signal_unsafe\n");
+    if (!probe_only) {
+      (void)EmitEvent(macos::DisclosureEvent::kFailed, generation);
+    }
+    return EX_OSERR;
+  }
+  const bool activity_signal_ready =
+      signal_mode == macos::DisclosureActivitySignalMode::kReady;
   if (!activity_signal_ready) {
-    std::fprintf(stderr, "macos_remote_desktop_disclosure_activity_signal_unavailable\n");
+    std::fprintf(stderr,
+                 "macos_remote_desktop_disclosure_activity_signal_unavailable\n");
   }
 
   macos::MacosLocalDisclosureAdapter adapter(

@@ -117,4 +117,19 @@ bool DisclosureAdmission::Apply(DisclosureEvent event,
   return false;
 }
 
+DisclosureActivitySignalMode ConfigureDisclosureActivitySignal(
+    const DisclosureActivitySignalOps& ops) noexcept {
+  if (ops.install_handler && ops.install_handler()) {
+    if (!ops.set_signal_blocked || ops.set_signal_blocked(/*block=*/false)) {
+      return DisclosureActivitySignalMode::kReady;
+    }
+  }
+  const bool blocked =
+      ops.set_signal_blocked && ops.set_signal_blocked(/*block=*/true);
+  const bool ignored = ops.ignore_signal && ops.ignore_signal();
+  return (blocked || ignored)
+             ? DisclosureActivitySignalMode::kSafelyIgnored
+             : DisclosureActivitySignalMode::kUnsafeAbort;
+}
+
 }  // namespace imcodes::remote_desktop::macos

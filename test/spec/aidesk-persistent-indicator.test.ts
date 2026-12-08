@@ -131,12 +131,13 @@ describe('aiDesk persistent local affordance', () => {
     expect(mac).toContain('state.RecordEvent(now)');
     expect(mac).toContain('[_activityTimer invalidate]');
     expect(mac).toContain('IMCodesDrawTinyRobot(');
-    const sigactionAt = macMain.indexOf('::sigaction(SIGUSR1,');
+    const configureAt = macMain.indexOf('macos::ConfigureDisclosureActivitySignal(');
     const startupAt = macMain.indexOf('macos::RunDisclosureStartup(');
     const processAt = macMain.indexOf('macos::RunDisclosureProcessAfterStartup(');
-    expect(sigactionAt).toBeGreaterThanOrEqual(0);
-    expect(startupAt).toBeGreaterThan(sigactionAt);
-    expect(processAt).toBeGreaterThan(sigactionAt);
+    expect(configureAt).toBeGreaterThanOrEqual(0);
+    expect(startupAt).toBeGreaterThan(configureAt);
+    expect(processAt).toBeGreaterThan(configureAt);
+    expect(macMain).toContain('kUnsafeAbort');
     expect(macMain).toContain('activity_signal_ready');
     expect(macMain).toContain('adapter.NotifyInputActivity()');
     expect(macWorker).toContain('admission_->route_admissible()');
@@ -189,6 +190,73 @@ describe('aiDesk persistent local affordance', () => {
         ].join('\n'),
       );
       const compile = await runNative(compiler, ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, '-o', binPath], { encoding: 'utf8' });
+      expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
+      const run = await runNative(binPath, [], { encoding: 'utf8' });
+      expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
+
+  it('safely blocks/ignores SIGUSR1 or fails closed before Ready when activity signal installation fails', async () => {
+    const compiler = process.platform === 'darwin' ? 'clang++' : 'g++';
+    const dir = mkdtempSync(resolve(tmpdir(), 'imcodes-disclosure-sig-'));
+    try {
+      const cppPath = resolve(dir, 'sig_test.cc');
+      const binPath = resolve(dir, 'sig_test');
+      const controlHeader = resolve(__dirname, '..', '..', 'native', 'macos-remote-desktop', 'macos_disclosure_control.h');
+      const controlSource = resolve(__dirname, '..', '..', 'native', 'macos-remote-desktop', 'macos_disclosure_control.cc');
+      writeFileSync(
+        cppPath,
+        [
+          '#include <cassert>',
+          '#include <string>',
+          '#include <vector>',
+          `#include "${controlHeader}"`,
+          'using namespace imcodes::remote_desktop::macos;',
+          'int main() {',
+          '  // 1. Normal path installs handler strictly before unblocking.',
+          '  std::vector<std::string> order;',
+          '  assert(ConfigureDisclosureActivitySignal({',
+          '    .install_handler = [&] { order.push_back("install"); return true; },',
+          '    .set_signal_blocked = [&](bool block) {',
+          '      order.push_back(block ? "block" : "unblock");',
+          '      return true;',
+          '    },',
+          '    .ignore_signal = [&] { order.push_back("ignore"); return true; },',
+          '  }) == DisclosureActivitySignalMode::kReady);',
+          '  assert((order == std::vector<std::string>{"install", "unblock"}));',
+          '',
+          '  // 2. sigaction failure never unblocks SIGUSR1 and forces block/ignore safely.',
+          '  std::vector<std::string> fail_order;',
+          '  assert(ConfigureDisclosureActivitySignal({',
+          '    .install_handler = [&] { fail_order.push_back("install_fail"); return false; },',
+          '    .set_signal_blocked = [&](bool block) {',
+          '      fail_order.push_back(block ? "block" : "unblock");',
+          '      return block;',
+          '    },',
+          '    .ignore_signal = [&] { fail_order.push_back("ignore"); return true; },',
+          '  }) == DisclosureActivitySignalMode::kSafelyIgnored);',
+          '  assert((fail_order == std::vector<std::string>{"install_fail", "block", "ignore"}));',
+          '',
+          '  // 3. Unblock failure falls back to block/ignore safely.',
+          '  assert(ConfigureDisclosureActivitySignal({',
+          '    .install_handler = [] { return true; },',
+          '    .set_signal_blocked = [](bool block) { return block; },',
+          '    .ignore_signal = [] { return true; },',
+          '  }) == DisclosureActivitySignalMode::kSafelyIgnored);',
+          '',
+          '  // 4. Unblockable AND un-ignorable failure refuses Ready (kUnsafeAbort).',
+          '  assert(ConfigureDisclosureActivitySignal({',
+          '    .install_handler = [] { return false; },',
+          '    .set_signal_blocked = [](bool) { return false; },',
+          '    .ignore_signal = [] { return false; },',
+          '  }) == DisclosureActivitySignalMode::kUnsafeAbort);',
+          '  return 0;',
+          '}',
+        ].join('\n'),
+      );
+      const compile = await runNative(compiler, ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, controlSource, '-o', binPath], { encoding: 'utf8' });
       expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
       const run = await runNative(binPath, [], { encoding: 'utf8' });
       expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
