@@ -5581,6 +5581,8 @@
     "card_collapse": "Ocultar detalles",
     "card_payload": "Datos del evento",
     "card_kicker": "Evento de par de tareas",
+    "card_merged_count": "{{count}} eventos combinados",
+    "card_merged_history": "Historial de eventos ({{count}})",
     "card_untitled": "Tarea sin título",
     "card_aggregate_title": "Resumen de pares de tareas",
     "brain_notice_sent": "Se avisó a Brain a las {{time}} (entregado)",

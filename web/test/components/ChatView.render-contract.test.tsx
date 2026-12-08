@@ -253,10 +253,11 @@ describe('ChatView render capability contract', () => {
       payload: { text: '[IM.codes task tsk_lifecycle "Lifecycle"]\nPASS status passed.' },
     } as unknown as TimelineEvent;
     const items = __buildViewItemsForTests([dispatch, separator, dispatchReplay, pass], true);
-    const cards = items.filter((item) => item.type === 'assistant-block');
-    expect(cards).toHaveLength(2);
-    expect(cards.map((item) => item.taskPairNotification?.toStatus)).toEqual(['working', 'passed']);
-    expect(cards[0].text).toContain('executor deck_exec');
+    const cards = items.filter((item) => item.type === 'assistant-block' && item.taskPairNotification);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].taskPairNotification?.toStatus).toBe('passed');
+    expect(cards[0].taskPairMergedEvents?.map((entry) => entry.payload.toStatus)).toEqual(['working', 'passed']);
+    expect(String(cards[0].taskPairMergedEvents?.[0]?.payload.noticeText ?? '')).toContain('executor deck_exec');
   });
 
   it('correlates verb-only assistant DISPATCH with structured working lifecycle', () => {
@@ -762,12 +763,13 @@ describe('ChatView render capability contract', () => {
     } as unknown as TimelineEvent;
 
     const items = __buildViewItemsForTests([ready, pauseAudit, resumeAudit, rework, pauseRework, resumeRework], true);
-    const renderedIds = items
-      .filter((item): item is Extract<typeof item, { type: 'event' }> => item.type === 'event')
-      .map((item) => item.event.eventId);
-    expect(renderedIds).toContain('ready-1');
-    expect(renderedIds).toContain('rework-1');
-    expect(renderedIds).toEqual([
+    const mergedCards = items.filter((item): item is Extract<typeof item, { type: 'event' }> => item.type === 'event');
+    expect(mergedCards).toHaveLength(1);
+    expect(mergedCards[0].event.eventId).toBe('resume:tsk_sched_keep:4');
+    const mergedHistoryIds = (mergedCards[0].taskPairMergedEvents ?? []).map((entry) => entry.eventId);
+    expect(mergedHistoryIds).toContain('ready-1');
+    expect(mergedHistoryIds).toContain('rework-1');
+    expect(mergedHistoryIds).toEqual([
       'ready-1',
       'pause:tsk_sched_keep:1',
       'resume:tsk_sched_keep:2',
@@ -775,5 +777,51 @@ describe('ChatView render capability contract', () => {
       'pause:tsk_sched_keep:3',
       'resume:tsk_sched_keep:4',
     ]);
+  });
+
+  it('merges same-taskId structured transitions into one Two-Row card at latest state while isolating different/aggregate/missing tasks', () => {
+    const sharedTitle = 'Shared implementation title';
+    const events: TimelineEvent[] = [
+      { ...ev('task_pair.event'), eventId: 'a-1', ts: 100, payload: { taskId: 'tsk_alpha', title: sharedTitle, verb: 'QUEUE', toStatus: 'queued', writer: 'daemon' } },
+      { ...ev('user.message'), eventId: 'u-1', ts: 150, payload: { text: 'Between updates' } },
+      { ...ev('task_pair.event'), eventId: 'a-2', ts: 200, payload: { taskId: 'tsk_alpha', title: sharedTitle, verb: 'STARTED', toStatus: 'working', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'b-1', ts: 250, payload: { taskId: 'tsk_beta', title: sharedTitle, verb: 'WORKING', toStatus: 'working', writer: 'deck_exec_b' } },
+      { ...ev('task_pair.event'), eventId: 'a-3', ts: 300, payload: { taskId: 'tsk_alpha', title: sharedTitle, verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'a-4', ts: 400, payload: { taskId: 'tsk_alpha', title: sharedTitle, verb: 'REWORK', toStatus: 'rework', writer: 'deck_aud', noticeText: 'Fix boundary race' } },
+      { ...ev('task_pair.event'), eventId: 'a-5', ts: 500, payload: { taskId: 'tsk_alpha', title: sharedTitle, verb: 'WORKING', toStatus: 'working', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'agg-1', ts: 600, payload: { taskId: '__task_pair_digest__', aggregate: true, verb: 'NOTICE', writer: 'daemon', noticeText: 'Digest line' } },
+      { ...ev('task_pair.event'), eventId: 'no-id-1', ts: 700, payload: { title: sharedTitle, verb: 'WORKING', toStatus: 'working' } },
+      { ...ev('task_pair.event'), eventId: 'no-id-2', ts: 710, payload: { title: sharedTitle, verb: 'WORKING', toStatus: 'working' } },
+    ] as unknown as TimelineEvent[];
+
+    const items = __buildViewItemsForTests(events, true);
+    const alphaItems = items.filter((item) => item.event?.payload.taskId === 'tsk_alpha');
+    expect(alphaItems).toHaveLength(1);
+    expect(alphaItems[0].event?.eventId).toBe('a-5');
+    expect(alphaItems[0].taskPairMergedEvents).toHaveLength(5);
+    expect(items.filter((item) => item.event?.payload.taskId === 'tsk_beta')).toHaveLength(1);
+    expect(items.filter((item) => item.event?.payload.aggregate === true)).toHaveLength(1);
+    expect(items.filter((item) => !item.event?.payload.taskId && item.event?.type === 'task_pair.event')).toHaveLength(2);
+
+    const view = render(<ChatView events={events} loading={false} ws={{} as never} workdir="/repo" sessionId="session-a" />);
+    const cards = [...view.container.querySelectorAll('.task-pair-event-card')];
+    expect(cards).toHaveLength(5);
+
+    const alphaCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_alpha"]') as HTMLElement;
+    const betaCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_beta"]') as HTMLElement;
+    expect(alphaCard.getAttribute('data-task-status')).toBe('working');
+    expect(alphaCard.getAttribute('data-merged-count')).toBe('5');
+    expect(alphaCard.querySelector('.task-pair-card-merge-badge')?.textContent).toBe('5');
+    expect(alphaCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('5');
+    expect(betaCard.querySelector('.task-pair-card-merge-badge')).toBeNull();
+
+    // Expand merged history on tap/click and collapse on second tap/click
+    fireEvent.click(alphaCard.querySelector('.task-pair-card-toggle')!);
+    expect(alphaCard.classList.contains('is-expanded')).toBe(true);
+    expect(alphaCard.querySelectorAll('.task-pair-card-history-item')).toHaveLength(5);
+    expect(alphaCard.textContent).toContain('Fix boundary race');
+    fireEvent.click(alphaCard.querySelector('.task-pair-card-toggle')!);
+    expect(alphaCard.classList.contains('is-expanded')).toBe(false);
+    expect(alphaCard.querySelector('.task-pair-card-history')).toBeNull();
   });
 });

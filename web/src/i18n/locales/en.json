@@ -5581,6 +5581,8 @@
     "card_collapse": "Hide details",
     "card_payload": "Event payload",
     "card_kicker": "Task pair event",
+    "card_merged_count": "Merged {{count}} task events",
+    "card_merged_history": "Event history ({{count}})",
     "card_untitled": "Untitled task",
     "card_aggregate_title": "Task pairs summary",
     "brain_notice_sent": "Brain was notified at {{time}} (delivered)",

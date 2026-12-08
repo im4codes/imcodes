@@ -5581,6 +5581,8 @@
     "card_collapse": "세부 정보 숨기기",
     "card_payload": "이벤트 페이로드",
     "card_kicker": "작업 페어 이벤트",
+    "card_merged_count": "작업 이벤트 {{count}}건 병합됨",
+    "card_merged_history": "이벤트 기록 ({{count}})",
     "card_untitled": "제목 없는 작업",
     "card_aggregate_title": "작업 페어 요약 알림",
     "brain_notice_sent": "{{time}}에 Brain에 알렸습니다 (전달됨)",

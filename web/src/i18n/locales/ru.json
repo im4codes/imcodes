@@ -5581,6 +5581,8 @@
     "card_collapse": "Скрыть подробности",
     "card_payload": "Данные события",
     "card_kicker": "Событие пары задач",
+    "card_merged_count": "Объединено событий: {{count}}",
+    "card_merged_history": "История событий ({{count}})",
     "card_untitled": "Задача без названия",
     "card_aggregate_title": "Сводка по парам задач",
     "brain_notice_sent": "Brain уведомлён в {{time}} (доставлено)",

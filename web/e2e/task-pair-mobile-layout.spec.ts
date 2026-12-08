@@ -539,3 +539,49 @@ for (const width of [320, 390, 1280]) {
     await expect(fallback.locator('.task-pair-status-session-model')).toHaveCount(0);
   });
 }
+
+for (const width of [390, 1280]) {
+  test(`merged task-pair events render Two-Row progression layout and expandable history at ${width}px`, async ({ page }) => {
+    await open(page, width, 'zh-CN');
+    const sharedTitle = 'Merged Two-Row Title: ' + SUMMARY;
+    await publish(page, [
+      { ...event('m-1', { taskId: 'merged-pair', title: sharedTitle, writer: 'daemon', verb: 'QUEUE', toStatus: 'queued' }), ts: 1700000001000 },
+      { ...event('m-2', { taskId: 'merged-pair', title: sharedTitle, writer: 'daemon', verb: 'DISPATCH', toStatus: 'working' }), ts: 1700000002000 },
+      { ...event('m-3', { taskId: 'merged-pair', title: sharedTitle, writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit' }), ts: 1700000003000 },
+      { ...event('m-4', { taskId: 'merged-pair', title: sharedTitle, writer: 'deck_fixture_auditor', verb: 'REWORK', toStatus: 'rework', summary: 'Rework detail line' }), ts: 1700000004000 },
+      { ...event('m-5', { taskId: 'merged-pair', title: sharedTitle, writer: 'deck_fixture_executor', verb: 'STARTED', toStatus: 'working' }), ts: 1700000005000 },
+    ]);
+
+    const cards = page.locator('.task-pair-event-card');
+    await expect(cards).toHaveCount(1);
+    const card = cards.first();
+    await expect(card).toHaveAttribute('data-task-status', 'working');
+    await expect(card).toHaveAttribute('data-merged-count', '5');
+    await expect(card.locator('.task-pair-card-merge-badge')).toHaveText('5');
+    await expect(card.locator('.task-pair-progression-step')).toHaveCount(4);
+    await expect(card.locator('.task-pair-chip-status')).toHaveText('执行中');
+
+    const box = await card.evaluate((el) => {
+      const topRow = el.querySelector<HTMLElement>('.task-pair-card-top-row')!.getBoundingClientRect();
+      const titleRow = el.querySelector<HTMLElement>('.task-pair-chip-task')!.getBoundingClientRect();
+      return {
+        topRowBottom: topRow.bottom,
+        titleRowTop: titleRow.top,
+        titleWidth: titleRow.width,
+        clientWidth: el.clientWidth,
+        scrollWidth: el.scrollWidth,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    expect(box.titleRowTop).toBeGreaterThanOrEqual(box.topRowBottom - 1);
+    expect(box.titleWidth).toBeGreaterThan(box.clientWidth * 0.75);
+    expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
+    expect(box.docOverflow).toBe(false);
+
+    await card.locator('.task-pair-card-toggle').click();
+    await expect(card.locator('.task-pair-card-history-item')).toHaveCount(5);
+    if (width <= 720) await expectContained(page);
+    await card.locator('.task-pair-card-toggle').click();
+    await expect(card.locator('.task-pair-card-history')).toHaveCount(0);
+  });
+}

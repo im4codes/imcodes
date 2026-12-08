@@ -196,10 +196,10 @@ import {
   readAgentDelegationSupervisionTaskProjection,
 } from '@shared/agent-delegation.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
-import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
+import { isTaskPairAggregateId, TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
 import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
-import { TaskPairEventChip } from './TaskPairEventChip.js';
+import { TaskPairEventChip, type TaskPairMergedEventEntry } from './TaskPairEventChip.js';
 import { parseTaskPairNotification, taskPairNotificationKey } from '@shared/task-pair-notification.js';
 import {
   MESSAGE_PIN_LIMITS,
@@ -352,6 +352,8 @@ interface ViewItem {
   delegationMetadata?: Record<string, unknown>;
   /** Daemon-authored task creation/lifecycle notice projected as the same card. */
   taskPairNotification?: Record<string, unknown>;
+  /** Chronological entries when multiple events for the same taskId merged into one card. */
+  taskPairMergedEvents?: TaskPairMergedEventEntry[];
   /** All events in a collapsed tool group (first, middle..., last) */
   toolEvents?: TimelineEvent[];
   /** memory.context events linked to this event via relatedToEventId */
@@ -378,6 +380,7 @@ interface AssistantBlockProps {
    *  projection, when the runtime attached one. */
   delegationMetadata?: Record<string, unknown>;
   taskPairNotification?: Record<string, unknown>;
+  taskPairMergedEvents?: readonly TaskPairMergedEventEntry[];
   /** Session directory used to fill model names omitted by older task payloads. */
   sessions?: readonly { name: string; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Daemon-announced per-assignment lifecycle status for the dispatch card. */
@@ -1142,10 +1145,17 @@ function sameViewItem(left: ViewItem, right: ViewItem): boolean {
   return keys.every((key) => {
     const a = left[key];
     const b = right[key];
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    if (key === 'taskPairMergedEvents') {
+      return (a as TaskPairMergedEventEntry[]).every((entry, index) => {
+        const other = (b as TaskPairMergedEventEntry[])[index];
+        return entry.eventId === other.eventId && entry.payload === other.payload && entry.ts === other.ts;
+      });
+    }
     // Compare source references/small id lists without copying a potentially
     // megabyte-sized text into a new signature on every unrelated update.
-    return a === b || (Array.isArray(a) && Array.isArray(b)
-      && a.length === b.length && a.every((value, index) => value === b[index]));
+    return a.every((value, index) => value === b[index]);
   });
 }
 function stabilizeViewItems(items: ViewItem[]): ViewItem[] {
@@ -1299,55 +1309,163 @@ export function __buildViewItemsForTests(
 }
 
 function deduplicateTaskPairTimelineEvents(events: TimelineEvent[]): TimelineEvent[] {
-  const latest = new Map<string, TimelineEvent>();
-  for (const event of events) {
-    if (event.type !== TASK_PAIR_TIMELINE_EVENT) continue;
+  // Collapse consecutive replay/duplicate events for the same (taskId, toStatus) while
+  // preserving non-consecutive revisits (e.g. working -> in_audit -> rework -> working).
+  const keepIndices = new Set<number>();
+  const activeRunByTask = new Map<string, { key: string; bestIndex: number; bestTs: number }>();
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i];
+    if (event.type !== TASK_PAIR_TIMELINE_EVENT) {
+      keepIndices.add(i);
+      continue;
+    }
     const key = taskPairNotificationKey(event.payload);
-    if (!key) continue;
-    const previous = latest.get(key);
+    if (!key) {
+      keepIndices.add(i);
+      continue;
+    }
+    const taskId = typeof event.payload.taskId === 'string' ? event.payload.taskId.trim() : '';
     const eventTs = Number.isFinite(event.ts) ? event.ts : Number.NEGATIVE_INFINITY;
-    const previousTs = previous && Number.isFinite(previous.ts) ? previous.ts : Number.NEGATIVE_INFINITY;
-    if (!previous || eventTs >= previousTs) latest.set(key, event);
+    const prevRun = activeRunByTask.get(taskId);
+    if (prevRun && prevRun.key === key) {
+      if (eventTs >= prevRun.bestTs) {
+        keepIndices.delete(prevRun.bestIndex);
+        prevRun.bestIndex = i;
+        prevRun.bestTs = eventTs;
+        keepIndices.add(i);
+      }
+    } else {
+      activeRunByTask.set(taskId, { key, bestIndex: i, bestTs: eventTs });
+      keepIndices.add(i);
+    }
   }
-  const emitted = new Set<string>();
-  return events.filter((event) => {
-    if (event.type !== TASK_PAIR_TIMELINE_EVENT) return true;
-    const key = taskPairNotificationKey(event.payload);
-    if (!key) return true;
-    if (latest.get(key) !== event || emitted.has(key)) return false;
-    emitted.add(key);
-    return true;
-  });
+  return events.filter((_, idx) => keepIndices.has(idx));
+}
+
+function mergeableTaskPairId(payload: Record<string, unknown>): string | undefined {
+  const taskId = typeof payload.taskId === 'string' ? payload.taskId.trim() : '';
+  if (!taskId || payload.aggregate === true || isTaskPairAggregateId(taskId)) return undefined;
+  if (taskPairNotificationKey(payload)) return taskId;
+  const rawVerb = typeof payload.verb === 'string' ? payload.verb.trim().toUpperCase() : '';
+  if (rawVerb === 'PAUSE' || rawVerb === 'RESUME') return taskId;
+  return undefined;
+}
+
+function extractTaskPairEntryFromViewItem(item: ViewItem): {
+  taskId: string;
+  eventId: string;
+  payload: Record<string, unknown>;
+  ts: number | undefined;
+  eventIds: string[];
+} | undefined {
+  if (item.type === 'assistant-block' && item.taskPairNotification) {
+    const taskId = mergeableTaskPairId(item.taskPairNotification);
+    if (!taskId) return undefined;
+    const eventIds = item.eventIds?.length ? item.eventIds : [item.key];
+    return {
+      taskId,
+      eventId: eventIds[eventIds.length - 1],
+      payload: item.taskPairNotification,
+      ts: item.lastTs ?? item.ts,
+      eventIds,
+    };
+  }
+  if (item.type === 'event' && item.event?.type === TASK_PAIR_TIMELINE_EVENT && (item.linkedEvents?.length ?? 0) === 0) {
+    const taskId = mergeableTaskPairId(item.event.payload);
+    if (!taskId) return undefined;
+    return {
+      taskId,
+      eventId: item.event.eventId,
+      payload: item.event.payload,
+      ts: item.event.ts,
+      eventIds: [item.event.eventId],
+    };
+  }
+  return undefined;
 }
 
 function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
+  type GroupMember = {
+    originalIndex: number;
+    item: ViewItem;
+    eventId: string;
+    payload: Record<string, unknown>;
+    ts: number | undefined;
+    eventIds: string[];
+  };
+  const groups = new Map<string, GroupMember[]>();
+  const itemTaskId = new Map<number, string>();
+  for (let i = 0; i < items.length; i += 1) {
+    const extracted = extractTaskPairEntryFromViewItem(items[i]);
+    if (!extracted) continue;
+    itemTaskId.set(i, extracted.taskId);
+    const list = groups.get(extracted.taskId) ?? [];
+    list.push({
+      originalIndex: i,
+      item: items[i],
+      eventId: extracted.eventId,
+      payload: extracted.payload,
+      ts: extracted.ts,
+      eventIds: extracted.eventIds,
+    });
+    groups.set(extracted.taskId, list);
+  }
+
+  const mergedByTargetIndex = new Map<number, ViewItem>();
+  for (const [, members] of groups) {
+    if (members.length <= 1) continue;
+    // Order oldest -> newest by timestamp (fallback to timeline order).
+    const sorted = [...members].sort((a, b) => {
+      const aTs = typeof a.ts === 'number' && Number.isFinite(a.ts) ? a.ts : Number.NEGATIVE_INFINITY;
+      const bTs = typeof b.ts === 'number' && Number.isFinite(b.ts) ? b.ts : Number.NEGATIVE_INFINITY;
+      if (aTs !== bTs) return aTs - bTs;
+      return a.originalIndex - b.originalIndex;
+    });
+    // Collapse consecutive replay duplicates of the same (taskId, toStatus) inside merged groups.
+    const collapsed: GroupMember[] = [];
+    for (const member of sorted) {
+      const memberKey = taskPairNotificationKey(member.payload);
+      const prev = collapsed[collapsed.length - 1];
+      const prevKey = prev ? taskPairNotificationKey(prev.payload) : undefined;
+      if (memberKey && prevKey && memberKey === prevKey) {
+        collapsed[collapsed.length - 1] = {
+          ...member,
+          eventIds: [...new Set([...prev.eventIds, ...member.eventIds])],
+        };
+      } else {
+        collapsed.push(member);
+      }
+    }
+    const latest = collapsed[collapsed.length - 1];
+    const first = sorted[0];
+    const allEventIds = [...new Set(members.flatMap((m) => m.eventIds))];
+    const mergedEntries: TaskPairMergedEventEntry[] = collapsed.map((m) => ({
+      eventId: m.eventId,
+      payload: m.payload,
+      ts: m.ts,
+    }));
+    const targetOriginalIndex = Math.max(...members.map((m) => m.originalIndex));
+    mergedByTargetIndex.set(targetOriginalIndex, {
+      ...latest.item,
+      key: first.item.key,
+      eventIds: allEventIds,
+      ...(mergedEntries.length > 1 ? { taskPairMergedEvents: mergedEntries } : {}),
+    });
+  }
+
   const result: ViewItem[] = [];
-  const byLifecycle = new Map<string, number>();
-  for (const item of items) {
-    if (item.type !== 'assistant-block' || !item.taskPairNotification) {
-      result.push(item);
+  for (let i = 0; i < items.length; i += 1) {
+    if (!itemTaskId.has(i)) {
+      result.push(items[i]);
       continue;
     }
-    const key = taskPairNotificationKey(item.taskPairNotification);
-    if (!key) {
-      result.push(item);
+    const group = groups.get(itemTaskId.get(i)!)!;
+    if (group.length <= 1) {
+      result.push(items[i]);
       continue;
     }
-    const existingIndex = byLifecycle.get(key);
-    if (existingIndex === undefined) {
-      byLifecycle.set(key, result.length);
-      result.push(item);
-      continue;
-    }
-    const existing = result[existingIndex];
-    const currentTs = Number.isFinite(item.lastTs ?? item.ts) ? (item.lastTs ?? item.ts)! : Number.NEGATIVE_INFINITY;
-    const existingTs = Number.isFinite(existing.lastTs ?? existing.ts) ? (existing.lastTs ?? existing.ts)! : Number.NEGATIVE_INFINITY;
-    const mergedEventIds = [...new Set([...(existing.eventIds ?? []), ...(item.eventIds ?? [])])];
-    if (currentTs >= existingTs) {
-      result[existingIndex] = { ...item, key: existing.key, eventIds: mergedEventIds };
-    } else {
-      result[existingIndex] = { ...existing, eventIds: mergedEventIds };
-    }
+    const merged = mergedByTargetIndex.get(i);
+    if (merged) result.push(merged);
   }
   return result;
 }
@@ -6977,12 +7095,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return <SupervisionStatusRun key={item.key} item={item} />;
             }
             if (item.type === 'assistant-block') {
-              const blockId = item.eventIds?.[0] ?? item.key;
+              const blockId = item.taskPairNotification
+                ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
+                : (item.eventIds?.[0] ?? item.key);
               return (
                 <AssistantBlock
                   key={item.key}
                   // The row key is stable across the run losing its oldest event; the DOM
-                  // marker stays a real, current event id (the run's first).
+                  // marker stays a real, current event id (the run's first or merged card's latest).
                   eventId={blockId}
                   text={item.text!}
                   automation={item.assistantAutomation === true}
@@ -6990,6 +7110,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   executionState={item.executionState}
                   delegationMetadata={item.delegationMetadata}
                   taskPairNotification={item.taskPairNotification}
+                  taskPairMergedEvents={item.taskPairMergedEvents}
                   sessions={sessions}
                   liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
                   ts={item.lastTs ?? item.ts ?? 0}
@@ -7015,7 +7136,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
@@ -8098,6 +8219,7 @@ const AssistantBlock = memo(function AssistantBlock({
   eventId,
   delegationMetadata,
   taskPairNotification,
+  taskPairMergedEvents,
   sessions,
   liveAssignmentStatuses,
   onPathClick,
@@ -8120,7 +8242,7 @@ const AssistantBlock = memo(function AssistantBlock({
       : null;
   const statusOnly = text.length === 0 && status !== null;
   if (taskPairNotification) {
-    return <TaskPairEventChip eventId={eventId ?? 'task-pair-notice'} payload={taskPairNotification} timestamp={ts} sessions={sessions} />;
+    return <TaskPairEventChip eventId={eventId ?? 'task-pair-notice'} payload={taskPairNotification} timestamp={ts} sessions={sessions} mergedEvents={taskPairMergedEvents} />;
   }
   const displayText = parseTimelineDisplayText(text);
   const canSpeak = !statusOnly && !streaming && !!onToggleSpeak && !!eventId && prepareTextForTts(displayText).length > 0;
@@ -8572,6 +8694,7 @@ const ChatEvent = memo(function ChatEvent({
   visible = true,
   sessionName,
   sessions,
+  taskPairMergedEvents,
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
@@ -8593,6 +8716,7 @@ const ChatEvent = memo(function ChatEvent({
   visible?: boolean;
   sessionName?: string;
   sessions?: readonly { name: string; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
+  taskPairMergedEvents?: readonly TaskPairMergedEventEntry[];
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
@@ -8819,7 +8943,7 @@ const ChatEvent = memo(function ChatEvent({
       return null;
 
     case TASK_PAIR_TIMELINE_EVENT:
-      return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} />;
+      return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} mergedEvents={taskPairMergedEvents} />;
 
     case AGENT_DELEGATION_REPLY_TIMELINE_EVENT: {
       const source = String(event.payload.sourceLabel ?? event.payload.sourceSessionName ?? '—');

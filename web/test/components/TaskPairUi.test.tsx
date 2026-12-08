@@ -1823,29 +1823,71 @@ describe('TaskPairEventChip status colours', () => {
     expect(cards[1]!.classList.contains('is-expanded')).toBe(false);
   });
 
-  it('keeps event metadata ahead of the title so flex wrapping moves the title as one unit', () => {
+  it('keeps Two-Row layout with progression metadata in Row 1 and full-width title in Row 2', () => {
     const { container } = render(<TaskPairEventChip eventId="e-layout" timestamp={Date.UTC(2026, 0, 2, 3, 4, 5)} payload={{
-      taskId: 'layout-task', title: 'A long title that may move to the second row', writer: 'daemon',
+      taskId: 'layout-task', title: 'A long title rendered on its own full-width second row', writer: 'daemon',
       verb: 'PASS', toStatus: 'passed', unusual: false,
     }} />);
     const toggle = container.querySelector('.task-pair-card-toggle')!;
     const children = [...toggle.children] as HTMLElement[];
     expect(children.map((child) => child.className)).toEqual([
-      'task-pair-card-heading', 'task-pair-card-meta', 'task-pair-chip-task',
+      'task-pair-card-top-row', 'task-pair-chip-task',
     ]);
     expect(children[0]!.querySelector('.task-pair-card-kicker')).toBeTruthy();
-    expect(children[1]!.querySelector('.task-pair-chip-status')).toBeTruthy();
-    expect(children[1]!.querySelector('.task-pair-card-time')).toBeTruthy();
-    expect(children[1]!.querySelector('.task-pair-card-chevron')).toBeTruthy();
-    expect(children[2]!.querySelector('strong')?.textContent).toContain('A long title');
+    expect(children[0]!.querySelector('.task-pair-card-progression .task-pair-chip-status')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-meta .task-pair-card-time')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-meta .task-pair-card-chevron')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(children[1]!.querySelector('strong')?.textContent).toContain('A long title');
     const toggleRule = /\.task-pair-card-toggle\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const topRowRule = /\.task-pair-card-top-row\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     const titleRule = /\.task-pair-event-card \.task-pair-chip-task\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     const metaRule = /\.task-pair-card-meta\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
-    expect(toggleRule).toContain('flex-wrap: wrap;');
-    expect(titleRule).toContain('order: 3;');
-    expect(titleRule).toContain('min-width: min(100%, 12rem);');
-    expect(metaRule).toContain('order: 2;');
+    expect(toggleRule).toContain('flex-direction: column;');
+    expect(topRowRule).toContain('display: flex;');
+    expect(titleRule).toContain('width: 100%;');
     expect(metaRule).toContain('margin-left: auto;');
+  });
+
+  it('renders merge count badge, deduplicates consecutive progression steps, and expands full merged history', () => {
+    const t0 = Date.UTC(2026, 0, 2, 3, 0, 0);
+    const mergedEvents = [
+      { eventId: 'ev-1', ts: t0, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
+      { eventId: 'ev-2', ts: t0 + 60_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'STARTED', toStatus: 'working', writer: 'exec' } },
+      { eventId: 'ev-3', ts: t0 + 120_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', writer: 'exec' } },
+      { eventId: 'ev-4', ts: t0 + 180_000, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'REWORK', toStatus: 'rework', writer: 'auditor', noticeText: 'Check Pair tsk_m1 boundary' } },
+    ];
+    const { container } = render(
+      <TaskPairEventChip
+        eventId="ev-4"
+        timestamp={t0 + 180_000}
+        payload={mergedEvents[3].payload}
+        mergedEvents={mergedEvents}
+      />,
+    );
+    const card = container.querySelector('.task-pair-event-card')!;
+    expect(card.getAttribute('data-merged-count')).toBe('4');
+    expect(card.querySelector('.task-pair-card-merge-badge')?.textContent).toBe('4');
+    const pastSteps = [...card.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent);
+    expect(pastSteps).toEqual(['taskPair.status.working', 'taskPair.status.in_audit']);
+    const latestStep = card.querySelectorAll('.task-pair-chip-status');
+    expect(latestStep).toHaveLength(1);
+    expect(latestStep[0]!.textContent).toBe('taskPair.status.rework');
+    expect(card.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(2);
+    expect(card.querySelector('.task-pair-card-history')).toBeNull();
+
+    fireEvent.click(card.querySelector('.task-pair-card-toggle')!);
+    const historyItems = [...card.querySelectorAll('.task-pair-card-history-item')];
+    expect(historyItems).toHaveLength(4);
+    expect(historyItems.map((el) => el.querySelector('.task-pair-card-history-status')?.textContent)).toEqual([
+      'taskPair.status.working',
+      'taskPair.status.working',
+      'taskPair.status.in_audit',
+      'taskPair.status.rework',
+    ]);
+    // Raw tsk_... IDs remain redacted in history summary snippets too
+    expect(card.querySelector('.task-pair-card-history-note')?.textContent).not.toContain('tsk_m1');
+    expect(card.querySelector('.task-pair-card-history-note')?.textContent).toContain('Check Pair boundary');
   });
 
   it('adds no status class to an event that changed no status', () => {

@@ -5581,6 +5581,8 @@
     "card_collapse": "詳細を隠す",
     "card_payload": "イベントデータ",
     "card_kicker": "タスクペアイベント",
+    "card_merged_count": "{{count}}件のイベントを統合",
+    "card_merged_history": "イベント履歴（{{count}}）",
     "card_untitled": "無題のタスク",
     "card_aggregate_title": "タスクペアまとめ通知",
     "brain_notice_sent": "{{time}} に Brain へ通知しました（配信済み）",

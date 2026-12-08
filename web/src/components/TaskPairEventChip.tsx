@@ -65,8 +65,66 @@ function safePayloadValue(value: unknown, key?: string): unknown {
   return value;
 }
 
-/** Compact chat chip for one task-pair marker event (it replaces the hidden marker line). */
-export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { eventId: string; payload: Record<string, unknown>; timestamp?: number; sessions?: readonly SessionModelEntry[] }) {
+export interface TaskPairMergedEventEntry {
+  eventId: string;
+  payload: Record<string, unknown>;
+  ts?: number;
+}
+
+function formatClockTime(timestamp: number | undefined, language?: string): string {
+  return typeof timestamp === 'number' && Number.isFinite(timestamp)
+    ? new Intl.DateTimeFormat(language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp))
+    : '';
+}
+
+function resolveStatusMeta(
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  itemPayload: Record<string, unknown>,
+) {
+  const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
+  const itemVerb = normalizeTaskPairEventVerb(itemEvent.verb);
+  // A notice that states no lifecycle shows a neutral badge, never a guessed status.
+  const label = isStatus(itemEvent.toStatus)
+    ? t(`taskPair.status.${itemEvent.toStatus}`)
+    : itemVerb === TASK_PAIR_NOTICE_VERB
+      ? t('taskPair.card_notice_status')
+      : t('taskPair.card_unknown_status');
+  const badgeClass = isStatus(itemEvent.toStatus) ? itemEvent.toStatus : 'unknown';
+  return { label, badgeClass, itemVerb, itemEvent };
+}
+
+function buildEventSummarySnippet(
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  itemPayload: Record<string, unknown>,
+): string {
+  const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
+  const notice = typeof itemPayload.noticeText === 'string' ? safeNoticeText(itemPayload.noticeText).trim() : '';
+  if (notice) return notice.length > 220 ? `${notice.slice(0, 219)}…` : notice;
+  const blocked = typeof itemEvent.blockedNote === 'string' ? safeDetailText(itemEvent.blockedNote).trim() : '';
+  if (blocked) return blocked.length > 220 ? `${blocked.slice(0, 219)}…` : blocked;
+  const details = normalizeTaskPairAuditDetails(itemEvent);
+  const summary = details?.summary ?? details?.reason ?? details?.validation;
+  if (summary) return summary.length > 220 ? `${summary.slice(0, 219)}…` : summary;
+  if (itemEvent.toStatus === 'cancelled' && typeof itemEvent.cancelReason === 'string' && itemEvent.cancelReason.trim()) {
+    return t('taskPair.card_cancel_reason', { value: safeDetailText(itemEvent.cancelReason.trim()) });
+  }
+  return '';
+}
+
+/** Compact chat chip for one task-pair marker event (or merged task lifecycle card). */
+export function TaskPairEventChip({
+  eventId,
+  payload,
+  timestamp,
+  sessions,
+  mergedEvents,
+}: {
+  eventId: string;
+  payload: Record<string, unknown>;
+  timestamp?: number;
+  sessions?: readonly SessionModelEntry[];
+  mergedEvents?: readonly TaskPairMergedEventEntry[];
+}) {
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [isMobile, setIsMobile] = useState(isMobileLayout);
@@ -118,10 +176,19 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
   const normalizedVerb = normalizeTaskPairEventVerb(event.verb);
   const action = taskPairEventAction(t, event);
   const verb = action?.label;
-  // A notice that states no lifecycle shows a neutral badge, never a guessed status.
-  const status = isStatus(event.toStatus)
-    ? t(`taskPair.status.${event.toStatus}`)
-    : normalizedVerb === TASK_PAIR_NOTICE_VERB ? t('taskPair.card_notice_status') : t('taskPair.card_unknown_status');
+  const { label: status, badgeClass: statusBadgeClass } = resolveStatusMeta(t, payload);
+  const mergedList: readonly TaskPairMergedEventEntry[] = mergedEvents && mergedEvents.length > 0
+    ? mergedEvents
+    : [{ eventId, payload, ts: timestamp }];
+  const mergedCount = mergedList.length;
+  const progressionSteps: Array<{ label: string; badgeClass: string }> = [];
+  for (const entry of mergedList) {
+    const meta = resolveStatusMeta(t, entry.payload);
+    const prev = progressionSteps[progressionSteps.length - 1];
+    if (!prev || prev.badgeClass !== meta.badgeClass || prev.label !== meta.label) {
+      progressionSteps.push({ label: meta.label, badgeClass: meta.badgeClass });
+    }
+  }
   const hasRoleMetadata = (typeof event.executor === 'string' && event.executor.length > 0)
     || (typeof event.auditor === 'string' && event.auditor.length > 0);
   const showRoles = !isAggregate && (normalizedVerb !== TASK_PAIR_NOTICE_VERB || hasRoleMetadata);
@@ -148,9 +215,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
     ? { ...displayPayload, _eventTimestamp: new Date(timestamp).toISOString() }
     : displayPayload;
   const payloadJson = JSON.stringify(safePayloadValue(payloadForDetails), null, 2) ?? '{}';
-  const eventTime = typeof timestamp === 'number' && Number.isFinite(timestamp)
-    ? new Intl.DateTimeFormat(i18n?.language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp))
-    : '';
+  const eventTime = formatClockTime(timestamp, i18n?.language);
   // Only a daemon that records Brain notices sends this; its absence shows nothing.
   const brainNotice = event.brainNotice;
   const brainNoticeShown = !!brainNotice
@@ -158,7 +223,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
     && typeof brainNotice.at === 'number' && Number.isFinite(brainNotice.at);
   const brainNoticeText = brainNoticeShown
     ? t(`taskPair.brain_notice_${brainNotice!.status}`, {
-      time: new Intl.DateTimeFormat(i18n?.language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(brainNotice!.at)),
+      time: formatClockTime(brainNotice!.at, i18n?.language),
     })
     : '';
   const noticeText = typeof (event as Record<string, unknown>).noticeText === 'string'
@@ -196,7 +261,6 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
   const overviewNoticeText = rawOverviewNotice.slice(0, 320);
   // One colour per status (styles.css `.task-pair-chip--<status>`).
   const statusClass = isStatus(event.toStatus) ? ` task-pair-chip--${event.toStatus}` : '';
-  const statusBadgeClass = isStatus(event.toStatus) ? event.toStatus : 'unknown';
   const clearHoverTimers = () => {
     if (hoverOpenTimerRef.current) clearTimeout(hoverOpenTimerRef.current);
     if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
@@ -382,6 +446,7 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
       data-task-status={isStatus(event.toStatus) ? event.toStatus : undefined}
       data-event-id={eventId}
       data-task-id={taskId}
+      data-merged-count={mergedCount > 1 ? String(mergedCount) : undefined}
     >
       <header class={`task-pair-card-head${canOpenSplit ? ' has-split' : ''}`}>
         <button
@@ -402,13 +467,34 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
           onFocusOut={scheduleHoverPreviewClose}
           onClick={() => { closeHoverPreview(); setExpanded((value) => !value); }}
         >
-          <span class="task-pair-card-heading">
-            <span class="task-pair-card-kicker">{t('taskPair.card_kicker')}</span>
-          </span>
-          <span class="task-pair-card-meta">
-            <span class={`task-pair-chip-status status-${statusBadgeClass}`}>{status}</span>
-            {eventTime && <time class="task-pair-card-time" dateTime={new Date(timestamp!).toISOString()}>{eventTime}</time>}
-            <span class={`task-pair-card-chevron${expanded ? ' is-expanded' : ''}`} data-copy-ignore="true" aria-hidden="true">⌄</span>
+          <span class="task-pair-card-top-row">
+            <span class="task-pair-card-heading">
+              <span class="task-pair-card-kicker">{t('taskPair.card_kicker')}</span>
+              {mergedCount > 1 && (
+                <span
+                  class="task-pair-card-merge-badge"
+                  data-merge-count={mergedCount}
+                  aria-label={t('taskPair.card_merged_count', { count: mergedCount })}
+                  title={t('taskPair.card_merged_count', { count: mergedCount })}
+                >{mergedCount}</span>
+              )}
+            </span>
+            <span class="task-pair-card-progression" data-progression-count={progressionSteps.length}>
+              {progressionSteps.map((step, index) => (
+                <>
+                  {index > 0 && <span class="task-pair-progression-arrow" aria-hidden="true" key={`arrow-${index}`}>→</span>}
+                  {index === progressionSteps.length - 1 ? (
+                    <span class={`task-pair-chip-status status-${statusBadgeClass}`} key={`step-${index}`}>{status}</span>
+                  ) : (
+                    <span class={`task-pair-progression-step status-${step.badgeClass}`} key={`step-${index}`}>{step.label}</span>
+                  )}
+                </>
+              ))}
+            </span>
+            <span class="task-pair-card-meta">
+              {eventTime && <time class="task-pair-card-time" dateTime={new Date(timestamp!).toISOString()}>{eventTime}</time>}
+              <span class={`task-pair-card-chevron${expanded ? ' is-expanded' : ''}`} data-copy-ignore="true" aria-hidden="true">⌄</span>
+            </span>
           </span>
           <span class="task-pair-chip-task" title={title}>
             <svg class="task-pair-title-preview-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
@@ -456,6 +542,33 @@ export function TaskPairEventChip({ eventId, payload, timestamp, sessions }: { e
             {normalizedVerb === TASK_PAIR_WORKSPACE_EVENT_VERB ? (action?.detail ?? verb)
               : writer ? t('taskPair.chip', { writer: writer === 'daemon' ? t('taskPair.daemon') : writer, verb }) : verb}
           </span>}
+          {mergedCount > 1 && (
+            <section class="task-pair-card-history" aria-label={t('taskPair.card_merged_history', { count: mergedCount })}>
+              <h4>{t('taskPair.card_merged_history', { count: mergedCount })}</h4>
+              <ol class="task-pair-card-history-list">
+                {mergedList.map((entry, idx) => {
+                  const meta = resolveStatusMeta(t, entry.payload);
+                  const entryAction = taskPairEventAction(t, meta.itemEvent);
+                  const entryWriter = typeof meta.itemEvent.writer === 'string' ? meta.itemEvent.writer.trim() : '';
+                  const entryActorLabel = entryAction?.label
+                    ? (entryWriter ? t('taskPair.chip', { writer: entryWriter === 'daemon' ? t('taskPair.daemon') : entryWriter, verb: entryAction.label }) : entryAction.label)
+                    : (entryWriter === 'daemon' ? t('taskPair.daemon') : entryWriter);
+                  const entryTime = formatClockTime(entry.ts, i18n?.language);
+                  const entrySummary = buildEventSummarySnippet(t, entry.payload);
+                  return (
+                    <li class="task-pair-card-history-item" key={`${entry.eventId}-${idx}`}>
+                      <span class="task-pair-card-history-head">
+                        <span class={`task-pair-card-history-status status-${meta.badgeClass}`}>{meta.label}</span>
+                        {entryActorLabel && <span class="task-pair-card-history-actor">{entryActorLabel}</span>}
+                        {entryTime && <time class="task-pair-card-history-time" dateTime={new Date(entry.ts!).toISOString()}>{entryTime}</time>}
+                      </span>
+                      {entrySummary && <p class="task-pair-card-history-note">{entrySummary}</p>}
+                    </li>
+                  );
+                })}
+              </ol>
+            </section>
+          )}
           {renderAuditDetails()}
           {rawPreviewNotice && <pre class="task-pair-card-notice">{rawPreviewNotice}</pre>}
           {verb && <span class="task-pair-card-event-meta"><span>{t('taskPair.card_event')}</span>{verb}</span>}

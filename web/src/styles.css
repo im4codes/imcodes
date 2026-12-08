@@ -22398,12 +22398,41 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-head { align-items: stretch; width: 100%; max-width: 100%; }
 .task-pair-card-head.has-split { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
 .task-pair-card-head > .task-pair-split-btn { align-self: center; justify-content: center; width: 24px; height: 18px; padding: 0; box-sizing: border-box; line-height: 1; }
-.task-pair-card-toggle { display: flex; width: 100%; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
-.task-pair-card-toggle:hover .task-pair-card-heading strong { color: #ecfeff; }
+.task-pair-card-toggle { display: flex; flex-direction: column; width: 100%; min-width: 0; align-items: stretch; gap: 4px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.task-pair-card-toggle:hover .task-pair-chip-task strong { color: #ecfeff; }
 .task-pair-card-toggle:focus-visible { outline: 2px solid var(--chrome-accent); outline-offset: 3px; border-radius: 5px; }
-.task-pair-card-heading { display: contents; }
-.task-pair-card-kicker { color: var(--chrome-accent); font-size: 9px; font-weight: 800; letter-spacing: .12em; line-height: 1.2; text-transform: uppercase; }
-.task-pair-event-card .task-pair-chip-task { display: flex; min-width: min(100%, 12rem); max-width: 100%; flex: 1 1 15rem; align-items: baseline; gap: 5px 8px; order: 3; }
+.task-pair-card-top-row { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px 7px; flex-wrap: nowrap; }
+.task-pair-card-heading { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; }
+.task-pair-card-kicker { color: var(--chrome-accent); font-size: 9px; font-weight: 800; letter-spacing: .12em; line-height: 1.2; text-transform: uppercase; white-space: nowrap; }
+.task-pair-card-merge-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border: 1px solid rgba(103, 232, 249, 0.48); border-radius: 999px; color: #cffafe; background: rgba(8, 145, 178, 0.34); font-size: 9px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.task-pair-card-progression { display: inline-flex; flex: 1 1 auto; min-width: 0; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
+.task-pair-progression-arrow { flex: 0 0 auto; color: #64748b; font-size: 10px; line-height: 1; user-select: none; }
+.task-pair-progression-step,
+.task-pair-card-history-status {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0 5px;
+  border-radius: 7px;
+  border: 1px solid var(--step-border, var(--border-color, rgba(148, 163, 184, 0.38)));
+  color: var(--step-text, #cbd5e1);
+  background: var(--step-bg, rgba(30, 41, 59, 0.45));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.task-pair-progression-step { opacity: 0.78; }
+.task-pair-progression-step.status-queued, .task-pair-card-history-status.status-queued { --step-text: #cbd5e1; --step-border: rgba(148, 163, 184, 0.48); --step-bg: rgba(71, 85, 105, 0.24); }
+.task-pair-progression-step.status-working, .task-pair-card-history-status.status-working { --step-text: var(--status-active-text); --step-border: var(--status-active-border); --step-bg: var(--status-active-bg); }
+.task-pair-progression-step.status-in_audit, .task-pair-card-history-status.status-in_audit { --step-text: var(--status-audit-text); --step-border: var(--status-audit-border); --step-bg: var(--status-audit-bg); }
+.task-pair-progression-step.status-awaiting_audit, .task-pair-card-history-status.status-awaiting_audit { --step-text: var(--supervision-waiting-text); --step-border: var(--supervision-waiting-border); --step-bg: var(--supervision-waiting-bg); }
+.task-pair-progression-step.status-awaiting_brain_decision, .task-pair-card-history-status.status-awaiting_brain_decision { --step-text: #fde68a; --step-border: #d6a84e; --step-bg: rgba(120, 53, 15, 0.24); }
+.task-pair-progression-step.status-rework, .task-pair-card-history-status.status-rework { --step-text: var(--status-rework-text); --step-border: var(--status-rework-border); --step-bg: rgba(146, 64, 14, 0.2); }
+.task-pair-progression-step.status-passed, .task-pair-card-history-status.status-passed { --step-text: var(--status-pass-text); --step-border: var(--status-pass-border); --step-bg: rgba(6, 95, 70, 0.2); }
+.task-pair-progression-step.status-done, .task-pair-card-history-status.status-done { --step-text: var(--status-done-text); --step-border: var(--status-done-border); --step-bg: var(--status-done-bg); }
+.task-pair-progression-step.status-cancelled, .task-pair-card-history-status.status-cancelled { --step-text: var(--status-cancelled-text); --step-border: var(--status-cancelled-border); --step-bg: rgba(127, 29, 29, 0.22); }
+.task-pair-event-card .task-pair-chip-task { display: flex; width: 100%; min-width: 0; max-width: 100%; flex: 0 0 auto; align-items: baseline; gap: 5px; }
 /* Keep the original direct flex child/ellipsis. Only the text and eye,
    never the flexible title cell's trailing whitespace, own hover handlers. */
 .task-pair-event-card .task-pair-chip-task { column-gap: 5px; }
@@ -22420,7 +22449,7 @@ button.quick-agent-delegation-preset.active {
   -webkit-line-clamp: 2;
   line-clamp: 2;
 }
-.task-pair-card-meta { display: inline-flex; min-width: 0; max-width: 100%; flex: 0 1 auto; align-items: center; gap: 6px; margin-left: auto; order: 2; }
+.task-pair-card-meta { display: inline-flex; min-width: 0; flex: 0 0 auto; align-items: center; gap: 5px; margin-left: auto; }
 .task-pair-event-card .task-pair-chip-status { flex: 0 1 auto; max-width: 100%; overflow-wrap: anywhere; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
 .task-pair-card-time { flex: 0 0 auto; color: #94a3b8; font-size: 10px; white-space: nowrap; }
 .task-pair-card-brain-notice { display: block; margin-top: 2px; color: #94a3b8; font-size: 10px; }
@@ -22428,6 +22457,14 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-chevron { flex: 0 0 auto; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 0; color: #7dd3fc; background: transparent; font-size: 15px; line-height: 1; transition: transform .15s ease, color .15s ease; }
 .task-pair-card-chevron.is-expanded { transform: rotate(180deg); color: #cffafe; }
 .task-pair-card-body { color: #cbd5e1; font-size: 11px; line-height: 1.45; }
+.task-pair-card-history { display: flex; flex-direction: column; flex: 1 1 100%; min-width: 0; max-width: 100%; gap: 6px; margin: 4px 0 2px; padding: 8px; border: 1px solid rgba(103, 232, 249, 0.2); border-radius: 7px; background: rgba(8, 20, 36, 0.42); box-sizing: border-box; overflow-wrap: anywhere; }
+.task-pair-card-history h4 { margin: 0; color: #bae6fd; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+.task-pair-card-history-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.task-pair-card-history-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 5px 7px; border-left: 2px solid rgba(103, 232, 249, 0.35); background: rgba(2, 6, 23, 0.28); border-radius: 0 5px 5px 0; }
+.task-pair-card-history-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.task-pair-card-history-actor { color: #cbd5e1; font-size: 11px; overflow-wrap: anywhere; min-width: 0; }
+.task-pair-card-history-time { margin-left: auto; color: #94a3b8; font-size: 10px; white-space: nowrap; flex: 0 0 auto; }
+.task-pair-card-history-note { margin: 0; color: #94a3b8; font-size: 11px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .task-pair-card-audit-details { display: flex; min-width: 0; max-width: 100%; flex: 1 1 100%; flex-direction: column; gap: 6px; margin: 6px 0 2px; padding: 8px; border: 1px solid rgba(125, 211, 252, 0.18); border-radius: 7px; background: rgba(8, 20, 36, 0.48); overflow-wrap: anywhere; }
 .task-pair-card-audit-details h4 { margin: 0; color: #bae6fd; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
 .task-pair-card-finding { min-width: 0; padding: 6px 7px; border-left: 2px solid rgba(248, 113, 113, 0.55); background: rgba(2, 6, 23, 0.32); }
@@ -22462,10 +22499,10 @@ button.quick-agent-delegation-preset.active {
 .task-pair-event-card .task-pair-chip-held { color: #fde68a; border-color: rgba(251, 191, 36, 0.5); background: rgba(120, 53, 15, 0.24); }
 .task-pair-event-card .task-pair-chip-unusual { color: #fca5a5; border-color: rgba(248, 113, 113, 0.42); background: rgba(127, 29, 29, 0.2); opacity: 1; }
 @media (max-width: 640px) {
-  .task-pair-event-card { padding: 9px 10px; }
-  .task-pair-card-toggle { align-items: center; gap: 7px; }
-  .task-pair-card-heading { gap: 4px 6px; }
-  .task-pair-event-card .task-pair-chip-status { align-self: flex-start; }
+  .task-pair-event-card { padding: 7px 10px; }
+  .task-pair-card-toggle { gap: 4px; }
+  .task-pair-card-top-row { gap: 4px 6px; }
+  .task-pair-event-card .task-pair-chip-status { align-self: center; }
 }
 /* The body changes main axis on compact layouts. Row-sized 100% bases must
    not become percentage heights, or a wrapping column lays audit/notice and
@@ -23328,12 +23365,8 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-hover-preview .task-pair-chip-session { font-size: 11px; padding: 2px 7px; min-height: 21px; }
 .task-pair-card-hover-preview-body { overscroll-behavior: contain; }
 @media (min-width: 721px) {
-  .task-pair-event-card:not(.is-expanded) .task-pair-card-toggle { flex-wrap: nowrap; gap: 6px 8px; }
-  .task-pair-event-card:not(.is-expanded) .task-pair-card-meta { display: contents; }
-  .task-pair-event-card:not(.is-expanded) .task-pair-card-kicker { order: 1; flex: 0 0 auto; }
-  .task-pair-event-card:not(.is-expanded) .task-pair-chip-status { order: 2; flex: 0 0 auto; }
-  .task-pair-event-card:not(.is-expanded) .task-pair-card-time { order: 3; flex: 0 0 auto; }
-  .task-pair-event-card:not(.is-expanded) .task-pair-chip-task { order: 4; flex: 1 1 auto; min-width: 0; }
+  .task-pair-card-top-row { gap: 6px 8px; }
+  .task-pair-card-progression { flex-wrap: nowrap; overflow: hidden; }
   .task-pair-event-card:not(.is-expanded) .task-pair-chip-task strong {
     display: block;
     -webkit-line-clamp: unset;
@@ -23342,7 +23375,6 @@ button.quick-agent-delegation-preset.active {
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .task-pair-event-card:not(.is-expanded) .task-pair-card-chevron { order: 5; flex: 0 0 auto; margin-left: auto; }
 }
 
 /* Shared sub-session title: one existing header line, status remains visible. */
