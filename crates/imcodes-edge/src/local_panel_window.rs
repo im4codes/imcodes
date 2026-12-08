@@ -132,6 +132,10 @@ pub fn is_allowed_local_panel_url(value: &str) -> bool {
         && parsed.password().is_none()
 }
 
+pub fn is_allowed_desktop_browser_url(value: &str) -> bool {
+    is_allowed_local_panel_url(value) || crate::enrollment::normalize_server_origin(value).is_ok()
+}
+
 pub fn build_local_panel_app_mode_args(profile_dir: &Path, is_linux: bool) -> Vec<String> {
     let mut args = vec![
         format!("--app={}", local_panel_url()),
@@ -2741,13 +2745,122 @@ pub fn resolve_linux_session_env_from_query(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn linux_window_process_patterns(profile: Option<&Path>) -> Vec<String> {
-    let mut patterns = Vec::new();
-    if let Some(p) = profile {
-        patterns.push(format!("--user-data-dir={}", p.to_string_lossy()));
+fn is_linux_panel_browser_executable_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "chrome"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "chromium"
+            | "chromium-browser"
+            | "msedge"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "brave"
+            | "brave-browser"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_cmdline_bytes(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxWindowMatchKind {
+    BrowserProfile,
+    NativeHost,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn match_linux_window_process_argv(
+    argv: &[String],
+    exe_path: Option<&Path>,
+    profile: Option<&Path>,
+) -> Option<LinuxWindowMatchKind> {
+    let first_arg = argv.first()?;
+    if argv.iter().any(|arg| arg.starts_with("--type=")) {
+        return None;
     }
-    patterns.push(format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"));
-    patterns
+
+    let exe_name = exe_path
+        .and_then(|p| p.file_name())
+        .or_else(|| Path::new(first_arg).file_name())
+        .and_then(|n| n.to_str());
+
+    if let Some(p) = profile {
+        if exe_name.is_some_and(is_linux_panel_browser_executable_name) {
+            let profile_str = p.to_string_lossy();
+            let expected_flag = format!("--user-data-dir={profile_str}");
+            let has_exact_profile = argv.iter().any(|arg| arg == &expected_flag)
+                || argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "--user-data-dir" && pair[1] == profile_str.as_ref());
+            if has_exact_profile {
+                return Some(LinuxWindowMatchKind::BrowserProfile);
+            }
+        }
+    }
+
+    let native_suffix = format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}");
+    let matches_native_exe = exe_path.is_some_and(|exe| {
+        exe.file_name().and_then(|n| n.to_str()) == Some(AIDESK_LOCAL_UI_EXECUTABLE_NAME)
+    });
+    let matches_native_argv0 = exe_path.is_none()
+        && (first_arg == AIDESK_LOCAL_UI_EXECUTABLE_NAME || first_arg.ends_with(&native_suffix));
+    if matches_native_exe || matches_native_argv0 {
+        return Some(LinuxWindowMatchKind::NativeHost);
+    }
+
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn find_linux_window_pids_in_proc(
+    proc_root: &Path,
+    profile: Option<&Path>,
+    self_pid: u32,
+) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        pids.push(pid);
+    }
+    pids.sort_unstable();
+
+    let mut profile_pids = Vec::new();
+    let mut native_pids = Vec::new();
+    for pid in pids {
+        let pid_dir = proc_root.join(pid.to_string());
+        let Ok(raw_cmdline) = fs::read(pid_dir.join("cmdline")) else {
+            continue;
+        };
+        let argv = parse_proc_cmdline_bytes(&raw_cmdline);
+        if argv.is_empty() {
+            continue;
+        }
+        let exe_link = fs::read_link(pid_dir.join("exe")).ok();
+        match match_linux_window_process_argv(&argv, exe_link.as_deref(), profile) {
+            Some(LinuxWindowMatchKind::BrowserProfile) => profile_pids.push(pid),
+            Some(LinuxWindowMatchKind::NativeHost) => native_pids.push(pid),
+            None => {}
+        }
+    }
+    profile_pids.extend(native_pids);
+    profile_pids
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2766,7 +2879,7 @@ pub fn resolve_linux_browser_launch_candidates_with<F>(
 where
     F: FnMut(&str) -> Option<String>,
 {
-    if !is_allowed_local_panel_url(url) {
+    if !is_allowed_desktop_browser_url(url) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -3105,23 +3218,18 @@ mod linux_impl {
             let profile = self.profile_dir(user.as_ref());
             Box::pin(async move {
                 let self_pid = std::process::id();
-                for pat in linux_window_process_patterns(profile.as_deref()) {
-                    let Ok(out) = std::process::Command::new("pgrep")
-                        .args(["-f", "--", &pat])
-                        .output()
-                    else {
-                        continue;
-                    };
-                    let mut pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-                        .split_whitespace()
-                        .filter_map(|s| s.parse::<u32>().ok())
-                        .filter(|&p| p > 0 && p != self_pid)
-                        .collect();
-                    pids.sort_unstable();
-                    for pid in pids {
-                        if let Some(started_at_ms) = Self::started_at_ms(pid) {
-                            return Some(WindowProcessInfo { pid, started_at_ms });
-                        }
+                let pids = tokio::task::spawn_blocking(move || {
+                    find_linux_window_pids_in_proc(
+                        Path::new("/proc"),
+                        profile.as_deref(),
+                        self_pid,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                for pid in pids {
+                    if let Some(started_at_ms) = Self::started_at_ms(pid) {
+                        return Some(WindowProcessInfo { pid, started_at_ms });
                     }
                 }
                 None
@@ -3235,7 +3343,7 @@ mod linux_impl {
         fn open_default_browser(&self, url: &str) -> BoxPanelFuture<'_, bool> {
             let url = url.to_string();
             Box::pin(async move {
-                if !is_allowed_local_panel_url(&url) {
+                if !is_allowed_desktop_browser_url(&url) {
                     return false;
                 }
                 let user = self.desktop_user();
@@ -6579,31 +6687,142 @@ mod tests {
     }
 
     #[test]
-    fn linux_window_process_patterns_require_user_data_dir_flag() {
-        let profile = PathBuf::from("/home/ubuntu/.imcodes/local-panel-browser");
-        let patterns = linux_window_process_patterns(Some(&profile));
-        assert_eq!(
-            patterns,
-            vec![
-                "--user-data-dir=/home/ubuntu/.imcodes/local-panel-browser".to_string(),
-                format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"),
-            ]
+    fn linux_window_process_proc_matching_enforces_exact_profile_argv_and_browser_identity() {
+        let dir = std::env::temp_dir().join(format!("imcodes_proc_match_{}", Uuid::new_v4()));
+        let proc_root = dir.join("proc");
+        let bin_dir = dir.join("bins");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let profile = PathBuf::from("/home/alice.smith/dir (1)+[test]/.imcodes/local-panel-browser");
+        let other_prefix_profile =
+            PathBuf::from("/home/alice.smith/dir (1)+[test]/.imcodes/local-panel-browser-2");
+
+        let browser_exe = bin_dir.join("chrome");
+        let bash_exe = bin_dir.join("bash");
+        let python_exe = bin_dir.join("python3");
+        let native_exe = bin_dir.join(AIDESK_LOCAL_UI_EXECUTABLE_NAME);
+        for exe in [&browser_exe, &bash_exe, &python_exe, &native_exe] {
+            fs::write(exe, b"").unwrap();
+        }
+
+        let write_proc = |pid: u32, argv: &[String], exe: Option<&Path>| {
+            let pdir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&pdir).unwrap();
+            let mut bytes = Vec::new();
+            for arg in argv {
+                bytes.extend_from_slice(arg.as_bytes());
+                bytes.push(0);
+            }
+            fs::write(pdir.join("cmdline"), bytes).unwrap();
+            #[cfg(unix)]
+            if let Some(target) = exe {
+                std::os::unix::fs::symlink(target, pdir.join("exe")).unwrap();
+            }
+        };
+
+        // 1. Non-browser shell mentioning exact `--user-data-dir=<profile>` string MUST NOT match.
+        write_proc(
+            101,
+            &[
+                "/bin/bash".into(),
+                "-c".into(),
+                format!("pgrep -f -- --user-data-dir={}", profile.display()),
+            ],
+            Some(&bash_exe),
         );
-        // Shell/test command line mentioning the bare profile dir without --user-data-dir= must NOT match.
-        let shell_cmdline = "bash -c ls /home/ubuntu/.imcodes/local-panel-browser";
-        assert!(!shell_cmdline.contains(&patterns[0]));
-        let browser_args = build_local_panel_app_mode_args(&profile, true).join(" ");
-        assert!(browser_args.contains(&patterns[0]));
+        // 2. Python runner with spoofed argv[0]="chrome" still resolves /proc/<pid>/exe -> python3 and MUST NOT match.
+        write_proc(
+            102,
+            &[
+                "/opt/google/chrome/chrome".into(),
+                format!("--user-data-dir={}", profile.display()),
+            ],
+            Some(&python_exe),
+        );
+        // 3. Browser with prefix-similar OTHER profile MUST NOT match.
+        write_proc(
+            103,
+            &[
+                "/opt/google/chrome/chrome".into(),
+                format!("--app={}", local_panel_url()),
+                format!("--user-data-dir={}", other_prefix_profile.display()),
+            ],
+            Some(&browser_exe),
+        );
+        // 4. Browser renderer subprocess (--type=renderer) MUST NOT match main window.
+        write_proc(
+            104,
+            &[
+                "/opt/google/chrome/chrome".into(),
+                "--type=renderer".into(),
+                format!("--user-data-dir={}", profile.display()),
+            ],
+            Some(&browser_exe),
+        );
+        // 5. Shell wrapper launching native executable string MUST NOT match NativeHost.
+        write_proc(
+            105,
+            &[
+                "/bin/bash".into(),
+                "-c".into(),
+                format!("/opt/imcodes/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"),
+            ],
+            Some(&bash_exe),
+        );
+        // 6. Genuine native host PID (only fallback when no browser profile window is present).
+        write_proc(
+            108,
+            &[format!("/opt/imcodes/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}")],
+            Some(&native_exe),
+        );
+        // 7. Genuine browser main window with exact profile containing spaces and regex metacharacters, EXCLUDING self_pid.
+        write_proc(
+            110,
+            &[
+                "/opt/google/chrome/chrome".into(),
+                format!("--app={}", local_panel_url()),
+                format!("--user-data-dir={}", profile.display()),
+            ],
+            Some(&browser_exe),
+        );
+        // 8. Split two-arg `--user-data-dir` `<profile>` form on Chromium also matches.
+        write_proc(
+            112,
+            &[
+                "/usr/bin/chromium".into(),
+                "--user-data-dir".into(),
+                profile.to_string_lossy().into_owned(),
+            ],
+            None,
+        );
 
         assert_eq!(
-            linux_window_process_patterns(None),
-            vec![format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}")]
+            find_linux_window_pids_in_proc(&proc_root, Some(&profile), 999),
+            vec![110, 112, 108]
         );
+        // Excluding self_pid=110 selects 112 next.
+        assert_eq!(
+            find_linux_window_pids_in_proc(&proc_root, Some(&profile), 110),
+            vec![112, 108]
+        );
+        // When no profile matches, falls back to genuine NativeHost PID 108 (ignoring bash 105).
+        assert_eq!(
+            find_linux_window_pids_in_proc(
+                &proc_root,
+                Some(Path::new("/nonexistent/profile")),
+                999
+            ),
+            vec![108]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn linux_browser_fallback_chain_orders_openers_then_browsers_and_rejects_bad_urls() {
+    fn linux_browser_fallback_chain_orders_openers_then_browsers_and_preserves_external_urls() {
         let url = local_panel_url();
+        let manage_url = "https://panel.example/remote-desktop/1234567890?action=manage";
 
         // 1. All launchers present -> ordered xdg-open -> gio open -> sensible-browser -> x-www-browser -> firefox -> chromium family.
         let all = resolve_linux_browser_launch_candidates_with(&url, |name| {
@@ -6665,13 +6884,38 @@ mod tests {
             ]
         );
 
-        // 3. Disallowed URLs fail closed cleanly.
-        assert!(
-            resolve_linux_browser_launch_candidates_with("http://evil.example/", |_| Some(
-                "/usr/bin/xdg-open".into()
-            ))
-            .is_empty()
+        // 3. Valid HTTPS Manage/Share external server URLs remain allowed by the Linux desktop browser launcher,
+        // while the local panel window URL guard continues to reject non-local URLs.
+        assert!(!is_allowed_local_panel_url(manage_url));
+        assert!(is_allowed_desktop_browser_url(manage_url));
+        let manage_candidates = resolve_linux_browser_launch_candidates_with(manage_url, |name| {
+            (name == "gio").then(|| "/usr/bin/gio".to_string())
+        });
+        assert_eq!(
+            manage_candidates,
+            vec![LinuxBrowserLaunchCandidate {
+                program: "/usr/bin/gio".into(),
+                args: vec!["open".into(), manage_url.into()],
+                grace_ms: 1_500,
+            }]
         );
+
+        // 4. Disallowed schemes, non-loopback plain HTTP, credentials-in-URL, and flag-like inputs fail closed.
+        for bad in [
+            "http://evil.example/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:pass@panel.example/",
+            "--evil-flag",
+        ] {
+            assert!(!is_allowed_desktop_browser_url(bad), "expected {bad} rejected");
+            assert!(
+                resolve_linux_browser_launch_candidates_with(bad, |_| Some(
+                    "/usr/bin/xdg-open".into()
+                ))
+                .is_empty()
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
