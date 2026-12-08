@@ -2296,6 +2296,66 @@ describe('App shell', () => {
     }
   }, 20_000);
 
+  it('skips synchronous scroll-to-0 work on focusin when already at origin and resets non-zero scroll offsets', async () => {
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const origScrollX = Object.getOwnPropertyDescriptor(window, 'scrollX');
+    const origScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    const focusProbe = document.createElement('div');
+    focusProbe.setAttribute('contenteditable', 'true');
+    focusProbe.tabIndex = 0;
+    document.body.appendChild(focusProbe);
+
+    let scrollXVal = 0;
+    let scrollYVal = 0;
+    Object.defineProperty(window, 'scrollX', { configurable: true, get: () => scrollXVal });
+    Object.defineProperty(window, 'scrollY', { configurable: true, get: () => scrollYVal });
+
+    const originalVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const visualViewport = new EventTarget() as EventTarget & { height: number; offsetTop: number };
+    visualViewport.height = 760;
+    visualViewport.offsetTop = 0;
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: visualViewport });
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      view = render(<App />);
+      await waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('760px');
+      });
+
+      // 1. When already at scroll (0, 0), focusin skips window.scrollTo(0, 0).
+      scrollToSpy.mockClear();
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+      focusProbe.focus();
+      fireEvent.focusIn(focusProbe);
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      // 2. When visual-viewport push left non-zero scroll offsets, focusin resets all of them to 0.
+      scrollXVal = 12;
+      scrollYVal = 48;
+      document.body.scrollTop = 48;
+      document.documentElement.scrollTop = 48;
+      focusProbe.focus();
+      fireEvent.focusIn(focusProbe);
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+      expect(document.body.scrollTop).toBe(0);
+      expect(document.documentElement.scrollTop).toBe(0);
+    } finally {
+      view?.unmount();
+      focusProbe.remove();
+      scrollToSpy.mockRestore();
+      document.documentElement.classList.remove('kb-open', 'input-focused', 'subcard-input-focused');
+      document.documentElement.style.removeProperty('--vvh');
+      if (origScrollX) Object.defineProperty(window, 'scrollX', origScrollX);
+      else Reflect.deleteProperty(window, 'scrollX');
+      if (origScrollY) Object.defineProperty(window, 'scrollY', origScrollY);
+      else Reflect.deleteProperty(window, 'scrollY');
+      if (originalVisualViewport) Object.defineProperty(window, 'visualViewport', originalVisualViewport);
+      else Reflect.deleteProperty(window, 'visualViewport');
+    }
+  }, 20_000);
+
   it('renders the login page when session verification fails', async () => {
     history.replaceState(
       null,

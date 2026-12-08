@@ -287,10 +287,10 @@ import { recordPerfRender } from '../perf-render-debug.js';
 export const COMPOSER_HEIGHT_STORAGE_KEY = 'imcodes_composer_height_v1';
 export const ATTACHMENT_BADGE_COLLAPSE_THRESHOLD = 3;
 export const ATTACHMENT_BADGE_COLLAPSED_VISIBLE_COUNT = 2;
-const VOICE_HOLD_TAP_GUARD_MS = 145;
-const VOICE_HOLD_UNFOCUSED_DELAY_MS = 175;
-const VOICE_HOLD_SLIDE_INTENT_MS = 90;
-const VOICE_HOLD_SLIDE_PROMOTE_PX = 14;
+const VOICE_HOLD_TAP_GUARD_MS = 280;
+const VOICE_HOLD_UNFOCUSED_DELAY_MS = 350;
+const VOICE_HOLD_SLIDE_INTENT_MS = 180;
+const VOICE_HOLD_SLIDE_PROMOTE_PX = 24;
 const VOICE_HOLD_MOVE_SLOP_PX = 18;
 const VOICE_HOLD_SCROLL_ABORT_PX = 40;
 const VOICE_HOLD_CANCEL_THRESHOLD_PX = 44;
@@ -801,6 +801,11 @@ function readVoiceInputMethod<T extends (...args: never[]) => unknown>(key: stri
 }
 
 function shouldPrimeVoiceInputOnPointerDown(): boolean {
+  if (Object.prototype.hasOwnProperty.call(VoiceInput, 'needsNonBlockingComposerPointerDownPrime')) {
+    const fn = (VoiceInput as { needsNonBlockingComposerPointerDownPrime?: () => boolean })
+      .needsNonBlockingComposerPointerDownPrime;
+    if (typeof fn === 'function') return fn();
+  }
   if (Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')) {
     const fn = (VoiceInput as { needsPointerDownGesturePrime?: () => boolean }).needsPointerDownGesturePrime;
     if (typeof fn === 'function') return fn();
@@ -3723,8 +3728,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     preFocusCaret: { node: Node; offset: number } | null;
   } | null>(null);
   const skipZoomCaretOnNextClickRef = useRef(false);
+  const pendingTouchClickFocusConfirmRef = useRef<{
+    until: number;
+    caret: { node: Node; offset: number } | null;
+  } | null>(null);
   const voiceHoldPendingRef = useRef(false);
   const didPrimeVoiceGestureRef = useRef(false);
+  const pendingPrimeCancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldActiveRef = useRef(false);
   const voiceHoldZoneRef = useRef<'send' | 'cancel' | 'edit'>('send');
   const voiceHoldTokenRef = useRef(0);
@@ -4789,6 +4799,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     updateComposerFocused(false);
   }, [updateComposerFocused]);
 
+  const clearDeferredPrimeCancel = useCallback(() => {
+    if (pendingPrimeCancelTimerRef.current !== null) {
+      clearTimeout(pendingPrimeCancelTimerRef.current);
+      pendingPrimeCancelTimerRef.current = null;
+    }
+  }, []);
+
+  const flushDeferredPrimeCancel = useCallback(() => {
+    if (pendingPrimeCancelTimerRef.current !== null) {
+      clearTimeout(pendingPrimeCancelTimerRef.current);
+      pendingPrimeCancelTimerRef.current = null;
+      cancelVoiceInputGesturePrime();
+    }
+  }, []);
+
+  const scheduleDeferredPrimeCancel = useCallback(() => {
+    if (pendingPrimeCancelTimerRef.current !== null) {
+      clearTimeout(pendingPrimeCancelTimerRef.current);
+    }
+    pendingPrimeCancelTimerRef.current = setTimeout(() => {
+      pendingPrimeCancelTimerRef.current = null;
+      cancelVoiceInputGesturePrime();
+    }, 0);
+  }, []);
+
   /**
    * Intentionally transition the composer out of unfocused read-only voice lock
    * into an editable `contenteditable="true"` state and focus it for typing.
@@ -4812,6 +4847,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       updateComposerFocused(false);
       clearComposerVoiceTouchLock(el, inputDisabledRef.current || voiceHoldReadyRef.current);
       didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
       cancelVoiceInputGesturePrime();
       return false;
     }
@@ -4819,10 +4855,57 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       moveCaretToEnd(el);
     }
     updateComposerFocused(true);
+    const wasPrimed = didPrimeVoiceGestureRef.current;
     didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
+    if (wasPrimed) {
+      scheduleDeferredPrimeCancel();
+    }
     return true;
-  }, [updateComposerFocused]);
+  }, [clearDeferredPrimeCancel, scheduleDeferredPrimeCancel, updateComposerFocused]);
+
+  const confirmPendingTouchFocus = useCallback((consume: boolean) => {
+    const confirm = pendingTouchClickFocusConfirmRef.current;
+    if (!confirm) return;
+    if (consume) {
+      pendingTouchClickFocusConfirmRef.current = null;
+    }
+    const el = divRef.current;
+    if (
+      !el
+      || !el.isConnected
+      || Date.now() > confirm.until
+      || inputDisabledRef.current
+      || voiceHoldPendingRef.current
+      || voiceHoldActiveRef.current
+      || suppressComposerClickFocusRef.current
+    ) {
+      pendingTouchClickFocusConfirmRef.current = null;
+      return;
+    }
+    if (document.activeElement !== el) {
+      const refocused = focusComposerForTyping(
+        confirm.caret === null ? { moveCursorToEnd: true } : undefined,
+      );
+      if (refocused && confirm.caret) {
+        applyContentEditableCaretTarget(el, confirm.caret);
+      }
+      return;
+    }
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    const hasSelectionInEl = Boolean(sel && sel.rangeCount > 0 && sel.focusNode && el.contains(sel.focusNode));
+    if (!hasSelectionInEl) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+      if (confirm.caret) {
+        applyContentEditableCaretTarget(el, confirm.caret);
+      } else {
+        moveCaretToEnd(el);
+      }
+    }
+  }, [focusComposerForTyping]);
 
   // Keep external inputRef and focus handler in sync so external callers can enter typing mode.
   useEffect(() => {
@@ -9758,6 +9841,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
+        confirmPendingTouchFocus(true);
+      } else if (el && target instanceof Node && !el.contains(target)) {
+        pendingTouchClickFocusConfirmRef.current = null;
       }
       cleanup();
     };
@@ -9768,7 +9854,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     document.addEventListener('click', onCompatClick, true);
     timer = setTimeout(cleanup, 500);
     touchTapCompatShieldCleanupRef.current = cleanup;
-  }, [disarmTouchTapCompatMouseShield]);
+  }, [confirmPendingTouchFocus, disarmTouchTapCompatMouseShield]);
 
   /** Restore editability and focus the composer on any short tap or failed hold. */
   const fallbackToComposerClick = useCallback((
@@ -9780,7 +9866,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const tapState = composerTapStateRef.current;
     composerTapStateRef.current = null;
     if (!mountedRef.current || inputDisabledRef.current) {
+      pendingTouchClickFocusConfirmRef.current = null;
       didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
       cancelVoiceInputGesturePrime();
       return;
     }
@@ -9794,10 +9882,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     const focused = focusComposerForTyping({ moveCursorToEnd: true });
     if (!focused) {
+      pendingTouchClickFocusConfirmRef.current = null;
       didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
       cancelVoiceInputGesturePrime();
+      return;
     }
     const el = divRef.current;
+    let appliedTapCaret: { node: Node; offset: number } | null = null;
     if (
       el
       && tapCoords
@@ -9808,11 +9900,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ) {
       const targetCaret = tapCoords.preFocusCaret ?? tapState?.preFocusCaret ?? null;
       const applied = targetCaret ? applyContentEditableCaretTarget(el, targetCaret) : false;
-      if (!applied && !(tapCoords.x === 0 && tapCoords.y === 0)) {
+      if (applied) {
+        appliedTapCaret = targetCaret;
+      } else if (!(tapCoords.x === 0 && tapCoords.y === 0)) {
         placeContentEditableCaretAtPoint(el, tapCoords.x, tapCoords.y);
       }
     }
-  }, [armTouchTapCompatMouseShield, focusComposerForTyping]);
+    if (pointerType === 'touch') {
+      pendingTouchClickFocusConfirmRef.current = {
+        until: Date.now() + 600,
+        caret: appliedTapCaret,
+      };
+    } else {
+      pendingTouchClickFocusConfirmRef.current = null;
+    }
+  }, [armTouchTapCompatMouseShield, clearDeferredPrimeCancel, focusComposerForTyping]);
 
   const updateVoiceHoldZoneFromDx = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
@@ -9925,7 +10027,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const retireOrphanedVoiceHold = useCallback(() => {
     const tx = voiceHoldTxRef.current;
     if (!tx && !voiceHoldPointerRef.current) return;
+    pendingTouchClickFocusConfirmRef.current = null;
     didPrimeVoiceGestureRef.current = false;
+    clearDeferredPrimeCancel();
     cancelVoiceInputGesturePrime();
     if (tx && !tx.settled) {
       rescueVoiceHoldToComposer(tx, true);
@@ -9938,7 +10042,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     voiceHoldTxRef.current = null;
     resetVoiceHoldInteractionState();
-  }, [rescueVoiceHoldToComposer, resetVoiceHoldInteractionState]);
+  }, [clearDeferredPrimeCancel, rescueVoiceHoldToComposer, resetVoiceHoldInteractionState]);
   voiceHoldInterruptHandlerRef.current = retireOrphanedVoiceHold;
 
   // Lifecycle events must still be observed after pointer listeners detach for the final drain.
@@ -10201,6 +10305,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     captureTarget?: EventTarget | null,
   ) {
     if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
+    pendingTouchClickFocusConfirmRef.current = null;
+    clearDeferredPrimeCancel();
     const previous = voiceHoldTxRef.current;
     clearVoiceHoldTimers(previous?.drainPromise != null);
     if (didPrimeVoiceGestureRef.current && previous?.drainPromise) {
@@ -10518,6 +10624,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     beginVoiceHoldCapture();
   }, [
     clearComposerVoiceWindowListeners,
+    clearDeferredPrimeCancel,
     clearVoiceHoldStartTimeout,
     closeVoiceHoldHud,
     fallbackToComposerClick,
@@ -10532,6 +10639,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     handledVoicePointerEventsRef.current.add(event);
     skipZoomCaretOnNextClickRef.current = false;
     if (event.isPrimary !== false && (event.button === undefined || event.button === 0)) {
+      pendingTouchClickFocusConfirmRef.current = null;
+      flushDeferredPrimeCancel();
       const el = divRef.current;
       const active = typeof document !== 'undefined' ? document.activeElement : null;
       const isAlreadyFocused = !!el && (active === el || (active !== null && el.contains(active)));
@@ -10635,6 +10744,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     voiceOpen,
     activateComposerVoiceHold,
     attachComposerVoiceWindowListeners,
+    flushDeferredPrimeCancel,
     resolvedVoiceHotwordProjectKey,
     retireOrphanedVoiceHold,
     setComposerVoicePending,
@@ -10676,8 +10786,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         && Math.abs(dx) >= VOICE_HOLD_SLIDE_PROMOTE_PX
         && Math.abs(dx) > Math.abs(dy) * 1.2;
 
-      // Never start mic capture inside the <=140ms tap protection window;
-      // past 90ms recognize horizontal intent and promote once the tap guard clears.
+      // Never start mic capture inside the <=280ms tap protection window;
+      // past 180ms recognize horizontal intent and promote once the tap guard clears.
       if (hasHorizontalSlideIntent && elapsed >= VOICE_HOLD_TAP_GUARD_MS) {
         ptr.slideIntentDx = dx;
         if (event.cancelable) event.preventDefault();
@@ -10871,7 +10981,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearVoiceHoldTimers();
       clearComposerVoiceWindowListeners();
       didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
       voiceHoldPointerRef.current = null;
       voiceHoldPendingRef.current = false;
       clearComposerVoiceTouchLock(divRef.current ?? initialEl, inputDisabledRef.current);
@@ -10890,7 +11001,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         void VoiceInput.stopListening({ abort: true }).catch(() => {});
       }
     };
-  }, [clearComposerVoiceWindowListeners, clearVoiceHoldTimers, disarmTouchTapCompatMouseShield]);
+  }, [clearComposerVoiceWindowListeners, clearDeferredPrimeCancel, clearVoiceHoldTimers, disarmTouchTapCompatMouseShield]);
 
   useLayoutEffect(() => {
     if (!inlineVoiceActive && !inlineVoiceExpanded) return;
@@ -15331,10 +15442,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               skipZoomCaretOnNextClickRef.current = false;
               if (!el || suppressComposerClickFocusRef.current) {
                 pendingMobileInitialEndFocusRef.current = null;
+                pendingTouchClickFocusConfirmRef.current = null;
                 return;
               }
               if (inputDisabledRef.current) {
                 pendingMobileInitialEndFocusRef.current = null;
+                pendingTouchClickFocusConfirmRef.current = null;
                 return;
               }
               if (
@@ -15343,7 +15456,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               ) {
                 retireOrphanedVoiceHold();
               }
-              if (voiceHoldPendingRef.current || voiceHoldActiveRef.current) return;
+              if (voiceHoldPendingRef.current || voiceHoldActiveRef.current) {
+                pendingTouchClickFocusConfirmRef.current = null;
+                return;
+              }
               const shouldMoveInitialMobileToEnd = pendingMobileInitialEndFocusRef.current !== null;
               pendingMobileInitialEndFocusRef.current = null;
               const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 640;
@@ -15352,11 +15468,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 || !composerFocusedRef.current
                 || el.getAttribute('contenteditable') !== 'true'
               ) {
+                pendingTouchClickFocusConfirmRef.current = null;
                 focusComposerForTyping(
                   shouldMoveInitialMobileToEnd || isMobileViewport
                     ? { moveCursorToEnd: true }
                     : undefined,
                 );
+              } else {
+                confirmPendingTouchFocus(true);
               }
               const clickX = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.x : event.clientX;
               const clickY = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.y : event.clientY;
@@ -15382,8 +15501,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onPointerMove={handleComposerVoicePointerMove}
             onPointerUp={(e) => handleComposerVoicePointerEnd(e, false)}
             onPointerCancel={(e) => handleComposerVoicePointerEnd(e, true)}
+            onTouchEnd={() => confirmPendingTouchFocus(false)}
             onContextMenu={(e) => {
               pendingMobileInitialEndFocusRef.current = null;
+              pendingTouchClickFocusConfirmRef.current = null;
               if (voiceHoldPendingRef.current || voiceHoldActiveRef.current) {
                 e.preventDefault();
               }

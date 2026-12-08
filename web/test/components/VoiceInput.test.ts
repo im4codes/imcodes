@@ -4199,4 +4199,49 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('skips composer pointerdown mic priming on blocking @capgo system engine while keeping t=0 prime for StreamingSpeech, remote voice, and Web Speech', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    const origSpeech = (globalThis as any).SpeechRecognition;
+    const origWebkitSpeech = (globalThis as any).webkitSpeechRecognition;
+    try {
+      // 1. Native Capacitor iOS + 'system' (@capgo without startWithoutPrompt):
+      // needsPointerDownGesturePrime() remains true, but needsNonBlockingComposerPointerDownPrime() returns false!
+      VoiceInput.setVoiceRecognitionEngine('system');
+      (globalThis as any).Capacitor = {
+        isNativePlatform: () => true,
+        isPluginAvailable: () => true,
+        getPlatform: () => 'ios',
+      };
+      speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValue({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(false);
+
+      // 2. Native Capacitor iOS + 'builtin' (StreamingSpeech with startWithoutPrompt): t=0 prime remains enabled!
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValue({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(true);
+
+      // 3. Browser Web Speech: t=0 prime remains enabled!
+      (globalThis as any).Capacitor = { isNativePlatform: () => false };
+      class FakeWebSpeech {
+        start = vi.fn();
+        stop = vi.fn();
+        abort = vi.fn();
+      }
+      (globalThis as any).SpeechRecognition = FakeWebSpeech;
+      (globalThis as any).webkitSpeechRecognition = FakeWebSpeech;
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(true);
+    } finally {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (globalThis as any).Capacitor = origCap;
+      (globalThis as any).SpeechRecognition = origSpeech;
+      (globalThis as any).webkitSpeechRecognition = origWebkitSpeech;
+    }
+  });
 });

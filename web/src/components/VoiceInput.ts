@@ -3353,6 +3353,32 @@ export function needsPointerDownGesturePrime(): boolean {
 }
 
 /**
+ * Returns true when `pointerdown` on the composer can prime speech/audio capture at t=0
+ * without running blocking main-thread AVAudioEngine setup/teardown on single keyboard taps.
+ * Skips blocking `@capgo` `'system'` native prime (no `startWithoutPrompt()`), while keeping
+ * t=0 priming enabled for `StreamingSpeech`, remote voice, and browser Web Speech.
+ */
+export function needsNonBlockingComposerPointerDownPrime(): boolean {
+  if (!needsPointerDownGesturePrime()) return false;
+  if (
+    isCapacitorNative()
+    && !isPcAppNativeSpeech()
+    && !hasOnlinePrimaryRemoteProvider()
+  ) {
+    try {
+      const primary = getNativeSpeechRecognition();
+      const cached = getPrimeReadyPrewarmCache(primary);
+      if (!cached || typeof cached.effective.startWithoutPrompt !== 'function') {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Synchronously start/unlock speech/audio capture inside a direct `pointerdown` user
  * gesture (Web Speech API on browsers, cached-permission Capacitor bridge on native,
  * or cached-permission pre-roll PCM capture on remote voice) so hold-to-talk captures

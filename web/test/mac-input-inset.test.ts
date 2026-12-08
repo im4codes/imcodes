@@ -185,6 +185,7 @@ describe('mac-input-inset unit & boundary behavior', () => {
     const source = readFileSync(appDelegatePath, 'utf8');
 
     expect(source).toContain('static func clearInputAssistantItems(for webView: WKWebView?)');
+    expect(source).toContain('UserDefaults.standard.register(defaults: ["WebAutomaticTextReplacementEnabled": false])');
     expect(source).toContain('static func installMacEmptyInputAccessoryIfNeeded(for webView: WKWebView?)');
     expect(source).toContain('MacEmptyInputAccessoryView');
     expect(source).toContain('guard ProcessInfo.processInfo.isiOSAppOnMac else {\n                        return nil\n                    }');

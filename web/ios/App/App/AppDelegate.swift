@@ -43,6 +43,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         Self.shared = self
+        UserDefaults.standard.register(defaults: ["WebAutomaticTextReplacementEnabled": false])
         // Set notification delegate so push notifications display in foreground
         UNUserNotificationCenter.current().delegate = self
         Self.registerInteractiveNotificationCategories()

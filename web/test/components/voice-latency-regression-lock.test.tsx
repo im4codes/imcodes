@@ -453,4 +453,96 @@ describe('hold-to-talk latency regression lock (real composer, overlay and voice
     expect(bridge.requestPermissions).not.toHaveBeenCalled();
     expect(hasRemoteVoiceCapturePrime()).toBe(false);
   });
+
+  it('skips blocking @capgo system prime on quick composer tap while allowing >=350ms hold, and defers stop/cancel off synchronous el.focus() for StreamingSpeech & remote', async () => {
+    // 1. @capgo 'system' engine: quick tap must NOT start/stop @capgo on main thread, while >=350ms hold still starts cleanly.
+    VoiceInput.setVoiceRecognitionEngine('system');
+    platform.addListener.mockImplementation(async (name: string, listener: (event: any) => void) => {
+      const group = listeners.get(name) ?? new Set();
+      group.add(listener);
+      listeners.set(name, group);
+      return {
+        remove: async () => {
+          group.delete(listener);
+          if (group.size === 0 && listeners.get(name) === group) listeners.delete(name);
+        },
+      };
+    });
+    platform.start.mockImplementation(async () => {
+      capturing = true;
+      emit('listeningState', { status: 'started' });
+    });
+    platform.stop.mockImplementation(async () => {
+      capturing = false;
+    });
+    try {
+      const { input } = mountComposer();
+      await prewarm();
+      clearStartEvidence();
+      platform.stop.mockClear();
+
+      // Quick tap (<350ms) -> 0 calls to platform.start/stop or bridge.startWithoutPrompt!
+      pointer(input, 'down', 51);
+      expect(platform.start).not.toHaveBeenCalled();
+      expect(bridge.startWithoutPrompt).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(80);
+      pointer(window, 'up', 51);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.activeElement).toBe(input);
+      expect(input.getAttribute('contenteditable')).toBe('true');
+      expect(platform.start).not.toHaveBeenCalled();
+      expect(platform.stop).not.toHaveBeenCalled();
+
+      // Hold >=350ms -> still starts @capgo cleanly!
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+      pointer(input, 'down', 52);
+      expect(platform.start).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(350);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(SLOW_IPC_MS + 1);
+      expect(platform.start).toHaveBeenCalledTimes(1);
+      expect(capturing).toBe(true);
+      pointer(window, 'up', 52);
+      await vi.advanceTimersByTimeAsync(SLOW_IPC_MS + 310);
+      expect(platform.stop).toHaveBeenCalled();
+      expect(capturing).toBe(false);
+    } finally {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      cleanup();
+    }
+
+    // 2. StreamingSpeech ('builtin'): keeps t=0 prime AND defers cancel/stop off synchronous el.focus().
+    const { input: builtinInput } = mountComposer();
+    await prewarm();
+    clearStartEvidence();
+    pointer(builtinInput, 'down', 61);
+    expectImmediateStart(false);
+    await vi.advanceTimersByTimeAsync(80);
+    pointer(window, 'up', 61);
+    expect(document.activeElement).toBe(builtinInput);
+    expect(bridge.stop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SLOW_IPC_MS + 1);
+    expect(capturing).toBe(false);
+    cleanup();
+
+    // 3. Online remote voice: keeps t=0 prime AND defers stopRawPcmCapture off synchronous el.focus().
+    enableRemote();
+    const { input: remoteInput } = mountComposer();
+    await prewarm();
+    clearStartEvidence();
+    pointer(remoteInput, 'down', 62);
+    expectImmediateStart(true);
+    await vi.advanceTimersByTimeAsync(80);
+    pointer(window, 'up', 62);
+    expect(document.activeElement).toBe(remoteInput);
+    expect(bridge.stopRawPcmCapture).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.stopRawPcmCapture).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SLOW_IPC_MS + 1);
+    expect(capturing).toBe(false);
+  });
 });

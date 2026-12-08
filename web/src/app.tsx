@@ -3055,9 +3055,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       document.documentElement.classList.toggle('subcard-input-focused', inputFocused && subCardInputFocused);
       // Aggressively reset scroll — iOS visual viewport push
       if (inputFocused) {
-        window.scrollTo(0, 0);
-        document.body.scrollTop = 0;
-        document.documentElement.scrollTop = 0;
+        if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
+        if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
+        if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
       }
       scheduleUpdate();
     };
