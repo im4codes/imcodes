@@ -65,6 +65,15 @@ describe('cron run timeline card', () => {
     ['reloaded sub-session', () => JSON.parse(JSON.stringify(cronEvent('deck_sub_worker'))) as TimelineEvent],
   ])('renders %s metadata and hides the raw wrapper behind collapsed task details', (_label, makeEvent) => {
     const view = renderEvent(makeEvent());
+    const card = view.container.querySelector('.chat-cron-run');
+    expect(card).toBeTruthy();
+    expect(card?.querySelector('.chat-cron-run-top .chat-cron-run-icon')).toBeTruthy();
+    expect(card?.querySelector('.chat-cron-run-top .chat-cron-run-title')?.textContent).toBe('Cross-region revenue report');
+    expect(card?.querySelector('.chat-cron-run-top .chat-cron-run-chip.is-status')?.textContent).toBe('cron.run_card.status_dispatched');
+    expect(card?.querySelector('.chat-cron-run-chips .chat-cron-run-chip.is-expr')?.textContent).toBe('*/15 * * * *');
+    expect(card?.querySelector('.chat-cron-run-chips .chat-cron-run-chip.is-policy')?.textContent).toBe('cron.completion_until_complete');
+    expect(card?.querySelector('.chat-cron-run-footer .chat-cron-run-toggle')).toBeTruthy();
+    expect(card?.querySelector('.chat-cron-run-footer .chat-bubble-time')).toBeTruthy();
     expect(view.getByText('Cross-region revenue report')).toBeTruthy();
     expect(view.getByText('*/15 * * * *')).toBeTruthy();
     expect(view.getByText('cron.completion_until_complete')).toBeTruthy();

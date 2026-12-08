@@ -7,7 +7,7 @@
  * - Preserved boundaries: human messages remain right-aligned and fit-content (<= 80%)
  * - Preserved boundaries: agent messages remain 100% full-width stretch
  * - Preserved boundaries: supervision prompt chips stay compact fit-content
- * - Preserved boundaries: cron runs stay compact fit-content
+ * - Cron run cards stretch to 100% full width without a double wrapper box
  * - Stylesheet assertions for .chat-user.chat-user-origin-system
  */
 import { readFileSync } from 'node:fs';
@@ -136,11 +136,15 @@ describe('System message full-width card layout in ChatView', () => {
     expect(css).toMatch(/\.chat-user\.chat-user-supervision-prompt\.chat-user-origin-system\s*\{[^}]*width:\s*fit-content;/);
     expect(css).toMatch(/\.chat-user\.chat-user-supervision-prompt\.chat-user-origin-system\s*\{[^}]*align-self:\s*flex-start;/);
 
-    // Cron run retains fit-content and 80% max-width ceiling (exact base invariant)
+    // Cron run wrapper & card stretch cleanly to full width without double box chrome
     expect(css).toMatch(/\.chat-user\.chat-user-cron-run/);
-    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*align-self:\s*flex-start;/);
-    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*width:\s*fit-content;/);
-    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*max-width:\s*80%;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*align-self:\s*stretch;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*width:\s*100%;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*max-width:\s*100%;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*background:\s*transparent;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-cron-run[^{]*\{[^}]*border:\s*0;/);
+    expect(css).toMatch(/\.chat-cron-run\s*\{[^}]*width:\s*100%;/);
+    expect(css).toMatch(/\.chat-cron-run\s*\{[^}]*max-width:\s*100%;/);
 
     // Human user messages still right-aligned and fit-content
     expect(css).toMatch(/\.chat-user\s*\{[^}]*align-self:\s*flex-end;/);

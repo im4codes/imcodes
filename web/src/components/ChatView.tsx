@@ -8715,7 +8715,7 @@ function SupervisionAutomationPrompt({
   );
 }
 
-function CronRunCard({ run, locale }: { run: CronRunTimelineProjection; locale?: string }) {
+function CronRunCard({ run, locale, ts }: { run: CronRunTimelineProjection; locale?: string; ts?: number }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const detailsId = `cron-run-${run.scheduleId}-${run.executionId ?? 'dispatch'}`.replace(/[^a-zA-Z0-9_-]/gu, '-');
@@ -8728,28 +8728,42 @@ function CronRunCard({ run, locale }: { run: CronRunTimelineProjection; locale?:
   return (
     <section class="chat-cron-run" aria-label={t('cron.run_card.aria_label', { name: run.name })}>
       <div class="chat-cron-run-header">
-        <strong class="chat-cron-run-title">{run.name}</strong>
-        <div class="chat-cron-run-chips">
-          {run.cronExpr && <span class="chat-cron-run-chip" title={t('cron.run_card.schedule')}>{run.cronExpr}</span>}
-          <span class="chat-cron-run-chip">{completionLabel}</span>
+        <div class="chat-cron-run-top">
+          <span class="chat-cron-run-title-wrap">
+            <svg class="chat-cron-run-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.25" />
+              <path d="M8 4.5v3.75l2.5 1.5" />
+            </svg>
+            <strong class="chat-cron-run-title">{run.name}</strong>
+          </span>
           <span class="chat-cron-run-chip is-status">{t('cron.run_card.status_dispatched')}</span>
+        </div>
+        <div class="chat-cron-run-chips">
+          {run.cronExpr && <span class="chat-cron-run-chip is-expr" title={t('cron.run_card.schedule')}>{run.cronExpr}</span>}
+          <span class="chat-cron-run-chip is-policy">{completionLabel}</span>
         </div>
       </div>
       <div class="chat-cron-run-next">
-        <span>{t('cron.run_card.next_run')}</span>
-        <time>{formatTime(run.nextRunAt)}</time>
+        <span class="chat-cron-run-next-label">{t('cron.run_card.next_run')}</span>
+        <time class="chat-cron-run-next-time">{formatTime(run.nextRunAt)}</time>
         {run.timezone && <span class="chat-cron-run-timezone">{run.timezone}</span>}
       </div>
-      <button
-        type="button"
-        class="chat-cron-run-toggle"
-        data-copy-ignore="true"
-        aria-expanded={expanded}
-        aria-controls={detailsId}
-        onClick={() => setExpanded((value) => !value)}
-      >
-        {expanded ? t('cron.run_card.hide_details') : t('cron.run_card.show_details')}
-      </button>
+      <div class="chat-cron-run-footer">
+        <button
+          type="button"
+          class="chat-cron-run-toggle"
+          data-copy-ignore="true"
+          aria-expanded={expanded}
+          aria-controls={detailsId}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <span>{expanded ? t('cron.run_card.hide_details') : t('cron.run_card.show_details')}</span>
+          <svg class={`chat-cron-run-chevron${expanded ? ' is-expanded' : ''}`} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 4 4 4-4 4" />
+          </svg>
+        </button>
+        {ts !== undefined && <ChatTime ts={ts} />}
+      </div>
       {expanded && (
         <div id={detailsId} class="chat-cron-run-details">
           <div class="chat-cron-run-detail-row">
@@ -9005,8 +9019,7 @@ const ChatEvent = memo(function ChatEvent({
       if (cronRun) {
         return (
           <div class={`chat-event chat-user chat-user-cron-run${originClass}`} data-event-id={event.eventId} data-message-origin={origin}>
-            <CronRunCard run={cronRun} locale={locale} />
-            <ChatTime ts={event.ts} />
+            <CronRunCard run={cronRun} locale={locale} ts={event.ts} />
           </div>
         );
       }

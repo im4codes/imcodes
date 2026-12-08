@@ -9276,9 +9276,16 @@ html.native-ios-mac .chat-dl-btn {
 }
 .chat-user.chat-user-cron-run,
 .chat-user.chat-user-cron-run.chat-user-origin-system {
-  align-self: flex-start;
-  width: fit-content;
-  max-width: 80%;
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  margin-left: 0;
+  margin-inline-start: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-sizing: border-box;
 }
 .chat-user.chat-pending { background: rgba(35, 75, 118, 0.56); color: #bae6fd; }
 .chat-user.chat-failed { background: #3a1a1a; color: #fca5a5; border: 1px solid #7f1d1d; }
@@ -9593,52 +9600,189 @@ html.native-ios-mac .chat-dl-btn {
 }
 
 .chat-cron-run {
-  min-width: min(31rem, calc(var(--imcodes-ui-vw, 100vw) * 0.78));
-  max-width: min(42rem, calc(var(--imcodes-ui-vw, 100vw) * 0.86));
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   display: grid;
-  gap: 0.55rem;
-  padding: 0.75rem;
-  border: 1px solid var(--chrome-line);
-  border-radius: 0.75rem;
-  background: var(--chrome-panel);
-}
-.chat-cron-run-header { display: grid; gap: 0.4rem; min-width: 0; }
-.chat-cron-run-title { overflow-wrap: anywhere; }
-.chat-cron-run-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
-.chat-cron-run-chip {
-  padding: 0.12rem 0.42rem;
-  border-radius: 999px;
-  border: 1px solid var(--chrome-line-soft);
-  font-size: 0.75rem;
+  gap: 0.5rem;
+  padding: 12px 14px;
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-left: 3px solid rgba(52, 211, 153, 0.72);
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 100% 0, rgba(52, 211, 153, 0.11), transparent 44%),
+    linear-gradient(135deg, rgba(10, 22, 40, 0.96) 0%, rgba(15, 23, 42, 0.94) 60%, rgba(16, 32, 54, 0.92) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(226, 232, 240, 0.08),
+    0 8px 22px rgba(2, 6, 23, 0.32);
+  color: #e2e8f0;
   overflow-wrap: anywhere;
 }
-.chat-cron-run-chip.is-status { color: var(--success, #21a366); }
+.chat-cron-run-header {
+  display: grid;
+  gap: 0.42rem;
+  min-width: 0;
+}
+.chat-cron-run-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.55rem;
+  min-width: 0;
+}
+.chat-cron-run-title-wrap {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.chat-cron-run-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  margin-top: 0.2em;
+  color: #67e8f9;
+  opacity: 0.92;
+}
+.chat-cron-run-title {
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #f0f9ff;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.chat-cron-run-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+.chat-cron-run-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.58);
+  color: #cbd5e1;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.chat-cron-run-chip.is-expr {
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.28);
+  background: rgba(12, 74, 110, 0.28);
+}
+.chat-cron-run-chip.is-policy {
+  color: #cbd5e1;
+  background: rgba(30, 41, 59, 0.55);
+}
+.chat-cron-run-chip.is-status {
+  flex: 0 0 auto;
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.42);
+  background: rgba(6, 78, 59, 0.44);
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .chat-cron-run-next,
-.chat-cron-run-detail-row { display: flex; flex-wrap: wrap; gap: 0.35rem; font-size: 0.78rem; opacity: 0.84; }
-.chat-cron-run-timezone { opacity: 0.72; }
+.chat-cron-run-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.5rem;
+  font-size: 0.78rem;
+  color: #cbd5e1;
+  opacity: 0.9;
+  font-variant-numeric: tabular-nums;
+}
+.chat-cron-run-next-label { color: #94a3b8; }
+.chat-cron-run-next-time { color: #e2e8f0; font-weight: 500; }
+.chat-cron-run-timezone { color: #94a3b8; opacity: 0.88; }
+.chat-cron-run-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+.chat-cron-run-footer .chat-bubble-time {
+  margin-top: 0;
+  margin-left: auto;
+  color: #94a3b8;
+  opacity: 0.78;
+}
 .chat-cron-run-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
   justify-self: start;
   border: 0;
-  padding: 0;
-  color: var(--chrome-accent);
+  padding: 0.1rem 0;
+  color: #7dd3fc;
   background: transparent;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
   cursor: pointer;
+  transition: color 0.15s ease;
 }
-.chat-cron-run-details { display: grid; gap: 0.45rem; min-width: 0; }
-.chat-cron-run-contract { font-size: 0.75rem; opacity: 0.75; overflow-wrap: anywhere; }
-.chat-cron-run-task-label { font-size: 0.78rem; font-weight: 600; }
+.chat-cron-run-toggle:hover { color: #bae6fd; }
+.chat-cron-run-toggle:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.chat-cron-run-chevron {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  transition: transform 0.16s ease;
+}
+.chat-cron-run-chevron.is-expanded { transform: rotate(90deg); }
+.chat-cron-run-details {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  padding-top: 0.35rem;
+  border-top: 1px dashed rgba(148, 163, 184, 0.18);
+}
+.chat-cron-run-contract {
+  font-size: 0.75rem;
+  color: #94a3b8;
+  opacity: 0.88;
+  overflow-wrap: anywhere;
+}
+.chat-cron-run-task-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #cbd5e1;
+}
 .chat-cron-run-task {
   max-height: 18rem;
   margin: 0;
-  padding: 0.55rem;
+  padding: 0.6rem 0.7rem;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border-radius: 0.45rem;
-  background: rgba(2, 6, 23, 0.48);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 0.5rem;
+  background: rgba(2, 6, 23, 0.56);
+  color: #e2e8f0;
+  line-height: 1.48;
 }
 @media (max-width: 640px) {
-  .chat-cron-run { min-width: 0; max-width: 100%; width: 100%; box-sizing: border-box; }
+  .chat-cron-run { min-width: 0; max-width: 100%; width: 100%; box-sizing: border-box; padding: 10px 12px; }
 }
 
 /* Delegation authority badge — rendered only from the structured
@@ -29799,6 +29943,9 @@ html.native-mac-desktop .remote-desktop-window-blocked {
 .chat-view:not(.chat-view-preview) [class*="delegation-"],
 .chat-view:not(.chat-view-preview) [class*="peer-audit"] {
   font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .chat-cron-run-title {
+  font-size: var(--imcodes-chat-font-size, 14px);
 }
 .chat-tool-activity {
   min-height: 26px;
