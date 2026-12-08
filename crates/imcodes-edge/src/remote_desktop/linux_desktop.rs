@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -11,6 +10,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "linux")]
 use crate::remote_desktop::artifact::{LinuxSharedLibVerifier, RealLinuxSharedLibVerifier};
+use crate::remote_desktop::artifact::{
+    run_tail_bounded_command_with_timeout_cancellable, BoundedCommandError, CancelOnDrop,
+    WorkerInstallCancelContext,
+};
 #[cfg(unix)]
 use crate::remote_desktop::ipc::{
     accessible_x11_display_numbers, list_x11_display_numbers, X11_SOCKET_DIR,
@@ -85,6 +88,24 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn create_private(prefix: &str) -> Result<Self, String> {
+        Self::create_private_with(prefix, |p| {
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("chmod_temp_dir:{e}"))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = p;
+                Ok(())
+            }
+        })
+    }
+
+    fn create_private_with<F>(prefix: &str, post_create: F) -> Result<Self, String>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
         let path = std::env::temp_dir().join(format!("{prefix}{}", Uuid::new_v4()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -92,12 +113,9 @@ impl TempDirGuard {
         builder
             .create(&path)
             .map_err(|e| format!("create_temp_dir:{e}"))?;
-        #[cfg(unix)]
-        {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("chmod_temp_dir:{e}"))?;
-        }
-        Ok(Self { path })
+        let guard = Self { path };
+        post_create(guard.path())?;
+        Ok(guard)
     }
 
     fn path(&self) -> &Path {
@@ -316,81 +334,135 @@ pub fn is_linux_root_user() -> bool {
     }
 }
 
-pub async fn check_linux_passwordless_sudo() -> bool {
+pub(crate) async fn check_linux_passwordless_sudo_cancellable(
+    cancel: WorkerInstallCancelContext,
+) -> bool {
     if is_linux_root_user() {
         return true;
     }
     #[cfg(unix)]
     {
-        let mut cmd = tokio::process::Command::new("sudo");
-        cmd.args(["-n", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        match tokio::time::timeout(Duration::from_secs(3), cmd.status()).await {
-            Ok(Ok(status)) => status.success(),
-            _ => false,
-        }
+        let _cancel_on_drop = CancelOnDrop(cancel.cancelled.clone());
+        let join_res = tokio::task::spawn_blocking(move || {
+            run_tail_bounded_command_with_timeout_cancellable(
+                std::ffi::OsStr::new("sudo"),
+                &[std::ffi::OsStr::new("-n"), std::ffi::OsStr::new("true")],
+                None,
+                Duration::from_secs(3),
+                0,
+                Some(&cancel),
+            )
+        })
+        .await;
+        matches!(join_res, Ok(Ok(out)) if out.status.success())
     }
     #[cfg(not(unix))]
     {
+        let _ = cancel;
         false
     }
 }
 
-async fn default_run_script(script_path: &Path, args: &[String]) -> ScriptExecOutput {
-    let is_root = is_linux_root_user();
-    let mut cmd = if is_root {
-        let mut c = tokio::process::Command::new("bash");
-        c.arg(script_path);
-        c
-    } else {
-        let mut c = tokio::process::Command::new("sudo");
-        c.arg("-n").arg("bash").arg(script_path);
-        c
-    };
-    cmd.args(args)
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+pub async fn check_linux_passwordless_sudo() -> bool {
+    check_linux_passwordless_sudo_cancellable(WorkerInstallCancelContext::never()).await
+}
 
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return ScriptExecOutput {
-                code: 1,
-                output: format!("failed to spawn desktop installer: {e}"),
-            };
-        }
-    };
+pub(crate) async fn run_supervised_tail_command(
+    program: std::ffi::OsString,
+    args: Vec<std::ffi::OsString>,
+    env_pair: Option<(String, String)>,
+    timeout: Duration,
+    max_tail_bytes: usize,
+    cancel: WorkerInstallCancelContext,
+) -> ScriptExecOutput {
+    let _cancel_on_drop = CancelOnDrop(cancel.cancelled.clone());
+    let join_res = tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+        let env_ref = env_pair.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+        run_tail_bounded_command_with_timeout_cancellable(
+            program.as_os_str(),
+            &arg_refs,
+            env_ref,
+            timeout,
+            max_tail_bytes,
+            Some(&cancel),
+        )
+    })
+    .await;
 
-    match tokio::time::timeout(
-        Duration::from_millis(PROVISION_TIMEOUT_MS),
-        child.wait_with_output(),
-    )
-    .await
-    {
+    match join_res {
         Ok(Ok(out)) => {
             let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
             combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            let code = out.status.code().unwrap_or(1);
             ScriptExecOutput {
-                code,
-                output: tail_utf8_bytes(&combined, OUTPUT_TAIL_BYTES),
+                code: out.status.code().unwrap_or(1),
+                output: tail_utf8_bytes(&combined, max_tail_bytes),
             }
         }
-        Ok(Err(e)) => ScriptExecOutput {
-            code: 1,
-            output: tail_utf8_bytes(&format!("desktop installer failed: {e}"), OUTPUT_TAIL_BYTES),
-        },
-        Err(_) => ScriptExecOutput {
+        Ok(Err(BoundedCommandError::Timeout)) => ScriptExecOutput {
             code: 1,
             output: "desktop installer timed out after 30m".to_string(),
         },
+        Ok(Err(BoundedCommandError::Cancelled)) => ScriptExecOutput {
+            code: 1,
+            output: "desktop installer cancelled".to_string(),
+        },
+        Ok(Err(BoundedCommandError::OutputExceeded)) => ScriptExecOutput {
+            code: 1,
+            output: "desktop installer output exceeded".to_string(),
+        },
+        Ok(Err(BoundedCommandError::Spawn(e))) => ScriptExecOutput {
+            code: 1,
+            output: tail_utf8_bytes(
+                &format!("failed to spawn desktop installer: {e}"),
+                max_tail_bytes,
+            ),
+        },
+        Ok(Err(BoundedCommandError::Wait(e))) => ScriptExecOutput {
+            code: 1,
+            output: tail_utf8_bytes(&format!("desktop installer failed: {e}"), max_tail_bytes),
+        },
+        Err(e) => ScriptExecOutput {
+            code: 1,
+            output: tail_utf8_bytes(&format!("desktop installer task failed: {e}"), max_tail_bytes),
+        },
     }
+}
+
+async fn default_run_script_cancellable(
+    script_path: &Path,
+    args: &[String],
+    cancel: WorkerInstallCancelContext,
+) -> ScriptExecOutput {
+    let is_root = is_linux_root_user();
+    let (program, mut cmd_args) = if is_root {
+        (
+            std::ffi::OsString::from("bash"),
+            vec![script_path.as_os_str().to_os_string()],
+        )
+    } else {
+        (
+            std::ffi::OsString::from("sudo"),
+            vec![
+                std::ffi::OsString::from("-n"),
+                std::ffi::OsString::from("bash"),
+                script_path.as_os_str().to_os_string(),
+            ],
+        )
+    };
+    cmd_args.extend(args.iter().map(std::ffi::OsString::from));
+    run_supervised_tail_command(
+        program,
+        cmd_args,
+        Some((
+            "DEBIAN_FRONTEND".to_string(),
+            "noninteractive".to_string(),
+        )),
+        Duration::from_millis(PROVISION_TIMEOUT_MS),
+        OUTPUT_TAIL_BYTES,
+        cancel,
+    )
+    .await
 }
 
 fn write_private_script(dir: &Path) -> Result<PathBuf, String> {
@@ -508,16 +580,29 @@ where
     LinuxDesktopProvisionResult::Ok { user }
 }
 
-pub async fn provision_linux_desktop_environment() -> LinuxDesktopProvisionResult {
+pub(crate) async fn provision_linux_desktop_environment_cancellable(
+    cancel: WorkerInstallCancelContext,
+) -> LinuxDesktopProvisionResult {
+    let cancel_elev = cancel.clone();
     provision_linux_desktop_environment_with(
         linux_desktop_provision_supported,
         detect_linux_package_manager,
-        || async { is_linux_root_user() || check_linux_passwordless_sudo().await },
+        move || {
+            let c = cancel_elev;
+            async move { is_linux_root_user() || check_linux_passwordless_sudo_cancellable(c).await }
+        },
         || std::fs::read_to_string("/etc/passwd").map_err(|e| format!("read_passwd:{e}")),
         pick_linux_desktop_user,
-        |script_path, args| async move { default_run_script(&script_path, &args).await },
+        move |script_path, args| {
+            let c = cancel;
+            async move { default_run_script_cancellable(&script_path, &args, c).await }
+        },
     )
     .await
+}
+
+pub async fn provision_linux_desktop_environment() -> LinuxDesktopProvisionResult {
+    provision_linux_desktop_environment_cancellable(WorkerInstallCancelContext::never()).await
 }
 
 /// Checks whether a Linux host needs headless desktop provisioning (either no accessible X11
@@ -543,16 +628,23 @@ where
     Some(provision().await)
 }
 
-pub async fn ensure_linux_desktop_if_needed(
+pub(crate) async fn ensure_linux_desktop_if_needed_cancellable(
     worker_path: Option<&Path>,
+    cancel: WorkerInstallCancelContext,
 ) -> Option<LinuxDesktopProvisionResult> {
     ensure_linux_desktop_if_needed_with(
         worker_path,
         default_linux_graphical_display_available,
         check_linux_worker_libraries,
-        provision_linux_desktop_environment,
+        move || provision_linux_desktop_environment_cancellable(cancel),
     )
     .await
+}
+
+pub async fn ensure_linux_desktop_if_needed(
+    worker_path: Option<&Path>,
+) -> Option<LinuxDesktopProvisionResult> {
+    ensure_linux_desktop_if_needed_cancellable(worker_path, WorkerInstallCancelContext::never()).await
 }
 
 #[cfg(test)]
@@ -927,5 +1019,232 @@ zero_gid:x:1004:0:zg:/home/zg:/bin/bash
             Some(LinuxDesktopProvisionResult::Ok { .. })
         ));
         assert_eq!(*called.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn temp_dir_guard_cleans_up_even_when_post_create_step_fails() {
+        let recorded_path = Arc::new(Mutex::new(None::<PathBuf>));
+        let rp = Arc::clone(&recorded_path);
+        let res = TempDirGuard::create_private_with("imcodes_desktop_err_", move |p| {
+            assert!(p.exists());
+            *rp.lock().unwrap() = Some(p.to_path_buf());
+            Err("simulated_chmod_failure".to_string())
+        });
+        assert!(res.is_err());
+        let created = recorded_path.lock().unwrap().clone().unwrap();
+        assert!(
+            !created.exists(),
+            "temp dir {} should be removed when post-create step fails",
+            created.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervised_script_runner_bounds_large_output_kills_process_group_on_timeout_cancel_and_signal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Large output (> OUTPUT_TAIL_BYTES) is bounded to rolling tail and preserves final marker.
+        let big_out = run_supervised_tail_command(
+            std::ffi::OsString::from("sh"),
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from(
+                    "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'; printf '\\nTAIL_OK\\n'",
+                ),
+            ],
+            None,
+            Duration::from_secs(5),
+            OUTPUT_TAIL_BYTES,
+            WorkerInstallCancelContext::never(),
+        )
+        .await;
+        assert_eq!(big_out.code, 0);
+        assert!(
+            big_out.output.len() <= OUTPUT_TAIL_BYTES,
+            "expected bounded output <= {}, got {}",
+            OUTPUT_TAIL_BYTES,
+            big_out.output.len()
+        );
+        assert!(big_out.output.ends_with("TAIL_OK\n"));
+
+        // 2. Timeout kills entire process group (including grandchild background sleep) BEFORE returning,
+        //    and TempDirGuard removes dir only after subprocess exits.
+        let pid_dir = std::env::temp_dir().join(format!("imcodes_ld_timeout_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let child_pid_file = pid_dir.join("grandchild.pid");
+        let child_pid_file_str = child_pid_file.to_string_lossy().into_owned();
+        let timeout_res = provision_linux_desktop_environment_with(
+            || true,
+            || Some(LinuxPackageManager::Apt),
+            || async { true },
+            || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+            pick_linux_desktop_user,
+            move |script_path, _args| {
+                let pf = child_pid_file_str.clone();
+                async move {
+                    assert!(script_path.parent().unwrap().exists());
+                    run_supervised_tail_command(
+                        std::ffi::OsString::from("sh"),
+                        vec![
+                            std::ffi::OsString::from("-c"),
+                            std::ffi::OsString::from(format!(
+                                "sleep 30 & echo $! > \"{}\"; wait",
+                                pf
+                            )),
+                        ],
+                        None,
+                        Duration::from_millis(120),
+                        OUTPUT_TAIL_BYTES,
+                        WorkerInstallCancelContext::never(),
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            timeout_res,
+            LinuxDesktopProvisionResult::Err {
+                reason: LinuxDesktopProvisionFailure::InstallFailed,
+                ..
+            }
+        ));
+        if let Ok(raw_pid) = std::fs::read_to_string(&child_pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>() {
+                // Process group kill should have terminated grandchild synchronously; yield briefly if kernel reaps.
+                for _ in 0..20 {
+                    if unsafe { libc::kill(gpid, 0) } != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_ne!(
+                    unsafe { libc::kill(gpid, 0) },
+                    0,
+                    "grandchild process {gpid} survived timeout"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&pid_dir);
+
+        // 3. Cancellation via WorkerInstallCancelContext kills process group cleanly and keeps temp dir
+        //    alive until subprocess teardown finishes, then removes it.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_ctx = WorkerInstallCancelContext::new(Arc::clone(&cancel_flag), None);
+        let temp_dir_observed = Arc::new(Mutex::new(None::<PathBuf>));
+        let td_clone = Arc::clone(&temp_dir_observed);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_clone = Arc::clone(&started);
+        let pid_dir2 = std::env::temp_dir().join(format!("imcodes_ld_cancel_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&pid_dir2).unwrap();
+        let child_pid_file2 = pid_dir2.join("grandchild.pid");
+        let child_pid_file2_str = child_pid_file2.to_string_lossy().into_owned();
+
+        let prov_task = tokio::spawn(async move {
+            provision_linux_desktop_environment_with(
+                || true,
+                || Some(LinuxPackageManager::Apt),
+                || async { true },
+                || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+                pick_linux_desktop_user,
+                move |script_path, _args| {
+                    let td = script_path.parent().unwrap().to_path_buf();
+                    *td_clone.lock().unwrap() = Some(td.clone());
+                    let pf = child_pid_file2_str.clone();
+                    let st = started_clone;
+                    let c = cancel_ctx;
+                    async move {
+                        st.notify_one();
+                        let res = run_supervised_tail_command(
+                            std::ffi::OsString::from("sh"),
+                            vec![
+                                std::ffi::OsString::from("-c"),
+                                std::ffi::OsString::from(format!(
+                                    "sleep 30 & echo $! > \"{}\"; wait",
+                                    pf
+                                )),
+                            ],
+                            None,
+                            Duration::from_secs(10),
+                            OUTPUT_TAIL_BYTES,
+                            c,
+                        )
+                        .await;
+                        assert!(
+                            td.exists(),
+                            "temp dir must remain alive until subprocess unwind finishes"
+                        );
+                        res
+                    }
+                },
+            )
+            .await
+        });
+
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let td_while_running = temp_dir_observed.lock().unwrap().clone().unwrap();
+        assert!(td_while_running.exists());
+        cancel_flag.store(true, Ordering::Release);
+        let cancel_res = prov_task.await.unwrap();
+        assert!(matches!(
+            cancel_res,
+            LinuxDesktopProvisionResult::Err {
+                reason: LinuxDesktopProvisionFailure::InstallFailed,
+                detail: Some(ref d),
+            } if d.contains("cancelled")
+        ));
+        assert!(
+            !td_while_running.exists(),
+            "temp dir must be removed after cancelled provision exits"
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&child_pid_file2) {
+            if let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>() {
+                assert_ne!(
+                    unsafe { libc::kill(gpid, 0) },
+                    0,
+                    "grandchild process {gpid} survived cancel"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&pid_dir2);
+
+        // 4. Abnormal signal termination produces non-zero InstallFailed and cleans up temp dir.
+        let sig_temp = Arc::new(Mutex::new(None::<PathBuf>));
+        let st_clone = Arc::clone(&sig_temp);
+        let sig_res = provision_linux_desktop_environment_with(
+            || true,
+            || Some(LinuxPackageManager::Apt),
+            || async { true },
+            || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+            pick_linux_desktop_user,
+            move |script_path, _args| {
+                *st_clone.lock().unwrap() = Some(script_path.parent().unwrap().to_path_buf());
+                async {
+                    run_supervised_tail_command(
+                        std::ffi::OsString::from("sh"),
+                        vec![
+                            std::ffi::OsString::from("-c"),
+                            std::ffi::OsString::from("echo before_sig; kill -TERM $$"),
+                        ],
+                        None,
+                        Duration::from_secs(5),
+                        OUTPUT_TAIL_BYTES,
+                        WorkerInstallCancelContext::never(),
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            sig_res,
+            LinuxDesktopProvisionResult::Err {
+                reason: LinuxDesktopProvisionFailure::InstallFailed,
+                ..
+            }
+        ));
+        assert!(!sig_temp.lock().unwrap().as_ref().unwrap().exists());
     }
 }

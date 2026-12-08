@@ -1276,6 +1276,12 @@ pub trait LinuxSharedLibVerifier: Send + Sync {
 
 pub struct RealLinuxSharedLibVerifier;
 
+#[derive(Clone, Copy)]
+enum PipeCaptureLimit {
+    StrictMax(usize),
+    RollingTail(usize),
+}
+
 fn read_bounded_pipe<R: std::io::Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1290,6 +1296,48 @@ fn read_bounded_pipe<R: std::io::Read>(mut reader: R, max_bytes: usize) -> (Vec<
     let mut extra = [0u8; 64];
     let truncated = matches!(reader.read(&mut extra), Ok(n) if n > 0);
     (buf, truncated)
+}
+
+fn read_rolling_tail_pipe<R: std::io::Read>(mut reader: R, max_tail_bytes: usize) -> Vec<u8> {
+    if max_tail_bytes == 0 {
+        let mut sink = [0u8; 4096];
+        while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        return Vec::new();
+    }
+    let compact_threshold = max_tail_bytes.saturating_mul(2).max(4096);
+    let mut buf = Vec::with_capacity(compact_threshold.min(64 * 1024));
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if n >= max_tail_bytes {
+                    buf.clear();
+                    buf.extend_from_slice(&chunk[n - max_tail_bytes..n]);
+                } else {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > compact_threshold {
+                        let keep_from = buf.len() - max_tail_bytes;
+                        buf.drain(..keep_from);
+                    }
+                }
+            }
+        }
+    }
+    if buf.len() > max_tail_bytes {
+        let keep_from = buf.len() - max_tail_bytes;
+        buf.drain(..keep_from);
+    }
+    buf
+}
+
+fn read_pipe_with_limit<R: std::io::Read>(reader: R, limit: PipeCaptureLimit) -> (Vec<u8>, bool) {
+    match limit {
+        PipeCaptureLimit::StrictMax(max_bytes) => read_bounded_pipe(reader, max_bytes),
+        PipeCaptureLimit::RollingTail(max_tail_bytes) => {
+            (read_rolling_tail_pipe(reader, max_tail_bytes), false)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1357,6 +1405,44 @@ pub(crate) fn run_bounded_command_with_timeout_cancellable(
     max_output_bytes: usize,
     cancel: Option<&WorkerInstallCancelContext>,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    run_supervised_command_inner(
+        program,
+        args,
+        env_pair,
+        timeout,
+        PipeCaptureLimit::StrictMax(max_output_bytes),
+        cancel,
+    )
+}
+
+/// Runs a subprocess with a wall-clock deadline, process-group cleanup, rolling-tail pipe capture,
+/// and optional external cancel/deadline context.
+pub(crate) fn run_tail_bounded_command_with_timeout_cancellable(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    env_pair: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+    max_tail_bytes: usize,
+    cancel: Option<&WorkerInstallCancelContext>,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    run_supervised_command_inner(
+        program,
+        args,
+        env_pair,
+        timeout,
+        PipeCaptureLimit::RollingTail(max_tail_bytes),
+        cancel,
+    )
+}
+
+fn run_supervised_command_inner(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    env_pair: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+    capture_limit: PipeCaptureLimit,
+    cancel: Option<&WorkerInstallCancelContext>,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
     use std::process::{Command, Stdio};
 
     let effective_timeout = match cancel {
@@ -1394,14 +1480,14 @@ pub(crate) fn run_bounded_command_with_timeout_cancellable(
 
     std::thread::spawn(move || {
         let res = match stdout_pipe {
-            Some(r) => read_bounded_pipe(r, max_output_bytes),
+            Some(r) => read_pipe_with_limit(r, capture_limit),
             None => (Vec::new(), false),
         };
         let _ = stdout_tx.send(res);
     });
     std::thread::spawn(move || {
         let res = match stderr_pipe {
-            Some(r) => read_bounded_pipe(r, max_output_bytes),
+            Some(r) => read_pipe_with_limit(r, capture_limit),
             None => (Vec::new(), false),
         };
         let _ = stderr_tx.send(res);

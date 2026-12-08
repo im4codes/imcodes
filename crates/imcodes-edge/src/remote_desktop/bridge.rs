@@ -3,11 +3,11 @@ use crate::enrollment::ControlledNodeCredential;
 use crate::extension::RemoteDesktopBridge;
 use crate::remote_desktop::artifact::{
     discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
-    verify_worker_executable_for_launch, WorkerInstallOutcome,
+    verify_worker_executable_for_launch, WorkerInstallCancelContext, WorkerInstallOutcome,
 };
-use crate::remote_desktop::linux_desktop::{
-    ensure_linux_desktop_if_needed, LinuxDesktopProvisionResult,
-};
+#[cfg(target_os = "linux")]
+use crate::remote_desktop::linux_desktop::ensure_linux_desktop_if_needed_cancellable;
+use crate::remote_desktop::linux_desktop::LinuxDesktopProvisionResult;
 #[cfg(not(target_os = "windows"))]
 use crate::remote_desktop::ipc::{
     clear_macos_unlock_secret, read_macos_unlock_secret, store_macos_unlock_secret,
@@ -1579,14 +1579,14 @@ async fn run_install_or_refresh_locked(
                 .await
             }
         },
-        move |worker_path| async move {
+        move |worker_path, cancel_ctx| async move {
             #[cfg(target_os = "linux")]
             {
-                ensure_linux_desktop_if_needed(worker_path.as_deref()).await
+                ensure_linux_desktop_if_needed_cancellable(worker_path.as_deref(), cancel_ctx).await
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = worker_path;
+                let _ = (worker_path, cancel_ctx);
                 None
             }
         },
@@ -1596,6 +1596,29 @@ async fn run_install_or_refresh_locked(
         },
     )
     .await
+}
+
+async fn await_with_origin_revoke<T, Fut>(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    revoke_watch: &mut watch::Receiver<bool>,
+    cancel_flag: &AtomicBool,
+    fut: Fut,
+) -> Result<T, ()>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let mut pinned = std::pin::pin!(fut);
+    tokio::select! {
+        res = &mut pinned => Ok(res),
+        _ = wait_for_origin_revoked(inner, origin_epoch, revoke_watch) => {
+            cancel_flag.store(true, Ordering::Release);
+            // Wait for the cancelled task (including process-group kill and TempDirGuard drop)
+            // to unwind completely before releasing sidecar_commit_active or install_in_flight.
+            let _ = (&mut pinned).await;
+            Err(())
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1621,7 +1644,7 @@ where
         Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> FutInstall,
     FutInstall: std::future::Future<Output = WorkerInstallOutcome>,
-    FEnsureDesktop: FnMut(Option<PathBuf>) -> FutEnsureDesktop,
+    FEnsureDesktop: FnMut(Option<PathBuf>, WorkerInstallCancelContext) -> FutEnsureDesktop,
     FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
     FDiscoverExe: Fn() -> Option<PathBuf>,
 {
@@ -1687,38 +1710,51 @@ where
             || !is_origin_active(&cancel_inner, origin_epoch, &cancel_auth_rx)
     });
 
+    let desktop_cancel_ctx = WorkerInstallCancelContext::new(Arc::clone(&cancel_flag), None);
     let mut revoke_watch = origin_auth_rx.clone();
-    let mut outcome = tokio::select! {
-        _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
-            cancel_flag.store(true, Ordering::Release);
-            WorkerInstallOutcome {
-                updated: false,
-                installed_version: current_ver.clone(),
-                target_version: None,
-                artifact_sha256: None,
-                reason: "session_revoked".to_string(),
-                install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-            }
+    let revoked_outcome = |target_version: Option<String>, artifact_sha256: Option<String>| {
+        WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_ver.clone(),
+            target_version,
+            artifact_sha256,
+            reason: "session_revoked".to_string(),
+            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
         }
-        res = install_worker(cred.clone(), current_ver.clone(), Arc::clone(&is_cancelled)) => res,
+    };
+
+    let mut outcome = match await_with_origin_revoke(
+        inner,
+        origin_epoch,
+        &mut revoke_watch,
+        &cancel_flag,
+        install_worker(cred.clone(), current_ver.clone(), Arc::clone(&is_cancelled)),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(()) => {
+            release_sidecar_commit(inner);
+            return revoked_outcome(None, None);
+        }
     };
 
     if is_linux && is_origin_active(inner, origin_epoch, origin_auth_rx) {
         if outcome.reason == "linux_worker_missing_shared_libs" {
-            let prov_opt = tokio::select! {
-                _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
-                    cancel_flag.store(true, Ordering::Release);
+            let prov_opt = match await_with_origin_revoke(
+                inner,
+                origin_epoch,
+                &mut revoke_watch,
+                &cancel_flag,
+                ensure_linux_desktop(None, desktop_cancel_ctx.clone()),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(()) => {
                     release_sidecar_commit(inner);
-                    return WorkerInstallOutcome {
-                        updated: false,
-                        installed_version: current_ver,
-                        target_version: outcome.target_version,
-                        artifact_sha256: outcome.artifact_sha256,
-                        reason: "session_revoked".to_string(),
-                        install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                    };
+                    return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
                 }
-                res = ensure_linux_desktop(None) => res,
             };
             match prov_opt {
                 Some(LinuxDesktopProvisionResult::Ok { user }) => {
@@ -1726,19 +1762,23 @@ where
                         "imcodes-edge: provisioned headless Linux desktop session for user {user}; retrying worker verification"
                     );
                     if is_origin_active(inner, origin_epoch, origin_auth_rx) {
-                        outcome = tokio::select! {
-                            _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
-                                cancel_flag.store(true, Ordering::Release);
-                                WorkerInstallOutcome {
-                                    updated: false,
-                                    installed_version: current_ver.clone(),
-                                    target_version: outcome.target_version,
-                                    artifact_sha256: outcome.artifact_sha256,
-                                    reason: "session_revoked".to_string(),
-                                    install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                                }
+                        outcome = match await_with_origin_revoke(
+                            inner,
+                            origin_epoch,
+                            &mut revoke_watch,
+                            &cancel_flag,
+                            install_worker(cred, current_ver.clone(), Arc::clone(&is_cancelled)),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(()) => {
+                                release_sidecar_commit(inner);
+                                return revoked_outcome(
+                                    outcome.target_version,
+                                    outcome.artifact_sha256,
+                                );
                             }
-                            res = install_worker(cred, current_ver.clone(), Arc::clone(&is_cancelled)) => res,
                         };
                     }
                 }
@@ -1749,20 +1789,20 @@ where
             }
         } else if outcome.updated || outcome.reason == "worker_current" {
             let exe_path = discover_worker_exe();
-            let prov_opt = tokio::select! {
-                _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
-                    cancel_flag.store(true, Ordering::Release);
+            let prov_opt = match await_with_origin_revoke(
+                inner,
+                origin_epoch,
+                &mut revoke_watch,
+                &cancel_flag,
+                ensure_linux_desktop(exe_path, desktop_cancel_ctx),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(()) => {
                     release_sidecar_commit(inner);
-                    return WorkerInstallOutcome {
-                        updated: false,
-                        installed_version: current_ver,
-                        target_version: outcome.target_version,
-                        artifact_sha256: outcome.artifact_sha256,
-                        reason: "session_revoked".to_string(),
-                        install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
-                    };
+                    return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
                 }
-                res = ensure_linux_desktop(exe_path) => res,
             };
             match prov_opt {
                 Some(LinuxDesktopProvisionResult::Ok { user }) => {
@@ -4303,7 +4343,7 @@ mod tests {
                     panic!("must not download worker when feature_enabled is false");
                 }
             },
-            move |_| {
+            move |_, _| {
                 *pc.lock().unwrap() += 1;
                 async {
                     panic!("must not provision desktop when feature_enabled is false");
@@ -4365,7 +4405,7 @@ mod tests {
                     }
                 }
             },
-            move |exe| {
+            move |exe, _| {
                 assert!(exe.is_none());
                 *p1.lock().unwrap() += 1;
                 async {
@@ -4400,7 +4440,7 @@ mod tests {
                     install_error_code: None,
                 }
             },
-            move |exe| {
+            move |exe, _| {
                 assert_eq!(exe, Some(PathBuf::from("/tmp/fake-linux-worker")));
                 *ps.lock().unwrap() += 1;
                 async {
@@ -4416,6 +4456,152 @@ mod tests {
         assert!(res_nonfatal.updated);
         assert_eq!(res_nonfatal.reason, "updated");
         assert_eq!(*prov_sudo.lock().unwrap(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_desktop_revoke_waits_for_subprocess_teardown_and_temp_cleanup_before_releasing_sidecar_lock() {
+        use crate::remote_desktop::linux_desktop::{
+            ensure_linux_desktop_if_needed_with, pick_linux_desktop_user,
+            provision_linux_desktop_environment_with, run_supervised_tail_command,
+            LinuxPackageManager, OUTPUT_TAIL_BYTES,
+        };
+
+        let dir = std::env::temp_dir().join(format!("bridge_ld_revoke_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge.on_authenticated(out_tx, auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        let pid_file = dir.join("grandchild.pid");
+        let pid_file_str = pid_file.to_string_lossy().into_owned();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_clone = Arc::clone(&entered);
+        let observed_temp_dir = Arc::new(StdMutex::new(None::<PathBuf>));
+        let td_clone = Arc::clone(&observed_temp_dir);
+        let inner_check = Arc::clone(&bridge.inner);
+
+        let task_inner = Arc::clone(&bridge.inner);
+        let task_auth_rx = auth_rx.clone();
+        let task = tokio::spawn(async move {
+            run_install_or_refresh_locked_with(
+                &task_inner,
+                epoch,
+                &task_auth_rx,
+                true,
+                |_, _, _| async {
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some("1.0.0".to_string()),
+                        target_version: Some("1.0.0".to_string()),
+                        artifact_sha256: Some("abc".to_string()),
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                },
+                move |exe, cancel_ctx| {
+                    let pf = pid_file_str.clone();
+                    let ent = Arc::clone(&entered_clone);
+                    let tdc = Arc::clone(&td_clone);
+                    let lock_check = Arc::clone(&inner_check);
+                    async move {
+                        ensure_linux_desktop_if_needed_with(
+                            exe.as_deref(),
+                            || async { false },
+                            |_| true,
+                            move || {
+                                provision_linux_desktop_environment_with(
+                                    || true,
+                                    || Some(LinuxPackageManager::Apt),
+                                    || async { true },
+                                    || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+                                    pick_linux_desktop_user,
+                                    move |script_path, _args| {
+                                        let td = script_path.parent().unwrap().to_path_buf();
+                                        *tdc.lock().unwrap() = Some(td.clone());
+                                        async move {
+                                            ent.notify_one();
+                                            let res = run_supervised_tail_command(
+                                                std::ffi::OsString::from("sh"),
+                                                vec![
+                                                    std::ffi::OsString::from("-c"),
+                                                    std::ffi::OsString::from(format!(
+                                                        "sleep 30 & echo $! > \"{}\"; wait",
+                                                        pf
+                                                    )),
+                                                ],
+                                                None,
+                                                Duration::from_secs(10),
+                                                OUTPUT_TAIL_BYTES,
+                                                cancel_ctx,
+                                            )
+                                            .await;
+                                            // Sidecar commit lock MUST still be held while TempDirGuard unwinds!
+                                            assert!(
+                                                !try_acquire_sidecar_commit(&lock_check),
+                                                "sidecar commit lock was released before provisioning unwound"
+                                            );
+                                            assert!(td.exists());
+                                            res
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    }
+                },
+                || Some(PathBuf::from("/tmp/fake-linux-worker")),
+            )
+            .await
+        });
+
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Sidecar lock is held and temp dir exists while desktop installer subprocess is running.
+        assert!(!try_acquire_sidecar_commit(&bridge.inner));
+        let td = observed_temp_dir.lock().unwrap().clone().unwrap();
+        assert!(td.exists());
+
+        // Revoke session auth: lock MUST only be released AFTER child process group dies & temp dir cleans up.
+        let _ = auth_tx.send(false);
+        let outcome = task.await.unwrap();
+        assert_eq!(outcome.reason, "session_revoked");
+        assert!(
+            !td.exists(),
+            "temp dir must be removed before bridge revoke returns"
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>() {
+                assert_ne!(
+                    unsafe { libc::kill(gpid, 0) },
+                    0,
+                    "grandchild process {gpid} must be dead before lock release"
+                );
+            }
+        }
+        // Now sidecar lock MUST be cleanly re-acquirable.
+        assert!(try_acquire_sidecar_commit(&bridge.inner));
+        release_sidecar_commit(&bridge.inner);
 
         let _ = fs::remove_dir_all(&dir);
     }

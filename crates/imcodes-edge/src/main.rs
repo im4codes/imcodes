@@ -84,14 +84,41 @@ fn should_install_remote_desktop_on_install(
     }
 }
 
-fn emit_install_note(json_output: bool, interactive_console: bool, msg: &str) {
+fn emit_install_status_to<FOut, FErr>(
+    json_output: bool,
+    interactive_console: bool,
+    msg: &str,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) where
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
+{
     if json_output {
         return;
     }
     if interactive_console {
-        println!("{msg}");
+        on_stdout(msg);
     } else {
-        eprintln!("{msg}");
+        on_stderr(msg);
+    }
+}
+
+fn emit_install_warning_to<FOut, FErr>(
+    json_output: bool,
+    interactive_console: bool,
+    msg: &str,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) where
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
+{
+    if interactive_console && !json_output {
+        on_stdout(msg);
+    } else {
+        // In both non-interactive and --json modes, surface warnings on stderr so stdout stays clean.
+        on_stderr(msg);
     }
 }
 
@@ -99,12 +126,26 @@ fn format_install_linux_desktop_warning(
     reason: remote_desktop::linux_desktop::LinuxDesktopProvisionFailure,
     detail: Option<&str>,
 ) -> String {
-    match detail {
-        Some(d) if !d.is_empty() => format!(
+    use remote_desktop::linux_desktop::LinuxDesktopProvisionFailure;
+
+    match (reason, detail) {
+        (LinuxDesktopProvisionFailure::SudoRequired, Some(cmd)) if !cmd.is_empty() => format!(
+            "IM.codes: warning: headless Linux desktop provisioning unavailable ({}): passwordless sudo required; install manually with: {cmd}",
+            reason.as_str()
+        ),
+        (LinuxDesktopProvisionFailure::UnsupportedDistro, None) => format!(
+            "IM.codes: warning: headless Linux desktop provisioning unavailable ({}): unsupported package manager or missing systemd; install a desktop environment (XFCE + Xvfb) manually.",
+            reason.as_str()
+        ),
+        (LinuxDesktopProvisionFailure::NoDesktopUser, None) => format!(
+            "IM.codes: warning: headless Linux desktop provisioning failed ({}): no non-root desktop user available; create a desktop user or install manually.",
+            reason.as_str()
+        ),
+        (_, Some(d)) if !d.is_empty() => format!(
             "IM.codes: warning: headless Linux desktop provisioning failed ({}): {d}",
             reason.as_str()
         ),
-        _ => format!(
+        (_, _) => format!(
             "IM.codes: warning: headless Linux desktop provisioning unavailable ({})",
             reason.as_str()
         ),
@@ -171,8 +212,8 @@ async fn install_remote_desktop_on_install_with_desktop<
     env_opt_in: bool,
     payload_with_rd: Option<bool>,
     timeout: std::time::Duration,
-    mut install_fn: F,
-    mut ensure_linux_desktop: FEnsureDesktop,
+    install_fn: F,
+    ensure_linux_desktop: FEnsureDesktop,
     discover_worker_exe: FDiscoverExe,
 ) -> Result<bool, String>
 where
@@ -186,6 +227,70 @@ where
     FutEnsureDesktop:
         std::future::Future<Output = Option<remote_desktop::linux_desktop::LinuxDesktopProvisionResult>>,
     FDiscoverExe: FnOnce() -> Option<PathBuf>,
+{
+    install_remote_desktop_on_install_with_desktop_io(
+        cred,
+        locale,
+        interactive_console,
+        json_output,
+        os,
+        arch,
+        feature_enabled,
+        with_rd_flag,
+        no_rd_flag,
+        env_opt_in,
+        payload_with_rd,
+        timeout,
+        install_fn,
+        ensure_linux_desktop,
+        discover_worker_exe,
+        &mut |msg| println!("{msg}"),
+        &mut |msg| eprintln!("{msg}"),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_remote_desktop_on_install_with_desktop_io<
+    F,
+    Fut,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+    FOut,
+    FErr,
+>(
+    cred: Option<ControlledNodeCredential>,
+    locale: &str,
+    interactive_console: bool,
+    json_output: bool,
+    os: &str,
+    arch: &str,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+    payload_with_rd: Option<bool>,
+    timeout: std::time::Duration,
+    mut install_fn: F,
+    mut ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+    on_stdout: &mut FOut,
+    on_stderr: &mut FErr,
+) -> Result<bool, String>
+where
+    F: FnMut(
+        ControlledNodeCredential,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::time::Instant,
+    ) -> Fut,
+    Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>) -> FutEnsureDesktop,
+    FutEnsureDesktop:
+        std::future::Future<Output = Option<remote_desktop::linux_desktop::LinuxDesktopProvisionResult>>,
+    FDiscoverExe: FnOnce() -> Option<PathBuf>,
+    FOut: FnMut(&str),
+    FErr: FnMut(&str),
 {
     use remote_desktop::linux_desktop::LinuxDesktopProvisionResult;
 
@@ -203,21 +308,27 @@ where
     let Some(cred) = cred else {
         return Ok(false);
     };
-    emit_install_note(
+    emit_install_status_to(
         json_output,
         interactive_console,
         &crate::install_report::remote_desktop_install_status(locale),
+        on_stdout,
+        on_stderr,
     );
 
     let mut outcome = match run_worker_install_attempt(cred.clone(), timeout, &mut install_fn).await
     {
         Ok(o) => o,
         Err(msg) => {
-            if !json_output && !interactive_console {
-                eprintln!(
+            emit_install_warning_to(
+                json_output,
+                interactive_console,
+                &format!(
                     "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
-                );
-            }
+                ),
+                on_stdout,
+                on_stderr,
+            );
             return Err(msg);
         }
     };
@@ -226,29 +337,35 @@ where
     if os == "linux" && outcome.reason == "linux_worker_missing_shared_libs" {
         match ensure_linux_desktop(None).await {
             Some(LinuxDesktopProvisionResult::Ok { user }) => {
-                emit_install_note(
+                emit_install_status_to(
                     json_output,
                     interactive_console,
                     &format!(
                         "IM.codes: configured headless Linux desktop session for user {user}; retrying remote desktop worker installation."
                     ),
+                    on_stdout,
+                    on_stderr,
                 );
                 desktop_provisioned_on_retry = true;
                 match run_worker_install_attempt(cred, timeout, &mut install_fn).await {
                     Ok(retry_outcome) => outcome = retry_outcome,
                     Err(msg) => {
-                        if !json_output && !interactive_console {
-                            eprintln!(
+                        emit_install_warning_to(
+                            json_output,
+                            interactive_console,
+                            &format!(
                                 "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
-                            );
-                        }
+                            ),
+                            on_stdout,
+                            on_stderr,
+                        );
                         return Err(msg);
                     }
                 }
             }
             Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
                 let warn = format_install_linux_desktop_warning(reason, detail.as_deref());
-                emit_install_note(json_output, interactive_console, &warn);
+                emit_install_warning_to(json_output, interactive_console, &warn, on_stdout, on_stderr);
             }
             None => {}
         }
@@ -259,17 +376,25 @@ where
             let worker_exe = discover_worker_exe();
             match ensure_linux_desktop(worker_exe).await {
                 Some(LinuxDesktopProvisionResult::Ok { user }) => {
-                    emit_install_note(
+                    emit_install_status_to(
                         json_output,
                         interactive_console,
                         &format!(
                             "IM.codes: configured headless Linux desktop session for user {user}."
                         ),
+                        on_stdout,
+                        on_stderr,
                     );
                 }
                 Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
                     let warn = format_install_linux_desktop_warning(reason, detail.as_deref());
-                    emit_install_note(json_output, interactive_console, &warn);
+                    emit_install_warning_to(
+                        json_output,
+                        interactive_console,
+                        &warn,
+                        on_stdout,
+                        on_stderr,
+                    );
                 }
                 None => {}
             }
@@ -283,11 +408,15 @@ where
     } else {
         format!("{code}: {}", outcome.reason)
     };
-    if !json_output && !interactive_console {
-        eprintln!(
+    emit_install_warning_to(
+        json_output,
+        interactive_console,
+        &format!(
             "IM.codes: warning: remote desktop installation failed ({msg}); you can install it from the IM.codes web UI."
-        );
-    }
+        ),
+        on_stdout,
+        on_stderr,
+    );
     Err(msg)
 }
 
@@ -2033,5 +2162,206 @@ mod tests {
             *seen_worker_paths.lock().unwrap(),
             vec![Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker"))]
         );
+    }
+
+    #[tokio::test]
+    async fn linux_install_desktop_failures_emit_diagnostics_with_manual_hint_in_both_json_and_non_json_modes() {
+        use remote_desktop::artifact::WorkerInstallOutcome;
+        use remote_desktop::linux_desktop::{
+            get_linux_desktop_manual_install_command, LinuxDesktopProvisionFailure,
+            LinuxDesktopProvisionResult, LinuxPackageManager,
+        };
+
+        let manual_cmd = get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt));
+
+        // 1. --json mode: RD worker succeeds, desktop provisioning fails with SudoRequired ->
+        //    returns Ok(true) (non-fatal), emits ZERO stdout prose, and emits exact reason + manual hint on stderr.
+        let mut json_stdout = Vec::<String>::new();
+        let mut json_stderr = Vec::<String>::new();
+        let json_ok = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| {
+                let cmd = manual_cmd.clone();
+                async move {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some(cmd),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| json_stdout.push(line.to_string()),
+            &mut |line| json_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(json_ok, Ok(true));
+        assert!(
+            json_stdout.is_empty(),
+            "json mode must never write diagnostics to stdout: {json_stdout:?}"
+        );
+        let joined_json_err = json_stderr.join("\n");
+        assert!(joined_json_err.contains("sudo_required"), "{joined_json_err}");
+        assert!(joined_json_err.contains(&manual_cmd), "{joined_json_err}");
+
+        // 2. --json mode: missing shared libs + UnsupportedDistro -> returns Err (remoteDesktopInstalled=false),
+        //    keeps stdout empty, and delivers both unsupported_distro hint and worker failure on stderr.
+        let mut json_miss_stdout = Vec::<String>::new();
+        let mut json_miss_stderr = Vec::<String>::new();
+        let json_err = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            true,
+            false,
+            false,
+            None,
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: false,
+                    installed_version: None,
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "linux_worker_missing_shared_libs".to_string(),
+                    install_error_code: Some(
+                        remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                    ),
+                }
+            },
+            |_| async {
+                Some(LinuxDesktopProvisionResult::Err {
+                    reason: LinuxDesktopProvisionFailure::UnsupportedDistro,
+                    detail: None,
+                })
+            },
+            || None,
+            &mut |line| json_miss_stdout.push(line.to_string()),
+            &mut |line| json_miss_stderr.push(line.to_string()),
+        )
+        .await;
+        assert!(json_err.is_err());
+        assert!(json_miss_stdout.is_empty());
+        let joined_miss_err = json_miss_stderr.join("\n");
+        assert!(joined_miss_err.contains("unsupported_distro"), "{joined_miss_err}");
+        assert!(
+            joined_miss_err.contains("linux_worker_missing_shared_libs"),
+            "{joined_miss_err}"
+        );
+
+        // 3. Non-JSON modes (non-interactive stderr & interactive stdout) deliver exact warning + manual hint.
+        let mut nonjson_stdout = Vec::<String>::new();
+        let mut nonjson_stderr = Vec::<String>::new();
+        let nonjson_res = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            false,
+            "linux",
+            "x64",
+            true,
+            true,
+            false,
+            false,
+            None,
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| {
+                let cmd = manual_cmd.clone();
+                async move {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some(cmd),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| nonjson_stdout.push(line.to_string()),
+            &mut |line| nonjson_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(nonjson_res, Ok(true));
+        assert!(nonjson_stdout.is_empty());
+        let joined_nonjson_err = nonjson_stderr.join("\n");
+        assert!(joined_nonjson_err.contains("sudo_required"));
+        assert!(joined_nonjson_err.contains(&manual_cmd));
+
+        let mut interactive_stdout = Vec::<String>::new();
+        let mut interactive_stderr = Vec::<String>::new();
+        let interactive_res = install_remote_desktop_on_install_with_desktop_io(
+            Some(sample_cred()),
+            "zh-CN",
+            true,
+            false,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.0".to_string()),
+                    target_version: Some("1.0.0".to_string()),
+                    artifact_sha256: None,
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            |_| {
+                let cmd = manual_cmd.clone();
+                async move {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some(cmd),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+            &mut |line| interactive_stdout.push(line.to_string()),
+            &mut |line| interactive_stderr.push(line.to_string()),
+        )
+        .await;
+        assert_eq!(interactive_res, Ok(true));
+        assert!(interactive_stderr.is_empty());
+        let joined_interactive_out = interactive_stdout.join("\n");
+        assert!(joined_interactive_out.contains("sudo_required"));
+        assert!(joined_interactive_out.contains(&manual_cmd));
     }
 }
