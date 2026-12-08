@@ -1620,7 +1620,6 @@ bool X11DisplayAdapter::SetScale(std::string_view, double) {
 namespace {
 constexpr int kDisclosureWidth = 300;
 constexpr int kDisclosureHeight = 34;
-constexpr int kIdleDisclosureWidth = 54;
 constexpr int kDisclosureMargin = 0;
 // A strong, unmistakable color -- the same "this is being watched" register
 // screen-recording indicators everywhere use, not a color that could be
