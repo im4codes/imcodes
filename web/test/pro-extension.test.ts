@@ -2355,4 +2355,61 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(await new2).toEqual({ summary: 'AI:New 2', summarized: true });
     expect(await new3).toEqual({ summary: 'AI:New 3', summarized: true });
   });
+
+  it('keeps same-fingerprint single-flight active past 8s timeout and 30s cooldown until native call settles', async () => {
+    vi.useFakeTimers();
+    let resolveHung: ((v: { summary?: string; summarized?: boolean }) => void) | null = null;
+    const summarizeTaskSummary = vi.fn(({ taskId }: { taskId: string }) => {
+      if (taskId === 'tsk_single_hung' && !resolveHung) {
+        return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+          resolveHung = resolve;
+        });
+      }
+      return Promise.resolve({ summary: `AI:${taskId}`, summarized: true });
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    const hungArgs = {
+      taskId: 'tsk_single_hung',
+      title: 'Single hung',
+      rawText: 'Hung native request text',
+      status: 'working',
+      round: 1,
+      locale: 'en-US',
+    };
+
+    const p1 = summarizeTaskSummaryViaNativePro(hungArgs);
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+
+    // 8s UI timeout falls back cleanly without removing same-key native single-flight.
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(await p1).toEqual({ summary: 'Hung native request text', summarized: false });
+
+    // Advance past 30s cooldown while the hung native promise is still unsettled:
+    // re-requesting the exact same key must NOT start a second native call.
+    await vi.advanceTimersByTimeAsync(30_001);
+    const pSamePastCooldown = await summarizeTaskSummaryViaNativePro(hungArgs);
+    expect(pSamePastCooldown).toEqual({ summary: 'Hung native request text', summarized: false });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+
+    // Meanwhile the second concurrency slot remains free for a different key.
+    const pOther = await summarizeTaskSummaryViaNativePro({
+      taskId: 'tsk_other_slot',
+      title: 'Other',
+      rawText: 'Second slot text',
+    });
+    expect(pOther).toEqual({ summary: 'AI:tsk_other_slot', summarized: true });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+
+    // Once the hung native call finally settles, the same key can be re-requested cleanly.
+    resolveHung!({ summary: 'Late unused summary', summarized: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    const pAfterSettle = await summarizeTaskSummaryViaNativePro(hungArgs);
+    expect(pAfterSettle).toEqual({ summary: 'AI:tsk_single_hung', summarized: true });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(3);
+  });
 });

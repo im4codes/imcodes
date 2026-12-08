@@ -71,6 +71,7 @@ describe('GlobalTaskModeView smart summaries', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     clearGlobalTaskModeSessionState();
     resetNativeProTaskSummaryCacheForTesting();
     vi.unstubAllGlobals();
@@ -340,5 +341,92 @@ describe('GlobalTaskModeView smart summaries', () => {
     await waitFor(() => {
       expect(document.querySelector('[data-testid="task-mode-card-tsk_steady"]')).toBeNull();
     });
+  });
+
+  it('recovers after transient failure once the 30s bridge cooldown expires while throttling retries inside cooldown', async () => {
+    vi.useFakeTimers();
+    let recoverCallCount = 0;
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => {
+      if (taskId === 'tsk_recover') {
+        recoverCallCount += 1;
+        if (recoverCallCount === 1) {
+          return { summary: '', summarized: false };
+        }
+        return { summary: 'Recovered AI summary', summarized: true };
+      }
+      return { summary: `AI:${taskId}`, summarized: true };
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+
+    const recoverTask = {
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: 'tsk_recover',
+      title: 'Recovering card',
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary: 'Transient failure text',
+      createdAt: 100,
+      updatedAt: 200,
+      isTerminal: false,
+      needsAttention: false,
+    };
+    const makeOther = (round: number) => ({
+      ...recoverTask,
+      taskId: 'tsk_other_ticker',
+      title: 'Other ticker',
+      round,
+      liveSummary: `Other update ${round}`,
+      updatedAt: 200 + round,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [recoverTask, makeOther(1)],
+    });
+
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(recoverCallCount).toBe(1);
+    expect(
+      document.querySelector('[data-testid="task-mode-card-tsk_recover"] .global-task-live-summary')?.textContent,
+    ).toBe('Transient failure text');
+
+    // Inside 30s cooldown: snapshot updates must NOT trigger a duplicate native call for tsk_recover
+    await vi.advanceTimersByTimeAsync(10_000);
+    globalTaskModeStore.setState({ tasks: [recoverTask, makeOther(2)] });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(recoverCallCount).toBe(1);
+
+    // Past 30s cooldown: same unchanged tsk_recover fingerprint recovers and upgrades cleanly!
+    await vi.advanceTimersByTimeAsync(20_001);
+    globalTaskModeStore.setState({ tasks: [recoverTask, makeOther(3)] });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(recoverCallCount).toBe(2);
+    expect(
+      document.querySelector('[data-testid="task-mode-card-tsk_recover"] .global-task-live-summary')?.textContent,
+    ).toBe('Recovered AI summary');
+
+    // Once upgraded/settled, subsequent snapshot updates do NOT re-call tsk_recover
+    globalTaskModeStore.setState({ tasks: [recoverTask, makeOther(4)] });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(recoverCallCount).toBe(2);
   });
 });

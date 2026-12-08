@@ -285,6 +285,7 @@ interface TaskSummaryScope {
   cache: Map<string, string>;
   cooldown: Map<string, number>;
   inFlight: Map<string, Promise<NativeProTaskSummaryResult>>;
+  nativeInFlight: Set<string>;
   activeCount: number;
   waitQueue: TaskSummaryWaiter[];
 }
@@ -296,6 +297,7 @@ function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): 
     cache: new Map<string, string>(),
     cooldown: new Map<string, number>(),
     inFlight: new Map<string, Promise<NativeProTaskSummaryResult>>(),
+    nativeInFlight: new Set<string>(),
     activeCount: 0,
     waitQueue: [],
   };
@@ -452,17 +454,22 @@ export async function summarizeTaskSummaryViaNativePro(
     return { summary: cached, summarized: true };
   }
 
+  const existing = scope.inFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  // Keep same-fingerprint single-flight aligned with real native execution lifetime, even after JS timeout/cooldown.
+  if (scope.nativeInFlight.has(key)) {
+    return { summary: cleanedFallback, summarized: false };
+  }
+
   const cooldownUntil = scope.cooldown.get(key);
   if (cooldownUntil !== undefined) {
     if (Date.now() < cooldownUntil) {
       return { summary: cleanedFallback, summarized: false };
     }
     scope.cooldown.delete(key);
-  }
-
-  const existing = scope.inFlight.get(key);
-  if (existing) {
-    return existing;
   }
 
   const deadline = Date.now() + TASK_SUMMARY_TIMEOUT_MS;
@@ -479,6 +486,7 @@ export async function summarizeTaskSummaryViaNativePro(
       return { summary: cleanedFallback, summarized: false };
     }
 
+    scope.nativeInFlight.add(key);
     let rawCallPromise: Promise<{ summary?: string; summarized?: boolean } | null | undefined>;
     try {
       rawCallPromise = Promise.resolve(
@@ -495,8 +503,9 @@ export async function summarizeTaskSummaryViaNativePro(
       rawCallPromise = Promise.reject(err);
     }
 
-    // Slot ownership stays bound to the real native promise settlement, never the JS UI timeout.
+    // Slot ownership and same-key single-flight stay bound to the real native promise settlement.
     const nativeExecution = rawCallPromise.finally(() => {
+      scope.nativeInFlight.delete(key);
       releaseTaskSummarySlot(scope);
     });
     void nativeExecution.catch(() => undefined);

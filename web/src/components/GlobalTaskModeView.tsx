@@ -1204,7 +1204,7 @@ export function GlobalTaskModeView({
         continue;
       }
       void summarizeTaskSummaryViaNativePro(args).then((res) => {
-        if (activeSummaryKeysRef.current.has(key)) {
+        if (activeSummaryKeysRef.current.has(key) && res.summarized && res.summary) {
           settledSummaryKeysRef.current.add(key);
         }
         if (cancelled || !activeSummaryKeysRef.current.has(key) || !res.summarized || !res.summary) return;
