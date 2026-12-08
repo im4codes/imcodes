@@ -8,6 +8,7 @@ import {
   TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
   TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
   TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT,
+  TASK_PAIR_AUDITOR_AUTHORITY_RULE,
   TASK_PAIR_AUDITOR_PROPOSAL_RULE,
   TASK_PAIR_BRAIN_REPORTING_RULE,
   TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE,
@@ -1047,5 +1048,26 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('recommended: true');
     expect(contract).toContain('recommendedPresets is empty');
     expect(contract).toContain('Settings → Execution Pool');
+  });
+
+  it('publishes the auditor authority boundary rule cleanly in TASK_PAIR_CONTRACT_ID', () => {
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).not.toContain('`');
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/authoritative/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/unattended automation/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/configured privilege\/execution models/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/background remediation/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/confirmation\/consent gates/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/secret\/data leaks/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/once Brain rules on scope/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/pair_reassign \/ session_close/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/temporarily switching provider\/vendor/);
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/pair_reassign \/ session_close/);
+    for (const rule of [TASK_PAIR_AUDITOR_AUTHORITY_RULE, TASK_PAIR_SCOPE_DECISION_RULE]) {
+      for (const forbidden of [/remote desktop/i, /firewall/i, /query user/i, /windows/i, /macos/i]) {
+        expect(rule).not.toMatch(forbidden);
+      }
+    }
+    expect(buildTaskPairMarkerContract()).toContain(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
+    expect(buildTaskPairMarkerContract()).toContain(TASK_PAIR_SCOPE_DECISION_RULE);
   });
 });

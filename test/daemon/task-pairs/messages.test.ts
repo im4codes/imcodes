@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyTaskPairMarker, buildTaskPairMarkerContract, hasAuditorProposal, scanTaskPairMarkers, type TaskPairState } from '../../../shared/task-pair.js';
+import { applyTaskPairMarker, buildTaskPairMarkerContract, hasAuditorProposal, scanTaskPairMarkers, TASK_PAIR_AUDITOR_AUTHORITY_RULE, type TaskPairState } from '../../../shared/task-pair.js';
 import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditorHandoffMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildPassExecutorNoticeMessage, buildReworkNoticeMessage, buildUntitledTaskTitleRequest } from '../../../src/daemon/task-pairs/messages.js';
 
 function basePair(overrides: Partial<TaskPairState> = {}): TaskPairState {
@@ -476,5 +476,30 @@ describe('pair prompt consistency regressions', () => {
     expect(notice).toContain('Proposal: Reject non-positive timeout values up front.');
     expect(notice).toContain('open the pair Global Task Brief or audit record for full text');
     expect(notice.length).toBeLessThan(4800);
+  });
+
+  it('propagates TASK_PAIR_AUDITOR_AUTHORITY_RULE into every auditor-facing lifecycle message without backticks', () => {
+    const pair = basePair({
+      material: {
+        worktree: '/Users/dev/.imcodes/worktrees/pair_tsk_x/repo',
+        base: 'base-sha',
+        head: 'head-sha',
+        at: 1,
+      },
+    });
+    const reportPair = basePair({ workspaceKind: 'none', brief: 'Verify policy behavior' });
+    const auditorTemplates = [
+      buildNudgeMessage(pair, 'auditor'),
+      buildAuditorHandoffMessage(pair),
+      buildAuditRequestMessage(pair, { path: '/workspace', source: 'executor' }),
+      buildAuditRequestMessage(pair, { nonGit: { mode: 'in_place', projectRoot: '/proj' }, files: 'a.ts', source: 'executor' }),
+      buildAuditorAssignmentMessage(pair),
+      buildAuditorAssignmentMessage(reportPair),
+    ];
+
+    for (const text of auditorTemplates) {
+      expect(text).toContain(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
+      expect(text).not.toContain('`');
+    }
   });
 });

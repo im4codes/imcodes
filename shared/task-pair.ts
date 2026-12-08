@@ -920,7 +920,10 @@ export const TASK_PAIR_SCOPE_DECISION_RULE: string =
   'When Brain narrows, re-scopes or classifies acceptance (N/A, accepted '
   + 'elsewhere), it writes the decision into the pair brief itself '
   + '(pair_task_update), so any current or future auditor audits the same '
-  + 'scope; a decision sent only by message does not bind a replaced auditor.';
+  + 'scope; a decision sent only by message does not bind a replaced auditor. '
+  + 'Brain may reject over-defensive or scope-override audit findings/REWORK blocks and, '
+  + 'if an auditor keeps refusing after Brain rules, dismiss/replace that auditor via pair_reassign / session_close '
+  + '(temporarily switching to another provider/vendor when needed).';
 
 /**
  * Owner rule: unrelated tasks must be split rationally into separate task pairs
@@ -1035,6 +1038,17 @@ export const TASK_PAIR_AUDITOR_PROPOSAL_RULE: string =
   + 'co-owns convergence, without writing the executor\'s code. If a decision '
   + 'is not yours to make, escalate it to Brain with options and a '
   + 'recommendation rather than repeating REWORK.';
+
+/** Concise auditor authority boundary preventing over-defensive rejection of Brain/owner-authorized requirements. */
+export const TASK_PAIR_AUDITOR_AUTHORITY_RULE: string =
+  'Auditor authority boundary: explicit brief acceptance and Brain scope decisions are authoritative. '
+  + 'Distinguish unintended code defects, regressions, boundary failures, and unintended vulnerabilities '
+  + '(secret/data leaks, path/symlink traversal, injection, unintended privilege bypass, data corruption) '
+  + 'from intended product behavior approved in the brief or by Brain (unattended automation, background remediation, '
+  + 'migrations, auto-upgrades, configured privilege/execution models, streamlined defaults); '
+  + 'never block to inject unrequested confirmation/consent gates or invented policy/compliance opt-ins, '
+  + 'and obey immediately once Brain rules on scope -- Brain may reject over-defensive findings/REWORK '
+  + 'and dismiss/replace a non-compliant auditor via pair_reassign / session_close (including temporarily switching provider/vendor).';
 
 /** Standardized auditor verdict submission rule used across briefs, nudges, and task-pair contracts (no backticks). */
 export const TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE: string =
@@ -3117,7 +3131,7 @@ export function buildTaskPairMarkerContract(): string {
     TASK_PAIR_NEXT_ROUND_RULE,
     TASK_PAIR_WORKSPACE_RULES,
     'Pairs have no assignmentId, auditAttemptId, auditRevision, immutable bundle, scopeFiles or control-plane binding: never wait for, ask for or block on them.',
-    `Auditor: the material is the executor's workspace (a worktree at the named head, or the named task-directory path; read it directly) plus their reported validation; judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}. Your turns start inside that workspace: never write or commit there (if your shell tool resets to the main checkout on each call, cd or git -C into the workspace path explicitly for read-only checks); put your own scratch files, checks and notes in a temp directory or your own task directory. Submit your verdict ONCE via pair_verdict (or once in your final reply if pair_verdict is unavailable) -- never send a duplicate send_im_message copy to the executor, because the daemon relays verdict findings automatically on both REWORK and PASS. ${TASK_PAIR_AUDITOR_PROPOSAL_RULE} ${TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE} Use pair_verdict or write PASS or REWORK with the blocking set and a count per level, e.g. REWORK <taskId> blocking=P0 p0=1 p1=2. REWORK needs at least one finding at a blocking level; PASS has none. If a genuinely undecidable scope, approach, ownership, unreachable target, or environment issue remains, escalate to Brain with options and a recommendation instead of looping. PASS/REWORK applies only while status is in_audit and material is present; otherwise it is recorded as unusual and cannot advance the pair. After a real PASS, only the executor may DONE. CANCEL and role-changing verbs are Brain/daemon-only; invalid participant markers are recorded as unusual with a bounded notice. Re-audits check only the prior blocking classes plus regressions. If the material cannot be reached (executor limited/offline, workspace unreadable), write NEEDS_INPUT <taskId> note="..." and wait: that is never a P0 or REWORK.`,
+    `Auditor: the material is the executor's workspace (a worktree at the named head, or the named task-directory path; read it directly) plus their reported validation; judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}. Your turns start inside that workspace: never write or commit there (if your shell tool resets to the main checkout on each call, cd or git -C into the workspace path explicitly for read-only checks); put your own scratch files, checks and notes in a temp directory or your own task directory. Submit your verdict ONCE via pair_verdict (or once in your final reply if pair_verdict is unavailable) -- never send a duplicate send_im_message copy to the executor, because the daemon relays verdict findings automatically on both REWORK and PASS. ${TASK_PAIR_AUDITOR_AUTHORITY_RULE} ${TASK_PAIR_AUDITOR_PROPOSAL_RULE} ${TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE} Use pair_verdict or write PASS or REWORK with the blocking set and a count per level, e.g. REWORK <taskId> blocking=P0 p0=1 p1=2. REWORK needs at least one finding at a blocking level; PASS has none. If a genuinely undecidable scope, approach, ownership, unreachable target, or environment issue remains, escalate to Brain with options and a recommendation instead of looping. PASS/REWORK applies only while status is in_audit and material is present; otherwise it is recorded as unusual and cannot advance the pair. After a real PASS, only the executor may DONE. CANCEL and role-changing verbs are Brain/daemon-only; invalid participant markers are recorded as unusual with a bounded notice. Re-audits check only the prior blocking classes plus regressions. If the material cannot be reached (executor limited/offline, workspace unreadable), write NEEDS_INPUT <taskId> note="..." and wait: that is never a P0 or REWORK.`,
     TASK_PAIR_INTERSESSION_SEND_RULE,
     TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,

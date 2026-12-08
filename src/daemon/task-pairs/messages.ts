@@ -6,6 +6,7 @@
 import { AUDIT_CONVERGENCE_CONTRACT_ID, type AuditSeverity } from '../../../shared/audit-convergence.js';
 import {
   TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
+  TASK_PAIR_AUDITOR_AUTHORITY_RULE,
   TASK_PAIR_AUDITOR_PROPOSAL_RULE,
   TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
   TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -673,6 +674,7 @@ export function buildNudgeMessage(pair: TaskPairState, side: 'executor' | 'audit
   const lines = [header(pair)];
   if (side === 'auditor') {
     lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor}, and do not repeat findings in your final reply after calling pair_verdict.`);
+    lines.push(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
     lines.push(TASK_PAIR_AUDITOR_PROPOSAL_RULE);
     lines.push(TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE);
     lines.push(TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE);
@@ -708,6 +710,7 @@ export function buildAuditorHandoffMessage(pair: TaskPairState): string {
     header(pair),
     `You are now the auditor of this task for executor ${pair.executor} (round ${Math.max(1, pair.round)}; blocking=${pair.blocking.join(',')}).${previous}`,
     `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor}, and do not repeat findings in your final reply after calling pair_verdict.`,
+    TASK_PAIR_AUDITOR_AUTHORITY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -751,6 +754,7 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
       ...nonGitReviewLines(material),
       ...(warning ? [warning] : []),
       `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor} (the daemon relays verdict findings automatically), and do not repeat findings in your final reply after calling pair_verdict.`,
+      TASK_PAIR_AUDITOR_AUTHORITY_RULE,
       TASK_PAIR_AUDITOR_PROPOSAL_RULE,
       TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
       TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -770,6 +774,7 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
     `${where}${material.source === 'workspace' ? ' (resolved by the daemon from the executor session)' : ''}`,
     ...(warning ? [warning] : []),
     `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor} (the daemon relays verdict findings automatically), and do not repeat findings in your final reply after calling pair_verdict.`,
+    TASK_PAIR_AUDITOR_AUTHORITY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -1089,6 +1094,7 @@ export function buildAuditorAssignmentMessage(pair: TaskPairState): string {
     pair.workspaceKind === TASK_PAIR_WORKSPACE_NONE
       ? `You are the auditor of this task for executor ${pair.executor}. This pair has NO workspace (Brain chose workspace=none): there is no worktree, directory, HEAD or diff. On READY_FOR_AUDIT the material is the report and evidence the executor sends you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}), re-check what you can of the evidence it names, and submit pair_verdict ONCE with structured findings (or PASS/REWORK markers if pair_verdict is unavailable) without duplicating findings via send_im_message or repeating them in your final reply.`
       : `You are the auditor of this task for executor ${pair.executor}. On READY_FOR_AUDIT the daemon relays their workspace (worktree and head, or task-directory path), and they send you their validation via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge that by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}) and submit pair_verdict ONCE with structured findings (or PASS/REWORK markers if pair_verdict is unavailable) without duplicating findings via send_im_message or repeating them in your final reply.`,
+    TASK_PAIR_AUDITOR_AUTHORITY_RULE,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,

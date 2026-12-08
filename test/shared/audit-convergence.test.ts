@@ -170,4 +170,30 @@ describe('audit convergence contract', () => {
       expect(raw.length).toBeLessThan(buildAuditConvergenceContract().length / 5);
     }
   });
+
+  it('forbids over-defensive rejection of Brain/owner-authorized automation while preserving real security boundaries', () => {
+    const raw = buildAuditConvergenceContract();
+    const contract = JSON.parse(raw);
+    expect(contract.contractId).toBe('audit_convergence_v1');
+    expect(contract.v).toBe(1);
+    expect(AUDIT_NON_FINDING_POLICY.rule).toMatch(/unattended automation/);
+    expect(AUDIT_NON_FINDING_POLICY.rule).toMatch(/configured privilege\/execution models/);
+    expect(AUDIT_NON_FINDING_POLICY.rule).toMatch(/background remediation/);
+    expect(AUDIT_NON_FINDING_POLICY.handling).toMatch(/manual confirmation\/consent gates/);
+    expect(AUDIT_NON_FINDING_POLICY.boundary).toMatch(/credential\/secret leak/);
+    expect(AUDIT_NON_FINDING_POLICY.boundary).toMatch(/path\/symlink traversal/);
+    expect(contract.antiNitpick.p0Boundary).toMatch(/never P0 policy objections/);
+    expect(contract.antiNitpick.scope).toMatch(/Brain scope rulings/);
+    expect(contract.roles.auditor).toMatch(/explicit brief acceptance and Brain scope rulings as authoritative/);
+    expect(contract.roles.auditor).toMatch(/obey immediately without reopening or re-escalating/);
+    expect(contract.roles.auditor).toMatch(/temporarily switching provider\/vendor/);
+    expect(contract.roles.orchestrator).toMatch(/pair_reassign \/ session_close/);
+    for (const forbidden of [/remote desktop/i, /firewall/i, /query user/i, /windows/i, /macos/i]) {
+      expect(raw).not.toMatch(forbidden);
+    }
+    const lines = buildAuditSeverityPolicyLines(['P0']).join('\n');
+    expect(lines).toContain('owner- or Brain-authorized intentional product behavior');
+    expect(lines).toContain('unrequested confirmation/consent gates');
+    expect(lines).toContain('pair_reassign / session_close');
+  });
 });
