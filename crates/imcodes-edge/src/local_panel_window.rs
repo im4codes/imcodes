@@ -1333,6 +1333,31 @@ fn default_sidecar_dir_protected(dir: &Path) -> bool {
     is_windows_sidecar_dir_protected(dir)
 }
 
+fn lockdown_windows_sidecar_dir_with<F>(dir: &Path, mut run_icacls: F) -> Result<(), String>
+where
+    F: FnMut(&[&str]) -> Result<(), String>,
+{
+    let dir_s = dir.to_string_lossy().to_string();
+    let cmds: &[&[&str]] = &[
+        &[&dir_s, "/reset"],
+        &[&dir_s, "/grant:r", "*S-1-5-18:(OI)(CI)F"],
+        &[&dir_s, "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
+        &[&dir_s, "/grant:r", "*S-1-5-11:(OI)(CI)RX"],
+        &[&dir_s, "/inheritance:r"],
+    ];
+    for args in cmds {
+        run_icacls(args)?;
+    }
+    // Prefer LocalSystem ownership when SeRestorePrivilege is held (service context),
+    // and fall back to BUILTIN\Administrators under an elevated Admin token without
+    // SeRestorePrivilege; `is_privileged_windows_sid` trusts both SIDs equally.
+    if let Err(system_err) = run_icacls(&[&dir_s, "/setowner", "*S-1-5-18", "/T"]) {
+        run_icacls(&[&dir_s, "/setowner", "*S-1-5-32-544", "/T"])
+            .map_err(|admin_err| format!("{system_err};fallback:{admin_err}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn lockdown_windows_sidecar_dir(dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -1341,26 +1366,17 @@ fn lockdown_windows_sidecar_dir(dir: &Path) -> Result<(), String> {
         .or_else(|_| std::env::var("WINDIR"))
         .unwrap_or_else(|_| r"C:\Windows".to_string());
     let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
-    let dir_s = dir.to_string_lossy().to_string();
-    let cmds: &[&[&str]] = &[
-        &[&dir_s, "/reset"],
-        &[&dir_s, "/grant:r", "*S-1-5-18:(OI)(CI)F"],
-        &[&dir_s, "/grant:r", "*S-1-5-32-544:(OI)(CI)F"],
-        &[&dir_s, "/grant:r", "*S-1-5-11:(OI)(CI)RX"],
-        &[&dir_s, "/inheritance:r"],
-        &[&dir_s, "/setowner", "*S-1-5-18", "/T"],
-    ];
-    for args in cmds {
+    lockdown_windows_sidecar_dir_with(dir, |args| {
         let status = std::process::Command::new(&icacls)
-            .args(*args)
+            .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| format!("icacls_exec:{e}"))?;
         if !status.success() {
             return Err(format!("icacls_failed:{}", status));
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(not(windows))]
@@ -1937,6 +1953,19 @@ pub fn spawn_aidesk_local_ui_background_tasks(
 // Desktop Profile Dir & HTTP Panel Probe
 // ---------------------------------------------------------------------------
 
+fn is_absolute_for_target_os(path: &str, is_windows: bool) -> bool {
+    if is_windows {
+        let bytes = path.as_bytes();
+        let has_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        has_drive || path.starts_with(r"\\") || path.starts_with("//")
+    } else {
+        path.starts_with('/')
+    }
+}
+
 pub fn resolve_browser_profile_dir_and_source(
     env_override: Option<&str>,
     home_or_local_app_data: Option<&Path>,
@@ -1944,7 +1973,7 @@ pub fn resolve_browser_profile_dir_and_source(
 ) -> Option<(PathBuf, bool)> {
     if let Some(raw) = env_override {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+        if !trimmed.is_empty() && is_absolute_for_target_os(trimmed, is_windows) {
             return Some((PathBuf::from(trimmed), true));
         }
     }
@@ -1957,10 +1986,13 @@ pub fn resolve_browser_profile_dir_and_source(
             false,
         ))
     } else {
+        // Explicit `/` join keeps POSIX target paths host-independent even when tested on Windows.
+        let root_str = root.to_string_lossy();
         Some((
-            root.join(".imcodes")
-                .join("local-panel")
-                .join("browser-profile"),
+            PathBuf::from(format!(
+                "{}/.imcodes/local-panel/browser-profile",
+                root_str.trim_end_matches('/')
+            )),
             false,
         ))
     }
@@ -2640,10 +2672,7 @@ pub fn resolve_linux_session_env_from_query(
                 if q.user_xauthority_exists {
                     env_pairs.push((
                         "XAUTHORITY".to_string(),
-                        Path::new(h)
-                            .join(".Xauthority")
-                            .to_string_lossy()
-                            .into_owned(),
+                        format!("{}/.Xauthority", h.trim_end_matches('/')),
                     ));
                 }
             }
@@ -4770,12 +4799,13 @@ mod tests {
 
         // 1. Bad Authenticode fails closed
         let bad_auth = DummyAuthVerifier { allow: false };
-        assert!(verify_aidesk_local_ui_dir_with(
+        assert!(verify_aidesk_local_ui_dir_with_protection(
             &dir,
             "win32",
             "x64",
             Some(&signer),
             &bad_auth,
+            |_| true,
             1_000_000,
         )
         .is_err());
@@ -4783,23 +4813,25 @@ mod tests {
         // 2. Wrong pin rejects even valid Authenticode
         let good_auth = DummyAuthVerifier { allow: true };
         let wrong_pin = "d".repeat(64);
-        assert!(verify_aidesk_local_ui_dir_with(
+        assert!(verify_aidesk_local_ui_dir_with_protection(
             &dir,
             "win32",
             "x64",
             Some(&wrong_pin),
             &good_auth,
+            |_| true,
             1_000_000,
         )
         .is_err());
 
         // 3. Matching signer + sha256 passes full verification and creates cache record
-        let v1 = verify_aidesk_local_ui_dir_with(
+        let v1 = verify_aidesk_local_ui_dir_with_protection(
             &dir,
             "win32",
             "x64",
             Some(&signer),
             &good_auth,
+            |_| true,
             1_000_000,
         )
         .unwrap();
@@ -4807,12 +4839,13 @@ mod tests {
         assert!(dir.join(AIDESK_LOCAL_UI_VERIFIED_FILENAME).is_file());
 
         // 4. Subsequent check uses cached record
-        let v2 = verify_aidesk_local_ui_dir_with(
+        let v2 = verify_aidesk_local_ui_dir_with_protection(
             &dir,
             "win32",
             "x64",
             Some(&signer),
             &good_auth,
+            |_| true,
             1_001_000,
         )
         .unwrap();
@@ -4830,23 +4863,25 @@ mod tests {
             .unwrap()
             .set_modified(bumped_mtime)
             .unwrap();
-        assert!(verify_aidesk_local_ui_dir_with(
+        assert!(verify_aidesk_local_ui_dir_with_protection(
             &dir,
             "win32",
             "x64",
             Some(&signer),
             &good_auth,
+            |_| true,
             1_002_000,
         )
         .is_err());
 
         fs::write(&exe, b"tampered-longer-binary").unwrap();
-        assert!(verify_aidesk_local_ui_dir_with(
+        assert!(verify_aidesk_local_ui_dir_with_protection(
             &dir,
             "win32",
             "x64",
             Some(&signer),
             &good_auth,
+            |_| true,
             1_003_000,
         )
         .is_err());
@@ -4960,7 +4995,7 @@ mod tests {
             enrolled_at: None,
         };
         let auth = DummyAuthVerifier { allow: true };
-        let res = refresh_aidesk_local_ui_sidecar_with(
+        let res = refresh_aidesk_local_ui_sidecar_full_with(
             &client,
             &cred,
             &dir,
@@ -4969,6 +5004,8 @@ mod tests {
             Some(&signer),
             &auth,
             |_| Ok(()),
+            |_| true,
+            |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
             true,
         )
         .await;
@@ -4981,7 +5018,7 @@ mod tests {
         assert!(final_dir.join(AIDESK_LOCAL_UI_VERIFIED_FILENAME).is_file());
 
         // Second run with same hash -> Current without re-downloading
-        let res2 = refresh_aidesk_local_ui_sidecar_with(
+        let res2 = refresh_aidesk_local_ui_sidecar_full_with(
             &client,
             &cred,
             &dir,
@@ -4990,6 +5027,8 @@ mod tests {
             Some(&signer),
             &auth,
             |_| Ok(()),
+            |_| true,
+            |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
             true,
         )
         .await;
@@ -5012,7 +5051,7 @@ mod tests {
             higher_manifest.to_string().as_bytes(),
         )
         .unwrap();
-        let res3 = refresh_aidesk_local_ui_sidecar_with(
+        let res3 = refresh_aidesk_local_ui_sidecar_full_with(
             &client,
             &cred,
             &dir,
@@ -5021,6 +5060,8 @@ mod tests {
             Some(&signer),
             &auth,
             |_| Ok(()),
+            |_| true,
+            |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
             true,
         )
         .await;
@@ -5293,13 +5334,23 @@ mod tests {
             Some(PathBuf::from("/home/alice/.imcodes/local-panel/browser-profile"))
         );
 
-        let win_default = resolve_browser_profile_dir(
-            None,
+        let win_override = resolve_browser_profile_dir(
+            Some(r"C:\ProgramData\IM.codes\panel-profile"),
             Some(Path::new(r"C:\Users\Alice\AppData\Local")),
             true,
         );
         assert_eq!(
-            win_default,
+            win_override,
+            Some(PathBuf::from(r"C:\ProgramData\IM.codes\panel-profile"))
+        );
+
+        let win_relative_ignored = resolve_browser_profile_dir(
+            Some("/tmp/posix-ignored-on-windows"),
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            true,
+        );
+        assert_eq!(
+            win_relative_ignored,
             Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")
                 .join("IM.codes")
                 .join("local-panel")
@@ -5418,7 +5469,7 @@ mod tests {
             enrolled_at: None,
         };
         let auth = DummyAuthVerifier { allow: true };
-        let res = refresh_aidesk_local_ui_sidecar_with(
+        let res = refresh_aidesk_local_ui_sidecar_full_with(
             &client,
             &cred,
             &dir,
@@ -5427,6 +5478,8 @@ mod tests {
             Some(&signer),
             &auth,
             |_| Ok(()),
+            |_| true,
+            |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
             true,
         )
         .await;
@@ -5936,7 +5989,74 @@ mod tests {
             .unwrap_err(),
             "aidesk_sidecar_dir_unprotected"
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                verify_aidesk_local_ui_dir_with(
+                    &vdir,
+                    "win32",
+                    "x64",
+                    Some(&signer),
+                    &auth,
+                    1_002_000,
+                )
+                .unwrap_err(),
+                "aidesk_sidecar_dir_unprotected"
+            );
+        }
         let _ = fs::remove_dir_all(&vdir);
+
+        // 3. lockdown_windows_sidecar_dir_with prefers S-1-5-18 and falls back to S-1-5-32-544
+        let sample_dir = Path::new(r"C:\ProgramData\IM.codes\aidesk-local-ui\win32-x64");
+        let mut system_cmds: Vec<Vec<String>> = Vec::new();
+        lockdown_windows_sidecar_dir_with(sample_dir, |args| {
+            system_cmds.push(args.iter().map(|s| s.to_string()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(system_cmds.len(), 6);
+        assert_eq!(system_cmds.last().unwrap(), &vec![
+            sample_dir.to_string_lossy().to_string(),
+            "/setowner".to_string(),
+            "*S-1-5-18".to_string(),
+            "/T".to_string(),
+        ]);
+
+        let mut fallback_cmds: Vec<Vec<String>> = Vec::new();
+        lockdown_windows_sidecar_dir_with(sample_dir, |args| {
+            fallback_cmds.push(args.iter().map(|s| s.to_string()).collect());
+            if args.get(1) == Some(&"/setowner") && args.get(2) == Some(&"*S-1-5-18") {
+                return Err("icacls_failed:access_denied".to_string());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fallback_cmds.len(), 7);
+        assert_eq!(fallback_cmds.last().unwrap(), &vec![
+            sample_dir.to_string_lossy().to_string(),
+            "/setowner".to_string(),
+            "*S-1-5-32-544".to_string(),
+            "/T".to_string(),
+        ]);
+
+        let both_fail = lockdown_windows_sidecar_dir_with(sample_dir, |args| {
+            if args.get(1) == Some(&"/setowner") {
+                return Err("icacls_failed:access_denied".to_string());
+            }
+            Ok(())
+        });
+        assert!(both_fail.is_err());
+
+        let mut grant_fail_cmds = 0usize;
+        let grant_fail = lockdown_windows_sidecar_dir_with(sample_dir, |args| {
+            grant_fail_cmds += 1;
+            if args.get(1) == Some(&"/inheritance:r") {
+                return Err("icacls_failed:inheritance".to_string());
+            }
+            Ok(())
+        });
+        assert!(grant_fail.is_err());
+        assert_eq!(grant_fail_cmds, 5);
 
         // 3. Full refresh recovery + ACL/rename rollback fixtures
         let dir = std::env::temp_dir().join(format!("imcodes_swap_rec_{}", Uuid::new_v4()));
