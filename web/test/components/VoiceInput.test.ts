@@ -844,6 +844,144 @@ describe('VoiceInput', () => {
       vi.useRealTimers();
     }
   });
+
+  it('VoiceOverlay + VoiceInput: cancels polish on manual edit during stop drain, deduplicates unchanged in-flight/notepad polish, and runs idle polish after natural stopped end', async () => {
+    vi.useFakeTimers();
+    const polishTranscript = vi.fn();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          polishTranscript,
+        },
+      },
+    });
+
+    try {
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const { VoiceOverlay } = await import('../../src/components/VoiceOverlay.js');
+
+      // 1. User manually edits textarea during pending stop drain -> must cancel polish on stop completion
+      const stopDrain = deferred<void>();
+      speechApi.stop.mockReturnValueOnce(stopDrain.promise).mockResolvedValue(undefined);
+      const drainView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['spoken draft'], isFinal: true });
+
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      const drainTa = document.querySelector('.voice-overlay-text') as HTMLTextAreaElement;
+      expect(drainTa.readOnly).toBe(false);
+
+      // Edit BEFORE stopDrain resolves:
+      drainTa.value = 'spoken draft edited before ack';
+      fireEvent.input(drainTa);
+      stopDrain.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).not.toHaveBeenCalled();
+      expect(drainTa.value).toBe('spoken draft edited before ack');
+      drainView.unmount();
+      cleanup();
+
+      // 2. Same unchanged text in-flight dedup across Restart->0-words->Stop and Notepad->openReview
+      onSend.mockClear();
+      onClose.mockClear();
+      polishTranscript.mockReset();
+      const sharedPending = deferred<{ text: string }>();
+      polishTranscript.mockReturnValue(sharedPending.promise);
+
+      const dedupView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['uh unchanged phrase'], isFinal: true });
+
+      // First stop launches native polish once
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+
+      // Restart and immediately stop without speaking new words while sharedPending is STILL in-flight
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.start).toHaveBeenCalled();
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+
+      // Resolve shared in-flight polish -> applies to 2nd stop's live token
+      sharedPending.resolve({ text: 'Unchanged phrase.' });
+      await vi.advanceTimersByTimeAsync(0);
+      const dedupTa = document.querySelector('.voice-overlay-text') as HTMLTextAreaElement;
+      expect(dedupTa.value).toBe('Unchanged phrase.');
+
+      // Switch to notepad without adding words and open review -> reuses polished transcript, ZERO duplicate call
+      fireEvent.click(document.querySelector('.voice-notepad-toggle') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+      expect((document.querySelector('.voice-notepad-review-transcript') as HTMLTextAreaElement).value).toBe('Unchanged phrase.');
+      dedupView.unmount();
+      cleanup();
+
+      // 2b. Even if sharedPending is still in-flight when entering Notepad -> openReview reuses the SAME pending promise
+      polishTranscript.mockReset();
+      const pendingAcrossReview = deferred<{ text: string }>();
+      polishTranscript.mockReturnValue(pendingAcrossReview.promise);
+      const dedupReviewView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.partialResults?.({ matches: ['uh review reuse'], isFinal: true });
+      fireEvent.click(document.querySelector('.voice-overlay-mic') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+      fireEvent.click(document.querySelector('.voice-notepad-toggle') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+      pendingAcrossReview.resolve({ text: 'Review reuse.' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect((document.querySelector('.voice-notepad-review-transcript') as HTMLTextAreaElement).value).toBe('Review reuse.');
+      dedupReviewView.unmount();
+      cleanup();
+
+      // 3. Natural recognizer end (listeningState: stopped) drains final tail and runs async background polish
+      polishTranscript.mockReset();
+      const autoStopDrain = deferred<void>();
+      speechApi.stop.mockReturnValueOnce(autoStopDrain.promise).mockResolvedValue(undefined);
+      const naturalPolish = deferred<{ text: string }>();
+      polishTranscript.mockReturnValueOnce(naturalPolish.promise);
+
+      const autoEndView = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.listeningState?.({ status: 'started' });
+      listeners.partialResults?.({ matches: ['uh natural stop prefix'], isFinal: false });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Native recognizer ends spontaneously while final tail arrives on stop drain
+      listeners.listeningState?.({ status: 'stopped' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).not.toHaveBeenCalled();
+
+      listeners.partialResults?.({ matches: ['uh natural stop final'], isFinal: true });
+      autoStopDrain.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polishTranscript).toHaveBeenCalledTimes(1);
+      expect(polishTranscript).toHaveBeenCalledWith({ text: 'uh natural stop final' });
+
+      // Tapping Send while naturalPolish is in-flight still sends immediately, whereas staying idle updates textarea
+      naturalPolish.resolve({ text: 'Natural stop final.' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect((document.querySelector('.voice-overlay-text') as HTMLTextAreaElement).value).toBe('Natural stop final.');
+      autoEndView.unmount();
+    } finally {
+      cleanup();
+      await VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });
 
 
