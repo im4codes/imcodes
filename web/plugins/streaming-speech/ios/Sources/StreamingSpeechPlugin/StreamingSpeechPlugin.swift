@@ -1517,14 +1517,14 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         ])
     }
     @objc public func getOfflineModelStatus(_ call: CAPPluginCall) {
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let status = SharedSpeechRecognizerStore.shared.offlineModelStatusDictionary()
             call.resolve(status)
         }
     }
     @objc public func downloadOfflineModel(_ call: CAPPluginCall) {
         let allowCellular = call.getBool("allowCellular") ?? false
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             SharedSpeechRecognizerStore.shared.startManualDownload(allowCellular: allowCellular) { result in
                 call.resolve(result)
             }

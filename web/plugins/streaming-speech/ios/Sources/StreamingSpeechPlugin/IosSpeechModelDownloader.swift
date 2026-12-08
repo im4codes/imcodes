@@ -370,8 +370,8 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     public let assets: [IosSpeechModelAsset]
 
     private var fileManager: FileManager { .default }
-    private let workQueue = DispatchQueue(label: "com.im.codes.speech-model-downloader", qos: .utility)
-    private let monitorQueue = DispatchQueue(label: "com.im.codes.speech-model-network-monitor", qos: .utility)
+    private let workQueue = DispatchQueue(label: "com.im.codes.speech-model-downloader", qos: .userInitiated)
+    private let monitorQueue = DispatchQueue(label: "com.im.codes.speech-model-network-monitor", qos: .userInitiated)
     private let lock = NSLock()
     private let customSessionConfiguration: URLSessionConfiguration?
     private let customCellularSessionConfiguration: URLSessionConfiguration?

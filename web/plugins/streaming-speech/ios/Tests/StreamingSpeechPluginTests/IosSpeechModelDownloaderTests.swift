@@ -3,7 +3,12 @@ import XCTest
 @testable import StreamingSpeechPlugin
 
 private final class MockSpeechAssetURLProtocol: URLProtocol {
-    static var handler: ((URLRequest) -> (Int, Data?, Error?))?
+    private static let handlerLock = NSLock()
+    private static var _handler: ((URLRequest) -> (Int, Data?, Error?))?
+    static var handler: ((URLRequest) -> (Int, Data?, Error?))? {
+        get { handlerLock.withLock { _handler } }
+        set { handlerLock.withLock { _handler = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -75,10 +80,11 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         try Data("bad".utf8).write(to: modelsDir.appendingPathComponent("config.json"))
         try Data("partial".utf8).write(to: modelsDir.appendingPathComponent("model.safetensors.part.stale"))
 
+        let hostsLock = NSLock()
         var requestedHosts: [String] = []
         MockSpeechAssetURLProtocol.handler = { request in
             let url = request.url!
-            requestedHosts.append(url.host ?? "")
+            hostsLock.withLock { requestedHosts.append(url.host ?? "") }
             if url.host == "huggingface.co" {
                 return (503, nil, URLError(.timedOut))
             }
@@ -116,8 +122,9 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("model.safetensors")), payloadB)
         XCTAssertTrue(FileManager.default.isReadableFile(atPath: modelsDir.appendingPathComponent("hotwords.txt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("model.safetensors.part.stale").path))
-        XCTAssertTrue(requestedHosts.contains("huggingface.co"))
-        XCTAssertTrue(requestedHosts.contains("hf-mirror.com"))
+        let recordedHosts = hostsLock.withLock { requestedHosts }
+        XCTAssertTrue(recordedHosts.contains("huggingface.co"))
+        XCTAssertTrue(recordedHosts.contains("hf-mirror.com"))
         let resourceValues = try modelsDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
     }
@@ -276,9 +283,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         try Data().write(to: modelsDir.appendingPathComponent("hotwords.txt"))
         try Data("v1".utf8).write(to: modelsDir.appendingPathComponent(IosSpeechModelDownloader.verifiedMarkerFilename))
 
+        let fetchLock = NSLock()
         var fetchCount = 0
         MockSpeechAssetURLProtocol.handler = { _ in
-            fetchCount += 1
+            fetchLock.withLock { fetchCount += 1 }
             return (200, goodData, nil)
         }
         defer { MockSpeechAssetURLProtocol.handler = nil }
@@ -307,7 +315,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         wait(for: [exp], timeout: 10)
 
         XCTAssertTrue(ok)
-        XCTAssertEqual(fetchCount, 1)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 1)
         XCTAssertTrue(downloader.verifyAllAssetsOnDisk())
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
         XCTAssertEqual(try Data(contentsOf: modelsDir.appendingPathComponent("config.json")), goodData)
@@ -330,7 +338,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         wait(for: [exp2], timeout: 10)
 
         XCTAssertTrue(ok2)
-        XCTAssertEqual(fetchCount, 2)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 2)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
         XCTAssertEqual(try Data(contentsOf: configURL), goodData)
     }
@@ -420,11 +428,12 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
+        let hostsLock = NSLock()
         var requestedHosts: [String] = []
         MockSpeechAssetURLProtocol.handler = { request in
             let url = request.url!
             let host = url.host ?? ""
-            requestedHosts.append(host)
+            hostsLock.withLock { requestedHosts.append(host) }
             if host == "blocked.mirror.test" || host == "huggingface.co" {
                 return (503, nil, URLError(.timedOut))
             }
@@ -459,7 +468,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         XCTAssertTrue(ok)
         // Asset 1 fails blocked.mirror.test -> huggingface.co -> succeeds on hf-mirror.com;
         // Assets 2 and 3 go straight to hf-mirror.com without touching failed mirrors again.
-        XCTAssertEqual(requestedHosts, [
+        XCTAssertEqual(hostsLock.withLock { requestedHosts }, [
             "blocked.mirror.test",
             "huggingface.co",
             "hf-mirror.com",
@@ -507,9 +516,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
+        let fetchLock = NSLock()
         var fetchCount = 0
         MockSpeechAssetURLProtocol.handler = { _ in
-            fetchCount += 1
+            fetchLock.withLock { fetchCount += 1 }
             return (200, payload, nil)
         }
         defer { MockSpeechAssetURLProtocol.handler = nil }
@@ -534,7 +544,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         }
         wait(for: [freshExp], timeout: 5)
         XCTAssertFalse(freshReady)
-        XCTAssertEqual(fetchCount, 0)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 0)
         XCTAssertEqual(downloader.status, .idle)
         XCTAssertFalse(downloader.hasVerifiedLocalModels)
 
@@ -553,7 +563,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         }
         wait(for: [warmExp], timeout: 5)
         XCTAssertTrue(warmReady)
-        XCTAssertEqual(fetchCount, 0)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 0)
         XCTAssertEqual(downloader.status, .ready)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
     }
@@ -569,9 +579,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
         ]
 
+        let fetchLock = NSLock()
         var fetchCount = 0
         MockSpeechAssetURLProtocol.handler = { _ in
-            fetchCount += 1
+            fetchLock.withLock { fetchCount += 1 }
             return (200, payload, nil)
         }
         defer { MockSpeechAssetURLProtocol.handler = nil }
@@ -596,7 +607,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         wait(for: [deniedExp], timeout: 5)
         XCTAssertEqual(startResult?.started, false)
         XCTAssertEqual(startResult?.requiresCellularConfirmation, true)
-        XCTAssertEqual(fetchCount, 0)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 0)
         XCTAssertEqual(downloader.status, .idle)
 
         let confirmedExp = expectation(description: "confirmed allowCellular=true proceeds")
@@ -607,7 +618,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         }
         wait(for: [confirmedExp], timeout: 10)
         XCTAssertTrue(finishedOk)
-        XCTAssertEqual(fetchCount, 1)
+        XCTAssertEqual(fetchLock.withLock { fetchCount }, 1)
         XCTAssertEqual(downloader.status, .ready)
         XCTAssertTrue(downloader.hasVerifiedLocalModels)
     }
@@ -967,9 +978,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             return {}
         }
 
+        let httpsRequestsLock = NSLock()
         var httpsRequests = 0
         MockSpeechAssetURLProtocol.handler = { _ in
-            httpsRequests += 1
+            httpsRequestsLock.withLock { httpsRequests += 1 }
             return (200, validPayload, nil)
         }
         defer { MockSpeechAssetURLProtocol.handler = nil }
@@ -994,7 +1006,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         }
         fallbackDownloader.startDownload(allowCellular: false)
         wait(for: [fallbackExp], timeout: 10)
-        XCTAssertEqual(httpsRequests, 1)
+        XCTAssertEqual(httpsRequestsLock.withLock { httpsRequests }, 1)
         XCTAssertEqual(fallbackDownloader.status, .ready)
         XCTAssertEqual(fallbackDownloader.verifiedModelRoot?.standardizedFileURL, fallbackModelsDir.standardizedFileURL)
     }
