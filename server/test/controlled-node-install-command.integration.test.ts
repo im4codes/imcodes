@@ -189,6 +189,10 @@ describe('rendered installer script', () => {
     expect(win).toContain("if ($installHelp -match 'imcodes-edge install[^\\r\\n]*--json')");
     expect(win).toContain('& $binary install --enroll-stdin --json');
     expect(win).toContain('& $binary install --enroll-stdin\n');
+    // Non-interactive callers must observe non-zero exits on installer/preflight failures while interactive `irm | iex` returns cleanly.
+    expect(win).toContain('function Exit-ImcodesFailure');
+    expect(win).toContain('Exit-ImcodesFailure -Code $LASTEXITCODE');
+    expect(win).toContain("Write-Host 'IM.codes: administrator rights are required.' -ForegroundColor Red\n      exit 1");
   });
 
   it('installs and validates the ticket-bound self-signed publisher before executing the SEA', () => {

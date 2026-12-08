@@ -39,6 +39,8 @@ const OSASCRIPT = '/usr/bin/osascript';
 export type BindControlledNodeOutcome =
   | { status: 'installed'; os: string; arch: string }
   | { status: 'already_registered'; nodeId: string }
+  | { status: 'linked_existing'; nodeId: string }
+  | { status: 'updated_existing'; nodeId: string }
   | { status: 'skipped'; reason: 'opt_out' | 'scoped' | 'unsupported_platform' }
   | { status: 'failed'; reason: string; installCommand?: string };
 
@@ -81,6 +83,7 @@ export interface InstallLocalControlledNodeDeps {
 }
 
 interface MachineListRecord {
+  serverId?: unknown;
   nodeId?: unknown;
   hostServerId?: unknown;
   accessRole?: unknown;
@@ -486,10 +489,16 @@ export async function runBindControlledNodeScript(input: {
   return 'admin_required';
 }
 
-function hasRemoteDesktopCapability(capabilities: unknown): boolean {
-  if (!Array.isArray(capabilities)) return false;
-  const list = capabilities.filter((item): item is string => typeof item === 'string');
-  return resolveRemoteDesktopSessionProfile(list) !== null;
+function extractServerErrorCode(error: unknown, fallbackPrefix: string): string {
+  if (!(error instanceof BoundedResponseError)) return `${fallbackPrefix}_fetch_error`;
+  if (error.code !== 'http_error') return `${fallbackPrefix}_${error.code}`;
+  if (error.bodyBytes) {
+    try {
+      const parsed = JSON.parse(error.bodyBytes.toString('utf8')) as { error?: unknown } | null;
+      if (typeof parsed?.error === 'string' && parsed.error) return parsed.error;
+    } catch { /* ignore */ }
+  }
+  return `${fallbackPrefix}_http_${error.httpStatus}`;
 }
 
 /**
@@ -603,12 +612,100 @@ export async function installLocalControlledNodeOnBind(
       return { status: 'failed', reason: 'host_server_mismatch' };
     }
 
-    const rdSatisfied = platform === 'linux'
-      ? (!input.withRemoteDesktop || hasRemoteDesktopCapability(matched.capabilities))
-      : hasRemoteDesktopCapability(matched.capabilities);
-    if (linkedHost === input.serverId && !input.force && rdSatisfied) {
-      log(`Local controlled node ${existingIdentity.nodeId} is already registered and linked to this daemon on ${origin} (pass --force to reinstall/re-link).`);
-      return { status: 'already_registered', nodeId: existingIdentity.nodeId };
+    // Non-force path preserves the existing controlled node's identity (`nodeId` / `serverId`):
+    // link via POST /api/machines/host-link and/or trigger RD setup in-place via
+    // POST /api/machines/:serverId/remote-desktop-worker without redeeming a replacement ticket.
+    if (!input.force) {
+      const matchedServerId = typeof matched.serverId === 'string' ? matched.serverId.trim() : '';
+      if (!matchedServerId) {
+        warn(`Warning: local controlled node ${existingIdentity.nodeId} record on ${origin} omitted serverId. Daemon bind remains active; verify Managed Devices in ${origin}.`);
+        return { status: 'failed', reason: 'missing_machine_server_id' };
+      }
+
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${input.apiKey}`,
+        [EXPECTED_USER_ID_HEADER]: userId,
+      };
+      let linkedNow = false;
+      if (linkedHost !== input.serverId) {
+        try {
+          await fetchBoundedJson<{ ok?: unknown }>(
+            fetchImpl,
+            origin,
+            `${origin}/api/machines/host-link?serverId=${encodeURIComponent(matchedServerId)}`,
+            {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({ hostServerId: input.serverId }),
+            },
+            httpTimeoutMs,
+            true,
+          );
+          linkedNow = true;
+          log(`Linked existing controlled node ${existingIdentity.nodeId} to daemon ${input.serverId} (node identity preserved).`);
+        } catch (error) {
+          const reason = extractServerErrorCode(error, 'host_link');
+          warn(`Warning: could not link existing controlled node ${existingIdentity.nodeId} to daemon ${input.serverId} (${reason}). Daemon bind remains active; adjust the host link in ${origin}.`);
+          return { status: 'failed', reason };
+        }
+      }
+
+      const hasRd = Array.isArray(matched.capabilities)
+        && resolveRemoteDesktopSessionProfile(
+          matched.capabilities.filter((item): item is string => typeof item === 'string'),
+        ) !== null;
+      const rdNeeded = (platform === 'linux' ? Boolean(input.withRemoteDesktop) : true) && !hasRd;
+      if (!rdNeeded) {
+        if (linkedNow) {
+          return { status: 'linked_existing', nodeId: existingIdentity.nodeId };
+        }
+        log(`Local controlled node ${existingIdentity.nodeId} is already registered and linked to this daemon on ${origin} (pass --force to reinstall/re-link).`);
+        return { status: 'already_registered', nodeId: existingIdentity.nodeId };
+      }
+
+      try {
+        await fetchBoundedJson<{ ok?: unknown }>(
+          fetchImpl,
+          origin,
+          `${origin}/api/machines/${encodeURIComponent(matchedServerId)}/remote-desktop-worker`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+          },
+          httpTimeoutMs,
+          true,
+        );
+        log(`Requested remote desktop setup on existing controlled node ${existingIdentity.nodeId} (node identity preserved).`);
+        return { status: 'updated_existing', nodeId: existingIdentity.nodeId };
+      } catch (error) {
+        const reason = extractServerErrorCode(error, 'remote_desktop_worker');
+        if (reason === 'node_update_pending') {
+          let upgradeRequested = false;
+          try {
+            await fetchBoundedJson<{ ok?: unknown }>(
+              fetchImpl,
+              origin,
+              `${origin}/api/machines/${encodeURIComponent(matchedServerId)}/upgrade`,
+              {
+                method: 'POST',
+                headers: authHeaders,
+              },
+              httpTimeoutMs,
+              true,
+            );
+            upgradeRequested = true;
+          } catch { /* best-effort upgrade trigger */ }
+          warn(
+            upgradeRequested
+              ? `Warning: controlled node ${existingIdentity.nodeId} requires an update before enabling remote desktop; an upgrade has been requested while preserving its identity.`
+              : `Warning: controlled node ${existingIdentity.nodeId} requires an update before enabling remote desktop. Trigger an upgrade in ${origin}.`,
+          );
+          return { status: 'failed', reason };
+        }
+        warn(`Warning: controlled node ${existingIdentity.nodeId} is linked to this daemon, but remote desktop setup could not be started (${reason}). Verify the node is online or configure remote desktop in ${origin}.`);
+        return { status: 'failed', reason };
+      }
     }
   }
 
@@ -655,21 +752,7 @@ export async function installLocalControlledNodeOnBind(
       return { status: 'failed', reason: 'invalid_ticket_response', ...(installCommand ? { installCommand } : {}) };
     }
   } catch (error) {
-    let reason = 'ticket_fetch_error';
-    if (error instanceof BoundedResponseError) {
-      if (error.code === 'http_error') {
-        let serverError: string | null = null;
-        if (error.bodyBytes) {
-          try {
-            const parsed = JSON.parse(error.bodyBytes.toString('utf8')) as { error?: unknown } | null;
-            if (typeof parsed?.error === 'string' && parsed.error) serverError = parsed.error;
-          } catch { /* ignore */ }
-        }
-        reason = serverError ?? `http_${error.httpStatus}`;
-      } else {
-        reason = `ticket_${error.code}`;
-      }
-    }
+    const reason = extractServerErrorCode(error, 'ticket');
     warn(`Warning: controlled-node auto-install skipped (${reason}). You can install it later from ${origin}.`);
     return { status: 'failed', reason };
   }

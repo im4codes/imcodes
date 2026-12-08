@@ -53,6 +53,12 @@ function makeMintAndScriptFetch(options: {
   userId?: string;
   machinesStatus?: number;
   machines?: Array<Record<string, unknown>>;
+  hostLinkStatus?: number;
+  hostLinkBody?: Record<string, unknown>;
+  rdWorkerStatus?: number;
+  rdWorkerBody?: Record<string, unknown>;
+  upgradeStatus?: number;
+  upgradeBody?: Record<string, unknown>;
   redirectedDownload?: boolean;
   downloadResponseUrl?: string;
   downloadStatus?: number;
@@ -95,6 +101,33 @@ function makeMintAndScriptFetch(options: {
           : JSON.stringify({ error: 'machines_error' }),
         { status, headers: { 'content-type': 'application/json' } },
       );
+    }
+
+    if (url.includes('/api/machines/host-link')) {
+      const status = options.hostLinkStatus ?? 200;
+      const body = options.hostLinkBody ?? (status < 300 ? { ok: true } : { error: 'host_link_error' });
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/remote-desktop-worker')) {
+      const status = options.rdWorkerStatus ?? 202;
+      const body = options.rdWorkerBody ?? (status < 300 ? { ok: true } : { error: 'node_offline' });
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/upgrade')) {
+      const status = options.upgradeStatus ?? 200;
+      const body = options.upgradeBody ?? { ok: true };
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
     }
 
     if (url.endsWith('/api/enroll/v2/ticket')) {
@@ -371,64 +404,133 @@ describe('installLocalControlledNodeOnBind', () => {
     const warnings: string[] = [];
 
     const makeDeps = (
-      machinesOpts: { machines?: Array<Record<string, unknown>>; machinesStatus?: number } = {},
+      machinesOpts: {
+        machines?: Array<Record<string, unknown>>;
+        machinesStatus?: number;
+        hostLinkStatus?: number;
+        hostLinkBody?: Record<string, unknown>;
+        rdWorkerStatus?: number;
+        rdWorkerBody?: Record<string, unknown>;
+        upgradeStatus?: number;
+      } = {},
       runCommand = vi.fn(async () => {}),
-    ) => ({
-      platform: 'linux' as const,
-      arch: 'x64',
-      env: {},
-      tempRoot,
-      identityPaths: [identityPath],
-      fetchImpl: makeMintAndScriptFetch(machinesOpts).fetchImpl,
-      runCommand,
-      isRoot: () => true,
-      isInteractiveTty: () => false,
-      isScoped: () => false,
-      log: () => {},
-      warn: (msg: string) => warnings.push(msg),
-    });
+    ) => {
+      const mock = makeMintAndScriptFetch(machinesOpts);
+      return {
+        calls: mock.calls,
+        deps: {
+          platform: 'linux' as const,
+          arch: 'x64',
+          env: {},
+          tempRoot,
+          identityPaths: [identityPath],
+          fetchImpl: mock.fetchImpl,
+          runCommand,
+          isRoot: () => true,
+          isInteractiveTty: () => false,
+          isScoped: () => false,
+          log: () => {},
+          warn: (msg: string) => warnings.push(msg),
+        },
+      };
+    };
 
     // 1. Owned, hostServerId matches target daemon, headless Linux without --with-remote-desktop -> skips as already_registered
     const run1 = vi.fn(async () => {});
+    const ctx1 = makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }] }, run1);
     const linkedOk = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }] }, run1),
+      ctx1.deps,
     );
     expect(linkedOk).toEqual({ status: 'already_registered', nodeId: '1234567890' });
     expect(run1).not.toHaveBeenCalled();
 
-    // 2. Owned and linked to srv_host_1, BUT headless Linux when --with-remote-desktop requested -> does NOT skip, installs with RD env
+    // 2. Owned and linked to srv_host_1, headless Linux when --with-remote-desktop requested (!force) -> preserves nodeId via /remote-desktop-worker (no /enroll/v2/ticket!)
     const run2 = vi.fn(async () => {});
+    const ctx2 = makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }] }, run2);
     const headlessUpgrade = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true, withRemoteDesktop: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }] }, run2),
+      ctx2.deps,
     );
-    expect(headlessUpgrade).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
-    expect(run2).toHaveBeenCalledTimes(1);
+    expect(headlessUpgrade).toEqual({ status: 'updated_existing', nodeId: '1234567890' });
+    expect(run2).not.toHaveBeenCalled();
+    expect(ctx2.calls.some((c) => c.url.endsWith('/api/enroll/v2/ticket'))).toBe(false);
+    expect(ctx2.calls.some((c) => c.url === 'https://app.example.test/api/machines/ctrl_srv_1/remote-desktop-worker' && c.method === 'POST')).toBe(true);
 
     // 3. Linked + Linux RD capability already present + --with-remote-desktop -> skips as already_registered
     const run3 = vi.fn(async () => {});
+    const ctx3 = makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: LINUX_RD_CAPS }] }, run3);
     const rdAlreadyPresent = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true, withRemoteDesktop: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: LINUX_RD_CAPS }] }, run3),
+      ctx3.deps,
     );
     expect(rdAlreadyPresent).toEqual({ status: 'already_registered', nodeId: '1234567890' });
     expect(run3).not.toHaveBeenCalled();
 
-    // 4. Same server, standalone unlinked node (no hostServerId) -> MUST NOT skip, proceeds to link to srv_host_1
+    // 4. Same server, standalone unlinked owned node (no hostServerId, !force) -> preserves nodeId via POST /api/machines/host-link (no /enroll/v2/ticket, no replacement node!)
     const run4 = vi.fn(async () => {});
+    const ctx4 = makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', accessRole: 'owner', capabilities: [] }] }, run4);
     const unlinkedNode = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', accessRole: 'owner', capabilities: [] }] }, run4),
+      ctx4.deps,
     );
-    expect(unlinkedNode).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
-    expect(run4).toHaveBeenCalledTimes(1);
+    expect(unlinkedNode).toEqual({ status: 'linked_existing', nodeId: '1234567890' });
+    expect(run4).not.toHaveBeenCalled();
+    expect(ctx4.calls.some((c) => c.url.endsWith('/api/enroll/v2/ticket'))).toBe(false);
+    const hostLinkCall = ctx4.calls.find((c) => c.url === 'https://app.example.test/api/machines/host-link?serverId=ctrl_srv_1');
+    expect(hostLinkCall).toBeTruthy();
+    expect(JSON.parse(hostLinkCall!.body!)).toEqual({ hostServerId: 'srv_host_1' });
+
+    // 4b. Unlinked standalone headless Linux node + --with-remote-desktop -> links host AND enables RD in-place preserving nodeId
+    const run4b = vi.fn(async () => {});
+    const ctx4b = makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', accessRole: 'owner', capabilities: [] }] }, run4b);
+    const linkedAndRd = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: false, withRemoteDesktop: true },
+      ctx4b.deps,
+    );
+    expect(linkedAndRd).toEqual({ status: 'updated_existing', nodeId: '1234567890' });
+    expect(run4b).not.toHaveBeenCalled();
+    expect(ctx4b.calls.map((c) => c.url)).toEqual([
+      'https://app.example.test/api/auth/user/me',
+      'https://app.example.test/api/machines',
+      'https://app.example.test/api/machines/host-link?serverId=ctrl_srv_1',
+      'https://app.example.test/api/machines/ctrl_srv_1/remote-desktop-worker',
+    ]);
+
+    // 4c. Headless node needs update before RD (409 node_update_pending) -> triggers /upgrade preserving identity, returns non-fatal failed
+    const run4c = vi.fn(async () => {});
+    const ctx4c = makeDeps({
+      machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }],
+      rdWorkerStatus: 409,
+      rdWorkerBody: { error: 'node_update_pending' },
+    }, run4c);
+    const upgradePending = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: false, withRemoteDesktop: true },
+      ctx4c.deps,
+    );
+    expect(upgradePending).toEqual({ status: 'failed', reason: 'node_update_pending' });
+    expect(ctx4c.calls.some((c) => c.url === 'https://app.example.test/api/machines/ctrl_srv_1/upgrade' && c.method === 'POST')).toBe(true);
+    expect(ctx4c.calls.some((c) => c.url.endsWith('/api/enroll/v2/ticket'))).toBe(false);
+
+    // 4d. Offline node when RD needed (503 node_offline) -> warns non-fatally, never replaces nodeId
+    const run4d = vi.fn(async () => {});
+    const ctx4d = makeDeps({
+      machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }],
+      rdWorkerStatus: 503,
+      rdWorkerBody: { error: 'node_offline' },
+    }, run4d);
+    const rdOffline = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: false, withRemoteDesktop: true },
+      ctx4d.deps,
+    );
+    expect(rdOffline).toEqual({ status: 'failed', reason: 'node_offline' });
+    expect(ctx4d.calls.some((c) => c.url.endsWith('/api/enroll/v2/ticket'))).toBe(false);
 
     // 5. Same server, node missing from this account's /api/machines (belongs to another account) -> warns safely, never overwrites or claims linked
     const run5 = vi.fn(async () => {});
     const foreignNode = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      makeDeps({ machines: [] }, run5),
+      makeDeps({ machines: [] }, run5).deps,
     );
     expect(foreignNode).toEqual({ status: 'failed', reason: 'node_not_owned_or_missing' });
     expect(run5).not.toHaveBeenCalled();
@@ -437,16 +539,16 @@ describe('installLocalControlledNodeOnBind', () => {
     const run6 = vi.fn(async () => {});
     const sharedNode = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'operator', capabilities: [] }] }, run6),
+      makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'operator', capabilities: [] }] }, run6).deps,
     );
     expect(sharedNode).toEqual({ status: 'failed', reason: 'ownership_conflict' });
     expect(run6).not.toHaveBeenCalled();
 
-    // 7. Same server, owned by user, linked to DIFFERENT daemon: !force warns without overwriting, --force re-links
+    // 7. Same server, owned by user, linked to DIFFERENT daemon: !force warns without overwriting, --force explicitly re-installs/re-links
     const run7 = vi.fn(async () => {});
     const differentHost = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'owner', capabilities: [] }] }, run7),
+      makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'owner', capabilities: [] }] }, run7).deps,
     );
     expect(differentHost).toEqual({ status: 'failed', reason: 'host_server_mismatch' });
     expect(run7).not.toHaveBeenCalled();
@@ -454,7 +556,7 @@ describe('installLocalControlledNodeOnBind', () => {
     const run8 = vi.fn(async () => {});
     const forcedRelink = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true, force: true },
-      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'owner', capabilities: [] }] }, run8),
+      makeDeps({ machines: [{ serverId: 'ctrl_srv_1', nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'owner', capabilities: [] }] }, run8).deps,
     );
     expect(forcedRelink).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
     expect(run8).toHaveBeenCalledTimes(1);
@@ -463,7 +565,7 @@ describe('installLocalControlledNodeOnBind', () => {
     const run9 = vi.fn(async () => {});
     const machinesErr = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      makeDeps({ machinesStatus: 503 }, run9),
+      makeDeps({ machinesStatus: 503 }, run9).deps,
     );
     expect(machinesErr).toEqual({ status: 'failed', reason: 'machines_http_503' });
     expect(run9).not.toHaveBeenCalled();
@@ -476,7 +578,7 @@ describe('installLocalControlledNodeOnBind', () => {
     const run10 = vi.fn(async () => {});
     const symlinked = await installLocalControlledNodeOnBind(
       { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
-      { ...makeDeps({}, run10), identityPaths: [linkPath] },
+      { ...makeDeps({}, run10).deps, identityPaths: [linkPath] },
     );
     expect(symlinked).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
     expect(run10).toHaveBeenCalledTimes(1);
