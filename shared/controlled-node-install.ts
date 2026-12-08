@@ -13,6 +13,8 @@ import {
 
 export const CONTROLLED_NODE_INSTALL_SUBCOMMAND = 'install' as const;
 export const CONTROLLED_NODE_ENROLL_STDIN_FLAG = '--enroll-stdin' as const;
+export const CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG = '--with-remote-desktop' as const;
+export const CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV = 'IMCODES_INSTALL_REMOTE_DESKTOP' as const;
 
 export const CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH = '/v2/install-payload' as const;
 export const CONTROLLED_NODE_INSTALL_PAYLOAD_PATH = `/api/enroll${CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH}` as const;

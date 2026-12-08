@@ -17,7 +17,9 @@ import {
 import { sanitizeServerRemarkForRead } from '@shared/server-remark.js';
 import {
   compareControlledNodeArtifactPairs,
+  CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_MINT_ERRORS,
+  CONTROLLED_NODE_OS_LINUX,
   CONTROLLED_NODE_REMOTE_LINKS_PATH,
   CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
   CONTROLLED_NODE_TICKET_DELIVERY,
@@ -189,6 +191,8 @@ export interface ControlledNodeExecutableTicket extends ControlledNodeArtifactPa
   installCommand?: string;
   /** The code inside that line, for a daemon to run the same install itself. */
   installCode?: string;
+  /** Linux x64 only: true when the minted one-line installer installs Remote Desktop. */
+  withRemoteDesktop?: boolean;
 }
 
 export interface MachineAccountScopeOptions {
@@ -363,6 +367,7 @@ function normalizeTicket(res: unknown, expectedOwnerUserId: string): ControlledN
     ? res.installCommand
     : undefined;
   const installCode = isControlledNodeInstallCode(res.installCode) ? res.installCode : undefined;
+  const withRemoteDesktop = res.withRemoteDesktop === true ? true : undefined;
   if (ownerUserId && ownerUserId !== expectedOwnerUserId) {
     throw new Error(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_CHANGED);
   }
@@ -377,6 +382,7 @@ function normalizeTicket(res: unknown, expectedOwnerUserId: string): ControlledN
     ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
     ...(installCommand ? { installCommand } : {}),
     ...(installCode ? { installCode } : {}),
+    ...(withRemoteDesktop ? { withRemoteDesktop } : {}),
   };
 }
 
@@ -748,6 +754,7 @@ export async function mintControlledNodeExecutableTicket(
   delivery: ControlledNodeTicketDelivery = CONTROLLED_NODE_TICKET_DELIVERY.BROWSER,
   /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
   teamId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<ControlledNodeExecutableTicket> {
   const expectedOwnerUserId = getExpectedUserId();
   if (!expectedOwnerUserId) {
@@ -760,6 +767,9 @@ export async function mintControlledNodeExecutableTicket(
   if (!requestedAbiProfile || !isCanonicalControlledNodePair(selection.os, selection.arch, requestedAbiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
   }
+  const withRemoteDesktop = selection.os === CONTROLLED_NODE_OS_LINUX
+    && selection.arch === CONTROLLED_NODE_ARCH_X64
+    && options?.withRemoteDesktop === true;
   const res = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -773,6 +783,7 @@ export async function mintControlledNodeExecutableTicket(
       // Omitted for the default so an older server, which rejects unknown keys
       // with its strict body schema, keeps working unchanged.
       ...(delivery === CONTROLLED_NODE_TICKET_DELIVERY.BROWSER ? {} : { delivery }),
+      ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
     }),
   });
   const ticket = normalizeTicket(res, expectedOwnerUserId);
@@ -808,9 +819,10 @@ export async function mintControlledNodeInstallCommand(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
   teamId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<{ command: string; installCode?: string; expiresAt: number; ticketId: string }> {
   const minted = await mintControlledNodeExecutableTicket(
-    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND, teamId,
+    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND, teamId, options,
   );
   if (!minted.installCommand) throw new Error('install_command_unsupported');
   if (minted.expiresAt === null) throw new Error('invalid_ticket_response');

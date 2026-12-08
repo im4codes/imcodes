@@ -256,6 +256,12 @@ const TICKET_BODY = z
      * with the short exposure window that allows.
      */
     delivery: z.enum(CONTROLLED_NODE_TICKET_DELIVERY_VALUES as readonly [string, ...string[]]).optional(),
+    /**
+     * Linux x64 only: opt into installing the Remote Desktop worker alongside
+     * the controlled-node agent during one-line install. Windows and macOS
+     * always include Remote Desktop (`false` is rejected there).
+     */
+    withRemoteDesktop: z.boolean().optional(),
   })
   .strict();
 
@@ -381,6 +387,13 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   if (!isControlledNodeOs(os) || !isControlledNodeArtifactArch(arch) || !isCanonicalControlledNodePair(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
   }
+  if ((os === CONTROLLED_NODE_OS_WIN || os === CONTROLLED_NODE_OS_MAC) && parsed.data.withRemoteDesktop === false) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+  if (os === CONTROLLED_NODE_OS_LINUX && arch !== 'x64' && parsed.data.withRemoteDesktop === true) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+  const withRemoteDesktop = os === CONTROLLED_NODE_OS_LINUX && arch === 'x64' && parsed.data.withRemoteDesktop === true;
   if (hostServerId !== undefined) {
     // Only over a daemon this same user owns: the host link decides which entry
     // a browser will steer remote control to, so it must not be assignable to
@@ -458,7 +471,14 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   const installCodeHash = installCode ? sha256Hex(installCode) : null;
   const encryptionKey = resolveTicketEncryptionKey(c);
   const encryptedCode = encryptBotConfig(
-    { enrollCode, codeHash, os, arch, serverUrl },
+    {
+      enrollCode,
+      codeHash,
+      os,
+      arch,
+      serverUrl,
+      ...(withRemoteDesktop ? { withRemoteDesktop: 'true' } : {}),
+    },
     encryptionKey,
   );
 
@@ -611,6 +631,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
         arch,
         abiProfile,
         windowsAuthenticodeSignerSha256: os === 'win' ? requestedDescriptor.authenticodeSignerSha256 : undefined,
+        withRemoteDesktop,
       }).body,
     )
     : null;
@@ -622,6 +643,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     os,
     arch,
     ...(abiProfile !== CONTROLLED_NODE_ABI_MODERN ? { abiProfile } : {}),
+    ...(withRemoteDesktop ? { withRemoteDesktop: true } : {}),
     filename: requestedDescriptor.filename,
     sizeBytes: requestedDescriptor.sizeBytes,
     sha256: requestedDescriptor.sha256,

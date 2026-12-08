@@ -468,6 +468,7 @@ export function ControlledNodesPanel({
 
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [linuxX64WithRemoteDesktop, setLinuxX64WithRemoteDesktop] = useState(false);
   // Three things that were stacked on one scrolling page: the machines you can
   // reach, the groups you share them through, and how to add a new one. Three
   // separate tasks, so three tabs.
@@ -1118,9 +1119,12 @@ export function ControlledNodesPanel({
       // page write to the clipboard while the tap still counts, and awaiting
       // the network spends that -- which is why this button worked on Android
       // and told iPhone users to check permissions they never lacked.
-      const pending = (effectiveInstallTeamId
-        ? createControlledNodeInstallCommand(target, undefined, effectiveInstallTeamId)
-        : createControlledNodeInstallCommand(target)
+      const withRemoteDesktop = target.os === 'linux' && target.arch === 'x64' && linuxX64WithRemoteDesktop;
+      const pending = (withRemoteDesktop
+        ? createControlledNodeInstallCommand(target, undefined, effectiveInstallTeamId || undefined, { withRemoteDesktop: true })
+        : effectiveInstallTeamId
+          ? createControlledNodeInstallCommand(target, undefined, effectiveInstallTeamId)
+          : createControlledNodeInstallCommand(target)
       ).then((minted) => minted.command);
       const copied = new Promise<boolean>((resolve) => {
         copyToClipboardWhenReady(pending, () => resolve(true), () => resolve(false));
@@ -2566,6 +2570,9 @@ export function ControlledNodesPanel({
             const linkExpiry = linkExpiryByKey[key];
             const rowBusy = isDownloading || isLinking || isRevokingLink || isCommanding;
             const platform = PLATFORM_PRESENTATION[target.os];
+            const isLinuxX64 = target.os === 'linux' && target.arch === 'x64';
+            const isLinuxArm64 = target.os === 'linux' && target.arch === 'arm64';
+            const includesRemoteDesktop = target.os === 'win' || target.os === 'mac';
             return (
               <div key={key} class={`controlled-nodes-download-item is-${target.os}`}>
                 <div class="controlled-nodes-platform">
@@ -2573,8 +2580,66 @@ export function ControlledNodesPanel({
                   <div class="controlled-nodes-platform-copy">
                     <strong>{platform.name}</strong>
                     {meta && <span class="controlled-nodes-artifact-meta">{meta}</span>}
+                    {includesRemoteDesktop && (
+                      <span
+                        class="controlled-nodes-edition-badge is-rd"
+                        data-testid={`controlled-nodes-edition-badge-${target.os}-${target.arch}`}
+                      >
+                        {t('controlled_nodes.edition_rd_included')}
+                      </span>
+                    )}
+                    {isLinuxArm64 && (
+                      <span
+                        class="controlled-nodes-edition-badge is-headless"
+                        data-testid={`controlled-nodes-edition-badge-${target.os}-${target.arch}`}
+                      >
+                        {t('controlled_nodes.edition_headless_only')}
+                      </span>
+                    )}
                   </div>
                 </div>
+                {isLinuxX64 && (
+                  <div class="controlled-nodes-linux-edition" data-testid="controlled-nodes-linux-edition">
+                    <div
+                      class="controlled-nodes-linux-edition-toggle"
+                      role="radiogroup"
+                      aria-label={t('controlled_nodes.linux_edition_group_label')}
+                      data-testid="controlled-nodes-linux-edition-toggle"
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={!linuxX64WithRemoteDesktop}
+                        class={`controlled-nodes-linux-edition-btn${!linuxX64WithRemoteDesktop ? ' is-active' : ''}`}
+                        data-testid="controlled-nodes-linux-edition-headless"
+                        onClick={() => {
+                          setLinuxX64WithRemoteDesktop(false);
+                          setCopiedCommandKey((current) => (current === key ? null : current));
+                        }}
+                      >
+                        {t('controlled_nodes.linux_edition_headless')}
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={linuxX64WithRemoteDesktop}
+                        class={`controlled-nodes-linux-edition-btn${linuxX64WithRemoteDesktop ? ' is-active' : ''}`}
+                        data-testid="controlled-nodes-linux-edition-rd"
+                        onClick={() => {
+                          setLinuxX64WithRemoteDesktop(true);
+                          setCopiedCommandKey((current) => (current === key ? null : current));
+                        }}
+                      >
+                        {t('controlled_nodes.linux_edition_rd')}
+                      </button>
+                    </div>
+                    <p class="controlled-nodes-linux-edition-desc" data-testid="controlled-nodes-linux-edition-desc">
+                      {t(linuxX64WithRemoteDesktop
+                        ? 'controlled_nodes.linux_edition_rd_desc'
+                        : 'controlled_nodes.linux_edition_headless_desc')}
+                    </p>
+                  </div>
+                )}
                 <div class="controlled-nodes-download-actions">
                   <button
                     type="button"

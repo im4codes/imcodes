@@ -920,6 +920,102 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     expect(Number(afterDownload?.consumed_count)).toBe(1);
   });
 
+  it('mints Linux Remote Desktop Edition install command when withRemoteDesktop=true, keeps sha256 parity, preserves headless default, and rejects invalid platform flags', async () => {
+    const app = buildApp();
+    app.route('/i', controlledNodeInstallCommandRoutes);
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    // 1. Linux x64 withRemoteDesktop: true -> /i/:code includes --with-remote-desktop & matching sha256.
+    const rdMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        version: 2,
+        teamId: deskOf(userId),
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+        withRemoteDesktop: true,
+      }),
+    });
+    expect(rdMint.status).toBe(200);
+    const rdBody = await rdMint.json() as {
+      ticketId: string;
+      installCode: string;
+      installCommand: string;
+      installScriptSha256: string;
+      withRemoteDesktop?: boolean;
+    };
+    expect(rdBody.withRemoteDesktop).toBe(true);
+    const rdScript = await app.request(`/i/${rdBody.installCode}`);
+    expect(rdScript.status).toBe(200);
+    const rdScriptBody = await rdScript.text();
+    expect(rdBody.installScriptSha256).toBe(sha256(rdScriptBody));
+    expect(rdScriptBody).toContain('--with-remote-desktop');
+    expect(rdScriptBody).toContain('IMCODES_INSTALL_REMOTE_DESKTOP=1');
+
+    // 2. Linux x64 default (withRemoteDesktop omitted) stays headless and keeps matching sha256.
+    const headlessMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        version: 2,
+        teamId: deskOf(userId),
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      }),
+    });
+    expect(headlessMint.status).toBe(200);
+    const headlessBody = await headlessMint.json() as {
+      installCode: string;
+      installScriptSha256: string;
+      withRemoteDesktop?: boolean;
+    };
+    expect(headlessBody.withRemoteDesktop).toBeUndefined();
+    const headlessScript = await app.request(`/i/${headlessBody.installCode}`);
+    expect(headlessScript.status).toBe(200);
+    const headlessScriptBody = await headlessScript.text();
+    expect(headlessBody.installScriptSha256).toBe(sha256(headlessScriptBody));
+    expect(headlessScriptBody).not.toContain('--with-remote-desktop');
+    expect(headlessScriptBody).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+
+    // 3. Linux arm64 rejects withRemoteDesktop: true; Windows & macOS reject withRemoteDesktop: false.
+    const armInvalid = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        version: 2,
+        os: 'linux',
+        arch: 'arm64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+        withRemoteDesktop: true,
+      }),
+    });
+    expect(armInvalid.status).toBe(400);
+
+    for (const [badOs, badArch] of [['win', 'x64'], ['mac', 'universal']] as const) {
+      const desktopInvalid = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          version: 2,
+          os: badOs,
+          arch: badArch,
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+          withRemoteDesktop: false,
+        }),
+      });
+      expect(desktopInvalid.status).toBe(400);
+    }
+  });
+
   it('keeps the default and every unknown delivery on the short browser window', async () => {
     const app = buildApp();
     const userId = `u_${hex(4)}`;

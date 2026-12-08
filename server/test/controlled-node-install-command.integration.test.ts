@@ -848,6 +848,56 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     }
   }, 40_000);
 
+  it('passes --with-remote-desktop and IMCODES_INSTALL_REMOTE_DESKTOP=1 only for linux x64 withRemoteDesktop=true', async () => {
+    const rdScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      withRemoteDesktop: true,
+    });
+    expect(rdScript.body).toContain('IMCODES_INSTALL_REMOTE_DESKTOP=1');
+    expect(rdScript.body).toContain('--with-remote-desktop');
+    const rdRun = await runScript(rdScript.body);
+    expect(rdRun.code, rdRun.stderr).toBe(0);
+    expect(rdRun.stdout).toContain('ARGS=install --enroll-stdin --with-remote-desktop');
+    expect(rdRun.stdout).toContain('INSTALLED-OK');
+
+    const headlessScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    });
+    expect(headlessScript.body).not.toContain('--with-remote-desktop');
+    expect(headlessScript.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+
+    // Non-x64 linux or macOS must ignore withRemoteDesktop even if passed to helper directly.
+    const armScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'arm64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      withRemoteDesktop: true,
+    });
+    expect(armScript.body).not.toContain('--with-remote-desktop');
+    expect(armScript.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+
+    const macScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      withRemoteDesktop: true,
+    });
+    expect(macScript.body).not.toContain('--with-remote-desktop');
+    expect(macScript.body).not.toContain('IMCODES_INSTALL_REMOTE_DESKTOP');
+  }, 40_000);
+
   it.each([
     { stage: 'payload', marker: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD },
     { stage: 'binary', marker: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY },

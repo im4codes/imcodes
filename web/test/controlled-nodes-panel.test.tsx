@@ -2430,6 +2430,68 @@ it('renders clean standard platform names for Rust edge targets across Linux x64
   });
 });
 
+it('distinguishes Linux Headless Edition vs Remote Desktop Edition on x64 and shows default RD/headless badges on win/mac/arm64', async () => {
+  installClipboardStub();
+  listAvailableExecutables.mockResolvedValueOnce({
+    available: ['win', 'mac', 'linux'],
+    artifacts: [
+      { os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge.exe', sizeBytes: 5 * 1024 * 1024, sha256: '4'.repeat(64) },
+      { os: 'mac', arch: 'universal', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-macos', sizeBytes: 4 * 1024 * 1024, sha256: '5'.repeat(64) },
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux', sizeBytes: 3_700_000, sha256: '6'.repeat(64) },
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE, filename: 'imcodes-edge-linux-arm64', sizeBytes: 3_500_000, sha256: '7'.repeat(64) },
+    ],
+  });
+
+  const view = renderInstallTab();
+  const { container } = view;
+  await waitFor(() => {
+    expect(container.querySelectorAll('.controlled-nodes-download-item')).toHaveLength(4);
+  });
+
+  // Win & macOS advertise RD included; Linux arm64 advertises headless only; only Linux x64 shows the edition toggle.
+  expect(view.getByTestId('controlled-nodes-edition-badge-win-x64').textContent).toBe('controlled_nodes.edition_rd_included');
+  expect(view.getByTestId('controlled-nodes-edition-badge-mac-universal').textContent).toBe('controlled_nodes.edition_rd_included');
+  expect(view.getByTestId('controlled-nodes-edition-badge-linux-arm64').textContent).toBe('controlled_nodes.edition_headless_only');
+  expect(container.querySelectorAll('[data-testid="controlled-nodes-linux-edition-toggle"]')).toHaveLength(1);
+
+  const headlessBtn = view.getByTestId('controlled-nodes-linux-edition-headless');
+  const rdBtn = view.getByTestId('controlled-nodes-linux-edition-rd');
+  expect(headlessBtn.getAttribute('aria-checked')).toBe('true');
+  expect(rdBtn.getAttribute('aria-checked')).toBe('false');
+  expect(view.getByTestId('controlled-nodes-linux-edition-desc').textContent).toBe('controlled_nodes.linux_edition_headless_desc');
+
+  const linuxX64Card = container.querySelector('.controlled-nodes-download-item.is-linux')!;
+  const linuxX64CopyCmd = linuxX64Card.querySelector('.controlled-nodes-copy-command-btn')!;
+
+  // Default Headless mint omits withRemoteDesktop.
+  fireEvent.click(linuxX64CopyCmd);
+  await waitFor(() => {
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+    );
+  });
+  await waitFor(() => {
+    expect(linuxX64CopyCmd.textContent).toContain('controlled_nodes.copy_install_command_copied');
+  });
+
+  // Switching to Remote Desktop Edition clears previous copied confirmation and mints with withRemoteDesktop: true.
+  fireEvent.click(rdBtn);
+  expect(headlessBtn.getAttribute('aria-checked')).toBe('false');
+  expect(rdBtn.getAttribute('aria-checked')).toBe('true');
+  expect(view.getByTestId('controlled-nodes-linux-edition-desc').textContent).toBe('controlled_nodes.linux_edition_rd_desc');
+  expect(linuxX64CopyCmd.textContent).not.toContain('controlled_nodes.copy_install_command_copied');
+
+  fireEvent.click(linuxX64CopyCmd);
+  await waitFor(() => {
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      undefined,
+      { withRemoteDesktop: true },
+    );
+  });
+});
+
 it('excludes legacy-only platforms alongside edge targets and hides Windows security notice unless Windows edge exists', async () => {
   const firstAvailability: ControlledNodeAvailability = {
     available: ['win', 'linux'],

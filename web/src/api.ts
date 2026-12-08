@@ -4787,8 +4787,12 @@ export async function createControlledNodeInstallCommand(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
   teamId?: string,
+  options?: { withRemoteDesktop?: boolean },
 ): Promise<{ command: string; expiresAt: number; ticketId: string }> {
   const { mintControlledNodeInstallCommand } = await import('./api/machines.js');
+  if (options?.withRemoteDesktop) {
+    return mintControlledNodeInstallCommand(selection, hostServerId, teamId, options);
+  }
   return teamId
     ? mintControlledNodeInstallCommand(selection, hostServerId, teamId)
     : mintControlledNodeInstallCommand(selection, hostServerId);

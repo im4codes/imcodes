@@ -2,7 +2,7 @@ import { normalizeControlledNodeAbiProfile, isControlledNodeAbiTarget } from '..
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import { sha256Hex } from '../security/crypto.js';
+import { decryptBotConfig, sha256Hex } from '../security/crypto.js';
 import { resolveRequestServerUrl } from './enroll.js';
 import { renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import {
@@ -52,8 +52,14 @@ export function createControlledNodeInstallCommandRoutes(
     const installCode = normalizeControlledNodeInstallCode(c.req.param('code') ?? '');
     if (!installCode) return c.text('not found\n', 404);
 
-    const row = await (c.env.DB as Database).queryOne<{ os: string; arch: string; artifact_sha256: string; abi_profile?: unknown }>(
-      `SELECT os, arch, artifact_sha256, abi_profile
+    const row = await (c.env.DB as Database).queryOne<{
+      os: string;
+      arch: string;
+      artifact_sha256: string;
+      abi_profile?: unknown;
+      encrypted_code?: string | null;
+    }>(
+      `SELECT os, arch, artifact_sha256, abi_profile, encrypted_code
        FROM controlled_node_enrollments_v2
       WHERE install_code_hash = $1
         AND revoked_at IS NULL
@@ -81,6 +87,17 @@ export function createControlledNodeInstallCommandRoutes(
       windowsAuthenticodeSignerSha256 = verified.descriptor.authenticodeSignerSha256;
     }
 
+    let withRemoteDesktop = false;
+    if (row.os === 'linux' && row.arch === 'x64' && row.encrypted_code && c.env.BOT_ENCRYPTION_KEY) {
+      try {
+        const decrypted = decryptBotConfig(row.encrypted_code, c.env.BOT_ENCRYPTION_KEY);
+        withRemoteDesktop = decrypted.withRemoteDesktop === 'true';
+      } catch {
+        // Legacy or test-seeded rows without encrypted_code safely stay headless.
+        withRemoteDesktop = false;
+      }
+    }
+
     const script = renderControlledNodeInstallScript({
       serverUrl,
       installCode,
@@ -88,6 +105,7 @@ export function createControlledNodeInstallCommandRoutes(
       arch: row.arch,
       abiProfile,
       windowsAuthenticodeSignerSha256,
+      withRemoteDesktop,
     });
     c.header('Content-Type', script.contentType);
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate, private, max-age=0');

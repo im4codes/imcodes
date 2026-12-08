@@ -21,6 +21,7 @@ import {
   listAvailableExecutables,
   listControllableMachines,
   mintControlledNodeExecutableTicket,
+  mintControlledNodeInstallCommand,
   selectPreferredControlledNodeDownloadTargets,
 } from '../src/api/machines.js';
 import { configureExpectedUserId } from '../src/api.js';
@@ -580,5 +581,81 @@ describe('controlled-node real catalog-to-mint ABI selection flow', () => {
       .toBe(CONTROLLED_NODE_ABI_EDGE);
     expect(JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body)[CONTROLLED_NODE_ABI_PROFILE_FIELD])
       .toBe(CONTROLLED_NODE_ABI_EDGE);
+  });
+
+  it('forwards withRemoteDesktop only for linux x64 when requested and omits it by default', async () => {
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-headless',
+      ticketId: 'tid-h',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux',
+      sizeBytes: 3_700_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      delivery: 'install_command',
+      installCommand: 'curl -fsSL https://example.test/i/HEADLESS | sudo sh',
+      installCode: 'HEADLESS',
+    });
+    await mintControlledNodeInstallCommand({ os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
+    const headlessReq = JSON.parse((apiFetch.mock.calls[0]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect('withRemoteDesktop' in headlessReq).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-rd',
+      ticketId: 'tid-rd',
+      os: 'linux',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux',
+      sizeBytes: 3_700_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      delivery: 'install_command',
+      installCommand: 'curl -fsSL https://example.test/i/WITHRD01 | sudo sh',
+      installCode: 'WITHRD01',
+      withRemoteDesktop: true,
+    });
+    const rdTicket = await mintControlledNodeExecutableTicket(
+      { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      'install_command',
+      undefined,
+      { withRemoteDesktop: true },
+    );
+    const rdReq = JSON.parse((apiFetch.mock.calls[1]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect(rdReq.withRemoteDesktop).toBe(true);
+    expect(rdTicket.withRemoteDesktop).toBe(true);
+
+    // Non-x64 linux or win never sends withRemoteDesktop even if passed.
+    apiFetch.mockResolvedValueOnce({
+      version: 2,
+      ticket: 't-arm',
+      ticketId: 'tid-a',
+      os: 'linux',
+      arch: 'arm64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      filename: 'imcodes-edge-linux-arm64',
+      sizeBytes: 3_500_000,
+      sha256: VALID_SHA256,
+      expiresAt: Date.now() + 60_000,
+      ownerUserId: 'user-rock',
+      delivery: 'install_command',
+      installCommand: 'curl -fsSL https://example.test/i/ARM64001 | sudo sh',
+      installCode: 'ARM64001',
+    });
+    await mintControlledNodeInstallCommand(
+      { os: 'linux', arch: 'arm64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
+      undefined,
+      undefined,
+      { withRemoteDesktop: true },
+    );
+    const armReq = JSON.parse((apiFetch.mock.calls[2]?.[1] as { body: string }).body) as Record<string, unknown>;
+    expect('withRemoteDesktop' in armReq).toBe(false);
   });
 });

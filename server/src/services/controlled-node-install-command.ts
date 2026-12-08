@@ -28,7 +28,9 @@ import {
 import { isCanonicalServerOrigin } from '../security/server-url.js';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
+  CONTROLLED_NODE_ARCH_X64,
   CONTROLLED_NODE_INSTALL_COMMAND_PATH,
+  CONTROLLED_NODE_OS_LINUX,
   isControlledNodeInstallCode,
   type ControlledNodeArtifactArch,
   type ControlledNodeOs,
@@ -38,8 +40,10 @@ import {
   CONTROLLED_NODE_ENROLL_STDIN_FLAG,
   CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE,
   CONTROLLED_NODE_INSTALL_PAYLOAD_PATH,
+  CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV,
   CONTROLLED_NODE_INSTALL_SUBCOMMAND,
   CONTROLLED_NODE_INSTALL_TICKET_FIELD,
+  CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG,
 } from '../../../shared/controlled-node-install.js';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -105,10 +109,22 @@ function renderShellScript(
   os: ControlledNodeOs,
   arch: ControlledNodeArtifactArch,
   abiProfile?: ControlledNodeAbiProfile,
+  withRemoteDesktop = false,
 ): string {
   const expectOs = os === 'mac' ? 'mac' : 'linux';
   const curlProtocolFlags = curlTransportFlags(serverUrl);
   const httpsCurlProtocolFlags = curlTransportFlags('https://');
+  const installExecutionLine = (os === CONTROLLED_NODE_OS_LINUX && withRemoteDesktop)
+    ? `  ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}=1 "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ ${CONTROLLED_NODE_WITH_REMOTE_DESKTOP_FLAG} < "$imcodes_enroll"`
+    : String.raw`  case "${'${'}${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}:-}" in
+    0|1)
+      ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}="$${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}" "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
+      ;;
+    *)
+      unset ${CONTROLLED_NODE_INSTALL_REMOTE_DESKTOP_ENV}
+      "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
+      ;;
+  esac`;
   // wget is the fallback when curl is absent, and follows redirects just as
   // readily.
   //
@@ -476,19 +492,12 @@ imcodes_install() {
 
   chmod 700 "$imcodes_binary"
   echo "IM.codes: installing..."
-  case "${'${'}IMCODES_INSTALL_REMOTE_DESKTOP:-}" in
-    0|1)
-      IMCODES_INSTALL_REMOTE_DESKTOP="$IMCODES_INSTALL_REMOTE_DESKTOP" "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
-      ;;
-    *)
-      unset IMCODES_INSTALL_REMOTE_DESKTOP
-      "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
-      ;;
-  esac
+__INSTALL_EXECUTION_LINE__
 }
 
 imcodes_install
 `
+    .replace('__INSTALL_EXECUTION_LINE__', installExecutionLine)
     .replace('__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile, arch))
     .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
     .replace(/__MODERN_ABI__/g, CONTROLLED_NODE_ABI_MODERN)
@@ -749,8 +758,13 @@ export function renderControlledNodeInstallScript(input: {
   abiProfile?: ControlledNodeAbiProfile;
   /** Required only for Windows; obtained from the ticket-pinned release manifest. */
   windowsAuthenticodeSignerSha256?: string;
+  /** Linux x64 only: bundle remote desktop worker and setup during one-line install. */
+  withRemoteDesktop?: boolean;
 }): InstallCommandScript {
   assertRenderable(input.serverUrl, input.installCode);
+  const withRemoteDesktop = input.os === CONTROLLED_NODE_OS_LINUX
+    && input.arch === CONTROLLED_NODE_ARCH_X64
+    && input.withRemoteDesktop === true;
   return input.os === 'win'
     ? {
       body: renderPowerShellScript(
@@ -763,7 +777,14 @@ export function renderControlledNodeInstallScript(input: {
       contentType: 'text/plain; charset=utf-8',
     }
     : {
-      body: renderShellScript(input.serverUrl, input.installCode, input.os, input.arch, input.abiProfile),
+      body: renderShellScript(
+        input.serverUrl,
+        input.installCode,
+        input.os,
+        input.arch,
+        input.abiProfile,
+        withRemoteDesktop,
+      ),
       contentType: 'text/plain; charset=utf-8',
     };
 }
