@@ -28,8 +28,6 @@ static const CGFloat kIMCodesIndicatorExpandedWidth = 368.0;
 static const CGFloat kIMCodesIndicatorExpandedHeight = 148.0;
 static const CGFloat kIMCodesIndicatorCollapsedWidth =
     imcodes::remote_desktop::common::kLocalIndicatorIdleWidth;
-static const CGFloat kIMCodesIndicatorActiveWidth =
-    imcodes::remote_desktop::common::kLocalIndicatorActiveWidth;
 static const CGFloat kIMCodesIndicatorCollapsedHeight =
     imcodes::remote_desktop::common::kLocalIndicatorCollapsedHeight;
 static const CGFloat kIMCodesIndicatorCornerMargin = 14.0;
