@@ -358,7 +358,17 @@ vi.mock('../src/components/Sidebar.js', () => ({
   saveSidebarCollapsed: vi.fn(),
 }));
 vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => <div data-testid="session-tree" /> }));
-vi.mock('../src/components/SessionTabs.js', () => ({ SessionTabs: () => <div data-testid="session-tabs" /> }));
+vi.mock('../src/components/SessionTabs.js', () => ({
+  SessionTabs: ({ sessions, onSelect }: any) => (
+    <div data-testid="session-tabs">
+      {sessions?.map((s: any) => (
+        <button key={s.name} type="button" data-testid={`switch-session-${s.name}`} onClick={() => onSelect?.(s.name)}>
+          {s.project || s.label || s.name}
+        </button>
+      ))}
+    </div>
+  ),
+}));
 vi.mock('../src/components/SessionPane.js', () => ({ SessionPane: () => <div data-testid="session-pane" /> }));
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
@@ -717,7 +727,16 @@ describe('App Live Activity server switch regression', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(400);
     });
-    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    const switchPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(switchPayload).toMatchObject({
+      runningCount: 1,
+      waitingCount: 0,
+      focusedServerId: 'srv-b',
+    });
+    expect('focusedSessionName' in switchPayload).toBe(false);
+    expect('suppressCompletionAlert' in switchPayload).toBe(false);
+    updateLiveActivitySpy.mockClear();
 
     // Counterexample check: immediately after the equivalent A -> B deduplicated switch
     // (with ZERO intermediate bridge pushes), Alpha Brain genuinely goes idle while user
@@ -818,5 +837,94 @@ describe('App Live Activity server switch regression', () => {
       ],
     });
     expect('suppressCompletionAlert' in payload).toBe(false);
+  }, 20_000);
+
+  it('forwards focusedServerId and focusedSessionName on tab switches without triggering suppressCompletionAlert and omits incognito focusedSessionName', async () => {
+    localStorage.setItem('rcc_session', 'deck_a_brain');
+    render(<App />);
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
+    const wsA = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+    await waitFor(() => expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    updateLiveActivitySpy.mockClear();
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          {
+            name: 'deck_a_brain',
+            project: 'Alpha One',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            state: 'running',
+            projectDir: '/work/alpha1',
+          },
+          {
+            name: 'deck_a_second',
+            project: 'Alpha Two',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            projectDir: '/work/alpha2',
+          },
+          {
+            name: 'deck_a_incog',
+            project: 'Alpha Ghost',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+            incognito: true,
+            projectDir: '/work/ghost',
+          },
+        ],
+      });
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      runningCount: 1,
+      waitingCount: 0,
+      focusedServerId: 'srv-a',
+      focusedSessionName: 'deck_a_brain',
+    });
+    expect('suppressCompletionAlert' in (updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>)).toBe(false);
+
+    // Switch session tab on same server while runningCount/activeItems remain identical:
+    // snapshotKey changes -> pushes updated focusedSessionName without suppressCompletionAlert
+    updateLiveActivitySpy.mockClear();
+    fireEvent.click(screen.getByTestId('switch-session-deck_a_second'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    const tabSwitchPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(tabSwitchPayload).toMatchObject({
+      runningCount: 1,
+      waitingCount: 0,
+      focusedServerId: 'srv-a',
+      focusedSessionName: 'deck_a_second',
+    });
+    expect('suppressCompletionAlert' in tabSwitchPayload).toBe(false);
+
+    // Switch to incognito session: keeps focusedServerId, omits focusedSessionName
+    updateLiveActivitySpy.mockClear();
+    fireEvent.click(screen.getByTestId('switch-session-deck_a_incog'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    const incogPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(incogPayload).toMatchObject({
+      runningCount: 1,
+      waitingCount: 0,
+      focusedServerId: 'srv-a',
+    });
+    expect('focusedSessionName' in incogPayload).toBe(false);
+    expect('suppressCompletionAlert' in incogPayload).toBe(false);
   }, 20_000);
 });

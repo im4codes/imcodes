@@ -2129,6 +2129,52 @@ describe('pro-extension thin Capacitor bridge', () => {
     });
     const lastPayload = updateLiveActivity.mock.calls[1]![0] as Record<string, unknown>;
     expect('suppressCompletionAlert' in lastPayload).toBe(false);
+
+    // 5. Trims, clamps, and forwards focusedServerId / focusedSessionName while omitting blank values
+    await updateNativeProLiveActivity({
+      runningCount: 1,
+      waitingCount: 0,
+      activeItems: [],
+      focusedServerId: '  srv-focus  ',
+      focusedSessionName: '  deck_focus_main  ',
+      updatedAt: 2003,
+    });
+    expect(updateLiveActivity).toHaveBeenLastCalledWith({
+      runningCount: 1,
+      waitingCount: 0,
+      activeItems: [],
+      focusedServerId: 'srv-focus',
+      focusedSessionName: 'deck_focus_main',
+      updatedAt: 2003,
+    });
+
+    await updateNativeProLiveActivity({
+      runningCount: 1,
+      waitingCount: 0,
+      activeItems: [],
+      focusedServerId: '   ',
+      focusedSessionName: '',
+      updatedAt: 2004,
+    });
+    const blankFocusPayload = updateLiveActivity.mock.calls[3]![0] as Record<string, unknown>;
+    expect('focusedServerId' in blankFocusPayload).toBe(false);
+    expect('focusedSessionName' in blankFocusPayload).toBe(false);
+
+    const overlong = 'x'.repeat(200);
+    await updateNativeProLiveActivity({
+      runningCount: 1,
+      waitingCount: 0,
+      activeItems: [],
+      focusedServerId: overlong,
+      focusedSessionName: `  ${overlong}  `,
+      updatedAt: 2005,
+    });
+    const clampedFocusPayload = updateLiveActivity.mock.calls[4]![0] as {
+      focusedServerId?: string;
+      focusedSessionName?: string;
+    };
+    expect(clampedFocusPayload.focusedServerId?.length).toBe(160);
+    expect(clampedFocusPayload.focusedSessionName?.length).toBe(160);
   });
 });
 

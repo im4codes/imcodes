@@ -15512,6 +15512,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || projection.activeItems[0]?.label
       || undefined;
     const activeItems = projection.activeItems;
+    const focusedServerId = sid || undefined;
+    const rawFocusedSession = focusedServerId ? (activeSession?.trim() || '') : '';
+    const focusedSessionIsIncognito = Boolean(
+      rawFocusedSession && focusedServerId && (
+        visibleMainSessions.find((session) => session.name === rawFocusedSession)?.incognito === true
+        || isIncognitoMainSessionName(focusedServerId, rawFocusedSession)
+      ),
+    );
+    const focusedSessionName = rawFocusedSession && !focusedSessionIsIncognito ? rawFocusedSession : undefined;
     const nextTrackerState: LiveActivitySwitchTrackerSnapshot = {
       serverId: sid || null,
       runningCount,
@@ -15522,7 +15531,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       lastNativeProLiveActivityStateRef.current,
       nextTrackerState,
     );
-    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
+    const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', focusedServerId ?? '', focusedSessionName ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) {
       // Sync the confirmed hydrated server scope even when the deduplicated
       // payload matches what native already holds, so a later completion on
@@ -15541,6 +15550,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(activeLabel ? { activeLabel } : {}),
         ...(urgentPrompt ? { urgentPrompt } : {}),
         ...(locale ? { locale } : {}),
+        ...(focusedServerId ? { focusedServerId } : {}),
+        ...(focusedSessionName ? { focusedSessionName } : {}),
         ...(suppressCompletionAlert ? { suppressCompletionAlert: true } : {}),
         activeItems,
         updatedAt: Date.now(),

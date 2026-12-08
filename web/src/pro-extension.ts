@@ -2,6 +2,7 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import {
   buildLiveActivityActiveItems,
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
+  MAX_LIVE_ACTIVITY_ID_LENGTH,
   mergeCrossServerActiveBrains,
   normalizeLiveActivityCount,
   sanitizeLiveActivityItem,
@@ -558,6 +559,12 @@ export async function updateNativeProLiveActivity(
   if (!plugin || typeof plugin.updateLiveActivity !== 'function') return;
   try {
     const completedCount = normalizeLiveActivityCount(snapshot.completedCount);
+    const focusedServerId = typeof snapshot.focusedServerId === 'string' && snapshot.focusedServerId.trim()
+      ? snapshot.focusedServerId.trim().slice(0, MAX_LIVE_ACTIVITY_ID_LENGTH)
+      : undefined;
+    const focusedSessionName = typeof snapshot.focusedSessionName === 'string' && snapshot.focusedSessionName.trim()
+      ? snapshot.focusedSessionName.trim().slice(0, MAX_LIVE_ACTIVITY_ID_LENGTH)
+      : undefined;
     const normalizedSnapshot: NativeProLiveActivitySnapshot = {
       ...snapshot,
       ...(Array.isArray(snapshot.activeItems)
@@ -572,6 +579,16 @@ export async function updateNativeProLiveActivity(
       normalizedSnapshot.completedCount = completedCount;
     } else {
       delete normalizedSnapshot.completedCount;
+    }
+    if (focusedServerId) {
+      normalizedSnapshot.focusedServerId = focusedServerId;
+    } else {
+      delete normalizedSnapshot.focusedServerId;
+    }
+    if (focusedSessionName) {
+      normalizedSnapshot.focusedSessionName = focusedSessionName;
+    } else {
+      delete normalizedSnapshot.focusedSessionName;
     }
     if (snapshot.suppressCompletionAlert === true) {
       normalizedSnapshot.suppressCompletionAlert = true;

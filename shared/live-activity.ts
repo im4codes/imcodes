@@ -117,6 +117,8 @@ export interface LiveActivityContentState {
   locale?: string;
   featuredIndex?: number;
   activeItems?: LiveActivityItem[];
+  focusedServerId?: string;
+  focusedSessionName?: string;
   suppressCompletionAlert?: boolean;
   updatedAt: number;
 }
