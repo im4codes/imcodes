@@ -4843,4 +4843,235 @@ describe('ChatView', () => {
       cafSpy.mockRestore();
     }
   });
+
+  it('keeps short ChatView pinned to exact bottom across focusin, multi-step visualViewport resize/scroll, async clientHeight settle, and zero-to-overflow transition', async () => {
+    const initialEvents = Array.from({ length: 4 }, (_, i) => ({
+      eventId: `kb-short-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 1000 + i,
+      payload: { text: `short message ${i}` },
+    })) as any;
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    const { container } = render(
+      <ChatView
+        events={initialEvents}
+        loading={false}
+        sessionId="deck_kb_short_pin"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+
+    let clientHeightValue = 600;
+    let scrollHeightValue = 500; // Starts below overflow (no scrollbar yet).
+    let scrollTopValue = 0;
+
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => clientHeightValue });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value: number) => {
+        const maxTop = Math.max(0, scrollHeightValue - clientHeightValue);
+        scrollTopValue = Math.max(0, Math.min(value, maxTop));
+      },
+    });
+
+    try {
+      // Initial mount with no overflow: stays at 0, scroll button hidden.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(scrollTopValue).toBe(0);
+      expect(container.querySelector('.chat-scroll-btn')).toBeNull();
+
+      // Zero-overflow -> overflow on keyboard open after tapping textarea.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 360;
+      clientHeightValue = 320; // Now scrollHeight (500) > clientHeight (320) -> maxTop = 180.
+      emitVisualViewport('resize');
+
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(180);
+      });
+      expect(container.querySelector('.chat-scroll-btn')).toBeNull();
+
+      // Grow content cleanly while pinned, then simulate multi-step keyboard + QuickType + async --vvh shrink.
+      scrollHeightValue = 1200;
+      scrollTopValue = 1200 - 320; // 880, pinned at bottom for clientHeight 320 (grow back to 600 first)
+      clientHeightValue = 600;
+      visualViewportMock.height = 800;
+      emitVisualViewport('resize');
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(600);
+      });
+
+      // Tap textarea again, then multi-step keyboard animation + visualViewport.scroll + async --vvh settle.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 460;
+      clientHeightValue = 420; // old scrollTop 600 is now 180px above new maxTop 780
+      emitVisualViewport('resize');
+
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(780);
+      });
+
+      // Late QuickType bar + visualViewport.scroll + async --vvh CSS shrink 120ms later.
+      (visualViewportMock as { offsetTop?: number }).offsetTop = 44;
+      emitVisualViewport('scroll');
+      await new Promise((r) => setTimeout(r, 120));
+      clientHeightValue = 370;
+      // Trigger scroll clamp / layout change as browser does during height settle.
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(830); // 1200 - 370
+      });
+      expect(container.querySelector('.chat-scroll-btn')).toBeNull();
+    } finally {
+      visualViewportMock.height = 800;
+      delete (visualViewportMock as { offsetTop?: number }).offsetTop;
+      textarea.remove();
+    }
+  });
+
+  it('preserves scrolled-up reader offset across multi-step keyboard shrink and stays disengaged on upward wheel after focusin', async () => {
+    const initialEvents = Array.from({ length: 6 }, (_, i) => ({
+      eventId: `kb-reader-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 2000 + i,
+      payload: { text: `reader message ${i}` },
+    })) as any;
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    const { container } = render(
+      <ChatView
+        events={initialEvents}
+        loading={false}
+        sessionId="deck_kb_reader_offset"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+
+    let clientHeightValue = 600;
+    let scrollHeightValue = 1400;
+    let scrollTopValue = 0;
+
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => clientHeightValue });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value: number) => {
+        const maxTop = Math.max(0, scrollHeightValue - clientHeightValue);
+        scrollTopValue = Math.max(0, Math.min(value, maxTop));
+      },
+    });
+
+    try {
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      // 1. Reader scrolls up first (offset from bottom = 1400 - 300 - 600 = 500), then focuses input.
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      scrollTopValue = 300;
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 500;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+
+      await waitFor(() => {
+        // Must preserve 500px bottom offset: 1400 - 400 - 500 = 500 (never jump to bottom 1000).
+        expect(scrollTopValue).toBe(500);
+      });
+
+      // Async second shrink (--vvh / candidate bar) keeps the same 500px bottom offset -> 1400 - 360 - 500 = 540.
+      await new Promise((r) => setTimeout(r, 80));
+      clientHeightValue = 360;
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(540);
+      });
+
+      // 2. Re-engage bottom, focus input, shrink keyboard, then immediately wheel UP -> must disengage and NOT snap back.
+      clientHeightValue = 600;
+      visualViewportMock.height = 800;
+      emitVisualViewport('resize');
+      scrollTopValue = 800;
+      scrollEl.dispatchEvent(new Event('scroll'));
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 500;
+      clientHeightValue = 420;
+      emitVisualViewport('resize');
+
+      // User scrolls up immediately during keyboard transition (even in the same millisecond!).
+      fireEvent.wheel(scrollEl, { deltaY: -100 });
+      scrollTopValue = 220;
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      // Wait past the 240ms settle timer + extra tick -> must stay near user's scrolled position, never snap to 980.
+      await new Promise((r) => setTimeout(r, 290));
+      expect(scrollTopValue).toBe(220);
+    } finally {
+      visualViewportMock.height = 800;
+      textarea.remove();
+    }
+  });
+
+  it('skips visualViewport/focusin listeners in preview mode and cleans up settle timers on unmount', async () => {
+    const initialEvents = [
+      {
+        eventId: 'kb-preview-1',
+        type: 'assistant.text',
+        ts: 3000,
+        payload: { text: 'preview item' },
+      },
+    ] as any;
+
+    const addDocSpy = vi.spyOn(document, 'addEventListener');
+    const remDocSpy = vi.spyOn(document, 'removeEventListener');
+    try {
+      const previewRender = render(
+        <ChatView
+          events={initialEvents}
+          loading={false}
+          sessionId="deck_kb_preview"
+          preview={true}
+        />,
+      );
+      expect(addDocSpy.mock.calls.some(([type]) => type === 'focusin')).toBe(false);
+      previewRender.unmount();
+
+      addDocSpy.mockClear();
+      remDocSpy.mockClear();
+      const normalRender = render(
+        <ChatView
+          events={initialEvents}
+          loading={false}
+          sessionId="deck_kb_unmount"
+        />,
+      );
+      expect(addDocSpy.mock.calls.some(([type]) => type === 'focusin')).toBe(true);
+
+      document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 480;
+      emitVisualViewport('resize');
+      normalRender.unmount();
+
+      expect(remDocSpy.mock.calls.some(([type]) => type === 'focusin')).toBe(true);
+      await new Promise((r) => setTimeout(r, 280));
+    } finally {
+      visualViewportMock.height = 800;
+      addDocSpy.mockRestore();
+      remDocSpy.mockRestore();
+    }
+  });
 });

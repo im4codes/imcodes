@@ -2442,4 +2442,68 @@ describe('ChatView — scroll ownership across commits', () => {
       querySpy.mockRestore();
     }
   });
+
+  it('keeps virtualized (>24 items) ChatView pinned across focusin, visualViewport shrink/scroll, and async clientHeight settle without breaking upward disengagement', async () => {
+    const vvListeners = new Map<string, Set<() => void>>();
+    const vvMock = {
+      height: 800,
+      offsetTop: 0,
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (!vvListeners.has(type)) vvListeners.set(type, new Set());
+        vvListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        vvListeners.get(type)?.delete(cb);
+      }),
+    };
+    const emitVv = (type: string) => {
+      for (const cb of [...(vvListeners.get(type) ?? [])]) cb();
+    };
+    vi.stubGlobal('visualViewport', vvMock);
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    try {
+      geometry.scrollHeight = 1600;
+      geometry.clientHeight = 500;
+      const { view, scrollEl } = await mountPinned(30); // > 24 rows -> virtualized
+      expect(geometry.scrollTop).toBe(1100);
+
+      // Focus textarea -> keyboard opens and shrinks viewport across multiple steps.
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      vvMock.height = 460;
+      geometry.clientHeight = 320; // old scrollTop 1100 is now 180px above new bottom 1280
+      act(() => { emitVv('resize'); });
+      flushFrames();
+      expect(geometry.scrollTop).toBeGreaterThanOrEqual(geometry.scrollHeight - geometry.clientHeight);
+
+      // Step 2: QuickType bar + visualViewport.scroll + async clientHeight shrink + ResizeObserver delivery.
+      geometry.scrollTop = 1280;
+      vvMock.height = 410;
+      vvMock.offsetTop = 36;
+      geometry.clientHeight = 260; // old scrollTop 1280 is now 60px above new bottom 1340
+      act(() => {
+        emitVv('scroll');
+        emitVv('resize');
+      });
+      deliverResize([scrollEl]);
+      flushFrames();
+      expect(geometry.scrollTop).toBeGreaterThanOrEqual(geometry.scrollHeight - geometry.clientHeight);
+      expect(view.container.querySelector('.chat-scroll-btn')).toBeNull();
+      expect(scrollEl.querySelectorAll('[data-virtual-key]').length).toBeGreaterThan(0);
+
+      // Now user explicitly wheels up during keyboard settle -> must disengage immediately and NOT snap back.
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      geometry.scrollTop = 700;
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 270)); });
+      flushFrames();
+      expect(geometry.scrollTop).toBe(700);
+    } finally {
+      textarea.remove();
+    }
+  });
 });

@@ -2933,7 +2933,10 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     syncScrollPositionRef.current = () => {
       const root = scrollRef.current;
       if (!root) return;
-      if (Math.abs(root.scrollTop - scrollTopRef.current) > 1) {
+      if (
+        Math.abs(root.scrollTop - scrollTopRef.current) > 1
+        || Math.abs(root.clientHeight - viewportRef.current) > 1
+      ) {
         scrollTopRef.current = root.scrollTop;
         viewportRef.current = root.clientHeight;
         wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
@@ -3830,6 +3833,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // oscillation can't snap the user back to the bottom (works for any input
   // method, including scrollbar drag that emits no wheel/touch).
   const bannerToggleAtRef = useRef(0);
+  const viewportTransitionUntilRef = useRef(0);
+  const userScrollIntentSeqRef = useRef(0);
   const suppressLoadOlderUntilRef = useRef(Date.now() + 1200);
   // ── Programmatic-scroll guard ────────────────────────────────────────────
   // `scrollToBottom` writes `el.scrollTop` directly, which fires a synthetic
@@ -5291,65 +5296,166 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     });
   }, [scrollScopeKey, scheduleFollowFrame]);
 
-  // On mobile: when keyboard opens, viewport shrinks and scrollTop can reset to 0.
-  // Save the relative bottom offset on focusin, then restore against the new layout
-  // when visualViewport height decreases (keyboard appeared). Using absolute scrollTop
-  // is brittle on iOS and can replay a stale 0 value, snapping the chat to the top.
+  // On mobile: when keyboard opens, viewport shrinks across multiple frames (soft keyboard
+  // animation, QuickType candidate bar, async `--vvh` settle, `.subcard-bar` hiding).
+  // Keep following chats pinned to the exact bottom across all settle passes without
+  // synchronous layout reads on `focusin`, while preserving scrolled-up reading offsets.
   useEffect(() => {
+    if (preview) return undefined;
     const vv = window.visualViewport;
-    if (!vv) return;
+    if (!vv) return undefined;
     let savedBottomOffset = 0;
     let savedWasNearBottom = true;
+    let followEligibleOnFocus = false;
+    let focusUserScrollSeq = userScrollIntentSeqRef.current;
+    let viewportShrinking = false;
+    let lastClientHeightOnReconcile = scrollRef.current?.clientHeight ?? 0;
     let prevHeight = vv.height;
+    let prevOffsetTop = vv.offsetTop ?? 0;
     let resizeRafId: number | null = null;
-    const onFocusIn = () => {
+    let followUpRafId: number | null = null;
+    let settleTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const isPotentialKeyboardFocusTarget = (target: EventTarget | null): boolean => {
+      if (!target || target === document || target === window) return true;
+      if (!(target instanceof HTMLElement)) return false;
+      if (target.isContentEditable) return true;
+      const tag = target.tagName;
+      return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
+    };
+
+    const clearFollowUps = () => {
+      if (followUpRafId !== null) {
+        cancelAnimationFrame(followUpRafId);
+        followUpRafId = null;
+      }
+      if (settleTimerId !== null) {
+        clearTimeout(settleTimerId);
+        settleTimerId = null;
+      }
+    };
+
+    const reconcile = (forceFollowCheck: boolean) => {
+      const el = scrollRef.current;
+      if (!el || !visibleRef.current || preview) return;
+      if (isTouchInteracting() || hasActiveScrollAnchorLock()) return;
+      if (autoScrollRef.current) {
+        if (hasActiveUserScrollIntent()) return;
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (el.scrollTop < maxTop - 1) {
+          pinScrollToBottomNow(el);
+        } else if (forceFollowCheck) {
+          syncVirtualScrollPositionRef.current?.();
+        }
+        lastClientHeightOnReconcile = el.clientHeight;
+        return;
+      }
+      const scrolledSinceFocus = userScrollIntentSeqRef.current !== focusUserScrollSeq;
+      if (
+        !savedWasNearBottom
+        && !followEligibleOnFocus
+        && !scrolledSinceFocus
+        && (viewportShrinking || (lastClientHeightOnReconcile > 0 && el.clientHeight < lastClientHeightOnReconcile))
+      ) {
+        const scrollHeight = el.scrollHeight;
+        const clientHeight = el.clientHeight;
+        lastClientHeightOnReconcile = clientHeight;
+        const targetTop = Math.max(0, scrollHeight - clientHeight - savedBottomOffset);
+        if (Math.abs(el.scrollTop - targetTop) > 0.5) {
+          markProgrammaticScroll();
+          el.scrollTop = targetTop;
+          lastScrollTopRef.current = targetTop;
+          syncVirtualScrollPositionRef.current?.();
+        }
+        lastScrollHeightRef.current = scrollHeight;
+        lastClientHeightRef.current = clientHeight;
+      }
+    };
+
+    const scheduleSettlePass = () => {
+      clearFollowUps();
+      followUpRafId = requestAnimationFrame(() => {
+        followUpRafId = null;
+        if (!isTouchInteracting() && userScrollIntentSeqRef.current === focusUserScrollSeq) {
+          reconcile(true);
+        }
+      });
+      settleTimerId = setTimeout(() => {
+        settleTimerId = null;
+        if (!isTouchInteracting() && userScrollIntentSeqRef.current === focusUserScrollSeq) {
+          reconcile(true);
+        }
+      }, 240);
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isPotentialKeyboardFocusTarget(e.target)) return;
       suppressLoadOlder();
+      viewportTransitionUntilRef.current = Date.now() + 600;
+      viewportShrinking = false;
+      focusUserScrollSeq = userScrollIntentSeqRef.current;
+      followEligibleOnFocus = autoScrollRef.current;
       if (autoScrollRef.current) {
         savedBottomOffset = 0;
         savedWasNearBottom = true;
+        // Skip synchronous scrollHeight reads when already auto-following.
+        if (settleTimerId !== null) clearTimeout(settleTimerId);
+        settleTimerId = setTimeout(() => {
+          settleTimerId = null;
+          if (!isTouchInteracting() && userScrollIntentSeqRef.current === focusUserScrollSeq) {
+            reconcile(true);
+          }
+        }, 240);
         return;
       }
       const el = scrollRef.current;
       if (!el) return;
+      lastClientHeightOnReconcile = el.clientHeight;
       savedBottomOffset = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
       savedWasNearBottom = savedBottomOffset < 150;
     };
-    const onResize = () => {
-      if (vv.height === prevHeight) return;
+
+    const onViewportChange = (isResize: boolean) => {
+      const nextHeight = vv.height;
+      const nextOffsetTop = vv.offsetTop ?? 0;
+      if (isResize && nextHeight === prevHeight && nextOffsetTop === prevOffsetTop) return;
       suppressLoadOlder();
+      viewportTransitionUntilRef.current = Date.now() + 600;
       if (resizeRafId !== null) return;
       resizeRafId = requestAnimationFrame(() => {
         resizeRafId = null;
         const latestHeight = vv.height;
-        if (latestHeight === prevHeight) return;
+        const latestOffsetTop = vv.offsetTop ?? 0;
         const shrinking = latestHeight < prevHeight;
+        const changed = latestHeight !== prevHeight || latestOffsetTop !== prevOffsetTop;
+        if (!changed) return;
         prevHeight = latestHeight;
-        const el = scrollRef.current;
-        if (!el) return;
-        if (savedWasNearBottom || autoScrollRef.current) {
-          scrollToBottom(false);
-        } else if (shrinking) {
-          const scrollHeight = el.scrollHeight;
-          const clientHeight = el.clientHeight;
-          const targetTop = Math.max(0, scrollHeight - clientHeight - savedBottomOffset);
-          el.scrollTop = targetTop;
-          lastScrollTopRef.current = targetTop;
-          lastScrollHeightRef.current = scrollHeight;
-          lastClientHeightRef.current = clientHeight;
+        prevOffsetTop = latestOffsetTop;
+        viewportShrinking = shrinking;
+        reconcile(false);
+        if (shrinking || autoScrollRef.current) {
+          scheduleSettlePass();
         }
       });
     };
+
+    const onResize = () => onViewportChange(true);
+    const onViewportScroll = () => onViewportChange(false);
+
     vv.addEventListener('resize', onResize);
+    vv.addEventListener('scroll', onViewportScroll);
     document.addEventListener('focusin', onFocusIn);
     return () => {
       if (resizeRafId !== null) {
         cancelAnimationFrame(resizeRafId);
         resizeRafId = null;
       }
+      clearFollowUps();
       vv.removeEventListener('resize', onResize);
+      vv.removeEventListener('scroll', onViewportScroll);
       document.removeEventListener('focusin', onFocusIn);
     };
-  }, []);
+  }, [preview]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -5610,6 +5716,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     userScrollUpUntilRef.current = 0;
     userPointerOrKeyScrollUntilRef.current = 0;
     pointerScrollActiveRef.current = false;
+    viewportTransitionUntilRef.current = 0;
     lastScrollHeightRef.current = 0;
     lastClientHeightRef.current = 0;
     readerAnchorRef.current = null;
@@ -5834,6 +5941,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     userScrollUpUntilRef.current = 0;
     userPointerOrKeyScrollUntilRef.current = 0;
     pointerScrollActiveRef.current = false;
+    viewportTransitionUntilRef.current = 0;
     pendingVisibleScrollToBottomRef.current = false;
     pendingEngageFollowRef.current = false;
     pendingGrowthRepinRef.current = false;
@@ -5904,6 +6012,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // still dragging/wheeling toward older content, handleScroll must not
     // re-engage follow just because they are (briefly) still within the
     // re-engage band of the bottom - the next stream pin would snap them back.
+    viewportTransitionUntilRef.current = 0;
+    userScrollIntentSeqRef.current += 1;
     userScrollUpUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     if (preview || !autoScrollRef.current) return;
     const el = scrollRef.current;
@@ -6020,6 +6130,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const onScrollbarTrack = e.clientX >= rect.left + el.clientWidth * rectScale;
     if (onScrollbarTrack || e.target === el) {
       clearActiveLocateSmooth();
+      viewportTransitionUntilRef.current = 0;
+      userScrollIntentSeqRef.current += 1;
       pointerScrollActiveRef.current = true;
       userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     }
@@ -6103,9 +6215,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // scroll intent (including browser clamping that lowers scrollTop before backfill),
     // re-pin via coalesced frame instead of misclassifying as a scroll-away.
     // Explicit coordinate jumps on unchanged geometry still disengage below.
+    const inViewportTransition = Date.now() < viewportTransitionUntilRef.current;
     const passiveLayoutShift = layoutChanged
       || pendingGrowthRepinRef.current
-      || awaitingInitialPin;
+      || awaitingInitialPin
+      || inViewportTransition;
     const hydrationGrowthLag = !preview
       && wasAutoFollowing
       && !hasExplicitUserScrollUp
@@ -6214,18 +6328,23 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       prevClientHeight = nextClientHeight;
       prevScrollHeight = nextScrollHeight;
       if (preview) return;
-      // If this resize was the pin banner toggling its own ~60px height, do NOT
-      // re-pin — the banner only appears because the user scrolled UP, so
-      // re-pinning would snap them back and (since that re-hides the banner)
-      // start the height-oscillation jitter loop. A genuine viewport resize
-      // (sub-session bar, keyboard) has no recent banner toggle and still pins.
-      if (Date.now() - bannerToggleAtRef.current < 300) return;
+      // If this resize was the pin banner toggling its own ~60px height without
+      // an active keyboard/viewport transition, do NOT re-pin — otherwise a genuine
+      // viewport/keyboard shrink still re-pins cleanly even if the banner flipped.
+      const inViewportTransition = Date.now() < viewportTransitionUntilRef.current;
+      if (!inViewportTransition && Date.now() - bannerToggleAtRef.current < 300) return;
       // Re-check follow state INSIDE the rAF: a user scroll-up that disengages
       // during the frame gap must still win, or we'd snap them back against
       // their intent.
       scheduleFollowFrame(() => {
-        if (autoScrollRef.current && !isTouchInteracting() && !hasActiveUserScrollIntent()) {
-          scrollToBottom(false);
+        if (!canPassiveBottomFollow() || !visibleRef.current) return;
+        const node = scrollRef.current;
+        if (!node) return;
+        const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
+        if (node.scrollTop < maxTop - 1) {
+          pinScrollToBottomNow(node);
+        } else {
+          syncVirtualScrollPositionRef.current?.();
         }
       });
     });
