@@ -279,4 +279,176 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
       expect(webBadge.textContent).toBe('voice.engine_web');
     });
   });
+
+  it('reactivates recording on short pointerDown->pointerUp->click after stopping system or builtin speech without aborting the prime', async () => {
+    const pointerOn = (mic: HTMLElement, type: string, id: number, x = 90, y = 100) => {
+      const eventName = ('on' + type.toLowerCase()) in mic ? type.toLowerCase() : type;
+      const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperty(ev, 'pointerId', { value: id });
+      fireEvent(mic, ev);
+    };
+
+    // 1. Apple SpeechRecognition ('system'): auto-start -> tap stop -> pointerDown->pointerUp->click reactivates with zero destructive stop in between
+    VoiceInput.setVoiceRecognitionEngine('system');
+    const onSend = vi.fn(() => 'accepted' as const);
+    const view = render(<VoiceOverlay open initialText="" onSend={onSend} onClose={vi.fn()} />);
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    const mic = () => screen.getByLabelText('voice.voice_input');
+
+    // Stop via short tap
+    pointerOn(mic(), 'PointerDown', 1);
+    pointerOn(mic(), 'PointerUp', 1);
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.stop).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+
+    // Reactivate via pointerDown -> lostpointercapture -> pointerUp -> click (<350ms)
+    bridges.platform.stop.mockClear();
+    pointerOn(mic(), 'PointerDown', 2);
+    pointerOn(mic(), 'LostPointerCapture', 2);
+    pointerOn(mic(), 'PointerUp', 2);
+    fireEvent.click(mic(), { detail: 1 });
+
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    expect(bridges.platform.stop).not.toHaveBeenCalled();
+
+    // 2. Natural listeningState: stopped -> tap mic reactivates
+    bridges.platform.listeners.listeningState?.({ status: 'stopped' });
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    bridges.platform.stop.mockClear();
+    pointerOn(mic(), 'PointerDown', 3);
+    pointerOn(mic(), 'PointerUp', 3);
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    expect(bridges.platform.stop).not.toHaveBeenCalled();
+
+    // 3. Error stop -> tap mic clears error and reactivates
+    bridges.platform.listeners.recognitionError?.({ message: 'network_lost' });
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    await waitFor(() => expect(document.querySelector('.voice-overlay-error')).not.toBeNull());
+    bridges.platform.stop.mockClear();
+    pointerOn(mic(), 'PointerDown', 4);
+    pointerOn(mic(), 'PointerUp', 4);
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    expect(document.querySelector('.voice-overlay-error')).toBeNull();
+
+    // 4. Manual text edit stops session -> tap mic reactivates
+    const ta = screen.getByRole('textbox') as HTMLTextAreaElement;
+    ta.value = 'typed edit';
+    fireEvent.input(ta);
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    bridges.platform.stop.mockClear();
+    await VoiceInput.prewarm({ requestPermission: false });
+    pointerOn(mic(), 'PointerDown', 5);
+    pointerOn(mic(), 'PointerUp', 5);
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(5));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    expect(bridges.platform.stop).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Double-tap with non-empty transcript still triggers Send and cancels any un-adopted prime
+    pointerOn(mic(), 'PointerDown', 51);
+    pointerOn(mic(), 'PointerUp', 51);
+    fireEvent.click(mic(), { detail: 1 }); // stops recording with 'typed edit' in textarea
+    await waitFor(() => expect(bridges.platform.stop).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    pointerOn(mic(), 'PointerDown', 52);
+    pointerOn(mic(), 'PointerUp', 52);
+    fireEvent.click(mic(), { detail: 2 });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith('typed edit');
+
+    view.unmount();
+    await VoiceInput.stopListening({ abort: true });
+
+    // 4b. Pro-enabled natural listeningState: stopped -> tap mic cancels background polish & reactivates cleanly
+    const polishTranscript = vi.fn(async () => ({ text: 'polished text' }));
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech' || name === 'ImcodesPro',
+      Plugins: { ImcodesPro: { polishTranscript } },
+    });
+    const proView = render(<VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(6));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    bridges.platform.listeners.partialResults?.({ matches: ['raw pro speech'], isFinal: false });
+    bridges.platform.listeners.listeningState?.({ status: 'stopped' });
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    await new Promise((r) => setTimeout(r, 0));
+    bridges.platform.stop.mockClear();
+    pointerOn(mic(), 'PointerDown', 53);
+    pointerOn(mic(), 'PointerUp', 53);
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(7));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    expect(bridges.platform.stop).not.toHaveBeenCalled();
+    proView.unmount();
+    await VoiceInput.stopListening({ abort: true });
+
+    // 5. Builtin StreamingSpeech (with startWithoutPrompt): hold-release stop -> short tap reactivates with zero start->stop->start cycle
+    vi.useFakeTimers();
+    try {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+      });
+      render(<VoiceOverlay open autoStartListening={false} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      // Hold >= 350ms -> release stops session
+      pointerOn(mic(), 'PointerDown', 6);
+      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(true);
+      pointerOn(mic(), 'PointerUp', 6);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.stop).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(false);
+
+      // Tap reactivates seamlessly without cancelling prime
+      bridges.streaming.stop.mockClear();
+      pointerOn(mic(), 'PointerDown', 7);
+      expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(20);
+      pointerOn(mic(), 'PointerUp', 7);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.stop).not.toHaveBeenCalled();
+      expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(2);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Tap to stop, then orphaned pointerDown -> pointerUp without click cancels prime after timeout
+      pointerOn(mic(), 'PointerDown', 8);
+      await vi.advanceTimersByTimeAsync(20);
+      pointerOn(mic(), 'PointerUp', 8);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.isListening()).toBe(false);
+
+      bridges.streaming.stop.mockClear();
+      pointerOn(mic(), 'PointerDown', 9);
+      expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(20);
+      pointerOn(mic(), 'PointerUp', 9);
+      expect(bridges.streaming.stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(130);
+      expect(bridges.streaming.stop).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

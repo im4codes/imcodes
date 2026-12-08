@@ -3818,4 +3818,188 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('recovers when native SpeechRecognition.start() transiently rejects "Speech recognition is already running." even if delayed listeningState stopped arrives during cleanup', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
+      let pluginRunning = false;
+      speechApi.start.mockImplementation(async () => {
+        if (pluginRunning) {
+          throw new Error('Speech recognition is already running.');
+        }
+        pluginRunning = true;
+        listeners.listeningState?.({ status: 'started' });
+        return {};
+      });
+      speechApi.stop.mockImplementation(async () => {
+        // Mirror SpeechRecognitionPlugin.swift: stop() resolves synchronously before DispatchQueue.main.async finishes teardown & emits stopped
+        setTimeout(() => {
+          pluginRunning = false;
+          listeners.listeningState?.({ status: 'stopped' });
+        }, 15);
+      });
+
+      const onError = vi.fn();
+      const listening: boolean[] = [];
+      await expect(VoiceInput.startListening(vi.fn(), (v) => listening.push(v), onError)).resolves.toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Simulate stop() returning before DispatchQueue.main.async tears down audioEngine
+      await VoiceInput.stopListening();
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(pluginRunning).toBe(true);
+
+      // Immediate reactivation (primed or direct) hits "already running", detaches listeners before stopping + settles 40ms, then succeeds
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      const restartPromise = VoiceInput.startListening(vi.fn(), (v) => listening.push(v), onError);
+
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(restartPromise).resolves.toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+      expect(speechApi.start).toHaveBeenCalledTimes(3); // initial, busy rejection, clean retry
+
+      // Ensure subsequent delayed events still flow cleanly to the recovered session (not orphaned by stopped event)
+      listeners.partialResults?.({ matches: ['recovered words'], isFinal: true });
+      expect(VoiceInput.isListening()).toBe(true);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('bounds retries and fails cleanly if SpeechRecognition stays permanently stuck already running', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
+      speechApi.start.mockRejectedValue(new Error('Speech recognition is already running.'));
+      const onError = vi.fn();
+      const promise = VoiceInput.startListening(vi.fn(), undefined, onError);
+      await vi.advanceTimersByTimeAsync(300);
+      await expect(promise).resolves.toBe(false);
+      // 1 initial attempt + 3 bounded retries
+      expect(speechApi.start).toHaveBeenCalledTimes(4);
+      expect(speechApi.stop).toHaveBeenCalledTimes(3);
+      expect(onError).toHaveBeenCalledWith('Speech recognition is already running.');
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reactivates remote voice in VoiceOverlay on short pointerDown->pointerUp->click after stopping without cancelling the primed PCM capture', async () => {
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    const { VoiceOverlay } = await import('../../src/components/VoiceOverlay.js');
+    const stopTrack = vi.fn();
+    const closeCtx = vi.fn(async () => {});
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] }));
+    vi.stubGlobal('Capacitor', undefined);
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia },
+      permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+      language: 'en-US',
+      languages: ['en-US'],
+    });
+    vi.stubGlobal('AudioContext', class {
+      sampleRate = 16_000;
+      state = 'running';
+      destination = {};
+      close = closeCtx;
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+      createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+    });
+
+    const provider = {
+      deviceId: 'remote-dev-1',
+      displayName: 'Remote ASR',
+      model: 'qwen3-1.7b',
+      modelLabel: 'Qwen3-ASR 1.7B',
+      ready: true,
+      busy: false,
+      shareScope: 'account' as const,
+      isOwnDevice: true,
+    };
+    remoteClient.resetRemoteVoiceClientForTesting({
+      primaryDeviceId: provider.deviceId,
+      fetchedAt: Date.now(),
+      providers: [provider],
+    });
+    const remoteRouteSpy = vi.spyOn(remoteClient, 'resolveRemoteVoiceRoute').mockResolvedValue({
+      route: 'remote',
+      targetDeviceId: provider.deviceId,
+      provider,
+    });
+    const cancelPrimeSpy = vi.spyOn(remoteClient, 'cancelRemoteVoiceCapturePrime');
+    const remoteStop = vi.fn(async () => {});
+    let startCount = 0;
+    const remoteStartSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementation(async (opts) => {
+      startCount += 1;
+      const handle = { stop: remoteStop };
+      opts.onCaptureStarted?.(handle);
+      return new Promise((resolve) => {
+        const origStop = handle.stop;
+        handle.stop = async (abort?: boolean) => {
+          await origStop(abort);
+          resolve({ ok: true, cancelled: false, aborted: Boolean(abort) });
+        };
+      });
+    });
+
+    const pointerOn = (mic: HTMLElement, type: string, id: number) => {
+      const eventName = ('on' + type.toLowerCase()) in mic ? type.toLowerCase() : type;
+      const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 60, clientY: 60 });
+      Object.defineProperty(ev, 'pointerId', { value: id });
+      fireEvent(mic, ev);
+    };
+
+    try {
+      await VoiceInput.prewarm({ requestPermission: false });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      render(h(VoiceOverlay, { open: true, initialText: '', onSend: vi.fn(() => 'accepted'), onClose: vi.fn() }));
+      await waitFor(() => expect(startCount).toBe(1));
+      await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+
+      const mic = () => document.querySelector('.voice-overlay-mic') as HTMLElement;
+
+      // Tap to stop
+      pointerOn(mic(), 'PointerDown', 1);
+      pointerOn(mic(), 'PointerUp', 1);
+      fireEvent.click(mic(), { detail: 1 });
+      await waitFor(() => expect(remoteStop).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+
+      // Clear spies before reactivation tap: pointerDown primes remote PCM, pointerUp must NOT abort prime before click
+      cancelPrimeSpy.mockClear();
+      stopTrack.mockClear();
+      getUserMedia.mockClear();
+      await new Promise((r) => setTimeout(r, 10));
+
+      pointerOn(mic(), 'PointerDown', 2);
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+      pointerOn(mic(), 'PointerUp', 2);
+      expect(cancelPrimeSpy).not.toHaveBeenCalled();
+      expect(stopTrack).not.toHaveBeenCalled();
+
+      fireEvent.click(mic(), { detail: 1 });
+      await waitFor(() => expect(startCount).toBe(2));
+      await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+      expect(cancelPrimeSpy).not.toHaveBeenCalled();
+      expect(stopTrack).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+      await VoiceInput.stopListening({ abort: true });
+      remoteRouteSpy.mockRestore();
+      remoteStartSpy.mockRestore();
+      cancelPrimeSpy.mockRestore();
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
 });

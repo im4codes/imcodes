@@ -1836,4 +1836,87 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('reactivates Web Speech in VoiceOverlay on pointerDown -> pointerUp -> click after stopping without aborting the primed instance', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const micBtn = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
+    inUserGesture = true;
+    fireEvent.pointerDown(micBtn, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(micBtn);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(instances).toHaveLength(1);
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('.voice-overlay-mic-active')).not.toBeNull();
+
+    const overlayMic = document.querySelector('.voice-overlay-mic') as HTMLButtonElement;
+    const micPointer = (type: string, pointerId: number) => {
+      const eventName = ('on' + type.toLowerCase()) in overlayMic ? type.toLowerCase() : type;
+      const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 50, clientY: 50 });
+      Object.defineProperty(ev, 'pointerId', { value: pointerId });
+      fireEvent(overlayMic, ev);
+    };
+
+    // Stop via mic tap
+    micPointer('PointerDown', 101);
+    micPointer('PointerUp', 101);
+    fireEvent.click(overlayMic, { detail: 1 });
+    expect(rec1.stop).toHaveBeenCalledTimes(1);
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('.voice-overlay-mic-active')).toBeNull();
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    // Wait outside double-tap window, then tap mic again: pointerDown primes inside gesture -> pointerUp -> click adopts WITHOUT abort()
+    await vi.advanceTimersByTimeAsync(400);
+    inUserGesture = true;
+    micPointer('PointerDown', 102);
+    inUserGesture = false;
+    expect(instances).toHaveLength(2);
+    const rec2 = instances[1];
+    expect(rec2.startCallDepthInsideGesture).toBe(true);
+    await vi.advanceTimersByTimeAsync(30);
+    micPointer('PointerUp', 102);
+    fireEvent.click(overlayMic, { detail: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(rec2.abort).not.toHaveBeenCalled();
+    expect(instances).toHaveLength(2);
+    rec2.onstart?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('.voice-overlay-mic-active')).not.toBeNull();
+    expect(VoiceInput.isListening()).toBe(true);
+
+    // Rapid empty double-tap still triggers toggle cleanly rather than dropping into empty send
+    micPointer('PointerDown', 103);
+    micPointer('PointerUp', 103);
+    fireEvent.click(overlayMic, { detail: 1 });
+    rec2.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(VoiceInput.isListening()).toBe(false);
+
+    micPointer('PointerDown', 104);
+    micPointer('PointerUp', 104);
+    fireEvent.click(overlayMic, { detail: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(instances).toHaveLength(3);
+    expect(instances[2].abort).not.toHaveBeenCalled();
+    instances[2].onstart?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(VoiceInput.isListening()).toBe(true);
+  });
 });

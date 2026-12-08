@@ -2210,6 +2210,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
   };
 
   try {
+    let listenersArmed = true;
     let attached = false;
     let initialPermCheckPromise: Promise<boolean> | null = null;
     let primedListeners: Promise<boolean> | null = null;
@@ -2230,10 +2231,10 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       if (supportsNativeSpeechStartWithoutPrompt(recognition)) {
         // Queue every listener registration before start on the same bridge.
         // Events can be handled as soon as they arrive, before the handles resolve.
-        primedListeners = attachSessionListeners(recognition, session);
+        primedListeners = attachSessionListeners(recognition, session, () => listenersArmed);
       } else {
         initialPermCheckPromise = startSilentNativePermCheck(recognition);
-        attached = await attachSessionListeners(recognition, session);
+        attached = await attachSessionListeners(recognition, session, () => listenersArmed);
       }
     } else {
       // Only wait on an active in-flight prewarm (to avoid duplicate OS permission prompts);
@@ -2261,7 +2262,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
           recognizer: recognition,
           isFallback: Boolean(session.isFallback || recognition !== primaryRecognition),
         }));
-        attached = await attachSessionListeners(recognition, session);
+        attached = await attachSessionListeners(recognition, session, () => listenersArmed);
       } else if (prewarmed && prewarmed.available) {
         recognition = prewarmed.effective;
         session.recognition = prewarmed.effective;
@@ -2269,7 +2270,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
           recognizer: recognition,
           isFallback: Boolean(session.isFallback || recognition !== primaryRecognition),
         }));
-        const listenerPromise = attachSessionListeners(recognition, session);
+        const listenerPromise = attachSessionListeners(recognition, session, () => listenersArmed);
         listenerPromise.catch(() => {});
         const perms = await withTimeout(
           recognition.requestPermissions(),
@@ -2306,7 +2307,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         attached = await listenerPromise;
       } else {
         let keepPrimaryListeners = true;
-        const listenerPromise = attachSessionListeners(recognition, session, () => keepPrimaryListeners);
+        const listenerPromise = attachSessionListeners(recognition, session, () => keepPrimaryListeners && listenersArmed);
         listenerPromise.catch(() => {});
         const [perms, available] = await Promise.all([
           withTimeout(
@@ -2356,7 +2357,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
             session.recognition = fallback;
             session.isFallback = true;
             setActiveVoiceService(buildLocalActiveService({ recognizer: fallback, isFallback: true }));
-            attached = await attachSessionListeners(recognition, session);
+            attached = await attachSessionListeners(recognition, session, () => listenersArmed);
             if (attached) {
               const fallbackEntry: PrewarmCacheEntry = {
                 primary: primaryRecognition,
@@ -2499,6 +2500,8 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         ? { initialPcmBase64: session.initialPcmBase64 }
         : {}),
     };
+    const isAlreadyRunningError = (err: unknown): boolean =>
+      /already\s*running/i.test(err instanceof Error ? err.message : String(err ?? ''));
     try {
       const start = awaitSessionStartCall(recognition, initialStartOpts, initialPermCheckPromise, primedListeners !== null);
       if (primedListeners) {
@@ -2523,73 +2526,131 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         retireNativeSessionOwnerIfNotStopping(session);
         return false;
       }
-      clearPrewarmCaches();
-      const timedOutPrimary = startErr instanceof VoiceTimeoutError;
-      const stopPrimaryPromise = timedOutPrimary
-        ? stopRecognitionOnceIfOwned(session, recognition)
-        : null;
-      const startMsg = startErr instanceof Error ? startErr.message : String(startErr ?? '');
-      if (!/permission|denied|not allowed/i.test(startMsg)) {
-        let fallbackResult = await resolveUsableFallbackRecognizerDetailed(
-          recognition,
-          () => !session.primed && isSessionStarting(),
-        );
-        if (!fallbackResult.recognizer && fallbackResult.skippedPermissionPrompt && !session.primed && isSessionStarting()) {
-          fallbackResult = await resolveUsableFallbackRecognizerDetailed(
+      let activeStartErr: unknown = startErr;
+      let recoveredAlreadyRunning = false;
+      if (isAlreadyRunningError(startErr)) {
+        if (primedListeners) {
+          await primedListeners.catch(() => false);
+        }
+        const retryWithoutPrompt = primedListeners !== null && supportsNativeSpeechStartWithoutPrompt(recognition);
+        for (const settleDelayMs of [40, 80, 120]) {
+          listenersArmed = false;
+          await cleanupSessionListeners(session);
+          session.startInvoked = false;
+          session.captureStarted = false;
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          await withTimeout(
+            Promise.resolve(recognition.stop()),
+            NATIVE_PREWARM_CALL_TIMEOUT_MS,
+            'Timed out stopping busy speech recognizer',
+          ).catch(() => {});
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, settleDelayMs));
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          listenersArmed = true;
+          const reattached = await attachSessionListeners(recognition, session, () => listenersArmed);
+          if (!reattached || !isSessionStarting() || _nativeSession !== session) {
+            throw new SilentSpeculativeAbortError();
+          }
+          try {
+            await awaitSessionStartCall(recognition, initialStartOpts, null, retryWithoutPrompt);
+            recoveredAlreadyRunning = true;
+            break;
+          } catch (retryErr) {
+            if (retryErr instanceof SilentSpeculativeAbortError) {
+              throw retryErr;
+            }
+            if (!isSessionStarting()) {
+              session.retired = true;
+              await cleanupSessionListeners(session);
+              if (_nativeSession === session) _nativeSession = null;
+              retireNativeSessionOwnerIfNotStopping(session);
+              return false;
+            }
+            activeStartErr = retryErr;
+            if (!isAlreadyRunningError(retryErr)) {
+              break;
+            }
+          }
+        }
+      }
+      if (!recoveredAlreadyRunning) {
+        clearPrewarmCaches();
+        const timedOutPrimary = activeStartErr instanceof VoiceTimeoutError;
+        const stopPrimaryPromise = timedOutPrimary
+          ? stopRecognitionOnceIfOwned(session, recognition)
+          : null;
+        const startMsg = activeStartErr instanceof Error ? activeStartErr.message : String(activeStartErr ?? '');
+        if (!/permission|denied|not allowed/i.test(startMsg)) {
+          let fallbackResult = await resolveUsableFallbackRecognizerDetailed(
             recognition,
             () => !session.primed && isSessionStarting(),
           );
-        }
-        const fallback = fallbackResult.recognizer;
-        if (fallback && isSessionStarting()) {
-          console.warn('[voice] custom offline speech start failed, falling back to platform recognizer:', startMsg);
-          await withTimeout(
-            stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
-            NATIVE_PREWARM_CALL_TIMEOUT_MS,
-            'Timed out stopping failed recognizer before fallback',
-          ).catch(() => {});
-          if (!isSessionStarting()) {
-            await cleanupSessionListeners(session);
-            if (_nativeSession === session) _nativeSession = null;
-            retireNativeSessionOwnerIfNotStopping(session);
-            return false;
+          if (!fallbackResult.recognizer && fallbackResult.skippedPermissionPrompt && !session.primed && isSessionStarting()) {
+            fallbackResult = await resolveUsableFallbackRecognizerDetailed(
+              recognition,
+              () => !session.primed && isSessionStarting(),
+            );
           }
-          await cleanupSessionListeners(session);
-          session.startInvoked = false;
-          recognition = fallback;
-          session.recognition = fallback;
-          session.isFallback = true;
-          setActiveVoiceService(buildLocalActiveService({ recognizer: fallback, isFallback: true }));
-          const fallbackPermCheckPromise = startSilentNativePermCheck(recognition);
-          const fallbackAttached = await attachSessionListeners(recognition, session);
-          if (!fallbackAttached || !isSessionStarting() || _nativeSession !== session) {
-            await cleanupSessionListeners(session);
-            if (_nativeSession === session) _nativeSession = null;
-            retireNativeSessionOwnerIfNotStopping(session);
-            return false;
-          }
-          const fallbackLocale = locale ?? pickWebAutoLocale();
-          const fallbackOpts = {
-            ...startOpts,
-            ...(fallbackLocale ? { language: fallbackLocale } : {}),
-          };
-          await awaitSessionStartCall(recognition, fallbackOpts, fallbackPermCheckPromise);
-        } else {
-          if (session.primed) {
+          const fallback = fallbackResult.recognizer;
+          if (fallback && isSessionStarting()) {
+            console.warn('[voice] custom offline speech start failed, falling back to platform recognizer:', startMsg);
             await withTimeout(
               stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
               NATIVE_PREWARM_CALL_TIMEOUT_MS,
-              'Timed out stopping failed recognizer',
+              'Timed out stopping failed recognizer before fallback',
             ).catch(() => {});
-            throw new SilentSpeculativeAbortError();
+            if (!isSessionStarting()) {
+              await cleanupSessionListeners(session);
+              if (_nativeSession === session) _nativeSession = null;
+              retireNativeSessionOwnerIfNotStopping(session);
+              return false;
+            }
+            listenersArmed = false;
+            await cleanupSessionListeners(session);
+            session.startInvoked = false;
+            recognition = fallback;
+            session.recognition = fallback;
+            session.isFallback = true;
+            setActiveVoiceService(buildLocalActiveService({ recognizer: fallback, isFallback: true }));
+            const fallbackPermCheckPromise = startSilentNativePermCheck(recognition);
+            listenersArmed = true;
+            const fallbackAttached = await attachSessionListeners(recognition, session, () => listenersArmed);
+            if (!fallbackAttached || !isSessionStarting() || _nativeSession !== session) {
+              await cleanupSessionListeners(session);
+              if (_nativeSession === session) _nativeSession = null;
+              retireNativeSessionOwnerIfNotStopping(session);
+              return false;
+            }
+            const fallbackLocale = locale ?? pickWebAutoLocale();
+            const fallbackOpts = {
+              ...startOpts,
+              ...(fallbackLocale ? { language: fallbackLocale } : {}),
+            };
+            await awaitSessionStartCall(recognition, fallbackOpts, fallbackPermCheckPromise);
+          } else {
+            if (session.primed) {
+              await withTimeout(
+                stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
+                NATIVE_PREWARM_CALL_TIMEOUT_MS,
+                'Timed out stopping failed recognizer',
+              ).catch(() => {});
+              throw new SilentSpeculativeAbortError();
+            }
+            if (fallbackResult.error) {
+              throw new Error(fallbackResult.error);
+            }
+            throw activeStartErr;
           }
-          if (fallbackResult.error) {
-            throw new Error(fallbackResult.error);
-          }
-          throw startErr;
+        } else {
+          throw activeStartErr;
         }
-      } else {
-        throw startErr;
       }
     }
 
