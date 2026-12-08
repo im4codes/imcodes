@@ -6381,7 +6381,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
           clientX: 180, clientY: 500, pointerId, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
         }));
-        await vi.advanceTimersByTimeAsync(240);
+        await vi.advanceTimersByTimeAsync(360);
         for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
           await vi.advanceTimersByTimeAsync(5);
         }
