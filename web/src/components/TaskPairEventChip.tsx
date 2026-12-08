@@ -191,6 +191,20 @@ export function TaskPairEventChip({
       progressionSteps.push({ label: meta.label, badgeClass: meta.badgeClass });
     }
   }
+  const visibleTrailSteps: Array<
+    | { key: string; kind: 'step'; label: string; badgeClass: string }
+    | { key: string; kind: 'ellipsis' }
+  > = progressionSteps.length > 3
+    ? [
+        { key: 'step-first', kind: 'step', ...progressionSteps[0]! },
+        { key: 'step-ellipsis', kind: 'ellipsis' },
+        { key: 'step-prev', kind: 'step', ...progressionSteps[progressionSteps.length - 2]! },
+      ]
+    : progressionSteps.slice(0, -1).map((step, index) => ({
+        key: `step-${index}`,
+        kind: 'step',
+        ...step,
+      }));
   const hasRoleMetadata = (typeof event.executor === 'string' && event.executor.length > 0)
     || (typeof event.auditor === 'string' && event.auditor.length > 0);
   const showRoles = !isAggregate && (normalizedVerb !== TASK_PAIR_NOTICE_VERB || hasRoleMetadata);
@@ -484,10 +498,12 @@ export function TaskPairEventChip({
             <span class="task-pair-card-progression" data-progression-count={progressionSteps.length}>
               {progressionSteps.length > 1 && (
                 <span class="task-pair-card-progression-trail">
-                  {progressionSteps.slice(0, -1).map((step, index) => (
-                    <span class="task-pair-card-progression-entry" key={`step-${index}`}>
+                  {visibleTrailSteps.map((entry, index) => (
+                    <span class="task-pair-card-progression-entry" key={entry.key}>
                       {index > 0 && <span class="task-pair-progression-arrow" aria-hidden="true">→</span>}
-                      <span class={`task-pair-progression-step status-${step.badgeClass}`}>{step.label}</span>
+                      {entry.kind === 'ellipsis'
+                        ? <span class="task-pair-progression-ellipsis" aria-hidden="true">…</span>
+                        : <span class={`task-pair-progression-step status-${entry.badgeClass}`}>{entry.label}</span>}
                     </span>
                   ))}
                 </span>

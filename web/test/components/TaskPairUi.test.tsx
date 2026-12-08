@@ -1890,6 +1890,104 @@ describe('TaskPairEventChip status colours', () => {
     expect(card.querySelector('.task-pair-card-history-note')?.textContent).toContain('Check Pair boundary');
   });
 
+  it('collapses middle progression steps with an ellipsis when distinct steps exceed 3 while keeping full history', () => {
+    const t0 = Date.UTC(2026, 0, 2, 3, 30, 0);
+    const makeStep = (idx: number, verb: string, toStatus: string) => ({
+      eventId: `col-${idx}`,
+      ts: t0 + idx * 60_000,
+      payload: { taskId: 'tsk_col', title: 'Multi-round progression task', verb, toStatus, writer: 'daemon' },
+    });
+
+    // <= 3 distinct steps (1, 2, 3): never collapses
+    for (const [events, expectedPast, expectedLatest, expectedArrows] of [
+      [[makeStep(1, 'DISPATCH', 'working')], [], 'taskPair.status.working', 0],
+      [[makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit')], ['taskPair.status.working'], 'taskPair.status.in_audit', 1],
+      [
+        [makeStep(1, 'DISPATCH', 'working'), makeStep(2, 'READY_FOR_AUDIT', 'in_audit'), makeStep(3, 'REWORK', 'rework')],
+        ['taskPair.status.working', 'taskPair.status.in_audit'],
+        'taskPair.status.rework',
+        2,
+      ],
+    ] as const) {
+      const { container } = render(
+        <TaskPairEventChip
+          eventId={events[events.length - 1]!.eventId}
+          timestamp={events[events.length - 1]!.ts}
+          payload={events[events.length - 1]!.payload}
+          mergedEvents={[...events]}
+        />,
+      );
+      const card = container.querySelector('.task-pair-event-card')!;
+      expect(card.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe(String(events.length));
+      expect(card.querySelector('.task-pair-progression-ellipsis')).toBeNull();
+      expect([...card.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent)).toEqual(expectedPast);
+      expect(card.querySelector('.task-pair-chip-status')?.textContent).toBe(expectedLatest);
+      expect(card.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(expectedArrows);
+    }
+
+    // 4 distinct steps: collapses the 1 middle step
+    const fourSteps = [
+      makeStep(1, 'QUEUE', 'queued'),
+      makeStep(2, 'DISPATCH', 'working'),
+      makeStep(3, 'READY_FOR_AUDIT', 'in_audit'),
+      makeStep(4, 'REWORK', 'rework'),
+    ];
+    const fourView = render(
+      <TaskPairEventChip
+        eventId="col-4"
+        timestamp={fourSteps[3]!.ts}
+        payload={fourSteps[3]!.payload}
+        mergedEvents={fourSteps}
+      />,
+    );
+    const fourCard = fourView.container.querySelector('.task-pair-event-card')!;
+    expect(fourCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('4');
+    expect([...fourCard.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent)).toEqual([
+      'taskPair.status.queued',
+      'taskPair.status.in_audit',
+    ]);
+    expect(fourCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    expect(fourCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.rework');
+    expect(fourCard.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(3);
+
+    // 6+ distinct steps (with consecutive duplicate statuses included): shows [first] -> ... -> [prev] -> [latest] and keeps all merged events in expanded history
+    const sixPlusEvents = [
+      makeStep(1, 'QUEUE', 'queued'),
+      makeStep(2, 'DISPATCH', 'working'),
+      makeStep(3, 'STARTED', 'working'),
+      makeStep(4, 'READY_FOR_AUDIT', 'in_audit'),
+      makeStep(5, 'REWORK', 'rework'),
+      makeStep(6, 'WORKING', 'working'),
+      makeStep(7, 'READY_FOR_AUDIT', 'in_audit'),
+      makeStep(8, 'PASS', 'passed'),
+    ];
+    const manyView = render(
+      <TaskPairEventChip
+        eventId="col-8"
+        timestamp={sixPlusEvents[7]!.ts}
+        payload={sixPlusEvents[7]!.payload}
+        mergedEvents={sixPlusEvents}
+      />,
+    );
+    const manyCard = manyView.container.querySelector('.task-pair-event-card')!;
+    expect(manyCard.getAttribute('data-merged-count')).toBe('8');
+    expect(manyCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('7');
+    expect([...manyCard.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent)).toEqual([
+      'taskPair.status.queued',
+      'taskPair.status.in_audit',
+    ]);
+    expect(manyCard.querySelector('.task-pair-progression-ellipsis')?.textContent).toBe('…');
+    expect(manyCard.querySelector('.task-pair-chip-status')?.textContent).toBe('taskPair.status.passed');
+    expect(manyCard.querySelectorAll('.task-pair-progression-arrow')).toHaveLength(3);
+    expect(manyCard.querySelector('.task-pair-card-progression')?.textContent).toBe(
+      'taskPair.status.queued→…→taskPair.status.in_audit→taskPair.status.passed',
+    );
+    expect(css).toContain('.task-pair-progression-ellipsis');
+
+    fireEvent.click(manyCard.querySelector('.task-pair-card-toggle')!);
+    expect(manyCard.querySelectorAll('.task-pair-card-history-item')).toHaveLength(8);
+  });
+
   it('applies display redaction to structured auditDetails summaries/reasons/validation in merged history when noticeText is absent', () => {
     const t0 = Date.UTC(2026, 0, 2, 4, 0, 0);
     const mergedEvents = [

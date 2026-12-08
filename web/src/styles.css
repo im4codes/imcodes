@@ -22412,6 +22412,7 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-progression-entry { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; }
 .task-pair-progression-latest { display: inline-flex; flex: 0 0 auto; max-width: 100%; align-items: center; gap: 4px; }
 .task-pair-progression-arrow { flex: 0 0 auto; color: #64748b; font-size: 10px; line-height: 1; user-select: none; }
+.task-pair-progression-ellipsis { display: inline-flex; flex: 0 0 auto; align-items: center; padding: 0 4px; border: 1px dashed rgba(148, 163, 184, 0.32); border-radius: 7px; color: #94a3b8; background: rgba(30, 41, 59, 0.32); font-size: 10px; font-weight: 700; line-height: 1.35; opacity: 0.82; user-select: none; }
 .task-pair-progression-step,
 .task-pair-card-history-status {
   display: inline-flex;
