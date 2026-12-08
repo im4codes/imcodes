@@ -259,11 +259,17 @@ describe('macOS remote-desktop executable entry points', () => {
       .map((line) => line.replace(/\/\/.*$/, ''))
       .join('\n');
     // WebRTC ICE credentials are bounded route-scoped authority and are
-    // intentionally consumed here. Remove only that exact expression before
-    // checking that no long-lived controlled-node credential crossed in.
+    // intentionally consumed here, and UnlockReplyResolution::kTypeSecret is
+    // the enum decision indicating a requested unlock may type the owner
+    // sign-in secret. Remove only those exact tokens before checking that no
+    // long-lived controlled-node credential crossed in.
     expect([...code.matchAll(/server\.credential/g)]).toHaveLength(1);
-    expect(code.replace(/server\.credential/g, ''))
-      .not.toMatch(/credential|api[_-]?key|secret|keychain/i);
+    expect([...code.matchAll(/macos::UnlockReplyResolution::kTypeSecret/g)]).toHaveLength(1);
+    expect(
+      code
+        .replace(/server\.credential/g, '')
+        .replace(/macos::UnlockReplyResolution::kTypeSecret/g, ''),
+    ).not.toMatch(/credential|api[_-]?key|secret|keychain/i);
     // getenv is used exactly once, through the single lookup helper.
     expect([...worker.matchAll(/std::getenv/g)]).toHaveLength(1);
   });
@@ -273,15 +279,20 @@ describe('macOS remote-desktop executable entry points', () => {
     // as the answer to an unlock this worker asked for, is typed only while
     // the Mac is still locked, and is wiped once typed.
     expect(worker).toContain('macos::ParseUnlockReplyFrame(');
-    expect(worker).toContain('route->sink->OnUnlockReply(reply.configured,\n                                       std::move(reply.sign_in_base64url));');
+    expect(worker).toMatch(
+      /route->sink->OnUnlockReply\(\s*reply\.request_id,\s*reply\.configured,\s*std::move\(reply\.sign_in_base64url\)\);/,
+    );
     expect(worker).toContain('WipeString(&reply.sign_in_base64url);');
     const reply = worker.slice(worker.indexOf('void WorkerTransportSink::OnUnlockReply('));
     const body = reply.slice(0, reply.indexOf('\n}\n'));
-    expect(body).toContain('pending && on_lock_screen');
+    expect(body).toMatch(/unlock_state_\.ResolveUnlockReply\([\s\S]*on_lock_screen/);
+    expect(body).toMatch(
+      /if\s*\(\s*resolution\s*==\s*macos::UnlockReplyResolution::kTypeSecret\s*\)\s*\{[\s\S]*TypeSignIn\(/,
+    );
     expect(body).toContain('WipeString(&decoded);');
     expect(body).toContain('WipeString(&sign_in);');
     // Only the unlock control asks for it, and it is rate bounded.
-    expect(worker).toContain('unlock_attempts_ms_.size() >= 10');
+    expect(worker).toContain('unlock_state_.attempts_ms.size() >= 10');
   });
 
   it('requires a live separate disclosure before admitting a route', async () => {
