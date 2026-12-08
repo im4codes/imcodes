@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { chmod, copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -6,6 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -20,6 +21,7 @@ import { validateMachineExecChunkFrame, validateMachineExecResultFrame } from '.
 import { buildEdgeArtifact, detectHostTargetKey, EDGE_TARGETS } from '../../scripts/build-edge-node.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const execFileAsync = promisify(execFile);
 
 function sha256Hex(buf: Buffer | string): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -206,7 +208,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
 
       const binDest = join(stateDir, 'bin', targetSpec.fileName);
       const svcDir = join(stateDir, 'svc');
-      const installOut = execFileSync(binaryPath, [
+      const { stdout: installOut } = await execFileAsync(binaryPath, [
         'install',
         '--no-os-register',
         '--credential', credPath,
