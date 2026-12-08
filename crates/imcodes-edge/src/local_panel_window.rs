@@ -2740,6 +2740,105 @@ pub fn resolve_linux_session_env_from_query(
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_window_process_patterns(profile: Option<&Path>) -> Vec<String> {
+    let mut patterns = Vec::new();
+    if let Some(p) = profile {
+        patterns.push(format!("--user-data-dir={}", p.to_string_lossy()));
+    }
+    patterns.push(format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"));
+    patterns
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxBrowserLaunchCandidate {
+    pub program: String,
+    pub args: Vec<String>,
+    pub grace_ms: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn resolve_linux_browser_launch_candidates_with<F>(
+    url: &str,
+    mut lookup: F,
+) -> Vec<LinuxBrowserLaunchCandidate>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !is_allowed_local_panel_url(url) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen_cmds: HashSet<(String, Vec<String>)> = HashSet::new();
+
+    let mut push_candidate = |program: String, args: Vec<String>, grace_ms: u64| {
+        if seen_cmds.insert((program.clone(), args.clone())) {
+            out.push(LinuxBrowserLaunchCandidate {
+                program,
+                args,
+                grace_ms,
+            });
+        }
+    };
+
+    if let Some(p) = lookup("xdg-open") {
+        push_candidate(p, vec![url.to_string()], 1_500);
+    }
+    if let Some(p) = lookup("gio") {
+        push_candidate(p, vec!["open".to_string(), url.to_string()], 1_500);
+    }
+    if let Some(p) = lookup("sensible-browser") {
+        push_candidate(p, vec![url.to_string()], 1_500);
+    }
+    if let Some(p) = lookup("x-www-browser") {
+        push_candidate(p, vec![url.to_string()], 1_500);
+    }
+
+    const DIRECT_BROWSERS: &[&str] = &[
+        "firefox",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "brave-browser",
+    ];
+    for name in DIRECT_BROWSERS {
+        if let Some(p) = lookup(name) {
+            push_candidate(p, vec![url.to_string()], 800);
+        }
+    }
+
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_which_in(name: &str, path_var: &str, extra_dirs: &[&str]) -> Option<String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    for dir in path_var.split(':').chain(extra_dirs.iter().copied()) {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(dir).join(name);
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        return Some(candidate.to_string_lossy().into_owned());
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn detect_wayland_socket_in_dir(dir: &Path) -> Option<String> {
     use std::os::unix::fs::FileTypeExt;
@@ -2872,19 +2971,11 @@ mod linux_impl {
         fn which(name: &str) -> Option<String> {
             let path_var = std::env::var("PATH")
                 .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-            for dir in path_var
-                .split(':')
-                .chain(["/opt/google/chrome", "/opt/microsoft/msedge", "/snap/bin", "/usr/bin"])
-            {
-                if dir.is_empty() {
-                    continue;
-                }
-                let candidate = Path::new(dir).join(name);
-                if candidate.is_file() {
-                    return Some(candidate.to_string_lossy().into_owned());
-                }
-            }
-            None
+            linux_which_in(
+                name,
+                &path_var,
+                &["/opt/google/chrome", "/opt/microsoft/msedge", "/snap/bin", "/usr/bin"],
+            )
         }
 
         fn started_at_ms(pid: u32) -> Option<u64> {
@@ -2899,11 +2990,12 @@ mod linux_impl {
             Some(now_epoch_ms().saturating_sub(secs.saturating_mul(1000)))
         }
 
-        fn spawn_as_desktop(
+        pub fn spawn_as_desktop_with_grace(
             program: &str,
             args: &[String],
             env_pairs: &[(String, String)],
             user: Option<&LinuxDesktopUserProfile>,
+            grace: Duration,
         ) -> bool {
             let mut cmd = std::process::Command::new(program);
             cmd.args(args)
@@ -2928,7 +3020,46 @@ mod linux_impl {
             let Ok(mut child) = cmd.spawn() else {
                 return false;
             };
-            wait_child_bounded_start(&mut child, Duration::from_millis(800))
+            wait_child_bounded_start(&mut child, grace)
+        }
+
+        fn spawn_as_desktop(
+            program: &str,
+            args: &[String],
+            env_pairs: &[(String, String)],
+            user: Option<&LinuxDesktopUserProfile>,
+        ) -> bool {
+            Self::spawn_as_desktop_with_grace(
+                program,
+                args,
+                env_pairs,
+                user,
+                Duration::from_millis(800),
+            )
+        }
+
+        pub fn open_default_browser_with<F>(
+            url: &str,
+            env_pairs: &[(String, String)],
+            user: Option<&LinuxDesktopUserProfile>,
+            lookup: F,
+        ) -> bool
+        where
+            F: FnMut(&str) -> Option<String>,
+        {
+            let candidates = resolve_linux_browser_launch_candidates_with(url, lookup);
+            for candidate in candidates {
+                if Self::spawn_as_desktop_with_grace(
+                    &candidate.program,
+                    &candidate.args,
+                    env_pairs,
+                    user,
+                    Duration::from_millis(candidate.grace_ms),
+                ) {
+                    return true;
+                }
+            }
+            false
         }
     }
 
@@ -2973,12 +3104,8 @@ mod linux_impl {
             let user = self.desktop_user();
             let profile = self.profile_dir(user.as_ref());
             Box::pin(async move {
-                let mut patterns = Vec::new();
-                if let Some(p) = profile {
-                    patterns.push(p.to_string_lossy().into_owned());
-                }
-                patterns.push(format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"));
-                for pat in patterns {
+                let self_pid = std::process::id();
+                for pat in linux_window_process_patterns(profile.as_deref()) {
                     let Ok(out) = std::process::Command::new("pgrep")
                         .args(["-f", "--", &pat])
                         .output()
@@ -2988,10 +3115,10 @@ mod linux_impl {
                     let mut pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
                         .split_whitespace()
                         .filter_map(|s| s.parse::<u32>().ok())
-                        .filter(|&p| p > 0)
+                        .filter(|&p| p > 0 && p != self_pid)
                         .collect();
                     pids.sort_unstable();
-                    if let Some(&pid) = pids.first() {
+                    for pid in pids {
                         if let Some(started_at_ms) = Self::started_at_ms(pid) {
                             return Some(WindowProcessInfo { pid, started_at_ms });
                         }
@@ -3108,24 +3235,19 @@ mod linux_impl {
         fn open_default_browser(&self, url: &str) -> BoxPanelFuture<'_, bool> {
             let url = url.to_string();
             Box::pin(async move {
+                if !is_allowed_local_panel_url(&url) {
+                    return false;
+                }
                 let user = self.desktop_user();
                 let accessible = accessible_x11_display_numbers(Path::new(X11_SOCKET_DIR)).await;
                 let Some(env_pairs) = self.session_env(user.as_ref(), &accessible) else {
                     return false;
                 };
-                let mut cmd = std::process::Command::new("xdg-open");
-                cmd.arg(&url)
-                    .env_clear()
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                for (k, v) in &env_pairs {
-                    cmd.env(k, v);
-                }
-                if let Some(ref u) = user {
-                    cmd.uid(u.uid).gid(u.gid);
-                }
-                cmd.status().is_ok_and(|s| s.success())
+                tokio::task::spawn_blocking(move || {
+                    Self::open_default_browser_with(&url, &env_pairs, user.as_ref(), Self::which)
+                })
+                .await
+                .unwrap_or(false)
             })
         }
     }
@@ -6454,5 +6576,176 @@ mod tests {
 
         srv.shutdown().await;
         let _ = fs::remove_dir_all(&lock_dir);
+    }
+
+    #[test]
+    fn linux_window_process_patterns_require_user_data_dir_flag() {
+        let profile = PathBuf::from("/home/ubuntu/.imcodes/local-panel-browser");
+        let patterns = linux_window_process_patterns(Some(&profile));
+        assert_eq!(
+            patterns,
+            vec![
+                "--user-data-dir=/home/ubuntu/.imcodes/local-panel-browser".to_string(),
+                format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"),
+            ]
+        );
+        // Shell/test command line mentioning the bare profile dir without --user-data-dir= must NOT match.
+        let shell_cmdline = "bash -c ls /home/ubuntu/.imcodes/local-panel-browser";
+        assert!(!shell_cmdline.contains(&patterns[0]));
+        let browser_args = build_local_panel_app_mode_args(&profile, true).join(" ");
+        assert!(browser_args.contains(&patterns[0]));
+
+        assert_eq!(
+            linux_window_process_patterns(None),
+            vec![format!("/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}")]
+        );
+    }
+
+    #[test]
+    fn linux_browser_fallback_chain_orders_openers_then_browsers_and_rejects_bad_urls() {
+        let url = local_panel_url();
+
+        // 1. All launchers present -> ordered xdg-open -> gio open -> sensible-browser -> x-www-browser -> firefox -> chromium family.
+        let all = resolve_linux_browser_launch_candidates_with(&url, |name| {
+            Some(format!("/usr/bin/{name}"))
+        });
+        let summary: Vec<(&str, Vec<&str>, u64)> = all
+            .iter()
+            .map(|c| {
+                (
+                    c.program.as_str(),
+                    c.args.iter().map(String::as_str).collect(),
+                    c.grace_ms,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("/usr/bin/xdg-open", vec![url.as_str()], 1_500),
+                ("/usr/bin/gio", vec!["open", url.as_str()], 1_500),
+                ("/usr/bin/sensible-browser", vec![url.as_str()], 1_500),
+                ("/usr/bin/x-www-browser", vec![url.as_str()], 1_500),
+                ("/usr/bin/firefox", vec![url.as_str()], 800),
+                ("/usr/bin/google-chrome", vec![url.as_str()], 800),
+                ("/usr/bin/google-chrome-stable", vec![url.as_str()], 800),
+                ("/usr/bin/chromium", vec![url.as_str()], 800),
+                ("/usr/bin/chromium-browser", vec![url.as_str()], 800),
+                ("/usr/bin/microsoft-edge", vec![url.as_str()], 800),
+                ("/usr/bin/microsoft-edge-stable", vec![url.as_str()], 800),
+                ("/usr/bin/brave-browser", vec![url.as_str()], 800),
+            ]
+        );
+
+        // 2. Host lacking xdg-open (only gio, sensible-browser, /snap/bin/firefox) -> falls back cleanly in order.
+        let ubuntu_minimal = resolve_linux_browser_launch_candidates_with(&url, |name| match name {
+            "gio" => Some("/usr/bin/gio".to_string()),
+            "sensible-browser" => Some("/usr/bin/sensible-browser".to_string()),
+            "firefox" => Some("/snap/bin/firefox".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            ubuntu_minimal,
+            vec![
+                LinuxBrowserLaunchCandidate {
+                    program: "/usr/bin/gio".into(),
+                    args: vec!["open".into(), url.clone()],
+                    grace_ms: 1_500,
+                },
+                LinuxBrowserLaunchCandidate {
+                    program: "/usr/bin/sensible-browser".into(),
+                    args: vec![url.clone()],
+                    grace_ms: 1_500,
+                },
+                LinuxBrowserLaunchCandidate {
+                    program: "/snap/bin/firefox".into(),
+                    args: vec![url.clone()],
+                    grace_ms: 800,
+                },
+            ]
+        );
+
+        // 3. Disallowed URLs fail closed cleanly.
+        assert!(
+            resolve_linux_browser_launch_candidates_with("http://evil.example/", |_| Some(
+                "/usr/bin/xdg-open".into()
+            ))
+            .is_empty()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_browser_fallback_executes_failing_openers_and_non_blocking_browser_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_linux_browser_fb_{}", Uuid::new_v4()));
+        let bin_dir = dir.join("bin");
+        let snap_dir = dir.join("snap");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let write_script = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        };
+
+        // Non-executable file with same name in primary PATH must be ignored in favor of executable snap fallback.
+        fs::write(bin_dir.join("firefox"), "#!/bin/sh\nexit 0\n").unwrap();
+        let pid_file = dir.join("firefox.pid");
+        write_script(
+            &snap_dir.join("firefox"),
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\necho \"$1\" > \"{}\"\nsleep 5\n",
+                pid_file.display(),
+                dir.join("firefox.url").display()
+            ),
+        );
+        let snap_ref = snap_dir.to_string_lossy().into_owned();
+        let bin_ref = bin_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            linux_which_in("firefox", &bin_ref, &[&snap_ref]),
+            Some(snap_dir.join("firefox").to_string_lossy().into_owned())
+        );
+
+        // Failing xdg-open + failing gio should fall through to non-blocking firefox spawn without hanging 5s.
+        let arg_log = dir.join("gio.args");
+        write_script(&bin_dir.join("xdg-open"), "#!/bin/sh\nexit 3\n");
+        write_script(
+            &bin_dir.join("gio"),
+            &format!("#!/bin/sh\nprintf '%s|%s' \"$1\" \"$2\" > \"{}\"\nexit 1\n", arg_log.display()),
+        );
+
+        let url = local_panel_url();
+        let env_pairs = vec![
+            ("PATH".to_string(), format!("{bin_ref}:{snap_ref}:/usr/bin:/bin")),
+            ("DISPLAY".to_string(), ":0".to_string()),
+        ];
+        let started = std::time::Instant::now();
+        let launched = linux_impl::LinuxPanelPlatform::open_default_browser_with(
+            &url,
+            &env_pairs,
+            None,
+            |name| linux_which_in(name, &bin_ref, &[&snap_ref]),
+        );
+        let elapsed = started.elapsed();
+        assert!(launched, "expected fallback to long-running firefox stub to succeed");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "detached browser fallback must not block for child exit (elapsed {elapsed:?})"
+        );
+        assert_eq!(fs::read_to_string(&arg_log).unwrap(), format!("open|{url}"));
+        assert_eq!(fs::read_to_string(dir.join("firefox.url")).unwrap().trim(), url);
+
+        if let Ok(pid_txt) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_txt.trim().parse::<libc::pid_t>() {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
