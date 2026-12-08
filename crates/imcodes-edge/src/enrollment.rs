@@ -79,6 +79,8 @@ pub struct EnrollmentPayload {
     pub abi_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_remote_desktop: Option<bool>,
 }
 
 /// Normalizes a server origin (`https://...`, or loopback `http://127.0.0.1` / `localhost` / `[::1]`).
@@ -130,6 +132,7 @@ pub fn validate_enrollment_payload(payload: &EnrollmentPayload) -> Result<Enroll
         enroll_token,
         abi_profile: payload.abi_profile.clone(),
         owner_name: payload.owner_name.clone(),
+        with_remote_desktop: payload.with_remote_desktop,
     })
 }
 
@@ -554,6 +557,7 @@ mod tests {
             enroll_token: "tok_abc123".to_string(),
             abi_profile: Some("edge".to_string()),
             owner_name: Some("owner".to_string()),
+            with_remote_desktop: None,
         }
     }
 
@@ -801,5 +805,32 @@ mod tests {
         assert!(leftover_tmps.is_empty(), "leftover tmp files found: {leftover_tmps:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_payload_with_remote_desktop_is_optional_and_preserved_across_validation_and_trailer() {
+        let legacy_json = r#"{"serverUrl":"https://im.example.com","enrollToken":"tok_legacy"}"#;
+        let legacy: EnrollmentPayload = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.with_remote_desktop, None);
+        let validated_legacy = validate_enrollment_payload(&legacy).unwrap();
+        assert_eq!(validated_legacy.with_remote_desktop, None);
+        let reserialized = serde_json::to_value(&validated_legacy).unwrap();
+        assert!(reserialized.get("withRemoteDesktop").is_none());
+
+        for flag in [true, false] {
+            let mut payload = sample_payload();
+            payload.with_remote_desktop = Some(flag);
+            let validated = validate_enrollment_payload(&payload).unwrap();
+            assert_eq!(validated.with_remote_desktop, Some(flag));
+
+            let serialized = serde_json::to_value(&validated).unwrap();
+            assert_eq!(serialized["withRemoteDesktop"], serde_json::Value::Bool(flag));
+
+            let trailer = encode_enrollment_trailer(&validated).unwrap();
+            let mut bin = b"\x7fELF_RD_PAYLOAD_TEST".to_vec();
+            bin.extend_from_slice(&trailer);
+            let (decoded, _) = decode_enrollment_trailer(&bin).unwrap().unwrap();
+            assert_eq!(decoded.with_remote_desktop, Some(flag));
+        }
     }
 }

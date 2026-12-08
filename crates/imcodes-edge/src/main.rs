@@ -71,6 +71,7 @@ fn should_install_remote_desktop_on_install(
     with_rd_flag: bool,
     no_rd_flag: bool,
     env_opt_in: bool,
+    payload_with_rd: Option<bool>,
 ) -> bool {
     if !feature_enabled || no_rd_flag {
         return false;
@@ -78,9 +79,63 @@ fn should_install_remote_desktop_on_install(
     match (os, arch) {
         ("win" | "windows", "x64") => true,
         ("mac" | "macos" | "darwin", "arm64" | "x64") => true,
-        ("linux", "x64") => with_rd_flag || env_opt_in,
+        ("linux", "x64") => with_rd_flag || env_opt_in || payload_with_rd == Some(true),
         _ => false,
     }
+}
+
+fn emit_install_note(json_output: bool, interactive_console: bool, msg: &str) {
+    if json_output {
+        return;
+    }
+    if interactive_console {
+        println!("{msg}");
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+fn format_install_linux_desktop_warning(
+    reason: remote_desktop::linux_desktop::LinuxDesktopProvisionFailure,
+    detail: Option<&str>,
+) -> String {
+    match detail {
+        Some(d) if !d.is_empty() => format!(
+            "IM.codes: warning: headless Linux desktop provisioning failed ({}): {d}",
+            reason.as_str()
+        ),
+        _ => format!(
+            "IM.codes: warning: headless Linux desktop provisioning unavailable ({})",
+            reason.as_str()
+        ),
+    }
+}
+
+async fn run_worker_install_attempt<F, Fut>(
+    cred: ControlledNodeCredential,
+    timeout: std::time::Duration,
+    install_fn: &mut F,
+) -> Result<remote_desktop::artifact::WorkerInstallOutcome, String>
+where
+    F: FnMut(
+        ControlledNodeCredential,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::time::Instant,
+    ) -> Fut,
+    Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+{
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deadline = std::time::Instant::now() + timeout;
+    let cancel_on_drop = remote_desktop::artifact::CancelOnDrop(cancel_flag.clone());
+    let timeout_res =
+        tokio::time::timeout(timeout, install_fn(cred, cancel_flag, deadline)).await;
+    drop(cancel_on_drop);
+    timeout_res.map_err(|_| {
+        format!(
+            "remote desktop installation timed out after {}s",
+            timeout.as_secs()
+        )
+    })
 }
 
 fn format_install_json_value(
@@ -96,7 +151,14 @@ fn format_install_json_value(
     })
 }
 
-async fn install_remote_desktop_on_install_with<F, Fut>(
+#[allow(clippy::too_many_arguments)]
+async fn install_remote_desktop_on_install_with_desktop<
+    F,
+    Fut,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+>(
     cred: Option<ControlledNodeCredential>,
     locale: &str,
     interactive_console: bool,
@@ -107,17 +169,26 @@ async fn install_remote_desktop_on_install_with<F, Fut>(
     with_rd_flag: bool,
     no_rd_flag: bool,
     env_opt_in: bool,
+    payload_with_rd: Option<bool>,
     timeout: std::time::Duration,
-    install_fn: F,
+    mut install_fn: F,
+    mut ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
 ) -> Result<bool, String>
 where
-    F: FnOnce(
+    F: FnMut(
         ControlledNodeCredential,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::time::Instant,
     ) -> Fut,
     Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>) -> FutEnsureDesktop,
+    FutEnsureDesktop:
+        std::future::Future<Output = Option<remote_desktop::linux_desktop::LinuxDesktopProvisionResult>>,
+    FDiscoverExe: FnOnce() -> Option<PathBuf>,
 {
+    use remote_desktop::linux_desktop::LinuxDesktopProvisionResult;
+
     if !should_install_remote_desktop_on_install(
         os,
         arch,
@@ -125,56 +196,102 @@ where
         with_rd_flag,
         no_rd_flag,
         env_opt_in,
+        payload_with_rd,
     ) {
         return Ok(false);
     }
     let Some(cred) = cred else {
         return Ok(false);
     };
-    if !json_output {
-        let status_msg = crate::install_report::remote_desktop_install_status(locale);
-        if interactive_console {
-            println!("{status_msg}");
-        } else {
-            eprintln!("{status_msg}");
-        }
-    }
-    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let deadline = std::time::Instant::now() + timeout;
-    let cancel_on_drop = remote_desktop::artifact::CancelOnDrop(cancel_flag.clone());
-    let timeout_res = tokio::time::timeout(timeout, install_fn(cred, cancel_flag, deadline)).await;
-    drop(cancel_on_drop);
-    match timeout_res {
-        Ok(outcome) if outcome.install_error_code.is_none() => Ok(true),
-        Ok(outcome) => {
-            let code = outcome.install_error_code.unwrap_or("unknown");
-            let msg = if outcome.reason.is_empty() {
-                code.to_string()
-            } else {
-                format!("{code}: {}", outcome.reason)
-            };
-            if !json_output && !interactive_console {
-                eprintln!(
-                    "IM.codes: warning: remote desktop installation failed ({msg}); you can install it from the IM.codes web UI."
-                );
-            }
-            Err(msg)
-        }
-        Err(_) => {
-            let msg = format!(
-                "remote desktop installation timed out after {}s",
-                timeout.as_secs()
-            );
+    emit_install_note(
+        json_output,
+        interactive_console,
+        &crate::install_report::remote_desktop_install_status(locale),
+    );
+
+    let mut outcome = match run_worker_install_attempt(cred.clone(), timeout, &mut install_fn).await
+    {
+        Ok(o) => o,
+        Err(msg) => {
             if !json_output && !interactive_console {
                 eprintln!(
                     "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
                 );
             }
-            Err(msg)
+            return Err(msg);
+        }
+    };
+
+    let mut desktop_provisioned_on_retry = false;
+    if os == "linux" && outcome.reason == "linux_worker_missing_shared_libs" {
+        match ensure_linux_desktop(None).await {
+            Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                emit_install_note(
+                    json_output,
+                    interactive_console,
+                    &format!(
+                        "IM.codes: configured headless Linux desktop session for user {user}; retrying remote desktop worker installation."
+                    ),
+                );
+                desktop_provisioned_on_retry = true;
+                match run_worker_install_attempt(cred, timeout, &mut install_fn).await {
+                    Ok(retry_outcome) => outcome = retry_outcome,
+                    Err(msg) => {
+                        if !json_output && !interactive_console {
+                            eprintln!(
+                                "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
+                            );
+                        }
+                        return Err(msg);
+                    }
+                }
+            }
+            Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                let warn = format_install_linux_desktop_warning(reason, detail.as_deref());
+                emit_install_note(json_output, interactive_console, &warn);
+            }
+            None => {}
         }
     }
+
+    if outcome.install_error_code.is_none() {
+        if os == "linux" && !desktop_provisioned_on_retry {
+            let worker_exe = discover_worker_exe();
+            match ensure_linux_desktop(worker_exe).await {
+                Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                    emit_install_note(
+                        json_output,
+                        interactive_console,
+                        &format!(
+                            "IM.codes: configured headless Linux desktop session for user {user}."
+                        ),
+                    );
+                }
+                Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                    let warn = format_install_linux_desktop_warning(reason, detail.as_deref());
+                    emit_install_note(json_output, interactive_console, &warn);
+                }
+                None => {}
+            }
+        }
+        return Ok(true);
+    }
+
+    let code = outcome.install_error_code.unwrap_or("unknown");
+    let msg = if outcome.reason.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {}", outcome.reason)
+    };
+    if !json_output && !interactive_console {
+        eprintln!(
+            "IM.codes: warning: remote desktop installation failed ({msg}); you can install it from the IM.codes web UI."
+        );
+    }
+    Err(msg)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn install_remote_desktop_on_install(
     cfg: &EdgeConfig,
     cred: Option<ControlledNodeCredential>,
@@ -185,9 +302,11 @@ async fn install_remote_desktop_on_install(
     with_rd_flag: bool,
     no_rd_flag: bool,
     env_opt_in: bool,
+    payload_with_rd: Option<bool>,
 ) -> Result<bool, String> {
-    let state_dir = cfg.state_dir.clone();
-    install_remote_desktop_on_install_with(
+    let install_state_dir = cfg.state_dir.clone();
+    let discover_state_dir = cfg.state_dir.clone();
+    install_remote_desktop_on_install_with_desktop(
         cred,
         locale,
         interactive_console,
@@ -198,16 +317,42 @@ async fn install_remote_desktop_on_install(
         with_rd_flag,
         no_rd_flag,
         env_opt_in,
+        payload_with_rd,
         std::time::Duration::from_secs(120),
-        move |c, cancel_flag, deadline| async move {
-            remote_desktop::artifact::install_or_refresh_platform_worker_with_deadline(
-                &state_dir,
-                &c,
+        move |c, cancel_flag, deadline| {
+            let state_dir = install_state_dir.clone();
+            async move {
+                remote_desktop::artifact::install_or_refresh_platform_worker_with_deadline(
+                    &state_dir,
+                    &c,
+                    None,
+                    cancel_flag,
+                    deadline,
+                )
+                .await
+            }
+        },
+        move |worker_path| async move {
+            #[cfg(target_os = "linux")]
+            {
+                remote_desktop::linux_desktop::ensure_linux_desktop_if_needed(
+                    worker_path.as_deref(),
+                )
+                .await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = worker_path;
+                None
+            }
+        },
+        move || {
+            remote_desktop::artifact::discover_installed_worker_state(
+                &discover_state_dir,
+                feature_enabled,
                 None,
-                cancel_flag,
-                deadline,
             )
-            .await
+            .executable_path
         },
     )
     .await
@@ -880,6 +1025,10 @@ async fn main() {
         let locale_for_rd = locale.clone();
         let feature_enabled = remote_desktop::is_remote_desktop_feature_enabled();
         let env_opt_in = env_install_remote_desktop_opt_in();
+        let payload_with_rd = explicit_payload
+            .as_ref()
+            .or(embedded_payload.as_ref())
+            .and_then(|p| p.with_remote_desktop);
         let outcome = execute_install_with(
             &cfg,
             platform,
@@ -925,6 +1074,7 @@ async fn main() {
                     with_remote_desktop,
                     no_remote_desktop,
                     env_opt_in,
+                    payload_with_rd,
                 )
                 .await
             },
@@ -1052,6 +1202,7 @@ mod tests {
             enroll_token: "tok_abc".to_string(),
             abi_profile: Some("edge".to_string()),
             owner_name: Some("Alice".to_string()),
+            with_remote_desktop: None,
         }
     }
 
@@ -1350,34 +1501,38 @@ mod tests {
             ("darwin", "x64"),
         ] {
             assert!(
-                should_install_remote_desktop_on_install(os, arch, true, false, false, false),
+                should_install_remote_desktop_on_install(os, arch, true, false, false, false, None),
                 "expected default ON for {os}/{arch}"
             );
             assert!(
-                !should_install_remote_desktop_on_install(os, arch, true, false, true, false),
+                !should_install_remote_desktop_on_install(os, arch, true, false, true, false, Some(true)),
                 "expected --no-remote-desktop OFF for {os}/{arch}"
             );
             assert!(
-                !should_install_remote_desktop_on_install(os, arch, false, false, false, false),
+                !should_install_remote_desktop_on_install(os, arch, false, false, false, false, Some(true)),
                 "expected feature disabled OFF for {os}/{arch}"
             );
             assert!(
-                !should_install_remote_desktop_on_install(os, arch, false, true, false, true),
+                !should_install_remote_desktop_on_install(os, arch, false, true, false, true, Some(true)),
                 "expected feature disabled to beat opt-in for {os}/{arch}"
             );
         }
 
-        // Linux x64 is optional: OFF by default, ON with flag or env, overridden by --no-remote-desktop / feature_enabled=false.
-        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, false, false, false));
-        assert!(should_install_remote_desktop_on_install("linux", "x64", true, true, false, false));
-        assert!(should_install_remote_desktop_on_install("linux", "x64", true, false, false, true));
-        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, true, true, true));
-        assert!(!should_install_remote_desktop_on_install("linux", "x64", false, true, false, true));
+        // Linux x64 is optional: OFF by default (and when payload has None/Some(false)),
+        // ON with --with-remote-desktop, env opt-in, or enrollment payload withRemoteDesktop=true,
+        // overridden by --no-remote-desktop / feature_enabled=false.
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, false, false, false, None));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, false, false, false, Some(false)));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, true, false, false, None));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, false, false, true, None));
+        assert!(should_install_remote_desktop_on_install("linux", "x64", true, false, false, false, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", true, true, true, true, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("linux", "x64", false, true, false, true, Some(true)));
 
-        // Unsupported arch (e.g., linux/arm64) always skips cleanly.
-        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, false, false, false));
-        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, true, false, true));
-        assert!(!should_install_remote_desktop_on_install("win", "arm64", true, true, false, true));
+        // Unsupported arch (e.g., linux/arm64) always skips cleanly even when payload sets true.
+        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, false, false, false, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("linux", "arm64", true, true, false, true, Some(true)));
+        assert!(!should_install_remote_desktop_on_install("win", "arm64", true, true, false, true, Some(true)));
 
         // Env flag parser accepts 1/true/yes/on and rejects 0/false/other.
         for truthy in ["1", "true", "TRUE", " yes ", "on"] {
@@ -1590,7 +1745,7 @@ mod tests {
             &|| Ok(()),
             &|| {},
             |cred| async move {
-                install_remote_desktop_on_install_with(
+                install_remote_desktop_on_install_with_desktop(
                     cred,
                     "en-US",
                     false,
@@ -1601,17 +1756,20 @@ mod tests {
                     false,
                     false,
                     false,
+                    None,
                     std::time::Duration::from_millis(80),
-                    move |_c, cancel_flag, deadline| async move {
-                        let cancel_ctx = remote_desktop::artifact::WorkerInstallCancelContext::new(
-                            cancel_flag,
-                            Some(deadline),
-                        );
-                        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-                        let entered_for_blocking = entered.clone();
-                        let stage_for_blocking = staging_clone;
-                        let done_for_blocking = unpack_done_clone;
-                        let join_res = tokio::task::spawn_blocking(move || {
+                    move |_c, cancel_flag, deadline| {
+                        let stage_for_blocking = staging_clone.clone();
+                        let done_for_blocking = unpack_done_clone.clone();
+                        async move {
+                            let cancel_ctx =
+                                remote_desktop::artifact::WorkerInstallCancelContext::new(
+                                    cancel_flag,
+                                    Some(deadline),
+                                );
+                            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+                            let entered_for_blocking = entered.clone();
+                            let join_res = tokio::task::spawn_blocking(move || {
                             {
                                 std::fs::create_dir_all(&stage_for_blocking).unwrap();
                                 let _guard = remote_desktop::artifact::StagingDirGuard::new(
@@ -1651,7 +1809,10 @@ mod tests {
                                 remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
                             ),
                         }
+                        }
                     },
+                    |_| async { None },
+                    || None,
                 )
                 .await
             },
@@ -1683,5 +1844,194 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!staging_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_install_desktop_provisioning_retries_missing_libs_stays_non_fatal_and_skips_headless() {
+        use remote_desktop::artifact::WorkerInstallOutcome;
+        use remote_desktop::linux_desktop::{
+            LinuxDesktopProvisionFailure, LinuxDesktopProvisionResult,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Linux headless edition (payload None / Some(false), no CLI/env opt-in) installs neither RD worker nor desktop.
+        for payload_rd in [None, Some(false)] {
+            let install_calls = AtomicUsize::new(0);
+            let desktop_calls = AtomicUsize::new(0);
+            let res = install_remote_desktop_on_install_with_desktop(
+                Some(sample_cred()),
+                "en-US",
+                false,
+                true,
+                "linux",
+                "x64",
+                true,
+                false,
+                false,
+                false,
+                payload_rd,
+                std::time::Duration::from_secs(5),
+                |_, _, _| {
+                    install_calls.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                },
+                |_| {
+                    desktop_calls.fetch_add(1, Ordering::SeqCst);
+                    async { None }
+                },
+                || None,
+            )
+            .await;
+            assert_eq!(res, Ok(false));
+            assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(desktop_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Payload withRemoteDesktop=true + --no-remote-desktop also skips everything.
+        let install_calls = AtomicUsize::new(0);
+        let desktop_calls = AtomicUsize::new(0);
+        let opted_out = install_remote_desktop_on_install_with_desktop(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            false,
+            "linux",
+            "x64",
+            true,
+            false,
+            true,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| {
+                install_calls.fetch_add(1, Ordering::SeqCst);
+                async { unreachable!() }
+            },
+            |_| {
+                desktop_calls.fetch_add(1, Ordering::SeqCst);
+                async { None }
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(opted_out, Ok(false));
+        assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(desktop_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Payload withRemoteDesktop=true on Linux x64 with linux_worker_missing_shared_libs
+        //    provisions desktop and retries worker install to Ok(true).
+        let install_calls = AtomicUsize::new(0);
+        let seen_worker_paths = std::sync::Mutex::new(Vec::<Option<PathBuf>>::new());
+        let retry_res = install_remote_desktop_on_install_with_desktop(
+            Some(sample_cred()),
+            "en-US",
+            false,
+            true,
+            "linux",
+            "x64",
+            true,
+            false,
+            false,
+            false,
+            Some(true),
+            std::time::Duration::from_secs(5),
+            |_, _, _| {
+                let attempt = install_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(
+                                remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    } else {
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                }
+            },
+            |path| {
+                seen_worker_paths.lock().unwrap().push(path);
+                async {
+                    Some(LinuxDesktopProvisionResult::Ok {
+                        user: "imcodes-desktop".to_string(),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+        )
+        .await;
+        assert_eq!(retry_res, Ok(true));
+        assert_eq!(install_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen_worker_paths.lock().unwrap(), vec![None]);
+
+        // 4. Successful RD worker install triggers ensure_linux_desktop(Some(worker_exe));
+        //    failure in desktop provisioning remains non-fatal (returns Ok(true)).
+        let install_calls = AtomicUsize::new(0);
+        let seen_worker_paths = std::sync::Mutex::new(Vec::<Option<PathBuf>>::new());
+        let non_fatal_res = install_remote_desktop_on_install_with_desktop(
+            Some(sample_cred()),
+            "zh-CN",
+            true,
+            false,
+            "linux",
+            "x64",
+            true,
+            true,
+            false,
+            false,
+            None,
+            std::time::Duration::from_secs(5),
+            |_, _, _| {
+                install_calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some("1.0.0".to_string()),
+                        target_version: Some("1.0.0".to_string()),
+                        artifact_sha256: None,
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                }
+            },
+            |path| {
+                seen_worker_paths.lock().unwrap().push(path);
+                async {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some("manual install needed".to_string()),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker")),
+        )
+        .await;
+        assert_eq!(non_fatal_res, Ok(true));
+        assert_eq!(install_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_worker_paths.lock().unwrap(),
+            vec![Some(PathBuf::from("/opt/imcodes/imcodes-rd-worker"))]
+        );
     }
 }
