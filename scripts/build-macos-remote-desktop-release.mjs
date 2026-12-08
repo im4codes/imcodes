@@ -126,7 +126,10 @@ export function signComponent(component, executablePath, dependencies = {}) {
 export async function notarizeComponents(input, dependencies = {}) {
   const notarize = dependencies.notarize ?? notarizeExecutableAsync;
   const { artifactRoot, components, notaryCredentials } = input;
-  const entries = await Promise.all(
+  // Wait for every started submission (and its `.notarize.zip` `finally` cleanup)
+  // to settle before propagating any failure so the CLI cannot exit early with
+  // orphaned child processes or temporary archives.
+  const settled = await Promise.allSettled(
     components.map(async (component) => [
       component.kind,
       await notarize({
@@ -135,7 +138,11 @@ export async function notarizeComponents(input, dependencies = {}) {
       }),
     ]),
   );
-  return Object.fromEntries(entries);
+  const firstRejection = settled.find((result) => result.status === 'rejected');
+  if (firstRejection) {
+    throw firstRejection.reason;
+  }
+  return Object.fromEntries(settled.map((result) => result.value));
 }
 
 /**

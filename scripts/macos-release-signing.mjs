@@ -519,12 +519,12 @@ function isRetryableNotarizationTransportError(error) {
   return NOTARIZATION_TRANSPORT_FAILURE.test(errorText(error));
 }
 
-function submitForNotarization(input) {
+function* notarizationSubmissionSteps(input) {
   const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
   try {
     if (!direct) {
       // `--keepParent` so the archive contains the bundle, not its contents.
-      run(MACOS_RELEASE_SIGNING_TOOLS.ditto, dittoArgs);
+      yield { type: 'run', tool: MACOS_RELEASE_SIGNING_TOOLS.ditto, args: dittoArgs };
     }
     // Retried, because the submission crosses the public internet and a single
     // TCP connect timeout otherwise destroys a release that has already spent
@@ -540,7 +540,8 @@ function submitForNotarization(input) {
     let lastError;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       try {
-        return parseNotarizationSubmission(run(MACOS_RELEASE_SIGNING_TOOLS.xcrun, submitArgs));
+        const output = yield { type: 'run', tool: MACOS_RELEASE_SIGNING_TOOLS.xcrun, args: submitArgs };
+        return parseNotarizationSubmission(output);
       } catch (error) {
         if (attempt === attempts || !isRetryableNotarizationTransportError(error)) throw error;
         lastError = error;
@@ -548,31 +549,51 @@ function submitForNotarization(input) {
     }
     throw lastError;
   } finally {
-    if (!direct) rmSync(uploadPath, { force: true });
+    if (!direct) {
+      yield { type: 'cleanup', path: uploadPath };
+    }
   }
+}
+
+function submitForNotarization(input) {
+  const steps = notarizationSubmissionSteps(input);
+  let next = steps.next();
+  while (!next.done) {
+    const step = next.value;
+    if (step.type === 'cleanup') {
+      const uploadPath = step.path;
+      rmSync(uploadPath, { force: true });
+      next = steps.next();
+    } else {
+      try {
+        next = steps.next(run(step.tool, step.args));
+      } catch (error) {
+        next = steps.throw(error);
+      }
+    }
+  }
+  return next.value;
 }
 
 async function submitForNotarizationAsync(input, dependencies = {}) {
   const execAsync = dependencies.runAsync ?? runAsync;
   const remove = dependencies.rm ?? ((path) => rmSync(path, { force: true }));
-  const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
-  try {
-    if (!direct) {
-      await execAsync(MACOS_RELEASE_SIGNING_TOOLS.ditto, dittoArgs);
-    }
-    let lastError;
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+  const steps = notarizationSubmissionSteps(input);
+  let next = steps.next();
+  while (!next.done) {
+    const step = next.value;
+    if (step.type === 'cleanup') {
+      await remove(step.path);
+      next = steps.next();
+    } else {
       try {
-        return parseNotarizationSubmission(await execAsync(MACOS_RELEASE_SIGNING_TOOLS.xcrun, submitArgs));
+        next = steps.next(await execAsync(step.tool, step.args));
       } catch (error) {
-        if (attempt === attempts || !isRetryableNotarizationTransportError(error)) throw error;
-        lastError = error;
+        next = steps.throw(error);
       }
     }
-    throw lastError;
-  } finally {
-    if (!direct) await remove(uploadPath);
   }
+  return next.value;
 }
 
 export function notarizeAndStaple(input) {

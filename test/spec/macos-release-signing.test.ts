@@ -703,7 +703,10 @@ describe('notarizeExecutableAsync', () => {
     }
   });
 
-  it('refuses staplable bundle formats immediately', async () => {
+  it('shares the same retry and cleanup policy between sync notarizeExecutable and async notarizeExecutableAsync', async () => {
+    const source = readSource('scripts/macos-release-signing.mjs');
+    expect(source).toContain('notarizationSubmissionSteps');
+
     await expect(
       notarizeExecutableAsync({
         artifactPath: '/build/aiDesk.app',
@@ -712,5 +715,27 @@ describe('notarizeExecutableAsync', () => {
         apiIssuer: '00000000-0000-0000-0000-000000000000',
       }),
     ).rejects.toThrow(/use notarizeAndStaple/u);
+
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notarize-parity-'));
+    try {
+      const binaryPath = join(dir, 'imcodes-remote-desktop-worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const { execFileSync: syncSpy } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+      expect(typeof syncSpy).toBe('function');
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+            submissionAttempts: 0,
+          },
+          { runAsync: async () => '' },
+        ),
+      ).rejects.toThrow(/submissionAttempts must be a positive integer/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

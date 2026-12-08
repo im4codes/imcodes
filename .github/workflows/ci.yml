@@ -1199,45 +1199,51 @@ jobs:
           # correct; a binary that signs and notarizes can still die on launch
           # without them, and that failure would otherwise reach users first.
           ./dist-node-exe/imcodes-node-macos --version
-      - name: Build and notarize the aiDesk application bundle
+      - name: Build, sign and notarize the aiDesk application bundle and disk image
         if: runner.os == 'macOS'
         env:
           IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
           IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
-          # Overlap standalone binary notarization with aiDesk.app notarization:
-          # Apple documents that a standalone binary gets a ticket without
-          # stapling, so it never mutates disk bytes, while aiDesk.app gets
-          # stapled and validated offline.
+          # Overlap standalone binary notarization across the entire APP -> DMG
+          # chain: Apple documents that a standalone binary gets a ticket without
+          # stapling, so it never mutates disk bytes while aiDesk.app is
+          # notarized/stapled first and then packaged into and notarized as a DMG.
           node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-node-macos &
           node_notary_pid=$!
-          # One signed bundle holding every helper that needs a permission, so
-          # macOS attributes Screen Recording and Accessibility to the app the
-          # person chose rather than to whatever launched a helper. Unlike the
-          # bare executable this one CAN carry its notarization ticket, so it
-          # verifies with no network.
-          # Built during `build:node-exe`, before the manifest recorded the
-          # helper archive's hash -- swapping the archive afterwards makes
-          # every consumer reject the set as tampered with.
-          APP="dist-node-exe/aiDesk.to by IM.codes.app"
-          node scripts/macos-release-signing.mjs notarize "$APP"
+          run_aidesk_app_and_dmg_notarization() {
+            set -euo pipefail
+            # One signed bundle holding every helper that needs a permission, so
+            # macOS attributes Screen Recording and Accessibility to the app the
+            # person chose rather than to whatever launched a helper. Unlike the
+            # bare executable this one CAN carry its notarization ticket, so it
+            # verifies with no network.
+            # Built during `build:node-exe`, before the manifest recorded the
+            # helper archive's hash -- swapping the archive afterwards makes
+            # every consumer reject the set as tampered with.
+            APP="dist-node-exe/aiDesk.to by IM.codes.app"
+            node scripts/macos-release-signing.mjs notarize "$APP"
+            # Built from the app as it now stands, which already carries its own
+            # stapled ticket -- so the app keeps verifying offline after being
+            # dragged out of the image. A disk image rather than a package: both
+            # can be stapled, but one is a drag and the other is a wizard.
+            DMG="$(node scripts/build-aidesk-app.mjs dmg dist-node-exe)"
+            node scripts/macos-release-signing.mjs notarize "$DMG"
+          }
+          fg_rc=0
+          bg_rc=0
+          set +e
+          (run_aidesk_app_and_dmg_notarization)
+          fg_rc=$?
           wait "$node_notary_pid"
+          bg_rc=$?
+          set -e
           # notarize already staples and validates with bounded CloudKit retries.
-      - name: Build, sign and notarize the aiDesk disk image
-        if: runner.os == 'macOS'
-        env:
-          IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
-          IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
-        run: |
-          set -euo pipefail
-          # Built from the app as it now stands, which already carries its own
-          # stapled ticket -- so the app keeps verifying offline after being
-          # dragged out of the image. A disk image rather than a package: both
-          # can be stapled, but one is a drag and the other is a wizard.
-          DMG="$(node scripts/build-aidesk-app.mjs dmg dist-node-exe)"
-          node scripts/macos-release-signing.mjs notarize "$DMG"
-          # notarize already staples and validates with bounded CloudKit retries.
+          if [ "$fg_rc" -ne 0 ]; then
+            exit "$fg_rc"
+          fi
+          exit "$bg_rc"
       # The macOS remote-desktop components. Without this the image ships a
       # macOS node that can self-upgrade but has no components to fetch: the
       # server answers `remote_desktop_worker_not_built` and macOS remote

@@ -11,6 +11,7 @@ import {
   notarizeComponents,
   signComponent,
 } from '../../scripts/build-macos-remote-desktop-release.mjs';
+import { notarizeExecutableAsync } from '../../scripts/macos-release-signing.mjs';
 import {
   MACOS_REMOTE_DESKTOP_BUILD_COMPONENT_ORDER,
   buildMacosRemoteDesktopBuildPlan,
@@ -480,6 +481,75 @@ describe('macOS remote-desktop release driver', () => {
       signingIdentity: SIGNING_IDENTITY,
       phase: 'bogus',
     })).rejects.toThrow(/unsupported macOS remote-desktop release phase/u);
+  });
+
+  it('waits for all sibling cleanups before rejecting when an early component fails', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-macos-rd-sibling-cleanup-'));
+    roots.push(root);
+    const artifactRoot = join(root, 'darwin-arm64');
+    await mkdir(artifactRoot, { recursive: true });
+    let verifyCalled = false;
+    let delayedCleanupFinished = false;
+    const removedZips: string[] = [];
+
+    await expect(
+      buildMacosRemoteDesktopRelease({
+        arch: 'arm64',
+        sdkRoot: root,
+        artifactRoot,
+        workerVersion: WORKER_VERSION,
+        teamId: TEAM_ID,
+        signingIdentity: SIGNING_IDENTITY,
+        notaryCredentials: {
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+        },
+        toolchain: TOOLCHAIN,
+      }, {
+        compile: async ({ fileNames }: { fileNames: string[] }) => {
+          for (const fileName of fileNames) {
+            await writeFile(join(artifactRoot, fileName), Buffer.from(`bytes:${fileName}`), { mode: 0o755 });
+          }
+        },
+        sign: () => {},
+        notarize: async ({ artifactPath, ...creds }: { artifactPath: string; apiKeyPath: string; apiKeyId: string; apiIssuer: string }) => {
+          const isEarlyFailure = artifactPath.endsWith('imcodes-remote-desktop-worker');
+          return notarizeExecutableAsync({ artifactPath, ...creds }, {
+            runAsync: async (tool: string) => {
+              if (tool.endsWith('ditto')) {
+                await writeFile(`${artifactPath}.notarize.zip`, 'zip');
+                return '';
+              }
+              if (isEarlyFailure) {
+                return JSON.stringify({ id: 'sub-early-fail', status: 'Invalid' });
+              }
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              return JSON.stringify({ id: 'sub-slow-sibling', status: 'Accepted' });
+            },
+            rm: async (path: string) => {
+              if (!isEarlyFailure) {
+                await new Promise((resolve) => setTimeout(resolve, 40));
+                delayedCleanupFinished = true;
+              }
+              removedZips.push(path);
+              await rm(path, { force: true });
+            },
+          });
+        },
+        verifyAll: async () => {
+          verifyCalled = true;
+          return {};
+        },
+      }),
+    ).rejects.toThrow(/notarization was not accepted/u);
+
+    expect(delayedCleanupFinished).toBe(true);
+    expect(removedZips).toHaveLength(4);
+    expect(verifyCalled).toBe(false);
+    const remainingEntries = await readdir(artifactRoot);
+    expect(remainingEntries.some((name) => name.endsWith('.notarize.zip'))).toBe(false);
+    expect(remainingEntries).not.toContain(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
   });
 
   it('forwards --host-toolchain-root through compileComponents when provided', async () => {
