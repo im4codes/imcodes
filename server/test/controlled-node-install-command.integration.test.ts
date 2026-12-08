@@ -189,9 +189,17 @@ describe('rendered installer script', () => {
     expect(win).toContain("if ($installHelp -match 'imcodes-edge install[^\\r\\n]*--json')");
     expect(win).toContain('& $binary install --enroll-stdin --json');
     expect(win).toContain('& $binary install --enroll-stdin\n');
-    // Non-interactive callers must observe non-zero exits on installer/preflight failures while interactive `irm | iex` returns cleanly.
+    // Non-interactive callers must observe non-zero exits on installer/preflight failures while interactive `irm | iex` returns cleanly,
+    // AND both modes must visibly print the installer exit code + hex NTSTATUS (never failing silently).
     expect(win).toContain('function Exit-ImcodesFailure');
+    expect(win).toContain('Write-Host ("IM.codes: installer exited with code $LASTEXITCODE (0x{0:X8})." -f ([int64]$LASTEXITCODE -band 0xFFFFFFFFL)) -ForegroundColor Red');
+    expect(win).toContain('0xC0000135L');
+    expect(win).toContain('Microsoft Visual C++ Runtime');
     expect(win).toContain('Exit-ImcodesFailure -Code $LASTEXITCODE');
+    const errPrintIdx = win.indexOf('IM.codes: installer exited with code $LASTEXITCODE');
+    const exitFailureIdx = win.indexOf('Exit-ImcodesFailure -Code $LASTEXITCODE');
+    expect(errPrintIdx).toBeGreaterThan(-1);
+    expect(exitFailureIdx).toBeGreaterThan(errPrintIdx);
     expect(win).toContain("Write-Host 'IM.codes: administrator rights are required.' -ForegroundColor Red\n      exit 1");
   });
 

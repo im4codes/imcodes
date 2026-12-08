@@ -67,6 +67,156 @@ function installedRustTargets() {
   }
 }
 
+const FORBIDDEN_WINDOWS_DYNAMIC_CRT_DLL_RE =
+  /^(?:vcruntime\d+(?:_\d+)?|msvcp\d+(?:_\d+)?|concrt\d+(?:_\d+)?|vcomp\d+)(?:d)?\.dll$/i;
+
+export function buildEncodedRustflagsForTriple(
+  triple,
+  {
+    repoRoot = REPO_ROOT,
+    cargoHome = process.env.CARGO_HOME || join(process.env.HOME || '', '.cargo'),
+    existingEncodedRustflags = process.env.CARGO_ENCODED_RUSTFLAGS,
+  } = {},
+) {
+  const flags = [
+    `--remap-path-prefix=${repoRoot}=/src`,
+    ...(cargoHome ? [`--remap-path-prefix=${cargoHome}=/cargo`] : []),
+    ...(existingEncodedRustflags ? String(existingEncodedRustflags).split('\x1f').filter(Boolean) : []),
+  ];
+  if (triple === 'x86_64-pc-windows-msvc') {
+    const hasCrtStatic = flags.some((flag, idx) =>
+      flag === '-Ctarget-feature=+crt-static'
+      || flag.includes('target-feature=+crt-static')
+      || (flag === '-C' && flags[idx + 1] === 'target-feature=+crt-static'),
+    );
+    if (!hasCrtStatic) {
+      flags.push('-C', 'target-feature=+crt-static');
+    }
+  }
+  return flags.join('\x1f');
+}
+
+export function listPeImportDlls(peBytes) {
+  const buf = Buffer.isBuffer(peBytes) ? peBytes : Buffer.from(peBytes);
+  if (buf.length < 0x40 || buf.readUInt16LE(0) !== 0x5a4d) {
+    throw new Error('Invalid PE binary: missing MZ header');
+  }
+  const eLfanew = buf.readUInt32LE(0x3c);
+  if (eLfanew + 24 > buf.length || buf.readUInt32LE(eLfanew) !== 0x00004550) {
+    throw new Error('Invalid PE binary: missing PE signature');
+  }
+  const numberOfSections = buf.readUInt16LE(eLfanew + 6);
+  const sizeOfOptionalHeader = buf.readUInt16LE(eLfanew + 20);
+  const optOff = eLfanew + 24;
+  if (sizeOfOptionalHeader < 2 || optOff + sizeOfOptionalHeader > buf.length) {
+    throw new Error('Invalid PE optional header bounds');
+  }
+  const magic = buf.readUInt16LE(optOff);
+  const numRvaOffset = magic === 0x010b ? 92 : magic === 0x020b ? 108 : -1;
+  if (numRvaOffset < 0 || numRvaOffset + 4 > sizeOfOptionalHeader) {
+    throw new Error(`Unsupported PE optional header magic: 0x${magic.toString(16)}`);
+  }
+  const numberOfRvaAndSizes = buf.readUInt32LE(optOff + numRvaOffset);
+  const dataDirStart = optOff + numRvaOffset + 4;
+  const optEnd = optOff + sizeOfOptionalHeader;
+  const secStart = optEnd;
+  if (secStart + numberOfSections * 40 > buf.length) {
+    throw new Error('Invalid PE section table bounds');
+  }
+
+  const sections = [];
+  for (let i = 0; i < numberOfSections; i += 1) {
+    const off = secStart + i * 40;
+    sections.push({
+      virtualSize: buf.readUInt32LE(off + 8),
+      virtualAddress: buf.readUInt32LE(off + 12),
+      sizeOfRawData: buf.readUInt32LE(off + 16),
+      pointerToRawData: buf.readUInt32LE(off + 20),
+    });
+  }
+
+  const rvaToOffset = (rva) => {
+    if (rva === 0) return null;
+    for (const sec of sections) {
+      const span = Math.max(sec.virtualSize, sec.sizeOfRawData);
+      if (rva >= sec.virtualAddress && rva < sec.virtualAddress + span) {
+        const delta = rva - sec.virtualAddress;
+        if (delta >= sec.sizeOfRawData) return null;
+        const raw = sec.pointerToRawData + delta;
+        return raw < buf.length ? raw : null;
+      }
+    }
+    return null;
+  };
+
+  const readCStringAtRva = (rva) => {
+    const start = rvaToOffset(rva);
+    if (start === null) return null;
+    const limit = Math.min(buf.length, start + 260);
+    let end = start;
+    while (end < limit && buf[end] !== 0) end += 1;
+    if (end === start) return null;
+    return buf.subarray(start, end).toString('utf8');
+  };
+
+  const dlls = [];
+  const seen = new Set();
+  const addDll = (name) => {
+    if (!name) return;
+    if (!seen.has(name)) {
+      seen.add(name);
+      dlls.push(name);
+    }
+  };
+
+  // IMAGE_DIRECTORY_ENTRY_IMPORT (index 1)
+  if (numberOfRvaAndSizes > 1 && dataDirStart + 16 <= optEnd) {
+    const importRva = buf.readUInt32LE(dataDirStart + 8);
+    let off = rvaToOffset(importRva);
+    while (off !== null && off + 20 <= buf.length) {
+      const oft = buf.readUInt32LE(off);
+      const ts = buf.readUInt32LE(off + 4);
+      const fwd = buf.readUInt32LE(off + 8);
+      const nameRva = buf.readUInt32LE(off + 12);
+      const ft = buf.readUInt32LE(off + 16);
+      if (oft === 0 && ts === 0 && fwd === 0 && nameRva === 0 && ft === 0) break;
+      addDll(readCStringAtRva(nameRva));
+      off += 20;
+    }
+  }
+
+  // IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13)
+  if (numberOfRvaAndSizes > 13 && dataDirStart + 14 * 8 <= optEnd) {
+    const delayRva = buf.readUInt32LE(dataDirStart + 13 * 8);
+    let off = rvaToOffset(delayRva);
+    while (off !== null && off + 32 <= buf.length) {
+      const grAttrs = buf.readUInt32LE(off);
+      const szName = buf.readUInt32LE(off + 4);
+      if (grAttrs === 0 && szName === 0) break;
+      if ((grAttrs & 1) !== 0 && szName !== 0) {
+        addDll(readCStringAtRva(szName));
+      }
+      off += 32;
+    }
+  }
+
+  return dlls;
+}
+
+export function assertWindowsBinaryHasNoDynamicCrtImports(peBytes, fileLabel = 'imcodes-edge.exe') {
+  const dlls = listPeImportDlls(peBytes);
+  const forbidden = dlls.filter((dll) => {
+    const base = dll.trim().split(/[\\/]/).pop() ?? dll;
+    return FORBIDDEN_WINDOWS_DYNAMIC_CRT_DLL_RE.test(base);
+  });
+  if (forbidden.length > 0) {
+    throw new Error(
+      `${fileLabel} unexpectedly imports dynamic MSVC runtime DLL(s): ${forbidden.join(', ')} (expected static CRT via -C target-feature=+crt-static)`,
+    );
+  }
+  return dlls;
+}
+
 function runCargoBuild(triple, rustflagsEnv, buildVersion) {
   const args = ['build', '--release', '-p', 'imcodes-edge', '--target', triple];
   const env = {
@@ -183,12 +333,6 @@ export async function buildEdgeArtifact({
   }
 
   const cargoHome = process.env.CARGO_HOME || join(process.env.HOME || '', '.cargo');
-  const remapFlags = [
-    `--remap-path-prefix=${REPO_ROOT}=/src`,
-    ...(cargoHome ? [`--remap-path-prefix=${cargoHome}=/cargo`] : []),
-    ...(process.env.CARGO_ENCODED_RUSTFLAGS ? process.env.CARGO_ENCODED_RUSTFLAGS.split('\x1f').filter(Boolean) : []),
-  ];
-  const encodedRustflags = remapFlags.join('\x1f');
 
   await mkdir(outDir, { recursive: true });
   const destPath = join(outDir, spec.fileName);
@@ -199,6 +343,11 @@ export async function buildEdgeArtifact({
     }
     const slices = [];
     for (const triple of spec.rustTriples) {
+      const encodedRustflags = buildEncodedRustflagsForTriple(triple, {
+        repoRoot: REPO_ROOT,
+        cargoHome,
+        existingEncodedRustflags: process.env.CARGO_ENCODED_RUSTFLAGS,
+      });
       runCargoBuild(triple, encodedRustflags, buildVersion);
       slices.push(join(REPO_ROOT, 'target', triple, 'release', spec.binName));
     }
@@ -211,9 +360,18 @@ export async function buildEdgeArtifact({
     signAndVerifyMacosExecutable(destPath, macosSigningIdentity);
   } else {
     const triple = spec.rustTriples[0];
+    const encodedRustflags = buildEncodedRustflagsForTriple(triple, {
+      repoRoot: REPO_ROOT,
+      cargoHome,
+      existingEncodedRustflags: process.env.CARGO_ENCODED_RUSTFLAGS,
+    });
     runCargoBuild(triple, encodedRustflags, buildVersion);
     const builtPath = join(REPO_ROOT, 'target', triple, 'release', spec.binName);
     await copyFile(builtPath, destPath);
+    if (spec.os === 'win') {
+      const peBytes = await readFile(destPath);
+      assertWindowsBinaryHasNoDynamicCrtImports(peBytes, spec.fileName);
+    }
     if (spec.os === 'win' && !smoke) {
       signAndVerifyWindowsExecutable(
         destPath,

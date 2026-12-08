@@ -710,6 +710,10 @@ __PUBLISHER_TRUST_SCRIPT__
       $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__
     }
     if ($LASTEXITCODE -ne 0) {
+      Write-Host ("IM.codes: installer exited with code $LASTEXITCODE (0x{0:X8})." -f ([int64]$LASTEXITCODE -band 0xFFFFFFFFL)) -ForegroundColor Red
+      if ($LASTEXITCODE -eq -1073741515 -or ([int64]$LASTEXITCODE -band 0xFFFFFFFFL) -eq 0xC0000135L) {
+        Write-Host 'IM.codes: a required system DLL (such as Microsoft Visual C++ Runtime) was not found.' -ForegroundColor Red
+      }
       Exit-ImcodesFailure -Code $LASTEXITCODE
       return
     }
