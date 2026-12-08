@@ -42,6 +42,8 @@ pub const AIDESK_PANEL_HOST_PLIST_KEY: &str = "AiDeskHostsPanelWindow";
 
 pub const LOCAL_PANEL_WINDOW_TITLE: &str = AIDESK_PRODUCT_NAME;
 pub const LOCAL_PANEL_WINDOW_STATE_FILE: &str = "local-panel-window.json";
+pub const LOCAL_PANEL_WINDOW_LOCK_FILE: &str = "local-panel-window.lock";
+pub const LOCAL_PANEL_RUNTIME_MISSING_FILE: &str = "aidesk-runtime-missing.json";
 pub const LOCAL_PANEL_PROFILE_DIR_ENV: &str = "IMCODES_LOCAL_PANEL_PROFILE_DIR";
 pub const LOCAL_PANEL_WINDOW_WIDTH: u32 = 960;
 pub const LOCAL_PANEL_WINDOW_HEIGHT: u32 = 640;
@@ -442,6 +444,139 @@ impl LocalPanelWindowStore for FileWindowRecordStore {
     }
 }
 
+/// Advisory lock file in `state_dir` coordinating concurrent CLI (`--open-local-panel`)
+/// and daemon (`POST /open-window`) launches so only one window/fallback is opened.
+struct StateDirWindowLockGuard {
+    path: PathBuf,
+    acquired: bool,
+}
+
+impl StateDirWindowLockGuard {
+    fn acquire(state_dir: &Path, timeout: Duration) -> Self {
+        let _ = fs::create_dir_all(state_dir);
+        let lock_path = state_dir.join(LOCAL_PANEL_WINDOW_LOCK_FILE);
+        if is_symlink_path(&lock_path) {
+            return Self {
+                path: lock_path,
+                acquired: false,
+            };
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Self {
+                        path: lock_path,
+                        acquired: true,
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Recover stale lock left behind by a crashed launcher (>30s old).
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Self {
+                            path: lock_path,
+                            acquired: false,
+                        };
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    return Self {
+                        path: lock_path,
+                        acquired: false,
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StateDirWindowLockGuard {
+    fn drop(&mut self) {
+        if self.acquired {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRuntimeMissingRecord {
+    pub path: String,
+    pub size: u64,
+    pub mtime_ms: u64,
+    pub until_ms: u64,
+}
+
+pub fn read_native_runtime_missing_until(
+    state_dir: &Path,
+    exe_path: &Path,
+    size: u64,
+    mtime_ms: u64,
+    now_ms: u64,
+) -> Option<u64> {
+    let rec_path = state_dir.join(LOCAL_PANEL_RUNTIME_MISSING_FILE);
+    if is_symlink_path(&rec_path) {
+        return None;
+    }
+    let raw = fs::read_to_string(&rec_path).ok()?;
+    let rec: NativeRuntimeMissingRecord = serde_json::from_str(&raw).ok()?;
+    if rec.path == exe_path.to_string_lossy()
+        && rec.size == size
+        && rec.mtime_ms == mtime_ms
+        && now_ms < rec.until_ms
+    {
+        Some(rec.until_ms)
+    } else {
+        None
+    }
+}
+
+pub fn write_native_runtime_missing_until(
+    state_dir: &Path,
+    exe_path: &Path,
+    size: u64,
+    mtime_ms: u64,
+    until_ms: u64,
+) {
+    let _ = fs::create_dir_all(state_dir);
+    let rec = NativeRuntimeMissingRecord {
+        path: exe_path.to_string_lossy().into_owned(),
+        size,
+        mtime_ms,
+        until_ms,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&rec) {
+        let _ = atomic_write_bytes(
+            &state_dir.join(LOCAL_PANEL_RUNTIME_MISSING_FILE),
+            &bytes,
+            false,
+        );
+    }
+}
+
+pub fn clear_native_runtime_missing(state_dir: &Path) {
+    let _ = fs::remove_file(state_dir.join(LOCAL_PANEL_RUNTIME_MISSING_FILE));
+}
+
+pub fn decode_windows_result_text(raw: &str) -> &str {
+    raw.trim_start_matches('\u{FEFF}').trim()
+}
+
 // ---------------------------------------------------------------------------
 // Manifest & Sidecar Verification (aidesk-local-ui)
 // ---------------------------------------------------------------------------
@@ -623,8 +758,34 @@ pub fn verify_aidesk_local_ui_dir_with(
     auth_verifier: &dyn WindowsAuthenticodeVerifier,
     now_ms: u64,
 ) -> Result<VerifiedAideskLocalUi, String> {
+    verify_aidesk_local_ui_dir_with_protection(
+        dir,
+        expected_os,
+        expected_arch,
+        compiled_signer_pin,
+        auth_verifier,
+        default_sidecar_dir_protected,
+        now_ms,
+    )
+}
+
+pub fn verify_aidesk_local_ui_dir_with_protection<FProt>(
+    dir: &Path,
+    expected_os: &str,
+    expected_arch: &str,
+    compiled_signer_pin: Option<&str>,
+    auth_verifier: &dyn WindowsAuthenticodeVerifier,
+    is_dir_protected: FProt,
+    now_ms: u64,
+) -> Result<VerifiedAideskLocalUi, String>
+where
+    FProt: Fn(&Path) -> bool,
+{
     if is_symlink_path(dir) {
         return Err("sidecar_dir_symlink_refused".to_string());
+    }
+    if !is_dir_protected(dir) {
+        return Err("aidesk_sidecar_dir_unprotected".to_string());
     }
     let exe_path = dir.join(aidesk_local_ui_executable_filename(expected_os));
     let manifest_path = dir.join(AIDESK_LOCAL_UI_MANIFEST_FILENAME);
@@ -901,6 +1062,119 @@ pub fn next_sidecar_refresh_delay_ms(reason: AideskLocalUiRefreshReason, failure
     delay.min(SIDECAR_REFRESH_SETTLED_INTERVAL_MS)
 }
 
+pub fn is_windows_icacls_output_protected(output: &str) -> bool {
+    let mut saw_ace = false;
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Successfully processed")
+            || trimmed.starts_with("Failed processing")
+        {
+            continue;
+        }
+        // icacls format: "<optional path> <PRINCIPAL>:(OI)(CI)(RX)"
+        let Some(colon_pos) = trimmed.rfind(":(") else {
+            continue;
+        };
+        let prefix = trimmed[..colon_pos].trim();
+        let perms_part = &trimmed[colon_pos + 1..];
+        if !perms_part.starts_with('(') {
+            continue;
+        }
+        // Extract principal (strip leading path on the first line by looking for known
+        // Windows account prefix or last whitespace boundary after drive/dir path).
+        let principal = if let Some(idx) = prefix.rfind("NT AUTHORITY\\") {
+            &prefix[idx..]
+        } else if let Some(idx) = prefix.rfind("BUILTIN\\") {
+            &prefix[idx..]
+        } else if let Some(idx) = prefix.rfind("CREATOR OWNER") {
+            &prefix[idx..]
+        } else if let Some(idx) = prefix.rfind("Everyone") {
+            &prefix[idx..]
+        } else if let Some(idx) = prefix.rfind(' ') {
+            &prefix[idx + 1..]
+        } else {
+            prefix
+        };
+        saw_ace = true;
+        let p_upper = principal.trim().to_ascii_uppercase();
+        let is_privileged = matches!(
+            p_upper.as_str(),
+            "NT AUTHORITY\\SYSTEM"
+                | "BUILTIN\\ADMINISTRATORS"
+                | "CREATOR OWNER"
+                | "S-1-5-18"
+                | "S-1-5-32-544"
+        );
+        if is_privileged {
+            continue;
+        }
+        // Check all parenthesized tokens after ':' for any write/modify/full/delete/take-ownership rights.
+        let mut rest = perms_part;
+        while let Some(open) = rest.find('(') {
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find(')') else {
+                return false;
+            };
+            let token = after_open[..close].trim();
+            for item in token.split(',') {
+                let perm = item.trim().to_ascii_uppercase();
+                // Inheritance flags & read-only tokens are safe; anything else with write/modify/full fails closed.
+                if matches!(
+                    perm.as_str(),
+                    "OI" | "CI" | "IO" | "NP" | "I" | "RX" | "R" | "RD" | "REA" | "X" | "RC" | "S" | "N" | ""
+                ) {
+                    continue;
+                }
+                return false;
+            }
+            rest = &after_open[close + 1..];
+        }
+    }
+    saw_ace
+}
+
+#[cfg(windows)]
+fn is_windows_sidecar_dir_protected(dir: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if is_symlink_path(dir) || !dir.is_dir() {
+        return false;
+    }
+    let sys_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
+    let Ok(out) = std::process::Command::new(icacls)
+        .arg(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    is_windows_icacls_output_protected(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(windows))]
+fn is_windows_sidecar_dir_protected(dir: &Path) -> bool {
+    !is_symlink_path(dir) && dir.is_dir()
+}
+
+fn default_sidecar_dir_protected(dir: &Path) -> bool {
+    if is_symlink_path(dir) || !dir.is_dir() {
+        return false;
+    }
+    if let Some(parent) = dir.parent() {
+        if is_symlink_path(parent) {
+            return false;
+        }
+    }
+    is_windows_sidecar_dir_protected(dir)
+}
+
 #[cfg(windows)]
 fn lockdown_windows_sidecar_dir(dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -967,6 +1241,41 @@ pub async fn refresh_aidesk_local_ui_sidecar_with<FLock>(
 where
     FLock: Fn(&Path) -> Result<(), String>,
 {
+    refresh_aidesk_local_ui_sidecar_full_with(
+        client,
+        cred,
+        exec_dir,
+        platform_os,
+        platform_arch,
+        compiled_signer_pin,
+        auth_verifier,
+        &lock_down_dir,
+        default_sidecar_dir_protected,
+        |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
+        allow_insecure_http_for_test,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_aidesk_local_ui_sidecar_full_with<FLock, FProt, FRename>(
+    client: &reqwest::Client,
+    cred: &ControlledNodeCredential,
+    exec_dir: &Path,
+    platform_os: &str,
+    platform_arch: &str,
+    compiled_signer_pin: Option<&str>,
+    auth_verifier: &dyn WindowsAuthenticodeVerifier,
+    lock_down_dir: FLock,
+    check_dir_protected: FProt,
+    rename_dir: FRename,
+    allow_insecure_http_for_test: bool,
+) -> AideskLocalUiRefreshOutcome
+where
+    FLock: Fn(&Path) -> Result<(), String>,
+    FProt: Fn(&Path) -> bool,
+    FRename: Fn(&Path, &Path) -> Result<(), String>,
+{
     if platform_os != "win32" || platform_arch != "x64" {
         return AideskLocalUiRefreshOutcome {
             updated: false,
@@ -978,6 +1287,21 @@ where
 
     let final_dir = aidesk_local_ui_dir(exec_dir, "win32", "x64");
     let parent_dir = exec_dir.join(AIDESK_LOCAL_UI_ARTIFACT_DIRECTORY);
+    let backup_dir = parent_dir.join("win32-x64.previous");
+
+    // Recover the previous generation FIRST if a prior swap crashed after moving final_dir -> backup_dir.
+    if !final_dir.exists() && backup_dir.exists() {
+        if rename_dir(&backup_dir, &final_dir).is_err() {
+            return AideskLocalUiRefreshOutcome {
+                updated: false,
+                reason: AideskLocalUiRefreshReason::HostInUse,
+                installed_version: None,
+                target_version: None,
+            };
+        }
+        let _ = lock_down_dir(&final_dir);
+    }
+
     let installed = read_installed_sidecar_manifest(&final_dir);
     let installed_ver = installed.as_ref().map(|m| m.version.clone());
 
@@ -1063,16 +1387,20 @@ where
 
     if let Some(ref cur) = installed {
         if cur.sha256 == wanted.sha256 {
-            if verify_aidesk_local_ui_dir_with(
+            if verify_aidesk_local_ui_dir_with_protection(
                 &final_dir,
                 "win32",
                 "x64",
                 compiled_signer_pin,
                 auth_verifier,
+                &check_dir_protected,
                 now_epoch_ms(),
             )
             .is_ok()
             {
+                if backup_dir.exists() {
+                    let _ = fs::remove_dir_all(&backup_dir);
+                }
                 return AideskLocalUiRefreshOutcome {
                     updated: false,
                     reason: AideskLocalUiRefreshReason::Current,
@@ -1218,12 +1546,13 @@ where
         };
     }
 
-    if verify_aidesk_local_ui_dir_with(
+    if verify_aidesk_local_ui_dir_with_protection(
         &staged_dir,
         "win32",
         "x64",
         compiled_signer_pin,
         auth_verifier,
+        |_| true,
         now_epoch_ms(),
     )
     .is_err()
@@ -1253,15 +1582,38 @@ where
             target_version: target_ver,
         };
     }
-    let _ = lock_down_dir(&parent_dir);
-
-    let backup_dir = parent_dir.join("win32-x64.previous");
-    if backup_dir.exists() {
-        let _ = fs::remove_dir_all(&backup_dir);
+    if lock_down_dir(&parent_dir).is_err() {
+        return AideskLocalUiRefreshOutcome {
+            updated: false,
+            reason: AideskLocalUiRefreshReason::AclFailed,
+            installed_version: installed_ver,
+            target_version: target_ver,
+        };
     }
+
+    // Preserve any redundant previous backup outside the backup slot until the new
+    // generation is confirmed installed & protected.
+    let stale_backup_dir = if backup_dir.exists() && final_dir.exists() {
+        let stale = parent_dir.join(format!("win32-x64.previous.stale-{}", Uuid::new_v4()));
+        if rename_dir(&backup_dir, &stale).is_err() {
+            return AideskLocalUiRefreshOutcome {
+                updated: false,
+                reason: AideskLocalUiRefreshReason::HostInUse,
+                installed_version: installed_ver,
+                target_version: target_ver,
+            };
+        }
+        Some(stale)
+    } else {
+        None
+    };
+
     let mut moved_aside = false;
     if final_dir.exists() {
-        if fs::rename(&final_dir, &backup_dir).is_err() {
+        if rename_dir(&final_dir, &backup_dir).is_err() {
+            if let Some(ref stale) = stale_backup_dir {
+                let _ = fs::rename(stale, &backup_dir);
+            }
             return AideskLocalUiRefreshOutcome {
                 updated: false,
                 reason: AideskLocalUiRefreshReason::HostInUse,
@@ -1271,9 +1623,12 @@ where
         }
         moved_aside = true;
     }
-    if fs::rename(&staged_dir, &final_dir).is_err() {
+
+    if rename_dir(&staged_dir, &final_dir).is_err() {
         if moved_aside {
             let _ = fs::rename(&backup_dir, &final_dir);
+        } else if let Some(ref stale) = stale_backup_dir {
+            let _ = fs::rename(stale, &backup_dir);
         }
         return AideskLocalUiRefreshOutcome {
             updated: false,
@@ -1281,6 +1636,34 @@ where
             installed_version: installed_ver,
             target_version: target_ver,
         };
+    }
+
+    // Final-path protection & verification is mandatory before declaring success; roll back
+    // to the previous generation if ACL protection or verification fails on final_dir.
+    if lock_down_dir(&final_dir).is_err() || !check_dir_protected(&final_dir) {
+        let _ = fs::rename(&final_dir, &staged_dir);
+        if final_dir.exists() {
+            let _ = fs::remove_dir_all(&final_dir);
+        }
+        if moved_aside {
+            let _ = fs::rename(&backup_dir, &final_dir);
+        } else if let Some(ref stale) = stale_backup_dir {
+            let _ = fs::rename(stale, &backup_dir);
+        }
+        return AideskLocalUiRefreshOutcome {
+            updated: false,
+            reason: AideskLocalUiRefreshReason::AclFailed,
+            installed_version: installed_ver,
+            target_version: target_ver,
+        };
+    }
+
+    // New generation is confirmed & protected: remove redundant backups cleanly.
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    if let Some(ref stale) = stale_backup_dir {
+        let _ = fs::remove_dir_all(stale);
     }
 
     AideskLocalUiRefreshOutcome {
@@ -1396,30 +1779,166 @@ pub fn spawn_aidesk_local_ui_background_tasks(
 // Desktop Profile Dir & HTTP Panel Probe
 // ---------------------------------------------------------------------------
 
+pub fn resolve_browser_profile_dir_and_source(
+    env_override: Option<&str>,
+    home_or_local_app_data: Option<&Path>,
+    is_windows: bool,
+) -> Option<(PathBuf, bool)> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+            return Some((PathBuf::from(trimmed), true));
+        }
+    }
+    let root = home_or_local_app_data?;
+    if is_windows {
+        Some((
+            root.join("IM.codes")
+                .join("local-panel")
+                .join("browser-profile"),
+            false,
+        ))
+    } else {
+        Some((
+            root.join(".imcodes")
+                .join("local-panel")
+                .join("browser-profile"),
+            false,
+        ))
+    }
+}
+
 pub fn resolve_browser_profile_dir(
     env_override: Option<&str>,
     home_or_local_app_data: Option<&Path>,
     is_windows: bool,
 ) -> Option<PathBuf> {
-    if let Some(raw) = env_override {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            return Some(PathBuf::from(trimmed));
+    resolve_browser_profile_dir_and_source(env_override, home_or_local_app_data, is_windows)
+        .map(|(p, _)| p)
+}
+
+/// Prepare a dedicated browser profile directory WITHOUT changing permissions or ownership
+/// of any pre-existing parent directory (only newly created directories receive mode/owner).
+/// Rejects unsafe paths (`..`, relative paths, symlink targets, non-directory ancestors, or
+/// pre-existing override targets owned by another user / unusable by the desktop session).
+pub fn prepare_browser_profile_dir_with(
+    profile: &Path,
+    is_override: bool,
+    owner: Option<(u32, u32)>,
+    current_euid_is_root: bool,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if !profile.is_absolute()
+        || profile
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("profile_path_unsafe".to_string());
+    }
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut probe = profile.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err("profile_ancestor_not_dir".to_string());
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(probe.clone());
+                let Some(parent) = probe.parent() else {
+                    return Err("profile_root_missing".to_string());
+                };
+                if parent == probe {
+                    return Err("profile_root_missing".to_string());
+                }
+                probe = parent.to_path_buf();
+            }
+            Err(e) => return Err(format!("profile_stat:{e}")),
         }
     }
-    let root = home_or_local_app_data?;
-    if is_windows {
-        Some(
-            root.join("IM.codes")
-                .join("local-panel")
-                .join("browser-profile"),
-        )
-    } else {
-        Some(
-            root.join(".imcodes")
-                .join("local-panel")
-                .join("browser-profile"),
-        )
+
+    // Check existing leaf / direct dedicated parent safety without touching arbitrary parents.
+    if missing.is_empty() {
+        let leaf_meta = fs::symlink_metadata(profile).map_err(|e| format!("profile_stat:{e}"))?;
+        if leaf_meta.file_type().is_symlink() || !leaf_meta.is_dir() {
+            return Err("profile_leaf_unsafe".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if is_override {
+                if let Some((uid, _gid)) = owner {
+                    if current_euid_is_root && leaf_meta.uid() != uid {
+                        let mode = leaf_meta.permissions().mode();
+                        // Existing override owned by root/another user and lacking group/other rwx
+                        // cannot be safely written by desktop user; fallback instead of chmodding.
+                        if (mode & 0o007) != 0o007 {
+                            return Err("profile_override_unusable_for_user".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(profile.to_path_buf());
+    }
+
+    // Create only missing directories from top to bottom; never alter existing parents.
+    for dir in missing.iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let is_leaf = dir == profile;
+                    let is_dedicated_parent = !is_override
+                        && dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == "local-panel");
+                    let mode = if is_leaf || is_dedicated_parent {
+                        0o700
+                    } else {
+                        0o755
+                    };
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
+                    if current_euid_is_root {
+                        if let Some((uid, gid)) = owner {
+                            let _ = std::os::unix::fs::chown(dir, Some(uid), Some(gid));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(dir).map_err(|err| format!("profile_stat:{err}"))?;
+                if (dir == profile && meta.file_type().is_symlink()) || !meta.is_dir() {
+                    return Err("profile_target_unsafe".to_string());
+                }
+            }
+            Err(e) => return Err(format!("profile_mkdir:{e}")),
+        }
+    }
+    let _ = (is_override, owner, current_euid_is_root);
+    Ok(profile.to_path_buf())
+}
+
+/// Bounded launcher wait: returns `false` immediately if child exits with non-zero status
+/// within `grace`, `true` if child exits 0 or stays alive past `grace`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub fn wait_child_bounded_start(child: &mut std::process::Child, grace: Duration) -> bool {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => return false,
+        }
     }
 }
 
@@ -1779,7 +2298,57 @@ where
                 }
             }
 
+            let mut checked_fallback_instance = false;
             for attempt in attempts {
+                // If self-managed native failed (e.g. WebView2 missing) and we are about to
+                // fall back to a browser window, enforce single-instance against any previously
+                // launched fallback window tracked in `store` BEFORE spawning a duplicate window.
+                if self_managed_native
+                    && !matches!(attempt, LocalPanelWindowAttempt::Native)
+                    && !checked_fallback_instance
+                {
+                    checked_fallback_instance = true;
+                    let (fb_existing, fb_pending) =
+                        resolve_existing_window(platform, store, &now_ms).await;
+                    if fb_pending {
+                        return LocalPanelWindowOutcome {
+                            reason: LocalPanelWindowReason::LaunchInProgress,
+                            mechanism: None,
+                            trail,
+                        };
+                    }
+                    if let Some(win) = fb_existing {
+                        if platform.can_focus() && platform.focus_window(win).await {
+                            return LocalPanelWindowOutcome {
+                                reason: LocalPanelWindowReason::FocusedExisting,
+                                mechanism: None,
+                                trail,
+                            };
+                        }
+                        trail.push(LocalPanelWindowReason::KeptExisting);
+                        return LocalPanelWindowOutcome {
+                            reason: LocalPanelWindowReason::KeptExisting,
+                            mechanism: None,
+                            trail,
+                        };
+                    }
+                }
+
+                let is_app_mode = matches!(attempt, LocalPanelWindowAttempt::AppMode { .. });
+                let mut wrote_pending = false;
+                if is_app_mode && store.read().is_none() {
+                    let pending = LocalPanelPendingWrapper {
+                        pending_launch: LocalPanelPendingLaunch {
+                            at_ms: now_ms(),
+                            mechanism: LocalPanelWindowMechanism::AppMode,
+                        },
+                    };
+                    if let Ok(text) = serde_json::to_string(&pending) {
+                        store.write(&text);
+                        wrote_pending = true;
+                    }
+                }
+
                 let ok = match &attempt {
                     LocalPanelWindowAttempt::Native => {
                         if let Some(ref p) = effective_native {
@@ -1810,6 +2379,9 @@ where
                         trail,
                     };
                 }
+                if wrote_pending {
+                    store.clear();
+                }
                 trail.push(LocalPanelWindowReason::LaunchFailed);
             }
 
@@ -1825,6 +2397,144 @@ where
 // ---------------------------------------------------------------------------
 // Concrete Platform Implementations
 // ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+pub struct LinuxGraphicalSessionQuery<'a> {
+    pub is_root: bool,
+    pub desktop_user: Option<&'a crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
+    pub env_display: Option<&'a str>,
+    pub env_wayland: Option<&'a str>,
+    pub env_xauthority: Option<&'a str>,
+    pub env_xdg_runtime_dir: Option<&'a str>,
+    pub env_home: Option<&'a str>,
+    pub env_path: Option<&'a str>,
+    pub accessible_x11_displays: &'a [u32],
+    pub fallback_x11_displays: &'a [u32],
+    pub detected_user_wayland_display: Option<&'a str>,
+    pub user_xauthority_exists: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn resolve_linux_session_env_from_query(
+    q: &LinuxGraphicalSessionQuery<'_>,
+) -> Option<Vec<(String, String)>> {
+    if q.is_root && q.desktop_user.is_none() {
+        return None;
+    }
+    let mut env_pairs = Vec::new();
+    let path = q
+        .env_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/usr/local/bin:/usr/bin:/bin");
+    env_pairs.push(("PATH".to_string(), path.to_string()));
+
+    let home_str = q
+        .desktop_user
+        .map(|u| u.home.clone())
+        .or_else(|| q.env_home.map(ToString::to_string));
+    if let Some(ref h) = home_str {
+        env_pairs.push(("HOME".to_string(), h.clone()));
+    }
+    if let Some(u) = q.desktop_user {
+        env_pairs.push(("USER".to_string(), u.name.clone()));
+    }
+
+    let env_display = q.env_display.map(str::trim).filter(|s| !s.is_empty());
+    let env_wayland = q.env_wayland.map(str::trim).filter(|s| !s.is_empty());
+    let wayland = env_wayland.or_else(|| {
+        q.detected_user_wayland_display
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    // When running as root, never forward root's own /run/user/0; bind the desktop user's runtime dir.
+    let xdg_runtime = if q.is_root {
+        q.desktop_user.map(|u| format!("/run/user/{}", u.uid))
+    } else {
+        q.env_xdg_runtime_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+
+    let display = env_display.map(ToString::to_string).or_else(|| {
+        let num = q.accessible_x11_displays.first().copied().or_else(|| {
+            if q.is_root && q.desktop_user.is_some() {
+                q.fallback_x11_displays.first().copied()
+            } else {
+                None
+            }
+        })?;
+        Some(format!(":{num}"))
+    });
+
+    if let Some(disp) = display {
+        env_pairs.push(("DISPLAY".to_string(), disp));
+        if let Some(xauth) = q.env_xauthority.map(str::trim).filter(|s| !s.is_empty()) {
+            if !q.is_root {
+                env_pairs.push(("XAUTHORITY".to_string(), xauth.to_string()));
+            }
+        }
+        if q.is_root || q.env_xauthority.is_none() {
+            if let Some(ref h) = home_str {
+                if q.user_xauthority_exists {
+                    env_pairs.push((
+                        "XAUTHORITY".to_string(),
+                        Path::new(h)
+                            .join(".Xauthority")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ));
+                }
+            }
+        }
+        if let Some(ref xdg) = xdg_runtime {
+            env_pairs.push(("XDG_RUNTIME_DIR".to_string(), xdg.clone()));
+        }
+        if let Some(w) = wayland {
+            env_pairs.push(("WAYLAND_DISPLAY".to_string(), w.to_string()));
+        }
+        return Some(env_pairs);
+    }
+
+    // Wayland-only desktop session (both non-root and root with confirmed desktop user).
+    if let Some(w) = wayland {
+        if q.is_root && xdg_runtime.is_none() {
+            return None;
+        }
+        env_pairs.push(("WAYLAND_DISPLAY".to_string(), w.to_string()));
+        if let Some(xdg) = xdg_runtime {
+            env_pairs.push(("XDG_RUNTIME_DIR".to_string(), xdg));
+        }
+        return Some(env_pairs);
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_wayland_socket_in_dir(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("wayland-") || name.ends_with(".lock") {
+            continue;
+        }
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_socket() {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names.into_iter().next()
+}
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
@@ -1846,7 +2556,7 @@ mod linux_impl {
             Self { exec_path }
         }
 
-        fn desktop_user(&self) -> Option<LinuxDesktopUserProfile> {
+        pub fn resolve_desktop_user() -> Option<LinuxDesktopUserProfile> {
             if !crate::config::is_effective_root() {
                 return None;
             }
@@ -1854,7 +2564,14 @@ mod linux_impl {
             pick_linux_desktop_user_profile(&passwd)
         }
 
-        fn profile_dir(&self, user: Option<&LinuxDesktopUserProfile>) -> Option<PathBuf> {
+        fn desktop_user(&self) -> Option<LinuxDesktopUserProfile> {
+            Self::resolve_desktop_user()
+        }
+
+        fn profile_dir_and_source(
+            &self,
+            user: Option<&LinuxDesktopUserProfile>,
+        ) -> Option<(PathBuf, bool)> {
             let env_override = std::env::var(LOCAL_PANEL_PROFILE_DIR_ENV).ok();
             let home_owned;
             let home_ref = if let Some(u) = user {
@@ -1863,7 +2580,59 @@ mod linux_impl {
                 home_owned = std::env::var_os("HOME").map(PathBuf::from);
                 home_owned.as_deref()
             };
-            resolve_browser_profile_dir(env_override.as_deref(), home_ref, false)
+            resolve_browser_profile_dir_and_source(env_override.as_deref(), home_ref, false)
+        }
+
+        fn profile_dir(&self, user: Option<&LinuxDesktopUserProfile>) -> Option<PathBuf> {
+            self.profile_dir_and_source(user).map(|(p, _)| p)
+        }
+
+        pub fn resolve_session_env(
+            user: Option<&LinuxDesktopUserProfile>,
+            accessible_displays: &[u32],
+        ) -> Option<Vec<(String, String)>> {
+            let is_root = crate::config::is_effective_root();
+            let env_display = std::env::var("DISPLAY").ok();
+            let env_wayland = std::env::var("WAYLAND_DISPLAY").ok();
+            let env_xauthority = std::env::var("XAUTHORITY").ok();
+            let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+            let env_home = std::env::var("HOME").ok();
+            let env_path = std::env::var("PATH").ok();
+
+            let runtime_dir_for_probe = if is_root {
+                user.map(|u| PathBuf::from(format!("/run/user/{}", u.uid)))
+            } else {
+                env_xdg.as_deref().map(PathBuf::from)
+            };
+            let detected_wayland = runtime_dir_for_probe
+                .as_deref()
+                .and_then(detect_wayland_socket_in_dir);
+            let fallback_x11 = if is_root && user.is_some() && accessible_displays.is_empty() {
+                list_x11_display_numbers(Path::new(X11_SOCKET_DIR))
+            } else {
+                Vec::new()
+            };
+            let user_home = user
+                .map(|u| PathBuf::from(&u.home))
+                .or_else(|| env_home.as_deref().map(PathBuf::from));
+            let user_xauthority_exists = user_home
+                .as_deref()
+                .is_some_and(|h| h.join(".Xauthority").is_file());
+
+            resolve_linux_session_env_from_query(&LinuxGraphicalSessionQuery {
+                is_root,
+                desktop_user: user,
+                env_display: env_display.as_deref(),
+                env_wayland: env_wayland.as_deref(),
+                env_xauthority: env_xauthority.as_deref(),
+                env_xdg_runtime_dir: env_xdg.as_deref(),
+                env_home: env_home.as_deref(),
+                env_path: env_path.as_deref(),
+                accessible_x11_displays: accessible_displays,
+                fallback_x11_displays: &fallback_x11,
+                detected_user_wayland_display: detected_wayland.as_deref(),
+                user_xauthority_exists,
+            })
         }
 
         fn session_env(
@@ -1871,71 +2640,7 @@ mod linux_impl {
             user: Option<&LinuxDesktopUserProfile>,
             accessible_displays: &[u32],
         ) -> Option<Vec<(String, String)>> {
-            let is_root = crate::config::is_effective_root();
-            let mut env_pairs = Vec::new();
-            let path = std::env::var("PATH")
-                .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-            env_pairs.push(("PATH".to_string(), path));
-
-            let home_str = user
-                .map(|u| u.home.clone())
-                .or_else(|| std::env::var("HOME").ok());
-            if let Some(ref h) = home_str {
-                env_pairs.push(("HOME".to_string(), h.clone()));
-            }
-            if let Some(u) = user {
-                env_pairs.push(("USER".to_string(), u.name.clone()));
-            }
-
-            let env_display = std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty());
-            let env_wayland = std::env::var("WAYLAND_DISPLAY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-
-            if env_display.is_none() && !is_root {
-                if let Some(w) = env_wayland {
-                    env_pairs.push(("WAYLAND_DISPLAY".to_string(), w));
-                    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-                        env_pairs.push(("XDG_RUNTIME_DIR".to_string(), xdg));
-                    }
-                    return Some(env_pairs);
-                }
-                if accessible_displays.is_empty() {
-                    return None;
-                }
-            }
-
-            let display = match env_display {
-                Some(d) => d,
-                None => {
-                    let first = accessible_displays
-                        .first()
-                        .copied()
-                        .or_else(|| list_x11_display_numbers(Path::new(X11_SOCKET_DIR)).first().copied())?;
-                    format!(":{first}")
-                }
-            };
-            env_pairs.push(("DISPLAY".to_string(), display));
-            if let Ok(xauth) = std::env::var("XAUTHORITY") {
-                env_pairs.push(("XAUTHORITY".to_string(), xauth));
-            } else if let Some(ref h) = home_str {
-                let candidate = Path::new(h).join(".Xauthority");
-                if candidate.is_file() {
-                    env_pairs.push((
-                        "XAUTHORITY".to_string(),
-                        candidate.to_string_lossy().into_owned(),
-                    ));
-                }
-            }
-            if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-                env_pairs.push(("XDG_RUNTIME_DIR".to_string(), xdg));
-            } else if let Some(u) = user {
-                env_pairs.push(("XDG_RUNTIME_DIR".to_string(), format!("/run/user/{}", u.uid)));
-            }
-            if let Some(w) = env_wayland {
-                env_pairs.push(("WAYLAND_DISPLAY".to_string(), w));
-            }
-            Some(env_pairs)
+            Self::resolve_session_env(user, accessible_displays)
         }
 
         fn which(name: &str) -> Option<String> {
@@ -1997,12 +2702,7 @@ mod linux_impl {
             let Ok(mut child) = cmd.spawn() else {
                 return false;
             };
-            std::thread::sleep(Duration::from_millis(800));
-            match child.try_wait() {
-                Ok(Some(status)) => status.success(),
-                Ok(None) => true,
-                Err(_) => false,
-            }
+            wait_child_bounded_start(&mut child, Duration::from_millis(800))
         }
     }
 
@@ -2013,21 +2713,8 @@ mod linux_impl {
 
         fn has_desktop(&self) -> BoxPanelFuture<'_, bool> {
             Box::pin(async move {
-                let is_root = crate::config::is_effective_root();
                 let user = self.desktop_user();
-                if is_root && user.is_none() {
-                    return false;
-                }
                 let accessible = accessible_x11_display_numbers(Path::new(X11_SOCKET_DIR)).await;
-                let has_env_display = std::env::var("DISPLAY")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
-                    || std::env::var("WAYLAND_DISPLAY")
-                        .ok()
-                        .is_some_and(|v| !v.trim().is_empty());
-                if !has_env_display && accessible.is_empty() {
-                    return false;
-                }
                 self.session_env(user.as_ref(), &accessible).is_some()
             })
         }
@@ -2174,21 +2861,14 @@ mod linux_impl {
                 let Some(env_pairs) = self.session_env(user.as_ref(), &accessible) else {
                     return false;
                 };
-                let Some(profile) = self.profile_dir(user.as_ref()) else {
+                let Some((profile, is_override)) = self.profile_dir_and_source(user.as_ref()) else {
                     return false;
                 };
-                if let Some(parent) = profile.parent() {
-                    if fs::create_dir_all(parent).is_err() {
-                        return false;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                        if let Some(ref u) = user {
-                            let _ = std::os::unix::fs::chown(parent, Some(u.uid), Some(u.gid));
-                        }
-                    }
+                let owner = user.as_ref().map(|u| (u.uid, u.gid));
+                let is_root = crate::config::is_effective_root();
+                if prepare_browser_profile_dir_with(&profile, is_override, owner, is_root).is_err()
+                {
+                    return false;
                 }
                 let args = build_local_panel_app_mode_args(&profile, true);
                 tokio::task::spawn_blocking(move || {
@@ -2257,10 +2937,14 @@ mod macos_impl {
             std::env::var_os("HOME").map(PathBuf::from)
         }
 
-        async fn profile_dir() -> Option<PathBuf> {
+        async fn profile_dir_and_source() -> Option<(PathBuf, bool)> {
             let override_env = std::env::var(LOCAL_PANEL_PROFILE_DIR_ENV).ok();
             let home = Self::home_of().await;
-            resolve_browser_profile_dir(override_env.as_deref(), home.as_deref(), false)
+            resolve_browser_profile_dir_and_source(override_env.as_deref(), home.as_deref(), false)
+        }
+
+        async fn profile_dir() -> Option<PathBuf> {
+            Self::profile_dir_and_source().await.map(|(p, _)| p)
         }
 
         fn started_at_ms(pid: u32) -> Option<u64> {
@@ -2438,58 +3122,55 @@ mod macos_impl {
         fn launch_app_mode(&self, browser: &str) -> BoxPanelFuture<'_, bool> {
             let browser = browser.to_string();
             Box::pin(async move {
-                let Some(profile) = Self::profile_dir().await else {
+                let Some((profile, is_override)) = Self::profile_dir_and_source().await else {
                     return false;
                 };
                 let user = Self::session_user().await;
-                if let Some(parent) = profile.parent() {
-                    if fs::create_dir_all(parent).is_err() {
-                        return false;
-                    }
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                    if let Some(ref u) = user {
-                        let _ = std::os::unix::fs::chown(parent, Some(u.uid), Some(u.gid));
-                    }
+                let owner = user.as_ref().map(|u| (u.uid, u.gid));
+                let is_root = crate::config::is_effective_root();
+                if prepare_browser_profile_dir_with(&profile, is_override, owner, is_root).is_err()
+                {
+                    return false;
                 }
                 let args = build_local_panel_app_mode_args(&profile, false);
-                if let Some(ref u) = user {
-                    let mut cmd_args = vec![
-                        "asuser".to_string(),
-                        u.uid.to_string(),
-                        MACOS_SUDO_PATH.to_string(),
-                        "-n".to_string(),
-                        "-u".to_string(),
-                        u.name.clone(),
-                        MACOS_ENV_PATH.to_string(),
-                        format!("HOME={}", u.home),
-                        format!("TMPDIR={}", u.temp_dir),
-                        browser,
-                    ];
-                    cmd_args.extend(args);
-                    return std::process::Command::new(MACOS_LAUNCHCTL_PATH)
-                        .args(&cmd_args)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                        .is_ok();
-                }
-                let Ok(mut child) = std::process::Command::new(&browser)
-                    .args(&args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                else {
-                    return false;
-                };
-                std::thread::sleep(Duration::from_millis(800));
-                match child.try_wait() {
-                    Ok(Some(status)) => status.success(),
-                    Ok(None) => true,
-                    Err(_) => false,
-                }
+                tokio::task::spawn_blocking(move || {
+                    let mut child = if let Some(ref u) = user {
+                        let mut cmd_args = vec![
+                            "asuser".to_string(),
+                            u.uid.to_string(),
+                            MACOS_SUDO_PATH.to_string(),
+                            "-n".to_string(),
+                            "-u".to_string(),
+                            u.name.clone(),
+                            MACOS_ENV_PATH.to_string(),
+                            format!("HOME={}", u.home),
+                            format!("TMPDIR={}", u.temp_dir),
+                            browser,
+                        ];
+                        cmd_args.extend(args);
+                        std::process::Command::new(MACOS_LAUNCHCTL_PATH)
+                            .args(&cmd_args)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                    } else {
+                        std::process::Command::new(&browser)
+                            .args(&args)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                    };
+                    match child {
+                        Ok(ref mut c) => {
+                            wait_child_bounded_start(c, Duration::from_millis(800))
+                        }
+                        Err(_) => false,
+                    }
+                })
+                .await
+                .unwrap_or(false)
             })
         }
 
@@ -2542,7 +3223,7 @@ mod windows_impl {
             let wrapped = if let Some(ref rp) = result_path {
                 let rp_b64 = B64_STANDARD.encode(rp.to_string_lossy().as_bytes());
                 format!(
-                    "$ErrorActionPreference='Stop'\n$utf8=[Text.Encoding]::UTF8\n$resultPath=$utf8.GetString([Convert]::FromBase64String('{rp_b64}'))\nfunction Report([string]$v){{Set-Content -LiteralPath $resultPath -Value $v -NoNewline -Encoding UTF8}}\ntrap{{Report 'failed';exit 0}}\n{script}"
+                    "$ErrorActionPreference='Stop'\n$utf8=[Text.Encoding]::UTF8\n$utf8NoBom=New-Object System.Text.UTF8Encoding $false\n$resultPath=$utf8.GetString([Convert]::FromBase64String('{rp_b64}'))\nfunction Report([string]$v){{[IO.File]::WriteAllText($resultPath,$v,$utf8NoBom)}}\ntrap{{Report 'failed';exit 0}}\n{script}"
                 )
             } else {
                 format!(
@@ -2574,7 +3255,7 @@ mod windows_impl {
             let mut answer = None;
             while std::time::Instant::now() < deadline {
                 if let Ok(raw) = fs::read_to_string(&rp) {
-                    let trimmed = raw.trim();
+                    let trimmed = decode_windows_result_text(&raw);
                     if !trimmed.is_empty() {
                         answer = Some(trimmed.to_string());
                         break;
@@ -2595,7 +3276,9 @@ mod windows_impl {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
-        let word = String::from_utf8_lossy(&out.stdout)
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        let cleaned = decode_windows_result_text(&stdout_text);
+        let word = cleaned
             .split_whitespace()
             .last()
             .unwrap_or("")
@@ -2605,15 +3288,17 @@ mod windows_impl {
 
     pub struct WindowsPanelPlatform {
         exec_path: PathBuf,
+        state_dir: Option<PathBuf>,
         verified_host: StdMutex<Option<VerifiedAideskLocalUi>>,
         runtime_missing_until_ms: StdMutex<u64>,
         runtime_missing_last: StdMutex<bool>,
     }
 
     impl WindowsPanelPlatform {
-        pub fn new(exec_path: PathBuf) -> Self {
+        pub fn new_with_state_dir(exec_path: PathBuf, state_dir: Option<PathBuf>) -> Self {
             Self {
                 exec_path,
+                state_dir,
                 verified_host: StdMutex::new(None),
                 runtime_missing_until_ms: StdMutex::new(0),
                 runtime_missing_last: StdMutex::new(false),
@@ -2644,17 +3329,32 @@ mod windows_impl {
 
         fn native_ui_path(&self) -> BoxPanelFuture<'_, Option<PathBuf>> {
             let exe = self.exec_path.clone();
+            let state_dir = self.state_dir.clone();
             Box::pin(async move {
                 *self.runtime_missing_last.lock().unwrap() = false;
                 *self.verified_host.lock().unwrap() = None;
+                let now = now_epoch_ms();
                 let until = *self.runtime_missing_until_ms.lock().unwrap();
-                if now_epoch_ms() < until {
+                if now < until {
                     *self.runtime_missing_last.lock().unwrap() = true;
                     return None;
                 }
                 let Ok(verified) = verify_installed_aidesk_local_ui_for_exe(&exe) else {
                     return None;
                 };
+                if let Some(ref sd) = state_dir {
+                    if let Some(persisted_until) = read_native_runtime_missing_until(
+                        sd,
+                        &verified.path,
+                        verified.size,
+                        verified.mtime_ms,
+                        now,
+                    ) {
+                        *self.runtime_missing_until_ms.lock().unwrap() = persisted_until;
+                        *self.runtime_missing_last.lock().unwrap() = true;
+                        return None;
+                    }
+                }
                 let p = verified.path.clone();
                 *self.verified_host.lock().unwrap() = Some(verified);
                 Some(p)
@@ -2762,6 +3462,7 @@ mod windows_impl {
 
         fn launch_native(&self, path: &Path) -> BoxPanelFuture<'_, bool> {
             let path = path.to_path_buf();
+            let state_dir = self.state_dir.clone();
             Box::pin(async move {
                 let Some(verified) = self.verified_host.lock().unwrap().clone() else {
                     return false;
@@ -2780,9 +3481,10 @@ mod windows_impl {
                 } else {
                     LOCAL_PANEL_WINDOWS_DIRECT_WATCH_MS
                 };
+                let launch_path = path.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     launch_windows_user_host(
-                        &path,
+                        &launch_path,
                         watch_ms,
                         LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING,
                     )
@@ -2791,11 +3493,20 @@ mod windows_impl {
                 .ok()
                 .and_then(Result::ok);
                 match outcome {
-                    Some(WindowsHostLaunchOutcome::Started) => true,
+                    Some(WindowsHostLaunchOutcome::Started) => {
+                        if let Some(ref sd) = state_dir {
+                            clear_native_runtime_missing(sd);
+                        }
+                        true
+                    }
                     Some(WindowsHostLaunchOutcome::RuntimeMissing) => {
-                        *self.runtime_missing_until_ms.lock().unwrap() =
-                            now_epoch_ms().saturating_add(LOCAL_PANEL_WINDOWS_RUNTIME_MISSING_REMEMBER_MS);
+                        let until = now_epoch_ms()
+                            .saturating_add(LOCAL_PANEL_WINDOWS_RUNTIME_MISSING_REMEMBER_MS);
+                        *self.runtime_missing_until_ms.lock().unwrap() = until;
                         *self.runtime_missing_last.lock().unwrap() = true;
+                        if let Some(ref sd) = state_dir {
+                            write_native_runtime_missing_until(sd, &path, sz, mt, until);
+                        }
                         false
                     }
                     _ => false,
@@ -2893,23 +3604,30 @@ impl PanelWindowPlatform for UnsupportedPanelPlatform {
     }
 }
 
-fn create_platform_adapter(exec_path: &Path) -> Box<dyn PanelWindowPlatform> {
+fn create_platform_adapter(
+    exec_path: &Path,
+    state_dir: Option<&Path>,
+) -> Box<dyn PanelWindowPlatform> {
     #[cfg(target_os = "linux")]
     {
+        let _ = state_dir;
         Box::new(linux_impl::LinuxPanelPlatform::new(exec_path.to_path_buf()))
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = exec_path;
+        let _ = (exec_path, state_dir);
         Box::new(macos_impl::MacosPanelPlatform)
     }
     #[cfg(target_os = "windows")]
     {
-        Box::new(windows_impl::WindowsPanelPlatform::new(exec_path.to_path_buf()))
+        Box::new(windows_impl::WindowsPanelPlatform::new_with_state_dir(
+            exec_path.to_path_buf(),
+            state_dir.map(Path::to_path_buf),
+        ))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = exec_path;
+        let _ = (exec_path, state_dir);
         Box::new(UnsupportedPanelPlatform)
     }
 }
@@ -2917,8 +3635,14 @@ fn create_platform_adapter(exec_path: &Path) -> Box<dyn PanelWindowPlatform> {
 pub async fn open_local_panel_window_for_server(
     state_dir: &Path,
 ) -> Result<LocalPanelWindowOutcome, String> {
+    let lock_dir = state_dir.to_path_buf();
+    let _lock = tokio::task::spawn_blocking(move || {
+        StateDirWindowLockGuard::acquire(&lock_dir, Duration::from_secs(4))
+    })
+    .await
+    .ok();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
-    let platform = create_platform_adapter(&exe);
+    let platform = create_platform_adapter(&exe, Some(state_dir));
     let store = FileWindowRecordStore::new(state_dir.to_path_buf());
     let outcome = open_local_panel_window_with(
         platform.as_ref(),
@@ -2928,6 +3652,7 @@ pub async fn open_local_panel_window_for_server(
         3_000,
     )
     .await;
+    drop(_lock);
     eprintln!(
         "imcodes-edge: local panel window reason={} mechanism={:?}",
         outcome.reason.as_str(),
@@ -2947,7 +3672,7 @@ pub async fn open_default_desktop_browser(url: &str) -> Result<(), String> {
         return Err("invalid_external_url".to_string());
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
-    let platform = create_platform_adapter(&exe);
+    let platform = create_platform_adapter(&exe, None);
     if platform.open_default_browser(url).await {
         Ok(())
     } else {
@@ -2956,8 +3681,14 @@ pub async fn open_default_desktop_browser(url: &str) -> Result<(), String> {
 }
 
 pub async fn open_local_panel_cli(state_dir: &Path) -> LocalPanelWindowOutcome {
+    let lock_dir = state_dir.to_path_buf();
+    let _lock = tokio::task::spawn_blocking(move || {
+        StateDirWindowLockGuard::acquire(&lock_dir, Duration::from_secs(4))
+    })
+    .await
+    .ok();
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("imcodes-edge"));
-    let platform = create_platform_adapter(&exe);
+    let platform = create_platform_adapter(&exe, Some(state_dir));
     let store = FileWindowRecordStore::new(state_dir.to_path_buf());
     let outcome = open_local_panel_window_with(
         platform.as_ref(),
@@ -2967,6 +3698,7 @@ pub async fn open_local_panel_cli(state_dir: &Path) -> LocalPanelWindowOutcome {
         3_000,
     )
     .await;
+    drop(_lock);
 
     match outcome.reason {
         LocalPanelWindowReason::NoPanel => {
@@ -3109,6 +3841,24 @@ fn write_managed_file_with_owner(
     })
 }
 
+pub fn is_managed_linux_desktop_entry(content: &str) -> bool {
+    let mut in_desktop_entry = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_desktop_entry && line == DESKTOP_ENTRY_MANAGED_MARKER {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn ensure_linux_aidesk_desktop_entry_in<FDb>(
     home: &Path,
     owner: Option<(u32, u32)>,
@@ -3135,7 +3885,13 @@ where
         ) {
             let icon_path = dir.join(format!("{LINUX_AIDESK_ICON_NAME}.png"));
             if !is_symlink_path(&icon_path) {
-                let needs_write = fs::read(&icon_path).map(|cur| cur != bytes).unwrap_or(true);
+                let needs_write = match fs::symlink_metadata(&icon_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Ok(meta) if meta.is_file() => {
+                        fs::read(&icon_path).map(|cur| cur != bytes).unwrap_or(false)
+                    }
+                    _ => false,
+                };
                 if needs_write {
                     let _ = write_managed_file_with_owner(&icon_path, bytes, owner);
                 }
@@ -3145,24 +3901,39 @@ where
 
     let apps_dir = ensure_owned_dir_chain(home, &[".local", "share", "applications"], owner)?;
     let entry_path = apps_dir.join(AIDESK_LINUX_DESKTOP_FILE_NAME);
-    if is_symlink_path(&entry_path) {
-        return Ok(DesktopEntryResult::Preserved);
-    }
+
+    let entry_existed = match fs::symlink_metadata(&entry_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("stat_desktop_entry:{e}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(DesktopEntryResult::Preserved);
+            }
+            true
+        }
+    };
 
     let wanted = build_linux_aidesk_desktop_entry(executable_path)?;
-    let existing = fs::read_to_string(&entry_path).ok();
-    if let Some(ref cur) = existing {
-        if !cur.contains(DESKTOP_ENTRY_MANAGED_MARKER) {
+    if entry_existed {
+        let cur = match fs::read_to_string(&entry_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                // Non-UTF8 user-authored file already exists: preserve untouched.
+                return Ok(DesktopEntryResult::Preserved);
+            }
+            Err(e) => return Err(format!("read_desktop_entry:{e}")),
+        };
+        if !is_managed_linux_desktop_entry(&cur) {
             return Ok(DesktopEntryResult::Preserved);
         }
-        if cur == &wanted {
+        if cur == wanted {
             return Ok(DesktopEntryResult::Unchanged);
         }
     }
 
     write_managed_file_with_owner(&entry_path, wanted.as_bytes(), owner)?;
     run_update_db(&apps_dir);
-    Ok(if existing.is_none() {
+    Ok(if !entry_existed {
         DesktopEntryResult::Created
     } else {
         DesktopEntryResult::Repaired
@@ -3196,12 +3967,14 @@ pub fn build_windows_aidesk_shortcut_script(
     format!(
         "$ErrorActionPreference='Stop'\n\
          $utf8=[Text.Encoding]::UTF8\n\
+         $utf8NoBom=New-Object System.Text.UTF8Encoding $false\n\
          $target=$utf8.GetString([Convert]::FromBase64String('{target64}'))\n\
          $name=$utf8.GetString([Convert]::FromBase64String('{name64}'))\n\
          $description=$utf8.GetString([Convert]::FromBase64String('{desc64}'))\n\
          $resultPath=$utf8.GetString([Convert]::FromBase64String('{res64}'))\n\
          $stagedIcon=$utf8.GetString([Convert]::FromBase64String('{icon64}'))\n\
-         function Report([string]$value){{if($resultPath){{Set-Content -LiteralPath $resultPath -Value $value -NoNewline -Encoding UTF8}}else{{Write-Output $value}}}}\n\
+         function Report([string]$value){{if($resultPath){{[IO.File]::WriteAllText($resultPath,$value,$utf8NoBom)}}else{{Write-Output $value}}}}\n\
+         trap{{Report 'failed';exit 0}}\n\
          $targetDir=[IO.Path]::GetDirectoryName($target)\n\
          $siblingIco=if($targetDir){{[IO.Path]::Combine($targetDir,'aidesk.ico')}}else{{''}}\n\
          $iconLocation=$target+',0'\n\
@@ -3217,24 +3990,32 @@ pub fn build_windows_aidesk_shortcut_script(
              $iconLocation=$userIco+',0'\n\
            }}catch{{}}\n\
          }}\n\
-         $programs=[Environment]::GetFolderPath('Programs')\n\
-         $path=[IO.Path]::Combine($programs,$name)\n\
+         $roots=@([Environment]::GetFolderPath('Programs'),[Environment]::GetFolderPath('DesktopDirectory')) | Where-Object{{$_}} | Select-Object -Unique\n\
          $shell=New-Object -ComObject WScript.Shell\n\
-         $status='created'\n\
-         if(Test-Path -LiteralPath $path){{\n\
-           $old=$shell.CreateShortcut($path)\n\
-           if($old.Description -ne $description){{Report 'preserved';exit 0}}\n\
-           if($old.TargetPath -eq $target -and $old.Arguments -eq '--open-local-panel' -and $old.Description -eq $description -and $old.IconLocation -eq $iconLocation){{Report 'unchanged';exit 0}}\n\
-           $status='repaired'\n\
+         $statuses=@()\n\
+         foreach($rootDir in $roots){{\n\
+           New-Item -ItemType Directory -Force -Path $rootDir|Out-Null\n\
+           $path=[IO.Path]::Combine($rootDir,$name)\n\
+           $rootStatus='created'\n\
+           if(Test-Path -LiteralPath $path){{\n\
+             $old=$null\n\
+             try{{$old=$shell.CreateShortcut($path)}}catch{{$old=$null}}\n\
+             if(-not $old -or $old.Description -ne $description){{$statuses+='preserved';continue}}\n\
+             if($old.TargetPath -eq $target -and $old.Arguments -eq '--open-local-panel' -and $old.Description -eq $description -and $old.IconLocation -eq $iconLocation){{$statuses+='unchanged';continue}}\n\
+             $rootStatus='repaired'\n\
+           }}\n\
+           $shortcut=$shell.CreateShortcut($path)\n\
+           $shortcut.TargetPath=$target\n\
+           $shortcut.Arguments='--open-local-panel'\n\
+           $shortcut.WorkingDirectory=$targetDir\n\
+           $shortcut.IconLocation=$iconLocation\n\
+           $shortcut.Description=$description\n\
+           $shortcut.Save()\n\
+           $statuses+=$rootStatus\n\
          }}\n\
-         $shortcut=$shell.CreateShortcut($path)\n\
-         $shortcut.TargetPath=$target\n\
-         $shortcut.Arguments='--open-local-panel'\n\
-         $shortcut.WorkingDirectory=$targetDir\n\
-         $shortcut.IconLocation=$iconLocation\n\
-         $shortcut.Description=$description\n\
-         $shortcut.Save()\n\
-         Report $status"
+         $overall='preserved'\n\
+         if($statuses -contains 'repaired'){{$overall='repaired'}}elseif($statuses -contains 'created'){{$overall='created'}}elseif($statuses -contains 'unchanged'){{$overall='unchanged'}}\n\
+         Report $overall"
     )
 }
 
@@ -3284,27 +4065,19 @@ pub async fn ensure_desktop_entry(executable_path: &Path) -> DesktopEntryResult 
     #[cfg(target_os = "linux")]
     {
         use crate::remote_desktop::ipc::{accessible_x11_display_numbers, X11_SOCKET_DIR};
-        use crate::remote_desktop::linux_desktop::pick_linux_desktop_user_profile;
 
-        let accessible = accessible_x11_display_numbers(Path::new(X11_SOCKET_DIR)).await;
-        let has_env_display = std::env::var("DISPLAY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-            || std::env::var("WAYLAND_DISPLAY")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
-        let has_graphical = has_env_display || !accessible.is_empty();
-        if !has_graphical {
+        let is_root = crate::config::is_effective_root();
+        let desktop_user = linux_impl::LinuxPanelPlatform::resolve_desktop_user();
+        if is_root && desktop_user.is_none() {
             return DesktopEntryResult::Unavailable;
         }
-        let is_root = crate::config::is_effective_root();
-        let (home, owner) = if is_root {
-            let Ok(passwd) = fs::read_to_string("/etc/passwd") else {
-                return DesktopEntryResult::Unavailable;
-            };
-            let Some(u) = pick_linux_desktop_user_profile(&passwd) else {
-                return DesktopEntryResult::Unavailable;
-            };
+        let accessible = accessible_x11_display_numbers(Path::new(X11_SOCKET_DIR)).await;
+        if linux_impl::LinuxPanelPlatform::resolve_session_env(desktop_user.as_ref(), &accessible)
+            .is_none()
+        {
+            return DesktopEntryResult::Unavailable;
+        }
+        let (home, owner) = if let Some(u) = desktop_user {
             (PathBuf::from(u.home), Some((u.uid, u.gid)))
         } else {
             let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -3425,7 +4198,7 @@ pub async fn ensure_desktop_entry(executable_path: &Path) -> DesktopEntryResult 
                         let deadline = std::time::Instant::now() + Duration::from_secs(15);
                         while std::time::Instant::now() < deadline {
                             if let Ok(raw) = fs::read_to_string(&rp) {
-                                let w = raw.trim();
+                                let w = decode_windows_result_text(&raw);
                                 if !w.is_empty() {
                                     answer = Some(w.to_string());
                                     break;
@@ -4347,6 +5120,603 @@ mod tests {
 
         origin_task.abort();
         cdn_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_result_codec_handles_bom_and_bomless_and_scripts_avoid_bom() {
+        for expected in [
+            "ok",
+            "ok:4242:1700000000123",
+            "created",
+            "repaired",
+            "unchanged",
+            "preserved",
+            "not_found",
+            "failed",
+        ] {
+            assert_eq!(decode_windows_result_text(expected), expected);
+            assert_eq!(
+                decode_windows_result_text(&format!("\u{FEFF}{expected}\r\n")),
+                expected
+            );
+            assert_eq!(
+                decode_windows_result_text(&format!("\u{FEFF}  {expected}  ")),
+                expected
+            );
+        }
+        let script = build_windows_aidesk_shortcut_script(
+            Path::new(r"C:\ProgramData\IM.codes\imcodes-edge.exe"),
+            Some(Path::new(r"C:\Temp\out.result")),
+            None,
+        );
+        assert!(script.contains("UTF8Encoding $false"));
+        assert!(script.contains("[IO.File]::WriteAllText"));
+        assert!(!script.contains("Set-Content"));
+        assert!(!script.contains("-Encoding UTF8"));
+    }
+
+    #[tokio::test]
+    async fn native_failure_fallback_respects_single_instance_and_runtime_missing_persists() {
+        let store = MemWindowStore::new();
+        // 1. Native installed + owns instance, fails to start -> falls back cleanly to AppMode.
+        let p1 = MockPlatform {
+            kind: LocalPanelPlatformKind::Win32,
+            native_path: Some(PathBuf::from(r"C:\Program Files\IM.codes\aidesk-local-ui.exe")),
+            native_own_instance: true,
+            native_launch_ok: false,
+            app_launch_ok: true,
+            ..Default::default()
+        };
+        let o1 = open_local_panel_window_with(&p1, &store, || async { true }, || 1_000_000, 200)
+            .await;
+        assert_eq!(o1.reason, LocalPanelWindowReason::OpenedAppMode);
+        assert_eq!(o1.trail, vec![LocalPanelWindowReason::LaunchFailed]);
+        assert_eq!(p1.app_calls.load(Ordering::Acquire), 1);
+
+        // 2. Fresh platform instance (like CLI or new POST request) with same store ->
+        // native still fails, fallback check sees existing PID 4242 BEFORE spawning AppMode!
+        let p2 = MockPlatform {
+            kind: LocalPanelPlatformKind::Win32,
+            native_path: Some(PathBuf::from(r"C:\Program Files\IM.codes\aidesk-local-ui.exe")),
+            native_own_instance: true,
+            native_launch_ok: false,
+            app_launch_ok: true,
+            existing: Mutex::new(Some(WindowProcessInfo {
+                pid: 4242,
+                started_at_ms: 100_000,
+            })),
+            ..Default::default()
+        };
+        let o2 = open_local_panel_window_with(&p2, &store, || async { true }, || 1_000_500, 200)
+            .await;
+        assert_eq!(o2.reason, LocalPanelWindowReason::FocusedExisting);
+        assert_eq!(p2.app_calls.load(Ordering::Acquire), 0);
+        assert_eq!(p2.focus_calls.load(Ordering::Acquire), 1);
+
+        // 3. When focus is unsupported, returns KeptExisting without spawning duplicate fallback.
+        let p3 = MockPlatform {
+            kind: LocalPanelPlatformKind::Win32,
+            native_path: Some(PathBuf::from(r"C:\Program Files\IM.codes\aidesk-local-ui.exe")),
+            native_own_instance: true,
+            native_launch_ok: false,
+            can_focus: false,
+            existing: Mutex::new(Some(WindowProcessInfo {
+                pid: 4242,
+                started_at_ms: 100_000,
+            })),
+            ..Default::default()
+        };
+        let o3 = open_local_panel_window_with(&p3, &store, || async { true }, || 1_001_000, 200)
+            .await;
+        assert_eq!(o3.reason, LocalPanelWindowReason::KeptExisting);
+        assert_eq!(p3.app_calls.load(Ordering::Acquire), 0);
+
+        // 4. Persisted RuntimeMissing cooldown binds to exact path + size + mtime and expires cleanly.
+        let sd = std::env::temp_dir().join(format!("imcodes_rt_miss_{}", Uuid::new_v4()));
+        let bin = Path::new("/opt/imcodes/aidesk-local-ui.exe");
+        write_native_runtime_missing_until(&sd, bin, 12345, 999_000, 2_000_000);
+        assert_eq!(
+            read_native_runtime_missing_until(&sd, bin, 12345, 999_000, 1_500_000),
+            Some(2_000_000)
+        );
+        // Changed binary size or expired cooldown invalidates persisted record.
+        assert_eq!(
+            read_native_runtime_missing_until(&sd, bin, 99999, 999_000, 1_500_000),
+            None
+        );
+        assert_eq!(
+            read_native_runtime_missing_until(&sd, bin, 12345, 999_000, 2_000_000),
+            None
+        );
+        clear_native_runtime_missing(&sd);
+        assert_eq!(
+            read_native_runtime_missing_until(&sd, bin, 12345, 999_000, 1_500_000),
+            None
+        );
+        let _ = fs::remove_dir_all(&sd);
+    }
+
+    #[test]
+    fn windows_shortcut_covers_desktop_and_start_menu_and_linux_preserves_unreadable_entries() {
+        let win_script = build_windows_aidesk_shortcut_script(
+            Path::new(r"C:\ProgramData\IM.codes\imcodes-edge.exe"),
+            Some(Path::new(r"C:\Temp\out.result")),
+            None,
+        );
+        assert!(win_script.contains("GetFolderPath('Programs')"));
+        assert!(win_script.contains("GetFolderPath('DesktopDirectory')"));
+        assert!(win_script.contains("$statuses+='preserved';continue"));
+
+        let dir = std::env::temp_dir().join(format!("imcodes_desktop_p03_{}", Uuid::new_v4()));
+        let apps_dir = dir.join(".local/share/applications");
+        fs::create_dir_all(&apps_dir).unwrap();
+        let entry_path = apps_dir.join(AIDESK_LINUX_DESKTOP_FILE_NAME);
+        let exe = PathBuf::from("/opt/imcodes/imcodes-edge");
+
+        // 1. Existing undecodable non-UTF8 file MUST be preserved untouched, NEVER overwritten.
+        let invalid_utf8: &[u8] = &[0xff, 0xfe, 0x00, 0x80, b'k', b'\n'];
+        fs::write(&entry_path, invalid_utf8).unwrap();
+        assert_eq!(
+            ensure_linux_aidesk_desktop_entry_in(&dir, None, &exe, true, |_| {}).unwrap(),
+            DesktopEntryResult::Preserved
+        );
+        assert_eq!(fs::read(&entry_path).unwrap(), invalid_utf8);
+
+        // 2. Commented or non-section-field marker MUST NOT trigger managed overwrite.
+        let spoofed_cases = [
+            "[Desktop Entry]\nName=Custom\n# X-IMCodes-Managed=true\n",
+            "[Desktop Entry]\nName=Custom X-IMCodes-Managed=true\n",
+            "[Desktop Entry]\nName=Custom\n[Desktop Action Open]\nX-IMCodes-Managed=true\n",
+        ];
+        for body in spoofed_cases {
+            fs::write(&entry_path, body).unwrap();
+            assert!(!is_managed_linux_desktop_entry(body));
+            assert_eq!(
+                ensure_linux_aidesk_desktop_entry_in(&dir, None, &exe, true, |_| {}).unwrap(),
+                DesktopEntryResult::Preserved
+            );
+            assert_eq!(fs::read_to_string(&entry_path).unwrap(), body);
+        }
+
+        // 3. Real managed entry with changed exe path IS repaired.
+        let old_managed = build_linux_aidesk_desktop_entry(Path::new("/old/imcodes-edge")).unwrap();
+        assert!(is_managed_linux_desktop_entry(&old_managed));
+        fs::write(&entry_path, &old_managed).unwrap();
+        assert_eq!(
+            ensure_linux_aidesk_desktop_entry_in(&dir, None, &exe, true, |_| {}).unwrap(),
+            DesktopEntryResult::Repaired
+        );
+        assert!(fs::read_to_string(&entry_path)
+            .unwrap()
+            .contains("/opt/imcodes/imcodes-edge"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_session_env_resolves_root_and_non_root_wayland_x11_and_headless() {
+        let user = crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile {
+            name: "k".into(),
+            uid: 1000,
+            gid: 1000,
+            home: "/home/k".into(),
+        };
+
+        // 1. Root daemon + Wayland-only (via discovered /run/user/1000/wayland-0, zero X11) -> resolved!
+        let root_wayland = resolve_linux_session_env_from_query(&LinuxGraphicalSessionQuery {
+            is_root: true,
+            desktop_user: Some(&user),
+            env_display: None,
+            env_wayland: None,
+            env_xauthority: None,
+            env_xdg_runtime_dir: Some("/run/user/0"),
+            env_home: Some("/root"),
+            env_path: None,
+            accessible_x11_displays: &[],
+            fallback_x11_displays: &[],
+            detected_user_wayland_display: Some("wayland-0"),
+            user_xauthority_exists: false,
+        })
+        .expect("root Wayland-only should resolve");
+        assert!(root_wayland
+            .iter()
+            .any(|(k, v)| k == "WAYLAND_DISPLAY" && v == "wayland-0"));
+        assert!(root_wayland
+            .iter()
+            .any(|(k, v)| k == "XDG_RUNTIME_DIR" && v == "/run/user/1000"));
+        assert!(root_wayland.iter().any(|(k, v)| k == "USER" && v == "k"));
+        assert!(!root_wayland.iter().any(|(k, _)| k == "DISPLAY"));
+
+        // 2. Non-root Wayland-only -> resolved!
+        let user_wayland = resolve_linux_session_env_from_query(&LinuxGraphicalSessionQuery {
+            is_root: false,
+            desktop_user: None,
+            env_display: None,
+            env_wayland: Some("wayland-1"),
+            env_xauthority: None,
+            env_xdg_runtime_dir: Some("/run/user/1000"),
+            env_home: Some("/home/k"),
+            env_path: None,
+            accessible_x11_displays: &[],
+            fallback_x11_displays: &[],
+            detected_user_wayland_display: None,
+            user_xauthority_exists: false,
+        })
+        .expect("non-root Wayland-only should resolve");
+        assert!(user_wayland
+            .iter()
+            .any(|(k, v)| k == "WAYLAND_DISPLAY" && v == "wayland-1"));
+
+        // 3. Root X11 session -> resolved with DISPLAY & user .Xauthority
+        let root_x11 = resolve_linux_session_env_from_query(&LinuxGraphicalSessionQuery {
+            is_root: true,
+            desktop_user: Some(&user),
+            env_display: None,
+            env_wayland: None,
+            env_xauthority: None,
+            env_xdg_runtime_dir: None,
+            env_home: Some("/root"),
+            env_path: None,
+            accessible_x11_displays: &[0],
+            fallback_x11_displays: &[],
+            detected_user_wayland_display: None,
+            user_xauthority_exists: true,
+        })
+        .expect("root X11 should resolve");
+        assert!(root_x11
+            .iter()
+            .any(|(k, v)| k == "DISPLAY" && v == ":0"));
+        assert!(root_x11
+            .iter()
+            .any(|(k, v)| k == "XAUTHORITY" && v == "/home/k/.Xauthority"));
+
+        // 4. Headless (no X11, no Wayland) & root without user -> None
+        assert!(resolve_linux_session_env_from_query(&LinuxGraphicalSessionQuery {
+            is_root: false,
+            desktop_user: None,
+            env_display: None,
+            env_wayland: None,
+            env_xauthority: None,
+            env_xdg_runtime_dir: None,
+            env_home: Some("/home/k"),
+            env_path: None,
+            accessible_x11_displays: &[],
+            fallback_x11_displays: &[],
+            detected_user_wayland_display: None,
+            user_xauthority_exists: false,
+        })
+        .is_none());
+        assert!(resolve_linux_session_env_from_query(&LinuxGraphicalSessionQuery {
+            is_root: true,
+            desktop_user: None,
+            env_display: None,
+            env_wayland: Some("wayland-0"),
+            env_xauthority: None,
+            env_xdg_runtime_dir: None,
+            env_home: Some("/root"),
+            env_path: None,
+            accessible_x11_displays: &[0],
+            fallback_x11_displays: &[0],
+            detected_user_wayland_display: Some("wayland-0"),
+            user_xauthority_exists: false,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn prepare_browser_profile_dir_preserves_existing_parent_perms_and_rejects_unsafe_overrides() {
+        let base = std::env::temp_dir().join(format!("imcodes_prof_safe_{}", Uuid::new_v4()));
+        let existing_parent = base.join("shared-user-dir");
+        fs::create_dir_all(&existing_parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let custom_profile = existing_parent.join("nested").join("my-panel-profile");
+        let created =
+            prepare_browser_profile_dir_with(&custom_profile, true, None, false).unwrap();
+        assert_eq!(created, custom_profile);
+        assert!(created.is_dir());
+        fs::write(created.join("probe.txt"), b"writable").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                parent_mode, 0o755,
+                "pre-existing parent directory permissions MUST NOT be modified"
+            );
+            let leaf_mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+            assert_eq!(leaf_mode, 0o700);
+        }
+
+        // Reject unsafe relative override
+        assert!(prepare_browser_profile_dir_with(
+            Path::new("relative/profile"),
+            true,
+            None,
+            false
+        )
+        .is_err());
+
+        // Reject symlink target so caller falls back cleanly
+        #[cfg(unix)]
+        {
+            let link_path = existing_parent.join("symlink-profile");
+            std::os::unix::fs::symlink(&created, &link_path).unwrap();
+            assert!(
+                prepare_browser_profile_dir_with(&link_path, true, None, false).is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_launcher_start_detects_early_failure_and_allows_fallback() {
+        // Early non-zero exit returns false (triggers fallback)
+        let mut fail_child = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .unwrap();
+        assert!(!wait_child_bounded_start(
+            &mut fail_child,
+            Duration::from_millis(200)
+        ));
+
+        // Healthy background child staying alive past grace returns true
+        let mut ok_child = std::process::Command::new("sh")
+            .args(["-c", "sleep 2"])
+            .spawn()
+            .unwrap();
+        assert!(wait_child_bounded_start(
+            &mut ok_child,
+            Duration::from_millis(120)
+        ));
+        let _ = ok_child.kill();
+        let _ = ok_child.wait();
+
+        // Fallback chain propagates AppMode launch failure -> DefaultBrowser
+        let store = MemWindowStore::new();
+        let p = MockPlatform {
+            kind: LocalPanelPlatformKind::Darwin,
+            app_launch_ok: false,
+            default_browser_ok: true,
+            ..Default::default()
+        };
+        let out = open_local_panel_window_with(&p, &store, || async { true }, || 1_000_000, 200)
+            .await;
+        assert_eq!(out.reason, LocalPanelWindowReason::OpenedDefaultBrowser);
+        assert_eq!(p.default_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn sidecar_protection_and_atomic_swap_recovery_and_cleanup() {
+        // 1. icacls parser verifies non-admin write ACEs fail closed
+        let safe_acl = r#"C:\ProgramData\imcodes\aidesk-local-ui\win32-x64 NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                                                               BUILTIN\Administrators:(OI)(CI)(F)
+                                                               NT AUTHORITY\Authenticated Users:(OI)(CI)(RX)
+Successfully processed 1 files; Failed processing 0 files"#;
+        assert!(is_windows_icacls_output_protected(safe_acl));
+        let unsafe_acl = r#"C:\ProgramData\imcodes\aidesk-local-ui\win32-x64 NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                                                               BUILTIN\Users:(OI)(CI)(M)"#;
+        assert!(!is_windows_icacls_output_protected(unsafe_acl));
+
+        // 2. verify_aidesk_local_ui_dir_with_protection refuses cached record when unprotected
+        let vdir = std::env::temp_dir().join(format!("imcodes_prot_v_{}", Uuid::new_v4()));
+        fs::create_dir_all(&vdir).unwrap();
+        let payload_v1 = b"signed-pe-v1";
+        let sha_v1 = _sha256_hex(payload_v1);
+        let signer = "a".repeat(64);
+        fs::write(vdir.join("aidesk-local-ui.exe"), payload_v1).unwrap();
+        let man_v1 = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": "aidesk-local-ui.exe",
+            "os": "win32",
+            "arch": "x64",
+            "version": "1.0.0",
+            "size": payload_v1.len(),
+            "sha256": sha_v1,
+            "signerSha256": signer,
+        });
+        fs::write(
+            vdir.join(AIDESK_LOCAL_UI_MANIFEST_FILENAME),
+            man_v1.to_string().as_bytes(),
+        )
+        .unwrap();
+        let auth = DummyAuthVerifier { allow: true };
+        assert_eq!(
+            verify_aidesk_local_ui_dir_with_protection(
+                &vdir,
+                "win32",
+                "x64",
+                Some(&signer),
+                &auth,
+                |_| true,
+                1_000_000,
+            )
+            .unwrap()
+            .source,
+            VerifySource::Full
+        );
+        // Unprotected directory MUST reject cache and fail closed
+        assert_eq!(
+            verify_aidesk_local_ui_dir_with_protection(
+                &vdir,
+                "win32",
+                "x64",
+                Some(&signer),
+                &auth,
+                |_| false,
+                1_001_000,
+            )
+            .unwrap_err(),
+            "aidesk_sidecar_dir_unprotected"
+        );
+        let _ = fs::remove_dir_all(&vdir);
+
+        // 3. Full refresh recovery + ACL/rename rollback fixtures
+        let dir = std::env::temp_dir().join(format!("imcodes_swap_rec_{}", Uuid::new_v4()));
+        let exe_v1 = b"sidecar-generation-1".to_vec();
+        let exe_v2 = b"sidecar-generation-2-updated".to_vec();
+        let sha_2 = _sha256_hex(&exe_v2);
+        let man_2_bytes = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": "aidesk-local-ui.exe",
+            "os": "win32",
+            "arch": "x64",
+            "version": "2.0.0",
+            "size": exe_v2.len(),
+            "sha256": sha_2,
+            "signerSha256": signer,
+        })
+        .to_string()
+        .into_bytes();
+        let notices_bytes = b"Notices v2\n".to_vec();
+
+        // Pre-seed crash state: final_dir missing, ONLY win32-x64.previous exists with gen-1!
+        let parent_dir = dir.join(AIDESK_LOCAL_UI_ARTIFACT_DIRECTORY);
+        let backup_dir = parent_dir.join("win32-x64.previous");
+        let final_dir = aidesk_local_ui_dir(&dir, "win32", "x64");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("aidesk-local-ui.exe"), &exe_v1).unwrap();
+        let man_1 = serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": "aidesk-local-ui.exe",
+            "os": "win32",
+            "arch": "x64",
+            "version": "1.0.0",
+            "size": exe_v1.len(),
+            "sha256": _sha256_hex(&exe_v1),
+            "signerSha256": signer,
+        });
+        fs::write(
+            backup_dir.join(AIDESK_LOCAL_UI_MANIFEST_FILENAME),
+            man_1.to_string().as_bytes(),
+        )
+        .unwrap();
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let m_sha = _sha256_hex(&man_2_bytes);
+        let n_sha = _sha256_hex(&notices_bytes);
+        let e_sha = sha_2.clone();
+        let m_b = man_2_bytes.clone();
+        let n_b = notices_bytes.clone();
+        let e_b = exe_v2.clone();
+        let origin_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (body, sha, fname) = if first.contains("asset=aidesk-local-ui-manifest") {
+                    (&m_b, &m_sha, AIDESK_LOCAL_UI_MANIFEST_FILENAME)
+                } else if first.contains("asset=aidesk-local-ui-notices") {
+                    (&n_b, &n_sha, AIDESK_LOCAL_UI_NOTICES_FILENAME)
+                } else {
+                    (&e_b, &e_sha, "aidesk-local-ui.exe")
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nx-imcodes-node-artifact-abi-profile: edge\r\nx-imcodes-node-artifact-sha256: {sha}\r\nx-imcodes-node-artifact-size-bytes: {}\r\nx-imcodes-node-artifact-filename: {fname}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    body.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(body);
+                let _ = sock.write_all(&resp).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: format!("http://{origin_addr}"),
+            node_id: Some("1234567890".into()),
+            token: "secret_tok".into(),
+            install_id: "inst_1".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+
+        // 3a. Recovery + injected final ACL verification failure -> rolls back gen-1 to final_dir and reports AclFailed!
+        let r_acl = refresh_aidesk_local_ui_sidecar_full_with(
+            &client,
+            &cred,
+            &dir,
+            "win32",
+            "x64",
+            Some(&signer),
+            &auth,
+            |_| Ok(()),
+            |p| p != final_dir,
+            |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
+            true,
+        )
+        .await;
+        assert!(!r_acl.updated);
+        assert_eq!(r_acl.reason, AideskLocalUiRefreshReason::AclFailed);
+        assert_eq!(fs::read(final_dir.join("aidesk-local-ui.exe")).unwrap(), exe_v1);
+
+        // 3b. Injected rename failure when swapping staged -> final -> restores gen-1 and reports HostInUse!
+        let r_ren = refresh_aidesk_local_ui_sidecar_full_with(
+            &client,
+            &cred,
+            &dir,
+            "win32",
+            "x64",
+            Some(&signer),
+            &auth,
+            |_| Ok(()),
+            |_| true,
+            |from, to| {
+                if to == final_dir && from.to_string_lossy().contains(".aidesk-local-ui-refresh-") {
+                    return Err("simulated_rename_locked".to_string());
+                }
+                fs::rename(from, to).map_err(|e| format!("rename:{e}"))
+            },
+            true,
+        )
+        .await;
+        assert!(!r_ren.updated);
+        assert_eq!(r_ren.reason, AideskLocalUiRefreshReason::HostInUse);
+        assert_eq!(fs::read(final_dir.join("aidesk-local-ui.exe")).unwrap(), exe_v1);
+
+        // 3c. Happy path installs gen-2, protects final_dir, and cleans up redundant backup_dir!
+        let r_ok = refresh_aidesk_local_ui_sidecar_full_with(
+            &client,
+            &cred,
+            &dir,
+            "win32",
+            "x64",
+            Some(&signer),
+            &auth,
+            |_| Ok(()),
+            |_| true,
+            |from, to| fs::rename(from, to).map_err(|e| format!("rename:{e}")),
+            true,
+        )
+        .await;
+        assert!(r_ok.updated);
+        assert_eq!(r_ok.reason, AideskLocalUiRefreshReason::Updated);
+        assert_eq!(fs::read(final_dir.join("aidesk-local-ui.exe")).unwrap(), exe_v2);
+        assert!(!backup_dir.exists(), "redundant backup must be cleaned up after confirmed success");
+
+        origin_task.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }
