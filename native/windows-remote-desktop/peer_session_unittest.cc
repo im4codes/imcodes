@@ -752,7 +752,7 @@ TEST(PeerSessionTest,
                                               BaseControlFrame(1, "unlock"));
   EXPECT_EQ(unlock_calls, 1);
   ASSERT_EQ(sent_frames.size(), 1u);
-  EXPECT_EQ(sent_frames[0]["type"].asString(), "control_rejected");
+  EXPECT_EQ(sent_frames[0]["type"].asString(), kControlRejectedType);
   EXPECT_EQ(sent_frames[0]["kind"].asString(), "unlock");
   EXPECT_EQ(sent_frames[0]["reason"].asString(), kRejectNotPermitted);
 
@@ -775,7 +775,7 @@ TEST(PeerSessionTest,
   PeerSessionTestAccessor::ReceiveControlData(*view_session, view_unlock);
   EXPECT_EQ(unlock_calls, 1);
   ASSERT_EQ(sent_frames.size(), 1u);
-  EXPECT_EQ(sent_frames[0]["type"].asString(), "control_rejected");
+  EXPECT_EQ(sent_frames[0]["type"].asString(), kControlRejectedType);
   EXPECT_EQ(sent_frames[0]["kind"].asString(), "unlock");
   EXPECT_EQ(sent_frames[0]["reason"].asString(), kRejectNotPermitted);
 }
