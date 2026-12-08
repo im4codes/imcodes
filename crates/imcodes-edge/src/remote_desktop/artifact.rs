@@ -22,7 +22,10 @@ use crate::remote_desktop::{
     REMOTE_DESKTOP_WORKER_IPC_VERSION, REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
     REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
 };
-use crate::upgrade::{verify_windows_authenticode_trust, verify_windows_pe_has_pkcs_signature};
+use crate::upgrade::{
+    verify_windows_authenticode_trust, verify_windows_pe_has_pkcs_signature,
+    EXTERNAL_REDIRECT_HEADER, EXTERNAL_REDIRECT_OPT_IN, MAX_EXTERNAL_REDIRECTS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -1124,33 +1127,152 @@ pub struct DownloadedRdArtifact {
     pub version: Option<String>,
 }
 
-pub async fn download_rd_artifact(
+enum RdRedirectFetchOutcome {
+    Success(Vec<u8>),
+    ExternalFallback(String),
+    Fatal(String),
+}
+
+enum RdArtifactAttemptOutcome {
+    Success(DownloadedRdArtifact),
+    ExternalFallback(String),
+    Fatal(String),
+}
+
+fn verify_rd_artifact_bytes(
+    bytes: &[u8],
+    expected_size: Option<usize>,
+    expected_sha: &str,
+) -> Result<String, String> {
+    if let Some(sz) = expected_size {
+        if sz != bytes.len() {
+            return Err("verification_failed:size_mismatch".to_string());
+        }
+    }
+    let actual_sha = sha256_hex(bytes);
+    if actual_sha != expected_sha {
+        return Err("verification_failed:sha256_mismatch".to_string());
+    }
+    Ok(actual_sha)
+}
+
+async fn fetch_rd_external_redirect_target(
+    client: &reqwest::Client,
+    origin_url: &str,
+    initial_location: &str,
+    expected_size: Option<usize>,
+    expected_sha: &str,
+    allow_insecure_http_for_test: bool,
+) -> RdRedirectFetchOutcome {
+    let Ok(base) = url::Url::parse(origin_url) else {
+        return RdRedirectFetchOutcome::Fatal("download_failed:invalid_redirect".to_string());
+    };
+    let Ok(mut current_url) = base.join(initial_location) else {
+        return RdRedirectFetchOutcome::Fatal("download_failed:invalid_redirect".to_string());
+    };
+
+    for hop in 0..MAX_EXTERNAL_REDIRECTS {
+        let scheme_ok = current_url.scheme() == "https"
+            || (allow_insecure_http_for_test && current_url.scheme() == "http");
+        if !scheme_ok {
+            return RdRedirectFetchOutcome::Fatal(
+                "verification_failed:insecure_redirect".to_string(),
+            );
+        }
+
+        // Send redirected CDN requests strictly without origin auth or server headers.
+        let redir_resp = match client.get(current_url.as_str()).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                return RdRedirectFetchOutcome::ExternalFallback(format!(
+                    "download_failed:redirect:{e}"
+                ));
+            }
+        };
+
+        let status = redir_resp.status();
+        if status.is_redirection() {
+            if hop + 1 >= MAX_EXTERNAL_REDIRECTS {
+                return RdRedirectFetchOutcome::ExternalFallback(
+                    "download_failed:too_many_redirects".to_string(),
+                );
+            }
+            let Some(next_loc) = redir_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                return RdRedirectFetchOutcome::ExternalFallback(
+                    "download_failed:missing_redirect_location".to_string(),
+                );
+            };
+            current_url = match current_url.join(&next_loc) {
+                Ok(u) => u,
+                Err(_) => {
+                    return RdRedirectFetchOutcome::Fatal(
+                        "download_failed:invalid_redirect".to_string(),
+                    );
+                }
+            };
+            continue;
+        }
+
+        if !status.is_success() {
+            return RdRedirectFetchOutcome::ExternalFallback(format!(
+                "download_failed:redirect_http_{}",
+                status.as_u16()
+            ));
+        }
+
+        let bytes = match redir_resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => {
+                return RdRedirectFetchOutcome::ExternalFallback(format!(
+                    "download_failed:redirect_read:{e}"
+                ));
+            }
+        };
+        if let Err(err) = verify_rd_artifact_bytes(&bytes, expected_size, expected_sha) {
+            return RdRedirectFetchOutcome::ExternalFallback(err);
+        }
+        return RdRedirectFetchOutcome::Success(bytes);
+    }
+
+    RdRedirectFetchOutcome::ExternalFallback("download_failed:too_many_redirects".to_string())
+}
+
+async fn download_rd_artifact_attempt(
     client: &reqwest::Client,
     cred: &ControlledNodeCredential,
-    os: &str,
-    arch: &str,
-    asset: &str,
+    url: &str,
     expected_file_name: Option<&str>,
-) -> Result<DownloadedRdArtifact, String> {
-    let url = build_rd_artifact_url(&cred.server_url, &cred.server_id, os, arch, asset)?;
-    let resp = client
-        .get(&url)
+    allow_external_redirect: bool,
+    allow_insecure_http_for_test: bool,
+) -> RdArtifactAttemptOutcome {
+    let mut req = client
+        .get(url)
         .bearer_auth(&cred.token)
         .header(
             "x-imcodes-remote-desktop-protocol-version",
             REMOTE_DESKTOP_PROTOCOL_VERSION.to_string(),
         )
-        .header("x-imcodes-node-runtime-arch", runtime_arch())
-        .send()
-        .await
-        .map_err(|e| format!("download_failed:{e}"))?;
+        .header("x-imcodes-node-runtime-arch", runtime_arch());
+    if allow_external_redirect {
+        req = req.header(EXTERNAL_REDIRECT_HEADER, EXTERNAL_REDIRECT_OPT_IN);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return RdArtifactAttemptOutcome::Fatal(format!("download_failed:{e}")),
+    };
 
     let status = resp.status();
     if status.as_u16() == 404 || status.as_u16() == 503 {
-        return Err(format!("not_available:http_{}", status.as_u16()));
+        return RdArtifactAttemptOutcome::Fatal(format!("not_available:http_{}", status.as_u16()));
     }
     if !status.is_success() && !status.is_redirection() {
-        return Err(format!("download_failed:http_{}", status.as_u16()));
+        return RdArtifactAttemptOutcome::Fatal(format!("download_failed:http_{}", status.as_u16()));
     }
 
     let hdrs = resp.headers().clone();
@@ -1159,15 +1281,21 @@ pub async fn download_rd_artifact(
         .and_then(|v| v.to_str().ok())
     {
         if abi.trim() != ABI_PROFILE_EDGE {
-            return Err(format!("verification_failed:abi_profile:{abi}"));
+            return RdArtifactAttemptOutcome::Fatal(format!(
+                "verification_failed:abi_profile:{abi}"
+            ));
         }
     }
-    let expected_sha = hdrs
+    let Some(expected_sha) = hdrs
         .get("x-imcodes-node-artifact-sha256")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| is_valid_sha256_lower(s))
-        .ok_or_else(|| "verification_failed:missing_sha256_header".to_string())?;
+    else {
+        return RdArtifactAttemptOutcome::Fatal(
+            "verification_failed:missing_sha256_header".to_string(),
+        );
+    };
     let expected_size = hdrs
         .get("x-imcodes-node-artifact-size-bytes")
         .and_then(|v| v.to_str().ok())
@@ -1182,7 +1310,9 @@ pub async fn download_rd_artifact(
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             if base != exp_name {
-                return Err(format!("verification_failed:filename_mismatch:{base}"));
+                return RdArtifactAttemptOutcome::Fatal(format!(
+                    "verification_failed:filename_mismatch:{base}"
+                ));
             }
         }
     }
@@ -1192,51 +1322,110 @@ pub async fn download_rd_artifact(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let bytes = if status.is_redirection() {
-        let loc = hdrs
+    if status.is_redirection() {
+        let Some(loc) = hdrs
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| "download_failed:missing_redirect_location".to_string())?;
-        let parsed =
-            url::Url::parse(loc).map_err(|_| "download_failed:invalid_redirect".to_string())?;
-        if parsed.scheme() != "https" {
-            return Err("verification_failed:insecure_redirect".to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return RdArtifactAttemptOutcome::ExternalFallback(
+                "download_failed:missing_redirect_location".to_string(),
+            );
+        };
+        match fetch_rd_external_redirect_target(
+            client,
+            url,
+            &loc,
+            expected_size,
+            &expected_sha,
+            allow_insecure_http_for_test,
+        )
+        .await
+        {
+            RdRedirectFetchOutcome::Success(bytes) => {
+                return RdArtifactAttemptOutcome::Success(DownloadedRdArtifact {
+                    bytes,
+                    sha256: expected_sha,
+                    version,
+                });
+            }
+            RdRedirectFetchOutcome::ExternalFallback(err) => {
+                return RdArtifactAttemptOutcome::ExternalFallback(err);
+            }
+            RdRedirectFetchOutcome::Fatal(err) => return RdArtifactAttemptOutcome::Fatal(err),
         }
-        let redir_resp = client
-            .get(loc)
-            .send()
-            .await
-            .map_err(|e| format!("download_failed:redirect:{e}"))?;
-        if !redir_resp.status().is_success() {
-            return Err(format!("download_failed:redirect_http_{}", redir_resp.status().as_u16()));
-        }
-        redir_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("download_failed:redirect_read:{e}"))?
-            .to_vec()
-    } else {
-        resp.bytes()
-            .await
-            .map_err(|e| format!("download_failed:read:{e}"))?
-            .to_vec()
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b.to_vec(),
+        Err(e) => return RdArtifactAttemptOutcome::Fatal(format!("download_failed:read:{e}")),
+    };
+    let actual_sha = match verify_rd_artifact_bytes(&bytes, expected_size, &expected_sha) {
+        Ok(sha) => sha,
+        Err(err) => return RdArtifactAttemptOutcome::Fatal(err),
     };
 
-    if let Some(sz) = expected_size {
-        if sz != bytes.len() {
-            return Err("verification_failed:size_mismatch".to_string());
-        }
-    }
-    let actual_sha = sha256_hex(&bytes);
-    if actual_sha != expected_sha {
-        return Err("verification_failed:sha256_mismatch".to_string());
-    }
-
-    Ok(DownloadedRdArtifact {
+    RdArtifactAttemptOutcome::Success(DownloadedRdArtifact {
         bytes,
         sha256: actual_sha,
         version,
     })
+}
+
+async fn download_rd_artifact_with_options(
+    client: &reqwest::Client,
+    cred: &ControlledNodeCredential,
+    os: &str,
+    arch: &str,
+    asset: &str,
+    expected_file_name: Option<&str>,
+    allow_insecure_http_for_test: bool,
+) -> Result<DownloadedRdArtifact, String> {
+    let url = build_rd_artifact_url(&cred.server_url, &cred.server_id, os, arch, asset)?;
+    match download_rd_artifact_attempt(
+        client,
+        cred,
+        &url,
+        expected_file_name,
+        true,
+        allow_insecure_http_for_test,
+    )
+    .await
+    {
+        RdArtifactAttemptOutcome::Success(ok) => Ok(ok),
+        RdArtifactAttemptOutcome::Fatal(err) => Err(err),
+        RdArtifactAttemptOutcome::ExternalFallback(ext_err) => {
+            eprintln!(
+                "imcodes-edge: external remote desktop artifact fetch failed ({ext_err}); falling back to direct origin stream"
+            );
+            match download_rd_artifact_attempt(
+                client,
+                cred,
+                &url,
+                expected_file_name,
+                false,
+                allow_insecure_http_for_test,
+            )
+            .await
+            {
+                RdArtifactAttemptOutcome::Success(ok) => Ok(ok),
+                RdArtifactAttemptOutcome::ExternalFallback(err)
+                | RdArtifactAttemptOutcome::Fatal(err) => Err(err),
+            }
+        }
+    }
+}
+
+pub async fn download_rd_artifact(
+    client: &reqwest::Client,
+    cred: &ControlledNodeCredential,
+    os: &str,
+    arch: &str,
+    asset: &str,
+    expected_file_name: Option<&str>,
+) -> Result<DownloadedRdArtifact, String> {
+    download_rd_artifact_with_options(client, cred, os, arch, asset, expected_file_name, false).await
 }
 
 pub struct InstalledWorkerState {
@@ -3629,18 +3818,32 @@ mod tests {
 
     #[tokio::test]
     async fn download_rd_artifact_handles_real_server_headers_without_abi_header_and_blocks_insecure_redirect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let body = b"artifact-payload-bytes".to_vec();
         let sha = sha256_hex(&body);
         let sha_srv = sha.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+        let saw_opt_in_all = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let saw_opt_in_srv = saw_opt_in_all.clone();
 
-        tokio::spawn(async move {
-            for i in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
                 let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await.unwrap();
-                if i == 0 {
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_txt = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if !req_txt.contains("x-imcodes-external-artifact-redirect: 1") {
+                    saw_opt_in_srv.store(false, Ordering::Release);
+                }
+                if idx == 0 {
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Filename: imcodes-linux-remote-desktop-worker\r\nX-IMCodes-Node-Artifact-Version: 0.1.200\r\nConnection: close\r\n\r\n",
                         body.len(),
@@ -3700,6 +3903,304 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(redir_err, "verification_failed:insecure_redirect");
+        assert!(saw_opt_in_all.load(Ordering::Acquire));
+        assert_eq!(
+            req_count.load(Ordering::Acquire),
+            2,
+            "insecure redirect MUST fail closed without falling back to origin"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn download_rd_artifact_follows_multi_hop_redirect_without_auth_and_falls_back_to_origin_on_cdn_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        async fn read_http_req(sock: &mut tokio::net::TcpStream) -> String {
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                if acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&acc).to_ascii_lowercase()
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let body = b"rd-worker-r2-bytes".to_vec();
+        let sha = sha256_hex(&body);
+
+        // 1. Multi-hop redirect (origin -> hop1 -> hop2 CDN) with auth stripped on redirected hops.
+        let cdn2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn2_addr = cdn2_listener.local_addr().unwrap();
+        let cdn_saw_auth = Arc::new(AtomicBool::new(false));
+        let cdn_saw_auth_2 = cdn_saw_auth.clone();
+        let body_cdn2 = body.clone();
+        let cdn2_srv = tokio::spawn(async move {
+            let (mut sock, _) = cdn2_listener.accept().await.unwrap();
+            let req = read_http_req(&mut sock).await;
+            if req.contains("authorization:") || req.contains("x-server-id:") {
+                cdn_saw_auth_2.store(true, Ordering::Release);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_cdn2.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(&body_cdn2).await.unwrap();
+        });
+
+        let hop1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop1_addr = hop1_listener.local_addr().unwrap();
+        let cdn_saw_auth_1 = cdn_saw_auth.clone();
+        let hop1_srv = tokio::spawn(async move {
+            let (mut sock, _) = hop1_listener.accept().await.unwrap();
+            let req = read_http_req(&mut sock).await;
+            if req.contains("authorization:") || req.contains("x-server-id:") {
+                cdn_saw_auth_1.store(true, Ordering::Release);
+            }
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{cdn2_addr}/r2-object\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let origin1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin1_addr = origin1_listener.local_addr().unwrap();
+        let origin1_saw_opt_in = Arc::new(AtomicBool::new(false));
+        let origin1_saw_opt_in_srv = origin1_saw_opt_in.clone();
+        let sha_1 = sha.clone();
+        let len_1 = body.len();
+        let origin1_srv = tokio::spawn(async move {
+            let (mut sock, _) = origin1_listener.accept().await.unwrap();
+            let req = read_http_req(&mut sock).await;
+            if req.contains("x-imcodes-external-artifact-redirect: 1")
+                && req.contains("authorization: bearer tok_test")
+            {
+                origin1_saw_opt_in_srv.store(true, Ordering::Release);
+            }
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{hop1_addr}/edge-redirect\r\nX-IMCodes-Node-Artifact-Sha256: {sha_1}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {len_1}\r\nX-IMCodes-Node-Artifact-Filename: {REMOTE_DESKTOP_WIN_WORKER_FILENAME}\r\nX-IMCodes-Node-Artifact-Version: 0.1.300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cred1 = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: format!("http://{origin1_addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok_test".into(),
+            install_id: "inst_1".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let dl1 = download_rd_artifact_with_options(
+            &client,
+            &cred1,
+            "win",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl1.bytes, body);
+        assert_eq!(dl1.sha256, sha);
+        assert_eq!(dl1.version.as_deref(), Some("0.1.300"));
+        assert!(origin1_saw_opt_in.load(Ordering::Acquire));
+        assert!(!cdn_saw_auth.load(Ordering::Acquire));
+        cdn2_srv.abort();
+        hop1_srv.abort();
+        origin1_srv.abort();
+
+        // 2. CDN failure (HTTP 502 and corrupted CDN bytes) -> falls back once to origin WITHOUT opt-in header.
+        let bad_cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_cdn_addr = bad_cdn_listener.local_addr().unwrap();
+        let bad_cdn_calls = Arc::new(AtomicUsize::new(0));
+        let bad_cdn_calls_srv = bad_cdn_calls.clone();
+        let bad_cdn_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = bad_cdn_listener.accept().await else {
+                    break;
+                };
+                let c = bad_cdn_calls_srv.fetch_add(1, Ordering::AcqRel);
+                let _ = read_http_req(&mut sock).await;
+                if c == 0 {
+                    sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncorrupted")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let fb_origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_origin_addr = fb_origin_listener.local_addr().unwrap();
+        let fb_calls = Arc::new(AtomicUsize::new(0));
+        let fb_calls_srv = fb_calls.clone();
+        let fb_second_had_opt_in = Arc::new(AtomicBool::new(false));
+        let fb_second_opt_srv = fb_second_had_opt_in.clone();
+        let sha_2 = sha.clone();
+        let body_2 = body.clone();
+        let fb_origin_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = fb_origin_listener.accept().await else {
+                    break;
+                };
+                let n = fb_calls_srv.fetch_add(1, Ordering::AcqRel);
+                let req = read_http_req(&mut sock).await;
+                let has_opt_in = req.contains("x-imcodes-external-artifact-redirect: 1");
+                if n % 2 == 0 && has_opt_in {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{bad_cdn_addr}/bad\r\nX-IMCodes-Node-Artifact-Sha256: {sha_2}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Filename: {REMOTE_DESKTOP_WIN_WORKER_FILENAME}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        body_2.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    if has_opt_in {
+                        fb_second_opt_srv.store(true, Ordering::Release);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {sha_2}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Filename: {REMOTE_DESKTOP_WIN_WORKER_FILENAME}\r\nX-IMCodes-Node-Artifact-Version: 0.1.300\r\nConnection: close\r\n\r\n",
+                        body_2.len(),
+                        body_2.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(&body_2).await.unwrap();
+                }
+            }
+        });
+
+        let cred2 = ControlledNodeCredential {
+            server_url: format!("http://{fb_origin_addr}"),
+            ..cred1.clone()
+        };
+        let dl2 = download_rd_artifact_with_options(
+            &client,
+            &cred2,
+            "win",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl2.bytes, body);
+        assert_eq!(dl2.sha256, sha);
+        assert_eq!(fb_calls.load(Ordering::Acquire), 2);
+        assert!(!fb_second_had_opt_in.load(Ordering::Acquire));
+
+        let dl3 = download_rd_artifact_with_options(
+            &client,
+            &cred2,
+            "win",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl3.bytes, body);
+        assert_eq!(dl3.sha256, sha);
+        assert_eq!(fb_calls.load(Ordering::Acquire), 4);
+        assert!(!fb_second_had_opt_in.load(Ordering::Acquire));
+        bad_cdn_srv.abort();
+        fb_origin_srv.abort();
+
+        // 3. Non-HTTPS `file://` redirect and origin 404/503 fail immediately without fallback.
+        let sec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sec_addr = sec_listener.local_addr().unwrap();
+        let sec_calls = Arc::new(AtomicUsize::new(0));
+        let sec_calls_srv = sec_calls.clone();
+        let sha_3 = sha.clone();
+        let sec_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = sec_listener.accept().await else {
+                    break;
+                };
+                let idx = sec_calls_srv.fetch_add(1, Ordering::AcqRel);
+                let _ = read_http_req(&mut sock).await;
+                if idx == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nX-IMCodes-Node-Artifact-Sha256: {sha_3}\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if idx == 1 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://[invalid-redirect\r\nX-IMCodes-Node-Artifact-Sha256: {sha_3}\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let cred3 = ControlledNodeCredential {
+            server_url: format!("http://{sec_addr}"),
+            ..cred1
+        };
+        let file_err = download_rd_artifact_with_options(
+            &client,
+            &cred3,
+            "win",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(file_err, "verification_failed:insecure_redirect");
+        assert_eq!(sec_calls.load(Ordering::Acquire), 1);
+
+        let bad_url_err = download_rd_artifact(
+            &client,
+            &cred3,
+            "win",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_url_err, "download_failed:invalid_redirect");
+        assert_eq!(sec_calls.load(Ordering::Acquire), 2);
+
+        let err_404 = download_rd_artifact(
+            &client,
+            &cred3,
+            "win",
+            "x64",
+            ASSET_REMOTE_DESKTOP_WORKER,
+            Some(REMOTE_DESKTOP_WIN_WORKER_FILENAME),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_404, "not_available:http_404");
+        assert_eq!(sec_calls.load(Ordering::Acquire), 3);
+        sec_srv.abort();
     }
 
     #[test]
