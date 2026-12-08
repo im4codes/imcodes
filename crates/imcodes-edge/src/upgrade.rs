@@ -293,6 +293,30 @@ pub fn verify_windows_pe_has_pkcs_signature(pe_bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_authenticode_trust_ps_script(exe_path: &Path) -> String {
+    let escaped = exe_path.to_string_lossy().replace('\'', "''");
+    format!(
+        "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+         if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }}; \
+         $sha = [System.Security.Cryptography.SHA256]::Create(); \
+         try {{ $h = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }}; \
+         Write-Output $h"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn validate_windows_authenticode_output(
+    stdout: &[u8],
+    expected_signer_sha256: &str,
+) -> Result<(), String> {
+    let actual_signer = String::from_utf8_lossy(stdout).trim().to_ascii_lowercase();
+    if actual_signer != expected_signer_sha256.to_ascii_lowercase() {
+        return Err(format!("authenticode_signer_mismatch:{actual_signer}"));
+    }
+    Ok(())
+}
+
 /// Cryptographic Windows Authenticode + signer certificate SHA-256 verification via WinVerifyTrust / PowerShell.
 pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
@@ -302,14 +326,7 @@ pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256
     }
     #[cfg(target_os = "windows")]
     {
-        let escaped = exe_path.to_string_lossy().replace('\'', "''");
-        let ps_cmd = format!(
-            "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
-             if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }}; \
-             $sha = [System.Security.Cryptography.SHA256]::Create(); \
-             try {{ $h = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }}; \
-             Write-Output $h"
-        );
+        let ps_cmd = windows_authenticode_trust_ps_script(exe_path);
         let out = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
             .stdout(Stdio::piped())
@@ -319,11 +336,7 @@ pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256
         if !out.status.success() {
             return Err("authenticode_signature_invalid".to_string());
         }
-        let actual_signer = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-        if actual_signer != expected_signer_sha256.to_ascii_lowercase() {
-            return Err(format!("authenticode_signer_mismatch:{actual_signer}"));
-        }
-        Ok(())
+        validate_windows_authenticode_output(&out.stdout, expected_signer_sha256)
     }
 }
 

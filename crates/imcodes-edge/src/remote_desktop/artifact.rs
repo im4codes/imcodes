@@ -851,6 +851,87 @@ pub trait WindowsAuthenticodeVerifier: Send + Sync {
     fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String>;
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_AUTHENTICODE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_AUTHENTICODE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+fn verify_windows_authenticode_with_program(
+    program: &std::ffi::OsStr,
+    path: &Path,
+    expected_signer_sha256: &str,
+    timeout: Duration,
+    cancel: &WorkerInstallCancelContext,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("authenticode_cancelled_or_timed_out".to_string());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "exe" || ext == "dll" {
+        verify_windows_pe_has_pkcs_signature(&bytes)?;
+    }
+    if cancel.is_cancelled() {
+        return Err("authenticode_cancelled_or_timed_out".to_string());
+    }
+    let ps_cmd = crate::upgrade::windows_authenticode_trust_ps_script(path);
+    let out = run_bounded_command_with_timeout_cancellable(
+        program,
+        &[
+            std::ffi::OsStr::new("-NoProfile"),
+            std::ffi::OsStr::new("-NonInteractive"),
+            std::ffi::OsStr::new("-Command"),
+            std::ffi::OsStr::new(&ps_cmd),
+        ],
+        None,
+        timeout,
+        WINDOWS_AUTHENTICODE_MAX_OUTPUT_BYTES,
+        Some(cancel),
+    )
+    .map_err(|e| match e {
+        BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
+            "authenticode_timeout".to_string()
+        }
+        BoundedCommandError::OutputExceeded => "authenticode_output_exceeded".to_string(),
+        BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err) => {
+            format!("authenticode_exec:{err}")
+        }
+    })?;
+    if !out.status.success() {
+        return Err("authenticode_signature_invalid".to_string());
+    }
+    crate::upgrade::validate_windows_authenticode_output(&out.stdout, expected_signer_sha256)
+}
+
+struct BoundedWindowsAuthenticodeVerifier {
+    cancel: WorkerInstallCancelContext,
+}
+
+impl WindowsAuthenticodeVerifier for BoundedWindowsAuthenticodeVerifier {
+    fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            verify_windows_authenticode_with_program(
+                std::ffi::OsStr::new("powershell.exe"),
+                path,
+                expected_signer_sha256,
+                WINDOWS_AUTHENTICODE_TIMEOUT,
+                &self.cancel,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&self.cancel, path, expected_signer_sha256);
+            Err("windows_authenticode_verification_requires_windows_host".to_string())
+        }
+    }
+}
+
 pub struct RealWindowsAuthenticodeVerifier;
 
 impl WindowsAuthenticodeVerifier for RealWindowsAuthenticodeVerifier {
@@ -1184,9 +1265,9 @@ pub fn verify_installed_macos_release_dir(
 }
 
 pub const LEGACY_LINUX_WORKER_DIR: &str = "/var/lib/imcodes-node/remote-desktop-worker/linux-x64";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 const LINUX_LIB_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 const LINUX_LIB_PROBE_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub trait LinuxSharedLibVerifier: Send + Sync {
@@ -1396,22 +1477,30 @@ pub(crate) fn run_bounded_command_with_timeout(
 }
 
 #[cfg(unix)]
-fn run_bounded_lib_probe_with_timeout(
+fn run_bounded_lib_probe_with_timeout_cancellable(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
     env_pair: Option<(&str, &str)>,
     timeout: std::time::Duration,
     max_output_bytes: usize,
+    cancel: Option<&WorkerInstallCancelContext>,
 ) -> Result<bool, String> {
-    let out = run_bounded_command_with_timeout(program, args, env_pair, timeout, max_output_bytes)
-        .map_err(|e| match e {
-            BoundedCommandError::Spawn(err) => format!("lib_probe_spawn:{}:{err}", err.kind() as i32),
-            BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
-                "lib_probe_timeout".to_string()
-            }
-            BoundedCommandError::OutputExceeded => "lib_probe_output_exceeded".to_string(),
-            BoundedCommandError::Wait(err) => format!("lib_probe_wait:{err}"),
-        })?;
+    let out = run_bounded_command_with_timeout_cancellable(
+        program,
+        args,
+        env_pair,
+        timeout,
+        max_output_bytes,
+        cancel,
+    )
+    .map_err(|e| match e {
+        BoundedCommandError::Spawn(err) => format!("lib_probe_spawn:{}:{err}", err.kind() as i32),
+        BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
+            "lib_probe_timeout".to_string()
+        }
+        BoundedCommandError::OutputExceeded => "lib_probe_output_exceeded".to_string(),
+        BoundedCommandError::Wait(err) => format!("lib_probe_wait:{err}"),
+    })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if stdout.contains("not found")
@@ -1427,44 +1516,96 @@ fn run_bounded_lib_probe_with_timeout(
     Ok(true)
 }
 
-impl LinuxSharedLibVerifier for RealLinuxSharedLibVerifier {
-    fn verify(&self, bin_path: &Path) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        {
-            // Prefer `ldd` (never executes worker main()); only fall back to
-            // LD_TRACE_LOADED_OBJECTS=1 when `ldd` itself is unavailable.
-            match run_bounded_lib_probe_with_timeout(
-                std::ffi::OsStr::new("ldd"),
-                &[bin_path.as_os_str()],
-                None,
-                LINUX_LIB_PROBE_TIMEOUT,
+#[cfg(unix)]
+fn run_bounded_lib_probe_with_timeout(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    env_pair: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<bool, String> {
+    run_bounded_lib_probe_with_timeout_cancellable(
+        program,
+        args,
+        env_pair,
+        timeout,
+        max_output_bytes,
+        None,
+    )
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn verify_linux_shared_libs_with_program(
+    ldd_program: &std::ffi::OsStr,
+    bin_path: &Path,
+    timeout: std::time::Duration,
+    cancel: &WorkerInstallCancelContext,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("linux_worker_ldd_failed:lib_probe_timeout".to_string());
+    }
+    // Prefer `ldd` (never executes worker main()); only fall back to
+    // LD_TRACE_LOADED_OBJECTS=1 when `ldd` itself is unavailable.
+    match run_bounded_lib_probe_with_timeout_cancellable(
+        ldd_program,
+        &[bin_path.as_os_str()],
+        None,
+        timeout,
+        LINUX_LIB_PROBE_MAX_OUTPUT_BYTES,
+        Some(cancel),
+    ) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("linux_worker_missing_shared_libs".to_string()),
+        Err(e) if e.starts_with("lib_probe_spawn:") => {
+            if cancel.is_cancelled() {
+                return Err("linux_worker_ldd_failed:lib_probe_timeout".to_string());
+            }
+            match run_bounded_lib_probe_with_timeout_cancellable(
+                bin_path.as_os_str(),
+                &[],
+                Some(("LD_TRACE_LOADED_OBJECTS", "1")),
+                timeout,
                 LINUX_LIB_PROBE_MAX_OUTPUT_BYTES,
+                Some(cancel),
             ) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("linux_worker_missing_shared_libs".to_string()),
-                Err(e) if e.starts_with("lib_probe_spawn:") => {
-                    match run_bounded_lib_probe_with_timeout(
-                        bin_path.as_os_str(),
-                        &[],
-                        Some(("LD_TRACE_LOADED_OBJECTS", "1")),
-                        LINUX_LIB_PROBE_TIMEOUT,
-                        LINUX_LIB_PROBE_MAX_OUTPUT_BYTES,
-                    ) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err("linux_worker_missing_shared_libs".to_string()),
-                        Err(fallback_err) => {
-                            Err(format!("linux_worker_ldd_failed:{fallback_err}"))
-                        }
-                    }
-                }
-                Err(e) => Err(format!("linux_worker_ldd_failed:{e}")),
+                Err(fallback_err) => Err(format!("linux_worker_ldd_failed:{fallback_err}")),
             }
+        }
+        Err(e) => Err(format!("linux_worker_ldd_failed:{e}")),
+    }
+}
+
+struct BoundedLinuxSharedLibVerifier {
+    cancel: WorkerInstallCancelContext,
+}
+
+impl LinuxSharedLibVerifier for BoundedLinuxSharedLibVerifier {
+    fn verify(&self, bin_path: &Path) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            verify_linux_shared_libs_with_program(
+                std::ffi::OsStr::new("ldd"),
+                bin_path,
+                LINUX_LIB_PROBE_TIMEOUT,
+                &self.cancel,
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = bin_path;
+            let _ = (&self.cancel, bin_path);
             Err("linux_ldd_unsupported_os".to_string())
         }
+    }
+}
+
+impl LinuxSharedLibVerifier for RealLinuxSharedLibVerifier {
+    fn verify(&self, bin_path: &Path) -> Result<(), String> {
+        BoundedLinuxSharedLibVerifier {
+            cancel: WorkerInstallCancelContext::never(),
+        }
+        .verify(bin_path)
     }
 }
 
@@ -2013,14 +2154,16 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
     arch: &str,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> WorkerInstallOutcome {
-    install_or_refresh_platform_worker_cancellable_for_target_with(
+    install_or_refresh_platform_worker_core(
         state_dir,
         cred,
         current_version,
         os,
         arch,
         is_cancelled,
-        &RealLinuxSharedLibVerifier,
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
     )
     .await
 }
@@ -2039,7 +2182,7 @@ pub async fn install_or_refresh_platform_worker_with_deadline(
         runtime_os(),
         runtime_arch(),
         &|| false,
-        &RealLinuxSharedLibVerifier,
+        None,
         external_cancel,
         Some(deadline),
     )
@@ -2062,7 +2205,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
         os,
         arch,
         is_cancelled,
-        linux_verifier,
+        Some(linux_verifier),
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         None,
     )
@@ -2077,7 +2220,7 @@ async fn install_or_refresh_platform_worker_core(
     os: &str,
     arch: &str,
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
-    linux_verifier: &dyn LinuxSharedLibVerifier,
+    linux_verifier: Option<&dyn LinuxSharedLibVerifier>,
     external_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     deadline: Option<std::time::Instant>,
 ) -> WorkerInstallOutcome {
@@ -2236,6 +2379,13 @@ async fn install_or_refresh_platform_worker_core(
                 }
                 staging_guard.disarm();
             }
+            if is_cancelled() || cancel_ctx.is_cancelled() {
+                return session_revoked_outcome(
+                    current_version,
+                    Some(manifest.worker_version),
+                    Some(set_sha),
+                );
+            }
             let current_sel = store_root.join("current");
             let lkg_sel = store_root.join("last-known-good");
             if let Ok(prev) = fs::read_to_string(&current_sel) {
@@ -2298,7 +2448,7 @@ async fn install_or_refresh_platform_worker_core(
                     return map_download_err(err, current_version);
                 }
             };
-            if is_cancelled() {
+            if is_cancelled() || cancel_ctx.is_cancelled() {
                 return session_revoked_outcome(current_version, m_dl.version, Some(m_dl.sha256));
             }
             let manifest = match parse_and_validate_linux_manifest(&m_dl.bytes) {
@@ -2318,9 +2468,13 @@ async fn install_or_refresh_platform_worker_core(
             };
             let sidecar_root = state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
             let worker_dir = sidecar_root.join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR);
+            let fallback_lv = BoundedLinuxSharedLibVerifier {
+                cancel: cancel_ctx.clone(),
+            };
+            let current_lv: &dyn LinuxSharedLibVerifier = linux_verifier.unwrap_or(&fallback_lv);
             if current_version == Some(manifest.build.version.as_str())
                 && !has_symlink_component_from(state_dir, &worker_dir)
-                && verify_linux_worker_dir_with(&worker_dir, "x64", linux_verifier).is_ok()
+                && verify_linux_worker_dir_with(&worker_dir, "x64", current_lv).is_ok()
             {
                 return WorkerInstallOutcome {
                     updated: false,
@@ -2390,51 +2544,139 @@ async fn install_or_refresh_platform_worker_core(
                 };
             }
             let stage_dir = sidecar_root.join(format!(".staging-linux-{}", Uuid::new_v4()));
-            if let Err(e) = fs::create_dir(&stage_dir) {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.build.version),
-                    artifact_sha256: Some(bin_dl.sha256),
-                    reason: format!("linux_stage_mkdir:{e}"),
-                    install_error_code: Some(
-                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                    ),
-                };
-            }
-            let mut stage_guard = StagingDirGuard::new(stage_dir.clone());
-            let stage_bin = stage_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
-            let stage_manifest = stage_dir.join(&manifest_file);
-            if let Err(e) = atomic_write_bytes(&stage_bin, &bin_dl.bytes, true)
-                .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
-            {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.build.version),
-                    artifact_sha256: Some(bin_dl.sha256),
-                    reason: format!("linux_write:{e}"),
-                    install_error_code: Some(
-                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                    ),
-                };
-            }
-            // Verify the staged artifact (manifest, sha256, symlinks, AND shared libraries)
-            // before publishing so missing system libraries never claim success or overwrite
-            // a previously working installation.
-            if let Err(err) = verify_linux_worker_dir_with(&stage_dir, "x64", linux_verifier) {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.build.version),
-                    artifact_sha256: Some(bin_dl.sha256),
-                    reason: err,
-                    install_error_code: Some(
+            let mut stage_guard = if let Some(custom_verifier) = linux_verifier {
+                if is_cancelled() || cancel_ctx.is_cancelled() {
+                    return session_revoked_outcome(
+                        current_version,
+                        Some(manifest.build.version),
+                        Some(bin_dl.sha256),
+                    );
+                }
+                if let Err(e) = fs::create_dir(&stage_dir) {
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.build.version),
+                        artifact_sha256: Some(bin_dl.sha256),
+                        reason: format!("linux_stage_mkdir:{e}"),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ),
+                    };
+                }
+                let guard = StagingDirGuard::new(stage_dir.clone());
+                let stage_bin = stage_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+                let stage_manifest = stage_dir.join(&manifest_file);
+                if let Err(e) = atomic_write_bytes(&stage_bin, &bin_dl.bytes, true)
+                    .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
+                {
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.build.version),
+                        artifact_sha256: Some(bin_dl.sha256),
+                        reason: format!("linux_write:{e}"),
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ),
+                    };
+                }
+                if let Err(err) = verify_linux_worker_dir_with(&stage_dir, "x64", custom_verifier) {
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.build.version),
+                        artifact_sha256: Some(bin_dl.sha256),
+                        reason: err,
+                        install_error_code: Some(
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ),
+                    };
+                }
+                guard
+            } else {
+                let stage_dir_for_blocking = stage_dir.clone();
+                let bin_bytes = bin_dl.bytes;
+                let manifest_bytes = m_dl.bytes;
+                let manifest_file_owned = manifest_file.clone();
+                let cancel_for_blocking = cancel_ctx.clone();
+                let linux_stage_res = tokio::task::spawn_blocking(
+                    move || -> Result<StagingDirGuard, (String, &'static str)> {
+                        if cancel_for_blocking.is_cancelled() {
+                            return Err((
+                                "linux_install_cancelled_or_timed_out".to_string(),
+                                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ));
+                        }
+                        if let Err(e) = fs::create_dir(&stage_dir_for_blocking) {
+                            return Err((
+                                format!("linux_stage_mkdir:{e}"),
+                                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                            ));
+                        }
+                        let guard = StagingDirGuard::new(stage_dir_for_blocking.clone());
+                        let stage_bin =
+                            stage_dir_for_blocking.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
+                        let stage_manifest = stage_dir_for_blocking.join(&manifest_file_owned);
+                        if let Err(e) = atomic_write_bytes(&stage_bin, &bin_bytes, true)
+                            .and_then(|_| atomic_write_bytes(&stage_manifest, &manifest_bytes, false))
+                        {
+                            return Err((
+                                format!("linux_write:{e}"),
+                                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                            ));
+                        }
+                        if cancel_for_blocking.is_cancelled() {
+                            return Err((
+                                "linux_install_cancelled_or_timed_out".to_string(),
+                                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ));
+                        }
+                        let verifier = BoundedLinuxSharedLibVerifier {
+                            cancel: cancel_for_blocking.clone(),
+                        };
+                        // Verify the staged artifact (manifest, sha256, symlinks, AND shared libraries)
+                        // before publishing so missing system libraries never claim success or overwrite
+                        // a previously working installation.
+                        verify_linux_worker_dir_with(&stage_dir_for_blocking, "x64", &verifier)
+                            .map_err(|err| {
+                                (
+                                    err,
+                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                                )
+                            })?;
+                        if cancel_for_blocking.is_cancelled() {
+                            return Err((
+                                "linux_install_cancelled_or_timed_out".to_string(),
+                                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ));
+                        }
+                        Ok(guard)
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    (
+                        format!("linux_stage_task:{e}"),
                         crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                    ),
-                };
-            }
-            if is_cancelled() {
+                    )
+                })
+                .and_then(|r| r);
+                match linux_stage_res {
+                    Ok(guard) => guard,
+                    Err((reason, code)) => {
+                        return WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: current_version.map(str::to_string),
+                            target_version: Some(manifest.build.version),
+                            artifact_sha256: Some(bin_dl.sha256),
+                            reason,
+                            install_error_code: Some(code),
+                        };
+                    }
+                }
+            };
+            if is_cancelled() || cancel_ctx.is_cancelled() {
                 return session_revoked_outcome(
                     current_version,
                     Some(manifest.build.version),
@@ -2692,10 +2934,10 @@ async fn install_or_refresh_platform_worker_core(
                             crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
                         ));
                     }
-                    validate_windows_worker_dir(
-                        &stage_dir_for_blocking,
-                        &RealWindowsAuthenticodeVerifier,
-                    )
+                    let win_verifier = BoundedWindowsAuthenticodeVerifier {
+                        cancel: cancel_for_blocking.clone(),
+                    };
+                    validate_windows_worker_dir(&stage_dir_for_blocking, &win_verifier)
                     .map_err(|e| {
                         (
                             e,
@@ -4154,6 +4396,210 @@ mod tests {
         done.notified().await;
         tokio::task::yield_now().await;
         assert!(!staging_dir.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_authenticode_verifier_respects_install_deadline_and_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rd_win_auth_deadline_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build minimal PE with an embedded PKCS#7 certificate directory entry (wCertificateType = 0x0002)
+        // so verify_windows_pe_has_pkcs_signature passes and verification enters the external PowerShell probe.
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+        let cert_dd = 0x80 + 24 + 112 + 32;
+        pe[cert_dd..cert_dd + 4].copy_from_slice(&0x180u32.to_le_bytes());
+        pe[cert_dd + 4..cert_dd + 8].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x180 + 6..0x180 + 8].copy_from_slice(&0x0002u16.to_le_bytes());
+        let fake_exe = dir.join("imcodes-remote-desktop.exe");
+        fs::write(&fake_exe, &pe).unwrap();
+
+        let fake_ps = dir.join("fake-powershell.sh");
+        let pid_file = dir.join("ps.pid");
+        fs::write(
+            &fake_ps,
+            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ps, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel_ctx = WorkerInstallCancelContext::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(std::time::Instant::now() + Duration::from_millis(120)),
+        );
+        let start = std::time::Instant::now();
+        let err = verify_windows_authenticode_with_program(
+            fake_ps.as_os_str(),
+            &fake_exe,
+            &"a".repeat(64),
+            Duration::from_secs(30),
+            &cancel_ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err, "authenticode_timeout");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_shared_lib_verifier_and_final_commit_respect_install_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rd_linux_deadline_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Subprocess dependency probe obeys outer WorkerInstallCancelContext deadline (< 1s vs 2s fixed cap)
+        let fake_ldd = dir.join("fake-ldd.sh");
+        let pid_file = dir.join("ldd.pid");
+        fs::write(
+            &fake_ldd,
+            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ldd, fs::Permissions::from_mode(0o755)).unwrap();
+        let dummy_bin = dir.join("worker");
+        fs::write(&dummy_bin, b"elf-stub").unwrap();
+
+        let cancel_ctx = WorkerInstallCancelContext::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(std::time::Instant::now() + Duration::from_millis(120)),
+        );
+        let start = std::time::Instant::now();
+        let err = verify_linux_shared_libs_with_program(
+            fake_ldd.as_os_str(),
+            &dummy_bin,
+            LINUX_LIB_PROBE_TIMEOUT,
+            &cancel_ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err, "linux_worker_ldd_failed:lib_probe_timeout");
+        assert!(start.elapsed() < Duration::from_millis(1200));
+        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+
+        // 2. Final commit check rejects expired deadline even when verifier succeeds, and cleans staging
+        let worker_bytes = b"valid-linux-worker-binary";
+        let manifest_json = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "artifact": {
+                "fileName": REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
+                "os": "linux",
+                "arch": "x64",
+                "size": worker_bytes.len(),
+                "sha256": sha256_hex(worker_bytes),
+            },
+            "build": { "source": "ci", "version": "0.1.999" },
+        }))
+        .unwrap();
+        let manifest_name = format!(
+            "{REMOTE_DESKTOP_LINUX_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let wb = worker_bytes.to_vec();
+                let mb = manifest_json.clone();
+                let mname = manifest_name.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, filename, body) =
+                        if path.contains(ASSET_REMOTE_DESKTOP_WORKER_MANIFEST) {
+                            ("200 OK", mname, mb)
+                        } else if path.contains(ASSET_REMOTE_DESKTOP_WORKER) {
+                            ("200 OK", REMOTE_DESKTOP_LINUX_WORKER_FILENAME.to_string(), wb)
+                        } else {
+                            ("404 Not Found", String::new(), Vec::new())
+                        };
+                    let sha = sha256_hex(&body);
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-IMCodes-Node-Artifact-Sha256: {sha}\r\nX-IMCodes-Node-Artifact-Size-Bytes: {}\r\nX-IMCodes-Node-Artifact-Filename: {filename}\r\nX-IMCodes-Node-Artifact-Version: 0.1.999\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        body.len(),
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        struct DeadlineBlockingVerifier {
+            delay: Duration,
+        }
+        impl LinuxSharedLibVerifier for DeadlineBlockingVerifier {
+            fn verify(&self, _bin_path: &Path) -> Result<(), String> {
+                std::thread::sleep(self.delay);
+                Ok(())
+            }
+        }
+
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_test".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok_test".into(),
+            install_id: "inst_test".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deadline = std::time::Instant::now() + Duration::from_millis(80);
+        let outcome = install_or_refresh_platform_worker_core(
+            &state_dir,
+            &cred,
+            None,
+            "linux",
+            "x64",
+            &|| false,
+            Some(&DeadlineBlockingVerifier {
+                delay: Duration::from_millis(120),
+            }),
+            cancel_flag,
+            Some(deadline),
+        )
+        .await;
+        assert!(!outcome.updated);
+        assert_eq!(outcome.reason, "session_revoked");
+        assert!(
+            !state_dir
+                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
+                .join(REMOTE_DESKTOP_LINUX_PLATFORM_DIR)
+                .exists()
+        );
+        let entries: Vec<String> = fs::read_dir(state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|n| n.starts_with(".staging-linux-")));
+
+        server_task.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }
