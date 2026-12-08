@@ -35,6 +35,8 @@ pub const MACOS_UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
 
 pub const MACOS_IPC_MSG_HELLO: &str = "remote_desktop.macos_ipc.hello";
 pub const MACOS_IPC_MSG_AUTHENTICATED: &str = "remote_desktop.macos_ipc.authenticated";
+pub const MACOS_IPC_MSG_GRAPHICAL_READINESS: &str =
+    "remote_desktop.macos_ipc.graphical_readiness";
 pub const MACOS_IPC_MSG_HOST_COMMAND: &str = "remote_desktop.macos_ipc.host_command";
 pub const MACOS_IPC_MSG_WORKER_MESSAGE: &str = "remote_desktop.macos_ipc.worker_message";
 pub const MACOS_IPC_MSG_VIRTUAL_DISPLAY_REQUEST: &str =
@@ -60,6 +62,11 @@ pub const MACOS_RD_ENV_SESSION_TYPE: &str = "IMCODES_REMOTE_DESKTOP_SESSION_TYPE
 pub const MACOS_RD_ENV_AUDIT_SESSION_ID: &str = "IMCODES_REMOTE_DESKTOP_AUDIT_SESSION_ID";
 #[allow(dead_code)]
 pub const MACOS_RD_SESSION_TYPE_AQUA: &str = "Aqua";
+#[allow(dead_code)]
+pub const MACOS_RD_SESSION_TYPE_LOGIN_WINDOW: &str = "LoginWindow";
+pub const MACOS_UNLOCK_SECRET_DIR: &str = "remote-desktop-unlock";
+pub const MACOS_UNLOCK_SECRET_FILE: &str = "sign-in-secret";
+pub const MACOS_UNLOCK_SECRET_MAX_BYTES: usize = 1024;
 #[allow(dead_code)]
 pub const MACOS_AIDESK_RESPONSIBLE_APP_PATH: &str =
     "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app";
@@ -96,6 +103,9 @@ const MACOS_GETCONF_PATH: &str = "/usr/bin/getconf";
 #[cfg(unix)]
 #[allow(dead_code)]
 const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
+#[cfg(unix)]
+#[allow(dead_code)]
+const MACOS_PGREP_PATH: &str = "/usr/bin/pgrep";
 #[cfg(target_os = "macos")]
 const MACOS_DEV_CONSOLE_PATH: &str = "/dev/console";
 
@@ -223,10 +233,28 @@ pub fn is_sealed_root_component_dir(dir: &Path) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosGraphicalSessionType {
+    Aqua,
+    LoginWindow,
+}
+
+impl MacosGraphicalSessionType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aqua => MACOS_RD_SESSION_TYPE_AQUA,
+            Self::LoginWindow => MACOS_RD_SESSION_TYPE_LOGIN_WINDOW,
+        }
+    }
+}
+
 #[cfg(unix)]
 #[allow(dead_code)]
-pub(crate) fn parse_launchctl_aqua_asid(output: &str) -> Result<u32, String> {
-    let mut saw_aqua = false;
+pub(crate) fn parse_launchctl_session_info(
+    output: &str,
+    expected_session: &str,
+) -> Result<u32, String> {
+    let mut saw_expected = false;
     let mut asid: Option<u32> = None;
     for line in output.lines() {
         let trimmed = line.trim();
@@ -239,7 +267,7 @@ pub(crate) fn parse_launchctl_aqua_asid(output: &str) -> Result<u32, String> {
         let key = key.trim();
         let val = val.trim();
         if key == "session" {
-            saw_aqua = val == MACOS_RD_SESSION_TYPE_AQUA;
+            saw_expected = val == expected_session;
         } else if key == "asid" {
             if let Ok(parsed) = val.parse::<u32>() {
                 if parsed > 0 {
@@ -248,10 +276,20 @@ pub(crate) fn parse_launchctl_aqua_asid(output: &str) -> Result<u32, String> {
             }
         }
     }
-    if !saw_aqua {
-        return Err("macos_no_active_aqua_user".to_string());
+    if !saw_expected {
+        return Err(if expected_session == MACOS_RD_SESSION_TYPE_AQUA {
+            "macos_no_active_aqua_user".to_string()
+        } else {
+            "macos_no_active_loginwindow_session".to_string()
+        });
     }
     asid.ok_or_else(|| "macos_invalid_audit_session_id:0".to_string())
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn parse_launchctl_aqua_asid(output: &str) -> Result<u32, String> {
+    parse_launchctl_session_info(output, MACOS_RD_SESSION_TYPE_AQUA)
 }
 
 #[cfg(unix)]
@@ -309,6 +347,10 @@ pub(crate) enum MacosLaunchSessionContext {
         audit_session_id: u32,
     },
     RootAquaUser(MacosAquaUserSession),
+    RootLoginWindow {
+        uid: u32,
+        audit_session_id: u32,
+    },
 }
 
 #[cfg(unix)]
@@ -318,6 +360,7 @@ impl MacosLaunchSessionContext {
         match self {
             Self::NonRoot { uid, .. } => *uid,
             Self::RootAquaUser(u) => u.uid,
+            Self::RootLoginWindow { uid, .. } => *uid,
         }
     }
 
@@ -328,12 +371,26 @@ impl MacosLaunchSessionContext {
                 audit_session_id, ..
             } => *audit_session_id,
             Self::RootAquaUser(u) => u.audit_session_id,
+            Self::RootLoginWindow {
+                audit_session_id, ..
+            } => *audit_session_id,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn session_type(&self) -> MacosGraphicalSessionType {
+        match self {
+            Self::NonRoot { .. } | Self::RootAquaUser(_) => MacosGraphicalSessionType::Aqua,
+            Self::RootLoginWindow { .. } => MacosGraphicalSessionType::LoginWindow,
         }
     }
 
     #[allow(dead_code)]
     pub(crate) fn is_root_daemon(&self) -> bool {
-        matches!(self, Self::RootAquaUser(_))
+        matches!(
+            self,
+            Self::RootAquaUser(_) | Self::RootLoginWindow { .. }
+        )
     }
 }
 
@@ -649,6 +706,31 @@ pub(crate) fn plan_macos_worker_launch(
                 wrapper_mode: true,
             })
         }
+        MacosLaunchSessionContext::RootLoginWindow { uid, .. } => {
+            let Some(_canon_dir) = valid_sealed_dir else {
+                return Err("macos_root_requires_sealed_component_dir".to_string());
+            };
+            let _canonical_app = responsible_app_res?;
+            let mut args = vec![
+                OsString::from("asuser"),
+                OsString::from(uid.to_string()),
+                OsString::from(MACOS_ENV_PATH),
+            ];
+            for &(key, val) in env_vars {
+                let mut kv = OsString::from(key);
+                kv.push("=");
+                kv.push(val);
+                args.push(kv);
+            }
+            args.push(exe.as_os_str().to_os_string());
+            args.push(OsString::from(MACOS_RD_LAUNCH_AGENT_ARG));
+            Ok(MacosWorkerLaunchSpec {
+                program: OsString::from(MACOS_LAUNCHCTL_PATH),
+                args,
+                pass_env_to_command: false,
+                wrapper_mode: false,
+            })
+        }
         MacosLaunchSessionContext::NonRoot { .. } => {
             match (valid_sealed_dir, responsible_app_res) {
                 (Some(canon_dir), Ok(canonical_app)) => Ok(MacosWorkerLaunchSpec {
@@ -671,6 +753,50 @@ pub(crate) fn plan_macos_worker_launch(
     }
 }
 
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn resolve_macos_loginwindow_session_with(
+    runner: &dyn MacosSystemCommandRunner,
+) -> Result<MacosLaunchSessionContext, String> {
+    let pgrep_out = runner
+        .run(MACOS_PGREP_PATH, &["-x", "loginwindow"])
+        .await
+        .map_err(|_| "macos_no_active_loginwindow_session".to_string())?;
+    let pid = pgrep_out
+        .lines()
+        .find_map(|line| line.trim().parse::<u32>().ok().filter(|&p| p > 0))
+        .ok_or_else(|| "macos_no_active_loginwindow_session".to_string())?;
+    let domain = format!("pid/{pid}");
+    let print_out = runner
+        .run(MACOS_LAUNCHCTL_PATH, &["print", &domain])
+        .await
+        .map_err(|_| "macos_no_active_loginwindow_session".to_string())?;
+    let audit_session_id =
+        parse_launchctl_session_info(&print_out, MACOS_RD_SESSION_TYPE_LOGIN_WINDOW)?;
+    Ok(MacosLaunchSessionContext::RootLoginWindow {
+        uid: 0,
+        audit_session_id,
+    })
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn resolve_macos_root_session_with(
+    console_dev_uid: Option<u32>,
+    runner: &dyn MacosSystemCommandRunner,
+) -> Result<MacosLaunchSessionContext, String> {
+    match resolve_macos_aqua_user_session_with(console_dev_uid, runner).await {
+        Ok(aqua) => Ok(MacosLaunchSessionContext::RootAquaUser(aqua)),
+        Err(aqua_err) => {
+            if let Ok(lw) = resolve_macos_loginwindow_session_with(runner).await {
+                Ok(lw)
+            } else {
+                Err(aqua_err)
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 async fn resolve_macos_launch_session_context() -> Result<MacosLaunchSessionContext, String> {
     use std::os::unix::fs::MetadataExt;
@@ -686,8 +812,7 @@ async fn resolve_macos_launch_session_context() -> Result<MacosLaunchSessionCont
         .ok()
         .map(|m| m.uid());
     let runner = RealMacosSystemCommandRunner;
-    let aqua_user = resolve_macos_aqua_user_session_with(console_dev_uid, &runner).await?;
-    Ok(MacosLaunchSessionContext::RootAquaUser(aqua_user))
+    resolve_macos_root_session_with(console_dev_uid, &runner).await
 }
 
 #[allow(dead_code)]
@@ -1564,9 +1689,14 @@ pub enum IpcMode {
     #[allow(dead_code)]
     MacosEnvelope {
         uid: u32,
+        audit_session_id: Option<u32>,
+        pid_version: Option<u32>,
+        session_type: MacosGraphicalSessionType,
         expected_generation: Option<u64>,
         expected_challenge: Option<String>,
         send_authenticated: bool,
+        require_graphical_readiness: bool,
+        unlock_dir: Option<PathBuf>,
     },
 }
 
@@ -1582,6 +1712,8 @@ pub struct VerifiedUnixProcessIdentity {
     pub start_tvsec: u64,
     #[cfg(target_os = "macos")]
     pub start_tvusec: u64,
+    #[cfg(target_os = "macos")]
+    pub audit_session_id: Option<u32>,
     #[cfg(target_os = "macos")]
     pub pid_version: Option<u32>,
 }
@@ -1774,7 +1906,219 @@ struct MacosUnlockReplyEnvelope {
     worker_generation: u64,
     request_id: u64,
     configured: bool,
-    secret: &'static str,
+    secret: String,
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn is_acceptable_macos_unlock_secret(secret: &str) -> bool {
+    !secret.is_empty() && !secret.contains('\0') && secret.len() <= MACOS_UNLOCK_SECRET_MAX_BYTES
+}
+
+#[cfg(unix)]
+fn open_trusted_unlock_dir(unlock_dir: &Path, expected_uid: u32) -> Option<UnixFdGuard> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(unlock_dir).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != expected_uid
+        || (meta.mode() & 0o077) != 0
+    {
+        return None;
+    }
+    let c_dir = CString::new(unlock_dir.as_os_str().as_bytes()).ok()?;
+    let dir_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if dir_fd < 0 {
+        return None;
+    }
+    let guard = UnixFdGuard(dir_fd);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(guard.0, &mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || st.st_uid != expected_uid
+        || (st.st_mode & 0o077) != 0
+    {
+        return None;
+    }
+    Some(guard)
+}
+
+#[cfg(unix)]
+pub fn read_macos_unlock_secret(unlock_dir: &Path, reveal: bool) -> (bool, String) {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+
+    let euid = unsafe { libc::geteuid() };
+    let Some(dir_fd) = open_trusted_unlock_dir(unlock_dir, euid) else {
+        return (false, String::new());
+    };
+    let secret_path = unlock_dir.join(MACOS_UNLOCK_SECRET_FILE);
+    let Ok(f_meta) = std::fs::symlink_metadata(&secret_path) else {
+        return (false, String::new());
+    };
+    if f_meta.file_type().is_symlink()
+        || !f_meta.is_file()
+        || f_meta.uid() != euid
+        || (f_meta.mode() & 0o077) != 0
+    {
+        return (false, String::new());
+    }
+    let Ok(c_name) = CString::new(MACOS_UNLOCK_SECRET_FILE) else {
+        return (false, String::new());
+    };
+    let file_fd = unsafe {
+        libc::openat(
+            dir_fd.0,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW,
+        )
+    };
+    if file_fd < 0 {
+        return (false, String::new());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file_fd, &mut st) } != 0 {
+        return (false, String::new());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != euid
+        || (st.st_mode & 0o077) != 0
+        || st.st_size <= 0
+        || st.st_size > MACOS_UNLOCK_SECRET_MAX_BYTES as libc::off_t
+    {
+        return (false, String::new());
+    }
+    let mut raw = Vec::with_capacity((st.st_size as usize).min(MACOS_UNLOCK_SECRET_MAX_BYTES) + 1);
+    if (&mut file)
+        .take((MACOS_UNLOCK_SECRET_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        zeroize_bytes(&mut raw);
+        return (false, String::new());
+    }
+    if raw.is_empty() || raw.len() > MACOS_UNLOCK_SECRET_MAX_BYTES {
+        zeroize_bytes(&mut raw);
+        return (false, String::new());
+    }
+    let res = match std::str::from_utf8(&raw) {
+        Ok(s) if is_acceptable_macos_unlock_secret(s) => {
+            if reveal {
+                (true, URL_SAFE_NO_PAD.encode(s.as_bytes()))
+            } else {
+                (true, String::new())
+            }
+        }
+        _ => (false, String::new()),
+    };
+    zeroize_bytes(&mut raw);
+    res
+}
+
+#[cfg(not(unix))]
+pub fn read_macos_unlock_secret(_unlock_dir: &Path, _reveal: bool) -> (bool, String) {
+    (false, String::new())
+}
+
+#[cfg(unix)]
+pub fn store_macos_unlock_secret(unlock_dir: &Path, secret: &str) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if !is_acceptable_macos_unlock_secret(secret) {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(unlock_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+    }
+    if std::fs::create_dir_all(unlock_dir).is_err() {
+        return false;
+    }
+    if std::fs::set_permissions(unlock_dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if open_trusted_unlock_dir(unlock_dir, euid).is_none() {
+        return false;
+    }
+    let secret_path = unlock_dir.join(MACOS_UNLOCK_SECRET_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&secret_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+    }
+    let tmp_name = format!(
+        "{MACOS_UNLOCK_SECRET_FILE}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = unlock_dir.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    let write_res = (|| -> Result<(), ()> {
+        let mut f = opts.open(&tmp_path).map_err(|_| ())?;
+        f.write_all(secret.as_bytes()).map_err(|_| ())?;
+        f.sync_all().map_err(|_| ())?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    if std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    if std::fs::rename(&tmp_path, &secret_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    read_macos_unlock_secret(unlock_dir, false).0
+}
+
+#[cfg(not(unix))]
+pub fn store_macos_unlock_secret(_unlock_dir: &Path, _secret: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub fn clear_macos_unlock_secret(unlock_dir: &Path) -> bool {
+    let secret_path = unlock_dir.join(MACOS_UNLOCK_SECRET_FILE);
+    match std::fs::remove_file(&secret_path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn clear_macos_unlock_secret(_unlock_dir: &Path) -> bool {
+    false
 }
 
 #[derive(Serialize)]
@@ -1790,10 +2134,60 @@ struct MacosPrivacyReplyEnvelope {
     real_frame_generation: u64,
 }
 
+#[allow(dead_code)]
+fn validate_macos_graphical_readiness_frame(
+    line: &str,
+    expected_gen: u64,
+    expected_uid: u32,
+    expected_asid: u32,
+    expected_pid_version: u32,
+    expected_session_type: MacosGraphicalSessionType,
+    expected_challenge: &str,
+) -> Result<(), String> {
+    let v: Value = serde_json::from_str(line)
+        .map_err(|_| "macos_graphical_readiness_invalid_json".to_string())?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "macos_graphical_readiness_bad_frame".to_string())?;
+    if obj.get("type").and_then(|x| x.as_str()) != Some(MACOS_IPC_MSG_GRAPHICAL_READINESS)
+        || obj.get("ipcVersion").and_then(|x| x.as_u64()) != Some(REMOTE_DESKTOP_WORKER_IPC_VERSION)
+        || obj.get("workerGeneration").and_then(|x| x.as_u64()) != Some(expected_gen)
+        || obj.get("uid").and_then(|x| x.as_u64()) != Some(u64::from(expected_uid))
+        || obj.get("auditSessionId").and_then(|x| x.as_u64()) != Some(u64::from(expected_asid))
+        || obj.get("pidVersion").and_then(|x| x.as_u64()) != Some(u64::from(expected_pid_version))
+        || obj.get("sessionType").and_then(|x| x.as_str()) != Some(expected_session_type.as_str())
+    {
+        return Err("macos_graphical_readiness_binding_mismatch".to_string());
+    }
+    let chal = obj
+        .get("launchChallenge")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "macos_graphical_readiness_binding_mismatch".to_string())?;
+    if !constant_time_eq(chal.as_bytes(), expected_challenge.as_bytes()) {
+        return Err("macos_graphical_readiness_binding_mismatch".to_string());
+    }
+    if obj.get("capture").and_then(|x| x.as_bool()) != Some(true)
+        || obj.get("encoder").and_then(|x| x.as_bool()) != Some(true)
+        || obj.get("input").and_then(|x| x.as_bool()) != Some(true)
+        || obj.get("clipboard").and_then(|x| x.as_bool()) != Some(false)
+        || obj.get("disclosure").and_then(|x| x.as_bool()) != Some(true)
+        || obj.get("graphicalSession").and_then(|x| x.as_bool()) != Some(true)
+        || !obj.get("display").is_some_and(|x| x.is_boolean())
+        || !obj.get("cleanupReachable").is_some_and(|x| x.is_boolean())
+    {
+        return Err("macos_graphical_readiness_incomplete_profile".to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 async fn pump_framed_stream<R, W>(
     reader: R,
     mut writer: W,
     mode: IpcMode,
+    peer_asid: Option<u32>,
+    peer_pid_version: Option<u32>,
     max_frame_bytes: usize,
     hello_timeout: Duration,
     mut outbound_rx: mpsc::UnboundedReceiver<Value>,
@@ -1831,9 +2225,14 @@ async fn pump_framed_stream<R, W>(
         }
         IpcMode::MacosEnvelope {
             uid,
+            audit_session_id,
+            pid_version,
+            session_type,
             expected_generation,
             ref expected_challenge,
             send_authenticated,
+            require_graphical_readiness,
+            ..
         } => {
             match tokio::time::timeout(
                 hello_timeout,
@@ -1857,9 +2256,22 @@ async fn pump_framed_stream<R, W>(
                                 .get("challenge")
                                 .and_then(|s| s.as_str())
                                 .filter(|c| !c.is_empty() && c.len() <= 128);
+                            let hello_uid_ok = v
+                                .get("uid")
+                                .is_none_or(|x| x.as_u64() == Some(u64::from(*uid)));
+                            let hello_session_ok = v
+                                .get("sessionType")
+                                .is_none_or(|x| x.as_str() == Some(session_type.as_str()));
+                            let expected_asid_for_hello = peer_asid.or(*audit_session_id);
+                            let hello_asid_ok = v.get("auditSessionId").is_none_or(|x| {
+                                expected_asid_for_hello.is_some_and(|exp| x.as_u64() == Some(u64::from(exp)))
+                            });
                             match (worker_gen, challenge) {
                                 (Some(gen_id), Some(chal))
-                                    if expected_generation.is_none_or(|exp| exp == gen_id)
+                                    if hello_uid_ok
+                                        && hello_session_ok
+                                        && hello_asid_ok
+                                        && expected_generation.is_none_or(|exp| exp == gen_id)
                                         && expected_challenge
                                             .as_deref()
                                             .is_none_or(|exp| {
@@ -1869,27 +2281,85 @@ async fn pump_framed_stream<R, W>(
                                     if !send_authenticated {
                                         Ok((None, gen_id))
                                     } else {
-                                        let auth = MacosAuthenticatedEnvelope {
-                                            msg_type: MACOS_IPC_MSG_AUTHENTICATED,
-                                            ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
-                                            worker_generation: gen_id,
-                                            uid: *uid,
-                                            audit_session_id: 1,
-                                            pid_version: 1,
-                                            session_type: MACOS_RD_SESSION_TYPE_AQUA,
-                                            launch_challenge: chal,
-                                        };
-                                        match frame_jsonl_serializable(&auth, max_frame_bytes) {
-                                            Ok(bytes) => {
-                                                if writer.write_all(&bytes).await.is_err()
-                                                    || writer.flush().await.is_err()
-                                                {
-                                                    Err("macos_auth_write_failed".to_string())
-                                                } else {
-                                                    Ok((None, gen_id))
+                                        #[cfg(target_os = "macos")]
+                                        let resolved_asid_opt = peer_asid
+                                            .filter(|&v| v > 0)
+                                            .or_else(|| audit_session_id.filter(|&v| v > 0));
+                                        #[cfg(not(target_os = "macos"))]
+                                        let resolved_asid_opt =
+                                            peer_asid.or(*audit_session_id).or(Some(1)).filter(|&v| v > 0);
+
+                                        #[cfg(target_os = "macos")]
+                                        let resolved_pv_opt = peer_pid_version
+                                            .filter(|&v| v > 0)
+                                            .or_else(|| pid_version.filter(|&v| v > 0));
+                                        #[cfg(not(target_os = "macos"))]
+                                        let resolved_pv_opt =
+                                            peer_pid_version.or(*pid_version).or(Some(1)).filter(|&v| v > 0);
+
+                                        match (resolved_asid_opt, resolved_pv_opt) {
+                                            (None, _) => {
+                                                Err("macos_peer_audit_session_unavailable".to_string())
+                                            }
+                                            (_, None) => {
+                                                Err("macos_peer_pid_version_unavailable".to_string())
+                                            }
+                                            (Some(resolved_asid), Some(resolved_pid_version)) => {
+                                                let auth = MacosAuthenticatedEnvelope {
+                                                    msg_type: MACOS_IPC_MSG_AUTHENTICATED,
+                                                    ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+                                                    worker_generation: gen_id,
+                                                    uid: *uid,
+                                                    audit_session_id: resolved_asid,
+                                                    pid_version: resolved_pid_version,
+                                                    session_type: session_type.as_str(),
+                                                    launch_challenge: chal,
+                                                };
+                                                match frame_jsonl_serializable(&auth, max_frame_bytes) {
+                                                    Ok(bytes) => {
+                                                        if writer.write_all(&bytes).await.is_err()
+                                                            || writer.flush().await.is_err()
+                                                        {
+                                                            Err("macos_auth_write_failed".to_string())
+                                                        } else if *require_graphical_readiness {
+                                                            match tokio::time::timeout(
+                                                                hello_timeout,
+                                                                read_bounded_jsonl_line(
+                                                                    &mut buf_reader,
+                                                                    max_frame_bytes,
+                                                                ),
+                                                            )
+                                                            .await
+                                                            {
+                                                                Ok(Ok(Some(gr_line))) => {
+                                                                    validate_macos_graphical_readiness_frame(
+                                                                        &gr_line,
+                                                                        gen_id,
+                                                                        *uid,
+                                                                        resolved_asid,
+                                                                        resolved_pid_version,
+                                                                        *session_type,
+                                                                        chal,
+                                                                    )
+                                                                    .map(|()| (None, gen_id))
+                                                                }
+                                                                Ok(Ok(None)) => Err(
+                                                                    "macos_graphical_readiness_eof"
+                                                                        .to_string(),
+                                                                ),
+                                                                Ok(Err(e)) => Err(e),
+                                                                Err(_) => Err(
+                                                                    "macos_graphical_readiness_timeout"
+                                                                        .to_string(),
+                                                                ),
+                                                            }
+                                                        } else {
+                                                            Ok((None, gen_id))
+                                                        }
+                                                    }
+                                                    Err(e) => Err(e),
                                                 }
                                             }
-                                            Err(e) => Err(e),
                                         }
                                     }
                                 }
@@ -2000,17 +2470,33 @@ async fn pump_framed_stream<R, W>(
                                     }
                                     MACOS_IPC_MSG_UNLOCK_REQUEST => {
                                         let rid = env.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0);
-                                        let reply = MacosUnlockReplyEnvelope {
+                                        let reveal = env.get("reveal").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let unlock_dir_ref = match &mode {
+                                            IpcMode::MacosEnvelope { unlock_dir, .. } => unlock_dir.as_deref(),
+                                            IpcMode::RawWorkerJsonl { .. } => None,
+                                        };
+                                        let (configured, secret) = match unlock_dir_ref {
+                                            Some(dir) => read_macos_unlock_secret(dir, reveal),
+                                            None => (false, String::new()),
+                                        };
+                                        let mut reply = MacosUnlockReplyEnvelope {
                                             msg_type: MACOS_IPC_MSG_UNLOCK_REPLY,
                                             ipc_version: REMOTE_DESKTOP_WORKER_IPC_VERSION,
                                             worker_generation: macos_gen,
                                             request_id: rid,
-                                            configured: false,
-                                            secret: "",
+                                            configured,
+                                            secret,
                                         };
-                                        if let Ok(bytes) = frame_jsonl_serializable(&reply, max_frame_bytes) {
+                                        let framed = frame_jsonl_serializable(&reply, max_frame_bytes);
+                                        // Safety: overwrites UTF-8 secret buffer bytes with zeros in-place
+                                        // before freeing; length stays unchanged so UTF-8 invariant holds.
+                                        unsafe {
+                                            zeroize_bytes(reply.secret.as_bytes_mut());
+                                        }
+                                        if let Ok(mut bytes) = framed {
                                             let _ = writer.write_all(&bytes).await;
                                             let _ = writer.flush().await;
+                                            zeroize_bytes(&mut bytes);
                                         }
                                     }
                                     MACOS_IPC_MSG_PRIVACY_REQUEST => {
@@ -2168,6 +2654,7 @@ pub(crate) fn read_verified_unix_peer_identity(
         if audit_token[1] != expected_uid || audit_token[5] != pid_u32 {
             return Err("uds_peer_token_mismatch".to_string());
         }
+        let audit_session_id = Some(audit_token[6]).filter(|&v| v > 0);
         let pid_version = Some(audit_token[7]);
 
         let mut pbsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -2190,6 +2677,7 @@ pub(crate) fn read_verified_unix_peer_identity(
             uid: expected_uid,
             start_tvsec: pbsd.pbi_start_tvsec,
             start_tvusec: pbsd.pbi_start_tvusec,
+            audit_session_id,
             pid_version,
         })
     }
@@ -2240,10 +2728,19 @@ pub async fn accept_uds_worker(
         IpcMode::RawWorkerJsonl { .. } => REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
         IpcMode::MacosEnvelope { .. } => MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
     };
+    #[cfg(target_os = "macos")]
+    let (peer_asid, peer_pid_version) = (
+        peer_identity.as_ref().and_then(|id| id.audit_session_id),
+        peer_identity.as_ref().and_then(|id| id.pid_version),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (peer_asid, peer_pid_version): (Option<u32>, Option<u32>) = (None, None);
     tokio::spawn(pump_framed_stream(
         reader,
         writer,
         mode,
+        peer_asid,
+        peer_pid_version,
         max_bytes,
         hello_timeout,
         outbound_rx,
@@ -3114,6 +3611,8 @@ pub async fn spawn_windows_named_pipe_worker(
         IpcMode::RawWorkerJsonl {
             expected_nonce: expected_nonce.clone(),
         },
+        None,
+        None,
         REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
         hello_timeout,
         outbound_rx,
@@ -3364,6 +3863,9 @@ impl WorkerLauncher for PlatformWorkerLauncher {
             {
                 let session = resolve_macos_launch_session_context().await?;
                 let target_uid = session.target_uid();
+                let session_type = session.session_type();
+                let session_asid = session.audit_session_id();
+                let is_login_window = session_type == MacosGraphicalSessionType::LoginWindow;
                 let worker_generation = connection_generation.max(1);
                 let challenge = generate_nonce_b64url();
                 let preferred_dir = self.state_dir.join("rd-run");
@@ -3385,12 +3887,12 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                 let mut launch_guard = MacosLaunchLifecycleGuard::new(uds_guard);
 
                 let gen_str = worker_generation.to_string();
-                let asid_str = session.audit_session_id().to_string();
+                let asid_str = session_asid.to_string();
                 let env_pairs: [(&str, &OsStr); 5] = [
                     (MACOS_RD_ENV_SOCKET, sock_path.as_os_str()),
                     (MACOS_RD_ENV_LAUNCH_CHALLENGE, OsStr::new(&challenge)),
                     (MACOS_RD_ENV_WORKER_GENERATION, OsStr::new(&gen_str)),
-                    (MACOS_RD_ENV_SESSION_TYPE, OsStr::new(MACOS_RD_SESSION_TYPE_AQUA)),
+                    (MACOS_RD_ENV_SESSION_TYPE, OsStr::new(session_type.as_str())),
                     (MACOS_RD_ENV_AUDIT_SESSION_ID, OsStr::new(&asid_str)),
                 ];
                 let launch_spec = {
@@ -3443,9 +3945,14 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                     listener,
                     IpcMode::MacosEnvelope {
                         uid: target_uid,
+                        audit_session_id: Some(session_asid),
+                        pid_version: None,
+                        session_type,
                         expected_generation: Some(worker_generation),
                         expected_challenge: Some(challenge),
-                        send_authenticated: false,
+                        send_authenticated: is_login_window,
+                        require_graphical_readiness: is_login_window,
+                        unlock_dir: Some(self.state_dir.join(MACOS_UNLOCK_SECRET_DIR)),
                     },
                     connection_generation,
                     Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
@@ -3743,9 +4250,14 @@ mod tests {
                 mac_listener,
                 IpcMode::MacosEnvelope {
                     uid,
+                    audit_session_id: Some(1),
+                    pid_version: Some(1),
+                    session_type: MacosGraphicalSessionType::Aqua,
                     expected_generation: Some(7),
                     expected_challenge: Some(mac_ev_tx_chal),
                     send_authenticated: true,
+                    require_graphical_readiness: false,
+                    unlock_dir: None,
                 },
                 2,
                 Duration::from_secs(2),
@@ -3780,8 +4292,12 @@ mod tests {
         let auth_val: Value = serde_json::from_str(&auth_line).unwrap();
         assert_eq!(auth_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
         assert_eq!(auth_val["launchChallenge"], chal);
+        let actual_asid = auth_val["auditSessionId"].as_u64().unwrap();
+        let actual_pv = auth_val["pidVersion"].as_u64().unwrap();
+        assert!(actual_asid > 0);
+        assert!(actual_pv > 0);
         let expected_auth_prefix = format!(
-            "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":7,\"uid\":{uid},\"auditSessionId\":1,\"pidVersion\":1,\"sessionType\":\"Aqua\",\"launchChallenge\":\"{chal}\"}}",
+            "{{\"type\":\"{}\",\"ipcVersion\":1,\"workerGeneration\":7,\"uid\":{uid},\"auditSessionId\":{actual_asid},\"pidVersion\":{actual_pv},\"sessionType\":\"Aqua\",\"launchChallenge\":\"{chal}\"}}",
             MACOS_IPC_MSG_AUTHENTICATED
         );
         assert_eq!(auth_line, expected_auth_prefix);
@@ -4300,9 +4816,14 @@ mod tests {
                 listener1,
                 IpcMode::MacosEnvelope {
                     uid,
+                    audit_session_id: None,
+                    pid_version: None,
+                    session_type: MacosGraphicalSessionType::Aqua,
                     expected_generation: Some(1),
                     expected_challenge: Some(chal1),
                     send_authenticated: false,
+                    require_graphical_readiness: false,
+                    unlock_dir: None,
                 },
                 1,
                 Duration::from_secs(2),
@@ -4460,9 +4981,14 @@ mod tests {
                 listener2,
                 IpcMode::MacosEnvelope {
                     uid,
+                    audit_session_id: None,
+                    pid_version: None,
+                    session_type: MacosGraphicalSessionType::Aqua,
                     expected_generation: Some(1),
                     expected_challenge: Some(chal2),
                     send_authenticated: false,
+                    require_graphical_readiness: false,
+                    unlock_dir: None,
                 },
                 1,
                 Duration::from_secs(2),
@@ -4498,9 +5024,14 @@ mod tests {
                 listener3,
                 IpcMode::MacosEnvelope {
                     uid,
+                    audit_session_id: None,
+                    pid_version: None,
+                    session_type: MacosGraphicalSessionType::Aqua,
                     expected_generation: Some(3),
                     expected_challenge: Some(chal3),
                     send_authenticated: false,
+                    require_graphical_readiness: false,
+                    unlock_dir: None,
                 },
                 3,
                 Duration::from_secs(2),
@@ -4678,6 +5209,8 @@ sock.sendall((json.dumps(reply) + "\n").encode())
                 IpcMode::RawWorkerJsonl {
                     expected_nonce: expected_nonce.to_string(),
                 },
+                None,
+                None,
                 REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES,
                 Duration::from_secs(2),
                 out_rx,
@@ -5406,7 +5939,7 @@ while True:
             format!(
                 r#"#!/bin/sh
 echo "$$" > {wpid:?}
-nohup python3 {py:?} >/dev/null 2>&1 &
+python3 -c 'import subprocess, sys; subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)' {py:?}
 exit 0
 "#,
                 wpid = wrapper_pid_file.to_string_lossy().into_owned(),
@@ -5684,9 +6217,14 @@ time.sleep(30)
             bad_listener,
             IpcMode::MacosEnvelope {
                 uid: unsafe { libc::geteuid() },
+                audit_session_id: None,
+                pid_version: None,
+                session_type: MacosGraphicalSessionType::Aqua,
                 expected_generation: Some(1),
                 expected_challenge: Some("expected_secret_challenge".to_string()),
                 send_authenticated: false,
+                require_graphical_readiness: false,
+                unlock_dir: None,
             },
             1,
             Duration::from_secs(2),
@@ -5780,5 +6318,250 @@ time.sleep(30)
         drop(stream);
         drop(listener);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_unlock_secret_store_enforces_modes_symlinks_bounds_and_ipc_reveal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("rd_ul_{short_id}"));
+        let unlock_dir = base.join(MACOS_UNLOCK_SECRET_DIR);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing -> unconfigured
+        assert_eq!(read_macos_unlock_secret(&unlock_dir, true), (false, String::new()));
+
+        // Invalid secrets refused on store
+        assert!(!store_macos_unlock_secret(&unlock_dir, ""));
+        assert!(!store_macos_unlock_secret(&unlock_dir, "bad\0pass"));
+        let oversize = "a".repeat(MACOS_UNLOCK_SECRET_MAX_BYTES + 1);
+        assert!(!store_macos_unlock_secret(&unlock_dir, &oversize));
+
+        // Valid secret including special chars & non-ASCII UTF-8
+        let secret = "P@ss:\"w0rd\\🔑\n1";
+        assert!(store_macos_unlock_secret(&unlock_dir, secret));
+        assert_eq!(read_macos_unlock_secret(&unlock_dir, false), (true, String::new()));
+        let expected_b64url = URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        assert_eq!(
+            read_macos_unlock_secret(&unlock_dir, true),
+            (true, expected_b64url.clone())
+        );
+
+        // Over-permissive file mode -> fail closed
+        let secret_file = unlock_dir.join(MACOS_UNLOCK_SECRET_FILE);
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(read_macos_unlock_secret(&unlock_dir, true), (false, String::new()));
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_macos_unlock_secret(&unlock_dir, true),
+            (true, expected_b64url.clone())
+        );
+
+        // Over-permissive dir mode -> fail closed
+        fs::set_permissions(&unlock_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(read_macos_unlock_secret(&unlock_dir, true), (false, String::new()));
+        fs::set_permissions(&unlock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // IPC UNLOCK_REQUEST reveals base64url only when reveal == true
+        let (sock, listener) = create_secure_uds_listener(&base, "ul.sock").unwrap();
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let chal = generate_nonce_b64url();
+        let srv_chal = chal.clone();
+        let srv_unlock_dir = unlock_dir.clone();
+        let srv = tokio::spawn(async move {
+            accept_uds_worker(
+                listener,
+                IpcMode::MacosEnvelope {
+                    uid: unsafe { libc::geteuid() },
+                    audit_session_id: Some(901),
+                    pid_version: Some(77),
+                    session_type: MacosGraphicalSessionType::LoginWindow,
+                    expected_generation: Some(4),
+                    expected_challenge: Some(srv_chal),
+                    send_authenticated: true,
+                    require_graphical_readiness: true,
+                    unlock_dir: Some(srv_unlock_dir),
+                },
+                1,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                ev_tx,
+            )
+            .await
+        });
+
+        let client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (cr, mut cw) = client.into_split();
+        let mut reader = BufReader::new(cr);
+        cw.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_HELLO,
+                    "ipcVersion": 1,
+                    "workerGeneration": 4,
+                    "challenge": chal,
+                    "sessionType": MACOS_RD_SESSION_TYPE_LOGIN_WINDOW,
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let auth_line =
+            read_bounded_jsonl_line(&mut reader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        let auth_val: Value = serde_json::from_str(&auth_line).unwrap();
+        assert_eq!(auth_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
+        assert_eq!(auth_val["sessionType"], MACOS_RD_SESSION_TYPE_LOGIN_WINDOW);
+        let asid = auth_val["auditSessionId"].as_u64().unwrap();
+        let pv = auth_val["pidVersion"].as_u64().unwrap();
+        assert!(asid > 0 && pv > 0);
+
+        // Send graphical_readiness before UNLOCK_REQUEST on LoginWindow
+        cw.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_GRAPHICAL_READINESS,
+                    "ipcVersion": 1,
+                    "workerGeneration": 4,
+                    "uid": unsafe { libc::geteuid() },
+                    "auditSessionId": asid,
+                    "pidVersion": pv,
+                    "sessionType": MACOS_RD_SESSION_TYPE_LOGIN_WINDOW,
+                    "launchChallenge": chal,
+                    "capture": true,
+                    "encoder": true,
+                    "input": true,
+                    "clipboard": false,
+                    "display": false,
+                    "disclosure": true,
+                    "graphicalSession": true,
+                    "cleanupReachable": true,
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let _handle = srv.await.unwrap().unwrap();
+
+        // reveal: false -> configured=true, secret=""
+        cw.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_UNLOCK_REQUEST,
+                    "ipcVersion": 1,
+                    "workerGeneration": 4,
+                    "requestId": 10,
+                    "reveal": false,
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let r1: Value = serde_json::from_str(
+            &read_bounded_jsonl_line(&mut reader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1["configured"], true);
+        assert_eq!(r1["secret"], "");
+
+        // reveal: true -> configured=true, secret=base64url
+        cw.write_all(
+            &frame_jsonl(
+                &json!({
+                    "type": MACOS_IPC_MSG_UNLOCK_REQUEST,
+                    "ipcVersion": 1,
+                    "workerGeneration": 4,
+                    "requestId": 11,
+                    "reveal": true,
+                }),
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let r2: Value = serde_json::from_str(
+            &read_bounded_jsonl_line(&mut reader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2["configured"], true);
+        assert_eq!(r2["secret"], expected_b64url);
+
+        // Symlink sign-in-secret -> fail closed
+        fs::remove_file(&secret_file).unwrap();
+        let decoys = base.join("decoy");
+        fs::write(&decoys, "fake").unwrap();
+        std::os::unix::fs::symlink(&decoys, &secret_file).unwrap();
+        assert_eq!(read_macos_unlock_secret(&unlock_dir, true), (false, String::new()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_root_session_falls_back_to_loginwindow_and_plans_launch() {
+        struct MockLwRunner;
+        impl MacosSystemCommandRunner for MockLwRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+            ) -> BoxFuture<'static, Result<String, String>> {
+                let p = program.to_string();
+                let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                Box::pin(async move {
+                    if p == MACOS_STAT_PATH {
+                        return Ok("root".to_string());
+                    }
+                    if p == MACOS_PGREP_PATH && a == ["-x", "loginwindow"] {
+                        return Ok("142\n".to_string());
+                    }
+                    if p == MACOS_LAUNCHCTL_PATH && a == ["print", "pid/142"] {
+                        return Ok("system/loginwindow = {\n\tsession = LoginWindow\n\tasid = 100004\n}\n".to_string());
+                    }
+                    Err("unexpected".to_string())
+                })
+            }
+        }
+
+        let resolved = resolve_macos_root_session_with(Some(0), &MockLwRunner)
+            .await
+            .expect("LoginWindow fallback must succeed when /dev/console is root");
+        assert_eq!(
+            resolved,
+            MacosLaunchSessionContext::RootLoginWindow {
+                uid: 0,
+                audit_session_id: 100004,
+            }
+        );
+        assert_eq!(resolved.session_type(), MacosGraphicalSessionType::LoginWindow);
+
+        let sealed_dir = std::env::temp_dir();
+        let exe = sealed_dir.join("imcodes-remote-desktop-worker");
+        let spec = plan_macos_worker_launch(
+            &exe,
+            &resolved,
+            None,
+            Ok(PathBuf::from(MACOS_AIDESK_RESPONSIBLE_APP_PATH)),
+            &[(MACOS_RD_ENV_SESSION_TYPE, OsStr::new("LoginWindow"))],
+        );
+        assert_eq!(spec.unwrap_err(), "macos_root_requires_sealed_component_dir");
     }
 }

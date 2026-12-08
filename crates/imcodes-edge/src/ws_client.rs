@@ -54,6 +54,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type == "daemon.upgrade"
         || msg_type == "daemon.upgrade_blocked_ack"
         || msg_type == "controlled_node.worker_refresh_request"
+        || msg_type == crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_MSG
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
         || msg_type.starts_with("port_forward.")

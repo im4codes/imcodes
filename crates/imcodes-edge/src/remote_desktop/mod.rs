@@ -49,6 +49,7 @@ pub const REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY: &str = "remote.desktop.ma
 #[allow(dead_code)]
 pub const REMOTE_DESKTOP_CONFIGURING_CAPABILITY: &str = "remote.desktop.configuring.v1";
 pub const CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY: &str = "remote.desktop.worker.refresh.v1";
+pub const REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY: &str = "remote.desktop.auto_unlock.v1";
 
 pub const REMOTE_DESKTOP_MSG_PREPARE: &str = "remote_desktop.prepare";
 pub const REMOTE_DESKTOP_MSG_OFFER: &str = "remote_desktop.offer";
@@ -75,6 +76,13 @@ pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
     "controlled_node.worker_refresh_request";
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS: &str =
     "controlled_node.worker_refresh_status";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_MSG: &str = "controlled_node.auto_unlock";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG: &str = "controlled_node.auto_unlock_result";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED: &str = "unsupported_platform";
+#[allow(dead_code)]
+pub const CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED: &str = "store_failed";
+pub const CONTROLLED_NODE_AUTO_UNLOCK_MAX_SECRET_CHARS: usize = 256;
+pub const CONTROLLED_NODE_AUTO_UNLOCK_MAX_REQUEST_ID_CHARS: usize = 128;
 
 pub const REMOTE_DESKTOP_WORKER_HELLO_TYPE: &str = "remote_desktop.worker_hello";
 pub const REMOTE_DESKTOP_WORKER_CRASH_TYPE: &str = "remote_desktop.worker_crash";
@@ -173,6 +181,107 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeAuthorityContextUpdate {
+    Current {
+        host_id: String,
+        daemon_generation: u64,
+    },
+    Unavailable {
+        daemon_generation: u64,
+    },
+}
+
+/// Validates `remote_desktop.node_context.current` / `unavailable` frames using the
+/// exact key-set and field invariants of `shared/remote-desktop-access.ts`.
+pub fn validate_node_authority_context(val: &Value) -> Result<NodeAuthorityContextUpdate, &'static str> {
+    let obj = val.as_object().ok_or("invalid_object")?;
+    let msg_type = obj.get("type").and_then(|v| v.as_str()).ok_or("missing_type")?;
+    match msg_type {
+        REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT => {
+            if obj.len() != 3 {
+                return Err("unexpected_keys");
+            }
+            let host_id = obj
+                .get("hostId")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_rd_id(s))
+                .ok_or("invalid_host_id")?;
+            let daemon_generation = obj
+                .get("daemonGeneration")
+                .and_then(|v| v.as_u64())
+                .ok_or("invalid_daemon_generation")?;
+            Ok(NodeAuthorityContextUpdate::Current {
+                host_id: host_id.to_string(),
+                daemon_generation,
+            })
+        }
+        REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE => {
+            if obj.len() != 2 {
+                return Err("unexpected_keys");
+            }
+            let daemon_generation = obj
+                .get("daemonGeneration")
+                .and_then(|v| v.as_u64())
+                .ok_or("invalid_daemon_generation")?;
+            Ok(NodeAuthorityContextUpdate::Unavailable { daemon_generation })
+        }
+        _ => Err("unsupported_type"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlledNodeAutoUnlockCommand {
+    Set {
+        request_id: String,
+        secret: String,
+    },
+    Clear {
+        request_id: String,
+    },
+}
+
+/// Validates `controlled_node.auto_unlock` frames matching `shared/controlled-node-auto-unlock.ts`.
+pub fn validate_auto_unlock_command(val: &Value) -> Option<ControlledNodeAutoUnlockCommand> {
+    let obj = val.as_object()?;
+    if obj.get("type").and_then(|v| v.as_str()) != Some(CONTROLLED_NODE_AUTO_UNLOCK_MSG) {
+        return None;
+    }
+    let request_id = obj.get("requestId").and_then(|v| v.as_str())?;
+    if request_id.is_empty()
+        || request_id.chars().count() > CONTROLLED_NODE_AUTO_UNLOCK_MAX_REQUEST_ID_CHARS
+    {
+        return None;
+    }
+    let action = obj.get("action").and_then(|v| v.as_str())?;
+    match action {
+        "set" => {
+            if obj.len() != 4 {
+                return None;
+            }
+            let secret = obj.get("secret").and_then(|v| v.as_str())?;
+            if secret.is_empty()
+                || secret.chars().count() > CONTROLLED_NODE_AUTO_UNLOCK_MAX_SECRET_CHARS
+            {
+                return None;
+            }
+            Some(ControlledNodeAutoUnlockCommand::Set {
+                request_id: request_id.to_string(),
+                secret: secret.to_string(),
+            })
+        }
+        "clear" => {
+            if obj.len() != 3 || obj.contains_key("secret") {
+                return None;
+            }
+            Some(ControlledNodeAutoUnlockCommand::Clear {
+                request_id: request_id.to_string(),
+            })
+        }
+        _ => None,
+    }
 }
 
 pub fn is_symlink_path(path: &Path) -> bool {

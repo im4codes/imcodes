@@ -1,13 +1,15 @@
 use crate::config::{now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE};
 use crate::enrollment::{
-    atomic_write_bytes, normalize_server_origin, sha256_hex, ControlledNodeCredential,
+    atomic_write_bytes, atomic_write_bytes_with_mode, normalize_server_origin, sha256_hex,
+    ControlledNodeCredential,
 };
 use crate::remote_desktop::{
     has_symlink_component_from, is_symlink_path, is_valid_sha256_lower,
     CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY, REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING,
     REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY, REMOTE_DESKTOP_ADAPTER_INPUT,
     REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT, REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE,
-    REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN, REMOTE_DESKTOP_CAPABILITY,
+    REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN, REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY,
+    REMOTE_DESKTOP_CAPABILITY,
     REMOTE_DESKTOP_CAPTURE_LINUX_X11, REMOTE_DESKTOP_CAPTURE_MAC_SCK,
     REMOTE_DESKTOP_ENCODER_H264, REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY,
     REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_LINUX_PLATFORM_DIR,
@@ -505,6 +507,7 @@ pub fn parse_and_extract_macos_component_set(
     if is_symlink_path(dest_dir) {
         return Err("macos_dest_dir_symlink_refused".to_string());
     }
+    set_unix_mode_if_non_symlink(dest_dir, 0o755);
 
     let mut offset = manifest_end;
     for (comp, ident) in ordered {
@@ -531,9 +534,68 @@ pub fn parse_and_extract_macos_component_set(
     if is_symlink_path(&manifest_path) {
         return Err("macos_manifest_symlink_refused".to_string());
     }
-    atomic_write_bytes(&manifest_path, manifest_bytes, false)?;
+    atomic_write_bytes_with_mode(&manifest_path, manifest_bytes, 0o644)?;
     let set_sha = sha256_hex(archive_bytes);
     Ok((manifest, set_sha))
+}
+
+fn set_unix_mode_if_non_symlink(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+fn ensure_macos_store_permissions(
+    state_dir: &Path,
+    store_root: &Path,
+    releases_dir: &Path,
+    release_dir: Option<&Path>,
+) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if let Ok(meta) = fs::symlink_metadata(state_dir) {
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && meta.uid() == euid
+                && (meta.mode() & 0o022) == 0
+            {
+                set_unix_mode_if_non_symlink(state_dir, 0o755);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = state_dir;
+
+    if let Some(sidecar_root) = store_root.parent() {
+        set_unix_mode_if_non_symlink(sidecar_root, 0o755);
+    }
+    set_unix_mode_if_non_symlink(store_root, 0o755);
+    set_unix_mode_if_non_symlink(releases_dir, 0o755);
+    if let Some(rel_dir) = release_dir {
+        set_unix_mode_if_non_symlink(rel_dir, 0o755);
+        let manifest = rel_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
+        if manifest.is_file() {
+            set_unix_mode_if_non_symlink(&manifest, 0o644);
+        }
+    }
+    for selector_name in ["current", "last-known-good"] {
+        let sel_path = store_root.join(selector_name);
+        if sel_path.is_file() {
+            set_unix_mode_if_non_symlink(&sel_path, 0o644);
+        }
+    }
 }
 
 pub fn parse_and_validate_windows_manifest(json_bytes: &[u8]) -> Result<WindowsWorkerManifest, String> {
@@ -1423,6 +1485,12 @@ pub fn discover_installed_worker_state_for_target_with_legacy(
                             if let Ok(m) =
                                 verify_installed_macos_release_dir(&rel_dir, arch, macos_verifier)
                             {
+                                ensure_macos_store_permissions(
+                                    state_dir,
+                                    &store_root,
+                                    &store_root.join("releases"),
+                                    Some(&rel_dir),
+                                );
                                 return InstalledWorkerState {
                                     executable_path: Some(
                                         rel_dir.join(REMOTE_DESKTOP_MACOS_WORKER_FILENAME),
@@ -1558,6 +1626,7 @@ pub fn windows_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN.to_string(),
         REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
         REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
     ]
@@ -1575,6 +1644,7 @@ pub fn macos_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY.to_string(),
         REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCK_SCREEN.to_string(),
+        REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
         REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
     ]
@@ -1775,6 +1845,12 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             let release_dir = releases_dir.join(&release_name);
             if current_version == Some(manifest.worker_version.as_str()) && release_dir.is_dir() {
                 let _ = fs::remove_dir_all(&staging_dir);
+                ensure_macos_store_permissions(
+                    state_dir,
+                    &store_root,
+                    &releases_dir,
+                    Some(&release_dir),
+                );
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: Some(manifest.worker_version.clone()),
@@ -1806,12 +1882,18 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             if let Ok(prev) = fs::read_to_string(&current_sel) {
                 let prev = prev.trim();
                 if !prev.is_empty() && prev != release_name {
-                    let _ = atomic_write_bytes(&lkg_sel, format!("{prev}\n").as_bytes(), false);
+                    let _ = atomic_write_bytes_with_mode(
+                        &lkg_sel,
+                        format!("{prev}\n").as_bytes(),
+                        0o644,
+                    );
                 }
             }
-            if let Err(e) =
-                atomic_write_bytes(&current_sel, format!("{release_name}\n").as_bytes(), false)
-            {
+            if let Err(e) = atomic_write_bytes_with_mode(
+                &current_sel,
+                format!("{release_name}\n").as_bytes(),
+                0o644,
+            ) {
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -1823,6 +1905,12 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                     ),
                 };
             }
+            ensure_macos_store_permissions(
+                state_dir,
+                &store_root,
+                &releases_dir,
+                Some(&release_dir),
+            );
             WorkerInstallOutcome {
                 updated: true,
                 installed_version: Some(manifest.worker_version.clone()),
@@ -3408,6 +3496,95 @@ mod tests {
             assert_eq!(target_outcome.reason, "session_revoked", "{os}/{arch} failed");
             assert!(!dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR).exists());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_capability_sets_include_auto_unlock_for_win_and_mac_only() {
+        assert!(windows_verified_capabilities()
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
+        assert!(macos_verified_capabilities()
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
+        assert!(!linux_verified_capabilities()
+            .iter()
+            .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_selectors_are_0644_while_secrets_stay_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rd_perms_{}", Uuid::new_v4()));
+        let store_root = dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR).join("darwin-arm64");
+        let releases_dir = store_root.join("releases");
+        let rel_dir = releases_dir.join("sha256-test");
+        fs::create_dir_all(&rel_dir).unwrap();
+        fs::set_permissions(&store_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&releases_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&rel_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cred_file = dir.join("credential.json");
+        let pf_file = dir.join("port-forward-identity.json");
+        let unlock_dir = dir.join("remote-desktop-unlock");
+        let unlock_file = unlock_dir.join("sign-in-secret");
+        atomic_write_bytes(&cred_file, b"{}", false).unwrap();
+        atomic_write_bytes(&pf_file, b"{}", false).unwrap();
+        fs::create_dir_all(&unlock_dir).unwrap();
+        fs::set_permissions(&unlock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        atomic_write_bytes(&unlock_file, b"secret", false).unwrap();
+
+        let current_sel = store_root.join("current");
+        let lkg_sel = store_root.join("last-known-good");
+        let manifest = rel_dir.join(REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME);
+        atomic_write_bytes_with_mode(&current_sel, b"sha256-test\n", 0o644).unwrap();
+        atomic_write_bytes_with_mode(&lkg_sel, b"sha256-prev\n", 0o644).unwrap();
+        atomic_write_bytes(&manifest, b"{}", false).unwrap();
+
+        ensure_macos_store_permissions(&dir, &store_root, &releases_dir, Some(&rel_dir));
+
+        assert_eq!(
+            fs::metadata(&current_sel).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&lkg_sel).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&manifest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&store_root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&releases_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&rel_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&pf_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&unlock_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&unlock_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

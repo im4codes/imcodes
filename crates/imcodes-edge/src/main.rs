@@ -297,6 +297,7 @@ fn print_usage() {
         "imcodes-edge {DAEMON_VERSION}\n\
 USAGE:\n\
   imcodes-edge --version\n\
+  imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--no-os-register] [--json]\n\
   imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
@@ -484,7 +485,9 @@ async fn main() {
     let enroll_stdin = args.iter().any(|a| a == "--enroll-stdin");
     let no_os_register = args.iter().any(|a| a == "--no-os-register");
     let json_output = args.iter().any(|a| a == "--json");
-    let headless = args.iter().any(|a| a == "--headless") || !is_install_cmd;
+    let health_watchdog = args.iter().any(|a| a == "--health-watchdog");
+    let headless =
+        args.iter().any(|a| a == "--headless") || (!is_install_cmd && !health_watchdog);
 
     let mut state_dir: Option<PathBuf> = None;
     let mut credential_path: Option<PathBuf> = None;
@@ -541,7 +544,12 @@ async fn main() {
                 log_level = args[idx + 1].clone();
                 idx += 2;
             }
-            "--enroll-stdin" | "--headless" | "--no-os-register" | "--foreground" | "--json" => {
+            "--enroll-stdin"
+            | "--headless"
+            | "--no-os-register"
+            | "--foreground"
+            | "--json"
+            | "--health-watchdog" => {
                 idx += 1;
             }
             other => {
@@ -552,6 +560,28 @@ async fn main() {
     }
 
     let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, credential_path);
+    if health_watchdog {
+        if is_install_cmd {
+            eprintln!("imcodes-edge: --health-watchdog cannot be combined with install");
+            std::process::exit(2);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = resolved_state;
+            eprintln!("imcodes-edge: --health-watchdog is macOS-only");
+            std::process::exit(1);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match crate::service::run_macos_health_watchdog(&resolved_state) {
+                Ok(_res) => return,
+                Err(e) => {
+                    eprintln!("imcodes-edge: health watchdog failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     let cfg = EdgeConfig {
         credential_path: resolved_cred,
         state_dir: resolved_state,

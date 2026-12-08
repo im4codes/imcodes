@@ -463,7 +463,7 @@ fn atomic_write_json_impl<T: Serialize>(path: &Path, value: &T, pretty: bool) ->
     atomic_write_bytes(path, &bytes, false)
 }
 
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8], executable: bool) -> Result<(), String> {
+pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir:{e}"))?;
     }
@@ -481,15 +481,20 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], executable: bool) -> Result
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if executable { 0o755 } else { 0o600 };
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod_tmp:{e}"))?;
     }
-    let _ = executable;
+    let _ = mode;
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("rename_tmp:{e}"));
     }
     Ok(())
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], executable: bool) -> Result<(), String> {
+    let mode = if executable { 0o755 } else { 0o600 };
+    atomic_write_bytes_with_mode(path, bytes, mode)
 }
 
 #[cfg(test)]

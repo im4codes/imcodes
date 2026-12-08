@@ -5,15 +5,25 @@ use crate::remote_desktop::artifact::{
     discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
     verify_worker_executable_for_launch, WorkerInstallOutcome,
 };
+#[cfg(not(target_os = "windows"))]
+use crate::remote_desktop::ipc::{
+    clear_macos_unlock_secret, read_macos_unlock_secret, store_macos_unlock_secret,
+    MACOS_UNLOCK_SECRET_DIR,
+};
 use crate::remote_desktop::ipc::{
     make_terminal_message, protocol_error_terminal, PlatformWorkerLauncher,
     RemoteDesktopWorkerCore, WorkerEvent, WorkerLauncher, WorkerSessionHandle,
     DEFAULT_DISCONNECT_GRACE_MS, DEFAULT_OFFER_ANSWER_TIMEOUT_MS, DEFAULT_PREPARE_READY_TIMEOUT_MS,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED;
 use crate::remote_desktop::{
-    is_remote_desktop_feature_enabled, validate_daemon_command,
+    is_remote_desktop_feature_enabled, validate_auto_unlock_command, validate_daemon_command,
+    validate_node_authority_context, ControlledNodeAutoUnlockCommand, NodeAuthorityContextUpdate,
+    CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED,
+    CONTROLLED_NODE_AUTO_UNLOCK_MSG, CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG,
     CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
-    REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+    REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
     REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
     REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED, REMOTE_DESKTOP_INSTALL_MSG_REQUEST,
     REMOTE_DESKTOP_INSTALL_MSG_STATE, REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
@@ -73,6 +83,13 @@ struct OutboundBinding {
     auth_rx: watch::Receiver<bool>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeAuthorityContext {
+    pub authoritative_host_id: String,
+    pub daemon_generation: Option<u64>,
+    pub generation_replacements: u64,
+}
+
 #[derive(Clone)]
 pub struct EdgeRemoteDesktopBridge {
     inner: Arc<BridgeInner>,
@@ -102,6 +119,7 @@ struct BridgeInner {
     install_in_flight: AtomicBool,
     session_queues: StdMutex<HashMap<String, mpsc::UnboundedSender<QueuedSessionItem>>>,
     outbound: StdMutex<Option<OutboundBinding>>,
+    node_context: StdMutex<NodeAuthorityContext>,
     cap_version_tx: watch::Sender<u64>,
     cap_version_rx: watch::Receiver<u64>,
     fence_clear_tx: watch::Sender<u64>,
@@ -233,6 +251,7 @@ impl EdgeRemoteDesktopBridge {
                 install_in_flight: AtomicBool::new(false),
                 session_queues: StdMutex::new(HashMap::new()),
                 outbound: StdMutex::new(None),
+                node_context: StdMutex::new(NodeAuthorityContext::default()),
                 cap_version_tx,
                 cap_version_rx,
                 fence_clear_tx,
@@ -352,6 +371,215 @@ impl EdgeRemoteDesktopBridge {
         if self.inner.shutting_down.swap(false, Ordering::AcqRel) {
             self.spawn_watchdog_loop();
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn node_authority_context(&self) -> NodeAuthorityContext {
+        self.inner.node_context.lock().unwrap().clone()
+    }
+
+    fn handle_node_context(&self, payload: &Value) {
+        let Ok(update) = validate_node_authority_context(payload) else {
+            return;
+        };
+        let mut ctx = self.inner.node_context.lock().unwrap();
+        match update {
+            NodeAuthorityContextUpdate::Unavailable { daemon_generation } => {
+                let replaced = !ctx.authoritative_host_id.is_empty()
+                    || ctx.daemon_generation != Some(daemon_generation);
+                ctx.authoritative_host_id.clear();
+                ctx.daemon_generation = Some(daemon_generation);
+                if replaced {
+                    ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+                }
+            }
+            NodeAuthorityContextUpdate::Current {
+                host_id,
+                daemon_generation,
+            } => {
+                let replaced = ctx.authoritative_host_id != host_id
+                    || ctx.daemon_generation != Some(daemon_generation);
+                ctx.authoritative_host_id = host_id;
+                ctx.daemon_generation = Some(daemon_generation);
+                if replaced {
+                    ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn handle_auto_unlock(
+        &self,
+        payload: &Value,
+        origin_epoch: u64,
+        auth_rx: watch::Receiver<bool>,
+        out_tx: mpsc::UnboundedSender<Value>,
+    ) {
+        let Some(cmd) = validate_auto_unlock_command(payload) else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let auto_unlock_capable = inner.feature_enabled
+            && inner
+                .capabilities
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY);
+        tokio::spawn(async move {
+            let (request_id, is_set, secret_opt) = match cmd {
+                ControlledNodeAutoUnlockCommand::Set { request_id, secret } => {
+                    (request_id, true, Some(secret))
+                }
+                ControlledNodeAutoUnlockCommand::Clear { request_id } => (request_id, false, None),
+            };
+            let (ok, configured, error): (bool, bool, Option<&'static str>) = if !auto_unlock_capable
+            {
+                (
+                    false,
+                    false,
+                    Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
+                )
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let unlock_dir = inner.cfg.state_dir.join(MACOS_UNLOCK_SECRET_DIR);
+                    let res = tokio::task::spawn_blocking(move || {
+                        let ok = match secret_opt {
+                            Some(mut secret) => {
+                                let stored = store_macos_unlock_secret(&unlock_dir, &secret);
+                                // Best-effort in-place wipe of secret string bytes before drop.
+                                unsafe {
+                                    for b in secret.as_bytes_mut() {
+                                        std::ptr::write_volatile(b, 0);
+                                    }
+                                }
+                                stored
+                            }
+                            None => clear_macos_unlock_secret(&unlock_dir),
+                        };
+                        let configured = if ok {
+                            is_set
+                        } else {
+                            read_macos_unlock_secret(&unlock_dir, false).0
+                        };
+                        (ok, configured)
+                    })
+                    .await;
+                    match res {
+                        Ok((true, configured)) => (true, configured, None),
+                        Ok((false, configured)) => (
+                            false,
+                            configured,
+                            Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED),
+                        ),
+                        Err(_) => (
+                            false,
+                            false,
+                            Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED),
+                        ),
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let exe_res = verify_worker_executable_for_launch(
+                        &inner.cfg.state_dir,
+                        inner.feature_enabled,
+                        inner.override_exe.as_deref(),
+                    );
+                    match exe_res {
+                        Err(_) => {
+                            let _ = secret_opt;
+                            (
+                                false,
+                                false,
+                                Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
+                            )
+                        }
+                        Ok(exe) => {
+                            use std::process::Stdio;
+                            use tokio::io::AsyncWriteExt;
+                            let mode_flag = if is_set {
+                                "--set-unlock-secret"
+                            } else {
+                                "--clear-unlock-secret"
+                            };
+                            let mut ok = false;
+                            if let Ok(mut child) = tokio::process::Command::new(&exe)
+                                .arg(mode_flag)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                            {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    if let Some(mut secret) = secret_opt {
+                                        let _ = stdin.write_all(secret.as_bytes()).await;
+                                        unsafe {
+                                            for b in secret.as_bytes_mut() {
+                                                std::ptr::write_volatile(b, 0);
+                                            }
+                                        }
+                                    }
+                                    let _ = stdin.shutdown().await;
+                                }
+                                if let Ok(status) = child.wait().await {
+                                    ok = status.success();
+                                }
+                            }
+                            let configured = if ok {
+                                is_set
+                            } else {
+                                tokio::process::Command::new(&exe)
+                                    .arg("--unlock-secret-state")
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status()
+                                    .await
+                                    .is_ok_and(|s| s.success())
+                            };
+                            if ok {
+                                (true, configured, None)
+                            } else {
+                                (
+                                    false,
+                                    configured,
+                                    Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_STORE_FAILED),
+                                )
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    let _ = (is_set, secret_opt);
+                    let _ = (
+                        &clear_macos_unlock_secret,
+                        &read_macos_unlock_secret,
+                        &store_macos_unlock_secret,
+                        MACOS_UNLOCK_SECRET_DIR,
+                    );
+                    (
+                        false,
+                        false,
+                        Some(CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED),
+                    )
+                }
+            };
+            let mut reply = json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG,
+                "requestId": request_id,
+                "ok": ok,
+                "configured": configured,
+            });
+            if let Some(err) = error {
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("error".to_string(), json!(err));
+                }
+            }
+            send_to_origin_if_active(&inner, origin_epoch, &auth_rx, &out_tx, reply);
+        });
     }
 
     #[cfg(test)]
@@ -1492,6 +1720,11 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
 
     fn on_auth_revoked(&self) {
         {
+            let mut ctx = self.inner.node_context.lock().unwrap();
+            ctx.authoritative_host_id.clear();
+            ctx.daemon_generation = None;
+        }
+        {
             let mut outbound = self.inner.outbound.lock().unwrap();
             self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
             *outbound = None;
@@ -1553,6 +1786,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         if msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT
             || msg_type == REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE
         {
+            self.handle_node_context(payload);
             return true;
         }
         let origin_epoch = {
@@ -1573,7 +1807,13 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         };
         if origin_epoch == 0 {
             return msg_type.starts_with("remote_desktop.")
-                || msg_type == CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST;
+                || msg_type == CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST
+                || msg_type == CONTROLLED_NODE_AUTO_UNLOCK_MSG;
+        }
+
+        if msg_type == CONTROLLED_NODE_AUTO_UNLOCK_MSG {
+            self.handle_auto_unlock(payload, origin_epoch, auth_rx.clone(), out_tx.clone());
+            return true;
         }
 
         if msg_type == REMOTE_DESKTOP_INSTALL_MSG_REQUEST {
@@ -3613,6 +3853,130 @@ mod tests {
         })
         .await
         .expect("fence should clear once revoked worker confirms close and exit");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn node_context_and_auto_unlock_dispatch_handle_valid_and_invalid_frames() {
+        let dir = std::env::temp_dir().join(format!("rd_ctx_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), cred);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Malformed node_context (extra key) ignored without altering state
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_1",
+                "daemonGeneration": 1,
+                "extra": true
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext::default()
+        );
+
+        // Valid node_context.current updates authoritative host & generation
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_alpha",
+                "daemonGeneration": 3
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext {
+                authoritative_host_id: "host_alpha".to_string(),
+                daemon_generation: Some(3),
+                generation_replacements: 1,
+            }
+        );
+
+        // Identical context does not bump generation_replacements
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_alpha",
+                "daemonGeneration": 3
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(bridge.node_authority_context().generation_replacements, 1);
+
+        // node_context.unavailable clears authoritative_host_id & increments replacements
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE,
+                "daemonGeneration": 4
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert_eq!(
+            bridge.node_authority_context(),
+            NodeAuthorityContext {
+                authoritative_host_id: String::new(),
+                daemon_generation: Some(4),
+                generation_replacements: 2,
+            }
+        );
+
+        // Invalid clear with secret field is ignored safely (no response emitted)
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+            &json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+                "requestId": "req-bad-clear",
+                "action": "clear",
+                "secret": "should-not-be-here"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(out_rx.try_recv().is_err());
+
+        // Valid auto_unlock on non-auto-unlock host replies cleanly with unsupported_platform
+        assert!(bridge.dispatch_command(
+            CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+            &json!({
+                "type": CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+                "requestId": "req-unavail",
+                "action": "clear"
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["type"], CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG);
+        assert_eq!(reply["requestId"], "req-unavail");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED);
+
+        // Auth revocation clears authoritative context
+        let _ = auth_tx.send(false);
+        bridge.on_auth_revoked();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
+        assert_eq!(bridge.node_authority_context().daemon_generation, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

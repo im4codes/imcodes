@@ -1,5 +1,6 @@
 use crate::config::{
-    current_pid, now_epoch_ms, EdgeConfig, SERVICE_MACOS_LABEL, SERVICE_WINDOWS_TASK,
+    current_pid, now_epoch_ms, EdgeConfig, CONTROLLED_NODE_HEALTH_LEASE_FILE,
+    CONTROLLED_NODE_LIVENESS_LEASE_FILE, SERVICE_MACOS_LABEL, SERVICE_WINDOWS_TASK,
 };
 #[allow(unused_imports)]
 use crate::config::{LEGACY_SERVICE_LINUX_UNIT, SERVICE_LINUX_UNIT};
@@ -573,6 +574,289 @@ fn xml_escape(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE: &str = "health-watchdog-state.json";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_STALE_MS: u64 = 180_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_CONFIRM_MS: u64 = 45_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_RESUME_GAP_MS: u64 = 120_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS: i128 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum WatchdogHealthReason {
+    Healthy,
+    LeaseMissing,
+    LeaseInvalid,
+    LeaseFuture,
+    LeasePidMissing,
+    LeaseStale,
+}
+
+impl WatchdogHealthReason {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::LeaseMissing => "lease_missing",
+            Self::LeaseInvalid => "lease_invalid",
+            Self::LeaseFuture => "lease_future",
+            Self::LeasePidMissing => "lease_pid_missing",
+            Self::LeaseStale => "lease_stale",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MacosWatchdogResult {
+    pub healthy: bool,
+    pub restarted: bool,
+    pub reason: WatchdogHealthReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct WatchdogStateFile {
+    version: u32,
+    failure_since: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    reason: String,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum LeaseReading {
+    Missing,
+    Invalid,
+    Lease(LeaseRecord),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn read_lease_file(path: &Path) -> LeaseReading {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LeaseReading::Missing,
+        Err(_) => return LeaseReading::Invalid,
+    };
+    match serde_json::from_slice::<LeaseRecord>(&bytes) {
+        Ok(rec) if rec.version == 1 && rec.pid > 0 => LeaseReading::Lease(rec),
+        _ => LeaseReading::Invalid,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn read_watchdog_state(path: &Path) -> Option<WatchdogStateFile> {
+    let bytes = fs::read(path).ok()?;
+    let st = serde_json::from_slice::<WatchdogStateFile>(&bytes).ok()?;
+    if st.version == 1 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn unix_process_exists(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn unix_process_exists(_pid: u32) -> bool {
+    false
+}
+
+/// Evaluates `liveness-lease.json` and `health-lease.json` using the exact confirmation,
+/// clock-discontinuity, and stale thresholds of `src/node/health-lease.ts`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn evaluate_macos_health_watchdog_with<P, R>(
+    state_dir: &Path,
+    now_ms: u64,
+    stale_ms: u64,
+    confirm_ms: u64,
+    resume_gap_ms: u64,
+    mut process_exists: P,
+    mut restart_service: R,
+) -> Result<MacosWatchdogResult, String>
+where
+    P: FnMut(u32) -> bool,
+    R: FnMut() -> Result<(), String>,
+{
+    let state_path = state_dir.join(CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE);
+    let readings = [
+        read_lease_file(&state_dir.join(CONTROLLED_NODE_LIVENESS_LEASE_FILE)),
+        read_lease_file(&state_dir.join(CONTROLLED_NODE_HEALTH_LEASE_FILE)),
+    ];
+
+    struct Judged<'a> {
+        reading: &'a LeaseReading,
+        age_ms: i128,
+        pid_alive: bool,
+    }
+
+    let judged: Vec<Judged<'_>> = readings
+        .iter()
+        .map(|reading| match reading {
+            LeaseReading::Lease(lease) => Judged {
+                reading,
+                age_ms: i128::from(now_ms) - i128::from(lease.updated_at),
+                pid_alive: process_exists(lease.pid),
+            },
+            _ => Judged {
+                reading,
+                age_ms: i128::MAX,
+                pid_alive: false,
+            },
+        })
+        .collect();
+
+    if judged.iter().any(|entry| {
+        matches!(entry.reading, LeaseReading::Lease(_))
+            && entry.pid_alive
+            && entry.age_ms >= -CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS
+            && entry.age_ms <= i128::from(stale_ms)
+    }) {
+        let _ = fs::remove_file(&state_path);
+        return Ok(MacosWatchdogResult {
+            healthy: true,
+            restarted: false,
+            reason: WatchdogHealthReason::Healthy,
+        });
+    }
+
+    let primary = judged
+        .iter()
+        .find(|e| matches!(e.reading, LeaseReading::Lease(_)))
+        .or_else(|| judged.iter().find(|e| matches!(e.reading, LeaseReading::Invalid)));
+
+    let mut reason = WatchdogHealthReason::LeaseMissing;
+    let mut pid_alive = false;
+    let mut observed_pid: Option<u32> = None;
+
+    if let Some(entry) = primary {
+        match entry.reading {
+            LeaseReading::Invalid => reason = WatchdogHealthReason::LeaseInvalid,
+            LeaseReading::Lease(lease) => {
+                pid_alive = entry.pid_alive;
+                observed_pid = Some(lease.pid);
+                if entry.age_ms < -CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS {
+                    reason = WatchdogHealthReason::LeaseFuture;
+                } else if !entry.pid_alive {
+                    reason = WatchdogHealthReason::LeasePidMissing;
+                } else {
+                    reason = WatchdogHealthReason::LeaseStale;
+                }
+            }
+            LeaseReading::Missing => {}
+        }
+    }
+
+    let previous_state = read_watchdog_state(&state_path);
+    let mut failure_since = previous_state
+        .as_ref()
+        .map_or(now_ms, |prev| prev.failure_since.min(now_ms));
+
+    let stale_live_process =
+        reason == WatchdogHealthReason::LeaseStale && pid_alive && observed_pid.is_some();
+    let mut decisive_stale_process = false;
+    let mut clock_discontinuity = false;
+
+    if stale_live_process {
+        let obs_gap_ms = previous_state
+            .as_ref()
+            .and_then(|p| p.observed_at)
+            .map(|prev_obs| i128::from(now_ms) - i128::from(prev_obs));
+        clock_discontinuity = obs_gap_ms.is_some_and(|gap| {
+            gap < -CONTROLLED_NODE_HEALTH_FUTURE_TOLERANCE_MS || gap > i128::from(resume_gap_ms)
+        });
+        if clock_discontinuity {
+            failure_since = now_ms;
+        } else if let (Some(prev), Some(gap), Some(cur_pid)) =
+            (previous_state.as_ref(), obs_gap_ms, observed_pid)
+        {
+            if prev.reason == WatchdogHealthReason::LeaseStale.as_str()
+                && prev.pid == Some(cur_pid)
+                && gap >= i128::from(confirm_ms)
+            {
+                decisive_stale_process = true;
+            }
+        }
+    }
+
+    let should_restart = decisive_stale_process
+        || (!clock_discontinuity && now_ms.saturating_sub(failure_since) >= stale_ms);
+
+    let next_state = WatchdogStateFile {
+        version: 1,
+        failure_since,
+        observed_at: Some(now_ms),
+        pid: observed_pid,
+        reason: reason.as_str().to_string(),
+    };
+    atomic_write_compact_json(&state_path, &next_state)?;
+
+    if !should_restart {
+        return Ok(MacosWatchdogResult {
+            healthy: false,
+            restarted: false,
+            reason,
+        });
+    }
+
+    restart_service()?;
+    let _ = fs::remove_file(&state_path);
+    Ok(MacosWatchdogResult {
+        healthy: false,
+        restarted: true,
+        reason,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_macos_health_watchdog(state_dir: &Path) -> Result<MacosWatchdogResult, String> {
+    let target = format!("system/{SERVICE_MACOS_LABEL}");
+    evaluate_macos_health_watchdog_with(
+        state_dir,
+        now_epoch_ms(),
+        CONTROLLED_NODE_HEALTH_STALE_MS,
+        CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+        CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+        unix_process_exists,
+        || {
+            let output = std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &target])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .map_err(|e| format!("launchctl_kickstart_exec:{e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!(
+                    "launchctl_kickstart_failed:{}:{stderr}",
+                    output.status
+                ));
+            }
+            Ok(())
+        },
+    )
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1549,6 +1833,168 @@ exit 0
         assert!(err_rb.contains("systemctl_enable_--now_edge-ctl.service_failed"));
         assert!(err_rb.contains("rollback_errors:"));
         assert!(err_rb.contains("rollback_legacy_state:"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_health_watchdog_respects_liveness_grace_sleep_jump_and_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_edge_wd_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let liveness_path = dir.join(CONTROLLED_NODE_LIVENESS_LEASE_FILE);
+        let health_path = dir.join(CONTROLLED_NODE_HEALTH_LEASE_FILE);
+        let state_path = dir.join(CONTROLLED_NODE_HEALTH_WATCHDOG_STATE_FILE);
+
+        // 1. Fresh liveness-lease with dead/absent health-lease -> healthy + clears watchdog state
+        atomic_write_compact_json(&state_path, &serde_json::json!({ "version": 1, "failureSince": 1000, "reason": "lease_missing" })).unwrap();
+        atomic_write_compact_json(
+            &liveness_path,
+            &LeaseRecord {
+                version: 1,
+                pid: 4242,
+                updated_at: 1_000_000,
+            },
+        )
+        .unwrap();
+        let mut restarts = 0usize;
+        let r1 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_030_000,
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r1,
+            MacosWatchdogResult {
+                healthy: true,
+                restarted: false,
+                reason: WatchdogHealthReason::Healthy,
+            }
+        );
+        assert_eq!(restarts, 0);
+        assert!(!state_path.exists());
+
+        // 2. Live stale PID: first check starts grace window, < confirm_ms keeps waiting, >= confirm_ms restarts
+        atomic_write_compact_json(
+            &liveness_path,
+            &LeaseRecord {
+                version: 1,
+                pid: 4242,
+                updated_at: 1_000_000,
+            },
+        )
+        .unwrap();
+        let r2 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_200_000, // age 200_000 > 180_000 stale
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r2,
+            MacosWatchdogResult {
+                healthy: false,
+                restarted: false,
+                reason: WatchdogHealthReason::LeaseStale,
+            }
+        );
+        assert_eq!(restarts, 0);
+        assert!(state_path.exists());
+
+        // Sleep/wake clock jump (> 120_000ms gap since previous observation) resets failure_since instead of restarting
+        let r3 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_350_000, // obs_gap = 150_000 > 120_000
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!r3.restarted);
+        assert_eq!(restarts, 0);
+
+        // Next poll after confirm window (50_000ms >= 45_000ms) with normal gap triggers restart & deletes state
+        let r4 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_400_000, // obs_gap = 50_000 (45_000 <= 50_000 <= 120_000)
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 4242,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r4,
+            MacosWatchdogResult {
+                healthy: false,
+                restarted: true,
+                reason: WatchdogHealthReason::LeaseStale,
+            }
+        );
+        assert_eq!(restarts, 1);
+        assert!(!state_path.exists());
+
+        // 3. Health-lease fallback + future timestamp grace
+        let _ = fs::remove_file(&liveness_path);
+        atomic_write_compact_json(
+            &health_path,
+            &LeaseRecord {
+                version: 1,
+                pid: 5151,
+                updated_at: 2_000_000,
+            },
+        )
+        .unwrap();
+        let r5 = evaluate_macos_health_watchdog_with(
+            &dir,
+            1_900_000, // age = -100_000 < -60_000 => lease_future
+            CONTROLLED_NODE_HEALTH_STALE_MS,
+            CONTROLLED_NODE_HEALTH_CONFIRM_MS,
+            CONTROLLED_NODE_HEALTH_RESUME_GAP_MS,
+            |pid| pid == 5151,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r5,
+            MacosWatchdogResult {
+                healthy: false,
+                restarted: false,
+                reason: WatchdogHealthReason::LeaseFuture,
+            }
+        );
+        assert_eq!(restarts, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
