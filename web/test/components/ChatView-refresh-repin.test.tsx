@@ -351,6 +351,7 @@ async function renderSwitchableChat(initialProps: {
   sessionId: string;
   visible: boolean;
   events: TimelineEvent[];
+  preview?: boolean;
   initialScrollHeight?: number;
   initialClientHeight?: number;
   skipInitialDrain?: boolean;
@@ -364,6 +365,7 @@ async function renderSwitchableChat(initialProps: {
       serverId={currentProps.serverId}
       sessionId={currentProps.sessionId}
       visible={currentProps.visible}
+      preview={currentProps.preview}
     />,
   );
   const scrollEl = rendered.container.querySelector('.chat-view') as HTMLDivElement;
@@ -420,6 +422,7 @@ async function renderSwitchableChat(initialProps: {
           serverId={currentProps.serverId}
           sessionId={currentProps.sessionId}
           visible={currentProps.visible}
+          preview={currentProps.preview}
         />,
       );
       if (drain) await drainFrames();
@@ -807,33 +810,89 @@ describe('ChatView — server/tab switch active session & async media pin stabil
     }
   });
 
-  it('stops CHAT_MOUNT_SETTLE polling promptly after 6 steady ticks instead of polling the full 1500ms window', async () => {
+  it('stops CHAT_MOUNT_SETTLE polling promptly once steady in virtualized chats with observers while late resize/DOM growth still pins to bottom', async () => {
     const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+    const longEvents = Array.from({ length: 30 }, (_, i) => (
+      i % 2 === 0
+        ? userEvent(`vs-${i}`, `msg ${i}`, 500 + i)
+        : assistantEvent(`vs-${i}`, `reply ${i}`, 500 + i)
+    ));
+    let tailHeight = 72;
+    const chat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_settle_virtual_steady',
+      visible: true,
+      events: longEvents,
+      initialScrollHeight: 2400,
+      initialClientHeight: 400,
+    });
+    const tailEvent = chat.container.querySelector('[data-event-id="vs-29"]') as HTMLElement | null;
+    const tailVirtualRow = tailEvent?.closest('[data-virtual-key]') as HTMLElement | null;
+    expect(tailVirtualRow).not.toBeNull();
+    const rectSpy = vi.spyOn(tailVirtualRow!, 'getBoundingClientRect').mockImplementation(() => ({
+      x: 0, y: 0, top: 0, left: 0, right: 320, bottom: tailHeight, width: 320, height: tailHeight, toJSON: () => ({}),
+    } as DOMRect));
     try {
-      const chat = await renderSwitchableChat({
-        serverId: 'srv-1',
-        sessionId: 'deck_settle_steady',
-        visible: true,
-        events: [userEvent('s-1', 'hello', 500)],
-        initialScrollHeight: 1000,
-        initialClientHeight: 400,
-      });
-
       const clearsBeforeSettle = clearSpy.mock.calls.length;
       // 6 * 80ms = 480ms; wait 600ms (< 1500ms CHAT_MOUNT_SETTLE_MS) with steady geometry.
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 600));
       });
       expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeSettle);
+      expect(chat.scrollTop).toBe(2000);
 
-      // Polling stopped early, so an external scrollHeight bump after settle does not rely on interval polling.
-      chat.setGeometry({ scrollHeight: 1120 });
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 160));
+      // Even after settle interval stops early, event-driven row ResizeObserver catches late growth at 600ms and re-pins to bottom.
+      tailHeight = 232;
+      chat.setGeometry({ scrollHeight: 2560 });
+      act(() => {
+        fireResize([tailVirtualRow!]);
       });
-      expect(chat.scrollTop).toBe(600);
+      expect(chat.scrollTop).toBe(2160);
     } finally {
+      rectSpy.mockRestore();
       clearSpy.mockRestore();
     }
+  });
+
+  it('keeps CHAT_MOUNT_SETTLE bounded coverage for late pure scrollHeight growth inside 1500ms in short lists (<=24) and preview mode', async () => {
+    // 1. Short list (<=24 items, non-virtualized): late pure scrollHeight growth at 600ms still re-pins to bottom.
+    const shortChat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_settle_short_list',
+      visible: true,
+      events: [userEvent('short-settle-1', 'hello', 500)],
+      initialScrollHeight: 1000,
+      initialClientHeight: 400,
+    });
+    expect(shortChat.scrollTop).toBe(600);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    shortChat.setGeometry({ scrollHeight: 1120 });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+    });
+    expect(shortChat.scrollTop).toBe(720);
+    cleanup();
+
+    // 2. Preview mode (observers disabled): late height growth at 600ms still re-pins to bottom.
+    const previewChat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_settle_preview',
+      visible: true,
+      preview: true,
+      events: [userEvent('preview-settle-1', 'hello preview', 500)],
+      initialScrollHeight: 1000,
+      initialClientHeight: 400,
+    });
+    expect(previewChat.scrollTop).toBe(600);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    previewChat.setGeometry({ scrollHeight: 1120 });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+    });
+    expect(previewChat.scrollTop).toBe(720);
   });
 });

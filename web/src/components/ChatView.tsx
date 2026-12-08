@@ -6195,16 +6195,24 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   // Keep the active chat pinned to bottom when layout changes reduce available height
   // (for example, when the sub-session bar appears after tab switch).
+  const syncNonVirtualResizeChildrenRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!visible) return undefined;
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
 
     let prevClientHeight = el.clientHeight;
-    const ro = new ResizeObserver(() => {
+    let prevScrollHeight = el.scrollHeight;
+    const observedChildren = new Set<Element>();
+    const ro = new ResizeObserver((entries) => {
       const nextClientHeight = el.clientHeight;
-      if (nextClientHeight === prevClientHeight) return;
+      const nextScrollHeight = el.scrollHeight;
+      const clientChanged = nextClientHeight !== prevClientHeight;
+      const nonVirtualChildResized = entries.some((entry) => entry.target !== el);
+      const scrollChanged = nonVirtualChildResized && nextScrollHeight !== prevScrollHeight;
+      if (!clientChanged && !scrollChanged) return;
       prevClientHeight = nextClientHeight;
+      prevScrollHeight = nextScrollHeight;
       if (preview) return;
       // If this resize was the pin banner toggling its own ~60px height, do NOT
       // re-pin — the banner only appears because the user scrolled UP, so
@@ -6222,9 +6230,37 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       });
     });
 
+    const syncObservedChildren = () => {
+      if (preview) return;
+      const current = new Set<Element>();
+      for (const child of Array.from(el.children)) {
+        if (child.hasAttribute('data-virtual-spacer') || child.classList.contains('chat-virtual-item')) continue;
+        current.add(child);
+        if (!observedChildren.has(child)) {
+          observedChildren.add(child);
+          ro.observe(child);
+        }
+      }
+      for (const prev of observedChildren) {
+        if (!current.has(prev)) {
+          observedChildren.delete(prev);
+          ro.unobserve(prev);
+        }
+      }
+    };
+    syncNonVirtualResizeChildrenRef.current = syncObservedChildren;
     ro.observe(el);
-    return () => ro.disconnect();
+    syncObservedChildren();
+    return () => {
+      syncNonVirtualResizeChildrenRef.current = null;
+      observedChildren.clear();
+      ro.disconnect();
+    };
   }, [preview, scheduleFollowFrame, visible]);
+
+  useEffect(() => {
+    syncNonVirtualResizeChildrenRef.current?.();
+  }, [displayViewItems.length, loading, preview, visible]);
 
   // Local DOM growth that no ChatView render owns (a tool card / thinking block
   // expanding, code block or image settling) changes scrollHeight in a commit
@@ -6359,16 +6395,27 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // immediately — the exact complaint behind the earlier Safari jitter fixes), it
   // never engages follow itself, it stays out of the way of the load-older anchor,
   // and it only fires on an actual height change so a quiet mount costs nothing.
+  const isVirtualized = !preview && displayViewItems.length > 24;
   const hasInitialVisibleContent = lastVisibleTs > 0;
   useEffect(() => {
     if (!visible) return undefined;
     const el = scrollRef.current;
     if (!el) return;
+    // Virtualized mode (!preview && >24 items) observes every rendered row via
+    // ResizeObserver plus container/non-virtual child ResizeObserver, MutationObserver,
+    // and capture media load/error — so once steady, the settle timer can stop early.
+    // Short lists (<=24), preview mode (observers disabled), and environments lacking
+    // ResizeObserver/MutationObserver retain the full bounded CHAT_MOUNT_SETTLE_MS window.
+    const hasReliableContentObservers = (
+      isVirtualized
+      && typeof ResizeObserver !== 'undefined'
+      && typeof MutationObserver !== 'undefined'
+    );
     let lastScrollHeight = el.scrollHeight;
     let lastClientHeight = el.clientHeight;
     let seenRenderedRevision = latestRenderedRevisionRef.current;
     let steadyTicks = 0;
-    const maxSteadyTicks = preview ? 2 : 6;
+    const maxSteadyTicks = 6;
     const deadline = Date.now() + CHAT_MOUNT_SETTLE_MS;
     const timer = setInterval(() => {
       if (Date.now() > deadline) { clearInterval(timer); return; }
@@ -6392,9 +6439,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       lastScrollHeight = nextScrollHeight;
       lastClientHeight = nextClientHeight;
       if (!layoutChanged && distance <= 1) {
-        steadyTicks += 1;
-        if (steadyTicks >= maxSteadyTicks) {
-          clearInterval(timer);
+        if (hasReliableContentObservers) {
+          steadyTicks += 1;
+          if (steadyTicks >= maxSteadyTicks) {
+            clearInterval(timer);
+          }
         }
         return;
       }
@@ -6402,7 +6451,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottom(false);
     }, CHAT_MOUNT_SETTLE_TICK_MS);
     return () => clearInterval(timer);
-  }, [scrollScopeKey, preview, visible, hasInitialVisibleContent]);
+  }, [scrollScopeKey, preview, visible, hasInitialVisibleContent, isVirtualized]);
 
   // Touch gesture mode is based on pointer coarseness only. Narrow desktop
   // windows still need native selection and the Copy/Quote popup.
