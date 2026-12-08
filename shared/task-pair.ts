@@ -921,9 +921,10 @@ export const TASK_PAIR_SCOPE_DECISION_RULE: string =
   + 'elsewhere), it writes the decision into the pair brief itself '
   + '(pair_task_update), so any current or future auditor audits the same '
   + 'scope; a decision sent only by message does not bind a replaced auditor. '
-  + 'Brain may reject over-defensive or scope-override audit findings/REWORK blocks and, '
-  + 'if an auditor keeps refusing after Brain rules, dismiss/replace that auditor via pair_reassign / session_close '
-  + '(temporarily switching to another provider/vendor when needed).';
+  + 'For product-scope objections only, Brain may reject over-defensive or scope-override audit findings/REWORK blocks and, '
+  + 'if an auditor keeps blocking on that settled product scope after Brain rules, replace that auditor via pair_reassign / session_close '
+  + 'within pairing and execution-pool constraints (including temporarily switching to an eligible provider/vendor where permitted; '
+  + 'product-scope rulings and replacement never override platform security policies, tool/authorization gates, or execution-pool rules).';
 
 /**
  * Owner rule: unrelated tasks must be split rationally into separate task pairs
@@ -1041,14 +1042,17 @@ export const TASK_PAIR_AUDITOR_PROPOSAL_RULE: string =
 
 /** Concise auditor authority boundary preventing over-defensive rejection of Brain/owner-authorized requirements. */
 export const TASK_PAIR_AUDITOR_AUTHORITY_RULE: string =
-  'Auditor authority boundary: explicit brief acceptance and Brain scope decisions are authoritative. '
+  'Auditor scope boundary: explicit brief acceptance and Brain rulings govern product scope and design trade-offs '
+  + '(never overriding platform security policies, explicit tool/authorization limits, or execution-pool constraints). '
   + 'Distinguish unintended code defects, regressions, boundary failures, and unintended vulnerabilities '
   + '(secret/data leaks, path/symlink traversal, injection, unintended privilege bypass, data corruption) '
   + 'from intended product behavior approved in the brief or by Brain (unattended automation, background remediation, '
   + 'migrations, auto-upgrades, configured privilege/execution models, streamlined defaults); '
   + 'never block to inject unrequested confirmation/consent gates or invented policy/compliance opt-ins, '
-  + 'and obey immediately once Brain rules on scope -- Brain may reject over-defensive findings/REWORK '
-  + 'and dismiss/replace a non-compliant auditor via pair_reassign / session_close (including temporarily switching provider/vendor).';
+  + 'and do not reopen or repeat a rejected product-scope objection once Brain clarifies scope (unless a genuine defect, '
+  + 'platform security rule, or tool/authorization limit is violated) -- for persistent over-defensive product-scope blocks, '
+  + 'Brain may reject the objection and replace the auditor via pair_reassign / session_close within pairing/pool rules '
+  + '(including eligible cross-vendor fallback where permitted, never to evade security, authorization, or pool limits).';
 
 /** Standardized auditor verdict submission rule used across briefs, nudges, and task-pair contracts (no backticks). */
 export const TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE: string =

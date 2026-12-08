@@ -1050,18 +1050,20 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('Settings → Execution Pool');
   });
 
-  it('publishes the auditor authority boundary rule cleanly in TASK_PAIR_CONTRACT_ID', () => {
+  it('publishes the auditor scope boundary rule cleanly in TASK_PAIR_CONTRACT_ID without overriding security or pool constraints', () => {
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).not.toContain('`');
-    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/authoritative/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/govern product scope and design trade-offs/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/never overriding platform security policies, explicit tool\/authorization limits, or execution-pool constraints/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/unattended automation/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/configured privilege\/execution models/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/background remediation/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/confirmation\/consent gates/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/secret\/data leaks/);
-    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/once Brain rules on scope/);
-    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/pair_reassign \/ session_close/);
-    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/temporarily switching provider\/vendor/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/once Brain clarifies scope/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/pair_reassign \/ session_close within pairing\/pool rules/);
+    expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/never to evade security, authorization, or pool limits/);
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/pair_reassign \/ session_close/);
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/never override platform security policies, tool\/authorization gates, or execution-pool rules/);
     for (const rule of [TASK_PAIR_AUDITOR_AUTHORITY_RULE, TASK_PAIR_SCOPE_DECISION_RULE]) {
       for (const forbidden of [/remote desktop/i, /firewall/i, /query user/i, /windows/i, /macos/i]) {
         expect(rule).not.toMatch(forbidden);
