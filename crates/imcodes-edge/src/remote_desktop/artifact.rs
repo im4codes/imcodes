@@ -5435,6 +5435,50 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
         let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+
+        // Positive and negative subprocess verification paths through verify_windows_authenticode_with_program:
+        let active_ctx = WorkerInstallCancelContext::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(std::time::Instant::now() + Duration::from_secs(5)),
+        );
+        let ok_ps = dir.join("ok-ps.sh");
+        fs::write(&ok_ps, format!("#!/bin/sh\necho '{}'\n", pin)).unwrap();
+        fs::set_permissions(&ok_ps, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            verify_windows_authenticode_with_program(
+                ok_ps.as_os_str(),
+                &fake_exe,
+                pin,
+                Duration::from_secs(5),
+                &active_ctx,
+            ),
+            Ok(())
+        );
+        let mismatch_err = verify_windows_authenticode_with_program(
+            ok_ps.as_os_str(),
+            &fake_exe,
+            &"b".repeat(64),
+            Duration::from_secs(5),
+            &active_ctx,
+        )
+        .unwrap_err();
+        assert!(mismatch_err.starts_with("authenticode_signer_mismatch:"));
+
+        let fail_ps = dir.join("fail-ps.sh");
+        fs::write(&fail_ps, "#!/bin/sh\nexit 11\n").unwrap();
+        fs::set_permissions(&fail_ps, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            verify_windows_authenticode_with_program(
+                fail_ps.as_os_str(),
+                &fake_exe,
+                pin,
+                Duration::from_secs(5),
+                &active_ctx,
+            )
+            .unwrap_err(),
+            "authenticode_signature_invalid"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -321,10 +321,15 @@ fn build_windows_authenticode_trust_ps_script(exe_path: &Path, anchor_pin: Optio
                try {{ return [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-', '').ToLowerInvariant() }} finally {{ $sha.Dispose() }} \
              }}; \
              $pin = '{pin_lower}'; \
-             $sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+             $exePath = '{escaped}'; \
+             $sig = Get-AuthenticodeSignature -LiteralPath $exePath; \
              if (-not $sig.SignerCertificate) {{ exit 11 }}; \
              if ($sig.Status -ne 'Valid') {{ \
                if ($sig.Status -ne 'UnknownError') {{ exit 11 }}; \
+               if (-not ('IMCodes.Wvt' -as [type])) {{ \
+                 Add-Type -TypeDefinition 'namespace IMCodes {{ public static class Wvt {{ [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] struct WINTRUST_FILE_INFO {{ public uint cbStruct; public string pcwszFilePath; public System.IntPtr hFile; public System.IntPtr pgKnownSubject; }} [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] struct WINTRUST_DATA {{ public uint cbStruct; public System.IntPtr pPolicyCallbackData; public System.IntPtr pSIPClientData; public uint dwUIChoice; public uint fdwRevocationChecks; public uint dwUnionChoice; public System.IntPtr pFile; public uint dwStateAction; public System.IntPtr hWVTStateData; public string pwszURLReference; public uint dwProvFlags; public uint dwUIContext; }} [System.Runtime.InteropServices.DllImport(\"wintrust.dll\", ExactSpelling = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int WinVerifyTrust(System.IntPtr hwnd, ref System.Guid pgActionID, ref WINTRUST_DATA pWVTData); public static bool IsUntrustedRoot(string path) {{ var fi = new WINTRUST_FILE_INFO {{ cbStruct = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)), pcwszFilePath = path, hFile = System.IntPtr.Zero, pgKnownSubject = System.IntPtr.Zero }}; var p = System.Runtime.InteropServices.Marshal.AllocHGlobal(System.Runtime.InteropServices.Marshal.SizeOf(fi)); try {{ System.Runtime.InteropServices.Marshal.StructureToPtr(fi, p, false); var act = new System.Guid(\"00AAC56B-CD44-11d0-8CC2-00C04FC295EE\"); var wtd = new WINTRUST_DATA {{ cbStruct = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(WINTRUST_DATA)), dwUIChoice = 2, fdwRevocationChecks = 0, dwUnionChoice = 1, pFile = p, dwStateAction = 0, dwProvFlags = 0, dwUIContext = 0 }}; return WinVerifyTrust(System.IntPtr.Zero, ref act, ref wtd) == unchecked((int)0x800B0109); }} finally {{ System.Runtime.InteropServices.Marshal.DestroyStructure(p, typeof(WINTRUST_FILE_INFO)); System.Runtime.InteropServices.Marshal.FreeHGlobal(p); }} }} }} }}' \
+               }}; \
+               if (-not [IMCodes.Wvt]::IsUntrustedRoot($exePath)) {{ exit 11 }}; \
                $signer = $sig.SignerCertificate; \
                if ((Get-CertSha $signer) -cne $pin) {{ exit 11 }}; \
                $nowUtc = [DateTime]::UtcNow; \
@@ -337,6 +342,11 @@ fn build_windows_authenticode_trust_ps_script(exe_path: &Path, anchor_pin: Optio
                  }} \
                }}; \
                if (-not $hasEku) {{ exit 11 }}; \
+               $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain; \
+               $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck; \
+               $null = $chain.Build($signer); \
+               $nonUntrusted = @($chain.ChainStatus | Where-Object {{ $_.Status -ne [System.Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot }}); \
+               if ($chain.ChainStatus.Count -eq 0 -or $nonUntrusted.Count -gt 0) {{ exit 11 }}; \
                $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,[byte[]]$signer.RawData); \
                try {{ \
                  function Add-Pin([System.Security.Cryptography.X509Certificates.StoreLocation]$loc) {{ \
@@ -353,7 +363,7 @@ fn build_windows_authenticode_trust_ps_script(exe_path: &Path, anchor_pin: Optio
                  try {{ Add-Pin ([System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine) }} \
                  catch {{ Add-Pin ([System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser) }} \
                }} finally {{ $leaf.Dispose() }}; \
-               $sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+               $sig = Get-AuthenticodeSignature -LiteralPath $exePath; \
                if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) {{ exit 11 }} \
              }}; \
              $h = Get-CertSha $sig.SignerCertificate; \
@@ -3622,14 +3632,22 @@ mod tests {
             assert!(!script.contains("Import-Certificate"));
         }
 
-        // 3. Pinned matching script anchors leaf cert into TrustedPeople + TrustedPublisher cleanly:
-        // fast-path on Valid, rejects non-UnknownError (incl. HashMismatch), checks SHA-256, validity
-        // window, EKU 1.3.6.1.5.5.7.3.3, strips via RawData, tries LocalMachine then CurrentUser,
-        // never touches Root or uses Import-Certificate, and re-verifies Status -ne 'Valid'.
+        // 3. Pinned matching script enforces strict prior cause check BEFORE any cert store mutation:
+        //    - fast-path on Valid
+        //    - rejects non-UnknownError (incl. HashMismatch)
+        //    - explicitly confirms WinVerifyTrust HRESULT == CERT_E_UNTRUSTEDROOT (0x800B0109) and
+        //      X509Chain fails solely with UntrustedRoot BEFORE opening any X509Store
+        //    - checks SHA-256, validity window, EKU 1.3.6.1.5.5.7.3.3, strips via RawData,
+        //      tries LocalMachine then CurrentUser TrustedPeople+TrustedPublisher, never Root,
+        //      and re-verifies Status -ne 'Valid'.
         let anchored = windows_authenticode_trust_ps_script_with_pin(exe, &upper_pin, Some(pin));
         assert!(anchored.contains(&format!("$pin = '{pin}'")));
         assert!(anchored.contains("if ($sig.Status -ne 'Valid')"));
         assert!(anchored.contains("if ($sig.Status -ne 'UnknownError') { exit 11 }"));
+        assert!(anchored.contains("0x800B0109"));
+        assert!(anchored.contains("if (-not [IMCodes.Wvt]::IsUntrustedRoot($exePath)) { exit 11 }"));
+        assert!(anchored.contains("X509ChainStatusFlags]::UntrustedRoot"));
+        assert!(anchored.contains("if ($chain.ChainStatus.Count -eq 0 -or $nonUntrusted.Count -gt 0) { exit 11 }"));
         assert!(anchored.contains("if ((Get-CertSha $signer) -cne $pin) { exit 11 }"));
         assert!(anchored.contains("NotBefore.ToUniversalTime()"));
         assert!(anchored.contains("NotAfter.ToUniversalTime()"));
@@ -3640,6 +3658,11 @@ mod tests {
         assert!(anchored.contains("StoreLocation]::CurrentUser"));
         assert!(!anchored.contains("'Root'"));
         assert!(!anchored.contains("Import-Certificate"));
+        let store_write_pos = anchored.find("New-Object System.Security.Cryptography.X509Certificates.X509Store").unwrap();
+        let wvt_pos = anchored.find("if (-not [IMCodes.Wvt]::IsUntrustedRoot($exePath)) { exit 11 }").unwrap();
+        let chain_pos = anchored.find("if ($chain.ChainStatus.Count -eq 0 -or $nonUntrusted.Count -gt 0) { exit 11 }").unwrap();
+        assert!(wvt_pos < store_write_pos, "WinVerifyTrust CERT_E_UNTRUSTEDROOT gate must precede store writes");
+        assert!(chain_pos < store_write_pos, "X509Chain UntrustedRoot-only gate must precede store writes");
         let second_verify = anchored.rfind("Get-AuthenticodeSignature -LiteralPath").unwrap();
         assert!(second_verify > anchored.find("StoreLocation]::CurrentUser").unwrap());
         assert!(anchored[second_verify..].contains("if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { exit 11 }"));
