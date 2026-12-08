@@ -974,6 +974,7 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('IM.codes imcodes-memory MCP send_im_message tool');
     expect(contract).toContain('{target: "<deck_* sessionName>", message: "..."}');
     expect(contract).toContain('mcp_imcodes-memory_send_im_message');
+    expect(contract).toContain('call_mcp_tool in lazy mode');
     expect(contract).toContain('alias send_message');
     expect(contract).toContain('provider built-in subagent send_message ({Recipient, Message})');
     expect(contract).toContain('stale delegation_reply from an earlier daemon epoch');

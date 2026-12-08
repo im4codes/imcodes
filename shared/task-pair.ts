@@ -1029,7 +1029,7 @@ export const TASK_PAIR_ASK_DONT_JUST_REPLY_RULE: string =
 
 /** Shared inter-session send rule disambiguating IM.codes MCP send_message from provider-native subagent tools. */
 export const TASK_PAIR_INTERSESSION_SEND_RULE: string =
-  'Inter-session messaging: all pair inter-session messages (executor -> auditor validation, auditor -> executor findings/proposals, escalations to Brain) MUST use the IM.codes imcodes-memory MCP send_im_message tool (or alias send_message; prefer send_im_message to avoid host built-in send_message shadowing) with {target: "<deck_* sessionName>", message: "..."} (for example mcp_imcodes-memory_send_im_message), NEVER a provider built-in subagent send_message ({Recipient, Message}) and NEVER a stale delegation_reply from an earlier daemon epoch.';
+  'Inter-session messaging: all pair inter-session messages (executor -> auditor validation, auditor -> executor findings/proposals, escalations to Brain) MUST use the IM.codes imcodes-memory MCP send_im_message tool (or alias send_message; prefer send_im_message to avoid host built-in send_message shadowing) with {target: "<deck_* sessionName>", message: "..."} (for example mcp_imcodes-memory_send_im_message, or call_mcp_tool in lazy mode), NEVER a provider built-in subagent send_message ({Recipient, Message}) and NEVER a stale delegation_reply from an earlier daemon epoch.';
 
 /** Shared auditor direction used in contracts and every generated brief. */
 export const TASK_PAIR_AUDITOR_PROPOSAL_RULE: string =

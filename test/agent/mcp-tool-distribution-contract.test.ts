@@ -124,6 +124,10 @@ describe('shared MCP tool distribution contract', () => {
     expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toMatch(/rename/i);
     expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toMatch(/every mention/i);
     expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('bare filename');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('call_mcp_tool');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('<appDataDir>/mcp/<serverName>/<toolName>.json');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('toolSummary');
+    expect(MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS).toContain('do not call nonexistent mcp_tool_search or mcp_<server>_* names');
     expect(MEMORY_MCP_SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(240);
     expect(MEMORY_MCP_SERVER_INSTRUCTIONS).toContain(canonicalPattern);
     expect(MEMORY_MCP_SERVER_INSTRUCTIONS).toContain('EVERY turn and EVERY mention');
