@@ -974,4 +974,39 @@ bool DecodeBase64Url(std::string_view encoded, std::string* out) {
   return true;
 }
 
+bool RouteUnlockState::ApplyConfigured(bool next_configured) noexcept {
+  const bool changed = configured != next_configured;
+  configured = next_configured;
+  return changed;
+}
+
+void RouteUnlockState::BeginManualAttempt(std::uint64_t request_id,
+                                          std::int64_t now_ms) {
+  attempts_ms.push_back(now_ms);
+  pending_request_id = request_id;
+}
+
+void RouteUnlockState::CancelPending() noexcept {
+  pending_request_id.reset();
+}
+
+UnlockReplyResolution RouteUnlockState::ResolveUnlockReply(
+    std::uint64_t reply_request_id, bool reply_configured,
+    bool reply_has_secret, bool has_control_authority, bool on_lock_screen,
+    bool* configured_changed) noexcept {
+  const bool changed = ApplyConfigured(reply_configured);
+  if (configured_changed != nullptr) {
+    *configured_changed = changed;
+  }
+  if (!pending_request_id.has_value() ||
+      *pending_request_id != reply_request_id) {
+    return UnlockReplyResolution::kConfiguredOnly;
+  }
+  pending_request_id.reset();
+  if (reply_has_secret && has_control_authority && on_lock_screen) {
+    return UnlockReplyResolution::kTypeSecret;
+  }
+  return UnlockReplyResolution::kConsumedNoType;
+}
+
 }  // namespace imcodes::remote_desktop::macos

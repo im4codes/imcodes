@@ -153,6 +153,22 @@ enum class PendingUnlockDecision {
   kExecute,
 };
 
+struct PendingUnlockState {
+  std::string session_id;
+  int input_epoch = -1;
+  int64_t deadline_ms = 0;
+
+  bool active() const noexcept {
+    return deadline_ms > 0 && !session_id.empty() && input_epoch > 0;
+  }
+
+  void clear() noexcept {
+    session_id.clear();
+    input_epoch = -1;
+    deadline_ms = 0;
+  }
+};
+
 /**
  * Whether an explicit unlock request arriving during a transient desktop
  * switch (`!input_ready`) should be held briefly instead of rejected.
@@ -162,12 +178,15 @@ bool ShouldQueuePendingUnlockRequest(bool secret_configured,
                                      bool session_locked);
 
 /**
- * Resolve a queued manual unlock request on a later maintenance tick.
+ * Resolve a queued manual unlock request bound to its requesting session's
+ * control authority (`session_id`, `input_epoch`) on a later maintenance tick.
  */
-PendingUnlockDecision EvaluatePendingUnlock(int64_t deadline_ms,
+PendingUnlockDecision EvaluatePendingUnlock(const PendingUnlockState& pending,
                                             int64_t now_ms,
                                             bool secret_configured,
-                                            bool controller_present,
+                                            bool session_found_and_open,
+                                            bool session_controlling,
+                                            int session_input_epoch,
                                             bool input_ready,
                                             bool session_locked);
 

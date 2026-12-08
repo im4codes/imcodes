@@ -119,6 +119,14 @@ class PeerSessionTestAccessor {
     return session;
   }
 
+  static bool InputReady(const PeerSession& session) {
+    return session.InputReady();
+  }
+
+  static bool ChannelsReady(const PeerSession& session) {
+    return session.ChannelsReady();
+  }
+
   static void ReceiveControlData(PeerSession& session,
                                  const Json::Value& root,
                                  const char* channel = kControlChannel) {
@@ -716,8 +724,8 @@ TEST(PeerSessionTest,
         ++unlock_calls;
         return true;
       });
-  ASSERT_FALSE(control_session->InputReady());
-  ASSERT_TRUE(control_session->ChannelsReady());
+  ASSERT_FALSE(PeerSessionTestAccessor::InputReady(*control_session));
+  ASSERT_TRUE(PeerSessionTestAccessor::ChannelsReady(*control_session));
 
   Json::Value unlock_before_frame = BaseControlFrame(1, "unlock");
   PeerSessionTestAccessor::ReceiveControlData(*control_session,
@@ -738,6 +746,8 @@ TEST(PeerSessionTest,
         return true;
       },
       /*channels_ready=*/false);
+  ASSERT_FALSE(
+      PeerSessionTestAccessor::ChannelsReady(*unready_channels_session));
   PeerSessionTestAccessor::ReceiveControlData(*unready_channels_session,
                                               BaseControlFrame(1, "unlock"));
   EXPECT_EQ(unlock_calls, 1);
@@ -759,6 +769,7 @@ TEST(PeerSessionTest,
         ++unlock_calls;
         return true;
       });
+  ASSERT_FALSE(PeerSessionTestAccessor::InputReady(*view_session));
   Json::Value view_unlock = BaseControlFrame(1, "unlock");
   view_unlock["inputEpoch"] = 0;
   PeerSessionTestAccessor::ReceiveControlData(*view_session, view_unlock);
