@@ -21084,6 +21084,54 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
         expect(lastCall?.completedCount).toBe(8);
       });
+
+      // Rework task with audit/liveSummary detail keeps rework stage item in activeItems
+      // but MUST NOT populate native urgentPrompt (which triggers false ASK // DECISION).
+      const callsBeforeRework = updateLiveActivityMock.mock.calls.length;
+      await act(async () => {
+        taskWs.emitMessage({
+          type: 'global_tasks.snapshot',
+          tasks: [
+            {
+              serverId: 'srv-1',
+              serverName: 'Server One',
+              serverOnline: true,
+              projectName: 'Alpha',
+              brainSession: 'deck_srv1_a',
+              taskId: 'tsk_rwk_1',
+              title: 'Rework Task',
+              status: 'rework',
+              round: 2,
+              liveSummary: 'Auditing found a P0 race',
+              lastAudit: { verb: 'REWORK', p0: 1, p1: 0, blocking: 'P0', summary: 'Fix race condition' },
+              checklist: { total: 2, implemented: 2, audited: 1 },
+              executorLabel: 'custom_worker_sub',
+              createdAt: 1_700_000_000_000,
+              updatedAt: 1_700_000_001_000,
+              isTerminal: false,
+              needsAttention: false,
+            },
+          ],
+          stats: { h24: { completedCount: 8, avgDurationMs: 11_000 } },
+          servers: [{ id: 'srv-1', name: 'Server One', online: true }],
+          ts: Date.now(),
+        });
+      });
+      await waitFor(() => {
+        expect(updateLiveActivityMock.mock.calls.length).toBeGreaterThan(callsBeforeRework);
+        const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+        expect(lastCall?.urgentPrompt).toBeUndefined();
+        expect(lastCall?.activeItems).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              taskId: 'tsk_rwk_1',
+              stage: 'rework',
+              state: 'running',
+              detail: 'Auditing found a P0 race',
+            }),
+          ]),
+        );
+      });
     } finally {
       view.unmount();
       vi.mocked(pushMod.getLocalPushNotificationPreferences).mockReturnValue(defaultLocalPrefs);

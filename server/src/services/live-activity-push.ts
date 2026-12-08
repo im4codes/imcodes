@@ -801,8 +801,8 @@ async function buildContentStateForUser(
     ?? (pushEventAllowedInContentState ? cleanLabel(pushEvent?.title) : undefined);
 
   const urgentPrompt = pushEventAllowedInContentState && isUrgentPromptEventType(pushEvent?.type)
-    ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.attentionDetail))
-    : cleanUrgentPrompt(projection.attentionDetail);
+    ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(projection.urgentPrompt))
+    : cleanUrgentPrompt(projection.urgentPrompt);
 
   const oldestActiveStartedAt = projection.oldestActiveStartedAt ?? nowMs;
 
@@ -892,8 +892,8 @@ async function buildContentStateForUser(
           : undefined;
   const startUrgentPrompt =
     pushEventAllowedInContentState && attentionAlert && isUrgentPromptEventType(pushEvent?.type)
-      ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(alertProjection.attentionDetail))
-      : cleanUrgentPrompt(alertProjection.attentionDetail);
+      ? (cleanUrgentPrompt(pushEvent?.body) ?? cleanUrgentPrompt(alertProjection.urgentPrompt))
+      : cleanUrgentPrompt(alertProjection.urgentPrompt);
   const startEligible =
     alertProjection.runningCount > 0
     || alertWaitingCount > 0

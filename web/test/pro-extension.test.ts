@@ -1766,4 +1766,115 @@ describe('pro-extension thin Capacitor bridge', () => {
       { label: 'Blank Server', state: 'running' },
     ]);
   });
+
+  it('never populates urgentPrompt from rework, blocked, awaiting_brain_decision, or paused tasks while keeping real questions and permission prompts', async () => {
+    const { buildLiveActivityProjection } = await import('../../shared/live-activity.js');
+
+    const reworkOnly = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      servers: [{ id: 'srv-a', name: 'Mac Studio' }],
+      visibleMainSessions: [],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_rwk',
+          title: 'Fix RD Unlock',
+          status: 'rework',
+          round: 2,
+          liveSummary: 'Round 2 REWORK in progress',
+          lastAudit: { verb: 'REWORK', p0: 1, p1: 0, blocking: 'P0', summary: 'Found race condition' },
+        },
+      ],
+    }, { includeKey: true });
+    expect(reworkOnly.activeItems[0]).toMatchObject({
+      taskId: 'tsk_rwk',
+      state: 'running',
+      stage: 'rework',
+      round: 2,
+      detail: 'Round 2 REWORK in progress',
+      isAbnormal: true,
+    });
+    expect(reworkOnly.urgentPrompt).toBeUndefined();
+
+    const internalOnly = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      servers: [{ id: 'srv-a', name: 'Mac Studio' }],
+      visibleMainSessions: [],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        { serverId: 'srv-a', taskId: 'tsk_dec', title: 'Brain Wait', status: 'awaiting_brain_decision', liveSummary: 'Waiting on Brain', needsAttention: true },
+        { serverId: 'srv-a', taskId: 'tsk_blk', title: 'Blocked', status: 'blocked', liveSummary: 'Blocked internally', needsAttention: true },
+        { serverId: 'srv-a', taskId: 'tsk_pau', title: 'Paused', status: 'paused', liveSummary: 'Manually paused' },
+      ],
+    });
+    expect(internalOnly.urgentPrompt).toBeUndefined();
+
+    const reworkWithQuestion = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      servers: [{ id: 'srv-a', name: 'Mac Studio' }],
+      visibleMainSessions: [
+        { serverId: 'srv-a', name: 'deck_q_main', label: 'Ask Session', agentType: 'claude-code-sdk', state: 'permission' },
+      ],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [
+        { serverId: 'srv-a', sessionName: 'deck_q_main', questions: [{ header: 'Deploy', question: 'Proceed with deploy?' }] },
+      ],
+      activeTasks: [
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_rwk',
+          title: 'Fix RD Unlock',
+          status: 'rework',
+          round: 2,
+          liveSummary: 'Round 2 REWORK in progress',
+        },
+      ],
+    }, { includeKey: true });
+    expect(reworkWithQuestion.urgentPrompt).toBe('Proceed with deploy?');
+
+    const permissionOnly = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [
+        { serverId: 'srv-a', name: 'deck_perm', label: 'Perm', agentType: 'claude-code-sdk', state: 'permission', detail: 'Allow Bash?', detailKind: 'user_prompt' },
+      ],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+    }, { locale: 'en' });
+    expect(permissionOnly.urgentPrompt).toBe('Processing "Allow Bash?"');
+
+    // A Brain session in `permission` without its own prompt detail MUST NOT borrow linked rework task progress into urgentPrompt.
+    const permissionLinkedToRework = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [
+        { serverId: 'srv-a', name: 'deck_brain_rwk', label: 'Brain', agentType: 'claude-code-sdk', state: 'permission' },
+      ],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_rwk_linked',
+          title: 'Rework Task',
+          status: 'rework',
+          round: 2,
+          brainSession: 'deck_brain_rwk',
+          liveSummary: 'Auditing found a P0 race',
+        },
+      ],
+    });
+    expect(permissionLinkedToRework.urgentPrompt).toBeUndefined();
+  });
 });

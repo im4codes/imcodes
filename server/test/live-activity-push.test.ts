@@ -5707,4 +5707,170 @@ describe('Live Activity remote push & registration', () => {
       desktopSpy.mockRestore();
     }
   });
+
+  it('keeps urgentPrompt undefined during rework tasks and audit rework pushes while still emitting urgentPrompt for real ask.question', async () => {
+    const sentPayloads: Array<{ aps: Record<string, unknown> }> = [];
+    const transport: LiveActivityTransport = {
+      sendApnsLiveActivity: async (_env, _token, payload) => {
+        sentPayloads.push({ aps: payload.aps as Record<string, unknown> });
+        return { ok: true, status: 200 };
+      },
+      relayLiveActivityPush: async () => ({ ok: true, status: 200 }),
+    };
+
+    const allowedTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT];
+    const startTokenRow = {
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: allowedTypes,
+      token: VALID_TOKEN_160,
+      token_kind: 'push_to_start',
+      bundle_id: 'com.im.codes',
+      locale: 'zh-CN',
+    };
+    const updateTokenRow = {
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: allowedTypes,
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'zh-CN',
+    };
+    const localMockDb = {
+      query: vi.fn(async () => [updateTokenRow]),
+      execute: vi.fn(async () => ({ rowCount: 1 })),
+    };
+    const env = {
+      DB: localMockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      JWT_SIGNING_KEY: 'test-jwt-secret-key',
+      SERVER_URL: 'https://app.im.codes',
+    } as any;
+
+    const reworkSnapshot = {
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'Mac',
+          serverOnline: true,
+          projectName: 'App',
+          brainSession: 'deck_cd_brain',
+          taskId: 'tsk_rwk_apns',
+          title: '修复解锁响应',
+          status: 'rework',
+          round: 2,
+          liveSummary: '正在返工修复 P0 问题',
+          lastAudit: { verb: 'REWORK', p0: 1, p1: 0, blocking: 'P0', summary: 'Found race' },
+          isTerminal: false,
+          needsAttention: false,
+          startedAt: 1_700_000_000_000,
+        },
+      ],
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'running', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    };
+
+    // 1. Update token path during rework audit event -> content-state.urgentPrompt MUST be undefined.
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(reworkSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-rework-upd',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
+        title: '修复解锁响应',
+        body: 'Auditor returned REWORK (P0=1)',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain', type: 'task_pair.event' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    // 2. Push-to-start token path during rework -> startAlertState.urgentPrompt MUST be undefined.
+    localMockDb.query.mockResolvedValueOnce([startTokenRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(reworkSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-rework-pts',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
+        title: '修复解锁响应',
+        body: 'Auditor returned REWORK (P0=1)',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain', type: 'task_pair.event' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    expect(sentPayloads).toHaveLength(2);
+    const reworkUpdateState = sentPayloads[0]!.aps['content-state'] as Record<string, unknown>;
+    const reworkStartState = sentPayloads[1]!.aps['content-state'] as Record<string, unknown>;
+    expect(sentPayloads[0]!.aps.event).toBe('update');
+    expect(sentPayloads[1]!.aps.event).toBe('start');
+    expect(reworkUpdateState.urgentPrompt).toBeUndefined();
+    expect(reworkStartState.urgentPrompt).toBeUndefined();
+    expect(reworkUpdateState.activeItems).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          taskId: 'tsk_rwk_apns',
+          stage: 'rework',
+          round: 2,
+          detail: '正在返工修复 P0 问题',
+        }),
+      ]),
+    );
+
+    // 3. Real ask.question alongside rework MUST still populate urgentPrompt on both update & start.
+    const askWithReworkSnapshot = {
+      ...reworkSnapshot,
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'permission', agentType: 'codex-sdk' }],
+    };
+    localMockDb.query.mockResolvedValueOnce([updateTokenRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(askWithReworkSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-rework-upd',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Mac · Brain',
+        body: 'Confirm database migration?',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    localMockDb.query.mockResolvedValueOnce([startTokenRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(askWithReworkSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-ask-pts',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Mac · Brain',
+        body: 'Confirm database migration?',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    expect(sentPayloads).toHaveLength(4);
+    const askUpdateState = sentPayloads[2]!.aps['content-state'] as Record<string, unknown>;
+    const askStartState = sentPayloads[3]!.aps['content-state'] as Record<string, unknown>;
+    expect(askUpdateState.urgentPrompt).toBe('Confirm database migration?');
+    expect(askStartState.urgentPrompt).toBe('Confirm database migration?');
+  });
 });

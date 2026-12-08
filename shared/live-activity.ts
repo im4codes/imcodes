@@ -678,6 +678,8 @@ export interface LiveActivityProjectionResult {
   oldestActiveStartedAt?: number;
   attentionItem?: LiveActivityItem;
   attentionDetail?: string;
+  /** User-actionable prompt text from pending questions or permission waits only (never rework/internal task states). */
+  urgentPrompt?: string;
 }
 
 /**
@@ -869,6 +871,7 @@ export function buildLiveActivityProjection(
 
   let waitingSessionCount = 0;
   let firstQuestionDetail: string | undefined;
+  let firstPermissionDetail: string | undefined;
   for (const q of params.pendingQuestions) {
     if (!q.sessionName) continue;
     const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
@@ -894,8 +897,14 @@ export function buildLiveActivityProjection(
         linkedTask?.progress,
         options?.locale,
       );
-      if (!firstQuestionDetail && mainDetail) {
-        firstQuestionDetail = mainDetail;
+      const questionPromptDetail = formatLiveActivityMainDetail(
+        effectiveRawDetail,
+        effectiveDetailKind,
+        undefined,
+        options?.locale,
+      );
+      if (!firstQuestionDetail && questionPromptDetail) {
+        firstQuestionDetail = questionPromptDetail;
       }
       const serverName = resolveServerName(q.serverName ?? main.serverName, scopedServerId);
       fullItems.push(
@@ -950,6 +959,10 @@ export function buildLiveActivityProjection(
     const label = session.label?.trim() || session.project?.trim() || session.name;
     const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
     const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
+    const permissionPromptDetail = formatLiveActivityMainDetail(session.detail, session.detailKind, undefined, options?.locale);
+    if (!firstPermissionDetail && permissionPromptDetail) {
+      firstPermissionDetail = permissionPromptDetail;
+    }
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     const serverName = resolveServerName(session.serverName, scopedServerId);
     fullItems.push(
@@ -1004,6 +1017,10 @@ export function buildLiveActivityProjection(
     const label = session.label?.trim() || session.project?.trim() || session.name;
     const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
     const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
+    const permissionPromptDetail = formatLiveActivityMainDetail(session.detail, session.detailKind, undefined, options?.locale);
+    if (!firstPermissionDetail && permissionPromptDetail) {
+      firstPermissionDetail = permissionPromptDetail;
+    }
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     const serverName = resolveServerName(session.serverName, scopedServerId);
     fullItems.push(
@@ -1063,6 +1080,7 @@ export function buildLiveActivityProjection(
     attentionItem?.detail
     ?? fullItems.find((item) => (item.state === 'waiting' || item.isAbnormal) && Boolean(item.detail))?.detail
     ?? firstQuestionDetail;
+  const urgentPrompt = firstQuestionDetail ?? firstPermissionDetail;
 
   return {
     activeItems: fullItems.slice(0, MAX_LIVE_ACTIVITY_ACTIVE_ITEMS),
@@ -1077,6 +1095,7 @@ export function buildLiveActivityProjection(
     ...(oldestActiveStartedAt !== undefined ? { oldestActiveStartedAt } : {}),
     ...(attentionItem ? { attentionItem } : {}),
     ...(attentionDetail ? { attentionDetail } : {}),
+    ...(urgentPrompt ? { urgentPrompt } : {}),
   };
 }
 

@@ -15434,7 +15434,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const totalCount = projection.totalCount;
     const waitingCount = projection.waitingCount;
     const completedCount = normalizeLiveActivityCount(globalTaskSnapshot.stats?.h24?.completedCount);
-    const urgentPrompt = projection.attentionDetail || undefined;
+    const urgentPrompt = projection.urgentPrompt || undefined;
     const activeInfo = (activeSession
       ? visibleMainSessionsWithDetail.find((session) => session.name === activeSession)
       : undefined) ?? runningMain[0] ?? visibleMainSessionsWithDetail[0];
