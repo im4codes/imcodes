@@ -758,7 +758,7 @@ pub fn validate_daemon_message(value: &Value) -> Result<(), &'static str> {
                 return Err("status_input_enabled_invariant");
             }
             if let Some(route) = obj.get("route") {
-                if !matches!(route.as_str(), Some("direct_p2p" | "relay")) {
+                if !matches!(route.as_str(), Some("lan_direct" | "direct" | "relay")) {
                     return Err("status_route");
                 }
             }
@@ -971,5 +971,175 @@ mod tests {
             "imcodes-edge: rejected malformed remote_desktop command type=unknown_remote_desktop reason=unsupported_daemon_command"
         );
         assert!(!secret_log.contains("secret_cap_leak"));
+    }
+
+    fn sample_status_base() -> Value {
+        json!({
+            "type": REMOTE_DESKTOP_MSG_STATUS,
+            "requestId": "req_status_1",
+            "sessionId": "sid_status_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "mode": "control",
+            "inputEpoch": 1,
+            "state": "direct",
+            "inputEnabled": true,
+        })
+    }
+
+    #[test]
+    fn validate_daemon_message_accepts_realistic_windows_macos_and_linux_status_routes() {
+        for route in ["lan_direct", "direct", "relay"] {
+            let state = if route == "relay" { "relayed" } else { "direct" };
+            let win_payload = json!({
+                "type": REMOTE_DESKTOP_MSG_STATUS,
+                "requestId": "req_win_1",
+                "sessionId": "sid_win_1",
+                "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+                "mode": "control",
+                "inputEpoch": 2,
+                "state": state,
+                "route": route,
+                "peerConnected": true,
+                "dataChannelsReady": true,
+                "mediaStarted": true,
+                "firstFramePresented": true,
+                "selectedDisplayId": "\\\\.\\DISPLAY1",
+                "layoutRevision": 3,
+                "inputEnabled": true,
+                "atomicButtonClick": true,
+                "qualityPreference": true,
+                "qualityUltra": true,
+                "signInScreen": true,
+                "unlockAvailable": true,
+                "autoUnlockSucceeded": true,
+            });
+            assert_eq!(
+                validate_daemon_message(&win_payload),
+                Ok(()),
+                "windows payload with route={route} should be accepted"
+            );
+
+            let mac_payload = json!({
+                "type": REMOTE_DESKTOP_MSG_STATUS,
+                "requestId": "req_mac_1",
+                "sessionId": "sid_mac_1",
+                "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+                "mode": "control",
+                "inputEpoch": 1,
+                "state": state,
+                "route": route,
+                "signInScreen": false,
+                "unlockAvailable": false,
+                "peerConnected": true,
+                "dataChannelsReady": true,
+                "mediaStarted": true,
+                "firstFramePresented": true,
+                "inputEnabled": true,
+                "atomicButtonClick": true,
+                "qualityPreference": true,
+                "qualityUltra": true,
+                "viewerCount": 1,
+                "controllerCount": 1,
+                "selectedDisplayId": "69733248",
+                "layoutRevision": 1,
+                "autoUnlockSucceeded": true,
+            });
+            assert_eq!(
+                validate_daemon_message(&mac_payload),
+                Ok(()),
+                "macos payload with route={route} should be accepted"
+            );
+        }
+
+        // Linux worker omits `route` completely.
+        let linux_payload = json!({
+            "type": REMOTE_DESKTOP_MSG_STATUS,
+            "requestId": "req_lin_1",
+            "sessionId": "sid_lin_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "mode": "control",
+            "inputEpoch": 1,
+            "state": "direct",
+            "peerConnected": true,
+            "dataChannelsReady": true,
+            "qualityPreference": true,
+            "qualityUltra": true,
+            "mediaStarted": true,
+            "firstFramePresented": true,
+            "inputEnabled": true,
+            "selectedDisplayId": "0",
+            "layoutRevision": 1,
+        });
+        assert_eq!(validate_daemon_message(&linux_payload), Ok(()));
+
+        // Realistic view / inputBlocked payload with `route: "direct"`.
+        let blocked_view_payload = json!({
+            "type": REMOTE_DESKTOP_MSG_STATUS,
+            "requestId": "req_view_1",
+            "sessionId": "sid_view_1",
+            "capability": "a".repeat(REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN),
+            "mode": "view",
+            "inputEpoch": 0,
+            "state": "direct",
+            "route": "direct",
+            "peerConnected": true,
+            "dataChannelsReady": true,
+            "mediaStarted": true,
+            "firstFramePresented": true,
+            "viewerCount": 1,
+            "controllerCount": 0,
+            "inputEnabled": false,
+            "inputBlocked": "no_control",
+        });
+        assert_eq!(validate_daemon_message(&blocked_view_payload), Ok(()));
+    }
+
+    #[test]
+    fn validate_daemon_message_rejects_invalid_routes_and_preserves_status_invariants() {
+        for bad_route in [json!("direct_p2p"), json!(""), json!("unknown"), json!(123), Value::Null] {
+            let mut payload = sample_status_base();
+            payload["route"] = bad_route.clone();
+            assert_eq!(
+                validate_daemon_message(&payload),
+                Err("status_route"),
+                "expected status_route rejection for {bad_route}"
+            );
+        }
+
+        let mut view_input = sample_status_base();
+        view_input["mode"] = json!("view");
+        assert_eq!(
+            validate_daemon_message(&view_input),
+            Err("status_input_enabled_invariant")
+        );
+
+        let mut zero_epoch = sample_status_base();
+        zero_epoch["inputEpoch"] = json!(0);
+        assert_eq!(
+            validate_daemon_message(&zero_epoch),
+            Err("status_input_enabled_invariant")
+        );
+
+        let mut blocked_with_input = sample_status_base();
+        blocked_with_input["inputBlocked"] = json!("awaiting_frame");
+        assert_eq!(
+            validate_daemon_message(&blocked_with_input),
+            Err("status_input_blocked")
+        );
+
+        let mut bad_counts = sample_status_base();
+        bad_counts["viewerCount"] = json!(1);
+        bad_counts["controllerCount"] = json!(2);
+        assert_eq!(
+            validate_daemon_message(&bad_counts),
+            Err("status_controller_exceeds_viewer")
+        );
+
+        let mut half_display = sample_status_base();
+        half_display["selectedDisplayId"] = json!("display-1");
+        assert_eq!(
+            validate_daemon_message(&half_display),
+            Err("status_display_pair")
+        );
     }
 }
