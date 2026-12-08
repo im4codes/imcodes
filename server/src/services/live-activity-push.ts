@@ -401,10 +401,7 @@ function buildStartAlert(
 }
 
 function isUrgentPromptEventType(type?: PushNotificationType): boolean {
-  return type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
-    || type === PUSH_NOTIFICATION_TYPE_SESSION_ERROR
-    || type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
-    || type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+  return type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT;
 }
 
 function isSessionAllowedByAccess(

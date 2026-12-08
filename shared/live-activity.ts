@@ -1017,10 +1017,6 @@ export function buildLiveActivityProjection(
     const label = session.label?.trim() || session.project?.trim() || session.name;
     const linkedTask = linkedTaskByBrainKey.get(buildServerScopedKey(scopedServerId ?? '', session.name));
     const detail = formatLiveActivityMainDetail(session.detail, session.detailKind, linkedTask?.progress, options?.locale);
-    const permissionPromptDetail = formatLiveActivityMainDetail(session.detail, session.detailKind, undefined, options?.locale);
-    if (!firstPermissionDetail && permissionPromptDetail) {
-      firstPermissionDetail = permissionPromptDetail;
-    }
     const startedAt = normalizeLiveActivityEpochMs(session.startedAt);
     const serverName = resolveServerName(session.serverName, scopedServerId);
     fullItems.push(

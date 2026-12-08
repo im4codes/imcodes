@@ -1876,5 +1876,25 @@ describe('pro-extension thin Capacitor bridge', () => {
       ],
     });
     expect(permissionLinkedToRework.urgentPrompt).toBeUndefined();
+
+    // Ordinary runningMain with reply detail (with or without rework tasks) keeps detail on activeItems
+    // and MUST NEVER populate urgentPrompt.
+    const runningMainWithReply = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [
+        { serverId: 'srv-a', name: 'deck_run_only', label: 'Runner', agentType: 'codex-sdk', state: 'running', detail: 'Checking test results', detailKind: 'reply' },
+      ],
+      subSessions: [],
+      runningMain: [
+        { serverId: 'srv-a', name: 'deck_run_only', label: 'Runner', agentType: 'codex-sdk', state: 'running', detail: 'Checking test results', detailKind: 'reply' },
+      ],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        { serverId: 'srv-a', taskId: 'tsk_rwk_run', title: 'Fix Bug', status: 'rework', round: 1, liveSummary: 'Retrying' },
+      ],
+    }, { includeKey: true });
+    expect(runningMainWithReply.urgentPrompt).toBeUndefined();
+    expect(runningMainWithReply.activeItems.find((i) => i.sessionName === 'deck_run_only')?.detail).toBe('Checking test results');
   });
 });

@@ -13,10 +13,12 @@ import {
   LIVE_ACTIVITY_END_DISMISSAL_SECONDS,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+  PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
@@ -5872,5 +5874,209 @@ describe('Live Activity remote push & registration', () => {
     const askStartState = sentPayloads[3]!.aps['content-state'] as Record<string, unknown>;
     expect(askUpdateState.urgentPrompt).toBe('Confirm database migration?');
     expect(askStartState.urgentPrompt).toBe('Confirm database migration?');
+  });
+
+  it('never leaks task_pair_paused, session_error, or remote_desktop push bodies into urgentPrompt while preserving APNs alerts and existing real questions', async () => {
+    const sentPayloads: Array<{ aps: Record<string, unknown> }> = [];
+    const transport: LiveActivityTransport = {
+      sendApnsLiveActivity: async (_env, _token, payload) => {
+        sentPayloads.push({ aps: payload.aps as Record<string, unknown> });
+        return { ok: true, status: 200 };
+      },
+      relayLiveActivityPush: async () => ({ ok: true, status: 200 }),
+    };
+
+    const allowedTypes = [
+      ...DEFAULT_PUSH_NOTIFICATION_TYPES,
+      PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
+      PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+      PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+    ];
+    const updateRow = {
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: allowedTypes,
+      token: VALID_TOKEN_64,
+      token_kind: 'update',
+      bundle_id: 'com.im.codes',
+      locale: 'zh-CN',
+    };
+    const startRow = {
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: allowedTypes,
+      token: VALID_TOKEN_160,
+      token_kind: 'push_to_start',
+      bundle_id: 'com.im.codes',
+      locale: 'zh-CN',
+    };
+    const localMockDb = {
+      query: vi.fn(async () => [updateRow]),
+      execute: vi.fn(async () => ({ rowCount: 1 })),
+    };
+    const env = {
+      DB: localMockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+      JWT_SIGNING_KEY: 'test-jwt-secret-key',
+      SERVER_URL: 'https://app.im.codes',
+    } as any;
+
+    const pausedSnapshot = {
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'Mac',
+          serverOnline: true,
+          projectName: 'App',
+          brainSession: 'deck_cd_brain',
+          taskId: 'tsk_pause_1',
+          title: 'Paused Task',
+          status: 'paused',
+          round: 1,
+          liveSummary: 'Waiting on dependency',
+          isTerminal: false,
+          needsAttention: false,
+          startedAt: 1_700_000_000_000,
+        },
+      ],
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'running', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    };
+
+    // 1. Update token + push_to_start token on TASK_PAIR_PAUSED -> preserve alert, keep urgentPrompt undefined
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-pause-upd',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
+        title: 'Task paused',
+        body: 'Paused until upstream completes',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    localMockDb.query.mockResolvedValueOnce([startRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-pause-pts',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
+        title: 'Task paused',
+        body: 'Paused until upstream completes',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    // 2. SESSION_ERROR and REMOTE_DESKTOP pushes also keep alert intact without setting urgentPrompt
+    localMockDb.query.mockResolvedValueOnce([updateRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-err-upd',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+        title: 'Session error',
+        body: 'CLI exited with code 1',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    localMockDb.query.mockResolvedValueOnce([updateRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausedSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-rd-upd',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+        title: 'Remote Desktop',
+        body: 'Viewer connected',
+        data: { serverId: 'srv-1' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    expect(sentPayloads).toHaveLength(4);
+    for (const payload of sentPayloads) {
+      const contentState = payload.aps['content-state'] as Record<string, unknown>;
+      expect(contentState.urgentPrompt).toBeUndefined();
+      expect(payload.aps.alert).toBeTruthy();
+    }
+
+    // 3. Real permission question alongside a TASK_PAIR_PAUSED push preserves the real question prompt instead of paused body
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [
+        {
+          serverId: 'srv-1',
+          mainSessions: [
+            {
+              name: 'deck_cd_brain',
+              label: 'Brain',
+              agentType: 'codex-sdk',
+              state: 'permission',
+              detail: 'Approve production push?',
+              detailKind: 'user_prompt',
+            },
+          ],
+          subSessions: [],
+        },
+      ],
+      hasActiveMobileSocketForUser: () => false,
+    });
+    const pausePlusQuestionSnapshot = {
+      ...pausedSnapshot,
+      brains: [
+        {
+          serverId: 'srv-1',
+          serverName: 'Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'App',
+          label: 'Brain',
+          state: 'permission',
+          agentType: 'codex-sdk',
+        },
+      ],
+    };
+    localMockDb.query.mockResolvedValueOnce([updateRow]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(pausePlusQuestionSnapshot);
+    await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-pause-plus-q',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED,
+        title: 'Task paused',
+        body: 'Paused until upstream completes',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain' },
+        attachAlert: true,
+      },
+      transport,
+    );
+
+    expect(sentPayloads).toHaveLength(5);
+    const mixedState = sentPayloads[4]!.aps['content-state'] as Record<string, unknown>;
+    expect(mixedState.urgentPrompt).toBe('正在处理「Approve production push?」');
   });
 });
