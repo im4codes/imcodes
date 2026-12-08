@@ -218,6 +218,7 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       ], { encoding: 'utf8' });
       const installJson = JSON.parse(installOut.trim());
       expect(installJson.ok).toBe(true);
+      expect(installJson.remoteDesktopInstalled).toBe(false);
       expect(existsSync(installJson.servicePath)).toBe(true);
       if (process.platform === 'linux') {
         expect(installJson.servicePath).toBe(join(svcDir, 'edge-ctl.service'));
