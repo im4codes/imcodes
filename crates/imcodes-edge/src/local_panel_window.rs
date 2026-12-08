@@ -4818,8 +4818,18 @@ mod tests {
         .unwrap();
         assert_eq!(v2.source, VerifySource::Record);
 
-        // 5. Tampered binary fails closed even with cache present
-        fs::write(&exe, b"tampered-mock-binary!").unwrap();
+        // 5. Tampered binary fails closed even with cache present (bump mtime deterministically
+        // so cache never sees the identical sub-millisecond write timestamp, and test size mismatch).
+        let tampered_same_len = b"tampered-mock-binary!";
+        assert_eq!(tampered_same_len.len(), payload.len());
+        fs::write(&exe, tampered_same_len).unwrap();
+        let bumped_mtime = UNIX_EPOCH + Duration::from_millis(v1.mtime_ms.saturating_add(2_000));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&exe)
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
         assert!(verify_aidesk_local_ui_dir_with(
             &dir,
             "win32",
@@ -4827,6 +4837,17 @@ mod tests {
             Some(&signer),
             &good_auth,
             1_002_000,
+        )
+        .is_err());
+
+        fs::write(&exe, b"tampered-longer-binary").unwrap();
+        assert!(verify_aidesk_local_ui_dir_with(
+            &dir,
+            "win32",
+            "x64",
+            Some(&signer),
+            &good_auth,
+            1_003_000,
         )
         .is_err());
 
