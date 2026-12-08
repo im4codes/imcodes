@@ -5482,12 +5482,127 @@ impl WorkerLauncher for PlatformWorkerLauncher {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) struct ShortUdsTestDir {
+    path: PathBuf,
+}
+
+#[cfg(all(test, unix))]
+static NEXT_SHORT_UDS_TEST_DIR_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, unix))]
+impl ShortUdsTestDir {
+    /// Creates a uniquely named directory whose path stays short enough that
+    /// appending `max_tail_bytes` fits within `MACOS_UNIX_SOCKET_PATH_MAX_BYTES`
+    /// even when `TMPDIR` is a long macOS `/var/folders/.../T/` path, while
+    /// avoiding symlink parent directories (e.g. macOS `/tmp` -> `/private/tmp`).
+    pub(crate) fn new(max_tail_bytes: usize) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::Ordering;
+
+        let pid = std::process::id();
+        let sys_tmp = std::env::temp_dir();
+        // Reserve up to 16 bytes for "/u<pid_hex>_<seq_hex>"
+        let max_root_len = MACOS_UNIX_SOCKET_PATH_MAX_BYTES
+            .saturating_sub(max_tail_bytes)
+            .saturating_sub(16);
+
+        let is_usable_non_symlink_dir = |p: &Path| -> bool {
+            std::fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        };
+
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
+        if sys_tmp.to_string_lossy().len() <= max_root_len && is_usable_non_symlink_dir(&sys_tmp) {
+            roots.push(sys_tmp.clone());
+        }
+        for candidate in [Path::new("/private/tmp"), Path::new("/tmp")] {
+            if is_usable_non_symlink_dir(candidate)
+                && !roots.iter().any(|existing| existing == candidate)
+            {
+                roots.push(candidate.to_path_buf());
+            }
+        }
+        if roots.is_empty() {
+            roots.push(sys_tmp);
+        }
+
+        let mut last_err = None;
+        for root in &roots {
+            for _ in 0..64 {
+                let seq = NEXT_SHORT_UDS_TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let cand = root.join(format!("u{:x}_{:x}", pid, seq));
+                match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+                    Ok(()) => {
+                        let total = cand.to_string_lossy().len() + max_tail_bytes;
+                        assert!(
+                            total <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES,
+                            "ShortUdsTestDir path too long ({total} > {MACOS_UNIX_SOCKET_PATH_MAX_BYTES}): {}",
+                            cand.display()
+                        );
+                        return Self { path: cand };
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        panic!(
+            "failed to allocate ShortUdsTestDir (max_tail_bytes={max_tail_bytes}): {last_err:?}"
+        );
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ShortUdsTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use tokio::io::AsyncWriteExt;
     use uuid::Uuid;
+
+    #[cfg(unix)]
+    async fn read_frame_or_server_err<R, T, E>(
+        reader: &mut BufReader<R>,
+        max_bytes: usize,
+        server_task: tokio::task::JoinHandle<Result<T, E>>,
+        label: &str,
+    ) -> (String, tokio::task::JoinHandle<Result<T, E>>)
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        E: std::fmt::Debug,
+    {
+        match read_bounded_jsonl_line(reader, max_bytes)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: failed reading frame: {e}"))
+        {
+            Some(line) => (line, server_task),
+            None => match server_task.await {
+                Ok(Ok(_)) => panic!("{label}: server task exited Ok without sending frame"),
+                Ok(Err(err)) => {
+                    panic!("{label}: server closed stream before sending frame; server error: {err:?}")
+                }
+                Err(join_err) => {
+                    panic!("{label}: server task panicked before sending frame: {join_err}")
+                }
+            },
+        }
+    }
 
     fn sample_capability() -> &'static str {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -5619,9 +5734,8 @@ mod tests {
     async fn uds_raw_and_macos_envelope_roundtrip_and_symlink_safety() {
         use std::os::unix::fs::symlink;
 
-        let short_base = PathBuf::from(format!("/tmp/rd_ipc_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&short_base);
-        fs::create_dir_all(&short_base).unwrap();
+        let short_dir = ShortUdsTestDir::new(16);
+        let short_base = short_dir.path().to_path_buf();
 
         // Symlinked dir refused
         let link_dir = short_base.join("symlink_dir");
@@ -6132,8 +6246,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncReadExt;
 
-        let dir = std::env::temp_dir().join(format!("rd_x11_probe_{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = ShortUdsTestDir::new(8);
+        let dir = _dir_guard.path().to_path_buf();
 
         // Bind a mock X11 unix socket X42 that accepts unauthenticated handshake ([1, ...])
         let ok_sock = dir.join("X42");
@@ -6270,9 +6384,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn macos_non_bootstrap_envelope_validates_challenge_and_omits_authenticated_frame() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let short_base = std::env::temp_dir().join(format!("rd_nb_{short_id}"));
-        fs::create_dir_all(&short_base).unwrap();
+        let _short_guard = ShortUdsTestDir::new(16);
+        let short_base = _short_guard.path().to_path_buf();
         let uid = unsafe { libc::geteuid() };
         let expected_chal = generate_nonce_b64url();
         assert_eq!(expected_chal.len(), 43);
@@ -7323,9 +7436,8 @@ gui/501 = {
     #[cfg(unix)]
     #[tokio::test]
     async fn exclusive_root_uds_dir_refuses_preexisting_or_symlink_cleans_on_partial_failure_and_ignores_swapped_dir() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let base = std::env::temp_dir().join(format!("re_{short_id}"));
-        fs::create_dir_all(&base).unwrap();
+        let _base_guard = ShortUdsTestDir::new(16);
+        let base = _base_guard.path().to_path_buf();
         let my_uid = unsafe { libc::geteuid() };
 
         // 1. Pre-existing directory must be refused cleanly without mutating it.
@@ -7590,9 +7702,8 @@ time.sleep(30)
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_unauthenticated_uds_peer_never_signalled_on_invalid_hello_or_cancel() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let base = std::env::temp_dir().join(format!("rd_no_sig_{short_id}"));
-        fs::create_dir_all(&base).unwrap();
+        let _base_guard = ShortUdsTestDir::new(24);
+        let base = _base_guard.path().to_path_buf();
         use std::os::unix::fs::PermissionsExt;
 
         // Spawn a slow wrapper child whose PID is NOT the independent unauthenticated UDS peer.
@@ -7743,8 +7854,8 @@ time.sleep(30)
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_verified_process_identity_refuses_signal_on_pid_reuse_or_uid_drift() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let base = std::env::temp_dir().join(format!("rd_pidid_{short_id}"));
+        let _base_guard = ShortUdsTestDir::new(10);
+        let base = _base_guard.path().to_path_buf();
         let (sock_path, listener) = create_secure_uds_listener(&base, "id.sock").unwrap();
         let my_uid = unsafe { libc::geteuid() };
 
@@ -7818,10 +7929,9 @@ time.sleep(30)
     async fn macos_unlock_secret_store_enforces_modes_symlinks_bounds_and_ipc_reveal() {
         use std::os::unix::fs::PermissionsExt;
 
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let base = std::env::temp_dir().join(format!("rd_ul_{short_id}"));
+        let _base_guard = ShortUdsTestDir::new(16);
+        let base = _base_guard.path().to_path_buf();
         let unlock_dir = base.join(MACOS_UNLOCK_SECRET_DIR);
-        fs::create_dir_all(&base).unwrap();
 
         // Missing -> unconfigured
         assert_eq!(read_macos_unlock_secret(&unlock_dir, true), (false, String::new()));
@@ -7904,11 +8014,13 @@ time.sleep(30)
         .await
         .unwrap();
 
-        let auth_line =
-            read_bounded_jsonl_line(&mut reader, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
-                .await
-                .unwrap()
-                .unwrap();
+        let (auth_line, srv) = read_frame_or_server_err(
+            &mut reader,
+            MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+            srv,
+            "loginwindow unlock AUTHENTICATED",
+        )
+        .await;
         let auth_val: Value = serde_json::from_str(&auth_line).unwrap();
         assert_eq!(auth_val["type"], MACOS_IPC_MSG_AUTHENTICATED);
         assert_eq!(auth_val["sessionType"], MACOS_RD_SESSION_TYPE_LOGIN_WINDOW);
@@ -8203,8 +8315,9 @@ time.sleep(30)
                 }
             }
 
-            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-            let base = PathBuf::from(format!("/tmp/ibs_{short_id}"));
+            // Path budget: "/gs/" (4) + max u32 uid (10) + "/" (1) + asid "100042" (6) + "/" (1) + MACOS_RD_SOCKET_NAME (25) = 47 <= 48
+            let _base_guard = ShortUdsTestDir::new(48);
+            let base = _base_guard.path().to_path_buf();
             let bs_sock = base.join("bootstrap.sock");
             let runtime_root = base.join("gs");
             let bs_listener = bind_macos_bootstrap_listener(&bs_sock, 0o600).unwrap();
@@ -8246,10 +8359,13 @@ time.sleep(30)
                 .unwrap();
             let (ar, _aw) = agent_conn.into_split();
             let mut ar_buf = BufReader::new(ar);
-            let grant_line = read_bounded_jsonl_line(&mut ar_buf, 16 * 1024)
-                .await
-                .unwrap()
-                .expect("expected bootstrap grant JSONL line from bs_task");
+            let (grant_line, bs_task) = read_frame_or_server_err(
+                &mut ar_buf,
+                16 * 1024,
+                bs_task,
+                "macos bootstrap grant",
+            )
+            .await;
             let grant_val: Value = serde_json::from_str(&grant_line).unwrap();
             let (_peer, grant, _guard, worker_listener) = bs_task.await.unwrap().unwrap();
             assert_eq!(grant_val["socketPath"], grant.socket_path);
@@ -8341,11 +8457,13 @@ time.sleep(30)
             )
             .await
             .unwrap();
-            let auth_line =
-                read_bounded_jsonl_line(&mut wr_buf, MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES)
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (auth_line, worker_srv) = read_frame_or_server_err(
+                &mut wr_buf,
+                MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES,
+                worker_srv,
+                "macos loginwindow worker AUTHENTICATED",
+            )
+            .await;
             let auth_val: Value = serde_json::from_str(&auth_line).unwrap();
             assert!(has_exact_json_keys(
                 auth_val.as_object().unwrap(),
@@ -8541,9 +8659,8 @@ time.sleep(30)
     async fn macos_global_bootstrap_enforces_worker_identity_pre_readiness_gate_global_aqua_and_plist_lifecycle() {
         use std::os::unix::fs::PermissionsExt;
 
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-        let base = std::env::temp_dir().join(format!("rd_r3_{short_id}"));
-        fs::create_dir_all(&base).unwrap();
+        let _base_guard = ShortUdsTestDir::new(16);
+        let base = _base_guard.path().to_path_buf();
         let my_uid = unsafe { libc::geteuid() };
 
         // 1. Plist generation & root/dir-safe installation helper (upgraded Mac missing plist)
@@ -8974,9 +9091,9 @@ time.sleep(30)
             }
         }
 
-        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
-        let base = PathBuf::from(format!("/tmp/r5_{short_id}"));
-        fs::create_dir_all(&base).unwrap();
+        // Path budget: "/r/" (3) + max u32 uid (10) + "/" (1) + max u32 asid (10) + "/" (1) + MACOS_RD_SOCKET_NAME (25) = 50
+        let _base_guard = ShortUdsTestDir::new(50);
+        let base = _base_guard.path().to_path_buf();
         let plist_path = base.join("cc.imcodes.node.remote-desktop-agent.plist");
         let bs_sock_path = base.join("bs.sock");
         let runtime_root = base.join("r");
@@ -9300,5 +9417,40 @@ time.sleep(30)
         .unwrap());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn short_uds_test_dir_respects_budget_non_symlink_and_cleans_up_on_drop() {
+        let dir1 = ShortUdsTestDir::new(50);
+        let dir2 = ShortUdsTestDir::new(50);
+        let p1 = dir1.path().to_path_buf();
+        let p2 = dir2.path().to_path_buf();
+        assert_ne!(p1, p2);
+        assert!(p1.exists() && p2.exists());
+        assert!(p1.to_string_lossy().len() + 50 <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES);
+        assert!(p2.to_string_lossy().len() + 50 <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES);
+        assert!(!crate::remote_desktop::is_symlink_path(&p1));
+        assert!(!crate::remote_desktop::is_symlink_path(p1.parent().unwrap()));
+        drop(dir1);
+        drop(dir2);
+        assert!(!p1.exists() && !p2.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[should_panic(expected = "macos_remote_desktop_socket_path_too_long")]
+    async fn read_frame_or_server_err_surfaces_server_error_on_eof() {
+        let dir = ShortUdsTestDir::new(16);
+        let sock = dir.path().join("bs.sock");
+        let listener = bind_macos_bootstrap_listener(&sock, 0o600).unwrap();
+        let srv = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            Err::<(), String>("macos_remote_desktop_socket_path_too_long".to_string())
+        });
+        let client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, _w) = client.into_split();
+        let mut reader = BufReader::new(r);
+        let _ = read_frame_or_server_err(&mut reader, 4096, srv, "bootstrap grant").await;
     }
 }

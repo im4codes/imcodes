@@ -1409,8 +1409,8 @@ mod tests {
     #[test]
     fn linux_sd_notify_sends_ready_and_watchdog_over_unix_datagram() {
         use std::os::unix::net::UnixDatagram;
-        let dir = std::env::temp_dir().join(format!("imcodes_sdnotify_{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::remote_desktop::ipc::ShortUdsTestDir::new(16);
+        let dir = _dir_guard.path();
         let sock_path = dir.join("notify.sock");
         let server = UnixDatagram::bind(&sock_path).unwrap();
         server
