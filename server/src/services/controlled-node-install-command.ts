@@ -481,6 +481,7 @@ imcodes_install() {
       IMCODES_INSTALL_REMOTE_DESKTOP="$IMCODES_INSTALL_REMOTE_DESKTOP" "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
       ;;
     *)
+      unset IMCODES_INSTALL_REMOTE_DESKTOP
       "$imcodes_binary" __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ < "$imcodes_enroll"
       ;;
   esac

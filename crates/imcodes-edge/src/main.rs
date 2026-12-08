@@ -96,20 +96,27 @@ fn format_install_json_value(
     })
 }
 
-async fn install_remote_desktop_on_install(
-    cfg: &EdgeConfig,
+async fn install_remote_desktop_on_install_with<F, Fut>(
     cred: Option<ControlledNodeCredential>,
     locale: &str,
     interactive_console: bool,
     json_output: bool,
+    os: &str,
+    arch: &str,
     feature_enabled: bool,
     with_rd_flag: bool,
     no_rd_flag: bool,
     env_opt_in: bool,
-) -> Result<bool, String> {
+    timeout: std::time::Duration,
+    install_fn: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(ControlledNodeCredential) -> Fut,
+    Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
+{
     if !should_install_remote_desktop_on_install(
-        crate::config::runtime_os(),
-        crate::config::runtime_arch(),
+        os,
+        arch,
         feature_enabled,
         with_rd_flag,
         no_rd_flag,
@@ -128,16 +135,7 @@ async fn install_remote_desktop_on_install(
             eprintln!("{status_msg}");
         }
     }
-    let timeout_res = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        remote_desktop::artifact::install_or_refresh_platform_worker_cancellable(
-            &cfg.state_dir,
-            &cred,
-            None,
-            &|| false,
-        ),
-    )
-    .await;
+    let timeout_res = tokio::time::timeout(timeout, install_fn(cred)).await;
     match timeout_res {
         Ok(outcome) if outcome.install_error_code.is_none() => Ok(true),
         Ok(outcome) => {
@@ -155,7 +153,10 @@ async fn install_remote_desktop_on_install(
             Err(msg)
         }
         Err(_) => {
-            let msg = "remote desktop installation timed out after 120s".to_string();
+            let msg = format!(
+                "remote desktop installation timed out after {}s",
+                timeout.as_secs()
+            );
             if !json_output && !interactive_console {
                 eprintln!(
                     "IM.codes: warning: {msg}; you can install it from the IM.codes web UI."
@@ -164,6 +165,43 @@ async fn install_remote_desktop_on_install(
             Err(msg)
         }
     }
+}
+
+async fn install_remote_desktop_on_install(
+    cfg: &EdgeConfig,
+    cred: Option<ControlledNodeCredential>,
+    locale: &str,
+    interactive_console: bool,
+    json_output: bool,
+    feature_enabled: bool,
+    with_rd_flag: bool,
+    no_rd_flag: bool,
+    env_opt_in: bool,
+) -> Result<bool, String> {
+    let state_dir = cfg.state_dir.clone();
+    install_remote_desktop_on_install_with(
+        cred,
+        locale,
+        interactive_console,
+        json_output,
+        crate::config::runtime_os(),
+        crate::config::runtime_arch(),
+        feature_enabled,
+        with_rd_flag,
+        no_rd_flag,
+        env_opt_in,
+        std::time::Duration::from_secs(120),
+        move |c| async move {
+            remote_desktop::artifact::install_or_refresh_platform_worker_cancellable(
+                &state_dir,
+                &c,
+                None,
+                &|| false,
+            )
+            .await
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1502,5 +1540,107 @@ mod tests {
         assert!(install_line.contains("--with-remote-desktop"));
         assert!(install_line.contains("--no-remote-desktop"));
         assert!(install_line.contains("--json"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_rd_timeout_fires_on_blocking_subprocess_and_continues_service_creation() {
+        let dir = std::env::temp_dir().join(format!("imcodes_edge_rd_timeout_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let payload = sample_payload();
+        let svc_calls = AtomicUsize::new(0);
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        let start = std::time::Instant::now();
+
+        let out = execute_install_with(
+            &cfg,
+            InstallPlatform::Windows,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |cred| async {
+                install_remote_desktop_on_install_with(
+                    cred,
+                    "en-US",
+                    false,
+                    true,
+                    "win",
+                    "x64",
+                    true,
+                    false,
+                    false,
+                    false,
+                    std::time::Duration::from_millis(80),
+                    |_c| async {
+                        let _ = tokio::task::spawn_blocking(|| {
+                            remote_desktop::artifact::run_bounded_command_with_timeout(
+                                std::ffi::OsStr::new("sh"),
+                                &[
+                                    std::ffi::OsStr::new("-c"),
+                                    std::ffi::OsStr::new("sleep 30"),
+                                ],
+                                None,
+                                std::time::Duration::from_millis(250),
+                                4096,
+                            )
+                        })
+                        .await;
+                        remote_desktop::artifact::WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: None,
+                            artifact_sha256: None,
+                            reason: "windows_vd_unzip_timeout".to_string(),
+                            install_error_code: Some(
+                                remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    },
+                )
+                .await
+            },
+            &|| {},
+            &|| {
+                svc_calls.fetch_add(1, Ordering::SeqCst);
+                events.lock().unwrap().push("install_svc");
+                Ok(dir.join("svc"))
+            },
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(svc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*events.lock().unwrap(), vec!["install_svc"]);
+        assert_eq!(
+            out,
+            InstallOutcome::CompletedJson {
+                binary_path: target_bin.to_string_lossy().into_owned(),
+                service_path: dir.join("svc").to_string_lossy().into_owned(),
+                remote_desktop_installed: false,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

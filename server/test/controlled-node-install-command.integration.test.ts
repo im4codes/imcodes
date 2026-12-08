@@ -746,6 +746,7 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     script: string,
     abi: { glibc?: string; kernel?: string; glibcxx?: string; arch?: string } = {},
     preShellAssign = '',
+    envOverrides?: Record<string, string | undefined>,
   ): Promise<{ stdout: string; stderr: string; code: number }> {
     return new Promise((resolve) => {
       const path = join(dir, 'installer.sh');
@@ -754,8 +755,9 @@ describe('generated installer runs against a loopback HTTP origin', () => {
       // even for -m/-r. The renderer's detection and real grep/awk still run.
       const rendered = script.replace('/lib64/libstdc++.so.6', `'${lib}'`);
       const commands = `${preShellAssign}id() { echo 0; }\nuname() { case "$1" in -m) echo '${abi.arch ?? 'x86_64'}';; -r) echo '${abi.kernel ?? '6.8.0'}';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc ${abi.glibc ?? '2.35'}'; }\n`;
+      const env = envOverrides ? { ...process.env, ...envOverrides } : undefined;
       void writeFile(lib, `GLIBCXX_${abi.glibcxx ?? '3.4.21'}`).then(() => writeFile(path, commands + rendered)).then(() => {
-        execFile('sh', [path], { timeout: 20_000, encoding: 'utf8' }, (error, stdout, stderr) => {
+        execFile('sh', [path], { timeout: 20_000, encoding: 'utf8', env }, (error, stdout, stderr) => {
           resolve({
             stdout: String(stdout),
             stderr: String(stderr),
@@ -795,10 +797,14 @@ describe('generated installer runs against a loopback HTTP origin', () => {
   }, 40_000);
 
   it('forwards only whitelisted 0/1 IMCODES_INSTALL_REMOTE_DESKTOP values to the installer binary', async () => {
-    for (const [assign, expected] of [
-      ["IMCODES_INSTALL_REMOTE_DESKTOP='1'\n", 'RD_ENV=1'],
-      ["IMCODES_INSTALL_REMOTE_DESKTOP='0'\n", 'RD_ENV=0'],
-      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", 'RD_ENV=unset'],
+    for (const [assign, envOverrides, expected] of [
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1'\n", undefined, 'RD_ENV=1'],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='0'\n", undefined, 'RD_ENV=0'],
+      ["IMCODES_INSTALL_REMOTE_DESKTOP='1;echo PWNED'\n", undefined, 'RD_ENV=unset'],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1' }, 'RD_ENV=1'],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '0' }, 'RD_ENV=0'],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: 'true' }, 'RD_ENV=unset'],
+      ['', { IMCODES_INSTALL_REMOTE_DESKTOP: '1;echo PWNED' }, 'RD_ENV=unset'],
     ] as const) {
       const { body } = renderControlledNodeInstallScript({
         serverUrl: origin,
@@ -807,7 +813,7 @@ describe('generated installer runs against a loopback HTTP origin', () => {
         arch: 'x64',
         abiProfile: CONTROLLED_NODE_ABI_EDGE,
       });
-      const run = await runScript(body, {}, assign);
+      const run = await runScript(body, {}, assign, envOverrides);
       expect(run.code, run.stderr).toBe(0);
       expect(run.stdout).toContain(expected);
       expect(run.stdout).not.toContain('PWNED');

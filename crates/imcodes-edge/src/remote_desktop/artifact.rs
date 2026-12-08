@@ -377,6 +377,110 @@ pub trait MacosCodeSignVerifier: Send + Sync {
     ) -> Result<(), String>;
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_CODESIGN_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CODESIGN_MAX_OUTPUT_BYTES: usize = 512 * 1024;
+#[cfg(target_os = "windows")]
+const WINDOWS_VD_UNZIP_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(target_os = "windows")]
+const WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES: usize = 512 * 1024;
+
+struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_codesign_step(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    timeout: Duration,
+    step_name: &str,
+) -> Result<String, String> {
+    let out = run_bounded_command_with_timeout(
+        program,
+        args,
+        None,
+        timeout,
+        MACOS_CODESIGN_MAX_OUTPUT_BYTES,
+    )
+    .map_err(|e| match e {
+        BoundedCommandError::Timeout => format!("codesign_{step_name}_timeout"),
+        BoundedCommandError::OutputExceeded => format!("codesign_{step_name}_output_exceeded"),
+        BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err) => {
+            format!("codesign_{step_name}_exec:{err}")
+        }
+    })?;
+    if !out.status.success() {
+        return Err(format!("codesign_{step_name}_failed"));
+    }
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_macos_component_with_program(
+    program: &std::ffi::OsStr,
+    path: &Path,
+    expected_team_id: &str,
+    expected_designated_requirement: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let _ = run_codesign_step(
+        program,
+        &[
+            std::ffi::OsStr::new("--verify"),
+            std::ffi::OsStr::new("--strict"),
+            path.as_os_str(),
+        ],
+        timeout,
+        "verify",
+    )?;
+    let req_text = run_codesign_step(
+        program,
+        &[
+            std::ffi::OsStr::new("-d"),
+            std::ffi::OsStr::new("-r-"),
+            path.as_os_str(),
+        ],
+        timeout,
+        "req",
+    )?;
+    if !req_text.contains(expected_designated_requirement) {
+        return Err("codesign_designated_requirement_mismatch".to_string());
+    }
+    let dv_text = run_codesign_step(
+        program,
+        &[std::ffi::OsStr::new("-dvv"), path.as_os_str()],
+        timeout,
+        "dv",
+    )?;
+    let expected_team_line = format!("TeamIdentifier={expected_team_id}");
+    if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
+        return Err("codesign_team_id_mismatch".to_string());
+    }
+    Ok(())
+}
+
 pub struct RealMacosCodeSignVerifier;
 
 impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
@@ -388,50 +492,13 @@ impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            let verify_out = std::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict"])
-                .arg(path)
-                .output()
-                .map_err(|e| format!("codesign_verify_exec:{e}"))?;
-            if !verify_out.status.success() {
-                return Err("codesign_verify_failed".to_string());
-            }
-
-            let req_out = std::process::Command::new("/usr/bin/codesign")
-                .args(["-d", "-r-"])
-                .arg(path)
-                .output()
-                .map_err(|e| format!("codesign_req_exec:{e}"))?;
-            if !req_out.status.success() {
-                return Err("codesign_req_failed".to_string());
-            }
-            let req_text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&req_out.stdout),
-                String::from_utf8_lossy(&req_out.stderr)
-            );
-            if !req_text.contains(expected_designated_requirement) {
-                return Err("codesign_designated_requirement_mismatch".to_string());
-            }
-
-            let dv_out = std::process::Command::new("/usr/bin/codesign")
-                .args(["-dvv"])
-                .arg(path)
-                .output()
-                .map_err(|e| format!("codesign_dv_exec:{e}"))?;
-            if !dv_out.status.success() {
-                return Err("codesign_dv_failed".to_string());
-            }
-            let dv_text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&dv_out.stdout),
-                String::from_utf8_lossy(&dv_out.stderr)
-            );
-            let expected_team_line = format!("TeamIdentifier={expected_team_id}");
-            if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
-                return Err("codesign_team_id_mismatch".to_string());
-            }
-            Ok(())
+            verify_macos_component_with_program(
+                std::ffi::OsStr::new("/usr/bin/codesign"),
+                path,
+                expected_team_id,
+                expected_designated_requirement,
+                MACOS_CODESIGN_CMD_TIMEOUT,
+            )
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -998,7 +1065,6 @@ pub trait LinuxSharedLibVerifier: Send + Sync {
 
 pub struct RealLinuxSharedLibVerifier;
 
-#[cfg(unix)]
 fn read_bounded_pipe<R: std::io::Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1022,15 +1088,38 @@ fn kill_probe_process_group(pid: u32) {
     }
 }
 
-#[cfg(unix)]
-fn run_bounded_lib_probe_with_timeout(
+fn kill_bounded_child(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    kill_probe_process_group(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) struct BoundedCommandOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) enum BoundedCommandError {
+    Spawn(std::io::Error),
+    Timeout,
+    OutputExceeded,
+    Wait(std::io::Error),
+}
+
+/// Runs a subprocess with a wall-clock deadline and bounded stdout/stderr pipes.
+pub(crate) fn run_bounded_command_with_timeout(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
     env_pair: Option<(&str, &str)>,
     timeout: std::time::Duration,
     max_output_bytes: usize,
-) -> Result<bool, String> {
-    use std::os::unix::process::CommandExt;
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(program);
@@ -1041,13 +1130,17 @@ fn run_bounded_lib_probe_with_timeout(
     if let Some((k, v)) = env_pair {
         cmd.env(k, v);
     }
-    unsafe {
-        cmd.pre_exec(|| {
-            let _ = libc::setsid();
-            Ok(())
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
     }
-    let mut child = cmd.spawn().map_err(|e| format!("lib_probe_spawn:{}:{e}", e.kind() as i32))?;
+    let mut child = cmd.spawn().map_err(BoundedCommandError::Spawn)?;
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1076,45 +1169,64 @@ fn run_bounded_lib_probe_with_timeout(
             Ok(None) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    kill_probe_process_group(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("lib_probe_timeout".to_string());
+                    kill_bounded_child(&mut child, pid);
+                    return Err(BoundedCommandError::Timeout);
                 }
                 std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
             }
             Err(e) => {
-                kill_probe_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("lib_probe_wait:{e}"));
+                kill_bounded_child(&mut child, pid);
+                return Err(BoundedCommandError::Wait(e));
             }
         }
     };
 
-    let (stdout_bytes, stdout_truncated) =
+    let (stdout, stdout_truncated) =
         match stdout_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
             Ok(res) => res,
             Err(_) => {
-                kill_probe_process_group(pid);
-                return Err("lib_probe_timeout".to_string());
+                kill_bounded_child(&mut child, pid);
+                return Err(BoundedCommandError::Timeout);
             }
         };
-    let (stderr_bytes, stderr_truncated) =
+    let (stderr, stderr_truncated) =
         match stderr_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
             Ok(res) => res,
             Err(_) => {
-                kill_probe_process_group(pid);
-                return Err("lib_probe_timeout".to_string());
+                kill_bounded_child(&mut child, pid);
+                return Err(BoundedCommandError::Timeout);
             }
         };
+    #[cfg(unix)]
     kill_probe_process_group(pid);
 
     if stdout_truncated || stderr_truncated {
-        return Err("lib_probe_output_exceeded".to_string());
+        return Err(BoundedCommandError::OutputExceeded);
     }
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    Ok(BoundedCommandOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(unix)]
+fn run_bounded_lib_probe_with_timeout(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    env_pair: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<bool, String> {
+    let out = run_bounded_command_with_timeout(program, args, env_pair, timeout, max_output_bytes)
+        .map_err(|e| match e {
+            BoundedCommandError::Spawn(err) => format!("lib_probe_spawn:{}:{err}", err.kind() as i32),
+            BoundedCommandError::Timeout => "lib_probe_timeout".to_string(),
+            BoundedCommandError::OutputExceeded => "lib_probe_output_exceeded".to_string(),
+            BoundedCommandError::Wait(err) => format!("lib_probe_wait:{err}"),
+        })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     if stdout.contains("not found")
         || stderr.contains("not found")
         || stdout.contains("No such file")
@@ -1122,8 +1234,8 @@ fn run_bounded_lib_probe_with_timeout(
     {
         return Ok(false);
     }
-    if !status.success() {
-        return Err(format!("lib_probe_exit:{}", status.code().unwrap_or(-1)));
+    if !out.status.success() {
+        return Err(format!("lib_probe_exit:{}", out.status.code().unwrap_or(-1)));
     }
     Ok(true)
 }
@@ -1811,16 +1923,29 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                     install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
                 };
             }
-            let verifier = RealMacosCodeSignVerifier;
-            let (manifest, set_sha) = match parse_and_extract_macos_component_set(
-                &dl.bytes,
-                Some(arch),
-                &staging_dir,
-                &verifier,
-            ) {
+            let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
+            let bytes = dl.bytes;
+            let arch_owned = arch.to_string();
+            let staging_for_blocking = staging_dir.clone();
+            let extract_res = tokio::task::spawn_blocking(move || {
+                let verifier = RealMacosCodeSignVerifier;
+                let res = parse_and_extract_macos_component_set(
+                    &bytes,
+                    Some(&arch_owned),
+                    &staging_for_blocking,
+                    &verifier,
+                );
+                if res.is_err() {
+                    let _ = fs::remove_dir_all(&staging_for_blocking);
+                }
+                res
+            })
+            .await
+            .map_err(|e| format!("macos_extract_task:{e}"))
+            .and_then(|r| r);
+            let (manifest, set_sha) = match extract_res {
                 Ok(res) => res,
                 Err(err) => {
-                    let _ = fs::remove_dir_all(&staging_dir);
                     return WorkerInstallOutcome {
                         updated: false,
                         installed_version: current_version.map(str::to_string),
@@ -1835,7 +1960,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             };
             let release_name = format!("sha256-{set_sha}");
             if is_cancelled() {
-                let _ = fs::remove_dir_all(&staging_dir);
                 return session_revoked_outcome(
                     current_version,
                     Some(manifest.worker_version),
@@ -1844,7 +1968,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             }
             let release_dir = releases_dir.join(&release_name);
             if current_version == Some(manifest.worker_version.as_str()) && release_dir.is_dir() {
-                let _ = fs::remove_dir_all(&staging_dir);
                 ensure_macos_store_permissions(
                     state_dir,
                     &store_root,
@@ -1862,7 +1985,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             }
             if !release_dir.exists() {
                 if let Err(e) = fs::rename(&staging_dir, &release_dir) {
-                    let _ = fs::remove_dir_all(&staging_dir);
                     return WorkerInstallOutcome {
                         updated: false,
                         installed_version: current_version.map(str::to_string),
@@ -1874,8 +1996,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                         ),
                     };
                 }
-            } else {
-                let _ = fs::remove_dir_all(&staging_dir);
+                staging_guard.disarm();
             }
             let current_sel = store_root.join("current");
             let lkg_sel = store_root.join("last-known-good");
@@ -2043,12 +2164,12 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                     ),
                 };
             }
+            let mut stage_guard = StagingDirGuard::new(stage_dir.clone());
             let stage_bin = stage_dir.join(REMOTE_DESKTOP_LINUX_WORKER_FILENAME);
             let stage_manifest = stage_dir.join(&manifest_file);
             if let Err(e) = atomic_write_bytes(&stage_bin, &bin_dl.bytes, true)
                 .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
             {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -2064,7 +2185,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             // before publishing so missing system libraries never claim success or overwrite
             // a previously working installation.
             if let Err(err) = verify_linux_worker_dir_with(&stage_dir, "x64", linux_verifier) {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -2077,7 +2197,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                 };
             }
             if is_cancelled() {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return session_revoked_outcome(
                     current_version,
                     Some(manifest.build.version),
@@ -2087,7 +2206,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             let backup_dir = sidecar_root.join(format!("linux-x64.bak-{}", now_epoch_ms()));
             if worker_dir.exists() {
                 if let Err(e) = fs::rename(&worker_dir, &backup_dir) {
-                    let _ = fs::remove_dir_all(&stage_dir);
                     return WorkerInstallOutcome {
                         updated: false,
                         installed_version: current_version.map(str::to_string),
@@ -2102,6 +2220,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             }
             match fs::rename(&stage_dir, &worker_dir) {
                 Ok(_) => {
+                    stage_guard.disarm();
                     let _ = fs::remove_dir_all(&backup_dir);
                     WorkerInstallOutcome {
                         updated: true,
@@ -2254,6 +2373,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                     ),
                 };
             }
+            let mut stage_guard = StagingDirGuard::new(stage_dir.clone());
             let stage_exe = stage_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
             let stage_manifest = stage_dir.join(&manifest_file);
             let stage_zip = stage_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
@@ -2261,7 +2381,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                 .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
                 .and_then(|_| atomic_write_bytes(&stage_zip, &vd_dl.bytes, false))
             {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -2273,32 +2392,63 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                     ),
                 };
             }
-            #[cfg(target_os = "windows")]
-            {
-                let zip_s = stage_zip.to_string_lossy().replace('\'', "''");
-                let vd_s = stage_dir.join("virtual-display").to_string_lossy().replace('\'', "''");
-                let ps = format!(
-                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
-                );
-                let unzip_res = std::process::Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-                    .output();
-                if unzip_res.map(|o| !o.status.success()).unwrap_or(true) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return WorkerInstallOutcome {
-                        updated: false,
-                        installed_version: current_version.map(str::to_string),
-                        target_version: Some(manifest.worker_version),
-                        artifact_sha256: Some(exe_dl.sha256),
-                        reason: "windows_vd_unzip_failed".to_string(),
-                        install_error_code: Some(
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                        ),
-                    };
+            let stage_dir_for_blocking = stage_dir.clone();
+            let stage_zip_for_blocking = stage_zip.clone();
+            let win_stage_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                #[cfg(target_os = "windows")]
+                {
+                    let zip_s = stage_zip_for_blocking.to_string_lossy().replace('\'', "''");
+                    let vd_s = stage_dir_for_blocking
+                        .join("virtual-display")
+                        .to_string_lossy()
+                        .replace('\'', "''");
+                    let ps = format!(
+                        "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
+                    );
+                    let unzip_res = run_bounded_command_with_timeout(
+                        std::ffi::OsStr::new("powershell.exe"),
+                        &[
+                            std::ffi::OsStr::new("-NoProfile"),
+                            std::ffi::OsStr::new("-NonInteractive"),
+                            std::ffi::OsStr::new("-Command"),
+                            std::ffi::OsStr::new(&ps),
+                        ],
+                        None,
+                        WINDOWS_VD_UNZIP_TIMEOUT,
+                        WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES,
+                    );
+                    match unzip_res {
+                        Ok(out) if out.status.success() => {}
+                        Err(BoundedCommandError::Timeout) => {
+                            let _ = fs::remove_dir_all(&stage_dir_for_blocking);
+                            return Err("windows_vd_unzip_timeout".to_string());
+                        }
+                        Err(BoundedCommandError::OutputExceeded) => {
+                            let _ = fs::remove_dir_all(&stage_dir_for_blocking);
+                            return Err("windows_vd_unzip_output_exceeded".to_string());
+                        }
+                        _ => {
+                            let _ = fs::remove_dir_all(&stage_dir_for_blocking);
+                            return Err("windows_vd_unzip_failed".to_string());
+                        }
+                    }
                 }
-            }
-            if let Err(e) = validate_windows_worker_dir(&stage_dir, &RealWindowsAuthenticodeVerifier) {
-                let _ = fs::remove_dir_all(&stage_dir);
+                #[cfg(not(target_os = "windows"))]
+                let _ = &stage_zip_for_blocking;
+                let res = validate_windows_worker_dir(
+                    &stage_dir_for_blocking,
+                    &RealWindowsAuthenticodeVerifier,
+                )
+                .map(|_| ());
+                if res.is_err() {
+                    let _ = fs::remove_dir_all(&stage_dir_for_blocking);
+                }
+                res
+            })
+            .await
+            .map_err(|e| format!("windows_stage_task:{e}"))
+            .and_then(|r| r);
+            if let Err(e) = win_stage_res {
                 return WorkerInstallOutcome {
                     updated: false,
                     installed_version: current_version.map(str::to_string),
@@ -2314,7 +2464,6 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join("win32-x64");
             if is_cancelled() {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return session_revoked_outcome(
                     current_version,
                     Some(manifest.worker_version),
@@ -2332,6 +2481,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             }
             match fs::rename(&stage_dir, &dest_dir) {
                 Ok(_) => {
+                    stage_guard.disarm();
                     let _ = fs::remove_dir_all(&backup_dir);
                     #[cfg(target_os = "windows")]
                     {
@@ -3586,6 +3736,61 @@ mod tests {
             0o600
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_kills_hanging_subprocess_and_staging_guard_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("rd_bounded_cmd_{}", Uuid::new_v4()));
+        let stage_dir = dir.join(".staging-test");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        let start = std::time::Instant::now();
+        {
+            let _guard = StagingDirGuard::new(stage_dir.clone());
+            let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+            let res = run_bounded_command_with_timeout(
+                std::ffi::OsStr::new("sh"),
+                &[std::ffi::OsStr::new("-c"), std::ffi::OsStr::new(&script)],
+                None,
+                Duration::from_millis(200),
+                4096,
+            );
+            assert!(matches!(res, Err(BoundedCommandError::Timeout)));
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+        assert!(!stage_dir.exists());
+        let pid_str = fs::read_to_string(&pid_file).unwrap();
+        let pid: i32 = pid_str.trim().parse().unwrap();
+        let still_alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!still_alive);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_codesign_verifier_times_out_on_hanging_codesign_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rd_codesign_timeout_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_codesign = dir.join("fake-codesign.sh");
+        fs::write(&fake_codesign, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&fake_codesign, fs::Permissions::from_mode(0o755)).unwrap();
+        let dummy = dir.join("worker");
+        fs::write(&dummy, b"stub").unwrap();
+
+        let start = std::time::Instant::now();
+        let err = verify_macos_component_with_program(
+            fake_codesign.as_os_str(),
+            &dummy,
+            "TEAM123",
+            "identifier \"dev.imcodes\"",
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert_eq!(err, "codesign_verify_timeout");
+        assert!(start.elapsed() < Duration::from_secs(3));
         let _ = fs::remove_dir_all(&dir);
     }
 }
