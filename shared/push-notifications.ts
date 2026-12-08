@@ -446,14 +446,17 @@ export function classifyTaskPairNotificationType(
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
 
+  // Audit rework is an internal executor-auditor loop and must never fire user push notifications.
+  if (v === 'REWORK' || s === 'rework') {
+    return null;
+  }
+
   // Task audit & intermediate steps:
   if (
     v === 'READY_FOR_AUDIT' ||
     s === 'in_audit' ||
     v === 'PASS' ||
-    s === 'passed' ||
-    v === 'REWORK' ||
-    s === 'rework'
+    s === 'passed'
   ) {
     if (s && fs && s === fs) return null;
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT;

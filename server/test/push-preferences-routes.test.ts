@@ -984,10 +984,28 @@ describe('push preferences and registration routes', () => {
       expect(classifyTaskPairNotificationType({ verb: 'NEEDS_DECISION' })).toBeNull();
     });
 
-    it('returns task_pair_audit for intermediate audit states', () => {
+    it('returns task_pair_audit for READY_FOR_AUDIT and PASS and suppresses REWORK across all forms', () => {
       expect(classifyTaskPairNotificationType({ verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', fromStatus: 'working' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
+      expect(classifyTaskPairNotificationType({ verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', fromStatus: 'rework' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
       expect(classifyTaskPairNotificationType({ verb: 'PASS', toStatus: 'passed', fromStatus: 'in_audit' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
-      expect(classifyTaskPairNotificationType({ verb: 'REWORK', toStatus: 'rework', fromStatus: 'in_audit' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
+      expect(classifyTaskPairNotificationType({ verb: 'PASS', toStatus: 'passed', fromStatus: 'rework' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
+
+      // REWORK / status === 'rework' must never emit user-visible push notifications
+      expect(classifyTaskPairNotificationType({ verb: 'REWORK', toStatus: 'rework', fromStatus: 'in_audit' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'rework', toStatus: 'rework' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ toStatus: 'rework' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ toStatus: 'rework', fromStatus: 'in_audit' })).toBeNull();
+      expect(classifyTaskPairNotificationType('REWORK', 'rework')).toBeNull();
+      expect(classifyTaskPairNotificationType(null, 'rework')).toBeNull();
+
+      // Manual PAUSE while in rework still emits task_pair_paused
+      expect(classifyTaskPairNotificationType({
+        verb: 'PAUSE',
+        effect: 'scheduled',
+        fromStatus: 'rework',
+        toStatus: 'rework',
+        scheduling: { manual: true, epoch: 1 },
+      })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
     });
 
     it('rejects duplicate or no-op audit events', () => {
@@ -1146,6 +1164,79 @@ describe('push preferences and registration routes', () => {
 
       await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', invalidDonePayload);
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('suppresses user-visible push notifications for REWORK while still triggering silent Live Activity updates, and still pushes PASS / READY_FOR_AUDIT', async () => {
+      const { WsBridge } = await import('../src/ws/bridge.js');
+      const bridge = WsBridge.get('test-server-id-rework');
+
+      mockDb.queryOne.mockResolvedValue({
+        id: 'test-server-id-rework',
+        name: 'test-machine',
+        user_id: 'user-123',
+      });
+      mockDb.query.mockResolvedValue([
+        {
+          token: 'dev-token',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          push_enabled_server_ids: ['test-server-id-rework'],
+        },
+      ]);
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ sendno: '1', msg_id: '456' }), { status: 200 }),
+      );
+      const liveActivitySpy = vi.spyOn(bridge as any, 'maybeScheduleLiveActivityUpdate');
+
+      const mockEnv = {
+        DB: mockDb,
+        JPUSH_APP_KEY: 'mock-key',
+        JPUSH_MASTER_SECRET: 'mock-secret',
+      } as any;
+
+      try {
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'auditor-session', {
+          taskId: 'tsk_rework_1',
+          verb: 'REWORK',
+          fromStatus: 'in_audit',
+          toStatus: 'rework',
+          title: 'Fix Push',
+          round: 1,
+        });
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'auditor-session', {
+          taskId: 'tsk_rework_2',
+          toStatus: 'rework',
+          title: 'Fix Push Legacy',
+          round: 1,
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(liveActivitySpy).toHaveBeenCalledTimes(2);
+
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', {
+          taskId: 'tsk_rework_1',
+          verb: 'READY_FOR_AUDIT',
+          fromStatus: 'rework',
+          toStatus: 'in_audit',
+          title: 'Fix Push',
+          round: 2,
+        });
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'auditor-session', {
+          taskId: 'tsk_rework_1',
+          verb: 'PASS',
+          fromStatus: 'in_audit',
+          toStatus: 'passed',
+          title: 'Fix Push',
+          round: 2,
+        });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(String(fetchSpy.mock.calls[0]![1]?.body ?? '')).toContain('任务审计中 (READY_FOR_AUDIT) · Fix Push');
+        expect(String(fetchSpy.mock.calls[1]![1]?.body ?? '')).toContain('任务审计通过 (PASS) · Fix Push');
+      } finally {
+        liveActivitySpy.mockRestore();
+        fetchSpy.mockRestore();
+      }
     });
   });
 

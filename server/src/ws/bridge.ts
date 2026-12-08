@@ -20120,19 +20120,6 @@ export class WsBridge {
       : await db.queryOne<{ user_id: string; name: string }>('SELECT user_id, name FROM servers WHERE id = $1', [this.serverId]);
     if (!server) return;
 
-    const { hasMobileSocket, hasDesktopSocket } = this.getUserPushSocketPresence(server.user_id);
-    if (hasMobileSocket && !hasDesktopSocket && !pushStreamHub.hasSubscribers(server.user_id) && !globalTaskHub.isPgListening()) {
-      return;
-    }
-
-    const suppressionFlags = this.buildSocketPushSuppressionFlags(server.user_id, { hasMobileSocket, hasDesktopSocket });
-
-    const { dispatchPush } = await import('../routes/push.js').catch((err) => {
-      logger.error({ err }, 'Failed to import push module — push notifications disabled');
-      return { dispatchPush: null };
-    });
-    if (!dispatchPush) return;
-
     const taskId = String(payload.taskId ?? '');
     if (!taskId) return;
 
@@ -20153,7 +20140,28 @@ export class WsBridge {
       unusual,
       scheduling,
     });
-    if (!notifType) return;
+    if (!notifType) {
+      const v = (verb ?? '').toUpperCase();
+      const s = (toStatus ?? '').toLowerCase();
+      if (v === 'REWORK' || s === 'rework') {
+        // Keep Live Activity synchronized silently when REWORK suppresses alert push notifications.
+        this.maybeScheduleLiveActivityUpdate();
+      }
+      return;
+    }
+
+    const { hasMobileSocket, hasDesktopSocket } = this.getUserPushSocketPresence(server.user_id);
+    if (hasMobileSocket && !hasDesktopSocket && !pushStreamHub.hasSubscribers(server.user_id) && !globalTaskHub.isPgListening()) {
+      return;
+    }
+
+    const suppressionFlags = this.buildSocketPushSuppressionFlags(server.user_id, { hasMobileSocket, hasDesktopSocket });
+
+    const { dispatchPush } = await import('../routes/push.js').catch((err) => {
+      logger.error({ err }, 'Failed to import push module — push notifications disabled');
+      return { dispatchPush: null };
+    });
+    if (!dispatchPush) return;
 
     const taskTitle = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : taskId;
     const titleParts = [server.name, taskTitle];
@@ -20167,9 +20175,7 @@ export class WsBridge {
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT) {
       const v = (verb ?? '').toUpperCase();
       const s = (toStatus ?? '').toLowerCase();
-      if (v === 'REWORK' || s === 'rework') {
-        body = `任务返工 (REWORK) · ${taskTitle}`;
-      } else if (v === 'PASS' || s === 'passed') {
+      if (v === 'PASS' || s === 'passed') {
         body = `任务审计通过 (PASS) · ${taskTitle}`;
       } else {
         body = `任务审计中 (READY_FOR_AUDIT) · ${taskTitle}`;
@@ -20186,11 +20192,7 @@ export class WsBridge {
     } else if (notifType === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT) {
       const v = (verb ?? '').toUpperCase();
       const s = (toStatus ?? '').toLowerCase();
-      const stage = (v === 'REWORK' || s === 'rework')
-        ? 'rework'
-        : (v === 'PASS' || s === 'passed')
-          ? 'pass'
-          : 'ready';
+      const stage = (v === 'PASS' || s === 'passed') ? 'pass' : 'ready';
       transitionIdentity = `audit_${stage}:${round}`;
     }
 
