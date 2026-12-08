@@ -2703,4 +2703,204 @@ describe('update manager', () => {
     expect(nextBundleMock).not.toHaveBeenCalledWith({ id: 'bundle-alpha-v11' });
     expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('prior-next-keep');
   });
+
+  it('guards unknown native queue reads, post-cancel confirm failures, aborted cold promotion owner writes, and failed fallback pointer alignment in stateful Capgo sim', async () => {
+    const storedByKey = new Map<string, string>();
+    let failActiveOwnerWrite = false;
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (failActiveOwnerWrite && key === 'deck_ota_active_owner') {
+        throw new Error('owner storage full');
+      }
+      storedByKey.set(key, value);
+    });
+
+    const bundlesOnDisk = new Set<string>(['builtin']);
+    let currentBundle = { id: 'builtin', version: '', status: 'success' };
+    let nextBundle: { id: string; version: string; status: string } | null = null;
+    let delayConditions: Array<{ kind: string }> = [];
+    let reloadCount = 0;
+
+    downloadMock.mockImplementation(async ({ version }: { version: string }) => {
+      const id = `bundle-edge-v${version}`;
+      bundlesOnDisk.add(id);
+      return { id, version, status: 'pending' };
+    });
+    currentBundleMock.mockImplementation(async () => ({ bundle: { ...currentBundle }, native: '1.5' }));
+    getNextBundleMock.mockImplementation(async () => (nextBundle ? { ...nextBundle } : null));
+    setMultiDelayMock.mockImplementation(async ({ delayConditions: nextDelays }: { delayConditions: Array<{ kind: string }> }) => {
+      delayConditions = [...nextDelays];
+    });
+    cancelDelayMock.mockImplementation(async () => {
+      delayConditions = [];
+    });
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      if (id !== 'builtin' && !bundlesOnDisk.has(id)) {
+        throw new Error(`missing bundle ${id}`);
+      }
+      nextBundle = { id, version: id === 'builtin' ? '' : id, status: 'pending' };
+    });
+    setBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      currentBundle = { id, version: id === 'builtin' ? '' : id, status: 'pending' };
+      reloadCount += 1;
+    });
+    deleteBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      if (nextBundle?.id === id || currentBundle.id === id) {
+        throw new Error('cannot delete active/next');
+      }
+      bundlesOnDisk.delete(id);
+    });
+    const appMovedToBackground = () => {
+      delayConditions = delayConditions.filter((c) => c.kind === 'kill');
+      if (delayConditions.length === 0 && nextBundle && nextBundle.id !== currentBundle.id) {
+        currentBundle = { ...nextBundle };
+        nextBundle = null;
+        reloadCount += 1;
+      }
+    };
+
+    // Scenario 1: Unknown native queue read / post-cancel confirmation rejection preserves nextOwner, skips cancelDelay/delete, and keeps kill delay armed
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    getServerUrlMock.mockResolvedValue('https://edge-a.example.com');
+    let manifestReachable = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: currentBundle.id,
+            buildTime: currentBundle.id === 'builtin' ? '2026-11-30T00:00:00.000Z' : '2026-12-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      if (!manifestReachable) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 2,
+          sha256: 'a'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    resume({ isActive: true });
+    await waitFor(() => expect(nextBundle?.id).toBe('bundle-edge-v2'));
+
+    // Switch to Server B (unreachable) while getNextBundle() rejects on initial read AND confirmation read:
+    getServerUrlMock.mockResolvedValue('https://edge-b.example.com');
+    manifestReachable = false;
+    cancelDelayMock.mockClear();
+    deleteBundleMock.mockClear();
+    getNextBundleMock
+      .mockRejectedValueOnce(new Error('getNextBundle read failed')) // initial in cancelNativePendingNext
+      .mockRejectedValueOnce(new Error('getNextBundle confirm failed')); // post-next confirm read
+    // Notice cancelNativePendingNext runs in rollbackMismatchedOtaOnServerSwitch, which first calls readNativeNextState before cancelNativePendingNext:
+    getNextBundleMock.mockReset();
+    getNextBundleMock.mockRejectedValue(new Error('getNextBundle unavailable'));
+    resume({ isActive: true });
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'builtin' }));
+    expect(cancelDelayMock).not.toHaveBeenCalled();
+    expect(deleteBundleMock).not.toHaveBeenCalled();
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-edge-v2');
+    expect(delayConditions).toEqual([{ kind: 'kill' }]);
+
+    // Cold launch on builtin while getNextBundle() still rejects: must NOT clear deck_ota_next_owner and MUST re-arm kill delay
+    delayConditions = [];
+    vi.resetModules();
+    const { initUpdateManager: initUnknownCold } = await import('../src/update-manager.js');
+    await initUnknownCold();
+    await waitFor(() => expect(delayConditions).toEqual([{ kind: 'kill' }]));
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-edge-v2');
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('builtin');
+    expect(reloadCount).toBe(0);
+
+    // Scenario 2: Cold start promotion aborts on active_owner write failure -> exit guard MUST re-arm { kind: 'kill' } so backgrounding does NOT reload!
+    getNextBundleMock.mockReset();
+    getNextBundleMock.mockImplementation(async () => (nextBundle ? { ...nextBundle } : null));
+    nextBundle = { id: 'bundle-edge-v2', version: '2', status: 'pending' };
+    storedByKey.set('deck_ota_bundle_meta:bundle-edge-v2', JSON.stringify({
+      origin: 'https://edge-a.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 2,
+      buildTime: '2026-12-01T00:00:00.000Z',
+    }));
+    getServerUrlMock.mockResolvedValue('https://edge-a.example.com');
+    manifestReachable = false; // offline checkForUpdate(true) after failed reconcile must not touch same-origin pending
+    failActiveOwnerWrite = true;
+    delayConditions = []; // simulate native load() stripping kill delay on app launch
+    vi.resetModules();
+    const { initUpdateManager: initOwnerFailCold } = await import('../src/update-manager.js');
+    await initOwnerFailCold();
+    await waitFor(() => expect(delayConditions).toEqual([{ kind: 'kill' }]));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-edge-v2');
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('builtin');
+    expect(reloadCount).toBe(0);
+
+    // Scenario 3: Active fallback pointer (NEXT_VERSION === activeId) when cold set() alignment fails -> MUST NOT call set() or downgrade on background!
+    failActiveOwnerWrite = false;
+    storedByKey.clear();
+    delayConditions = [];
+    bundlesOnDisk.clear();
+    bundlesOnDisk.add('builtin');
+    bundlesOnDisk.add('bundle-edge-v2');
+    currentBundle = { id: 'bundle-edge-v2', version: '2', status: 'success' };
+    nextBundle = { id: 'bundle-edge-v2', version: '2', status: 'pending' }; // equals current activeId!
+    storedByKey.set('deck_ota_bundle_meta:bundle-edge-v2', JSON.stringify({
+      origin: 'https://edge-c.example.com',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 2,
+      buildTime: '2026-12-01T00:00:00.000Z',
+    }));
+    getServerUrlMock.mockResolvedValue('https://edge-c.example.com');
+    let remoteVer = 5;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'bundle-edge-v2',
+            buildTime: '2026-12-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: remoteVer,
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-05T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    nextBundleMock.mockRejectedValueOnce(new Error('cannot align NEXT_VERSION'));
+    vi.resetModules();
+    setBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    const { initUpdateManager: initAlignFail } = await import('../src/update-manager.js');
+    await initAlignFail();
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-edge-v5' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(currentBundle.id).toBe('bundle-edge-v2');
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('bundle-edge-v2');
+  });
 });

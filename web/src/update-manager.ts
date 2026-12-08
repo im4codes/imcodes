@@ -585,21 +585,38 @@ async function resetBundleToBuiltin(
   return resetSucceeded;
 }
 
-async function readNextNativeBundleId(CapacitorUpdater: any): Promise<string> {
-  if (typeof CapacitorUpdater?.getNextBundle !== 'function') return '';
+type NativeNextState =
+  | { status: 'known'; bundleId: string }
+  | { status: 'unknown' };
+
+async function readNativeNextState(CapacitorUpdater: any): Promise<NativeNextState> {
+  if (typeof CapacitorUpdater?.getNextBundle !== 'function') {
+    return { status: 'unknown' };
+  }
   try {
     const next = await CapacitorUpdater.getNextBundle();
+    if (next === null || next === undefined) {
+      return { status: 'known', bundleId: '' };
+    }
     const id = typeof next?.id === 'string'
       ? next.id.trim()
       : (typeof next?.bundle?.id === 'string' ? next.bundle.id.trim() : '');
-    return id;
+    return { status: 'known', bundleId: id };
   } catch {
-    return '';
+    return { status: 'unknown' };
   }
 }
 
 function hasPendingNativeOtaBundle(bundleId: string): boolean {
   return Boolean(bundleId && bundleId !== 'builtin');
+}
+
+async function armKillDelayBestEffort(CapacitorUpdater: any): Promise<void> {
+  try {
+    await CapacitorUpdater.setMultiDelay?.({ delayConditions: [{ kind: 'kill' }] });
+  } catch {
+    // Keep kill delay guard active so background transitions cannot activate pending bundle
+  }
 }
 
 async function cancelNativePendingNext(
@@ -618,34 +635,29 @@ async function cancelNativePendingNext(
   } = {},
 ): Promise<boolean> {
   const hasGetNextBundle = typeof CapacitorUpdater?.getNextBundle === 'function';
-  const nativeNextId = hasGetNextBundle ? await readNextNativeBundleId(CapacitorUpdater) : '';
-  const targetBundleToDelete = (hasGetNextBundle ? nativeNextId : expectedNextBundleId) || expectedNextBundleId;
-  let clearedInNative = hasGetNextBundle
-    ? (!hasPendingNativeOtaBundle(nativeNextId) || nativeNextId === fallbackNextId)
-    : !hasPendingNativeOtaBundle(expectedNextBundleId);
+  const initialState = await readNativeNextState(CapacitorUpdater);
+  const targetBundleToDelete = (initialState.status === 'known' ? initialState.bundleId : '') || expectedNextBundleId;
+  let clearedInNative = initialState.status === 'known'
+    ? (!hasPendingNativeOtaBundle(initialState.bundleId) || initialState.bundleId === fallbackNextId)
+    : (!hasGetNextBundle && !hasPendingNativeOtaBundle(expectedNextBundleId));
 
   if (!clearedInNative && typeof CapacitorUpdater?.next === 'function') {
     try {
       await CapacitorUpdater.next({ id: fallbackNextId });
-      clearedInNative = true;
+      if (hasGetNextBundle) {
+        const confirmState = await readNativeNextState(CapacitorUpdater);
+        clearedInNative = confirmState.status === 'known'
+          && (!hasPendingNativeOtaBundle(confirmState.bundleId) || confirmState.bundleId === fallbackNextId);
+      } else {
+        clearedInNative = true;
+      }
     } catch {
-      clearedInNative = false;
-    }
-  }
-
-  if (clearedInNative && hasGetNextBundle) {
-    const remainingNextId = await readNextNativeBundleId(CapacitorUpdater);
-    if (hasPendingNativeOtaBundle(remainingNextId) && remainingNextId !== fallbackNextId) {
       clearedInNative = false;
     }
   }
 
   if (!clearedInNative) {
-    try {
-      await CapacitorUpdater.setMultiDelay?.({ delayConditions: [{ kind: 'kill' }] });
-    } catch {
-      // Keep kill delay guard active so background transitions cannot activate orphaned bundle
-    }
+    await armKillDelayBestEffort(CapacitorUpdater);
     return false;
   }
 
@@ -802,71 +814,88 @@ async function reconcilePendingNextBundleOnColdStart(
     && (activeMeta.versionSource ?? 'ci') === nextVersionSource
     && nextVersion <= activeMetaVersion;
 
-  if (!currentOrigin || nextVersion <= rejectedVersion || hasCorruptBuildTime || olderByBuildTime || olderSameSequence) {
-    await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
-    return true;
-  }
-
   // Valid queued bundle for currentOrigin: apply immediately via set() inside commit lock on this cold start.
+  // Any non-promoted exit must leave the native queue either canceled or re-guarded under { kind: 'kill' }.
   let promoted = false;
-  await withOtaCommitLock(async () => {
-    const latestOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-    if (!latestOrigin || latestOrigin !== nextMeta.origin) {
-      if (latestOrigin && latestOrigin !== nextMeta.origin) {
-        await clearInstalledOtaVersion(nextMeta.origin, nextMeta.edition, Preferences, nextVersionSource);
+  try {
+    if (!currentOrigin || nextVersion <= rejectedVersion || hasCorruptBuildTime || olderByBuildTime || olderSameSequence) {
+      await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
+      return true;
+    }
+
+    await withOtaCommitLock(async () => {
+      const latestOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+      if (!latestOrigin || latestOrigin !== nextMeta.origin) {
+        if (latestOrigin && latestOrigin !== nextMeta.origin) {
+          await clearInstalledOtaVersion(nextMeta.origin, nextMeta.edition, Preferences, nextVersionSource);
+          await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
+        }
+        return;
+      }
+
+      const previousActiveOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
+      const ownerSaved = await writeOtaOwner(
+        ACTIVE_OWNER_SLOT,
+        {
+          origin: nextMeta.origin,
+          edition: nextMeta.edition,
+          versionSource: nextVersionSource,
+          version: nextVersion,
+          bundleId: nativeNextId,
+        },
+        Preferences,
+      );
+      if (!ownerSaved) {
+        return;
+      }
+
+      // Final origin check immediately before CapacitorUpdater.set() (zero awaits after this check)
+      const originBeforeSet = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+      if (originBeforeSet !== nextMeta.origin) {
+        if (previousActiveOwner && previousActiveOwner.bundleId !== nativeNextId) {
+          await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
+        } else {
+          await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, nativeNextId, Preferences);
+        }
+        if (originBeforeSet && originBeforeSet !== nextMeta.origin) {
+          await clearInstalledOtaVersion(nextMeta.origin, nextMeta.edition, Preferences, nextVersionSource);
+          await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
+        }
+        return;
+      }
+
+      try {
+        setResetGuardState(nativeNextId, 'none');
+        await CapacitorUpdater.set({ id: nativeNextId });
+        promoted = true;
+      } catch (err) {
+        console.warn('[OTA] Failed to promote queued OTA bundle on cold start:', err);
+        if (previousActiveOwner && previousActiveOwner.bundleId !== nativeNextId) {
+          await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
+        } else {
+          await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, nativeNextId, Preferences);
+        }
+        rejectedBundleIds.add(nativeNextId);
+        await persistOtaPoison({
+          origin: nextMeta.origin,
+          edition: nextMeta.edition,
+          versionSource: nextVersionSource,
+          version: nextVersion,
+        });
         await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
       }
-      return;
-    }
-
-    const previousActiveOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
-    const ownerSaved = await writeOtaOwner(
-      ACTIVE_OWNER_SLOT,
-      {
-        origin: nextMeta.origin,
-        edition: nextMeta.edition,
-        versionSource: nextVersionSource,
-        version: nextVersion,
-        bundleId: nativeNextId,
-      },
-      Preferences,
-    );
-    if (!ownerSaved) {
-      return;
-    }
-
-    // Final origin check immediately before CapacitorUpdater.set() (zero awaits after this check)
-    const originBeforeSet = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-    if (originBeforeSet !== nextMeta.origin) {
-      if (previousActiveOwner && previousActiveOwner.bundleId !== nativeNextId) {
-        await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
-      } else {
-        await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, nativeNextId, Preferences);
+    });
+  } finally {
+    if (!promoted) {
+      const remaining = await readNativeNextState(CapacitorUpdater);
+      if (
+        remaining.status === 'unknown'
+        || (hasPendingNativeOtaBundle(remaining.bundleId) && remaining.bundleId !== activeId)
+      ) {
+        await armKillDelayBestEffort(CapacitorUpdater);
       }
-      return;
     }
-
-    try {
-      setResetGuardState(nativeNextId, 'none');
-      await CapacitorUpdater.set({ id: nativeNextId });
-      promoted = true;
-    } catch (err) {
-      console.warn('[OTA] Failed to promote queued OTA bundle on cold start:', err);
-      if (previousActiveOwner && previousActiveOwner.bundleId !== nativeNextId) {
-        await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
-      } else {
-        await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, nativeNextId, Preferences);
-      }
-      rejectedBundleIds.add(nativeNextId);
-      await persistOtaPoison({
-        origin: nextMeta.origin,
-        edition: nextMeta.edition,
-        versionSource: nextVersionSource,
-        version: nextVersion,
-      });
-      await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
-    }
-  });
+  }
 
   // When set() succeeds, native reloads WKWebView into nativeNextId; skip continuing startup on old JS context.
   return !promoted;
@@ -881,7 +910,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     return true;
   }
   const activeId = typeof current?.bundle?.id === 'string' ? current.bundle.id.trim() : '';
-  const nativeNextId = await readNextNativeBundleId(CapacitorUpdater);
+  const nativeNextState = await readNativeNextState(CapacitorUpdater);
 
   if (!activeId || activeId === 'builtin') {
     isBuiltinActive = activeId === 'builtin';
@@ -891,7 +920,13 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     try {
       const { Preferences } = await import('@capacitor/preferences');
       const nextOwnerAtStart = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
-      if (!hasPendingNativeOtaBundle(nativeNextId)) {
+      if (nativeNextState.status === 'unknown') {
+        if (nextOwnerAtStart || typeof CapacitorUpdater?.getNextBundle === 'function') {
+          await armKillDelayBestEffort(CapacitorUpdater);
+        }
+        return true;
+      }
+      if (!hasPendingNativeOtaBundle(nativeNextState.bundleId)) {
         if (nextOwnerAtStart) {
           await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwnerAtStart.bundleId, Preferences);
         }
@@ -913,7 +948,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
         builtinMs,
         builtinEdition,
         currentOrigin,
-        nativeNextId,
+        nativeNextId: nativeNextState.bundleId,
         nextOwner: nextOwnerAtStart,
       });
     } catch {
@@ -973,8 +1008,11 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
           }
         : null,
     });
-    if (nextOwnerAtStart && (resetOk || !hasPendingNativeOtaBundle(nativeNextId))) {
+    const nativeNoNext = nativeNextState.status === 'known' && !hasPendingNativeOtaBundle(nativeNextState.bundleId);
+    if (nextOwnerAtStart && (resetOk || nativeNoNext)) {
       await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwnerAtStart.bundleId, Preferences);
+    } else if (!resetOk && !nativeNoNext) {
+      await armKillDelayBestEffort(CapacitorUpdater);
     }
     return false;
   }
@@ -999,8 +1037,11 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
         );
       }
       const resetOk = await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
-      if (nextOwnerAtStart && (resetOk || !hasPendingNativeOtaBundle(nativeNextId))) {
+      const nativeNoNext = nativeNextState.status === 'known' && !hasPendingNativeOtaBundle(nativeNextState.bundleId);
+      if (nextOwnerAtStart && (resetOk || nativeNoNext)) {
         await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwnerAtStart.bundleId, Preferences);
+      } else if (!resetOk && !nativeNoNext) {
+        await armKillDelayBestEffort(CapacitorUpdater);
       }
     }
     return false;
@@ -1039,6 +1080,13 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     }
   }
 
+  if (nativeNextState.status === 'unknown') {
+    if (nextOwnerAtStart || typeof CapacitorUpdater?.getNextBundle === 'function') {
+      await armKillDelayBestEffort(CapacitorUpdater);
+    }
+    return true;
+  }
+
   return await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
     activeId,
     isBuiltin: false,
@@ -1049,7 +1097,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     builtinMs,
     builtinEdition,
     currentOrigin,
-    nativeNextId,
+    nativeNextId: nativeNextState.bundleId,
     nextOwner: nextOwnerAtStart,
   });
 }
@@ -1152,9 +1200,9 @@ async function clearPriorOriginBeforeTransition(
       pushUniqueOtaOrigin(toClear, { origin: owner.origin, edition: owner.edition, versionSource: ownerSource });
     }
   }
-  const nativeNextId = await readNextNativeBundleId(CapacitorUpdater);
-  if (hasPendingNativeOtaBundle(nativeNextId) && nativeNextId !== activeId) {
-    const nextMeta = await readBundleProvenance(nativeNextId, Preferences);
+  const nativeNextState = await readNativeNextState(CapacitorUpdater);
+  if (nativeNextState.status === 'known' && hasPendingNativeOtaBundle(nativeNextState.bundleId) && nativeNextState.bundleId !== activeId) {
+    const nextMeta = await readBundleProvenance(nativeNextState.bundleId, Preferences);
     const nextSource = nextMeta?.versionSource ?? 'ci';
     if (
       nextMeta
@@ -1215,8 +1263,9 @@ async function rollbackMismatchedOtaOnServerSwitch(
     }
 
     const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
-    const nativeNextId = await readNextNativeBundleId(CapacitorUpdater);
-    const nativeNextPending = hasPendingNativeOtaBundle(nativeNextId) && nativeNextId !== activeId;
+    const nativeNextState = await readNativeNextState(CapacitorUpdater);
+    const nativeNextId = nativeNextState.status === 'known' ? nativeNextState.bundleId : '';
+    const nativeNextPending = nativeNextState.status === 'known' && hasPendingNativeOtaBundle(nativeNextId) && nativeNextId !== activeId;
     const nativeNextMeta = nativeNextPending ? await readBundleProvenance(nativeNextId, Preferences) : null;
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
 
@@ -1268,8 +1317,11 @@ async function rollbackMismatchedOtaOnServerSwitch(
     if (!bundleToReset || !(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
 
     const resetOk = await resetBundleToBuiltin(CapacitorUpdater, bundleToReset, { deleteBundle: false, poison: null });
-    if (nextOwner && (nextOwner.origin !== targetOrigin || nextOwner.edition !== targetEdition) && (resetOk || !nativeNextPending)) {
+    const nativeNoNext = nativeNextState.status === 'known' && !hasPendingNativeOtaBundle(nativeNextState.bundleId);
+    if (nextOwner && (nextOwner.origin !== targetOrigin || nextOwner.edition !== targetEdition) && (resetOk || nativeNoNext)) {
       await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwner.bundleId, Preferences);
+    } else if (!resetOk && !nativeNoNext) {
+      await armKillDelayBestEffort(CapacitorUpdater);
     }
   });
 }
@@ -1385,7 +1437,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   );
 
   const nextOwner = !applyNow ? await readOtaOwner(NEXT_OWNER_SLOT, Preferences) : null;
-  const nativeNextId = !applyNow ? await readNextNativeBundleId(CapacitorUpdater) : '';
+  const nativeNextStatePreCheck = !applyNow ? await readNativeNextState(CapacitorUpdater) : null;
   if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
     return;
   }
@@ -1397,8 +1449,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     && activeMeta.version > 0
     ? activeMeta.version
     : 0;
-  const hasGetNextBundle = typeof CapacitorUpdater?.getNextBundle === 'function';
-  const nextMatchesNativeQueue = !hasGetNextBundle || (Boolean(nextOwner) && nativeNextId === nextOwner!.bundleId);
+  const hasGetNextBundlePreCheck = typeof CapacitorUpdater?.getNextBundle === 'function';
+  const nextMatchesNativeQueue = Boolean(
+    nextOwner !== null
+    && (
+      !hasGetNextBundlePreCheck
+      || (nativeNextStatePreCheck?.status === 'known' && nativeNextStatePreCheck.bundleId === nextOwner.bundleId)
+    ),
+  );
   const nextMatchesSameSequence = !applyNow && Boolean(
     nextOwner !== null
     && nextMatchesNativeQueue
@@ -1551,8 +1609,9 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       const previousActiveOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
       const previousNextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
       const hasGetNextBundle = typeof CapacitorUpdater?.getNextBundle === 'function';
-      const nativeNextId = hasGetNextBundle ? await readNextNativeBundleId(CapacitorUpdater) : '';
-      const hasNativePending = hasPendingNativeOtaBundle(nativeNextId) && nativeNextId !== activeId;
+      const nativeNextState = await readNativeNextState(CapacitorUpdater);
+      const nativeNextId = nativeNextState.status === 'known' ? nativeNextState.bundleId : '';
+      const hasNativePending = nativeNextState.status === 'known' && hasPendingNativeOtaBundle(nativeNextId) && nativeNextId !== activeId;
       const fallbackNextId = isCurrentlyBuiltin ? 'builtin' : activeId;
 
       if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
@@ -1569,42 +1628,37 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       };
 
       if (applyNow) {
-        // Reconcile any lingering native next queue BEFORE writing activeOwner or performing
-        // the final origin/generation check, so ZERO awaits remain between final check and set().
+        // Reconcile ANY native next pointer (pending OTA, 'builtin', activeId, or unknown state)
+        // BEFORE writing activeOwner or performing the final origin/generation check, so ZERO
+        // awaits remain between final check and set(), and set() never leaves a stale next pointer behind.
         let movedNextToCandidate = false;
-        const hasAnyNativeNextToAlign = Boolean(nativeNextId && nativeNextId !== bundle.id);
-        if (hasAnyNativeNextToAlign) {
-          if (typeof CapacitorUpdater?.next !== 'function') {
-            if (hasNativePending) {
-              await deleteCandidateBundle();
-              throw new Error('CapacitorUpdater.next is unavailable to clear pending next bundle');
-            }
-          } else {
+        const requiresNextAlignment = (nativeNextState.status === 'known' && nativeNextId !== '' && nativeNextId !== bundle.id)
+          || (nativeNextState.status === 'unknown' && (hasGetNextBundle || Boolean(previousNextOwner)));
+        if (requiresNextAlignment) {
+          if (typeof CapacitorUpdater?.next !== 'function' || typeof CapacitorUpdater?.setMultiDelay !== 'function') {
+            await deleteCandidateBundle();
+            throw new Error('CapacitorUpdater.next or setMultiDelay is unavailable to align native next pointer');
+          }
+          try {
+            await CapacitorUpdater.setMultiDelay({ delayConditions: [{ kind: 'kill' }] });
+            await CapacitorUpdater.next({ id: bundle.id });
+            movedNextToCandidate = true;
+          } catch (clearNextErr) {
+            await deleteCandidateBundle();
+            throw clearNextErr;
+          }
+          if (previousNextOwner) {
+            await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, previousNextOwner.bundleId, Preferences);
+          }
+          if (nativeNextId && nativeNextId !== 'builtin' && nativeNextId !== activeId) {
+            bundleMetaMemoryCache.delete(nativeNextId);
             try {
-              await CapacitorUpdater.setMultiDelay?.({ delayConditions: [{ kind: 'kill' }] });
-              await CapacitorUpdater.next({ id: bundle.id });
-              movedNextToCandidate = true;
-            } catch (clearNextErr) {
-              if (hasNativePending) {
-                await deleteCandidateBundle();
-                throw clearNextErr;
-              }
-            }
-            if (movedNextToCandidate) {
-              if (previousNextOwner) {
-                await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, previousNextOwner.bundleId, Preferences);
-              }
-              if (nativeNextId !== 'builtin' && nativeNextId !== activeId) {
-                bundleMetaMemoryCache.delete(nativeNextId);
-                try {
-                  await CapacitorUpdater.delete?.({ id: nativeNextId });
-                } catch {
-                  // Best-effort cleanup for superseded queued bundle
-                }
-              }
+              await CapacitorUpdater.delete?.({ id: nativeNextId });
+            } catch {
+              // Best-effort cleanup for superseded queued bundle
             }
           }
-        } else if (!hasNativePending && previousNextOwner) {
+        } else if (nativeNextState.status === 'known' && !hasNativePending && previousNextOwner) {
           await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, previousNextOwner.bundleId, Preferences);
         }
 
@@ -1706,6 +1760,9 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
           return;
         }
 
+        const mayHaveExistingNativeQueue = (nativeNextState.status === 'unknown' && (hasGetNextBundle || Boolean(previousNextOwner)))
+          || hasNativePending;
+
         // Arm kill-only delay BEFORE calling next() so native appMovedToBackground/installNext()
         // never reloads the live WebView on normal background/foreground switches.
         try {
@@ -1719,7 +1776,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
         // Re-check origin + generation immediately before CapacitorUpdater.next() (zero awaits before next())
         if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
           await revertNextOwner();
-          if (!hasNativePending) {
+          if (!mayHaveExistingNativeQueue) {
             try {
               await CapacitorUpdater.cancelDelay?.();
             } catch {
@@ -1735,7 +1792,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
           await CapacitorUpdater.next({ id: bundle.id });
         } catch (queueErr) {
           await revertNextOwner();
-          if (!hasNativePending) {
+          if (!mayHaveExistingNativeQueue) {
             try {
               await CapacitorUpdater.cancelDelay?.();
             } catch {
