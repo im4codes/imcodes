@@ -1,0 +1,251 @@
+/** @vitest-environment jsdom */
+import { cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanGlobalTaskCardSummary } from '../../shared/global-task-mode.js';
+import en from '../src/i18n/locales/en.json';
+import { clearGlobalTaskModeSessionState, globalTaskModeStore } from '../src/global-task-mode-store.js';
+import { resetNativeProTaskSummaryCacheForTesting } from '../src/pro-extension.js';
+
+vi.mock('../src/components/VoiceOverlay.js', () => ({
+  VoiceOverlay: () => null,
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: string | Record<string, unknown>) => {
+      const lookup = (obj: Record<string, unknown>, path: string): string | undefined => {
+        let cur: unknown = obj;
+        for (const part of path.split('.')) {
+          if (!cur || typeof cur !== 'object') return undefined;
+          cur = (cur as Record<string, unknown>)[part];
+        }
+        return typeof cur === 'string' ? cur : undefined;
+      };
+      let text = lookup(en as unknown as Record<string, unknown>, key)
+        ?? (typeof opts === 'string' ? opts : undefined)
+        ?? (typeof opts === 'object' && opts && typeof opts.defaultValue === 'string' ? opts.defaultValue : key);
+      if (opts && typeof opts === 'object') {
+        for (const [k, v] of Object.entries(opts)) {
+          text = text.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'g'), String(v));
+        }
+      }
+      return text;
+    },
+    i18n: { resolvedLanguage: 'en-US', language: 'en-US' },
+  }),
+}));
+
+describe('cleanGlobalTaskCardSummary', () => {
+  it('strips git SHAs, worktree paths, internal IDs, and mechanical audit prefixes while keeping substance', () => {
+    expect(cleanGlobalTaskCardSummary(
+      '第二轮 HEAD 7552e94b1b4f473876fca4979d901a99ee9dad76 干净，修复代码并发问题并补齐测试',
+    )).toBe('修复代码并发问题并补齐测试');
+
+    expect(cleanGlobalTaskCardSummary(
+      '第一轮审计 1009cbd43601f145a402b1e14c2fbf72eb6f2a6a。3项验收均已通过。',
+    )).toBe('3项验收均已通过。');
+
+    expect(cleanGlobalTaskCardSummary(
+      'Round 2 PASS at exact HEAD 3fce83704ae05a6a26c7b50433027be4ee9563f4, base 027545daaccff847157b23b9e51f7ae34330045c. Working tree clean; 8 suites passed.',
+    )).toBe('8 suites passed.');
+
+    expect(cleanGlobalTaskCardSummary(
+      'Updated [macos_local_disclosure.mm](file:///home/k/.imcodes/worktrees/imcodes/pair_tsk_135448140f/repo/native/macos_local_disclosure.mm) on [RemoteDesktop: mini-2 | id=2519154400] for tsk_135448140f',
+    )).toBe('Updated macos_local_disclosure.mm on mini-2 for');
+
+    expect(cleanGlobalTaskCardSummary('Running unit tests')).toBe('Running unit tests');
+    expect(cleanGlobalTaskCardSummary('Blocked on external SSH node')).toBe('Blocked on external SSH node');
+    expect(cleanGlobalTaskCardSummary('RAW_TRUNCATED_NOTICE_SHOULD_NOT_DUPLICATE')).toBe('RAW_TRUNCATED_NOTICE_SHOULD_NOT_DUPLICATE');
+    expect(cleanGlobalTaskCardSummary('Clean up stale locks after restart')).toBe('Clean up stale locks after restart');
+    expect(cleanGlobalTaskCardSummary('HEAD a1b2c3d4e5f6 Working tree clean')).toBe('HEAD a1b2c3d4e5f6 Working tree clean');
+    expect(cleanGlobalTaskCardSummary('   ')).toBe('');
+  });
+});
+
+describe('GlobalTaskModeView smart summaries', () => {
+  beforeEach(() => {
+    clearGlobalTaskModeSessionState();
+    resetNativeProTaskSummaryCacheForTesting();
+    vi.unstubAllGlobals();
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearGlobalTaskModeSessionState();
+    resetNativeProTaskSummaryCacheForTesting();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders Layer 1 cleaned summaries synchronously on non-Pro hosts while preserving raw title tooltips', async () => {
+    const rawAudit = 'Round 2 PASS at exact HEAD 3fce83704ae05a6a26c7b50433027be4ee9563f4. Working tree clean; Parallelized macOS notarization.';
+    const rawLive = '第一轮审计 1009cbd43601f145a402b1e14c2fbf72eb6f2a6a，Blocked on remote runner';
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_audit_clean',
+          title: 'Clean audit card',
+          status: 'passed',
+          flags: [],
+          round: 2,
+          checklist: { total: 2, implemented: 2, audited: 2 },
+          lastAudit: {
+            verb: 'PASS',
+            round: 2,
+            counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 0,
+            findingsCount: 0,
+            summary: rawAudit,
+          },
+          createdAt: 100,
+          updatedAt: 200,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_live_clean',
+          title: 'Clean live card',
+          status: 'blocked',
+          flags: ['blocked'],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          liveSummary: rawLive,
+          createdAt: 100,
+          updatedAt: 150,
+          isTerminal: false,
+          needsAttention: true,
+        },
+      ],
+    });
+
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    const strip = await screen.findByTestId('task-mode-audit-strip-tsk_audit_clean');
+    const stripSummaryEl = strip.querySelector('.global-task-audit-strip-summary');
+    expect(stripSummaryEl?.textContent).toBe('Parallelized macOS notarization.');
+    expect(stripSummaryEl?.getAttribute('title')).toBe(rawAudit);
+
+    const liveEl = document.querySelector('[data-testid="task-mode-card-tsk_live_clean"] .global-task-live-summary');
+    expect(liveEl?.textContent).toBe('Blocked on remote runner');
+    expect(liveEl?.getAttribute('title')).toBe(rawLive);
+  });
+
+  it('asynchronously upgrades visible cards via cached Pro summary without duplicate calls on re-render', async () => {
+    const rawAudit = 'Round 1 HEAD 7552e94b1b4f473876fca4979d901a99ee9dad76 Working tree clean; Fixed Windows ACL check.';
+    const rawLive = 'HEAD a1b2c3d4e5f67890 检查环境后继续执行';
+    let resolveAudit: ((v: { summary?: string; summarized?: boolean }) => void) | null = null;
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => {
+      if (taskId === 'tsk_pro_audit') {
+        return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+          resolveAudit = resolve;
+        });
+      }
+      return { summary: '正在检查环境后继续', summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_pro_audit',
+          title: 'Pro audit summary',
+          status: 'passed',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 1, audited: 1 },
+          lastAudit: {
+            verb: 'PASS',
+            round: 1,
+            counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 0,
+            findingsCount: 0,
+            summary: rawAudit,
+          },
+          createdAt: 100,
+          updatedAt: 300,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_pro_live',
+          title: 'Pro live summary',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: rawLive,
+          createdAt: 100,
+          updatedAt: 250,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    // Layer 1 cleaned fallback renders immediately before async Pro summary settles
+    const strip = await screen.findByTestId('task-mode-audit-strip-tsk_pro_audit');
+    expect(strip.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('Fixed Windows ACL check.');
+
+    await waitFor(() => expect(resolveAudit).not.toBeNull());
+    resolveAudit!({ summary: 'Windows ACL check passed cleanly', summarized: true });
+
+    await waitFor(() => {
+      expect(strip.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('Windows ACL check passed cleanly');
+      expect(
+        document.querySelector('[data-testid="task-mode-card-tsk_pro_live"] .global-task-live-summary')?.textContent,
+      ).toBe('正在检查环境后继续');
+    });
+    expect(strip.querySelector('.global-task-audit-strip-summary')?.getAttribute('title')).toBe(rawAudit);
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+
+    // Re-rendering with unchanged cards uses cached Pro summary and does not call plugin again
+    view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    await waitFor(() => {
+      expect(strip.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('Windows ACL check passed cleanly');
+    });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+  });
+});

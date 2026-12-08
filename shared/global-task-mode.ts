@@ -611,3 +611,48 @@ export function serializeBoundedPgNotifyPayload<T extends Record<string, unknown
 
   return best;
 }
+
+const CARD_SUMMARY_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  // Unwrap [RemoteDesktop: name | id=...] and [CloudDoc: name | id=...] citations to display name only.
+  [/\[(?:RemoteDesktop|CloudDoc):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/giu, '$1'],
+  // Unwrap markdown links [label](https://...|file://...) -> label.
+  [/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/giu, '$1'],
+  // Strip explicit worktree=/head=/base= markers.
+  [/(?:^|\s)(?:worktree|head|base)=\S+/giu, ' '],
+  // Strip local/worktree/temp paths, UUIDs, and internal task/session IDs.
+  [/(?:file:\/\/)?(?:\/Users|\/home|\/tmp|\/var\/root|\/private)\/[^\s,;，。)\]）"']+/giu, ' '],
+  [/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4,}(?:-[0-9a-fA-F]{4,}){2,}\b/gu, ' '],
+  [/\b(?:tsk|deck_sub|msg|call)_[A-Za-z0-9_-]+\b/gu, ' '],
+  // Strip explicit round/audit/SHA clauses and standalone >=10-char mixed hex SHAs.
+  [/(?:第\s*[0-9一二三四五六七八九十]+\s*轮\s*(?:审计|复审|审查|检查)?|Round\s*\d+(?:\s+(?:PASS|REWORK))?(?:\s+at\s+(?:exact\s+)?)?)\s*(?:固定\s*HEAD|exact\s+HEAD|fixed\s+HEAD|HEAD|base|commit)?\s*[:：]?\s*[0-9a-fA-F]{7,64}\b/giu, ' '],
+  [/(?:核对\s*)?(?:固定\s*HEAD|exact\s+HEAD|fixed\s+HEAD|HEAD|base|commit|复审|审计)\s*[:：]?\s*[0-9a-fA-F]{7,64}\b/giu, ' '],
+  [/\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{10,64}\b/gu, ' '],
+  [/\b(?:vs\s+base|at\s+exact)\b/giu, ' '],
+  // Strip markdown headings/formatting and audit boilerplate.
+  [/(?:^|\s)#{1,6}\s+/gu, ' '],
+  [/\*\*|__|`/gu, ''],
+  [/(?:核对\s*)?(?:固定\s*HEAD|fixed\s+HEAD|exact-?HEAD(?:\s+validation)?|绑定\s*HEAD|Passes?\b(?=\s*[,，。:：]))[,，。:：;\s]*/giu, ' '],
+  [/(?:^|[\s,，。.;；:：])(?:工作树干净|工作区干净|干净|Working tree(?:\s+is)?\s+clean|clean\s+worktree|clean\/diff\s*--check\s*正常|git\s+status\s+--short\s+empty)(?=$|[\s,，。.;；:：])/giu, ' '],
+  [/(?:^\s*|[,，。.;；:：]\s*)clean(?=$|[,，。.;；:：])/giu, ' '],
+];
+
+/**
+ * Deterministically strip git commit hashes, worktree paths, internal IDs,
+ * and redundant audit boilerplate from Task Mode card summary text on all platforms.
+ */
+export function cleanGlobalTaskCardSummary(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const fallback = raw.replace(/\s+/gu, ' ').trim();
+  if (!fallback) return '';
+  let text = raw;
+  for (const [pattern, replacement] of CARD_SUMMARY_RULES) {
+    text = text.replace(pattern, replacement);
+  }
+  const cleaned = text
+    .replace(/\s+/gu, ' ')
+    .replace(/([,，。.;；])\s*(?:[,，。.;；]\s*)+/gu, '$1 ')
+    .replace(/^[,，。.;；:：\-•\s]+/u, '')
+    .replace(/[,，;；:：\-•\s]+$/u, '')
+    .trim();
+  return cleaned || fallback;
+}

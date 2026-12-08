@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import type { GlobalTaskAuditSummary } from '@shared/global-task-mode.js';
+import { cleanGlobalTaskCardSummary, type GlobalTaskAuditSummary } from '@shared/global-task-mode.js';
 
 export interface TaskAuditVerdictStripProps {
   audit: GlobalTaskAuditSummary;
@@ -8,6 +8,7 @@ export interface TaskAuditVerdictStripProps {
   interactive?: boolean;
   onOpenDetails?: () => void;
   className?: string;
+  displaySummary?: string;
 }
 
 const AUDIT_SEVERITY_LEVELS = ['P0', 'P1', 'P2', 'P3', 'P4'] as const;
@@ -24,6 +25,7 @@ export function TaskAuditVerdictStrip({
   interactive = true,
   onOpenDetails,
   className,
+  displaySummary,
 }: TaskAuditVerdictStripProps) {
   const { t } = useTranslation();
   const isRework = audit.verb === 'REWORK';
@@ -53,6 +55,9 @@ export function TaskAuditVerdictStrip({
   const canOpen = Boolean(interactive && onOpenDetails);
   const stripClass = `global-task-audit-strip ${isRework ? 'is-rework' : 'is-pass'}${canOpen ? '' : ' is-readonly'}${className ? ` ${className}` : ''}`;
 
+  const shownSummary = displaySummary?.trim()
+    || (audit.summary ? cleanGlobalTaskCardSummary(audit.summary) : '');
+
   const body = (
     <>
       <div class="global-task-audit-strip-header">
@@ -79,7 +84,7 @@ export function TaskAuditVerdictStrip({
         )}
       </div>
       {audit.summary && (
-        <div class="global-task-audit-strip-summary" title={audit.summary}>{audit.summary}</div>
+        <div class="global-task-audit-strip-summary" title={audit.summary}>{shownSummary}</div>
       )}
     </>
   );

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { isSubSessionRecord } from '@shared/agent-types.js';
 import { parseAliasMarkers } from '@shared/alias-types.js';
 import {
+  cleanGlobalTaskCardSummary,
   computeGlobalTaskCompletionStats,
   isGlobalTaskServerSessionScoped,
   isNoAuditorSentinel,
@@ -14,6 +15,13 @@ import {
   type GlobalTaskSummaryRow,
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
+import {
+  buildTaskSummaryFingerprint,
+  getCachedNativeProTaskSummary,
+  isNativeProTaskSummarySupported,
+  summarizeTaskSummaryViaNativePro,
+  type NativeProTaskSummaryArgs,
+} from '../pro-extension.js';
 import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import {
   collectTaskPairTitles,
@@ -423,6 +431,52 @@ function formatUpdatedRelative(ts: number, locale: string): string {
   }
 }
 
+function collectDisplayedTaskSummaryRequests(
+  tasks: readonly GlobalTaskSummaryRow[],
+  locale: string,
+): Array<{ key: string; args: NativeProTaskSummaryArgs }> {
+  const items: Array<{ key: string; args: NativeProTaskSummaryArgs }> = [];
+  const seen = new Set<string>();
+  const pushReq = (task: GlobalTaskSummaryRow, rawText: string | undefined, round: number | undefined) => {
+    if (!rawText || !rawText.trim()) return;
+    const args: NativeProTaskSummaryArgs = {
+      taskId: task.taskId,
+      title: task.title,
+      rawText,
+      status: task.status,
+      round,
+      locale,
+    };
+    const key = buildTaskSummaryFingerprint(args);
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push({ key, args });
+  };
+  for (const task of tasks) {
+    if (task.lastAudit?.summary) {
+      pushReq(task, task.lastAudit.summary, task.lastAudit.round ?? task.round);
+    }
+    const showLiveSummary = Boolean(task.liveSummary) && (!task.lastAudit || (
+      (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
+      && task.liveSummary !== task.lastAudit.summary
+    ));
+    if (showLiveSummary) {
+      pushReq(task, task.liveSummary, task.round);
+    }
+  }
+  return items;
+}
+
+function resolveTaskCardSummaryDisplay(
+  args: NativeProTaskSummaryArgs,
+  proSummaries: Readonly<Record<string, string>>,
+): string {
+  const key = buildTaskSummaryFingerprint(args);
+  return proSummaries[key]
+    ?? getCachedNativeProTaskSummary(args)
+    ?? cleanGlobalTaskCardSummary(args.rawText);
+}
+
 function StatusFilterIcon({ filter }: { filter: GlobalTaskStatusFilter }) {
   switch (filter) {
     case 'attention':
@@ -479,6 +533,7 @@ export function GlobalTaskModeView({
   const [state, setState] = useState<GlobalTaskModeState>(() => globalTaskModeStore.getState());
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
   const [finishedExpanded, setFinishedExpanded] = useState(true);
+  const [proSummaries, setProSummaries] = useState<Record<string, string>>({});
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<Set<string>>(() => new Set());
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
   const [expandedServerFilterIds, setExpandedServerFilterIds] = useState<Set<string>>(() => new Set());
@@ -1060,6 +1115,33 @@ export function GlobalTaskModeView({
     () => filteredTasks.filter((task) => task.isTerminal),
     [filteredTasks],
   );
+
+  const summaryRequests = useMemo(() => {
+    const shown: GlobalTaskSummaryRow[] = [
+      ...(statusFilter !== 'done' ? activeTasks : []),
+      ...((statusFilter === 'done' || finishedExpanded) ? terminalTasks : []),
+    ];
+    return collectDisplayedTaskSummaryRequests(shown, locale);
+  }, [activeTasks, finishedExpanded, locale, statusFilter, terminalTasks]);
+
+  useEffect(() => {
+    if (!isNativeProTaskSummarySupported() || summaryRequests.length === 0) return;
+    let cancelled = false;
+    for (const { key, args } of summaryRequests) {
+      const cached = getCachedNativeProTaskSummary(args);
+      if (cached !== null) {
+        setProSummaries((prev) => (prev[key] === cached ? prev : { ...prev, [key]: cached }));
+        continue;
+      }
+      void summarizeTaskSummaryViaNativePro(args).then((res) => {
+        if (cancelled || !res.summarized || !res.summary) return;
+        setProSummaries((prev) => (prev[key] === res.summary ? prev : { ...prev, [key]: res.summary }));
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [summaryRequests]);
 
   const tasksByServer = useMemo(() => {
     const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
@@ -1956,6 +2038,16 @@ export function GlobalTaskModeView({
                 audit={task.lastAudit}
                 taskId={task.taskId}
                 testIdPrefix="task-mode"
+                displaySummary={task.lastAudit.summary
+                  ? resolveTaskCardSummaryDisplay({
+                      taskId: task.taskId,
+                      title: task.title,
+                      rawText: task.lastAudit.summary,
+                      status: task.status,
+                      round: task.lastAudit.round ?? task.round,
+                      locale,
+                    }, proSummaries)
+                  : undefined}
                 onOpenDetails={() => openBriefModal(task, 'audit')}
               />
             )}
@@ -1964,7 +2056,16 @@ export function GlobalTaskModeView({
               (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
               && task.liveSummary !== task.lastAudit.summary
             )) && (
-              <div class="global-task-live-summary" title={task.liveSummary}>{task.liveSummary}</div>
+              <div class="global-task-live-summary" title={task.liveSummary}>
+                {resolveTaskCardSummaryDisplay({
+                  taskId: task.taskId,
+                  title: task.title,
+                  rawText: task.liveSummary,
+                  status: task.status,
+                  round: task.round,
+                  locale,
+                }, proSummaries)}
+              </div>
             )}
 
             {latestBrainEvent && (

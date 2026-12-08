@@ -16,11 +16,16 @@ import {
   type LiveActivityStage,
   type LiveActivitySwitchTrackerSnapshot,
 } from '@shared/live-activity.js';
+import { cleanGlobalTaskCardSummary } from '@shared/global-task-mode.js';
 import { isNative, isValidServerUrl } from './native.js';
 
 export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
 export const MAX_NATIVE_PRO_ACTIVE_ITEMS = MAX_LIVE_ACTIVITY_ACTIVE_ITEMS;
 const POLISH_TIMEOUT_MS = 1500;
+const TASK_SUMMARY_TIMEOUT_MS = 8000;
+const TASK_SUMMARY_CACHE_MAX = 128;
+const TASK_SUMMARY_MAX_CONCURRENT = 2;
+const TASK_SUMMARY_FAILURE_COOLDOWN_MS = 30_000;
 export const LIVE_ACTIVITY_PLUGIN_READ_TIMEOUT_MS = 2500;
 
 export type NativeProLiveActivityStage = LiveActivityStage;
@@ -102,6 +107,14 @@ export interface NativeProPluginContract {
     project?: string;
     hotwords?: string[];
   }) => Promise<{ text?: string; polished?: boolean }>;
+  summarizeTaskSummary?: (args: {
+    taskId: string;
+    title: string;
+    rawText: string;
+    status?: string;
+    round?: number;
+    locale?: string;
+  }) => Promise<{ summary?: string; summarized?: boolean }>;
   updateLiveActivity?: (args: NativeProLiveActivitySnapshot) => Promise<void>;
   getLiveActivityPreferences?: () => Promise<{ mainSessionsOnly?: boolean }>;
   setLiveActivityPreferences?: (args: { mainSessionsOnly: boolean; locale?: string }) => Promise<void>;
@@ -243,6 +256,213 @@ export async function polishTranscriptViaNativePro(
     return text;
   } finally {
     if (timer !== null) clearTimeout(timer);
+  }
+}
+
+export interface NativeProTaskSummaryArgs {
+  taskId: string;
+  title: string;
+  rawText: string;
+  status?: string;
+  round?: number;
+  locale?: string;
+}
+
+export interface NativeProTaskSummaryResult {
+  summary: string;
+  summarized: boolean;
+}
+
+let taskSummaryPluginScope: NativeProPluginContract | null = null;
+let taskSummaryScopeEpoch = 0;
+const taskSummaryCache = new Map<string, string>();
+const taskSummaryCooldown = new Map<string, number>();
+const taskSummaryInFlight = new Map<string, Promise<NativeProTaskSummaryResult>>();
+let taskSummaryActiveCount = 0;
+const taskSummaryWaitQueue: Array<() => void> = [];
+
+function fnv1aHex(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function buildTaskSummaryFingerprint(args: NativeProTaskSummaryArgs): string {
+  const raw = typeof args.rawText === 'string' ? args.rawText.trim() : '';
+  const title = typeof args.title === 'string' ? args.title.trim() : '';
+  const status = typeof args.status === 'string' ? args.status.trim() : '';
+  const locale = typeof args.locale === 'string' ? args.locale.trim() : '';
+  const round = typeof args.round === 'number' && Number.isFinite(args.round) ? Math.floor(args.round) : 0;
+  return `${args.taskId}\u001f${status}\u001f${round}\u001f${locale}\u001f${fnv1aHex(title)}\u001f${fnv1aHex(raw)}`;
+}
+
+function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function clearTaskSummaryState(): void {
+  taskSummaryPluginScope = null;
+  taskSummaryScopeEpoch += 1;
+  taskSummaryCache.clear();
+  taskSummaryCooldown.clear();
+  taskSummaryInFlight.clear();
+  taskSummaryActiveCount = 0;
+  while (taskSummaryWaitQueue.length > 0) {
+    const wake = taskSummaryWaitQueue.shift();
+    wake?.();
+  }
+}
+
+export function resetNativeProTaskSummaryCacheForTesting(): void {
+  clearTaskSummaryState();
+}
+
+function ensureTaskSummaryPluginScope(plugin: NativeProPluginContract | null): void {
+  if (plugin === taskSummaryPluginScope) return;
+  clearTaskSummaryState();
+  taskSummaryPluginScope = plugin;
+}
+
+async function acquireTaskSummarySlot(): Promise<void> {
+  if (taskSummaryActiveCount < TASK_SUMMARY_MAX_CONCURRENT) {
+    taskSummaryActiveCount += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    taskSummaryWaitQueue.push(() => {
+      taskSummaryActiveCount += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseTaskSummarySlot(): void {
+  taskSummaryActiveCount = Math.max(0, taskSummaryActiveCount - 1);
+  if (taskSummaryActiveCount < TASK_SUMMARY_MAX_CONCURRENT && taskSummaryWaitQueue.length > 0) {
+    const next = taskSummaryWaitQueue.shift();
+    next?.();
+  }
+}
+
+export function isNativeProTaskSummarySupported(): boolean {
+  const plugin = getNativeProPlugin();
+  return Boolean(plugin && typeof plugin.summarizeTaskSummary === 'function');
+}
+
+export function getCachedNativeProTaskSummary(args: NativeProTaskSummaryArgs): string | null {
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return null;
+  ensureTaskSummaryPluginScope(plugin);
+  const key = buildTaskSummaryFingerprint(args);
+  const hit = taskSummaryCache.get(key);
+  if (hit === undefined) return null;
+  setBoundedMapEntry(taskSummaryCache, key, hit, TASK_SUMMARY_CACHE_MAX);
+  return hit;
+}
+
+/**
+ * Summarize a Task Mode card snippet through the optional native Pro on-device
+ * AI bridge with content-addressed LRU caching, single-flight deduplication,
+ * bounded concurrency, and fail-open fallback to the cleaned text.
+ */
+export async function summarizeTaskSummaryViaNativePro(
+  args: NativeProTaskSummaryArgs,
+): Promise<NativeProTaskSummaryResult> {
+  const cleanedFallback = cleanGlobalTaskCardSummary(args.rawText);
+  if (!cleanedFallback) return { summary: '', summarized: false };
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') {
+    return { summary: cleanedFallback, summarized: false };
+  }
+  ensureTaskSummaryPluginScope(plugin);
+  const scopeEpoch = taskSummaryScopeEpoch;
+  const key = buildTaskSummaryFingerprint(args);
+
+  const cached = taskSummaryCache.get(key);
+  if (cached !== undefined) {
+    setBoundedMapEntry(taskSummaryCache, key, cached, TASK_SUMMARY_CACHE_MAX);
+    return { summary: cached, summarized: true };
+  }
+
+  const cooldownUntil = taskSummaryCooldown.get(key);
+  if (cooldownUntil !== undefined) {
+    if (Date.now() < cooldownUntil) {
+      return { summary: cleanedFallback, summarized: false };
+    }
+    taskSummaryCooldown.delete(key);
+  }
+
+  const existing = taskSummaryInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const summarizeFn = plugin.summarizeTaskSummary.bind(plugin);
+  const promise = (async (): Promise<NativeProTaskSummaryResult> => {
+    if (taskSummaryActiveCount < TASK_SUMMARY_MAX_CONCURRENT) {
+      taskSummaryActiveCount += 1;
+    } else {
+      await acquireTaskSummarySlot();
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      if (scopeEpoch !== taskSummaryScopeEpoch) {
+        return { summary: cleanedFallback, summarized: false };
+      }
+      const res = await Promise.race([
+        summarizeFn({
+          taskId: args.taskId,
+          title: args.title,
+          rawText: args.rawText,
+          ...(args.status ? { status: args.status } : {}),
+          ...(typeof args.round === 'number' ? { round: args.round } : {}),
+          ...(args.locale ? { locale: args.locale } : {}),
+        }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), TASK_SUMMARY_TIMEOUT_MS);
+        }),
+      ]);
+      const aiText = res?.summarized === true && typeof res.summary === 'string' ? res.summary.trim() : '';
+      if (scopeEpoch === taskSummaryScopeEpoch && aiText) {
+        taskSummaryCooldown.delete(key);
+        setBoundedMapEntry(taskSummaryCache, key, aiText, TASK_SUMMARY_CACHE_MAX);
+        return { summary: aiText, summarized: true };
+      }
+      if (scopeEpoch === taskSummaryScopeEpoch) {
+        setBoundedMapEntry(taskSummaryCooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
+      }
+      return { summary: cleanedFallback, summarized: false };
+    } catch {
+      if (scopeEpoch === taskSummaryScopeEpoch) {
+        setBoundedMapEntry(taskSummaryCooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
+      }
+      return { summary: cleanedFallback, summarized: false };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      releaseTaskSummarySlot();
+    }
+  })();
+
+  taskSummaryInFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (taskSummaryInFlight.get(key) === promise) {
+      taskSummaryInFlight.delete(key);
+    }
   }
 }
 
@@ -435,6 +655,7 @@ function ensureLiveActivityPrefPluginScope(plugin: NativeProPluginContract | nul
 }
 
 export function resetNativeProLiveActivitySyncForTesting(): void {
+  clearTaskSummaryState();
   liveActivityPrefSyncedPlugin = null;
   liveActivityPrefScopeEpoch += 1;
   liveActivityPrefSetterQueue = Promise.resolve();

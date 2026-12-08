@@ -6,9 +6,11 @@ import { buildLiveActivityProjection } from '../../shared/live-activity.js';
 import {
   buildNativeProActiveItems,
   checkCanAddCustomServer,
+  getCachedNativeProTaskSummary,
   getNativeProLiveActivityPreferences,
   getNativeProLiveActivityPushTokens,
   hasNativeProPlugin,
+  isNativeProTaskSummarySupported,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
   noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProPaywall,
@@ -16,11 +18,13 @@ import {
   polishTranscriptViaNativePro,
   readSyncedCustomServersFromNativePro,
   resetNativeProLiveActivitySyncForTesting,
+  resetNativeProTaskSummaryCacheForTesting,
   resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
   subscribeNativeProLiveActivityToken,
+  summarizeTaskSummaryViaNativePro,
   syncNativeProPreferredLocale,
   syncCustomServersToNativePro,
   triggerNativeProHapticSignature,
@@ -103,6 +107,7 @@ describe('pro-extension thin Capacitor bridge', () => {
         ],
       })),
       polishTranscript: vi.fn(async ({ text }) => ({ text: `${text} (polished)`, polished: true })),
+      summarizeTaskSummary: vi.fn(async ({ rawText }) => ({ summary: `AI: ${rawText}`, summarized: true })),
       updateLiveActivity: vi.fn(async () => undefined),
       getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: false })),
       setLiveActivityPreferences: vi.fn(async () => undefined),
@@ -2124,5 +2129,139 @@ describe('pro-extension thin Capacitor bridge', () => {
     });
     const lastPayload = updateLiveActivity.mock.calls[1]![0] as Record<string, unknown>;
     expect('suppressCompletionAlert' in lastPayload).toBe(false);
+  });
+});
+
+describe('summarizeTaskSummaryViaNativePro', () => {
+  beforeEach(() => {
+    resetNativeProTaskSummaryCacheForTesting();
+    vi.unstubAllGlobals();
+  });
+
+  afterEach(() => {
+    resetNativeProTaskSummaryCacheForTesting();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('fails open with cleaned fallback when native Pro or summarizeTaskSummary is absent', async () => {
+    expect(isNativeProTaskSummarySupported()).toBe(false);
+    const res1 = await summarizeTaskSummaryViaNativePro({
+      taskId: 'tsk_1',
+      title: 'Fix CI',
+      rawText: 'Round 2 HEAD 7552e94b1b4f473876fca4979d901a99ee9dad76 Working tree clean; Fixed race condition',
+    });
+    expect(res1).toEqual({ summary: 'Fixed race condition', summarized: false });
+
+    vi.stubGlobal('Capacitor', { isNativePlatform: () => true, Plugins: { ImcodesPro: {} } });
+    expect(isNativeProTaskSummarySupported()).toBe(false);
+    const res2 = await summarizeTaskSummaryViaNativePro({
+      taskId: 'tsk_1',
+      title: 'Fix CI',
+      rawText: '第一轮审计 1009cbd43601f145a402b1e14c2fbf72eb6f2a6a。3项验收通过。',
+    });
+    expect(res2).toEqual({ summary: '3项验收通过。', summarized: false });
+  });
+
+  it('caches positive results by content fingerprint, deduplicates in-flight requests, and re-summarizes on change', async () => {
+    let resolvePending: ((v: { summary?: string; summarized?: boolean }) => void) | null = null;
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => {
+      if (rawText.includes('slow-inflight') && !resolvePending) {
+        return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+          resolvePending = resolve;
+        });
+      }
+      return { summary: `Concise: ${rawText}`, summarized: true };
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    expect(isNativeProTaskSummarySupported()).toBe(true);
+
+    // Single-flight deduplication for concurrent identical calls
+    const baseArgs = {
+      taskId: 'tsk_cache',
+      title: 'Cache test',
+      rawText: 'slow-inflight details',
+      status: 'in_audit',
+      round: 1,
+      locale: 'en-US',
+    };
+    const p1 = summarizeTaskSummaryViaNativePro(baseArgs);
+    const p2 = summarizeTaskSummaryViaNativePro(baseArgs);
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+    resolvePending!({ summary: 'Concise AI summary', summarized: true });
+    expect(await p1).toEqual({ summary: 'Concise AI summary', summarized: true });
+    expect(await p2).toEqual({ summary: 'Concise AI summary', summarized: true });
+
+    // Cached repeat call & synchronous cache peek do NOT call plugin again
+    expect(getCachedNativeProTaskSummary(baseArgs)).toBe('Concise AI summary');
+    expect(await summarizeTaskSummaryViaNativePro(baseArgs)).toEqual({
+      summary: 'Concise AI summary',
+      summarized: true,
+    });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+
+    // Changing round or rawText invalidates fingerprint and calls plugin again
+    const nextRound = await summarizeTaskSummaryViaNativePro({ ...baseArgs, round: 2 });
+    expect(nextRound).toEqual({ summary: 'Concise: slow-inflight details', summarized: true });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds concurrency to 2 and does not positively cache failed or unsummarized responses', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const resolvers: Array<() => void> = [];
+    const summarizeTaskSummary = vi.fn(async ({ taskId, rawText }: { taskId: string; rawText: string }) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>((resolve) => resolvers.push(resolve));
+      active -= 1;
+      if (taskId === 'tsk_fail') return { summary: '', summarized: false };
+      if (taskId === 'tsk_throw') throw new Error('model busy');
+      return { summary: `AI:${rawText}`, summarized: true };
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    const pending = [
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_a', title: 'A', rawText: 'Alpha task details' }),
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_b', title: 'B', rawText: 'Beta task details' }),
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_fail', title: 'C', rawText: 'Round 1 HEAD a1b2c3d4e5f6 clean, C text' }),
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_throw', title: 'D', rawText: 'Delta fallback text' }),
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_e', title: 'E', rawText: 'Epsilon text' }),
+    ];
+
+    // Wait for first 2 slots to enter
+    await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+    expect(maxActive).toBe(2);
+    for (let i = 0; i < 5; i += 1) {
+      await vi.waitFor(() => expect(resolvers.length).toBeGreaterThan(i));
+      resolvers[i]!();
+    }
+    const results = await Promise.all(pending);
+    expect(maxActive).toBe(2);
+    expect(results[0]).toEqual({ summary: 'AI:Alpha task details', summarized: true });
+    expect(results[2]).toEqual({ summary: 'C text', summarized: false });
+    expect(results[3]).toEqual({ summary: 'Delta fallback text', summarized: false });
+    expect(results[4]).toEqual({ summary: 'AI:Epsilon text', summarized: true });
+    expect(getCachedNativeProTaskSummary({ taskId: 'tsk_fail', title: 'C', rawText: 'Round 1 HEAD a1b2c3d4e5f6 clean, C text' })).toBeNull();
+    expect(getCachedNativeProTaskSummary({ taskId: 'tsk_throw', title: 'D', rawText: 'Delta fallback text' })).toBeNull();
+
+    // Evicts oldest LRU entries beyond 128 without unbounded growth
+    const lruPlugin = vi.fn(async ({ rawText }: { rawText: string }) => ({ summary: `S:${rawText}`, summarized: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary: lruPlugin } },
+    });
+    for (let i = 0; i < 130; i += 1) {
+      await summarizeTaskSummaryViaNativePro({ taskId: `tsk_lru_${i}`, title: 'T', rawText: `Raw ${i}` });
+    }
+    expect(getCachedNativeProTaskSummary({ taskId: 'tsk_lru_0', title: 'T', rawText: 'Raw 0' })).toBeNull();
+    expect(getCachedNativeProTaskSummary({ taskId: 'tsk_lru_129', title: 'T', rawText: 'Raw 129' })).toBe('S:Raw 129');
   });
 });
