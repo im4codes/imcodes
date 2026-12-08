@@ -57,9 +57,10 @@ export function createControlledNodeInstallCommandRoutes(
       arch: string;
       artifact_sha256: string;
       abi_profile?: unknown;
+      with_remote_desktop?: boolean;
       encrypted_code?: string | null;
     }>(
-      `SELECT os, arch, artifact_sha256, abi_profile, encrypted_code
+      `SELECT os, arch, artifact_sha256, abi_profile, with_remote_desktop, encrypted_code
        FROM controlled_node_enrollments_v2
       WHERE install_code_hash = $1
         AND revoked_at IS NULL
@@ -87,14 +88,27 @@ export function createControlledNodeInstallCommandRoutes(
       windowsAuthenticodeSignerSha256 = verified.descriptor.authenticodeSignerSha256;
     }
 
-    let withRemoteDesktop = false;
-    if (row.os === 'linux' && row.arch === 'x64' && row.encrypted_code && c.env.BOT_ENCRYPTION_KEY) {
-      try {
-        const decrypted = decryptBotConfig(row.encrypted_code, c.env.BOT_ENCRYPTION_KEY);
-        withRemoteDesktop = decrypted.withRemoteDesktop === 'true';
-      } catch {
-        // Legacy or test-seeded rows without encrypted_code safely stay headless.
-        withRemoteDesktop = false;
+    const supportsLinuxRd = row.os === 'linux' && row.arch === 'x64';
+    const columnWithRemoteDesktop = Boolean(row.with_remote_desktop);
+    if (columnWithRemoteDesktop && !supportsLinuxRd) {
+      return c.text('not found\n', 404);
+    }
+    const withRemoteDesktop = supportsLinuxRd && columnWithRemoteDesktop;
+    if (supportsLinuxRd && row.encrypted_code && row.encrypted_code !== 'test-only') {
+      if (!c.env.BOT_ENCRYPTION_KEY) {
+        if (withRemoteDesktop) {
+          return c.text('service unavailable\n', 503);
+        }
+      } else {
+        try {
+          const decrypted = decryptBotConfig(row.encrypted_code, c.env.BOT_ENCRYPTION_KEY);
+          const payloadWithRemoteDesktop = decrypted.withRemoteDesktop === 'true';
+          if (payloadWithRemoteDesktop !== withRemoteDesktop) {
+            return c.text('not found\n', 404);
+          }
+        } catch {
+          return c.text('service unavailable\n', 503);
+        }
       }
     }
 

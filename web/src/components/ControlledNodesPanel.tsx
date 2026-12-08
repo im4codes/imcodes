@@ -177,6 +177,50 @@ function formatPresenceTimestamp(value: number | undefined, formatter: Intl.Date
   return formatter.format(value);
 }
 
+type EditionKeyFlagSetter = (updater: (prev: Partial<Record<string, boolean>>) => Partial<Record<string, boolean>>) => void;
+
+function setEditionFlag(setter: EditionKeyFlagSetter, key: string, active: boolean): void {
+  setter((prev) => {
+    if (active) {
+      if (prev[key]) return prev;
+      return { ...prev, [key]: true };
+    }
+    if (!prev[key]) return prev;
+    const next = { ...prev };
+    delete next[key];
+    return next;
+  });
+}
+
+function scheduleEditionFlash(
+  setter: EditionKeyFlagSetter,
+  timers: Map<string, ReturnType<typeof setTimeout>>,
+  key: string,
+  durationMs = 4000,
+): void {
+  const existing = timers.get(key);
+  if (existing) clearTimeout(existing);
+  setEditionFlag(setter, key, true);
+  const timer = setTimeout(() => {
+    timers.delete(key);
+    setEditionFlag(setter, key, false);
+  }, durationMs);
+  timers.set(key, timer);
+}
+
+function clearEditionFlash(
+  setter: EditionKeyFlagSetter,
+  timers: Map<string, ReturnType<typeof setTimeout>>,
+  key: string,
+): void {
+  const existing = timers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    timers.delete(key);
+  }
+  setEditionFlag(setter, key, false);
+}
+
 function isLinuxX64Target(target: ControlledNodeArtifactSelection): boolean {
   return target.os === 'linux' && target.arch === 'x64';
 }
@@ -490,7 +534,7 @@ export function ControlledNodesPanel({
   const [availLoading, setAvailLoading] = useState(true);
   const [availError, setAvailError] = useState<string | null>(null);
 
-  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [downloadingKeys, setDownloadingKeys] = useState<Partial<Record<string, boolean>>>({});
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [linuxX64WithRemoteDesktop, setLinuxX64WithRemoteDesktop] = useState(false);
   // Three things that were stacked on one scrolling page: the machines you can
@@ -535,19 +579,20 @@ export function ControlledNodesPanel({
   const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup();
 
   const [ticketExpiryByKey, setTicketExpiryByKey] = useState<Partial<Record<string, number>>>({});
-  const [linkingKey, setLinkingKey] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [revokingLinkKey, setRevokingLinkKey] = useState<string | null>(null);
-  const [revokedLinkKey, setRevokedLinkKey] = useState<string | null>(null);
-  const [commandKey, setCommandKey] = useState<string | null>(null);
-  const [copiedCommandKey, setCopiedCommandKey] = useState<string | null>(null);
+  const [linkingKeys, setLinkingKeys] = useState<Partial<Record<string, boolean>>>({});
+  const [copiedKeys, setCopiedKeys] = useState<Partial<Record<string, boolean>>>({});
+  const [revokingLinkKeys, setRevokingLinkKeys] = useState<Partial<Record<string, boolean>>>({});
+  const [revokedLinkKeys, setRevokedLinkKeys] = useState<Partial<Record<string, boolean>>>({});
+  const [commandKeys, setCommandKeys] = useState<Partial<Record<string, boolean>>>({});
+  const [copiedCommandKeys, setCopiedCommandKeys] = useState<Partial<Record<string, boolean>>>({});
   const [linkExpiryByKey, setLinkExpiryByKey] = useState<Partial<Record<string, number>>>({});
   const [copiedNodeServerId, setCopiedNodeServerId] = useState<string | null>(null);
   const [copiedLinkServerId, setCopiedLinkServerId] = useState<string | null>(null);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedLinkTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const copiedCommandTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const copiedNodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copiedLinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const revokedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revokedLinkTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   useEffect(() => () => {
     if (copiedNodeTimerRef.current) clearTimeout(copiedNodeTimerRef.current);
@@ -1082,18 +1127,23 @@ export function ControlledNodesPanel({
     }
   }, [machineScopeArgs, refreshPresence, t]);
 
-  const onDownload = async (target: ControlledNodeArtifactSelection) => {
-    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+  const onDownload = async (
+    target: ControlledNodeArtifactSelection,
+    explicitWithRemoteDesktop?: boolean,
+  ) => {
+    const withRemoteDesktop = isLinuxX64Target(target)
+      && (explicitWithRemoteDesktop ?? linuxX64WithRemoteDesktop);
     const key = artifactEditionKey(target, withRemoteDesktop);
+    if (downloadingKeys[key]) return;
     setDownloadError(null);
-    setDownloadingKey(key);
+    setEditionFlag(setDownloadingKeys, key, true);
     let desktopWindow: Window | null = null;
     if (!isNative()) {
       try {
         desktopWindow = beginControlledNodeDesktopDownload();
       } catch (err) {
         setDownloadError(t(controlledNodeDownloadErrorKey(err)));
-        setDownloadingKey(null);
+        setEditionFlag(setDownloadingKeys, key, false);
         return;
       }
     }
@@ -1111,15 +1161,19 @@ export function ControlledNodesPanel({
     } catch (err) {
       setDownloadError(t(controlledNodeDownloadErrorKey(err)));
     } finally {
-      setDownloadingKey(null);
+      setEditionFlag(setDownloadingKeys, key, false);
     }
   };
 
   // Clearing the "Copied" flash on unmount keeps the timer from calling
   // setState against a torn-down component when the panel closes quickly.
   useEffect(() => () => {
-    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-    if (revokedTimerRef.current) clearTimeout(revokedTimerRef.current);
+    for (const timer of copiedLinkTimersRef.current.values()) clearTimeout(timer);
+    copiedLinkTimersRef.current.clear();
+    for (const timer of copiedCommandTimersRef.current.values()) clearTimeout(timer);
+    copiedCommandTimersRef.current.clear();
+    for (const timer of revokedLinkTimersRef.current.values()) clearTimeout(timer);
+    revokedLinkTimersRef.current.clear();
   }, []);
 
   /**
@@ -1138,12 +1192,16 @@ export function ControlledNodesPanel({
    * shell beats driving a browser. The command carries a short code rather than
    * the download ticket, so it can be read off a screen or dictated.
    */
-  const onCopyInstallCommand = async (target: ControlledNodeArtifactSelection) => {
-    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+  const onCopyInstallCommand = async (
+    target: ControlledNodeArtifactSelection,
+    explicitWithRemoteDesktop?: boolean,
+  ) => {
+    const withRemoteDesktop = isLinuxX64Target(target)
+      && (explicitWithRemoteDesktop ?? linuxX64WithRemoteDesktop);
     const key = artifactEditionKey(target, withRemoteDesktop);
-    if (commandKey) return;
+    if (commandKeys[key]) return;
     setDownloadError(null);
-    setCommandKey(key);
+    setEditionFlag(setCommandKeys, key, true);
     try {
       // The clipboard is engaged BEFORE the mint is awaited. iOS only lets a
       // page write to the clipboard while the tap still counts, and awaiting
@@ -1164,28 +1222,27 @@ export function ControlledNodesPanel({
         setDownloadError(t('controlled_nodes.copy_install_command_clipboard_error'));
         return;
       }
-      setCopiedCommandKey(key);
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = setTimeout(() => {
-        setCopiedCommandKey(null);
-        copiedTimerRef.current = null;
-      }, 4000);
+      scheduleEditionFlash(setCopiedCommandKeys, copiedCommandTimersRef.current, key);
     } catch (err) {
       const errorKey = controlledNodeDownloadErrorKey(err);
       setDownloadError(t(errorKey === 'controlled_nodes.download_error'
         ? 'controlled_nodes.copy_install_command_error'
         : errorKey));
     } finally {
-      setCommandKey(null);
+      setEditionFlag(setCommandKeys, key, false);
     }
   };
 
-  const onCopyInstallLink = async (target: ControlledNodeArtifactSelection) => {
-    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+  const onCopyInstallLink = async (
+    target: ControlledNodeArtifactSelection,
+    explicitWithRemoteDesktop?: boolean,
+  ) => {
+    const withRemoteDesktop = isLinuxX64Target(target)
+      && (explicitWithRemoteDesktop ?? linuxX64WithRemoteDesktop);
     const key = artifactEditionKey(target, withRemoteDesktop);
-    if (linkingKey) return;
+    if (linkingKeys[key]) return;
     setDownloadError(null);
-    setLinkingKey(key);
+    setEditionFlag(setLinkingKeys, key, true);
     try {
       // Same as the command button above: engage the clipboard inside the tap.
       const minting = withRemoteDesktop
@@ -1211,13 +1268,8 @@ export function ControlledNodesPanel({
         else next[key] = link.expiresAt;
         return next;
       });
-      setRevokedLinkKey((current) => current === key ? null : current);
-      setCopiedKey(key);
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = setTimeout(() => {
-        setCopiedKey(null);
-        copiedTimerRef.current = null;
-      }, 4000);
+      clearEditionFlash(setRevokedLinkKeys, revokedLinkTimersRef.current, key);
+      scheduleEditionFlash(setCopiedKeys, copiedLinkTimersRef.current, key);
       void listControlledNodeRemoteInstallLinks().then(setRemoteLinks).catch(() => {});
     } catch (err) {
       const errorKey = controlledNodeDownloadErrorKey(err);
@@ -1225,16 +1277,20 @@ export function ControlledNodesPanel({
         ? 'controlled_nodes.copy_install_link_error'
         : errorKey));
     } finally {
-      setLinkingKey(null);
+      setEditionFlag(setLinkingKeys, key, false);
     }
   };
 
-  const onRevokeInstallLink = async (target: ControlledNodeArtifactSelection) => {
-    const withRemoteDesktop = isLinuxX64Target(target) && linuxX64WithRemoteDesktop;
+  const onRevokeInstallLink = async (
+    target: ControlledNodeArtifactSelection,
+    explicitWithRemoteDesktop?: boolean,
+  ) => {
+    const withRemoteDesktop = isLinuxX64Target(target)
+      && (explicitWithRemoteDesktop ?? linuxX64WithRemoteDesktop);
     const key = artifactEditionKey(target, withRemoteDesktop);
-    if (revokingLinkKey || revokingStaleTicketId) return;
+    if (revokingLinkKeys[key]) return;
     if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
-    setRevokingLinkKey(key);
+    setEditionFlag(setRevokingLinkKeys, key, true);
     setDownloadError(null);
     try {
       const revoked = await (withRemoteDesktop
@@ -1251,23 +1307,18 @@ export function ControlledNodesPanel({
         delete next[key];
         return next;
       });
-      setCopiedKey((current) => current === key ? null : current);
+      clearEditionFlash(setCopiedKeys, copiedLinkTimersRef.current, key);
       if (!revoked) {
-        setRevokedLinkKey((current) => current === key ? null : current);
+        clearEditionFlash(setRevokedLinkKeys, revokedLinkTimersRef.current, key);
         setDownloadError(t('controlled_nodes.revoke_install_link_none'));
       } else {
-        setRevokedLinkKey(key);
-        if (revokedTimerRef.current) clearTimeout(revokedTimerRef.current);
-        revokedTimerRef.current = setTimeout(() => {
-          setRevokedLinkKey(null);
-          revokedTimerRef.current = null;
-        }, 4000);
+        scheduleEditionFlash(setRevokedLinkKeys, revokedLinkTimersRef.current, key);
       }
       void listControlledNodeRemoteInstallLinks().then(setRemoteLinks).catch(() => {});
     } catch {
       setDownloadError(t('controlled_nodes.revoke_install_link_error'));
     } finally {
-      setRevokingLinkKey(null);
+      setEditionFlag(setRevokingLinkKeys, key, false);
     }
   };
 
@@ -1280,7 +1331,7 @@ export function ControlledNodesPanel({
   );
 
   const onRevokeStaleInstallLink = async (link: ControlledNodeRemoteLinkMetadata) => {
-    if (revokingLinkKey || revokingStaleTicketId) return;
+    if (revokingStaleTicketId) return;
     if (!isControlledNodeOs(link.os) || !isControlledNodeArtifactArch(link.arch)) return;
     if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
     setRevokingStaleTicketId(link.ticketId);
@@ -2607,13 +2658,13 @@ export function ControlledNodesPanel({
             const key = artifactEditionKey(target, rowWithRemoteDesktop);
             const meta = artifactMetaLine(findArtifactForTarget(artifacts, target), t, target, rowWithRemoteDesktop);
             const expiry = ticketExpiryByKey[key];
-            const isDownloading = downloadingKey === key;
-            const isLinking = linkingKey === key;
-            const isCopied = copiedKey === key;
-            const isRevokingLink = revokingLinkKey === key;
-            const isRevokedLink = revokedLinkKey === key;
-            const isCommanding = commandKey === key;
-            const isCommandCopied = copiedCommandKey === key;
+            const isDownloading = Boolean(downloadingKeys[key]);
+            const isLinking = Boolean(linkingKeys[key]);
+            const isCopied = Boolean(copiedKeys[key]);
+            const isRevokingLink = Boolean(revokingLinkKeys[key]);
+            const isRevokedLink = Boolean(revokedLinkKeys[key]);
+            const isCommanding = Boolean(commandKeys[key]);
+            const isCommandCopied = Boolean(copiedCommandKeys[key]);
             const linkExpiry = linkExpiryByKey[key];
             const rowBusy = isDownloading || isLinking || isRevokingLink || isCommanding;
             const platform = PLATFORM_PRESENTATION[target.os];
@@ -2690,7 +2741,7 @@ export function ControlledNodesPanel({
                     class="controlled-nodes-download-btn"
                     disabled={rowBusy}
                     title={downloadLabel(target, t)}
-                    onClick={() => onDownload(target)}
+                    onClick={() => onDownload(target, rowWithRemoteDesktop)}
                   >
                     <span>{isDownloading
                       ? t('controlled_nodes.loading_download')
@@ -2703,7 +2754,7 @@ export function ControlledNodesPanel({
                     disabled={rowBusy}
                     title={t('controlled_nodes.copy_install_link_hint')}
                     aria-live="polite"
-                    onClick={() => void onCopyInstallLink(target)}
+                    onClick={() => void onCopyInstallLink(target, rowWithRemoteDesktop)}
                   >
                     {isLinking
                       ? t('controlled_nodes.copy_install_link_pending')
@@ -2717,7 +2768,7 @@ export function ControlledNodesPanel({
                     disabled={rowBusy}
                     title={t('controlled_nodes.copy_install_command_hint')}
                     aria-live="polite"
-                    onClick={() => void onCopyInstallCommand(target)}
+                    onClick={() => void onCopyInstallCommand(target, rowWithRemoteDesktop)}
                   >
                     {isCommanding
                       ? t('controlled_nodes.copy_install_command_pending')
@@ -2731,7 +2782,7 @@ export function ControlledNodesPanel({
                     disabled={rowBusy}
                     title={t('controlled_nodes.revoke_install_link_hint')}
                     aria-live="polite"
-                    onClick={() => void onRevokeInstallLink(target)}
+                    onClick={() => void onRevokeInstallLink(target, rowWithRemoteDesktop)}
                   >
                     {isRevokingLink
                       ? t('controlled_nodes.revoke_install_link_pending')
@@ -2784,7 +2835,7 @@ export function ControlledNodesPanel({
                       type="button"
                       class="controlled-nodes-revoke-stale-link-btn"
                       data-testid={`controlled-nodes-revoke-stale-link-${link.ticketId}`}
-                      disabled={Boolean(revokingLinkKey || revokingStaleTicketId)}
+                      disabled={Boolean(revokingStaleTicketId)}
                       onClick={() => void onRevokeStaleInstallLink(link)}
                     >
                       {isBusy ? t('controlled_nodes.revoke_install_link_pending') : t('controlled_nodes.revoke_install_link')}

@@ -4660,4 +4660,145 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       confirmSpy.mockRestore();
     }
   });
+
+  it('keeps async in-flight busy and completion states independent when toggling Linux x64 editions mid-flight', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    installClipboardStub();
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+    try {
+      const dlHeadless = deferred<{ version: 2; ticket: string; ticketId: string; expiresAt: number | null; abiProfile: string; sha256: string; sizeBytes: number; filename: string; os: string; arch: string }>();
+      const dlRd = deferred<{ version: 2; ticket: string; ticketId: string; expiresAt: number | null; abiProfile: string; sha256: string; sizeBytes: number; filename: string; os: string; arch: string }>();
+      const linkHeadless = deferred<{ url: string; expiresAt: number | null; ticketId: string }>();
+      const linkRd = deferred<{ url: string; expiresAt: number | null; ticketId: string }>();
+      const cmdHeadless = deferred<{ command: string; expiresAt: number; ticketId: string }>();
+      const cmdRd = deferred<{ command: string; expiresAt: number; ticketId: string }>();
+      const revHeadless = deferred<boolean>();
+      const revRd = deferred<boolean>();
+
+      downloadControlledNodeExecutable.mockImplementation((_t: unknown, _team: unknown, opts?: { withRemoteDesktop?: boolean }) => (
+        (opts?.withRemoteDesktop ? dlRd.promise : dlHeadless.promise) as never
+      ));
+      createControlledNodeRemoteInstallLink.mockImplementation((_t: unknown, _h: unknown, _team: unknown, opts?: { withRemoteDesktop?: boolean }) => (
+        (opts?.withRemoteDesktop ? linkRd.promise : linkHeadless.promise) as never
+      ));
+      createControlledNodeInstallCommand.mockImplementation((_t: unknown, _h: unknown, _team: unknown, opts?: { withRemoteDesktop?: boolean }) => (
+        (opts?.withRemoteDesktop ? cmdRd.promise : cmdHeadless.promise) as never
+      ));
+      revokeControlledNodeRemoteInstallLink.mockImplementation((_t: unknown, _h: unknown, _team: unknown, _tid: unknown, opts?: { withRemoteDesktop?: boolean }) => (
+        (opts?.withRemoteDesktop ? revRd.promise : revHeadless.promise) as never
+      ));
+
+      const view = renderInstallTab();
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-testid="controlled-nodes-linux-edition-toggle"]')).not.toBeNull();
+      });
+
+      const linuxCard = view.container.querySelector('.controlled-nodes-download-item.is-linux')!;
+      const dlBtn = linuxCard.querySelector('.controlled-nodes-download-btn') as HTMLButtonElement;
+      const linkBtn = linuxCard.querySelector('.controlled-nodes-copy-link-btn') as HTMLButtonElement;
+      const cmdBtn = linuxCard.querySelector('.controlled-nodes-copy-command-btn') as HTMLButtonElement;
+      const revBtn = linuxCard.querySelector('.controlled-nodes-revoke-link-btn') as HTMLButtonElement;
+
+      // 1. Concurrent Download: start Headless -> switch to RD (must remain enabled!) -> start RD -> resolve Headless first (must NOT clear RD busy!).
+      fireEvent.click(dlBtn);
+      await waitFor(() => expect(dlBtn.disabled).toBe(true));
+
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+      expect(dlBtn.disabled).toBe(false);
+      fireEvent.click(dlBtn);
+      await waitFor(() => expect(dlBtn.disabled).toBe(true));
+
+      dlHeadless.resolve({
+        version: 2, ticket: 't-hl', ticketId: 'tid-hl', expiresAt: 1_700_000_000_000,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE, sha256: 'a'.repeat(64), sizeBytes: 100,
+        filename: 'imcodes-edge-linux', os: 'linux', arch: 'x64',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      // RD download is STILL in flight on RD view!
+      expect(dlBtn.disabled).toBe(true);
+      expect(dlBtn.textContent).toContain('controlled_nodes.loading_download');
+
+      // Headless view shows finished expiry even while RD is still busy!
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+      expect(dlBtn.disabled).toBe(false);
+      expect(linuxCard.querySelector('.controlled-nodes-ticket-expiry')).not.toBeNull();
+
+      // Resolve RD -> RD gets its own expiry and clears RD busy.
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+      dlRd.resolve({
+        version: 2, ticket: 't-rd', ticketId: 'tid-rd', expiresAt: 1_700_000_500_000,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE, sha256: 'b'.repeat(64), sizeBytes: 200,
+        filename: 'imcodes-edge-linux-desktop', os: 'linux', arch: 'x64',
+      });
+      await waitFor(() => expect(dlBtn.disabled).toBe(false));
+      expect(linuxCard.querySelector('.controlled-nodes-ticket-expiry')).not.toBeNull();
+
+      // 2. Concurrent Copy Link + Copy Command across editions: start both on Headless -> switch to RD -> start both on RD (no global guard block!).
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+      fireEvent.click(linkBtn);
+      await waitFor(() => expect(linkBtn.disabled).toBe(true));
+
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+      expect(linkBtn.disabled).toBe(false);
+      fireEvent.click(linkBtn);
+      await waitFor(() => expect(linkBtn.disabled).toBe(true));
+
+      linkRd.resolve({ url: 'https://rd.link', expiresAt: null, ticketId: 'l-rd' });
+      await waitFor(() => {
+        expect(linkBtn.textContent).toBe('controlled_nodes.copy_install_link_copied');
+      });
+
+      // Switch back to Headless: Headless link is STILL busy (RD finish didn't clear it), and resolve it cleanly.
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+      expect(linkBtn.textContent).toBe('controlled_nodes.copy_install_link_pending');
+      linkHeadless.resolve({ url: 'https://hl.link', expiresAt: null, ticketId: 'l-hl' });
+      await waitFor(() => {
+        expect(linkBtn.textContent).toBe('controlled_nodes.copy_install_link_copied');
+      });
+
+      // Both editions retain independent Copied feedback after resolving.
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+      expect(linkBtn.textContent).toBe('controlled_nodes.copy_install_link_copied');
+
+      // 3. Concurrent Copy Command & Revoke Link across editions.
+      fireEvent.click(cmdBtn);
+      await waitFor(() => expect(cmdBtn.disabled).toBe(true));
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+      expect(cmdBtn.disabled).toBe(false);
+      fireEvent.click(cmdBtn);
+      await waitFor(() => expect(cmdBtn.disabled).toBe(true));
+
+      cmdHeadless.resolve({ command: 'curl hl | sh', expiresAt: 1_700_000_000_000, ticketId: 'c-hl' });
+      await waitFor(() => expect(cmdBtn.textContent).toBe('controlled_nodes.copy_install_command_copied'));
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+      expect(cmdBtn.textContent).toBe('controlled_nodes.copy_install_command_pending');
+      cmdRd.resolve({ command: 'curl rd | sh', expiresAt: 1_700_000_000_000, ticketId: 'c-rd' });
+      await waitFor(() => expect(cmdBtn.textContent).toBe('controlled_nodes.copy_install_command_copied'));
+
+      fireEvent.click(revBtn);
+      await waitFor(() => expect(revBtn.disabled).toBe(true));
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+      expect(revBtn.disabled).toBe(false);
+      fireEvent.click(revBtn);
+      await waitFor(() => expect(revBtn.disabled).toBe(true));
+
+      revHeadless.resolve(true);
+      await waitFor(() => expect(revBtn.textContent).toBe('controlled_nodes.revoke_install_link_done'));
+      fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+      expect(revBtn.textContent).toBe('controlled_nodes.revoke_install_link_pending');
+      revRd.resolve(true);
+      await waitFor(() => expect(revBtn.textContent).toBe('controlled_nodes.revoke_install_link_done'));
+    } finally {
+      removeClipboardStub();
+      confirmSpy.mockRestore();
+      downloadControlledNodeExecutable.mockReset();
+      createControlledNodeRemoteInstallLink.mockReset();
+      createControlledNodeInstallCommand.mockReset();
+      revokeControlledNodeRemoteInstallLink.mockReset();
+    }
+  });
 });

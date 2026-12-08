@@ -350,6 +350,7 @@ beforeEach(async () => {
 });
 
 function buildApp(options: {
+  dbOverride?: Database;
   serverUrl?: string | null;
   allowedOrigins?: string;
   resolvedHost?: string;
@@ -361,7 +362,7 @@ function buildApp(options: {
   app.use('*', async (c, next) => {
     const serverUrl = options.serverUrl === undefined ? 'http://localhost' : options.serverUrl;
     (c as unknown as { env: Record<string, unknown> }).env = {
-      DB: db,
+      DB: options.dbOverride ?? db,
       BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
       JWT_SIGNING_KEY: 'unused',
       ...(serverUrl === null ? {} : { SERVER_URL: serverUrl }),
@@ -1215,6 +1216,76 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     expect((await app.request('/api/enroll/v2/download', {
       headers: { authorization: `Bearer ${groupedHeadless.ticket}` },
     })).status).toBe(200);
+  });
+
+  it('fails closed on GET /i/:code for RD tickets when encryption key is unavailable, ciphertext corrupt, or edition mismatches, while serving legacy headless rows deterministically', async () => {
+    const app = buildApp();
+    app.route('/i', controlledNodeInstallCommandRoutes);
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    // Mint an RD install_command ticket
+    const rdMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        version: 2,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+        withRemoteDesktop: true,
+      }),
+    });
+    expect(rdMint.status).toBe(200);
+    const rdBody = await rdMint.json() as { ticketId: string; installCode: string; installScriptSha256: string };
+
+    // 1. Without BOT_ENCRYPTION_KEY, an RD ticket with encrypted metadata MUST fail closed (503), NEVER return 200 headless script!
+    const noKeyApp = new Hono();
+    noKeyApp.use('*', async (c, next) => {
+      (c as unknown as { env: Record<string, unknown> }).env = {
+        DB: db, SERVER_URL: 'http://localhost', NODE_ENV: 'development',
+      };
+      await next();
+    });
+    noKeyApp.route('/i', controlledNodeInstallCommandRoutes);
+    const missingKeyRes = await noKeyApp.request(`/i/${rdBody.installCode}`);
+    expect(missingKeyRes.status).toBe(503);
+
+    // 2. Legacy/pre-142 headless row without encrypted RD metadata (even without BOT_ENCRYPTION_KEY) deterministically renders headless 200.
+    const legacyCode = 'HEADK2345678';
+    const legacyEnc = encryptBotConfig({
+      enrollCode: hex(32),
+      codeHash: sha256(hex(32)),
+      os: 'linux',
+      arch: 'x64',
+      serverUrl: 'http://localhost',
+    }, TEST_ENCRYPTION_KEY);
+    await db.execute(
+      `INSERT INTO controlled_node_enrollments_v2
+         (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code,
+          delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+          created_at, install_code_hash, abi_profile, abi_variants, with_remote_desktop)
+       VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, 'install_command', 0, NULL, $6, NULL, TRUE, $7, $8, 'modern', '{}'::jsonb, FALSE)`,
+      [sha256(hex(32)), sha256(hex(32)), userId, sha256(FAKE_BINARY), legacyEnc, Date.now() + 60_000, Date.now(), sha256(legacyCode)],
+    );
+    const legacyNoKeyRes = await noKeyApp.request(`/i/${legacyCode}`);
+    expect(legacyNoKeyRes.status).toBe(200);
+    expect(await legacyNoKeyRes.text()).not.toContain('--with-remote-desktop');
+
+    // 3. Column/encrypted metadata edition mismatch fails closed (404), and corrupt ciphertext fails closed (503) — never returns opposite edition!
+    await db.execute(
+      'UPDATE controlled_node_enrollments_v2 SET with_remote_desktop = FALSE WHERE id = $1',
+      [rdBody.ticketId],
+    );
+    expect((await app.request(`/i/${rdBody.installCode}`)).status).toBe(404);
+
+    await db.execute(
+      "UPDATE controlled_node_enrollments_v2 SET with_remote_desktop = TRUE, encrypted_code = 'corrupt-ciphertext' WHERE id = $1",
+      [rdBody.ticketId],
+    );
+    expect((await app.request(`/i/${rdBody.installCode}`)).status).toBe(503);
   });
 
   it('keeps the default and every unknown delivery on the short browser window', async () => {
@@ -7212,6 +7283,261 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     } finally {
       await conn1.close();
       await conn2.close();
+    }
+  });
+
+  it('upgrades pre-142 PG18 schema with active/revoked rows cleanly, recovers invalid concurrent desktop index on retry, preserves pre-142 rolling SQL, and serializes concurrent mints of both editions', async () => {
+    const isoDbName = `enroll_mig142_${hex(4)}`;
+    const migrationsDir = join(process.cwd(), 'src/db/migrations');
+    const resolvedMigrationsDir = (await readdir(migrationsDir).catch(() => null))
+      ? migrationsDir
+      : join(process.cwd(), 'server/src/db/migrations');
+    const pre142Dir = await mkdtemp(join(tmpdir(), 'imcodes-pre142-'));
+    const migrationFiles = (await readdir(resolvedMigrationsDir))
+      .filter((f) => f.endsWith('.sql'))
+      .sort((a, b) => a.localeCompare(b));
+    for (const file of migrationFiles.filter((name) => !name.startsWith('142_'))) {
+      await symlink(join(resolvedMigrationsDir, file), join(pre142Dir, file));
+    }
+
+    await db.exec(`CREATE DATABASE "${isoDbName}"`);
+    const baseUrl = new URL(process.env.TEST_DATABASE_URL!);
+    baseUrl.pathname = `/${isoDbName}`;
+    const isoDb = createDatabase(baseUrl.toString());
+
+    const dropIsoDb = async () => {
+      await isoDb.close().catch(() => {});
+      await rm(pre142Dir, { recursive: true, force: true }).catch(() => {});
+      await db.execute(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [isoDbName],
+      ).catch(() => {});
+      await db.exec(`DROP DATABASE IF EXISTS "${isoDbName}"`).catch(() => {});
+    };
+
+    try {
+      await runMigrations(isoDb, { publicDir: pre142Dir, quiet: true });
+      await setControlledNodeTargetGroupRedeemReady(isoDb, true);
+
+      const userId = `u_mig142_${hex(4)}`;
+      await isoDb.execute(
+        'INSERT INTO users (id, username, status, created_at) VALUES ($1, $2, $3, $4)',
+        [userId, userId, 'active', Date.now()],
+      );
+      const o = { accountToken: signJwt({ sub: userId, role: 'owner' }, 'unused', 3600) };
+      const teamId = `grp_mig142_${hex(4)}`;
+      await isoDb.execute(
+        `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+        [teamId, 'Mig142 Team', userId, Date.now()],
+      );
+      await isoDb.execute(
+        `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+        [teamId, userId, Date.now()],
+      );
+
+      // Seed pre-142 rows (NO with_remote_desktop or encrypted_desktop_ticket columns exist yet):
+      // active ungrouped remote_link, revoked ungrouped remote_link, active grouped remote_link, and active install_command.
+      const preUngroupedTicket = hex(32);
+      const preGroupedTicket = hex(32);
+      const preRevokedTicket = hex(32);
+      const preInstallCode = 'PRE246HKMNPQ';
+      const now = Date.now();
+      const mkCode = () => encryptBotConfig({
+        enrollCode: hex(32), codeHash: sha256(hex(32)), os: 'linux', arch: 'x64', serverUrl: 'http://localhost',
+      }, TEST_ENCRYPTION_KEY);
+
+      const preUngrouped = await isoDb.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code, encrypted_ticket,
+            delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL, NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb)
+         RETURNING id`,
+        [sha256(preUngroupedTicket), sha256(hex(32)), userId, sha256(FAKE_BINARY), mkCode(), encryptBotConfig({ ticket: preUngroupedTicket }, TEST_ENCRYPTION_KEY), now],
+      );
+      const preRevoked = await isoDb.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code, encrypted_ticket,
+            delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable, created_at, revoked_at, abi_profile, abi_variants)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL, NULL, NULL, TRUE, $7, $8, 'modern', '{}'::jsonb)
+         RETURNING id`,
+        [sha256(preRevokedTicket), sha256(hex(32)), userId, sha256(FAKE_BINARY), mkCode(), encryptBotConfig({ ticket: preRevokedTicket }, TEST_ENCRYPTION_KEY), now, now - 1000],
+      );
+      const preGrouped = await isoDb.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code, encrypted_ticket, encrypted_group_ticket,
+            delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants,
+            target_team_id, stable_remote_binding_team_key)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, NULL, $6, 'remote_link', 0, NULL, NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, $8, $9)
+         RETURNING id`,
+        [sha256(preGroupedTicket), sha256(hex(32)), userId, sha256(FAKE_BINARY), mkCode(), encryptBotConfig({ ticket: preGroupedTicket }, TEST_ENCRYPTION_KEY), now, teamId, teamId],
+      );
+      const preCmd = await isoDb.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code,
+            delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable, created_at, install_code_hash, abi_profile, abi_variants)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, 'install_command', 0, NULL, $6, NULL, TRUE, $7, $8, 'modern', '{}'::jsonb)
+         RETURNING id`,
+        [sha256(hex(32)), sha256(hex(32)), userId, sha256(FAKE_BINARY), mkCode(), now + 60_000, now, sha256(preInstallCode)],
+      );
+
+      // Apply migration 142 via the real runner
+      await runMigrations(isoDb, { publicDir: resolvedMigrationsDir, quiet: true });
+
+      const preRows = await isoDb.query<{ id: string; with_remote_desktop: boolean; revoked_at: string | null; encrypted_desktop_ticket: string | null }>(
+        'SELECT id, with_remote_desktop, revoked_at, encrypted_desktop_ticket FROM controlled_node_enrollments_v2 WHERE id = ANY($1::uuid[])',
+        [[preUngrouped!.id, preRevoked!.id, preGrouped!.id, preCmd!.id]],
+      );
+      const byPreId = new Map(preRows.map((r) => [r.id, r]));
+      expect(byPreId.get(preUngrouped!.id)).toMatchObject({ with_remote_desktop: false, revoked_at: null, encrypted_desktop_ticket: null });
+      expect(byPreId.get(preRevoked!.id)?.with_remote_desktop).toBe(false);
+      expect(byPreId.get(preRevoked!.id)?.revoked_at).not.toBeNull();
+      expect(byPreId.get(preGrouped!.id)).toMatchObject({ with_remote_desktop: false, revoked_at: null, encrypted_desktop_ticket: null });
+      expect(byPreId.get(preCmd!.id)).toMatchObject({ with_remote_desktop: false, revoked_at: null, encrypted_desktop_ticket: null });
+
+      // Simulate an interrupted 142 CREATE UNIQUE INDEX CONCURRENTLY leaving idx_enrollments_v2_stable_remote_desktop_binding INVALID, then retry runMigrations!
+      await isoDb.exec('DROP INDEX IF EXISTS idx_enrollments_v2_stable_remote_desktop_binding');
+      const dupDesktopIds: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const dup = await isoDb.queryOne<{ id: string }>(
+          `INSERT INTO controlled_node_enrollments_v2
+             (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+              encrypted_code, encrypted_ticket, encrypted_group_ticket, encrypted_desktop_ticket,
+              delivery, consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+              created_at, abi_profile, abi_variants, with_remote_desktop)
+           VALUES ($1, $2, $3, 'linux', 'x64', $4, 'enc', NULL, NULL, 'desk-enc', 'remote_link',
+                   0, NULL, NULL, NULL, TRUE, $5, 'modern', '{}'::jsonb, TRUE)
+           RETURNING id`,
+          [sha256(hex(16)), sha256(hex(16)), userId, sha256(FAKE_BINARY), now],
+        );
+        dupDesktopIds.push(dup!.id);
+      }
+      await expect(isoDb.exec(
+        `CREATE UNIQUE INDEX CONCURRENTLY idx_enrollments_v2_stable_remote_desktop_binding
+           ON controlled_node_enrollments_v2
+             (owner_user_id, os, arch, (COALESCE(host_server_id, '')), (COALESCE(stable_remote_binding_team_key, '')))
+           WHERE delivery = 'remote_link' AND revoked_at IS NULL AND encrypted_desktop_ticket IS NOT NULL`,
+      )).rejects.toThrow();
+      await isoDb.execute('DELETE FROM controlled_node_enrollments_v2 WHERE id = ANY($1::uuid[])', [dupDesktopIds]);
+      await isoDb.execute('DELETE FROM _migrations WHERE name = $1', ['142_controlled_node_linux_desktop_links.sql']);
+
+      await runMigrations(isoDb, { publicDir: resolvedMigrationsDir, quiet: true });
+      const desktopIdx = await isoDb.queryOne<{ indisvalid: boolean; oid: string }>(
+        `SELECT i.indisvalid, c.oid::text AS oid
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema()
+            AND c.relname = 'idx_enrollments_v2_stable_remote_desktop_binding'`,
+      );
+      expect(desktopIdx?.indisvalid).toBe(true);
+
+      // Rolling pre-142 replica SQL still hits pre-142 ungrouped index and reuses the pre-142 ungrouped row!
+      const legacyInsert = await isoDb.queryOne<{ id: string; encrypted_ticket: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+            encrypted_code, encrypted_ticket, delivery, consumed_count,
+            max_consumes, ticket_expires_at, expires_at, reusable, created_at,
+            host_server_id, install_code_hash, abi_profile, abi_variants)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL, NULL, NULL, TRUE, $7, NULL, NULL, 'modern', '{}'::jsonb)
+         ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')))
+           WHERE delivery = 'remote_link' AND revoked_at IS NULL AND encrypted_ticket IS NOT NULL
+         DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id
+         RETURNING id, encrypted_ticket`,
+        [sha256(hex(32)), sha256(hex(32)), userId, sha256(FAKE_BINARY), mkCode(), encryptBotConfig({ ticket: hex(32) }, TEST_ENCRYPTION_KEY), now],
+      );
+      expect(legacyInsert?.id).toBe(preUngrouped!.id);
+
+      // App mounted on isoDb: pre-142 install command renders headless; concurrent interleaved mints converge cleanly!
+      const isoApp = buildApp({ dbOverride: isoDb, controlledNodeTargetGroupEnabled: 'true' });
+      isoApp.route('/i', controlledNodeInstallCommandRoutes);
+      const preScriptRes = await isoApp.request(`/i/${preInstallCode}`);
+      expect(preScriptRes.status).toBe(200);
+      expect(await preScriptRes.text()).not.toContain('--with-remote-desktop');
+
+      const mintParallel = (withRd: boolean, withTeam?: string) => isoApp.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(withTeam ? { teamId: withTeam } : {}),
+          ...(withRd ? { withRemoteDesktop: true } : {}),
+        }),
+      });
+
+      const ungroupedResults = await Promise.all([
+        mintParallel(false),
+        mintParallel(true),
+        mintParallel(false),
+        mintParallel(true),
+      ]);
+      for (const r of ungroupedResults) expect(r.status).toBe(200);
+      const ungroupedBodies = await Promise.all(ungroupedResults.map((r) => r.json() as Promise<{ ticketId: string; ticket: string }>));
+      expect(ungroupedBodies[0]!.ticketId).toBe(preUngrouped!.id);
+      expect(ungroupedBodies[2]!.ticketId).toBe(preUngrouped!.id);
+      expect(ungroupedBodies[0]!.ticket).toBe(preUngroupedTicket);
+      expect(ungroupedBodies[1]!.ticketId).toBe(ungroupedBodies[3]!.ticketId);
+      expect(ungroupedBodies[1]!.ticketId).not.toBe(preUngrouped!.id);
+
+      const groupedResults = await Promise.all([
+        mintParallel(false, teamId),
+        mintParallel(true, teamId),
+        mintParallel(false, teamId),
+        mintParallel(true, teamId),
+      ]);
+      for (const r of groupedResults) expect(r.status).toBe(200);
+      const groupedBodies = await Promise.all(groupedResults.map((r) => r.json() as Promise<{ ticketId: string; ticket: string }>));
+      expect(groupedBodies[0]!.ticketId).toBe(preGrouped!.id);
+      expect(groupedBodies[2]!.ticketId).toBe(preGrouped!.id);
+      expect(groupedBodies[0]!.ticket).toBe(preGroupedTicket);
+      expect(groupedBodies[1]!.ticketId).toBe(groupedBodies[3]!.ticketId);
+      expect(groupedBodies[1]!.ticketId).not.toBe(preGrouped!.id);
+
+      // Listing excludes pre-142 revoked row and reports all 4 active independent links cleanly.
+      const listedRes = await isoApp.request('/api/enroll/v2/tickets/remote-links', {
+        headers: { authorization: `Bearer ${o.accountToken}` },
+      });
+      expect(listedRes.status).toBe(200);
+      const { links: isoLinks } = await listedRes.json() as {
+        links: Array<{ ticketId: string; withRemoteDesktop?: boolean }>;
+      };
+      expect(isoLinks.some((l) => l.ticketId === preRevoked!.id)).toBe(false);
+      expect(isoLinks.map((l) => [l.ticketId, l.withRemoteDesktop])).toEqual(expect.arrayContaining([
+        [preUngrouped!.id, false],
+        [ungroupedBodies[1]!.ticketId, true],
+        [preGrouped!.id, false],
+        [groupedBodies[1]!.ticketId, true],
+      ]));
+
+      // Revoking ungrouped RD leaves pre-142 ungrouped headless active; revoking grouped headless leaves grouped RD active.
+      expect(await (await isoApp.request('/api/enroll/v2/ticket', {
+        method: 'DELETE',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2, abiProfile: CONTROLLED_NODE_ABI_MODERN, os: 'linux', arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, withRemoteDesktop: true,
+        }),
+      })).json()).toEqual({ revoked: true });
+      expect((await isoApp.request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${preUngroupedTicket}` },
+      })).status).toBe(200);
+
+      expect(await (await isoApp.request('/api/enroll/v2/ticket', {
+        method: 'DELETE',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2, abiProfile: CONTROLLED_NODE_ABI_MODERN, os: 'linux', arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, teamId,
+        }),
+      })).json()).toEqual({ revoked: true });
+      expect((await isoApp.request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${groupedBodies[1]!.ticket}` },
+      })).status).toBe(200);
+    } finally {
+      await dropIsoDb();
     }
   });
 });

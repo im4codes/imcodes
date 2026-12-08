@@ -957,6 +957,7 @@ interface DownloadCommit {
   abiProfile?: unknown;
   abiVariants?: unknown;
   delivery: string;
+  withRemoteDesktop: boolean;
   encryptedCode: string;
   attemptId: string;
   ip: string;
@@ -976,12 +977,13 @@ async function reserveAttempt(
     // Lock the parent row.
     const candidate = await tx.queryOne<{
       id: string; owner_user_id: string; os: string; arch: string;
-      artifact_sha256: string; encrypted_code: string; delivery: string; abi_profile?: unknown; abi_variants?: unknown;
+      artifact_sha256: string; encrypted_code: string; delivery: string;
+      abi_profile?: unknown; abi_variants?: unknown; with_remote_desktop?: boolean;
     }>(
       // Either credential resolves the same row: the download ticket, or the
       // short install code from a pasted command. Both are sha256 of a
       // high-entropy secret and each column is unique, so they cannot collide.
-      `SELECT id, owner_user_id, os, arch, artifact_sha256, encrypted_code, delivery, abi_profile, abi_variants
+      `SELECT id, owner_user_id, os, arch, artifact_sha256, encrypted_code, delivery, abi_profile, abi_variants, with_remote_desktop
          FROM controlled_node_enrollments_v2
         WHERE (ticket_hash = $1 OR install_code_hash = $1)
           AND revoked_at IS NULL
@@ -1030,6 +1032,7 @@ async function reserveAttempt(
       abiProfile: candidate.abi_profile,
       abiVariants: candidate.abi_variants,
       delivery: candidate.delivery,
+      withRemoteDesktop: Boolean(candidate.with_remote_desktop),
       encryptedCode: candidate.encrypted_code,
       attemptId: attemptInsert.attempt_id,
       ip,
@@ -1364,9 +1367,15 @@ async function prepareVerifiedEnrollmentConsume(
     const decrypted = decryptBotConfig(reservation.encryptedCode, encryptionKey);
     enrollCode = decrypted.enrollCode;
     serverUrl = decrypted.serverUrl;
-    withRemoteDesktop = downloadOs === CONTROLLED_NODE_OS_LINUX
-      && downloadArch === 'x64'
-      && decrypted.withRemoteDesktop === 'true';
+    const isLinuxX64 = downloadOs === CONTROLLED_NODE_OS_LINUX && downloadArch === 'x64';
+    const payloadWithRemoteDesktop = decrypted.withRemoteDesktop === 'true';
+    if ((reservation.withRemoteDesktop || payloadWithRemoteDesktop) && !isLinuxX64) {
+      throw new Error('decrypted_ticket_edition_invalid');
+    }
+    if (reservation.withRemoteDesktop !== payloadWithRemoteDesktop) {
+      throw new Error('decrypted_ticket_edition_mismatch');
+    }
+    withRemoteDesktop = isLinuxX64 && reservation.withRemoteDesktop;
     if (!enrollCode || !serverUrl || !isAllowedServerUrl(serverUrl)) {
       throw new Error('decrypted_ticket_payload_invalid');
     }
