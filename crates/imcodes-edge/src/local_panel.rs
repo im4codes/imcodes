@@ -23,6 +23,7 @@ pub const LOCAL_PANEL_PORT: u16 = 43751;
 pub const LOCAL_PANEL_ROOT_PATH: &str = "/";
 pub const LOCAL_PANEL_STATE_PATH: &str = "/api/state";
 pub const LOCAL_PANEL_DAEMON_LOGS_PATH: &str = "/api/daemon/logs";
+pub const LOCAL_PANEL_DAEMON_ACTION_PATH: &str = "/api/daemon/action";
 pub const LOCAL_PANEL_ACTION_PATH: &str = "/api/action";
 pub const LOCAL_PANEL_OPEN_WINDOW_PATH: &str = "/open-window";
 pub const LOCAL_PANEL_OPEN_EXTERNAL_PATH: &str = "/open-external";
@@ -249,6 +250,67 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
     fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
         let state_dir = self.state_dir.clone();
         Box::pin(async move { read_bounded_tail_log(&state_dir) })
+    }
+
+    fn open_window(&self) -> BoxFuture<'_, Result<(), OpenError>> {
+        let state_dir = self.state_dir.clone();
+        Box::pin(async move {
+            crate::local_panel_window::open_local_panel_window_for_server(&state_dir)
+                .await
+                .map(|_| ())
+                .map_err(OpenError::Failed)
+        })
+    }
+
+    fn open_external(&self, target: ExternalTarget) -> BoxFuture<'_, Result<(), OpenError>> {
+        let cred = self.cred_rx.borrow().clone();
+        Box::pin(async move {
+            let Some(public_node_id) = cred
+                .node_id
+                .as_deref()
+                .filter(|id| is_valid_node_id(id))
+            else {
+                return Err(OpenError::Failed("public_node_id_unavailable".to_string()));
+            };
+            let action = match target {
+                ExternalTarget::Manage => "manage",
+                ExternalTarget::Share => "share",
+            };
+            let url = remote_desktop_management_url(&cred.server_url, public_node_id, action);
+            if url.is_empty() {
+                return Err(OpenError::Failed("management_url_unavailable".to_string()));
+            }
+            crate::local_panel_window::open_default_desktop_browser(&url)
+                .await
+                .map_err(OpenError::Failed)
+        })
+    }
+
+    fn open_settings(&self, pane: SettingsPane) -> BoxFuture<'_, Result<(), OpenError>> {
+        #[cfg(target_os = "macos")]
+        {
+            Box::pin(async move {
+                crate::local_panel_window::open_macos_privacy_pane(pane)
+                    .await
+                    .map_err(OpenError::Failed)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pane;
+            Box::pin(async { Err(OpenError::NotImplemented) })
+        }
+    }
+
+    fn daemon_action(
+        &self,
+        action: &str,
+        _bind_url: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), OpenError>> {
+        // Pure-Rust imcodes-edge has no bundled Node.js Coding Daemon (`canControl: false`, `canBind: false`).
+        // Fail closed cleanly with NotImplemented (501) matching `remote-desktop-local-panel.ts`.
+        let _ = action;
+        Box::pin(async { Err(OpenError::NotImplemented) })
     }
 }
 
@@ -1128,12 +1190,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         return;
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum RouteKind {
         Root,
         OpenWindow,
         State,
         DaemonLogs,
+        DaemonAction,
         Action,
         OpenExternal,
         OpenSettings,
@@ -1144,6 +1207,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         ("POST", LOCAL_PANEL_OPEN_WINDOW_PATH) => RouteKind::OpenWindow,
         ("GET", LOCAL_PANEL_STATE_PATH) => RouteKind::State,
         ("GET", LOCAL_PANEL_DAEMON_LOGS_PATH) => RouteKind::DaemonLogs,
+        ("POST", LOCAL_PANEL_DAEMON_ACTION_PATH) => RouteKind::DaemonAction,
         ("POST", LOCAL_PANEL_ACTION_PATH) => RouteKind::Action,
         ("POST", LOCAL_PANEL_OPEN_EXTERNAL_PATH) => RouteKind::OpenExternal,
         ("POST", LOCAL_PANEL_OPEN_SETTINGS_PATH) => RouteKind::OpenSettings,
@@ -1177,7 +1241,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             };
             Some(session)
         }
-        RouteKind::Action | RouteKind::OpenExternal | RouteKind::OpenSettings => {
+        RouteKind::DaemonAction
+        | RouteKind::Action
+        | RouteKind::OpenExternal
+        | RouteKind::OpenSettings => {
             let Some(session) = validate_panel_session(&state, req.single_header("cookie")) else {
                 reply_text(&mut stream, 401, "unauthorized").await;
                 return;
@@ -1262,7 +1329,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
             return;
         }
-        RouteKind::Action | RouteKind::OpenExternal | RouteKind::OpenSettings => {}
+        RouteKind::DaemonAction
+        | RouteKind::Action
+        | RouteKind::OpenExternal
+        | RouteKind::OpenSettings => {}
     }
 
     let body_json: Option<Value> = serde_json::from_slice(&req.body).ok();
@@ -1310,12 +1380,26 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         return;
     }
 
-    // POST /api/action
+    // POST /api/action or POST /api/daemon/action
     let Some(obj) = body_json.as_ref().and_then(|v| v.as_object()) else {
         reply_text(&mut stream, 400, "invalid_action").await;
         return;
     };
     let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if route == RouteKind::DaemonAction
+        && !matches!(
+            action,
+            "daemon_start"
+                | "daemon_stop"
+                | "daemon_restart"
+                | "daemon_enable_autostart"
+                | "daemon_disable_autostart"
+                | "daemon_bind"
+        )
+    {
+        reply_text(&mut stream, 400, "invalid_action").await;
+        return;
+    }
     match action {
         "pause" => match state.callbacks.set_paused(true).await {
             Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
@@ -2209,6 +2293,12 @@ mod tests {
                 ),
             ),
             (
+                "POST /api/daemon/action",
+                format!(
+                    "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
+                ),
+            ),
+            (
                 "POST /open-external",
                 format!(
                     "POST /open-external HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {huge_len}\r\n\r\n"
@@ -2252,6 +2342,122 @@ mod tests {
         )
         .await;
         assert_eq!(code, 403);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_action_routes_work_with_csrf_validation_and_redaction() {
+        struct DaemonCallbacks;
+        impl LocalPanelCallbacks for DaemonCallbacks {
+            fn public_node_id(&self) -> Option<String> {
+                Some("1234567890".into())
+            }
+            fn server_url(&self) -> String {
+                "https://im.example.test/".into()
+            }
+            fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+                Box::pin(async {
+                    LocalPanelState {
+                        public_node_id: "1234567890".into(),
+                        paused: false,
+                        connections: vec![],
+                        traffic: None,
+                        device_name: None,
+                        version: None,
+                        permissions: None,
+                        server_connection: None,
+                        daemon: None,
+                    }
+                })
+            }
+            fn set_paused(&self, _paused: bool) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(&self, _id: &str) -> BoxFuture<'_, Result<bool, String>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn daemon_action(
+                &self,
+                action: &str,
+                bind_url: Option<&str>,
+            ) -> BoxFuture<'_, Result<(), OpenError>> {
+                let action = action.to_string();
+                let bind = bind_url.map(str::to_string);
+                Box::pin(async move {
+                    if action == "daemon_restart" {
+                        Ok(())
+                    } else if action == "daemon_bind" {
+                        Err(OpenError::Failed(format!(
+                            "failed https://im.example/bind/{}",
+                            bind.as_deref().unwrap_or("tok")
+                        )))
+                    } else {
+                        Err(OpenError::NotImplemented)
+                    }
+                })
+            }
+        }
+
+        let (_tx, rx) = watch::channel(false);
+        let server = start_local_panel(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(DaemonCallbacks),
+            rx,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (_, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // /api/daemon/action rejects non-daemon actions like "pause"
+        let non_daemon = r#"{"action":"pause"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{non_daemon}",
+                non_daemon.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // Valid daemon_restart -> 200 ok
+        let ok_body = r#"{"action":"daemon_restart"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                ok_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        // Failed daemon_bind redacts /bind/ secret
+        let fail_body = r#"{"action":"daemon_bind","bindUrl":"secret_bind_99"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/daemon/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{fail_body}",
+                fail_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 500);
+        assert!(!body.contains("secret_bind_99"));
+        assert!(body.contains("/bind/[REDACTED]"));
 
         server.shutdown().await;
     }

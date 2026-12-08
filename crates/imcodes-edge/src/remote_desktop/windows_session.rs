@@ -670,8 +670,9 @@ pub fn build_worker_command_line(
 #[cfg(windows)]
 mod win32 {
     use super::{
-        build_worker_command_line, select_console_session_plan, ConsoleSessionPlan,
-        WtsSessionCandidate, WtsSessionState, LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
+        build_worker_command_line, quote_windows_arg, select_console_session_plan,
+        validate_user_sid_for_sddl, ConsoleSessionPlan, WtsSessionCandidate, WtsSessionState,
+        LOCAL_SYSTEM_SID, SYSTEM_PIPE_SECURITY_SDDL,
     };
     use std::ffi::c_void;
     use std::io;
@@ -702,7 +703,9 @@ mod win32 {
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
     const SW_HIDE: WORD = 0;
+    const SW_SHOWNORMAL: WORD = 1;
     const INFINITE: DWORD = 0xFFFF_FFFF;
+    const WAIT_TIMEOUT: DWORD = 0x0000_0102;
     const SDDL_REVISION_1: DWORD = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
 
@@ -764,6 +767,7 @@ mod win32 {
         fn WTSGetActiveConsoleSessionId() -> DWORD;
         fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+        fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     }
 
     #[link(name = "advapi32")]
@@ -841,7 +845,7 @@ mod win32 {
 
     /// RAII wrapper around a Win32 `HANDLE` stored as `usize` so handles can safely
     /// cross async / `spawn_blocking` boundaries and always close on drop.
-    struct OwnedHandle(usize);
+    pub struct OwnedHandle(usize);
 
     impl OwnedHandle {
         fn from_raw(handle: HANDLE) -> Option<Self> {
@@ -1329,10 +1333,287 @@ mod win32 {
             plan,
         }))
     }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WindowsHostLaunchOutcome {
+        Started,
+        RuntimeMissing,
+        Exited(i32),
+    }
+
+    pub fn is_service_process() -> bool {
+        if matches!(current_process_session_id(), Ok(0)) {
+            return true;
+        }
+        std::env::var("USERNAME")
+            .ok()
+            .map(|u| {
+                let upper = u.trim().to_ascii_uppercase();
+                upper == "SYSTEM" || upper.ends_with('$')
+            })
+            .unwrap_or(false)
+    }
+
+    /// Resolves an active interactive desktop session ID (`WTSActive` preferring
+    /// `WTSGetActiveConsoleSessionId`, or `WTSConnected` with user token).
+    pub fn resolve_active_desktop_user_session_id() -> Option<u32> {
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
+        let mut count: DWORD = 0;
+        let ok = unsafe {
+            WTSEnumerateSessionsW(
+                WTS_CURRENT_SERVER_HANDLE,
+                0,
+                1,
+                &mut sessions_ptr,
+                &mut count,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let _mem_guard = WtsMemoryGuard(sessions_ptr.cast::<c_void>());
+        let raw_sessions = if count == 0 || sessions_ptr.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(sessions_ptr, count as usize) }
+        };
+        let active_console = unsafe { WTSGetActiveConsoleSessionId() };
+
+        // Prefer active console session if it is active with a user token.
+        for entry in raw_sessions {
+            if entry.SessionId == active_console
+                && entry.SessionId > 0
+                && WtsSessionState::from_raw(entry.State) == WtsSessionState::Active
+                && has_user_token(entry.SessionId)
+            {
+                return Some(entry.SessionId);
+            }
+        }
+        for entry in raw_sessions {
+            if entry.SessionId > 0
+                && matches!(
+                    WtsSessionState::from_raw(entry.State),
+                    WtsSessionState::Active | WtsSessionState::Connected
+                )
+                && has_user_token(entry.SessionId)
+            {
+                return Some(entry.SessionId);
+            }
+        }
+        None
+    }
+
+    pub fn has_active_desktop_user_session() -> bool {
+        if !is_service_process() {
+            return true;
+        }
+        resolve_active_desktop_user_session_id().is_some()
+    }
+
+    fn prepare_active_user_primary_token() -> Result<(OwnedHandle, String), String> {
+        let session_id = resolve_active_desktop_user_session_id()
+            .ok_or_else(|| "no_active_windows_user_session".to_string())?;
+        let mut raw_user: HANDLE = ptr::null_mut();
+        let ok = unsafe { WTSQueryUserToken(session_id, &mut raw_user) };
+        if ok == 0 {
+            return Err(format!(
+                "wts_query_user_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let user_token = OwnedHandle::from_raw(raw_user)
+            .ok_or_else(|| "wts_query_user_token_null".to_string())?;
+        let mut raw_primary: HANDLE = ptr::null_mut();
+        let ok = unsafe {
+            DuplicateTokenEx(
+                user_token.as_raw(),
+                TOKEN_ALL_ACCESS,
+                ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut raw_primary,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "duplicate_user_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let primary_token = OwnedHandle::from_raw(raw_primary)
+            .ok_or_else(|| "duplicate_user_token_null".to_string())?;
+        let user_sid = extract_token_user_sid(&primary_token)?;
+        validate_user_sid_for_sddl(&user_sid)?;
+        Ok((primary_token, user_sid))
+    }
+
+    pub fn spawn_in_active_user_session(
+        executable: &Path,
+        command_line: &str,
+        hidden: bool,
+    ) -> Result<(OwnedHandle, String), String> {
+        let (primary_token, user_sid) = prepare_active_user_primary_token()?;
+        let mut raw_env: LPVOID = ptr::null_mut();
+        let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, primary_token.as_raw(), 0) };
+        let env_guard = if env_ok != 0 && !raw_env.is_null() {
+            EnvBlockGuard(raw_env)
+        } else {
+            EnvBlockGuard(ptr::null_mut())
+        };
+        let mut desktop_wide = to_wide_null(r"winsta0\default");
+        let app_wide = to_wide_null(&executable.to_string_lossy());
+        let mut cmd_wide = to_wide_null(command_line);
+        let work_dir_wide = executable
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| to_wide_null(&p.to_string_lossy()));
+
+        let mut si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+            lpReserved: ptr::null_mut(),
+            lpDesktop: desktop_wide.as_mut_ptr(),
+            lpTitle: ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+            cbReserved2: 0,
+            lpReserved2: ptr::null_mut(),
+            hStdInput: ptr::null_mut(),
+            hStdOutput: ptr::null_mut(),
+            hStdError: ptr::null_mut(),
+        };
+        let mut flags = if hidden { CREATE_NO_WINDOW } else { 0 };
+        if !env_guard.0.is_null() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let mut pi = PROCESS_INFORMATION {
+            hProcess: ptr::null_mut(),
+            hThread: ptr::null_mut(),
+            dwProcessId: 0,
+            dwThreadId: 0,
+        };
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                primary_token.as_raw(),
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags,
+                env_guard.0,
+                work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &mut si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "create_user_process_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _thread_guard = OwnedHandle::from_raw(pi.hThread);
+        let proc_guard = OwnedHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| "create_user_process_null_handle".to_string())?;
+        Ok((proc_guard, user_sid))
+    }
+
+    pub fn launch_windows_user_host(
+        exe_path: &Path,
+        watch_ms: u64,
+        exit_runtime_missing: i32,
+    ) -> Result<WindowsHostLaunchOutcome, String> {
+        if is_service_process() {
+            let cmd_line = quote_windows_arg(&exe_path.to_string_lossy());
+            let (proc_guard, _) = spawn_in_active_user_session(exe_path, &cmd_line, false)?;
+            let wait_rc = unsafe { WaitForSingleObject(proc_guard.as_raw(), watch_ms as DWORD) };
+            if wait_rc == WAIT_TIMEOUT {
+                return Ok(WindowsHostLaunchOutcome::Started);
+            }
+            let mut code: DWORD = 0;
+            let got = unsafe { GetExitCodeProcess(proc_guard.as_raw(), &mut code) };
+            if got != 0 && code == 0 {
+                return Ok(WindowsHostLaunchOutcome::Started);
+            }
+            let signed = code as i32;
+            if signed == exit_runtime_missing {
+                return Ok(WindowsHostLaunchOutcome::RuntimeMissing);
+            }
+            return Ok(WindowsHostLaunchOutcome::Exited(signed));
+        }
+
+        let mut child = std::process::Command::new(exe_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn_host_failed:{e}"))?;
+        let deadline = Instant::now() + Duration::from_millis(watch_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(1);
+                    if code == 0 {
+                        return Ok(WindowsHostLaunchOutcome::Started);
+                    }
+                    if code == exit_runtime_missing {
+                        return Ok(WindowsHostLaunchOutcome::RuntimeMissing);
+                    }
+                    return Ok(WindowsHostLaunchOutcome::Exited(code));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Ok(WindowsHostLaunchOutcome::Started);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("wait_host_failed:{e}")),
+            }
+        }
+    }
+
+    pub fn grant_path_access_to_user_sid(path: &Path, user_sid: &str) -> Result<(), String> {
+        let valid_sid = validate_user_sid_for_sddl(user_sid)?;
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_string());
+        let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
+        let sid_grant = format!("*{valid_sid}:F");
+        let status = std::process::Command::new(icacls)
+            .arg(path)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:F",
+                "/grant:r",
+                "*S-1-5-32-544:F",
+                "/grant:r",
+                &sid_grant,
+                "/Q",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("icacls_spawn:{e}"))?;
+        if !status.success() {
+            return Err(format!("icacls_failed:{}", status));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
-pub(crate) use win32::prepare_system_session_launch;
+pub(crate) use win32::{
+    grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
+    launch_windows_user_host, prepare_system_session_launch, spawn_in_active_user_session,
+    OwnedHandle, WindowsHostLaunchOutcome,
+};
 
 #[cfg(test)]
 mod tests {

@@ -1403,7 +1403,7 @@ async fn download_rd_artifact_attempt(
     })
 }
 
-async fn download_rd_artifact_with_options(
+pub(crate) async fn download_rd_artifact_with_options(
     client: &reqwest::Client,
     cred: &ControlledNodeCredential,
     os: &str,

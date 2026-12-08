@@ -5,6 +5,7 @@ mod extension;
 mod file_transfer;
 mod install_report;
 mod local_panel;
+mod local_panel_window;
 mod port_forward;
 mod remote_desktop;
 mod service;
@@ -759,6 +760,7 @@ fn usage_text() -> String {
         "imcodes-edge {DAEMON_VERSION}\n\
 USAGE:\n\
   imcodes-edge --version\n\
+  imcodes-edge --open-local-panel [--state-dir DIR]\n\
   imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--with-remote-desktop | --no-remote-desktop] [--no-os-register] [--json]\n\
@@ -948,6 +950,7 @@ async fn main() {
     }
 
     let is_install_cmd = args.first().map(|s| s.as_str()) == Some("install");
+    let open_local_panel = args.iter().any(|a| a == "--open-local-panel");
     let enroll_stdin = args.iter().any(|a| a == "--enroll-stdin");
     let no_os_register = args.iter().any(|a| a == "--no-os-register");
     let json_output = args.iter().any(|a| a == "--json");
@@ -955,7 +958,7 @@ async fn main() {
     let with_remote_desktop = args.iter().any(|a| a == "--with-remote-desktop");
     let no_remote_desktop = args.iter().any(|a| a == "--no-remote-desktop");
     let headless =
-        args.iter().any(|a| a == "--headless") || (!is_install_cmd && !health_watchdog);
+        args.iter().any(|a| a == "--headless") || (!is_install_cmd && !health_watchdog && !open_local_panel);
 
     let mut state_dir: Option<PathBuf> = None;
     let mut credential_path: Option<PathBuf> = None;
@@ -1013,6 +1016,7 @@ async fn main() {
                 idx += 2;
             }
             "--enroll-stdin"
+            | "--open-local-panel"
             | "--headless"
             | "--no-os-register"
             | "--foreground"
@@ -1027,6 +1031,26 @@ async fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if open_local_panel {
+        if is_install_cmd {
+            eprintln!("imcodes-edge: --open-local-panel cannot be combined with install");
+            std::process::exit(2);
+        }
+        let user_state = state_dir.unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                if !crate::remote_desktop::windows_session::is_service_process() {
+                    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                        return PathBuf::from(local_app_data).join("IM.codes").join("node");
+                    }
+                }
+            }
+            resolve_default_edge_paths(None, credential_path).0
+        });
+        let _outcome = local_panel_window::open_local_panel_cli(&user_state).await;
+        return;
     }
 
     let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, credential_path);
@@ -1148,6 +1172,7 @@ async fn main() {
                     .unwrap_or_else(|| std::ffi::OsStr::new("imcodes-edge")),
             )
         });
+        let target_bin_for_entry = target_bin.clone();
         let target_bin_dir = if target_bin != current_exe {
             target_bin.parent()
         } else {
@@ -1240,6 +1265,9 @@ async fn main() {
                 success_block,
                 port_forward_line,
             }) => {
+                if !no_os_register && !cfg.headless {
+                    let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
+                }
                 println!("{success_block}");
                 println!("{port_forward_line}");
                 hold_console_for_reader(true, &locale);
@@ -1249,6 +1277,9 @@ async fn main() {
                 service_path,
                 remote_desktop_installed,
             }) => {
+                if !no_os_register && !cfg.headless {
+                    let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
+                }
                 println!(
                     "{}",
                     format_install_json_value(
@@ -1326,8 +1357,27 @@ async fn main() {
             ws_state_rx,
         ),
     );
-    let mut panel_shutdown_rx = shutdown_rx.clone();
+    let entry_exe = current_exe.clone();
     tokio::spawn(async move {
+        let res = local_panel_window::ensure_desktop_entry(&entry_exe).await;
+        match res {
+            local_panel_window::DesktopEntryResult::Preserved => {
+                eprintln!("imcodes-edge: warning: existing user-created aiDesk desktop entry was preserved");
+            }
+            local_panel_window::DesktopEntryResult::Created
+            | local_panel_window::DesktopEntryResult::Repaired => {
+                eprintln!("imcodes-edge: aiDesk desktop entry {}", res.as_str());
+            }
+            _ => {}
+        }
+    });
+    let sidecar_task = local_panel_window::spawn_aidesk_local_ui_background_tasks(
+        cred_watch_rx.clone(),
+        current_exe.clone(),
+        shutdown_rx.clone(),
+    );
+    let mut panel_shutdown_rx = shutdown_rx.clone();
+    let panel_task = tokio::spawn(async move {
         // Wait until a validated public nodeId is available (matching Node's startLocalManagement
         // semantics: legacy credentials without nodeId stay unready until WS heartbeat_ack adopts it).
         loop {
@@ -1380,6 +1430,8 @@ async fn main() {
         }
         server.shutdown().await;
     });
+    let shutdown_tx_cleanup = shutdown_tx.clone();
+    let bridge_cleanup = Arc::clone(&dyn_bridge);
     match run_ws_loop_with_state(
         cfg,
         cred_shared,
@@ -1391,8 +1443,29 @@ async fn main() {
     )
     .await
     {
-        ConnectionExitReason::Shutdown => {}
+        ConnectionExitReason::Shutdown => {
+            let _ = shutdown_tx_cleanup.send(true);
+            let _ = tokio::time::timeout(
+                tokio::time::Duration::from_secs(2),
+                bridge_cleanup.shutdown_for_upgrade(),
+            )
+            .await;
+            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), panel_task).await;
+            if let Some(task) = sidecar_task {
+                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+            }
+        }
         ConnectionExitReason::PermanentClose { code, reason } => {
+            let _ = shutdown_tx_cleanup.send(true);
+            let _ = tokio::time::timeout(
+                tokio::time::Duration::from_secs(2),
+                bridge_cleanup.shutdown_for_upgrade(),
+            )
+            .await;
+            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), panel_task).await;
+            if let Some(task) = sidecar_task {
+                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+            }
             eprintln!("imcodes-edge: permanent ws close {code}: {reason}");
             std::process::exit(3);
         }

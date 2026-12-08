@@ -1172,6 +1172,20 @@ function Get-ExactExeProcesses { param([string]$exePath)
     try { $_.Path -and [string]::Equals($_.Path, $exePath, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
   })
 }
+function Stop-LingeringSidecarUi { param([string]$exePath, [int]$timeoutMs = 5000)
+  $installDir = Split-Path -Parent $exePath
+  if (-not $installDir) { return }
+  $installDirPrefix = if ($installDir.EndsWith('\')) { $installDir } else { "$installDir\" }
+  $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $timeoutMs
+  do {
+    $uiProcs = @(Get-Process -Name 'aidesk-local-ui' -ErrorAction SilentlyContinue | Where-Object {
+      try { $_.Path -and $_.Path.StartsWith($installDirPrefix, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
+    })
+    if ($uiProcs.Count -eq 0) { return }
+    foreach ($p in $uiProcs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 150
+  } while ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $deadline)
+}
 function Stop-ExactExeAndWait { param([string]$exePath, [int]$timeoutMs = 15000)
   $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $timeoutMs
   $graceUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 3000
@@ -1296,6 +1310,7 @@ try {
   }
   $mainStopped = $true
   Stop-ExactExeAndWait $dst 15000
+  Stop-LingeringSidecarUi $dst 5000
 
   # Phase 3: Backup binary & manifest, then swap
   if (Test-Path -LiteralPath $backupDst) { Invoke-WithIoRetry { Remove-Item -Force -LiteralPath $backupDst } }
@@ -4726,6 +4741,8 @@ mod tests {
         assert!(ps.contains("$parentAbortPath"));
         assert!(ps.contains("$confirmVal -ceq $handoffToken"));
         assert!(ps.contains("if ($handoffCommitted -or $mainStopped"));
+        assert!(ps.contains("Stop-LingeringSidecarUi"));
+        assert!(ps.contains("aidesk-local-ui"));
     }
 
     #[test]

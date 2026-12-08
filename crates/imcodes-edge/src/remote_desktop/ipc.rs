@@ -104,16 +104,16 @@ pub const MACOS_AIDESK_BUNDLE_ID: &str = "to.aidesk.app";
 pub const MACOS_AIDESK_EXECUTABLE: &str = "aidesk-agent";
 #[cfg(unix)]
 #[allow(dead_code)]
-const MACOS_OPEN_PATH: &str = "/usr/bin/open";
+pub(crate) const MACOS_OPEN_PATH: &str = "/usr/bin/open";
 #[cfg(unix)]
 #[allow(dead_code)]
-const MACOS_LAUNCHCTL_PATH: &str = "/bin/launchctl";
+pub(crate) const MACOS_LAUNCHCTL_PATH: &str = "/bin/launchctl";
 #[cfg(unix)]
 #[allow(dead_code)]
-const MACOS_ENV_PATH: &str = "/usr/bin/env";
+pub(crate) const MACOS_ENV_PATH: &str = "/usr/bin/env";
 #[cfg(unix)]
 #[allow(dead_code)]
-const MACOS_SUDO_PATH: &str = "/usr/bin/sudo";
+pub(crate) const MACOS_SUDO_PATH: &str = "/usr/bin/sudo";
 #[cfg(unix)]
 #[allow(dead_code)]
 const MACOS_STAT_PATH: &str = "/usr/bin/stat";
@@ -131,7 +131,7 @@ const MACOS_GETCONF_PATH: &str = "/usr/bin/getconf";
 const MACOS_CODESIGN_PATH: &str = "/usr/bin/codesign";
 #[cfg(unix)]
 #[allow(dead_code)]
-const MACOS_PGREP_PATH: &str = "/usr/bin/pgrep";
+pub(crate) const MACOS_PGREP_PATH: &str = "/usr/bin/pgrep";
 #[cfg(target_os = "macos")]
 const MACOS_DEV_CONSOLE_PATH: &str = "/dev/console";
 
@@ -437,7 +437,7 @@ pub(crate) trait MacosSystemCommandRunner: Send + Sync {
 
 #[cfg(unix)]
 #[allow(dead_code)]
-struct RealMacosSystemCommandRunner;
+pub(crate) struct RealMacosSystemCommandRunner;
 
 #[cfg(unix)]
 impl MacosSystemCommandRunner for RealMacosSystemCommandRunner {
@@ -556,7 +556,8 @@ pub(crate) trait MacosResponsibleAppVerifier: Send + Sync {
 }
 
 #[cfg(unix)]
-struct RealMacosResponsibleAppVerifier;
+#[allow(dead_code)]
+pub(crate) struct RealMacosResponsibleAppVerifier;
 
 #[cfg(unix)]
 impl MacosResponsibleAppVerifier for RealMacosResponsibleAppVerifier {
