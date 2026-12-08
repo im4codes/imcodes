@@ -1604,7 +1604,7 @@ async fn await_with_origin_revoke<T, Fut>(
     revoke_watch: &mut watch::Receiver<bool>,
     cancel_flag: &AtomicBool,
     fut: Fut,
-) -> Result<T, ()>
+) -> Result<T, T>
 where
     Fut: std::future::Future<Output = T>,
 {
@@ -1613,9 +1613,9 @@ where
         res = &mut pinned => Ok(res),
         _ = wait_for_origin_revoked(inner, origin_epoch, revoke_watch) => {
             cancel_flag.store(true, Ordering::Release);
-            // Wait for bounded teardown / privilege-boundary check to finish before releasing sidecar commit.
-            let _ = (&mut pinned).await;
-            Err(())
+            // Wait for bounded teardown / privilege-boundary check to finish before releasing sidecar commit,
+            // returning the completed future output so local unconfirmed-termination diagnostics are preserved.
+            Err((&mut pinned).await)
         }
     }
 }
@@ -1632,8 +1632,8 @@ async fn run_install_or_refresh_locked_with<
     origin_epoch: u64,
     origin_auth_rx: &watch::Receiver<bool>,
     is_linux: bool,
-    mut install_worker: FInstall,
-    mut ensure_linux_desktop: FEnsureDesktop,
+    install_worker: FInstall,
+    ensure_linux_desktop: FEnsureDesktop,
     discover_worker_exe: FDiscoverExe,
 ) -> WorkerInstallOutcome
 where
@@ -1646,6 +1646,49 @@ where
     FEnsureDesktop: FnMut(Option<PathBuf>, WorkerInstallCancelContext) -> FutEnsureDesktop,
     FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
     FDiscoverExe: Fn() -> Option<PathBuf>,
+{
+    run_install_or_refresh_locked_with_diag(
+        inner,
+        origin_epoch,
+        origin_auth_rx,
+        is_linux,
+        install_worker,
+        ensure_linux_desktop,
+        discover_worker_exe,
+        |msg| eprintln!("{msg}"),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_install_or_refresh_locked_with_diag<
+    FInstall,
+    FutInstall,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+    FLog,
+>(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    is_linux: bool,
+    mut install_worker: FInstall,
+    mut ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+    mut log_warning: FLog,
+) -> WorkerInstallOutcome
+where
+    FInstall: FnMut(
+        ControlledNodeCredential,
+        Option<String>,
+        Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> FutInstall,
+    FutInstall: std::future::Future<Output = WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>, WorkerInstallCancelContext) -> FutEnsureDesktop,
+    FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
+    FDiscoverExe: Fn() -> Option<PathBuf>,
+    FLog: FnMut(&str),
 {
     let current_ver = inner.installed_version.lock().await.clone();
     let cred = inner.cred.lock().await.clone();
@@ -1732,7 +1775,7 @@ where
     .await
     {
         Ok(res) => res,
-        Err(()) => {
+        Err(_) => {
             release_sidecar_commit(inner);
             return revoked_outcome(None, None);
         }
@@ -1750,7 +1793,8 @@ where
             .await
             {
                 Ok(res) => res,
-                Err(()) => {
+                Err(cancelled_prov) => {
+                    handle_revoked_linux_desktop_provision(cancelled_prov, &mut log_warning);
                     release_sidecar_commit(inner);
                     return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
                 }
@@ -1771,7 +1815,7 @@ where
                         .await
                         {
                             Ok(res) => res,
-                            Err(()) => {
+                            Err(_) => {
                                 release_sidecar_commit(inner);
                                 return revoked_outcome(
                                     outcome.target_version,
@@ -1782,7 +1826,10 @@ where
                     }
                 }
                 Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
-                    log_linux_desktop_provision_warning(reason, detail.as_deref());
+                    log_warning(&format_linux_desktop_provision_warning(
+                        reason,
+                        detail.as_deref(),
+                    ));
                 }
                 None => {}
             }
@@ -1798,7 +1845,8 @@ where
             .await
             {
                 Ok(res) => res,
-                Err(()) => {
+                Err(cancelled_prov) => {
+                    handle_revoked_linux_desktop_provision(cancelled_prov, &mut log_warning);
                     release_sidecar_commit(inner);
                     return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
                 }
@@ -1810,7 +1858,10 @@ where
                     );
                 }
                 Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
-                    log_linux_desktop_provision_warning(reason, detail.as_deref());
+                    log_warning(&format_linux_desktop_provision_warning(
+                        reason,
+                        detail.as_deref(),
+                    ));
                 }
                 None => {}
             }
@@ -1828,22 +1879,38 @@ where
     outcome
 }
 
-fn log_linux_desktop_provision_warning(
+fn handle_revoked_linux_desktop_provision(
+    cancelled_prov: Option<LinuxDesktopProvisionResult>,
+    log_warning: &mut impl FnMut(&str),
+) {
+    if let Some(LinuxDesktopProvisionResult::Err {
+        reason: crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+        detail,
+    }) = cancelled_prov
+    {
+        log_warning(&format_linux_desktop_provision_warning(
+            crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+            detail.as_deref(),
+        ));
+    }
+}
+
+fn format_linux_desktop_provision_warning(
     reason: crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure,
     detail: Option<&str>,
-) {
+) -> String {
     match detail {
         Some(d) if !d.is_empty() => {
-            eprintln!(
+            format!(
                 "imcodes-edge: warning: headless Linux desktop provisioning failed ({}): {d}",
                 reason.as_str()
-            );
+            )
         }
         _ => {
-            eprintln!(
+            format!(
                 "imcodes-edge: warning: headless Linux desktop provisioning unavailable ({})",
                 reason.as_str()
-            );
+            )
         }
     }
 }
@@ -4858,81 +4925,109 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_secs(1),
         );
-        bridge.on_authenticated(out_tx, auth_rx.clone());
-        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+        for missing_libs_case in [false, true] {
+            bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+            let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
 
-        let td_observed: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
-        let td_clone = Arc::clone(&td_observed);
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let ent_clone = Arc::clone(&entered);
+            let td_observed: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+            let td_clone = Arc::clone(&td_observed);
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let ent_clone = Arc::clone(&entered);
+            let warnings: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+            let warn_clone = Arc::clone(&warnings);
 
-        let inner_run = Arc::clone(&bridge.inner);
-        let auth_rx_run = auth_rx.clone();
-        let task = tokio::spawn(async move {
-            run_install_or_refresh_locked_with(
-                &inner_run,
-                epoch,
-                &auth_rx_run,
-                true,
-                |_, _, _| async {
-                    WorkerInstallOutcome {
-                        updated: true,
-                        installed_version: Some("1.0.0".to_string()),
-                        target_version: Some("1.0.0".to_string()),
-                        artifact_sha256: Some("abc".to_string()),
-                        reason: "updated".to_string(),
-                        install_error_code: None,
-                    }
-                },
-                move |exe, _cancel_ctx| {
-                    let tdc = Arc::clone(&td_clone);
-                    let ent = Arc::clone(&ent_clone);
-                    async move {
-                        ensure_linux_desktop_if_needed_with(
-                            exe.as_deref(),
-                            || async { false },
-                            |_| true,
-                            move || {
-                                provision_linux_desktop_environment_outcome_with(
-                                    || true,
-                                    || Some(LinuxPackageManager::Apt),
-                                    || async { true },
-                                    || {
-                                        Ok("alice:x:1000:1000::/home/alice:/bin/bash\n"
-                                            .to_string())
-                                    },
-                                    |passwd| pick_linux_desktop_user_with(passwd, |_| true),
-                                    move |script_path, _args| {
-                                        *tdc.lock().unwrap() =
-                                            Some(script_path.parent().unwrap().to_path_buf());
-                                        async move {
-                                            ent.notify_one();
-                                            tokio::time::sleep(Duration::from_millis(30)).await;
-                                            ScriptExecOutcome::TerminationUnconfirmed {
-                                                detail: "elevated child EPERM; may still be finishing".to_string(),
+            let inner_run = Arc::clone(&bridge.inner);
+            let auth_rx_run = auth_rx.clone();
+            let task = tokio::spawn(async move {
+                run_install_or_refresh_locked_with_diag(
+                    &inner_run,
+                    epoch,
+                    &auth_rx_run,
+                    true,
+                    move |_, _, _| async move {
+                        if missing_libs_case {
+                            WorkerInstallOutcome {
+                                updated: false,
+                                installed_version: None,
+                                target_version: Some("1.0.0".to_string()),
+                                artifact_sha256: Some("abc".to_string()),
+                                reason: "linux_worker_missing_shared_libs".to_string(),
+                                install_error_code: Some(
+                                    REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                                ),
+                            }
+                        } else {
+                            WorkerInstallOutcome {
+                                updated: true,
+                                installed_version: Some("1.0.0".to_string()),
+                                target_version: Some("1.0.0".to_string()),
+                                artifact_sha256: Some("abc".to_string()),
+                                reason: "updated".to_string(),
+                                install_error_code: None,
+                            }
+                        }
+                    },
+                    move |exe, _cancel_ctx| {
+                        let tdc = Arc::clone(&td_clone);
+                        let ent = Arc::clone(&ent_clone);
+                        async move {
+                            ensure_linux_desktop_if_needed_with(
+                                exe.as_deref(),
+                                || async { false },
+                                |_| !missing_libs_case,
+                                move || {
+                                    provision_linux_desktop_environment_outcome_with(
+                                        || true,
+                                        || Some(LinuxPackageManager::Apt),
+                                        || async { true },
+                                        || {
+                                            Ok("alice:x:1000:1000::/home/alice:/bin/bash\n"
+                                                .to_string())
+                                        },
+                                        |passwd| pick_linux_desktop_user_with(passwd, |_| true),
+                                        move |script_path, _args| {
+                                            *tdc.lock().unwrap() =
+                                                Some(script_path.parent().unwrap().to_path_buf());
+                                            async move {
+                                                ent.notify_one();
+                                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                                ScriptExecOutcome::TerminationUnconfirmed {
+                                                    detail: "elevated child EPERM; may still be finishing".to_string(),
+                                                }
                                             }
-                                        }
-                                    },
-                                )
-                            },
-                        )
-                        .await
-                    }
-                },
-                || Some(PathBuf::from("/tmp/fake-linux-worker")),
-            )
-            .await
-        });
+                                        },
+                                    )
+                                },
+                            )
+                            .await
+                        }
+                    },
+                    || Some(PathBuf::from("/tmp/fake-linux-worker")),
+                    move |msg| warn_clone.lock().unwrap().push(msg.to_string()),
+                )
+                .await
+            });
 
-        entered.notified().await;
-        let _ = auth_tx.send(false);
-        let outcome = task.await.unwrap();
-        assert_eq!(outcome.reason, "session_revoked");
+            entered.notified().await;
+            let _ = auth_tx.send(false);
+            let outcome = task.await.unwrap();
+            assert_eq!(outcome.reason, "session_revoked");
 
-        let td = td_observed.lock().unwrap().clone().unwrap();
-        assert!(!td.exists(), "temp dir must be cleaned up on bounded exit");
-        assert!(try_acquire_sidecar_commit(&bridge.inner));
-        release_sidecar_commit(&bridge.inner);
+            let logged = warnings.lock().unwrap();
+            assert!(
+                logged.iter().any(|w| {
+                    w.contains("termination_unconfirmed")
+                        && w.contains("elevated child EPERM; may still be finishing")
+                }),
+                "expected local non-fatal TerminationUnconfirmed diagnostic on revoke (missing_libs_case={missing_libs_case}), got: {logged:?}"
+            );
+
+            let td = td_observed.lock().unwrap().clone().unwrap();
+            assert!(!td.exists(), "temp dir must be cleaned up on bounded exit");
+            assert!(try_acquire_sidecar_commit(&bridge.inner));
+            release_sidecar_commit(&bridge.inner);
+            let _ = auth_tx.send(true);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

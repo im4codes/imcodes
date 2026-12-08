@@ -1493,6 +1493,27 @@ fn terminate_bounded_child(
     )
 }
 
+#[cfg(unix)]
+fn confirm_reaped_process_group_exit_with<FKillPgid, FPgidAlive>(
+    poll_grace: Duration,
+    kill_pgid: FKillPgid,
+    pgid_alive: FPgidAlive,
+) -> std::io::Result<TerminateDisposition>
+where
+    FKillPgid: FnMut() -> Result<(), i32>,
+    FPgidAlive: FnMut() -> bool,
+{
+    let mut dummy = ();
+    terminate_bounded_child_with(
+        &mut dummy,
+        poll_grace,
+        kill_pgid,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        |_| Ok(true),
+        pgid_alive,
+    )
+}
+
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) struct BoundedCommandOutput {
     pub(crate) status: std::process::ExitStatus,
@@ -1685,9 +1706,17 @@ fn run_supervised_command_inner(
         }
     };
     #[cfg(unix)]
-    if let Err(_errno) = kill_probe_process_group_result(pid) {
-        if is_process_group_alive(pid) {
+    match confirm_reaped_process_group_exit_with(
+        KILL_CONFIRM_GRACE,
+        || kill_probe_process_group_result(pid),
+        || is_process_group_alive(pid),
+    ) {
+        Ok(TerminateDisposition::Confirmed) => {}
+        Ok(TerminateDisposition::Unconfirmed) => {
             return Err(BoundedCommandError::TerminationUnconfirmed);
+        }
+        Err(e) => {
+            return Err(BoundedCommandError::Wait(e));
         }
     }
 
@@ -4955,5 +4984,43 @@ mod tests {
             || false,
         );
         assert!(wait_err.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_reaped_process_group_exit_respects_signal_success_grace_and_eperm() {
+        // 1. Signal succeeds (Ok(())) yet PGID stays alive past grace -> Unconfirmed (must NOT silently succeed).
+        let unconf_after_signal = confirm_reaped_process_group_exit_with(
+            Duration::from_millis(20),
+            || Ok(()),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(unconf_after_signal, TerminateDisposition::Unconfirmed);
+
+        // 2. Signal succeeds and PGID exits within grace on a subsequent poll -> Confirmed.
+        let mut polls = 0u8;
+        let conf_after_poll = confirm_reaped_process_group_exit_with(
+            Duration::from_millis(100),
+            || Ok(()),
+            || {
+                polls += 1;
+                polls < 2
+            },
+        )
+        .unwrap();
+        assert_eq!(conf_after_poll, TerminateDisposition::Confirmed);
+        assert_eq!(polls, 2);
+
+        // 3. EPERM with lingering elevated PGID -> Unconfirmed promptly without grace sleep.
+        let start = std::time::Instant::now();
+        let unconf_eperm = confirm_reaped_process_group_exit_with(
+            Duration::from_millis(250),
+            || Err(libc::EPERM),
+            || true,
+        )
+        .unwrap();
+        assert_eq!(unconf_eperm, TerminateDisposition::Unconfirmed);
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 }
