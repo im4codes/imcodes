@@ -98,15 +98,17 @@ function buildEventSummarySnippet(
   itemPayload: Record<string, unknown>,
 ): string {
   const itemEvent = itemPayload as Partial<TaskPairEventPayload>;
+  const truncate = (text: string) => (text.length > 220 ? `${text.slice(0, 219)}…` : text);
   const notice = typeof itemPayload.noticeText === 'string' ? safeNoticeText(itemPayload.noticeText).trim() : '';
-  if (notice) return notice.length > 220 ? `${notice.slice(0, 219)}…` : notice;
-  const blocked = typeof itemEvent.blockedNote === 'string' ? safeDetailText(itemEvent.blockedNote).trim() : '';
-  if (blocked) return blocked.length > 220 ? `${blocked.slice(0, 219)}…` : blocked;
+  if (notice) return truncate(notice);
+  const blocked = typeof itemEvent.blockedNote === 'string' ? safeNoticeText(itemEvent.blockedNote).trim() : '';
+  if (blocked) return truncate(blocked);
   const details = normalizeTaskPairAuditDetails(itemEvent);
-  const summary = details?.summary ?? details?.reason ?? details?.validation;
-  if (summary) return summary.length > 220 ? `${summary.slice(0, 219)}…` : summary;
+  const rawSummary = details?.summary ?? details?.reason ?? details?.validation ?? details?.nextStep ?? details?.findings?.[0]?.summary;
+  const summary = rawSummary ? safeNoticeText(rawSummary).trim() : '';
+  if (summary) return truncate(summary);
   if (itemEvent.toStatus === 'cancelled' && typeof itemEvent.cancelReason === 'string' && itemEvent.cancelReason.trim()) {
-    return t('taskPair.card_cancel_reason', { value: safeDetailText(itemEvent.cancelReason.trim()) });
+    return truncate(t('taskPair.card_cancel_reason', { value: safeNoticeText(itemEvent.cancelReason.trim()) }));
   }
   return '';
 }
@@ -480,16 +482,20 @@ export function TaskPairEventChip({
               )}
             </span>
             <span class="task-pair-card-progression" data-progression-count={progressionSteps.length}>
-              {progressionSteps.map((step, index) => (
-                <>
-                  {index > 0 && <span class="task-pair-progression-arrow" aria-hidden="true" key={`arrow-${index}`}>→</span>}
-                  {index === progressionSteps.length - 1 ? (
-                    <span class={`task-pair-chip-status status-${statusBadgeClass}`} key={`step-${index}`}>{status}</span>
-                  ) : (
-                    <span class={`task-pair-progression-step status-${step.badgeClass}`} key={`step-${index}`}>{step.label}</span>
-                  )}
-                </>
-              ))}
+              {progressionSteps.length > 1 && (
+                <span class="task-pair-card-progression-trail">
+                  {progressionSteps.slice(0, -1).map((step, index) => (
+                    <span class="task-pair-card-progression-entry" key={`step-${index}`}>
+                      {index > 0 && <span class="task-pair-progression-arrow" aria-hidden="true">→</span>}
+                      <span class={`task-pair-progression-step status-${step.badgeClass}`}>{step.label}</span>
+                    </span>
+                  ))}
+                </span>
+              )}
+              <span class="task-pair-progression-latest">
+                {progressionSteps.length > 1 && <span class="task-pair-progression-arrow task-pair-progression-arrow--latest" aria-hidden="true">→</span>}
+                <span class={`task-pair-chip-status status-${statusBadgeClass}`}>{status}</span>
+              </span>
             </span>
             <span class="task-pair-card-meta">
               {eventTime && <time class="task-pair-card-time" dateTime={new Date(timestamp!).toISOString()}>{eventTime}</time>}

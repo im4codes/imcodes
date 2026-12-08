@@ -824,4 +824,78 @@ describe('ChatView render capability contract', () => {
     expect(alphaCard.classList.contains('is-expanded')).toBe(false);
     expect(alphaCard.querySelector('.task-pair-card-history')).toBeNull();
   });
+
+  it('keeps distinct same-status actions, preserves late text-only revisits after rework, deduplicates true cross-source echoes, and preserves component identity across source replacement', () => {
+    const t0 = Date.UTC(2026, 0, 2, 10, 0, 0);
+    const title = 'Reconciled lifecycle title';
+    const updatedTitle = 'Reconciled lifecycle revisited';
+    const events: TimelineEvent[] = [
+      { ...ev('task_pair.event'), eventId: 'e-dispatch', ts: t0, payload: { taskId: 'tsk_rec', title, verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
+      { ...ev('assistant.text'), eventId: 'e-dispatch-echo', ts: t0 + 5_000, payload: { text: `[IM.codes task tsk_rec "${title}"]\nDISPATCH executor=deck_exec.` } },
+      { ...ev('task_pair.event'), eventId: 'e-started', ts: t0 + 10_000, payload: { taskId: 'tsk_rec', title, verb: 'STARTED', toStatus: 'working', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'e-audit', ts: t0 + 20_000, payload: { taskId: 'tsk_rec', title, verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'e-rework', ts: t0 + 30_000, payload: { taskId: 'tsk_rec', title, verb: 'REWORK', toStatus: 'rework', writer: 'deck_aud', noticeText: 'Fix race' } },
+      { ...ev('assistant.text'), eventId: 'e-late-revisit', ts: t0 + 90_000, payload: { text: `[IM.codes task tsk_rec "${updatedTitle}"]\nWORKING status=working` } },
+      { ...ev('task_pair.event'), eventId: 'e-isolated', ts: t0 + 95_000, payload: { taskId: 'tsk_other', title: updatedTitle, verb: 'WORKING', toStatus: 'working', writer: 'deck_other' } },
+    ] as unknown as TimelineEvent[];
+
+    const items = __buildViewItemsForTests(events, true);
+    const recItem = items.find((item) => item.event?.payload.taskId === 'tsk_rec' || item.taskPairNotification?.taskId === 'tsk_rec');
+    expect(recItem?.taskPairMergedEvents?.map((entry) => entry.payload.verb)).toEqual([
+      'DISPATCH',
+      'STARTED',
+      'READY_FOR_AUDIT',
+      'REWORK',
+      'WORKING',
+    ]);
+
+    const view = render(<ChatView events={events} loading={false} ws={{} as never} workdir="/repo" sessionId="session-a" />);
+    const cards = [...view.container.querySelectorAll('.task-pair-event-card')];
+    expect(cards).toHaveLength(2);
+
+    const recCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_rec"]') as HTMLElement;
+    const otherCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_other"]') as HTMLElement;
+    expect(recCard.getAttribute('data-task-status')).toBe('working');
+    expect(recCard.getAttribute('data-merged-count')).toBe('5');
+    expect(recCard.querySelector('.task-pair-card-merge-badge')?.textContent).toBe('5');
+    expect(recCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('4');
+    expect(recCard.querySelector('.task-pair-chip-task strong')?.textContent).toBe(updatedTitle);
+    expect(otherCard.querySelector('.task-pair-card-merge-badge')).toBeNull();
+
+    fireEvent.click(recCard.querySelector('.task-pair-card-toggle')!);
+    const historyStatuses = [...recCard.querySelectorAll('.task-pair-card-history-status')].map((el) => el.textContent);
+    expect(historyStatuses).toEqual([
+      'taskPair.status.working',
+      'taskPair.status.working',
+      'taskPair.status.in_audit',
+      'taskPair.status.rework',
+      'taskPair.status.working',
+    ]);
+    const historyActors = [...recCard.querySelectorAll('.task-pair-card-history-actor')].map((el) => el.textContent);
+    expect(historyActors).toHaveLength(5);
+
+    // Stable component identity when source representation changes (assistant-block -> structured task_pair.event)
+    const textOnlyDispatch = [
+      { ...ev('assistant.text'), eventId: 'id-text', ts: t0, payload: { text: '[IM.codes task tsk_identity "Identity task"]\nDISPATCH executor=deck_exec.' } },
+    ] as unknown as TimelineEvent[];
+    const idView = render(<ChatView events={textOnlyDispatch} loading={false} ws={{} as never} workdir="/repo" sessionId="session-a" />);
+    const initialNode = idView.container.querySelector('.task-pair-event-card[data-task-id="tsk_identity"]') as HTMLElement;
+    fireEvent.click(initialNode.querySelector('.task-pair-card-toggle')!);
+    expect(initialNode.classList.contains('is-expanded')).toBe(true);
+
+    idView.rerender(<ChatView
+      events={[
+        ...textOnlyDispatch,
+        { ...ev('task_pair.event'), eventId: 'id-structured', ts: t0 + 1_000, payload: { taskId: 'tsk_identity', title: 'Identity task', verb: 'DISPATCH', toStatus: 'working', executor: 'deck_exec' } },
+      ] as unknown as TimelineEvent[]}
+      loading={false}
+      ws={{} as never}
+      workdir="/repo"
+      sessionId="session-a"
+    />);
+    const updatedNode = idView.container.querySelector('.task-pair-event-card[data-task-id="tsk_identity"]') as HTMLElement;
+    expect(updatedNode).toBe(initialNode);
+    expect(updatedNode.classList.contains('is-expanded')).toBe(true);
+    expect(updatedNode.querySelector('.task-pair-card-merge-badge')).toBeNull();
+  });
 });

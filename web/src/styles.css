@@ -22401,11 +22401,14 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-toggle { display: flex; flex-direction: column; width: 100%; min-width: 0; align-items: stretch; gap: 4px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .task-pair-card-toggle:hover .task-pair-chip-task strong { color: #ecfeff; }
 .task-pair-card-toggle:focus-visible { outline: 2px solid var(--chrome-accent); outline-offset: 3px; border-radius: 5px; }
-.task-pair-card-top-row { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px 7px; flex-wrap: nowrap; }
+.task-pair-card-top-row { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px 7px; flex-wrap: wrap; }
 .task-pair-card-heading { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; }
 .task-pair-card-kicker { color: var(--chrome-accent); font-size: 9px; font-weight: 800; letter-spacing: .12em; line-height: 1.2; text-transform: uppercase; white-space: nowrap; }
 .task-pair-card-merge-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border: 1px solid rgba(103, 232, 249, 0.48); border-radius: 999px; color: #cffafe; background: rgba(8, 145, 178, 0.34); font-size: 9px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
-.task-pair-card-progression { display: inline-flex; flex: 1 1 auto; min-width: 0; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
+.task-pair-card-progression { display: inline-flex; flex: 1 1 0%; max-width: 100%; align-items: center; gap: 3px 4px; flex-wrap: wrap; }
+.task-pair-card-progression-trail { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
+.task-pair-card-progression-entry { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; }
+.task-pair-progression-latest { display: inline-flex; flex: 0 0 auto; max-width: 100%; align-items: center; gap: 4px; }
 .task-pair-progression-arrow { flex: 0 0 auto; color: #64748b; font-size: 10px; line-height: 1; user-select: none; }
 .task-pair-progression-step,
 .task-pair-card-history-status {
@@ -22450,7 +22453,7 @@ button.quick-agent-delegation-preset.active {
   line-clamp: 2;
 }
 .task-pair-card-meta { display: inline-flex; min-width: 0; flex: 0 0 auto; align-items: center; gap: 5px; margin-left: auto; }
-.task-pair-event-card .task-pair-chip-status { flex: 0 1 auto; max-width: 100%; overflow-wrap: anywhere; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
+.task-pair-event-card .task-pair-chip-status { flex: 0 0 auto; max-width: 100%; white-space: nowrap; overflow-wrap: anywhere; box-shadow: 0 0 12px color-mix(in srgb, var(--task-pair-status-text, var(--chrome-accent)) 12%, transparent); }
 .task-pair-card-time { flex: 0 0 auto; color: #94a3b8; font-size: 10px; white-space: nowrap; }
 .task-pair-card-brain-notice { display: block; margin-top: 2px; color: #94a3b8; font-size: 10px; }
 .task-pair-card-brain-notice.is-no_session, .task-pair-card-brain-notice.is-failed { color: #fca5a5; }
@@ -23270,6 +23273,8 @@ button.quick-agent-delegation-preset.active {
 
 /* Desktop event summaries use high-density flex layout; mobile stays opt-in. */
 .task-pair-card-overview {
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
   display: flex;
   flex-wrap: nowrap;
@@ -23366,7 +23371,9 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-hover-preview-body { overscroll-behavior: contain; }
 @media (min-width: 721px) {
   .task-pair-card-top-row { gap: 6px 8px; }
-  .task-pair-card-progression { flex-wrap: nowrap; overflow: hidden; }
+  .task-pair-card-progression { flex-wrap: nowrap; max-width: 100%; overflow: visible; }
+  .task-pair-card-progression-trail { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .task-pair-card-progression-trail::-webkit-scrollbar { display: none; }
   .task-pair-event-card:not(.is-expanded) .task-pair-chip-task strong {
     display: block;
     -webkit-line-clamp: unset;

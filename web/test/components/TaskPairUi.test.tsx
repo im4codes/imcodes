@@ -1890,6 +1890,72 @@ describe('TaskPairEventChip status colours', () => {
     expect(card.querySelector('.task-pair-card-history-note')?.textContent).toContain('Check Pair boundary');
   });
 
+  it('applies display redaction to structured auditDetails summaries/reasons/validation in merged history when noticeText is absent', () => {
+    const t0 = Date.UTC(2026, 0, 2, 4, 0, 0);
+    const mergedEvents = [
+      {
+        eventId: 'red-1',
+        ts: t0,
+        payload: {
+          taskId: 'tsk_red_struct',
+          title: 'Structured redaction task',
+          verb: 'REWORK',
+          toStatus: 'rework',
+          writer: 'auditor',
+          auditDetails: { summary: 'Failed in /Users/alice/private and /home/alice/repo for Pair tsk_secret_99 with token=super-secret' },
+        },
+      },
+      {
+        eventId: 'red-2',
+        ts: t0 + 60_000,
+        payload: {
+          taskId: 'tsk_red_struct',
+          title: 'Structured redaction task',
+          verb: 'BLOCKED',
+          toStatus: 'awaiting_brain_decision',
+          writer: 'exec',
+          auditDetails: { reason: 'Authorization Bearer secret-bearer in C:\\Users\\alice\\work api_key=my-key' },
+        },
+      },
+      {
+        eventId: 'red-3',
+        ts: t0 + 120_000,
+        payload: {
+          taskId: 'tsk_red_struct',
+          title: 'Structured redaction task',
+          verb: 'PASS',
+          toStatus: 'passed',
+          writer: 'auditor',
+          auditDetails: { validation: 'Verified in /home/alice/sandbox after tsk_other_77 check' },
+        },
+      },
+    ];
+    const { container } = render(
+      <TaskPairEventChip
+        eventId="red-3"
+        timestamp={t0 + 120_000}
+        payload={mergedEvents[2].payload}
+        mergedEvents={mergedEvents}
+      />,
+    );
+    fireEvent.click(container.querySelector('.task-pair-card-toggle')!);
+    const notes = [...container.querySelectorAll('.task-pair-card-history-note')].map((el) => el.textContent ?? '');
+    expect(notes).toHaveLength(3);
+    expect(notes[0]).toContain('<user-home>');
+    expect(notes[0]).toContain('•••');
+    expect(notes[1]).toContain('<user-home>');
+    expect(notes[1]).toContain('•••');
+    expect(notes[2]).toContain('<user-home>');
+    expect(notes[2]).toContain('[task]');
+    const combined = notes.join('\n');
+    expect(combined).not.toContain('alice');
+    expect(combined).not.toContain('super-secret');
+    expect(combined).not.toContain('secret-bearer');
+    expect(combined).not.toContain('my-key');
+    expect(combined).not.toContain('tsk_secret_99');
+    expect(combined).not.toContain('tsk_other_77');
+  });
+
   it('adds no status class to an event that changed no status', () => {
     const { container } = render(<TaskPairEventChip eventId="e-none" payload={{ taskId: '-', writer: 'w', verb: 'BOGUS' }} />);
     const chip = container.querySelector('.task-pair-chip')!;

@@ -201,6 +201,7 @@ import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
 import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
 import { TaskPairEventChip, type TaskPairMergedEventEntry } from './TaskPairEventChip.js';
 import { parseTaskPairNotification, taskPairNotificationKey } from '@shared/task-pair-notification.js';
+import { normalizeTaskPairEventVerb } from '../task-pair-event-action.js';
 import {
   MESSAGE_PIN_LIMITS,
   isMessagePinEventType,
@@ -1308,38 +1309,60 @@ export function __buildViewItemsForTests(
   return buildViewItems(events, showToolCalls, nonDeveloperMode);
 }
 
-function deduplicateTaskPairTimelineEvents(events: TimelineEvent[]): TimelineEvent[] {
-  // Collapse consecutive replay/duplicate events for the same (taskId, toStatus) while
-  // preserving non-consecutive revisits (e.g. working -> in_audit -> rework -> working).
-  const keepIndices = new Set<number>();
-  const activeRunByTask = new Map<string, { key: string; bestIndex: number; bestTs: number }>();
-  for (let i = 0; i < events.length; i += 1) {
-    const event = events[i];
-    if (event.type !== TASK_PAIR_TIMELINE_EVENT) {
-      keepIndices.add(i);
-      continue;
-    }
-    const key = taskPairNotificationKey(event.payload);
-    if (!key) {
-      keepIndices.add(i);
-      continue;
-    }
-    const taskId = typeof event.payload.taskId === 'string' ? event.payload.taskId.trim() : '';
-    const eventTs = Number.isFinite(event.ts) ? event.ts : Number.NEGATIVE_INFINITY;
-    const prevRun = activeRunByTask.get(taskId);
-    if (prevRun && prevRun.key === key) {
-      if (eventTs >= prevRun.bestTs) {
-        keepIndices.delete(prevRun.bestIndex);
-        prevRun.bestIndex = i;
-        prevRun.bestTs = eventTs;
-        keepIndices.add(i);
-      }
-    } else {
-      activeRunByTask.set(taskId, { key, bestIndex: i, bestTs: eventTs });
-      keepIndices.add(i);
-    }
+const TASK_PAIR_LIFECYCLE_REPLAY_VERBS = new Set([
+  'DISPATCH',
+  'QUEUE',
+  'STARTED',
+  'WORKING',
+  'READY_FOR_AUDIT',
+  'PASS',
+  'REWORK',
+  'DONE',
+  'BLOCKED',
+  'NEEDS_INPUT',
+  'CANCEL',
+  '',
+]);
+
+function normalizeTaskPairRound(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function isSameTaskPairOccurrence(
+  existing: { sourceKind: 'structured' | 'text'; eventId: string; payload: Record<string, unknown> },
+  candidate: { sourceKind: 'structured' | 'text'; eventId: string; payload: Record<string, unknown> },
+  lifecycleKey: string | undefined,
+): boolean {
+  if (existing.eventId === candidate.eventId) return true;
+  if (!lifecycleKey) return false;
+  const verbA = normalizeTaskPairEventVerb(existing.payload.verb) ?? '';
+  const verbB = normalizeTaskPairEventVerb(candidate.payload.verb) ?? '';
+  const roundA = normalizeTaskPairRound(existing.payload.round);
+  const roundB = normalizeTaskPairRound(candidate.payload.round);
+  if (roundA !== undefined && roundB !== undefined && roundA !== roundB) return false;
+  const delivA = normalizeTaskPairRound(existing.payload.deliveryRound);
+  const delivB = normalizeTaskPairRound(candidate.payload.deliveryRound);
+  if (delivA !== undefined && delivB !== undefined && delivA !== delivB) return false;
+  const fromA = typeof existing.payload.fromStatus === 'string' ? existing.payload.fromStatus.trim().toLowerCase() : '';
+  const fromB = typeof candidate.payload.fromStatus === 'string' ? candidate.payload.fromStatus.trim().toLowerCase() : '';
+  if (fromA && fromB && fromA !== fromB) return false;
+
+  if (existing.sourceKind !== candidate.sourceKind) {
+    // Cross-source echo suppression within the current contiguous status occurrence:
+    // structured event supersedes a matching text notice for the same verb/notice.
+    return !verbA || !verbB || verbA === verbB || verbA === 'NOTICE' || verbB === 'NOTICE';
   }
-  return events.filter((_, idx) => keepIndices.has(idx));
+
+  // Same-source replay collapse applies only to idempotent lifecycle transitions with matching identity metadata.
+  if (!TASK_PAIR_LIFECYCLE_REPLAY_VERBS.has(verbA) || !TASK_PAIR_LIFECYCLE_REPLAY_VERBS.has(verbB)) return false;
+  if (verbA !== verbB) return false;
+  const writerA = typeof existing.payload.writer === 'string' ? existing.payload.writer.trim() : '';
+  const writerB = typeof candidate.payload.writer === 'string' ? candidate.payload.writer.trim() : '';
+  if (writerA && writerB && writerA !== writerB) return false;
+  const effectA = typeof existing.payload.effect === 'string' ? existing.payload.effect.trim().toLowerCase() : '';
+  const effectB = typeof existing.payload.effect === 'string' ? existing.payload.effect.trim().toLowerCase() : '';
+  if (effectA && effectB && effectA !== effectB) return false;
+  return true;
 }
 
 function mergeableTaskPairId(payload: Record<string, unknown>): string | undefined {
@@ -1353,6 +1376,7 @@ function mergeableTaskPairId(payload: Record<string, unknown>): string | undefin
 
 function extractTaskPairEntryFromViewItem(item: ViewItem): {
   taskId: string;
+  sourceKind: 'structured' | 'text';
   eventId: string;
   payload: Record<string, unknown>;
   ts: number | undefined;
@@ -1364,6 +1388,7 @@ function extractTaskPairEntryFromViewItem(item: ViewItem): {
     const eventIds = item.eventIds?.length ? item.eventIds : [item.key];
     return {
       taskId,
+      sourceKind: 'text',
       eventId: eventIds[eventIds.length - 1],
       payload: item.taskPairNotification,
       ts: item.lastTs ?? item.ts,
@@ -1375,6 +1400,7 @@ function extractTaskPairEntryFromViewItem(item: ViewItem): {
     if (!taskId) return undefined;
     return {
       taskId,
+      sourceKind: 'structured',
       eventId: item.event.eventId,
       payload: item.event.payload,
       ts: item.event.ts,
@@ -1387,6 +1413,7 @@ function extractTaskPairEntryFromViewItem(item: ViewItem): {
 function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
   type GroupMember = {
     originalIndex: number;
+    sourceKind: 'structured' | 'text';
     item: ViewItem;
     eventId: string;
     payload: Record<string, unknown>;
@@ -1402,6 +1429,7 @@ function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
     const list = groups.get(extracted.taskId) ?? [];
     list.push({
       originalIndex: i,
+      sourceKind: extracted.sourceKind,
       item: items[i],
       eventId: extracted.eventId,
       payload: extracted.payload,
@@ -1412,42 +1440,77 @@ function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
   }
 
   const mergedByTargetIndex = new Map<number, ViewItem>();
-  for (const [, members] of groups) {
-    if (members.length <= 1) continue;
+  for (const [taskId, members] of groups) {
+    const stableKey = `task-pair:${taskId}`;
     // Order oldest -> newest by timestamp (fallback to timeline order).
-    const sorted = [...members].sort((a, b) => {
-      const aTs = typeof a.ts === 'number' && Number.isFinite(a.ts) ? a.ts : Number.NEGATIVE_INFINITY;
-      const bTs = typeof b.ts === 'number' && Number.isFinite(b.ts) ? b.ts : Number.NEGATIVE_INFINITY;
-      if (aTs !== bTs) return aTs - bTs;
-      return a.originalIndex - b.originalIndex;
-    });
-    // Collapse consecutive replay duplicates of the same (taskId, toStatus) inside merged groups.
-    const collapsed: GroupMember[] = [];
+    const sorted = members.length <= 1
+      ? members
+      : [...members].sort((a, b) => {
+        const aTs = typeof a.ts === 'number' && Number.isFinite(a.ts) ? a.ts : Number.NEGATIVE_INFINITY;
+        const bTs = typeof b.ts === 'number' && Number.isFinite(b.ts) ? b.ts : Number.NEGATIVE_INFINITY;
+        if (aTs !== bTs) return aTs - bTs;
+        return a.originalIndex - b.originalIndex;
+      });
+    // Reconcile replay/cross-source echoes within each contiguous lifecycle occurrence
+    // while keeping distinct same-status actions (e.g. DISPATCH vs STARTED) and later revisits.
+    const canonical: GroupMember[] = [];
+    let currentStatusKey: string | undefined;
+    let currentRunStart = 0;
     for (const member of sorted) {
       const memberKey = taskPairNotificationKey(member.payload);
-      const prev = collapsed[collapsed.length - 1];
-      const prevKey = prev ? taskPairNotificationKey(prev.payload) : undefined;
-      if (memberKey && prevKey && memberKey === prevKey) {
-        collapsed[collapsed.length - 1] = {
-          ...member,
-          eventIds: [...new Set([...prev.eventIds, ...member.eventIds])],
-        };
+      if (memberKey) {
+        if (memberKey !== currentStatusKey) {
+          currentStatusKey = memberKey;
+          currentRunStart = canonical.length;
+        }
+        let matchIndex = -1;
+        for (let idx = canonical.length - 1; idx >= currentRunStart; idx -= 1) {
+          const existing = canonical[idx];
+          if (taskPairNotificationKey(existing.payload) === memberKey && isSameTaskPairOccurrence(existing, member, memberKey)) {
+            matchIndex = idx;
+            break;
+          }
+        }
+        if (matchIndex >= 0) {
+          const existing = canonical[matchIndex];
+          const combinedEventIds = [...new Set([...existing.eventIds, ...member.eventIds])];
+          const winner = existing.sourceKind !== member.sourceKind
+            ? (member.sourceKind === 'structured' ? member : existing)
+            : member;
+          canonical[matchIndex] = {
+            ...winner,
+            eventIds: combinedEventIds,
+          };
+          continue;
+        }
       } else {
-        collapsed.push(member);
+        // PAUSE / RESUME scheduling projections match only by exact eventId.
+        const exactIdx = canonical.findIndex((existing) => existing.eventId === member.eventId);
+        if (exactIdx >= 0) {
+          const existing = canonical[exactIdx];
+          const winner = existing.sourceKind !== member.sourceKind
+            ? (member.sourceKind === 'structured' ? member : existing)
+            : member;
+          canonical[exactIdx] = {
+            ...winner,
+            eventIds: [...new Set([...existing.eventIds, ...member.eventIds])],
+          };
+          continue;
+        }
       }
+      canonical.push(member);
     }
-    const latest = collapsed[collapsed.length - 1];
-    const first = sorted[0];
-    const allEventIds = [...new Set(members.flatMap((m) => m.eventIds))];
-    const mergedEntries: TaskPairMergedEventEntry[] = collapsed.map((m) => ({
+    const latest = canonical[canonical.length - 1];
+    const allEventIds = [...new Set(canonical.flatMap((m) => m.eventIds))];
+    const mergedEntries: TaskPairMergedEventEntry[] = canonical.map((m) => ({
       eventId: m.eventId,
       payload: m.payload,
       ts: m.ts,
     }));
-    const targetOriginalIndex = Math.max(...members.map((m) => m.originalIndex));
+    const targetOriginalIndex = Math.max(...canonical.map((m) => m.originalIndex));
     mergedByTargetIndex.set(targetOriginalIndex, {
       ...latest.item,
-      key: first.item.key,
+      key: stableKey,
       eventIds: allEventIds,
       ...(mergedEntries.length > 1 ? { taskPairMergedEvents: mergedEntries } : {}),
     });
@@ -1456,11 +1519,6 @@ function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
   const result: ViewItem[] = [];
   for (let i = 0; i < items.length; i += 1) {
     if (!itemTaskId.has(i)) {
-      result.push(items[i]);
-      continue;
-    }
-    const group = groups.get(itemTaskId.get(i)!)!;
-    if (group.length <= 1) {
       result.push(items[i]);
       continue;
     }
@@ -1647,7 +1705,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       .filter((event) => event.type === 'user.message')
       .map((event) => event.eventId),
   );
-  const renderable = deduplicateTaskPairTimelineEvents(consolidated.filter((event) => {
+  const renderable = consolidated.filter((event) => {
     if (event.type !== 'memory.context') return true;
     const relatedToEventId = typeof event.payload.relatedToEventId === 'string'
       ? event.payload.relatedToEventId
@@ -1657,17 +1715,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
     group.push(event);
     linkedMemoryEvents.set(relatedToEventId, group);
     return false;
-  }));
+  });
 
-  // A daemon notice can be persisted both as a structured task event and as
-  // the assistant text that announced it. The structured event is the
-  // authoritative card; suppress the duplicate text card below.
-  const structuredTaskLifecycleKeys = new Set(
-    renderable
-      .filter((event) => event.type === TASK_PAIR_TIMELINE_EVENT)
-      .map((event) => taskPairNotificationKey(event.payload) ?? '')
-      .filter(Boolean),
-  );
   // Canonical ask.question events are authoritative over duplicate raw tool.call
   // ask_question events carrying the same non-empty toolUseId.
   const canonicalAskQuestionToolUseIds = new Set(
@@ -1701,16 +1750,6 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       const notification = pendingTaskPairNotification
         ? { payload: pendingTaskPairNotification, taskId: pendingTaskPairNotification.taskId as string }
         : parseTaskPairNotification(pendingTextValue);
-      if (notification && structuredTaskLifecycleKeys.has(taskPairNotificationKey(notification.payload) ?? '')) {
-        pendingText = [];
-        pendingEventIds = [];
-        pendingAssistantAutomation = false;
-        pendingAssistantStreaming = false;
-        pendingExecutionState = undefined;
-        pendingDelegationMetadata = undefined;
-        pendingTaskPairNotification = undefined;
-        return;
-      }
       items.push({
         key: claimRunKey('assistant-block', pendingKey, pendingEventIds, usedRunKeys),
         type: 'assistant-block',
@@ -1835,7 +1874,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       flushTools();
       const notificationText = typeof event.payload.text === 'string' ? event.payload.text : undefined;
       const notification = parseTaskPairNotification(notificationText);
-      if (notification && notificationText !== undefined && !structuredTaskLifecycleKeys.has(taskPairNotificationKey(notification.payload) ?? '')) {
+      if (notification && notificationText !== undefined) {
         items.push({
           key: claimRunKey('assistant-block', event.eventId, [event.eventId], usedRunKeys),
           type: 'assistant-block',
@@ -2007,6 +2046,7 @@ function viewItemRevision(item: ViewItem): string {
       + (item.statusItems ?? []).map(viewItemRevision).join('|');
   }
   if (item.type === 'assistant-block') {
+    const mergedRevision = item.taskPairMergedEvents?.map((entry) => entry.eventId).join(',') ?? '';
     return [
       item.key,
       item.type,
@@ -2015,6 +2055,7 @@ function viewItemRevision(item: ViewItem): string {
       item.assistantAutomation === true ? 'automation' : '',
       item.executionState ?? '',
       textRevision(item.text),
+      mergedRevision,
     ].join(':');
   }
   if (item.type === 'tool-group') {
@@ -2024,7 +2065,8 @@ function viewItemRevision(item: ViewItem): string {
     return `${item.key}:tool-activity:${(item.toolEvents ?? []).map(eventRevision).join('|')}`;
   }
   const linked = item.linkedEvents?.map(eventRevision).join('|') ?? '';
-  return `${item.key}:event:${item.event ? eventRevision(item.event) : ''}:${linked}`;
+  const mergedRevision = item.taskPairMergedEvents?.map((entry) => entry.eventId).join(',') ?? '';
+  return `${item.key}:event:${item.event ? eventRevision(item.event) : ''}:${linked}:${mergedRevision}`;
 }
 
 function getRenderedViewRevision(items: ViewItem[]): string {
@@ -7098,6 +7140,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               const blockId = item.taskPairNotification
                 ? (item.eventIds?.[item.eventIds.length - 1] ?? item.key)
                 : (item.eventIds?.[0] ?? item.key);
+              if (item.taskPairNotification) {
+                return (
+                  <TaskPairEventChip
+                    key={item.key}
+                    eventId={blockId}
+                    payload={item.taskPairNotification}
+                    timestamp={item.lastTs ?? item.ts ?? 0}
+                    sessions={sessions}
+                    mergedEvents={item.taskPairMergedEvents}
+                  />
+                );
+              }
               return (
                 <AssistantBlock
                   key={item.key}
@@ -7136,6 +7190,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
+              if (item.event?.type === TASK_PAIR_TIMELINE_EVENT) {
+                return (
+                  <TaskPairEventChip
+                    key={item.key}
+                    eventId={item.event.eventId}
+                    payload={item.event.payload}
+                    timestamp={item.event.ts}
+                    sessions={sessions}
+                    mergedEvents={item.taskPairMergedEvents}
+                  />
+                );
+              }
               return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
