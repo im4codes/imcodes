@@ -295,9 +295,20 @@ describe('searchMachinesAcrossGroups', () => {
       teamNames: ['Shared', 'Shared'],
     });
     expect(machineOtherGroupLabels(dupNames, 'c', 'Direct')).toEqual(['Shared']);
+    const partialNames = machine({
+      serverId: 's-partial',
+      displayName: 'Partial',
+      accessRole: 'viewer',
+      teamIds: ['team-ops', 'team-lab'],
+      teamNames: ['Ops'],
+    });
+    expect(machineOtherGroupLabels(partialNames, 'c', 'Direct')).toEqual(['Ops', 'team-lab']);
     const t = (key: string, opts?: Record<string, unknown>) =>
       opts?.groups ? `${key}:${String(opts.groups)}` : key;
-    expect(formatOtherGroupBadge(['Ops', 'Lab'], t)).toBe('controlled_nodes.other_group_badge_named:Ops · Lab');
+    expect(formatOtherGroupBadge(['Ops', 'Lab'], t)).toBe('Ops · Lab');
+    expect(formatOtherGroupBadge(['  云科  '], t)).toBe('云科');
+    expect(formatOtherGroupBadge(['Direct'], t)).toBe('Direct');
     expect(formatOtherGroupBadge([], t)).toBe('controlled_nodes.other_group_badge');
+    expect(formatOtherGroupBadge(['   '], t)).toBe('controlled_nodes.other_group_badge');
   });
 });

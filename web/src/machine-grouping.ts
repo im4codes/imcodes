@@ -88,9 +88,7 @@ export function machineOtherGroupLabels(
   }
   const teamIds = machine.teamIds ?? [];
   if (teamIds.length > 0) {
-    const names = machine.teamNames?.length === teamIds.length
-      ? teamIds.map((id, idx) => machine.teamNames?.[idx] || id)
-      : teamIds;
+    const names = teamIds.map((id, idx) => machine.teamNames?.[idx]?.trim() || id);
     const seen = new Set<string>();
     const out: string[] = [];
     for (const raw of names) {
@@ -154,8 +152,9 @@ export function formatOtherGroupBadge(
   groupLabels: readonly string[],
   t: (key: string, options?: Record<string, unknown>) => string,
 ): string {
-  return groupLabels.length > 0
-    ? t('controlled_nodes.other_group_badge_named', { groups: groupLabels.join(' · ') })
+  const cleaned = groupLabels.map((label) => label.trim()).filter(Boolean);
+  return cleaned.length > 0
+    ? cleaned.join(' · ')
     : t('controlled_nodes.other_group_badge');
 }
 

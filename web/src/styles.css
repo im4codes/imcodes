@@ -6524,8 +6524,9 @@ html.native-ios-mac .chat-dl-btn {
   background: linear-gradient(108deg, rgba(44, 30, 12, 0.42), rgba(15, 23, 42, 0.88));
 }
 .controlled-nodes-other-group-badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  vertical-align: middle;
+  min-width: 0;
   max-width: min(260px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6541,8 +6542,9 @@ html.native-ios-mac .chat-dl-btn {
   line-height: 1.35;
 }
 .controlled-node-other-group-badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  vertical-align: middle;
+  min-width: 0;
   max-width: min(200px, 48%);
   overflow: hidden;
   text-overflow: ellipsis;

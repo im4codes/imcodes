@@ -209,7 +209,7 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
     // Query for Lab Box while inside Ops Team still surfaces Lab Box from another group with badge!
     typeInto(editor, '^lab');
     await waitFor(() => expect(picker.textContent).toContain('Lab Box'));
-    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')).not.toBeNull();
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')?.textContent).toBe('Lab Team');
 
     // Non-matching query shows empty state; Tab inserts nothing.
     typeInto(editor, '^zzz-missing');
@@ -222,7 +222,7 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
     await waitFor(() => expect(picker.textContent).toContain('Ops Alpha'));
     expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-ops-1"]')).toBeNull();
     expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-ops-2"]')).toBeNull();
-    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')).not.toBeNull();
+    expect(picker.querySelector('[data-testid="controls-machine-other-group-srv-lab"]')?.textContent).toBe('Lab Team');
 
     // Filtering and changing tabs stay within the same opening.
     expect(refetchMachinesSpy).toHaveBeenCalledTimes(1);

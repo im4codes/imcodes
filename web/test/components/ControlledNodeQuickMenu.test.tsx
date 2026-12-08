@@ -639,14 +639,14 @@ describe('ControlledNodeQuickMenu search box', () => {
     expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-1"]')).toBeNull();
     expect(directRows[1]?.textContent).toContain('Alpha Shared');
     expect(directRows[1]?.classList.contains('is-other-group')).toBe(true);
-    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-shared-1"]')).not.toBeNull();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-shared-1"]')?.textContent).toBe('Ops');
 
     // Searching "beta" from Ops group (where own-2 does not live) still surfaces Beta Own badged as other-group.
     fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-t-ops"]') as HTMLButtonElement);
     fireEvent.input(searchInput, { target: { value: 'beta' } });
     await waitFor(() => expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('1'));
     expect(screen.getByText('Beta Own')).toBeTruthy();
-    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-2"]')).not.toBeNull();
+    expect(menu.querySelector('[data-testid="controlled-node-quick-other-group-own-2"]')?.textContent).toBe('controlled_nodes.group_direct');
 
     // Switching back to "alpha" under Ops group shows Alpha Own + Alpha Shared with NO other-group badges.
     fireEvent.input(searchInput, { target: { value: 'alpha' } });

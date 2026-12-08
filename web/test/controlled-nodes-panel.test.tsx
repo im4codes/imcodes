@@ -4523,8 +4523,8 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     // Searching from empty Direct group shows matching rows across all groups, clearly badged as other-group.
     fireEvent.input(search, { target: { value: 'alpha' } });
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2);
-    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-lab"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')?.textContent).toBe('Ops Team');
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-lab"]')?.textContent).toBe('Lab Team');
 
     // Switch to Ops Team: Alpha Ops is unbadged and comes first; Alpha Lab stays visible with other-group badge.
     fireEvent.click(container.querySelector('[data-testid="controlled-nodes-group-team-ops"]')!);
@@ -4535,7 +4535,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).toBeNull();
     expect(rows[1]?.textContent).toContain('Alpha Lab');
     expect(rows[1]?.classList.contains('is-other-group')).toBe(true);
-    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-lab"]')?.textContent).toBe('controlled_nodes.other_group_badge_named');
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-lab"]')?.textContent).toBe('Lab Team');
 
     // Query matching only Lab Team while Ops Team is selected shows Gamma Lab with badge.
     fireEvent.input(search, { target: { value: 'gamma' } });

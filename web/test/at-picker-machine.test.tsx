@@ -219,7 +219,7 @@ describe('AtPicker — machine group tabs, arrow switching & remembered group', 
     rerender(<AtPicker {...baseProps({ onSelectMachine, query: 'lab' })} />);
     await waitFor(() => expect(container.textContent).toContain('Lab Box'));
     const labBadge = container.querySelector('[data-testid="at-picker-other-group-srv-lab"]');
-    expect(labBadge).not.toBeNull();
+    expect(labBadge?.textContent).toBe('Lab Team');
 
     // Query matching both in-group and other-group rows places current-group match first (unbadged), other-group second (badged).
     rerender(<AtPicker {...baseProps({ onSelectMachine, query: 'box' })} />);
