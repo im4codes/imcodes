@@ -268,7 +268,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     inUserGesture = false;
     expect(instances).toHaveLength(2);
     expect(instances[1].startCallDepthInsideGesture).toBe(true);
-    await vi.advanceTimersByTimeAsync(175);
+    await vi.advanceTimersByTimeAsync(350);
     expect(instances).toHaveLength(2);
     expect(instances[1].abort).not.toHaveBeenCalled();
 
@@ -329,7 +329,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     }));
     expect(rec1.abort).not.toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(125); // 50 + 125 = 175ms
+    await vi.advanceTimersByTimeAsync(300); // 50 + 300 = 350ms
     expect(instances).toHaveLength(1);
     expect(rec1.abort).not.toHaveBeenCalled();
     expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
@@ -445,7 +445,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     instances[0].onstart?.();
     instances[0].onend?.();
 
-    await vi.advanceTimersByTimeAsync(175);
+    await vi.advanceTimersByTimeAsync(350);
     expect(instances).toHaveLength(1);
     const hud1 = document.querySelector('.voice-hold-hud') as HTMLElement;
     expect(hud1).not.toBeNull();
@@ -466,7 +466,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       clientX: 160, clientY: 500, pointerId: 31, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
     }));
     inUserGesture = false;
-    await vi.advanceTimersByTimeAsync(175);
+    await vi.advanceTimersByTimeAsync(350);
     expect(instances).toHaveLength(2);
     const rec2 = instances[1];
     const hud2 = document.querySelector('.voice-hold-hud') as HTMLElement;
@@ -680,7 +680,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     expect(instances).toHaveLength(1);
 
     // Hold 175ms enters HUD in 'starting' phase waiting for WebKit onstart/onaudiostart
-    await vi.advanceTimersByTimeAsync(175);
+    await vi.advanceTimersByTimeAsync(350);
     const hud = document.querySelector('.voice-hold-hud') as HTMLElement;
     expect(hud).not.toBeNull();
     expect(hud.getAttribute('data-phase')).toBe('starting');
@@ -708,7 +708,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     fireEvent(input, ev2Down);
     inUserGesture = false;
     expect(instances).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(175);
+    await vi.advanceTimersByTimeAsync(350);
 
     const hud2 = document.querySelector('.voice-hold-hud') as HTMLElement;
     expect(hud2.getAttribute('data-phase')).toBe('starting');
@@ -818,7 +818,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       expect(nativeBridge.start).toHaveBeenCalledTimes(2);
       expect(audioPause).not.toHaveBeenCalled();
 
-      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(350);
       await vi.advanceTimersByTimeAsync(0);
       expect(nativeBridge.start).toHaveBeenCalledTimes(2);
       nativeListeners.listeningState?.({ status: 'started' });
@@ -906,7 +906,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 180, clientY: 500, pointerId: 32, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
-      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(350);
       await vi.advanceTimersByTimeAsync(0);
       nativeListeners.listeningState?.({ status: 'started' });
       nativeListeners.partialResults?.({ matches: ['iOS震动测试'], isFinal: true });
@@ -948,7 +948,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 180, clientY: 500, pointerId: 33, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
-      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(350);
       await vi.advanceTimersByTimeAsync(0);
       nativeListeners.listeningState?.({ status: 'started' });
       nativeListeners.partialResults?.({ matches: ['取消句子'], isFinal: false });
@@ -1031,7 +1031,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
           clientX: 180, clientY: 500, pointerId: 41, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
         }));
-        await vi.advanceTimersByTimeAsync(175);
+        await vi.advanceTimersByTimeAsync(350);
         await vi.advanceTimersByTimeAsync(0);
         expect(systemSpeechBridge.start).toHaveBeenCalledTimes(1);
         expect(nativeBridge.start).not.toHaveBeenCalled();
@@ -1144,7 +1144,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       expect(nativeBridge.start).toHaveBeenCalledTimes(2);
       nativeListeners.listeningState?.({ status: 'started' });
       nativeListeners.partialResults?.({ matches: ['长前台首字'] });
-      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(350);
       await vi.advanceTimersByTimeAsync(0);
       expect(nativeBridge.start).toHaveBeenCalledTimes(2);
       nativeListeners.partialResults?.({ matches: ['长前台首字不断'], isFinal: true });
@@ -1677,7 +1677,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
     }));
     inUserGesture = false;
-    await vi.advanceTimersByTimeAsync(240);
+    await vi.advanceTimersByTimeAsync(350);
     const webRec = instances[0]!;
     webRec.onstart?.();
     webRec.onresult?.({
@@ -1709,7 +1709,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       clientX: 180, clientY: 500, pointerId: 93, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
     }));
     inUserGesture = false;
-    await vi.advanceTimersByTimeAsync(240);
+    await vi.advanceTimersByTimeAsync(350);
     const throwRec = instances[instances.length - 1]!;
     throwRec.onstart?.();
     throwRec.onresult?.({
@@ -1740,7 +1740,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       clientX: 200, clientY: 500, pointerId: 94, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
     }));
     inUserGesture = false;
-    await vi.advanceTimersByTimeAsync(240);
+    await vi.advanceTimersByTimeAsync(350);
     const cancelRec = instances[instances.length - 1]!;
     cancelRec.onstart?.();
     cancelRec.onresult?.({
@@ -1761,7 +1761,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       clientX: 180, clientY: 500, pointerId: 95, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
     }));
     inUserGesture = false;
-    await vi.advanceTimersByTimeAsync(240);
+    await vi.advanceTimersByTimeAsync(350);
     const sendRec = instances[instances.length - 1]!;
     sendRec.onstart?.();
     sendRec.onresult?.({
@@ -1819,7 +1819,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       fireEvent(nativeInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 180, clientY: 500, pointerId: 92, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
-      await vi.advanceTimersByTimeAsync(240);
+      await vi.advanceTimersByTimeAsync(350);
       await vi.advanceTimersByTimeAsync(0);
       nativeListeners.partialResults?.({ matches: ['hung native stop'], isFinal: false });
       await vi.advanceTimersByTimeAsync(0);

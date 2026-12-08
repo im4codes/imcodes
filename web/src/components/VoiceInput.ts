@@ -3355,8 +3355,9 @@ export function needsPointerDownGesturePrime(): boolean {
 /**
  * Returns true when `pointerdown` on the composer can prime speech/audio capture at t=0
  * without running blocking main-thread AVAudioEngine setup/teardown on single keyboard taps.
- * Skips blocking `@capgo` `'system'` native prime (no `startWithoutPrompt()`), while keeping
- * t=0 priming enabled for `StreamingSpeech`, remote voice, and browser Web Speech.
+ * Skips blocking `@capgo` `'system'` native prime (platform fallback recognizer / legacy
+ * shell without `StreamingSpeech` `startWithoutPrompt()`), while keeping t=0 priming
+ * enabled for `StreamingSpeech`, remote voice, and browser Web Speech.
  */
 export function needsNonBlockingComposerPointerDownPrime(): boolean {
   if (!needsPointerDownGesturePrime()) return false;
@@ -3368,7 +3369,15 @@ export function needsNonBlockingComposerPointerDownPrime(): boolean {
     try {
       const primary = getNativeSpeechRecognition();
       const cached = getPrimeReadyPrewarmCache(primary);
-      if (!cached || typeof cached.effective.startWithoutPrompt !== 'function') {
+      if (!cached) return false;
+      const platformFallback = getPlatformFallbackSpeechRecognition();
+      if (
+        cached.effective === platformFallback
+        || (
+          !isStreamingSpeechAvailable()
+          && typeof cached.effective.startWithoutPrompt !== 'function'
+        )
+      ) {
         return false;
       }
     } catch {
