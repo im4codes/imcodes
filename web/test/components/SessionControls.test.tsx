@@ -14337,4 +14337,52 @@ afterEach(() => {
       styleSpy.mockRestore();
     }
   });
+
+  it('remeasures mobile composer on nested <br> structural edits and composer clientWidth changes despite identical textContent, child count, and innerWidth', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    let scrollHeightValue = 37;
+    let clientWidthValue = 320;
+    const { container } = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-mobile-structural-edit"
+        activeSession={makeTransportSession({ name: 'transport-mobile-structural-edit' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.style.lineHeight = '23.2px';
+    input.style.paddingTop = '7px';
+    input.style.paddingBottom = '7px';
+    Object.defineProperty(input, 'clientWidth', { configurable: true, get: () => clientWidthValue });
+    Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+
+    // Initial two-child inline structure: textContent === 'firstsecond', childNodes.length === 2, 1 line (37px).
+    input.innerHTML = '<span>first</span>second';
+    fireEvent.input(input);
+    expect(input.textContent).toBe('firstsecond');
+    expect(input.childNodes).toHaveLength(2);
+    expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
+
+    // Nested <br> preserves textContent ('firstsecond') and top-level child count (2) while wrapping to 2 lines (60px).
+    scrollHeightValue = 60;
+    input.innerHTML = '<span>first<br></span>second';
+    fireEvent.input(input);
+    expect(input.textContent).toBe('firstsecond');
+    expect(input.childNodes).toHaveLength(2);
+    expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+
+    // Removing the nested <br> toggles controls-mobile-multiline back off.
+    scrollHeightValue = 37;
+    input.innerHTML = '<span>first</span>second';
+    fireEvent.input(input);
+    expect(container.querySelector('.controls-mobile-multiline')).toBeNull();
+
+    // Composer width narrowing under the same window.innerWidth (390px) triggers remeasurement cleanly.
+    clientWidthValue = 210;
+    scrollHeightValue = 60;
+    fireEvent(window, new Event('resize'));
+    expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+  });
 });

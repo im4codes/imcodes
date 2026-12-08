@@ -6609,20 +6609,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const mobileComposerStyleRef = useRef<{
     root: HTMLDivElement;
     innerWidth: number;
+    cssZoom: string;
+    rootClassName: string;
+    styleCssText: string;
     lineHeight: number;
     verticalPadding: number;
     multilineThreshold: number;
   } | null>(null);
   const mobileComposerMetricsSnapshotRef = useRef<{
     root: HTMLDivElement;
-    text: string;
-    childCount: number;
+    html: string;
     trailingCount: number;
+    clientWidth: number;
     innerWidth: number;
+    cssZoom: string;
+    styleCssText: string;
   } | null>(null);
   const responsiveMetricsWidthRef = useRef<number>(
     typeof window !== 'undefined' ? window.innerWidth : 0,
   );
+  const responsiveComposerWidthRef = useRef<number>(0);
 
   const syncMobileComposerMetrics = useCallback(() => {
     if (typeof window === 'undefined' || window.innerWidth > 640) {
@@ -6639,6 +6645,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const root = divRef.current;
     if (!root) return;
     const innerWidth = window.innerWidth;
+    const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+    const cssZoom = docEl?.style?.zoom || '';
+    const rootClassName = docEl?.className || '';
+    const styleCssText = root.style?.cssText || '';
     const childCount = root.childNodes.length;
     const cachedStyle = mobileComposerStyleRef.current;
     let verticalPadding: number;
@@ -6647,6 +6657,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       cachedStyle
       && cachedStyle.root === root
       && cachedStyle.innerWidth === innerWidth
+      && cachedStyle.cssZoom === cssZoom
+      && cachedStyle.rootClassName === rootClassName
+      && cachedStyle.styleCssText === styleCssText
       && cachedStyle.verticalPadding > 0
     ) {
       verticalPadding = cachedStyle.verticalPadding;
@@ -6661,6 +6674,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         mobileComposerStyleRef.current = {
           root,
           innerWidth,
+          cssZoom,
+          rootClassName,
+          styleCssText,
           lineHeight,
           verticalPadding,
           multilineThreshold,
@@ -6681,16 +6697,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const singleLineTrailingCount = (serverId ? 1 : 0)
       + (hasEmbeddedVoice ? 1 : 0)
       + (compactInlineActive ? 1 : 0);
-    const text = root.textContent ?? '';
+    const html = root.innerHTML;
+    const clientWidth = root.clientWidth;
+    responsiveComposerWidthRef.current = clientWidth;
     const prevSnapshot = mobileComposerMetricsSnapshotRef.current;
     if (
       verticalPadding > 0
       && prevSnapshot
       && prevSnapshot.root === root
-      && prevSnapshot.text === text
-      && prevSnapshot.childCount === childCount
+      && prevSnapshot.html === html
       && prevSnapshot.trailingCount === singleLineTrailingCount
+      && prevSnapshot.clientWidth === clientWidth
       && prevSnapshot.innerWidth === innerWidth
+      && prevSnapshot.cssZoom === cssZoom
+      && prevSnapshot.styleCssText === styleCssText
     ) {
       return;
     }
@@ -6726,10 +6746,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (verticalPadding > 0) {
       mobileComposerMetricsSnapshotRef.current = {
         root,
-        text,
-        childCount,
+        html,
         trailingCount: singleLineTrailingCount,
+        clientWidth,
         innerWidth,
+        cssZoom,
+        styleCssText,
       };
     }
     const nextMultiline = measuredScrollHeight > multilineThreshold;
@@ -12180,8 +12202,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const currentWidth = window.innerWidth;
       const nextCompact = currentWidth <= 640;
       const nextTouchMobile = isMobileDevice();
-      const widthChanged = currentWidth !== responsiveMetricsWidthRef.current;
+      const root = divRef.current;
+      const currentComposerWidth = root && (root.childNodes.length > 0 || (mobileComposerStyleRef.current?.verticalPadding ?? 0) === 0)
+        ? root.clientWidth
+        : responsiveComposerWidthRef.current;
+      const widthChanged = currentWidth !== responsiveMetricsWidthRef.current
+        || currentComposerWidth !== responsiveComposerWidthRef.current;
       responsiveMetricsWidthRef.current = currentWidth;
+      responsiveComposerWidthRef.current = currentComposerWidth;
       if (nextCompact !== mobileLayoutRef.current || nextTouchMobile !== touchMobileDeviceRef.current) {
         mobileLayoutRef.current = nextCompact;
         touchMobileDeviceRef.current = nextTouchMobile;
