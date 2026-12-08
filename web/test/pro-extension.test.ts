@@ -2264,4 +2264,95 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(getCachedNativeProTaskSummary({ taskId: 'tsk_lru_0', title: 'T', rawText: 'Raw 0' })).toBeNull();
     expect(getCachedNativeProTaskSummary({ taskId: 'tsk_lru_129', title: 'T', rawText: 'Raw 129' })).toBe('S:Raw 129');
   });
+
+  it('keeps native concurrency bound after JS 8s timeout, bounds wait queue, and isolates scope resets', async () => {
+    vi.useFakeTimers();
+    const pendingResolvers: Array<(v: { summary?: string; summarized?: boolean }) => void> = [];
+    const summarizeTaskSummary = vi.fn(({ rawText }: { rawText: string }) => {
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        pendingResolvers.push(resolve);
+      });
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    // 2 hung native calls + 1 queued call
+    const p1 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_hang_1', title: 'T1', rawText: 'First hung text' });
+    const p2 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_hang_2', title: 'T2', rawText: 'Second hung text' });
+    const p3 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_wait_3', title: 'T3', rawText: 'Queued fallback text' });
+
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+
+    // Advance past 8000ms timeout: all three return cleaned fallback, and p3 NEVER started a 3rd native call.
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(await p1).toEqual({ summary: 'First hung text', summarized: false });
+    expect(await p2).toEqual({ summary: 'Second hung text', summarized: false });
+    expect(await p3).toEqual({ summary: 'Queued fallback text', summarized: false });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+
+    // Even after JS timeout, the 2 real native calls remain unsettled, so a 4th call must NOT start a 3rd native call.
+    const p4 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_wait_4', title: 'T4', rawText: 'Fourth blocked text' });
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(await p4).toEqual({ summary: 'Fourth blocked text', summarized: false });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+
+    // Once one old native call settles, a new call acquires the freed slot cleanly.
+    pendingResolvers[0]!({ summary: 'Late settle 1', summarized: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const p5 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_free_5', title: 'T5', rawText: 'Fifth active text' });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(3);
+    pendingResolvers[2]!({ summary: 'AI:Fifth active text', summarized: true });
+    expect(await p5).toEqual({ summary: 'AI:Fifth active text', summarized: true });
+
+    // Clean up second old native call before testing queue cap & reset isolation.
+    pendingResolvers[1]!({ summary: 'Late settle 2', summarized: true });
+    await Promise.resolve();
+
+    // Queue overflow + reset isolation
+    const queuedPromises: Array<Promise<{ summary: string; summarized: boolean }>> = [];
+    const oldHang1 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_q_1', title: 'Q1', rawText: 'Q1 text' });
+    const oldHang2 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_q_2', title: 'Q2', rawText: 'Q2 text' });
+    for (let i = 0; i < 16; i += 1) {
+      queuedPromises.push(summarizeTaskSummaryViaNativePro({ taskId: `tsk_queued_${i}`, title: 'Q', rawText: `Queued ${i}` }));
+    }
+    // 19th concurrent item exceeds queue cap (16) and fails open immediately without invoking plugin.
+    const overflow = await summarizeTaskSummaryViaNativePro({ taskId: 'tsk_overflow', title: 'O', rawText: 'Overflow text' });
+    expect(overflow).toEqual({ summary: 'Overflow text', summarized: false });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(5); // 3 earlier + 2 new hung
+
+    // Reset scope while 2 old calls are unsettled and 16 are queued: queued resolve fail-open immediately without calling plugin.
+    resetNativeProTaskSummaryCacheForTesting();
+    expect(await Promise.all(queuedPromises)).toEqual(
+      Array.from({ length: 16 }, (_, i) => ({ summary: `Queued ${i}`, summarized: false })),
+    );
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(5);
+
+    // Settling old-epoch native calls must NOT corrupt the fresh scope's slot count (max 2 still holds).
+    const new1 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_new_1', title: 'N1', rawText: 'New 1' });
+    const new2 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_new_2', title: 'N2', rawText: 'New 2' });
+    const new3 = summarizeTaskSummaryViaNativePro({ taskId: 'tsk_new_3', title: 'N3', rawText: 'New 3' });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(7);
+
+    // Settle oldHang1 and oldHang2 (indices 3 and 4): new3 MUST stay queued because new1 & new2 still hold both new-scope slots!
+    pendingResolvers[3]!({ summary: 'Old 1', summarized: true });
+    pendingResolvers[4]!({ summary: 'Old 2', summarized: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(7);
+
+    // Settle new1 -> now new3 enters (call #8), then settle new2 & new3.
+    pendingResolvers[5]!({ summary: 'AI:New 1', summarized: true });
+    await vi.waitFor(() => expect(summarizeTaskSummary).toHaveBeenCalledTimes(8));
+    pendingResolvers[6]!({ summary: 'AI:New 2', summarized: true });
+    pendingResolvers[7]!({ summary: 'AI:New 3', summarized: true });
+    expect(await oldHang1).toEqual({ summary: 'Q1 text', summarized: false });
+    expect(await oldHang2).toEqual({ summary: 'Q2 text', summarized: false });
+    expect(await new1).toEqual({ summary: 'AI:New 1', summarized: true });
+    expect(await new2).toEqual({ summary: 'AI:New 2', summarized: true });
+    expect(await new3).toEqual({ summary: 'AI:New 3', summarized: true });
+  });
 });

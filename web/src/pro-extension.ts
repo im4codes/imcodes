@@ -23,8 +23,9 @@ export const IMCODES_PRO_PLUGIN_NAME = 'ImcodesPro';
 export const MAX_NATIVE_PRO_ACTIVE_ITEMS = MAX_LIVE_ACTIVITY_ACTIVE_ITEMS;
 const POLISH_TIMEOUT_MS = 1500;
 const TASK_SUMMARY_TIMEOUT_MS = 8000;
-const TASK_SUMMARY_CACHE_MAX = 128;
+export const TASK_SUMMARY_CACHE_MAX = 128;
 const TASK_SUMMARY_MAX_CONCURRENT = 2;
+const TASK_SUMMARY_WAIT_QUEUE_MAX = 16;
 const TASK_SUMMARY_FAILURE_COOLDOWN_MS = 30_000;
 export const LIVE_ACTIVITY_PLUGIN_READ_TIMEOUT_MS = 2500;
 
@@ -273,13 +274,34 @@ export interface NativeProTaskSummaryResult {
   summarized: boolean;
 }
 
-let taskSummaryPluginScope: NativeProPluginContract | null = null;
-let taskSummaryScopeEpoch = 0;
-const taskSummaryCache = new Map<string, string>();
-const taskSummaryCooldown = new Map<string, number>();
-const taskSummaryInFlight = new Map<string, Promise<NativeProTaskSummaryResult>>();
-let taskSummaryActiveCount = 0;
-const taskSummaryWaitQueue: Array<() => void> = [];
+interface TaskSummaryWaiter {
+  onGranted: () => void;
+  onCancel: () => void;
+}
+
+interface TaskSummaryScope {
+  plugin: NativeProPluginContract | null;
+  disposed: boolean;
+  cache: Map<string, string>;
+  cooldown: Map<string, number>;
+  inFlight: Map<string, Promise<NativeProTaskSummaryResult>>;
+  activeCount: number;
+  waitQueue: TaskSummaryWaiter[];
+}
+
+function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): TaskSummaryScope {
+  return {
+    plugin,
+    disposed: false,
+    cache: new Map<string, string>(),
+    cooldown: new Map<string, number>(),
+    inFlight: new Map<string, Promise<NativeProTaskSummaryResult>>(),
+    activeCount: 0,
+    waitQueue: [],
+  };
+}
+
+let taskSummaryScope: TaskSummaryScope = createTaskSummaryScope(null);
 
 function fnv1aHex(text: string): string {
   let h1 = 0x811c9dc5;
@@ -314,15 +336,12 @@ function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSi
 }
 
 function clearTaskSummaryState(): void {
-  taskSummaryPluginScope = null;
-  taskSummaryScopeEpoch += 1;
-  taskSummaryCache.clear();
-  taskSummaryCooldown.clear();
-  taskSummaryInFlight.clear();
-  taskSummaryActiveCount = 0;
-  while (taskSummaryWaitQueue.length > 0) {
-    const wake = taskSummaryWaitQueue.shift();
-    wake?.();
+  const previous = taskSummaryScope;
+  previous.disposed = true;
+  const queued = previous.waitQueue.splice(0, previous.waitQueue.length);
+  taskSummaryScope = createTaskSummaryScope(null);
+  for (const waiter of queued) {
+    waiter.onCancel();
   }
 }
 
@@ -330,31 +349,68 @@ export function resetNativeProTaskSummaryCacheForTesting(): void {
   clearTaskSummaryState();
 }
 
-function ensureTaskSummaryPluginScope(plugin: NativeProPluginContract | null): void {
-  if (plugin === taskSummaryPluginScope) return;
+function ensureTaskSummaryPluginScope(plugin: NativeProPluginContract | null): TaskSummaryScope {
+  if (plugin === taskSummaryScope.plugin) return taskSummaryScope;
   clearTaskSummaryState();
-  taskSummaryPluginScope = plugin;
+  taskSummaryScope.plugin = plugin;
+  return taskSummaryScope;
 }
 
-async function acquireTaskSummarySlot(): Promise<void> {
-  if (taskSummaryActiveCount < TASK_SUMMARY_MAX_CONCURRENT) {
-    taskSummaryActiveCount += 1;
-    return;
+function releaseTaskSummarySlot(scope: TaskSummaryScope): void {
+  scope.activeCount = Math.max(0, scope.activeCount - 1);
+  if (scope.disposed) return;
+  while (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT && scope.waitQueue.length > 0) {
+    const next = scope.waitQueue.shift();
+    if (!next) break;
+    scope.activeCount += 1;
+    next.onGranted();
   }
-  await new Promise<void>((resolve) => {
-    taskSummaryWaitQueue.push(() => {
-      taskSummaryActiveCount += 1;
-      resolve();
-    });
+}
+
+function acquireTaskSummarySlot(scope: TaskSummaryScope, timeoutMs: number): Promise<boolean> {
+  if (!scope.disposed && scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT) {
+    scope.activeCount += 1;
+    return Promise.resolve(true);
+  }
+  if (scope.disposed || scope.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX || timeoutMs <= 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (waitTimer !== null) {
+        clearTimeout(waitTimer);
+        waitTimer = null;
+      }
+      const idx = scope.waitQueue.indexOf(waiter);
+      if (idx >= 0) scope.waitQueue.splice(idx, 1);
+    };
+    const waiter: TaskSummaryWaiter = {
+      onGranted: () => {
+        if (settled) {
+          releaseTaskSummarySlot(scope);
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(true);
+      },
+      onCancel: () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(false);
+      },
+    };
+    waitTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(false);
+    }, timeoutMs);
+    scope.waitQueue.push(waiter);
   });
-}
-
-function releaseTaskSummarySlot(): void {
-  taskSummaryActiveCount = Math.max(0, taskSummaryActiveCount - 1);
-  if (taskSummaryActiveCount < TASK_SUMMARY_MAX_CONCURRENT && taskSummaryWaitQueue.length > 0) {
-    const next = taskSummaryWaitQueue.shift();
-    next?.();
-  }
 }
 
 export function isNativeProTaskSummarySupported(): boolean {
@@ -365,18 +421,18 @@ export function isNativeProTaskSummarySupported(): boolean {
 export function getCachedNativeProTaskSummary(args: NativeProTaskSummaryArgs): string | null {
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return null;
-  ensureTaskSummaryPluginScope(plugin);
+  const scope = ensureTaskSummaryPluginScope(plugin);
   const key = buildTaskSummaryFingerprint(args);
-  const hit = taskSummaryCache.get(key);
+  const hit = scope.cache.get(key);
   if (hit === undefined) return null;
-  setBoundedMapEntry(taskSummaryCache, key, hit, TASK_SUMMARY_CACHE_MAX);
+  setBoundedMapEntry(scope.cache, key, hit, TASK_SUMMARY_CACHE_MAX);
   return hit;
 }
 
 /**
  * Summarize a Task Mode card snippet through the optional native Pro on-device
  * AI bridge with content-addressed LRU caching, single-flight deduplication,
- * bounded concurrency, and fail-open fallback to the cleaned text.
+ * bounded concurrency and wait queue, and fail-open fallback to the cleaned text.
  */
 export async function summarizeTaskSummaryViaNativePro(
   args: NativeProTaskSummaryArgs,
@@ -387,42 +443,45 @@ export async function summarizeTaskSummaryViaNativePro(
   if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') {
     return { summary: cleanedFallback, summarized: false };
   }
-  ensureTaskSummaryPluginScope(plugin);
-  const scopeEpoch = taskSummaryScopeEpoch;
+  const scope = ensureTaskSummaryPluginScope(plugin);
   const key = buildTaskSummaryFingerprint(args);
 
-  const cached = taskSummaryCache.get(key);
+  const cached = scope.cache.get(key);
   if (cached !== undefined) {
-    setBoundedMapEntry(taskSummaryCache, key, cached, TASK_SUMMARY_CACHE_MAX);
+    setBoundedMapEntry(scope.cache, key, cached, TASK_SUMMARY_CACHE_MAX);
     return { summary: cached, summarized: true };
   }
 
-  const cooldownUntil = taskSummaryCooldown.get(key);
+  const cooldownUntil = scope.cooldown.get(key);
   if (cooldownUntil !== undefined) {
     if (Date.now() < cooldownUntil) {
       return { summary: cleanedFallback, summarized: false };
     }
-    taskSummaryCooldown.delete(key);
+    scope.cooldown.delete(key);
   }
 
-  const existing = taskSummaryInFlight.get(key);
+  const existing = scope.inFlight.get(key);
   if (existing) {
     return existing;
   }
 
+  const deadline = Date.now() + TASK_SUMMARY_TIMEOUT_MS;
   const summarizeFn = plugin.summarizeTaskSummary.bind(plugin);
   const promise = (async (): Promise<NativeProTaskSummaryResult> => {
-    if (taskSummaryActiveCount < TASK_SUMMARY_MAX_CONCURRENT) {
-      taskSummaryActiveCount += 1;
-    } else {
-      await acquireTaskSummarySlot();
-    }
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      if (scopeEpoch !== taskSummaryScopeEpoch) {
-        return { summary: cleanedFallback, summarized: false };
+    const acquired = !scope.disposed && scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT
+      ? ((scope.activeCount += 1), true)
+      : await acquireTaskSummarySlot(scope, deadline - Date.now());
+    if (!acquired || scope.disposed) {
+      if (acquired) releaseTaskSummarySlot(scope);
+      if (!scope.disposed) {
+        setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
-      const res = await Promise.race([
+      return { summary: cleanedFallback, summarized: false };
+    }
+
+    let rawCallPromise: Promise<{ summary?: string; summarized?: boolean } | null | undefined>;
+    try {
+      rawCallPromise = Promise.resolve(
         summarizeFn({
           taskId: args.taskId,
           title: args.title,
@@ -431,37 +490,54 @@ export async function summarizeTaskSummaryViaNativePro(
           ...(typeof args.round === 'number' ? { round: args.round } : {}),
           ...(args.locale ? { locale: args.locale } : {}),
         }),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), TASK_SUMMARY_TIMEOUT_MS);
+      );
+    } catch (err) {
+      rawCallPromise = Promise.reject(err);
+    }
+
+    // Slot ownership stays bound to the real native promise settlement, never the JS UI timeout.
+    const nativeExecution = rawCallPromise.finally(() => {
+      releaseTaskSummarySlot(scope);
+    });
+    void nativeExecution.catch(() => undefined);
+
+    const remainingMs = Math.max(0, deadline - Date.now());
+    let uiTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const outcome = await Promise.race([
+        nativeExecution.then(
+          (res) => ({ kind: 'done' as const, res }),
+          () => ({ kind: 'error' as const }),
+        ),
+        new Promise<{ kind: 'timeout' }>((resolve) => {
+          uiTimer = setTimeout(() => resolve({ kind: 'timeout' }), remainingMs);
         }),
       ]);
-      const aiText = res?.summarized === true && typeof res.summary === 'string' ? res.summary.trim() : '';
-      if (scopeEpoch === taskSummaryScopeEpoch && aiText) {
-        taskSummaryCooldown.delete(key);
-        setBoundedMapEntry(taskSummaryCache, key, aiText, TASK_SUMMARY_CACHE_MAX);
-        return { summary: aiText, summarized: true };
+      if (outcome.kind === 'done') {
+        const aiText = outcome.res?.summarized === true && typeof outcome.res.summary === 'string'
+          ? outcome.res.summary.trim()
+          : '';
+        if (!scope.disposed && aiText) {
+          scope.cooldown.delete(key);
+          setBoundedMapEntry(scope.cache, key, aiText, TASK_SUMMARY_CACHE_MAX);
+          return { summary: aiText, summarized: true };
+        }
       }
-      if (scopeEpoch === taskSummaryScopeEpoch) {
-        setBoundedMapEntry(taskSummaryCooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
-      }
-      return { summary: cleanedFallback, summarized: false };
-    } catch {
-      if (scopeEpoch === taskSummaryScopeEpoch) {
-        setBoundedMapEntry(taskSummaryCooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
+      if (!scope.disposed) {
+        setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
       return { summary: cleanedFallback, summarized: false };
     } finally {
-      if (timer !== null) clearTimeout(timer);
-      releaseTaskSummarySlot();
+      if (uiTimer !== null) clearTimeout(uiTimer);
     }
   })();
 
-  taskSummaryInFlight.set(key, promise);
+  scope.inFlight.set(key, promise);
   try {
     return await promise;
   } finally {
-    if (taskSummaryInFlight.get(key) === promise) {
-      taskSummaryInFlight.delete(key);
+    if (scope.inFlight.get(key) === promise) {
+      scope.inFlight.delete(key);
     }
   }
 }

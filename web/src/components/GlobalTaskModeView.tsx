@@ -16,6 +16,7 @@ import {
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
 import {
+  TASK_SUMMARY_CACHE_MAX,
   buildTaskSummaryFingerprint,
   getCachedNativeProTaskSummary,
   isNativeProTaskSummarySupported,
@@ -431,11 +432,16 @@ function formatUpdatedRelative(ts: number, locale: string): string {
   }
 }
 
+interface DisplayedTaskSummaryRequest {
+  key: string;
+  args: NativeProTaskSummaryArgs;
+}
+
 function collectDisplayedTaskSummaryRequests(
   tasks: readonly GlobalTaskSummaryRow[],
   locale: string,
-): Array<{ key: string; args: NativeProTaskSummaryArgs }> {
-  const items: Array<{ key: string; args: NativeProTaskSummaryArgs }> = [];
+): DisplayedTaskSummaryRequest[] {
+  const items: DisplayedTaskSummaryRequest[] = [];
   const seen = new Set<string>();
   const pushReq = (task: GlobalTaskSummaryRow, rawText: string | undefined, round: number | undefined) => {
     if (!rawText || !rawText.trim()) return;
@@ -472,9 +478,56 @@ function resolveTaskCardSummaryDisplay(
   proSummaries: Readonly<Record<string, string>>,
 ): string {
   const key = buildTaskSummaryFingerprint(args);
-  return proSummaries[key]
-    ?? getCachedNativeProTaskSummary(args)
+  return getCachedNativeProTaskSummary(args)
+    ?? proSummaries[key]
     ?? cleanGlobalTaskCardSummary(args.rawText);
+}
+
+function syncVisibleTaskSummaries(
+  prev: Readonly<Record<string, string>>,
+  requests: ReadonlyArray<DisplayedTaskSummaryRequest>,
+): Record<string, string> {
+  if (!isNativeProTaskSummarySupported() || requests.length === 0) {
+    return Object.keys(prev).length === 0 ? (prev as Record<string, string>) : {};
+  }
+  const next: Record<string, string> = {};
+  let count = 0;
+  for (const { key, args } of requests) {
+    const value = getCachedNativeProTaskSummary(args) ?? prev[key];
+    if (value !== null && value !== undefined) {
+      next[key] = value;
+      count += 1;
+      if (count >= TASK_SUMMARY_CACHE_MAX) break;
+    }
+  }
+  const prevKeys = Object.keys(prev);
+  if (prevKeys.length === count && Object.keys(next).every((k) => prev[k] === next[k])) {
+    return prev as Record<string, string>;
+  }
+  return next;
+}
+
+function upsertVisibleTaskSummary(
+  prev: Readonly<Record<string, string>>,
+  key: string,
+  summary: string,
+  activeKeys: ReadonlySet<string>,
+): Record<string, string> {
+  if (!activeKeys.has(key)) return prev as Record<string, string>;
+  if (prev[key] === summary) return prev as Record<string, string>;
+  const next: Record<string, string> = {};
+  for (const existingKey of Object.keys(prev)) {
+    if (existingKey !== key && activeKeys.has(existingKey)) {
+      next[existingKey] = prev[existingKey]!;
+    }
+  }
+  const keys = Object.keys(next);
+  while (keys.length >= TASK_SUMMARY_CACHE_MAX) {
+    const oldest = keys.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  next[key] = summary;
+  return next;
 }
 
 function StatusFilterIcon({ filter }: { filter: GlobalTaskStatusFilter }) {
@@ -534,6 +587,10 @@ export function GlobalTaskModeView({
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
   const [finishedExpanded, setFinishedExpanded] = useState(true);
   const [proSummaries, setProSummaries] = useState<Record<string, string>>({});
+  const proSummariesRef = useRef<Record<string, string>>({});
+  proSummariesRef.current = proSummaries;
+  const activeSummaryKeysRef = useRef<Set<string>>(new Set());
+  const settledSummaryKeysRef = useRef<Set<string>>(new Set());
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<Set<string>>(() => new Set());
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
   const [expandedServerFilterIds, setExpandedServerFilterIds] = useState<Set<string>>(() => new Set());
@@ -1125,17 +1182,33 @@ export function GlobalTaskModeView({
   }, [activeTasks, finishedExpanded, locale, statusFilter, terminalTasks]);
 
   useEffect(() => {
-    if (!isNativeProTaskSummarySupported() || summaryRequests.length === 0) return;
+    const activeKeys = new Set(summaryRequests.map((item) => item.key));
+    activeSummaryKeysRef.current = activeKeys;
+    for (const k of settledSummaryKeysRef.current) {
+      if (!activeKeys.has(k)) settledSummaryKeysRef.current.delete(k);
+    }
+
+    const synced = syncVisibleTaskSummaries(proSummariesRef.current, summaryRequests);
+    proSummariesRef.current = synced;
+    setProSummaries((prev) => (prev === synced ? prev : synced));
+
+    if (!isNativeProTaskSummarySupported() || summaryRequests.length === 0) {
+      settledSummaryKeysRef.current.clear();
+      return;
+    }
+
     let cancelled = false;
     for (const { key, args } of summaryRequests) {
-      const cached = getCachedNativeProTaskSummary(args);
-      if (cached !== null) {
-        setProSummaries((prev) => (prev[key] === cached ? prev : { ...prev, [key]: cached }));
+      if (synced[key] !== undefined || settledSummaryKeysRef.current.has(key)) {
+        settledSummaryKeysRef.current.add(key);
         continue;
       }
       void summarizeTaskSummaryViaNativePro(args).then((res) => {
-        if (cancelled || !res.summarized || !res.summary) return;
-        setProSummaries((prev) => (prev[key] === res.summary ? prev : { ...prev, [key]: res.summary }));
+        if (activeSummaryKeysRef.current.has(key)) {
+          settledSummaryKeysRef.current.add(key);
+        }
+        if (cancelled || !activeSummaryKeysRef.current.has(key) || !res.summarized || !res.summary) return;
+        setProSummaries((prev) => upsertVisibleTaskSummary(prev, key, res.summary, activeSummaryKeysRef.current));
       });
     }
     return () => {

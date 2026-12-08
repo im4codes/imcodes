@@ -248,4 +248,97 @@ describe('GlobalTaskModeView smart summaries', () => {
     });
     expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
   });
+
+  it('prunes historical fingerprints across rounds and never re-requests unchanged displayed cards after global LRU eviction', async () => {
+    const summarizeTaskSummary = vi.fn(async ({ taskId, rawText }: { taskId: string; rawText: string }) => ({
+      summary: `AI:${taskId}:${rawText}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    const { getCachedNativeProTaskSummary, summarizeTaskSummaryViaNativePro } = await import('../src/pro-extension.js');
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+
+    const baseSteady = {
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: 'tsk_steady',
+      title: 'Steady task',
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary: 'Steady progress note',
+      createdAt: 100,
+      updatedAt: 200,
+      isTerminal: false,
+      needsAttention: false,
+    };
+    const makeChurn = (round: number) => ({
+      ...baseSteady,
+      taskId: 'tsk_churn',
+      title: 'Churn task',
+      round,
+      liveSummary: `Churn iteration ${round}`,
+      updatedAt: 200 + round,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [baseSteady, makeChurn(1)],
+    });
+
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-testid="task-mode-card-tsk_steady"] .global-task-live-summary')?.textContent,
+      ).toBe('AI:tsk_steady:Steady progress note');
+    });
+    const steadyCallsAfterMount = summarizeTaskSummary.mock.calls.filter(([arg]) => arg.taskId === 'tsk_steady').length;
+    expect(steadyCallsAfterMount).toBe(1);
+
+    // Evict tsk_steady from the global 128-entry LRU cache using unrelated summaries
+    for (let i = 0; i < 135; i += 1) {
+      await summarizeTaskSummaryViaNativePro({ taskId: `tsk_other_${i}`, title: 'Other', rawText: `Other text ${i}` });
+    }
+    expect(getCachedNativeProTaskSummary({
+      taskId: 'tsk_steady',
+      title: 'Steady task',
+      rawText: 'Steady progress note',
+      status: 'working',
+      round: 1,
+      locale: 'en-US',
+    })).toBeNull();
+
+    // Update tsk_churn across rounds while tsk_steady stays unchanged: tsk_steady keeps its AI summary and is NOT re-requested!
+    for (let r = 2; r <= 5; r += 1) {
+      globalTaskModeStore.setState({ tasks: [baseSteady, makeChurn(r)] });
+      await waitFor(() => {
+        expect(
+          document.querySelector('[data-testid="task-mode-card-tsk_churn"] .global-task-live-summary')?.textContent,
+        ).toBe(`AI:tsk_churn:Churn iteration ${r}`);
+      });
+    }
+    expect(
+      document.querySelector('[data-testid="task-mode-card-tsk_steady"] .global-task-live-summary')?.textContent,
+    ).toBe('AI:tsk_steady:Steady progress note');
+    expect(summarizeTaskSummary.mock.calls.filter(([arg]) => arg.taskId === 'tsk_steady').length).toBe(1);
+
+    // Clearing displayed tasks drops component-held summaries cleanly
+    globalTaskModeStore.setState({ tasks: [] });
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="task-mode-card-tsk_steady"]')).toBeNull();
+    });
+  });
 });
