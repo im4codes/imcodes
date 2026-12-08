@@ -528,9 +528,9 @@ fn run_codesign_step(
         Some(cancel),
     )
     .map_err(|e| match e {
-        BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
-            format!("codesign_{step_name}_timeout")
-        }
+        BoundedCommandError::Timeout
+        | BoundedCommandError::Cancelled
+        | BoundedCommandError::TerminationUnconfirmed => format!("codesign_{step_name}_timeout"),
         BoundedCommandError::OutputExceeded => format!("codesign_{step_name}_output_exceeded"),
         BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err) => {
             format!("codesign_{step_name}_exec:{err}")
@@ -942,9 +942,9 @@ fn verify_windows_authenticode_with_program(
         Some(cancel),
     )
     .map_err(|e| match e {
-        BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
-            "authenticode_timeout".to_string()
-        }
+        BoundedCommandError::Timeout
+        | BoundedCommandError::Cancelled
+        | BoundedCommandError::TerminationUnconfirmed => "authenticode_timeout".to_string(),
         BoundedCommandError::OutputExceeded => "authenticode_output_exceeded".to_string(),
         BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err) => {
             format!("authenticode_exec:{err}")
@@ -1402,37 +1402,99 @@ fn kill_probe_process_group_result(pid: u32) -> Result<(), i32> {
     }
 }
 
-fn kill_bounded_child_with<C, FKillPgid, FKillChild, FWaitChild>(
-    child: &mut C,
-    mut kill_pgid: FKillPgid,
-    mut kill_child: FKillChild,
-    mut wait_child: FWaitChild,
-) -> std::io::Result<()>
-where
-    FKillPgid: FnMut() -> Result<(), i32>,
-    FKillChild: FnMut(&mut C) -> std::io::Result<()>,
-    FWaitChild: FnMut(&mut C) -> std::io::Result<()>,
-{
-    let pgid_res = kill_pgid();
-    let child_kill_res = kill_child(child);
-    // Wait synchronously for the spawned child handle before releasing locks or temp files,
-    // including on EPERM (e.g. non-root caller waiting on a sudo-elevated child process).
-    wait_child(child)?;
-    if let Err(errno) = pgid_res {
-        #[cfg(unix)]
-        let is_eperm = errno == libc::EPERM;
-        #[cfg(not(unix))]
-        let is_eperm = false;
-        if !is_eperm && child_kill_res.is_err() {
-            return Err(std::io::Error::from_raw_os_error(errno));
-        }
+#[cfg(unix)]
+fn is_process_group_alive(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+    if rc == 0 {
+        return true;
     }
-    Ok(())
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+    errno != libc::ESRCH
 }
 
-fn kill_bounded_child(child: &mut std::process::Child, pid: u32) -> std::io::Result<()> {
-    kill_bounded_child_with(
+pub(crate) type ResourceHold = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+const KILL_CONFIRM_GRACE: Duration = Duration::from_millis(250);
+const DETACHED_PGID_POLL_MAX: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminateDisposition {
+    Confirmed,
+    UnconfirmedDetached,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminate_or_detach_child_with<
+    C,
+    FKillPgid,
+    FKillChild,
+    FTryWait,
+    FWait,
+    FPgidAlive,
+    FDetach,
+>(
+    mut child: C,
+    hold: Option<ResourceHold>,
+    poll_grace: Duration,
+    pgid_wait_cap: Duration,
+    mut kill_pgid: FKillPgid,
+    mut kill_child: FKillChild,
+    mut try_wait_child: FTryWait,
+    mut wait_child: FWait,
+    mut pgid_alive: FPgidAlive,
+    detach_reaper: FDetach,
+) -> std::io::Result<TerminateDisposition>
+where
+    C: Send + 'static,
+    FKillPgid: FnMut() -> Result<(), i32>,
+    FKillChild: FnMut(&mut C) -> std::io::Result<()>,
+    FTryWait: FnMut(&mut C) -> std::io::Result<bool>,
+    FWait: FnMut(&mut C) -> std::io::Result<()> + Send + 'static,
+    FPgidAlive: FnMut() -> bool + Send + 'static,
+    FDetach: FnOnce(Box<dyn FnOnce() + Send>),
+{
+    let pgid_res = kill_pgid();
+    let child_kill_res = kill_child(&mut child);
+
+    if pgid_res.is_ok() || child_kill_res.is_ok() {
+        let grace_deadline = std::time::Instant::now() + poll_grace;
+        loop {
+            if try_wait_child(&mut child)? && !pgid_alive() {
+                return Ok(TerminateDisposition::Confirmed);
+            }
+            if std::time::Instant::now() >= grace_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else if try_wait_child(&mut child)? && !pgid_alive() {
+        return Ok(TerminateDisposition::Confirmed);
+    }
+
+    // Either signaling failed (e.g. EPERM on an elevated sudo child) or the child/PGID is
+    // still alive after bounded grace. Transfer ownership of the child handle and any resource
+    // hold into a background reaper rather than blocking the caller or freeing resources early.
+    detach_reaper(Box::new(move || {
+        let _hold = hold;
+        let _ = wait_child(&mut child);
+        let pgid_start = std::time::Instant::now();
+        while pgid_alive() && pgid_start.elapsed() < pgid_wait_cap {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }));
+    Ok(TerminateDisposition::UnconfirmedDetached)
+}
+
+fn terminate_or_detach_child(
+    child: std::process::Child,
+    pid: u32,
+    hold: Option<ResourceHold>,
+) -> std::io::Result<TerminateDisposition> {
+    terminate_or_detach_child_with(
         child,
+        hold,
+        KILL_CONFIRM_GRACE,
+        DETACHED_PGID_POLL_MAX,
         || {
             #[cfg(unix)]
             {
@@ -1445,7 +1507,21 @@ fn kill_bounded_child(child: &mut std::process::Child, pid: u32) -> std::io::Res
             }
         },
         |c| c.kill(),
+        |c| c.try_wait().map(|opt| opt.is_some()),
         |c| c.wait().map(|_| ()),
+        move || {
+            #[cfg(unix)]
+            {
+                is_process_group_alive(pid)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        },
+        |reap| {
+            std::thread::spawn(reap);
+        },
     )
 }
 
@@ -1463,6 +1539,7 @@ pub(crate) enum BoundedCommandError {
     Cancelled,
     OutputExceeded,
     Wait(std::io::Error),
+    TerminationUnconfirmed,
 }
 
 fn recv_bounded_pipe_until(
@@ -1505,18 +1582,21 @@ pub(crate) fn run_bounded_command_with_timeout_cancellable(
         timeout,
         PipeCaptureLimit::StrictMax(max_output_bytes),
         cancel,
+        None,
     )
 }
 
 /// Runs a subprocess with a wall-clock deadline, process-group cleanup, rolling-tail pipe capture,
-/// and optional external cancel/deadline context.
-pub(crate) fn run_tail_bounded_command_with_timeout_cancellable(
+/// optional external cancel/deadline context, and optional resource ownership kept until exit if
+/// termination cannot be synchronously confirmed.
+pub(crate) fn run_tail_bounded_command_with_resources(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
     env_pair: Option<(&str, &str)>,
     timeout: std::time::Duration,
     max_tail_bytes: usize,
     cancel: Option<&WorkerInstallCancelContext>,
+    hold_on_unconfirmed: Option<ResourceHold>,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
     run_supervised_command_inner(
         program,
@@ -1525,7 +1605,23 @@ pub(crate) fn run_tail_bounded_command_with_timeout_cancellable(
         timeout,
         PipeCaptureLimit::RollingTail(max_tail_bytes),
         cancel,
+        hold_on_unconfirmed,
     )
+}
+
+fn map_terminate_or_detach(
+    child: std::process::Child,
+    pid: u32,
+    hold: Option<ResourceHold>,
+    confirmed_err: BoundedCommandError,
+) -> BoundedCommandError {
+    match terminate_or_detach_child(child, pid, hold) {
+        Ok(TerminateDisposition::Confirmed) => confirmed_err,
+        Ok(TerminateDisposition::UnconfirmedDetached) => {
+            BoundedCommandError::TerminationUnconfirmed
+        }
+        Err(e) => BoundedCommandError::Wait(e),
+    }
 }
 
 fn run_supervised_command_inner(
@@ -1535,6 +1631,7 @@ fn run_supervised_command_inner(
     timeout: std::time::Duration,
     capture_limit: PipeCaptureLimit,
     cancel: Option<&WorkerInstallCancelContext>,
+    hold_on_unconfirmed: Option<ResourceHold>,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
     use std::process::{Command, Stdio};
 
@@ -1589,25 +1686,29 @@ fn run_supervised_command_inner(
     let deadline = std::time::Instant::now() + effective_timeout;
     let status = loop {
         if cancel.is_some_and(WorkerInstallCancelContext::is_cancelled) {
-            if let Err(e) = kill_bounded_child(&mut child, pid) {
-                return Err(BoundedCommandError::Wait(e));
-            }
-            return Err(BoundedCommandError::Cancelled);
+            return Err(map_terminate_or_detach(
+                child,
+                pid,
+                hold_on_unconfirmed,
+                BoundedCommandError::Cancelled,
+            ));
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    if let Err(e) = kill_bounded_child(&mut child, pid) {
-                        return Err(BoundedCommandError::Wait(e));
-                    }
-                    return Err(BoundedCommandError::Timeout);
+                    return Err(map_terminate_or_detach(
+                        child,
+                        pid,
+                        hold_on_unconfirmed,
+                        BoundedCommandError::Timeout,
+                    ));
                 }
                 std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
             }
             Err(e) => {
-                let _ = kill_bounded_child(&mut child, pid);
+                let _ = terminate_or_detach_child(child, pid, hold_on_unconfirmed);
                 return Err(BoundedCommandError::Wait(e));
             }
         }
@@ -1616,23 +1717,40 @@ fn run_supervised_command_inner(
     let (stdout, stdout_truncated) = match recv_bounded_pipe_until(stdout_rx, deadline, cancel) {
         Ok(res) => res,
         Err(err) => {
-            if let Err(e) = kill_bounded_child(&mut child, pid) {
-                return Err(BoundedCommandError::Wait(e));
-            }
-            return Err(err);
+            return Err(map_terminate_or_detach(
+                child,
+                pid,
+                hold_on_unconfirmed,
+                err,
+            ));
         }
     };
     let (stderr, stderr_truncated) = match recv_bounded_pipe_until(stderr_rx, deadline, cancel) {
         Ok(res) => res,
         Err(err) => {
-            if let Err(e) = kill_bounded_child(&mut child, pid) {
-                return Err(BoundedCommandError::Wait(e));
-            }
-            return Err(err);
+            return Err(map_terminate_or_detach(
+                child,
+                pid,
+                hold_on_unconfirmed,
+                err,
+            ));
         }
     };
     #[cfg(unix)]
-    let _ = kill_probe_process_group_result(pid);
+    if let Err(errno) = kill_probe_process_group_result(pid) {
+        if is_process_group_alive(pid) {
+            let hold = hold_on_unconfirmed;
+            std::thread::spawn(move || {
+                let _hold = hold;
+                let pgid_start = std::time::Instant::now();
+                while is_process_group_alive(pid) && pgid_start.elapsed() < DETACHED_PGID_POLL_MAX {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let _ = errno;
+            return Err(BoundedCommandError::TerminationUnconfirmed);
+        }
+    }
 
     if stdout_truncated || stderr_truncated {
         return Err(BoundedCommandError::OutputExceeded);
@@ -1682,9 +1800,9 @@ fn run_bounded_lib_probe_with_timeout_cancellable(
     )
     .map_err(|e| match e {
         BoundedCommandError::Spawn(err) => format!("lib_probe_spawn:{}:{err}", err.kind() as i32),
-        BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
-            "lib_probe_timeout".to_string()
-        }
+        BoundedCommandError::Timeout
+        | BoundedCommandError::Cancelled
+        | BoundedCommandError::TerminationUnconfirmed => "lib_probe_timeout".to_string(),
         BoundedCommandError::OutputExceeded => "lib_probe_output_exceeded".to_string(),
         BoundedCommandError::Wait(err) => format!("lib_probe_wait:{err}"),
     })?;
@@ -4823,27 +4941,87 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kill_bounded_child_eperm_waits_for_elevated_child_exit_and_fails_on_wait_error() {
-        let mut waited = false;
-        let ok_after_wait = kill_bounded_child_with(
-            &mut waited,
+    fn terminate_or_detach_eperm_returns_bounded_keeps_resources_across_outer_exit_until_pgid_exits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("rd_eperm_detach_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let temp_guard = StagingDirGuard::new(dir.clone());
+        let active_lock = Arc::new(AtomicBool::new(true));
+        struct HoldGuard {
+            _dir: StagingDirGuard,
+            lock: Arc<AtomicBool>,
+        }
+        impl Drop for HoldGuard {
+            fn drop(&mut self) {
+                self.lock.store(false, Ordering::Release);
+            }
+        }
+        let hold: ResourceHold = Arc::new(HoldGuard {
+            _dir: temp_guard,
+            lock: Arc::clone(&active_lock),
+        });
+
+        let outer_exited = Arc::new(AtomicBool::new(false));
+        let pgid_alive_flag = Arc::new(AtomicBool::new(true));
+        let reaper_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+
+        let oe_try = Arc::clone(&outer_exited);
+        let oe_wait = Arc::clone(&outer_exited);
+        let pg_check = Arc::clone(&pgid_alive_flag);
+        let rh_clone = Arc::clone(&reaper_handle);
+
+        let start = std::time::Instant::now();
+        let disp = terminate_or_detach_child_with(
+            (),
+            Some(hold),
+            Duration::from_millis(250),
+            Duration::from_secs(5),
             || Err(libc::EPERM),
             |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-            |w| {
-                *w = true;
+            move |_| Ok(oe_try.load(Ordering::Acquire)),
+            move |_| {
+                while !oe_wait.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 Ok(())
             },
-        );
-        assert!(ok_after_wait.is_ok());
-        assert!(waited);
+            move || pg_check.load(Ordering::Acquire),
+            move |reap| {
+                *rh_clone.lock().unwrap() = Some(std::thread::spawn(reap));
+            },
+        )
+        .unwrap();
 
-        let mut dummy = ();
-        let err_on_wait_fail = kill_bounded_child_with(
-            &mut dummy,
-            || Err(libc::EPERM),
-            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-            |_| Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        // 1. Caller returns promptly (bounded) with UnconfirmedDetached without blocking on outer wait.
+        assert_eq!(disp, TerminateDisposition::UnconfirmedDetached);
+        assert!(start.elapsed() < Duration::from_millis(150));
+
+        // 2. While running, temp dir & lock ownership stay intact.
+        assert!(dir.exists());
+        assert!(active_lock.load(Ordering::Acquire));
+
+        // 3. Outer process (e.g. sudo) exits while elevated task (PGID) is STILL running -> resources STAY held!
+        outer_exited.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(dir.exists(), "temp dir must stay held while elevated PGID is still active");
+        assert!(
+            active_lock.load(Ordering::Acquire),
+            "lock must stay held while elevated PGID is still active"
         );
-        assert!(err_on_wait_fail.is_err());
+
+        // 4. Actual elevated task exits -> background reaper drops temp dir & releases lock.
+        pgid_alive_flag.store(false, Ordering::Release);
+        reaper_handle
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!dir.exists());
+        assert!(!active_lock.load(Ordering::Acquire));
     }
 }

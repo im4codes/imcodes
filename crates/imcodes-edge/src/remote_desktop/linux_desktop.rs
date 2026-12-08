@@ -2,6 +2,8 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -11,7 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use crate::remote_desktop::artifact::{LinuxSharedLibVerifier, RealLinuxSharedLibVerifier};
 use crate::remote_desktop::artifact::{
-    run_tail_bounded_command_with_timeout_cancellable, BoundedCommandError,
+    run_tail_bounded_command_with_resources, BoundedCommandError, ResourceHold,
     WorkerInstallCancelContext,
 };
 #[cfg(unix)]
@@ -44,6 +46,7 @@ pub enum LinuxDesktopProvisionFailure {
     NoDesktopUser,
     InstallFailed,
     SudoRequired,
+    TerminationUnconfirmed,
 }
 
 impl LinuxDesktopProvisionFailure {
@@ -53,6 +56,7 @@ impl LinuxDesktopProvisionFailure {
             Self::NoDesktopUser => "no_desktop_user",
             Self::InstallFailed => "install_failed",
             Self::SudoRequired => "sudo_required",
+            Self::TerminationUnconfirmed => "termination_unconfirmed",
         }
     }
 }
@@ -80,6 +84,40 @@ pub struct LinuxDesktopUserProfile {
 pub struct ScriptExecOutput {
     pub code: i32,
     pub output: String,
+}
+
+pub(crate) enum ScriptExecOutcome {
+    Completed(ScriptExecOutput),
+    TerminationUnconfirmed { detail: String },
+}
+
+fn global_provision_active_flag() -> Arc<AtomicBool> {
+    static ACTIVE: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    Arc::clone(ACTIVE.get_or_init(|| Arc::new(AtomicBool::new(false))))
+}
+
+struct ActiveProvisionGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ActiveProvisionGuard {
+    fn try_acquire(flag: Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for ActiveProvisionGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) struct ProvisionResourceHold {
+    _temp_dir: TempDirGuard,
+    _provision_lock: ActiveProvisionGuard,
+    _extra_hold: Option<ResourceHold>,
 }
 
 struct TempDirGuard {
@@ -344,13 +382,14 @@ pub(crate) async fn check_linux_passwordless_sudo_cancellable(
     {
         let (child_cancel, mut cancel_guard) = cancel.child_scope();
         let join_res = tokio::task::spawn_blocking(move || {
-            run_tail_bounded_command_with_timeout_cancellable(
+            run_tail_bounded_command_with_resources(
                 std::ffi::OsStr::new("sudo"),
                 &[std::ffi::OsStr::new("-n"), std::ffi::OsStr::new("true")],
                 None,
                 Duration::from_secs(3),
                 0,
                 Some(&child_cancel),
+                None,
             )
         })
         .await;
@@ -368,25 +407,27 @@ pub async fn check_linux_passwordless_sudo() -> bool {
     check_linux_passwordless_sudo_cancellable(WorkerInstallCancelContext::never()).await
 }
 
-pub(crate) async fn run_supervised_tail_command(
+pub(crate) async fn run_supervised_tail_command_with_resources(
     program: std::ffi::OsString,
     args: Vec<std::ffi::OsString>,
     env_pair: Option<(String, String)>,
     timeout: Duration,
     max_tail_bytes: usize,
     cancel: WorkerInstallCancelContext,
-) -> ScriptExecOutput {
+    hold_on_unconfirmed: Option<ResourceHold>,
+) -> ScriptExecOutcome {
     let (child_cancel, mut cancel_guard) = cancel.child_scope();
     let join_res = tokio::task::spawn_blocking(move || {
         let arg_refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
         let env_ref = env_pair.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
-        run_tail_bounded_command_with_timeout_cancellable(
+        run_tail_bounded_command_with_resources(
             program.as_os_str(),
             &arg_refs,
             env_ref,
             timeout,
             max_tail_bytes,
             Some(&child_cancel),
+            hold_on_unconfirmed,
         )
     })
     .await;
@@ -396,37 +437,71 @@ pub(crate) async fn run_supervised_tail_command(
         Ok(Ok(out)) => {
             let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
             combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            ScriptExecOutput {
+            ScriptExecOutcome::Completed(ScriptExecOutput {
                 code: out.status.code().unwrap_or(1),
                 output: tail_utf8_bytes(&combined, max_tail_bytes),
+            })
+        }
+        Ok(Err(BoundedCommandError::TerminationUnconfirmed)) => {
+            ScriptExecOutcome::TerminationUnconfirmed {
+                detail: "desktop installer termination could not be confirmed within grace window (elevated child still exiting); keeping workspace and install lock until real exit".to_string(),
             }
         }
-        Ok(Err(BoundedCommandError::Timeout)) => ScriptExecOutput {
+        Ok(Err(BoundedCommandError::Timeout)) => ScriptExecOutcome::Completed(ScriptExecOutput {
             code: 1,
             output: "desktop installer timed out after 30m".to_string(),
-        },
-        Ok(Err(BoundedCommandError::Cancelled)) => ScriptExecOutput {
+        }),
+        Ok(Err(BoundedCommandError::Cancelled)) => ScriptExecOutcome::Completed(ScriptExecOutput {
             code: 1,
             output: "desktop installer cancelled".to_string(),
-        },
-        Ok(Err(BoundedCommandError::OutputExceeded)) => ScriptExecOutput {
-            code: 1,
-            output: "desktop installer output exceeded".to_string(),
-        },
-        Ok(Err(BoundedCommandError::Spawn(e))) => ScriptExecOutput {
+        }),
+        Ok(Err(BoundedCommandError::OutputExceeded)) => {
+            ScriptExecOutcome::Completed(ScriptExecOutput {
+                code: 1,
+                output: "desktop installer output exceeded".to_string(),
+            })
+        }
+        Ok(Err(BoundedCommandError::Spawn(e))) => ScriptExecOutcome::Completed(ScriptExecOutput {
             code: 1,
             output: tail_utf8_bytes(
                 &format!("failed to spawn desktop installer: {e}"),
                 max_tail_bytes,
             ),
-        },
-        Ok(Err(BoundedCommandError::Wait(e))) => ScriptExecOutput {
+        }),
+        Ok(Err(BoundedCommandError::Wait(e))) => ScriptExecOutcome::Completed(ScriptExecOutput {
             code: 1,
             output: tail_utf8_bytes(&format!("desktop installer failed: {e}"), max_tail_bytes),
-        },
-        Err(e) => ScriptExecOutput {
+        }),
+        Err(e) => ScriptExecOutcome::Completed(ScriptExecOutput {
             code: 1,
             output: tail_utf8_bytes(&format!("desktop installer task failed: {e}"), max_tail_bytes),
+        }),
+    }
+}
+
+pub(crate) async fn run_supervised_tail_command(
+    program: std::ffi::OsString,
+    args: Vec<std::ffi::OsString>,
+    env_pair: Option<(String, String)>,
+    timeout: Duration,
+    max_tail_bytes: usize,
+    cancel: WorkerInstallCancelContext,
+) -> ScriptExecOutput {
+    match run_supervised_tail_command_with_resources(
+        program,
+        args,
+        env_pair,
+        timeout,
+        max_tail_bytes,
+        cancel,
+        None,
+    )
+    .await
+    {
+        ScriptExecOutcome::Completed(out) => out,
+        ScriptExecOutcome::TerminationUnconfirmed { detail } => ScriptExecOutput {
+            code: 1,
+            output: detail,
         },
     }
 }
@@ -435,7 +510,8 @@ async fn default_run_script_cancellable(
     script_path: &Path,
     args: &[String],
     cancel: WorkerInstallCancelContext,
-) -> ScriptExecOutput {
+    hold_on_unconfirmed: ResourceHold,
+) -> ScriptExecOutcome {
     let is_root = is_linux_root_user();
     let (program, mut cmd_args) = if is_root {
         (
@@ -453,7 +529,7 @@ async fn default_run_script_cancellable(
         )
     };
     cmd_args.extend(args.iter().map(std::ffi::OsString::from));
-    run_supervised_tail_command(
+    run_supervised_tail_command_with_resources(
         program,
         cmd_args,
         Some((
@@ -463,6 +539,7 @@ async fn default_run_script_cancellable(
         Duration::from_millis(PROVISION_TIMEOUT_MS),
         OUTPUT_TAIL_BYTES,
         cancel,
+        Some(hold_on_unconfirmed),
     )
     .await
 }
@@ -489,7 +566,8 @@ fn write_private_script(dir: &Path) -> Result<PathBuf, String> {
 
 /// Idempotently installs and starts the XFCE + Xvfb desktop session using the
 /// embedded `scripts/install-linux-desktop-environment.sh`.
-pub async fn provision_linux_desktop_environment_with<
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn provision_linux_desktop_environment_supervised_with<
     FSup,
     FDetect,
     FElev,
@@ -499,6 +577,8 @@ pub async fn provision_linux_desktop_environment_with<
     FRun,
     FutRun,
 >(
+    overlap_lock: Arc<AtomicBool>,
+    extra_hold: Option<ResourceHold>,
     supported: FSup,
     detect_pkg_mgr: FDetect,
     can_elevate: FElev,
@@ -513,8 +593,8 @@ where
     FutElev: Future<Output = bool>,
     FPasswd: FnOnce() -> Result<String, String>,
     FPick: FnOnce(&str) -> Option<String>,
-    FRun: FnOnce(PathBuf, Vec<String>) -> FutRun,
-    FutRun: Future<Output = ScriptExecOutput>,
+    FRun: FnOnce(PathBuf, Vec<String>, ResourceHold) -> FutRun,
+    FutRun: Future<Output = ScriptExecOutcome>,
 {
     if !supported() {
         return LinuxDesktopProvisionResult::Err {
@@ -522,6 +602,13 @@ where
             detail: None,
         };
     }
+
+    let Some(provision_lock) = ActiveProvisionGuard::try_acquire(overlap_lock) else {
+        return LinuxDesktopProvisionResult::Err {
+            reason: LinuxDesktopProvisionFailure::InstallFailed,
+            detail: Some("desktop_provision_already_in_progress".to_string()),
+        };
+    };
 
     if !can_elevate().await {
         let pkg_mgr = detect_pkg_mgr();
@@ -571,22 +658,80 @@ where
         }
     };
 
-    let res = run_script(script_path, script_args).await;
-    if res.code != 0 {
-        return LinuxDesktopProvisionResult::Err {
-            reason: LinuxDesktopProvisionFailure::InstallFailed,
-            detail: Some(res.output),
-        };
-    }
+    let hold: ResourceHold = Arc::new(ProvisionResourceHold {
+        _temp_dir: temp_dir,
+        _provision_lock: provision_lock,
+        _extra_hold: extra_hold,
+    });
 
-    LinuxDesktopProvisionResult::Ok { user }
+    match run_script(script_path, script_args, hold).await {
+        ScriptExecOutcome::Completed(res) => {
+            if res.code != 0 {
+                return LinuxDesktopProvisionResult::Err {
+                    reason: LinuxDesktopProvisionFailure::InstallFailed,
+                    detail: Some(res.output),
+                };
+            }
+            LinuxDesktopProvisionResult::Ok { user }
+        }
+        ScriptExecOutcome::TerminationUnconfirmed { detail } => LinuxDesktopProvisionResult::Err {
+            reason: LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+            detail: Some(detail),
+        },
+    }
 }
 
-pub(crate) async fn provision_linux_desktop_environment_cancellable(
+pub async fn provision_linux_desktop_environment_with<
+    FSup,
+    FDetect,
+    FElev,
+    FutElev,
+    FPasswd,
+    FPick,
+    FRun,
+    FutRun,
+>(
+    supported: FSup,
+    detect_pkg_mgr: FDetect,
+    can_elevate: FElev,
+    read_passwd: FPasswd,
+    pick_user: FPick,
+    run_script: FRun,
+) -> LinuxDesktopProvisionResult
+where
+    FSup: FnOnce() -> bool,
+    FDetect: FnOnce() -> Option<LinuxPackageManager>,
+    FElev: FnOnce() -> FutElev,
+    FutElev: Future<Output = bool>,
+    FPasswd: FnOnce() -> Result<String, String>,
+    FPick: FnOnce(&str) -> Option<String>,
+    FRun: FnOnce(PathBuf, Vec<String>) -> FutRun,
+    FutRun: Future<Output = ScriptExecOutput>,
+{
+    provision_linux_desktop_environment_supervised_with(
+        Arc::new(AtomicBool::new(false)),
+        None,
+        supported,
+        detect_pkg_mgr,
+        can_elevate,
+        read_passwd,
+        pick_user,
+        move |script_path, args, hold| async move {
+            let _keep_hold = hold;
+            ScriptExecOutcome::Completed(run_script(script_path, args).await)
+        },
+    )
+    .await
+}
+
+pub(crate) async fn provision_linux_desktop_environment_cancellable_with_hold(
     cancel: WorkerInstallCancelContext,
+    extra_hold: Option<ResourceHold>,
 ) -> LinuxDesktopProvisionResult {
     let cancel_elev = cancel.clone();
-    provision_linux_desktop_environment_with(
+    provision_linux_desktop_environment_supervised_with(
+        global_provision_active_flag(),
+        extra_hold,
         linux_desktop_provision_supported,
         detect_linux_package_manager,
         move || {
@@ -595,12 +740,18 @@ pub(crate) async fn provision_linux_desktop_environment_cancellable(
         },
         || std::fs::read_to_string("/etc/passwd").map_err(|e| format!("read_passwd:{e}")),
         pick_linux_desktop_user,
-        move |script_path, args| {
+        move |script_path, args, hold| {
             let c = cancel;
-            async move { default_run_script_cancellable(&script_path, &args, c).await }
+            async move { default_run_script_cancellable(&script_path, &args, c, hold).await }
         },
     )
     .await
+}
+
+pub(crate) async fn provision_linux_desktop_environment_cancellable(
+    cancel: WorkerInstallCancelContext,
+) -> LinuxDesktopProvisionResult {
+    provision_linux_desktop_environment_cancellable_with_hold(cancel, None).await
 }
 
 pub async fn provision_linux_desktop_environment() -> LinuxDesktopProvisionResult {
@@ -630,15 +781,16 @@ where
     Some(provision().await)
 }
 
-pub(crate) async fn ensure_linux_desktop_if_needed_cancellable(
+pub(crate) async fn ensure_linux_desktop_if_needed_cancellable_with_hold(
     worker_path: Option<&Path>,
     cancel: WorkerInstallCancelContext,
+    extra_hold: Option<ResourceHold>,
 ) -> Option<LinuxDesktopProvisionResult> {
     ensure_linux_desktop_if_needed_with(
         worker_path,
         default_linux_graphical_display_available,
         check_linux_worker_libraries,
-        move || provision_linux_desktop_environment_cancellable(cancel),
+        move || provision_linux_desktop_environment_cancellable_with_hold(cancel, extra_hold),
     )
     .await
 }
@@ -646,7 +798,12 @@ pub(crate) async fn ensure_linux_desktop_if_needed_cancellable(
 pub async fn ensure_linux_desktop_if_needed(
     worker_path: Option<&Path>,
 ) -> Option<LinuxDesktopProvisionResult> {
-    ensure_linux_desktop_if_needed_cancellable(worker_path, WorkerInstallCancelContext::never()).await
+    ensure_linux_desktop_if_needed_cancellable_with_hold(
+        worker_path,
+        WorkerInstallCancelContext::never(),
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1313,5 +1470,94 @@ zero_gid:x:1004:0:zg:/home/zg:/bin/bash
         assert_ne!(stage3.code, 0);
         assert!(stage3.output.contains("cancelled"));
         assert!(!marker.exists(), "cancelled stage 3 must not execute command");
+    }
+
+    #[tokio::test]
+    async fn supervised_provision_blocks_overlap_while_unconfirmed_reaper_owns_resources() {
+        let overlap_lock = Arc::new(AtomicBool::new(false));
+        let hold_slot: Arc<Mutex<Option<ResourceHold>>> = Arc::new(Mutex::new(None));
+        let observed_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let hs = Arc::clone(&hold_slot);
+        let od = Arc::clone(&observed_dir);
+
+        // 1. Simulate unconfirmed termination holding ProvisionResourceHold in background reaper.
+        let res1 = provision_linux_desktop_environment_supervised_with(
+            Arc::clone(&overlap_lock),
+            None,
+            || true,
+            || Some(LinuxPackageManager::Apt),
+            || async { true },
+            || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+            pick_linux_desktop_user,
+            move |script_path, _args, hold| {
+                *od.lock().unwrap() = Some(script_path.parent().unwrap().to_path_buf());
+                *hs.lock().unwrap() = Some(hold);
+                async {
+                    ScriptExecOutcome::TerminationUnconfirmed {
+                        detail: "simulated unconfirmed elevated exit".to_string(),
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            res1,
+            LinuxDesktopProvisionResult::Err {
+                reason: LinuxDesktopProvisionFailure::TerminationUnconfirmed,
+                ..
+            }
+        ));
+        let td = observed_dir.lock().unwrap().clone().unwrap();
+        assert!(td.exists(), "temp dir must stay alive while hold is retained");
+        assert!(overlap_lock.load(Ordering::Acquire));
+
+        // 2. Overlapping second provision attempt fails immediately without starting a concurrent installer.
+        let res_overlap = provision_linux_desktop_environment_supervised_with(
+            Arc::clone(&overlap_lock),
+            None,
+            || true,
+            || Some(LinuxPackageManager::Apt),
+            || async { panic!("overlap check must reject before elevation/script") },
+            || Ok(String::new()),
+            pick_linux_desktop_user,
+            |_, _, _| async { unreachable!() },
+        )
+        .await;
+        assert!(matches!(
+            res_overlap,
+            LinuxDesktopProvisionResult::Err {
+                reason: LinuxDesktopProvisionFailure::InstallFailed,
+                detail: Some(ref d),
+            } if d == "desktop_provision_already_in_progress"
+        ));
+
+        // 3. Background reaper finishes and drops hold -> temp dir removed, lock released, next provision runs.
+        hold_slot.lock().unwrap().take();
+        assert!(!td.exists());
+        assert!(!overlap_lock.load(Ordering::Acquire));
+
+        let res_after = provision_linux_desktop_environment_supervised_with(
+            Arc::clone(&overlap_lock),
+            None,
+            || true,
+            || Some(LinuxPackageManager::Apt),
+            || async { true },
+            || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+            |passwd| pick_linux_desktop_user_with(passwd, |_| true),
+            |_, _, hold| async move {
+                let _keep_hold = hold;
+                ScriptExecOutcome::Completed(ScriptExecOutput {
+                    code: 0,
+                    output: String::new(),
+                })
+            },
+        )
+        .await;
+        assert_eq!(
+            res_after,
+            LinuxDesktopProvisionResult::Ok {
+                user: "alice".to_string()
+            }
+        );
     }
 }

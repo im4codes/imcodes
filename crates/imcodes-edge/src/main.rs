@@ -141,6 +141,10 @@ fn format_install_linux_desktop_warning(
             "IM.codes: warning: headless Linux desktop provisioning failed ({}): no non-root desktop user available; create a desktop user or install manually.",
             reason.as_str()
         ),
+        (LinuxDesktopProvisionFailure::TerminationUnconfirmed, Some(d)) if !d.is_empty() => format!(
+            "IM.codes: warning: headless Linux desktop provisioning ({}): {d}",
+            reason.as_str()
+        ),
         (_, Some(d)) if !d.is_empty() => format!(
             "IM.codes: warning: headless Linux desktop provisioning failed ({}): {d}",
             reason.as_str()

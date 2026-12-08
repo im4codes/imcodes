@@ -3,10 +3,11 @@ use crate::enrollment::ControlledNodeCredential;
 use crate::extension::RemoteDesktopBridge;
 use crate::remote_desktop::artifact::{
     discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
-    verify_worker_executable_for_launch, WorkerInstallCancelContext, WorkerInstallOutcome,
+    verify_worker_executable_for_launch, ResourceHold, WorkerInstallCancelContext,
+    WorkerInstallOutcome,
 };
 #[cfg(target_os = "linux")]
-use crate::remote_desktop::linux_desktop::ensure_linux_desktop_if_needed_cancellable;
+use crate::remote_desktop::linux_desktop::ensure_linux_desktop_if_needed_cancellable_with_hold;
 use crate::remote_desktop::linux_desktop::LinuxDesktopProvisionResult;
 #[cfg(not(target_os = "windows"))]
 use crate::remote_desktop::ipc::{
@@ -1579,14 +1580,19 @@ async fn run_install_or_refresh_locked(
                 .await
             }
         },
-        move |worker_path, cancel_ctx| async move {
+        move |worker_path, cancel_ctx, sidecar_hold| async move {
             #[cfg(target_os = "linux")]
             {
-                ensure_linux_desktop_if_needed_cancellable(worker_path.as_deref(), cancel_ctx).await
+                ensure_linux_desktop_if_needed_cancellable_with_hold(
+                    worker_path.as_deref(),
+                    cancel_ctx,
+                    Some(sidecar_hold),
+                )
+                .await
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (worker_path, cancel_ctx);
+                let _ = (worker_path, cancel_ctx, sidecar_hold);
                 None
             }
         },
@@ -1596,6 +1602,16 @@ async fn run_install_or_refresh_locked(
         },
     )
     .await
+}
+
+struct SidecarCommitReleaseGuard {
+    inner: Arc<BridgeInner>,
+}
+
+impl Drop for SidecarCommitReleaseGuard {
+    fn drop(&mut self) {
+        release_sidecar_commit(&self.inner);
+    }
 }
 
 async fn await_with_origin_revoke<T, Fut>(
@@ -1613,8 +1629,8 @@ where
         res = &mut pinned => Ok(res),
         _ = wait_for_origin_revoked(inner, origin_epoch, revoke_watch) => {
             cancel_flag.store(true, Ordering::Release);
-            // Wait for the cancelled task (including process-group kill and TempDirGuard drop)
-            // to unwind completely before releasing sidecar_commit_active or install_in_flight.
+            // Wait for the active step to confirm teardown or hand off unconfirmed background
+            // exit ownership (retaining SidecarCommitReleaseGuard until real child exit).
             let _ = (&mut pinned).await;
             Err(())
         }
@@ -1644,7 +1660,8 @@ where
         Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> FutInstall,
     FutInstall: std::future::Future<Output = WorkerInstallOutcome>,
-    FEnsureDesktop: FnMut(Option<PathBuf>, WorkerInstallCancelContext) -> FutEnsureDesktop,
+    FEnsureDesktop:
+        FnMut(Option<PathBuf>, WorkerInstallCancelContext, ResourceHold) -> FutEnsureDesktop,
     FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
     FDiscoverExe: Fn() -> Option<PathBuf>,
 {
@@ -1683,13 +1700,15 @@ where
             install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
         };
     }
+    let sidecar_hold: ResourceHold = Arc::new(SidecarCommitReleaseGuard {
+        inner: Arc::clone(inner),
+    });
 
     // Stop idle worker cleanly before swapping binaries on disk
     if let Some(handle) = inner.worker_handle.lock().await.take() {
         let gen_id = handle.connection_generation;
         inner.fence.lock().unwrap().pending_cleanups.insert(gen_id);
         if !finalize_taken_worker_cleanup(inner, handle, true).await {
-            release_sidecar_commit(inner);
             return WorkerInstallOutcome {
                 updated: false,
                 installed_version: current_ver,
@@ -1734,7 +1753,6 @@ where
     {
         Ok(res) => res,
         Err(()) => {
-            release_sidecar_commit(inner);
             return revoked_outcome(None, None);
         }
     };
@@ -1746,13 +1764,12 @@ where
                 origin_epoch,
                 &mut revoke_watch,
                 &cancel_flag,
-                ensure_linux_desktop(None, desktop_cancel_ctx.clone()),
+                ensure_linux_desktop(None, desktop_cancel_ctx.clone(), Arc::clone(&sidecar_hold)),
             )
             .await
             {
                 Ok(res) => res,
                 Err(()) => {
-                    release_sidecar_commit(inner);
                     return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
                 }
             };
@@ -1773,7 +1790,6 @@ where
                         {
                             Ok(res) => res,
                             Err(()) => {
-                                release_sidecar_commit(inner);
                                 return revoked_outcome(
                                     outcome.target_version,
                                     outcome.artifact_sha256,
@@ -1794,13 +1810,12 @@ where
                 origin_epoch,
                 &mut revoke_watch,
                 &cancel_flag,
-                ensure_linux_desktop(exe_path, desktop_cancel_ctx),
+                ensure_linux_desktop(exe_path, desktop_cancel_ctx, Arc::clone(&sidecar_hold)),
             )
             .await
             {
                 Ok(res) => res,
                 Err(()) => {
-                    release_sidecar_commit(inner);
                     return revoked_outcome(outcome.target_version, outcome.artifact_sha256);
                 }
             };
@@ -1825,7 +1840,7 @@ where
         refresh_local_worker_state_inner(inner);
     }
 
-    release_sidecar_commit(inner);
+    drop(sidecar_hold);
     outcome
 }
 
@@ -4343,7 +4358,7 @@ mod tests {
                     panic!("must not download worker when feature_enabled is false");
                 }
             },
-            move |_, _| {
+            move |_, _, _| {
                 *pc.lock().unwrap() += 1;
                 async {
                     panic!("must not provision desktop when feature_enabled is false");
@@ -4409,7 +4424,7 @@ mod tests {
                     }
                 }
             },
-            move |exe, _| {
+            move |exe, _, _| {
                 assert!(exe.is_none());
                 *p1.lock().unwrap() += 1;
                 async {
@@ -4444,7 +4459,7 @@ mod tests {
                     install_error_code: None,
                 }
             },
-            move |exe, _| {
+            move |exe, _, _| {
                 assert_eq!(exe, Some(PathBuf::from("/tmp/fake-linux-worker")));
                 *ps.lock().unwrap() += 1;
                 async {
@@ -4522,7 +4537,7 @@ mod tests {
                         install_error_code: None,
                     }
                 },
-                move |exe, cancel_ctx| {
+                move |exe, cancel_ctx, _sidecar_hold| {
                     let pf = pid_file_str.clone();
                     let ent = Arc::clone(&entered_clone);
                     let tdc = Arc::clone(&td_clone);
@@ -4681,7 +4696,7 @@ mod tests {
                     }
                 }
             },
-            move |exe, cancel_ctx| async move {
+            move |exe, cancel_ctx, _sidecar_hold| async move {
                 ensure_linux_desktop_if_needed_with(
                     exe.as_deref(),
                     || async { false },
@@ -4766,7 +4781,7 @@ mod tests {
                         }
                     }
                 },
-                move |exe, cancel_ctx| {
+                move |exe, cancel_ctx, _sidecar_hold| {
                     let ent = Arc::clone(&ent_b);
                     let tdc = Arc::clone(&td_b);
                     async move {
@@ -4825,6 +4840,149 @@ mod tests {
         assert_eq!(outcome.reason, "session_revoked");
         assert_eq!(attempts_rev.load(Ordering::SeqCst), 1);
         assert!(!td_path.exists());
+        assert!(try_acquire_sidecar_commit(&bridge.inner));
+        release_sidecar_commit(&bridge.inner);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_desktop_unconfirmed_exit_keeps_sidecar_lock_held_across_prompt_bridge_return_until_reaper_finishes() {
+        use crate::remote_desktop::linux_desktop::{
+            ensure_linux_desktop_if_needed_with, pick_linux_desktop_user,
+            provision_linux_desktop_environment_supervised_with, LinuxPackageManager,
+            ScriptExecOutcome,
+        };
+
+        let dir = std::env::temp_dir().join(format!("bridge_ld_unconf_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge.on_authenticated(out_tx, auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        let overlap_lock = Arc::new(AtomicBool::new(false));
+        let reaper_hold: Arc<StdMutex<Option<ResourceHold>>> = Arc::new(StdMutex::new(None));
+        let rh_clone = Arc::clone(&reaper_hold);
+        let td_observed: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+        let td_clone = Arc::clone(&td_observed);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let ent_clone = Arc::clone(&entered);
+
+        let inner_run = Arc::clone(&bridge.inner);
+        let auth_rx_run = auth_rx.clone();
+        let ol_clone = Arc::clone(&overlap_lock);
+        let task = tokio::spawn(async move {
+            run_install_or_refresh_locked_with(
+                &inner_run,
+                epoch,
+                &auth_rx_run,
+                true,
+                |_, _, _| async {
+                    WorkerInstallOutcome {
+                        updated: true,
+                        installed_version: Some("1.0.0".to_string()),
+                        target_version: Some("1.0.0".to_string()),
+                        artifact_sha256: Some("abc".to_string()),
+                        reason: "updated".to_string(),
+                        install_error_code: None,
+                    }
+                },
+                move |exe, _cancel_ctx, sidecar_hold| {
+                    let rh = Arc::clone(&rh_clone);
+                    let tdc = Arc::clone(&td_clone);
+                    let ent = Arc::clone(&ent_clone);
+                    let ol = Arc::clone(&ol_clone);
+                    async move {
+                        ensure_linux_desktop_if_needed_with(
+                            exe.as_deref(),
+                            || async { false },
+                            |_| true,
+                            move || {
+                                provision_linux_desktop_environment_supervised_with(
+                                    ol,
+                                    Some(sidecar_hold),
+                                    || true,
+                                    || Some(LinuxPackageManager::Apt),
+                                    || async { true },
+                                    || {
+                                        Ok("alice:x:1000:1000::/home/alice:/bin/bash\n"
+                                            .to_string())
+                                    },
+                                    pick_linux_desktop_user,
+                                    move |script_path, _args, hold| {
+                                        *tdc.lock().unwrap() =
+                                            Some(script_path.parent().unwrap().to_path_buf());
+                                        *rh.lock().unwrap() = Some(hold);
+                                        async move {
+                                            ent.notify_one();
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                            ScriptExecOutcome::TerminationUnconfirmed {
+                                                detail: "elevated child still exiting".to_string(),
+                                            }
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    }
+                },
+                || Some(PathBuf::from("/tmp/fake-linux-worker")),
+            )
+            .await
+        });
+
+        entered.notified().await;
+        let _ = auth_tx.send(false);
+        let outcome = task.await.unwrap();
+        assert_eq!(outcome.reason, "session_revoked");
+
+        // Foreground returned promptly, yet BOTH temp dir and sidecar_commit lock remain held until reaper finishes!
+        let td = td_observed.lock().unwrap().clone().unwrap();
+        assert!(td.exists());
+        assert!(overlap_lock.load(Ordering::Acquire));
+        assert!(
+            !try_acquire_sidecar_commit(&bridge.inner),
+            "sidecar lock must stay held while background reaper awaits unconfirmed exit"
+        );
+
+        // Simulate overlapping install attempt -> rejected cleanly with worker_busy.
+        let (_tx2, auth_rx2) = watch::channel(true);
+        bridge.on_authenticated(mpsc::unbounded_channel().0, auth_rx2.clone());
+        let epoch2 = bridge.inner.auth_epoch.load(Ordering::Acquire);
+        let busy_outcome = run_install_or_refresh_locked_with(
+            &bridge.inner,
+            epoch2,
+            &auth_rx2,
+            true,
+            |_, _, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+            || None,
+        )
+        .await;
+        assert_eq!(busy_outcome.reason, "worker_busy");
+
+        // Once elevated child exits and reaper drops hold, temp dir deletes and lock frees.
+        reaper_hold.lock().unwrap().take();
+        assert!(!td.exists());
+        assert!(!overlap_lock.load(Ordering::Acquire));
         assert!(try_acquire_sidecar_commit(&bridge.inner));
         release_sidecar_commit(&bridge.inner);
 
