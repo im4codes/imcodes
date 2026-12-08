@@ -7,13 +7,23 @@ import { join } from 'node:path';
 import {
   installLocalControlledNodeOnBind,
   resolveBindControlledNodeTarget,
+  runBindControlledNodeScript,
   type BindControlledNodeCommandRunner,
 } from '../../src/bind/bind-controlled-node.js';
 import { bindFlow } from '../../src/bind/bind-flow.js';
+import { renderControlledNodeInstallScript } from '../../server/src/services/controlled-node-install-command.js';
 
 const INSTALL_CODE = 'ABCDEFGHJKMN';
 const SH_SCRIPT = '#!/bin/sh\n# IM.codes controlled-node installer.\nimcodes_install() { :; }\nimcodes_install\n';
 const PS_SCRIPT = '# IM.codes controlled-node installer.\nfunction Invoke-ImcodesInstall { Write-Host "ok" }\nInvoke-ImcodesInstall\n';
+const LINUX_RD_CAPS = [
+  'remote.desktop.session.v3',
+  'remote.desktop.platform.linux.v1',
+  'remote.desktop.capture.linux.x11.v1',
+  'remote.desktop.encoder.h264.v1',
+  'remote.desktop.disclosure.local.v1',
+  'remote.desktop.input.v1',
+];
 
 function sha256Hex(text: string | Buffer): string {
   return createHash('sha256').update(text).digest('hex');
@@ -41,6 +51,8 @@ function makeMintAndScriptFetch(options: {
   ticketBody?: Record<string, unknown>;
   meStatus?: number;
   userId?: string;
+  machinesStatus?: number;
+  machines?: Array<Record<string, unknown>>;
   redirectedDownload?: boolean;
   downloadResponseUrl?: string;
   downloadStatus?: number;
@@ -71,6 +83,16 @@ function makeMintAndScriptFetch(options: {
       const status = options.meStatus ?? 200;
       return new Response(
         status === 200 ? JSON.stringify({ id: options.userId ?? 'usr_owner_1' }) : JSON.stringify({ error: 'unauthorized' }),
+        { status, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    if (url.endsWith('/api/machines')) {
+      const status = options.machinesStatus ?? 200;
+      return new Response(
+        status === 200
+          ? JSON.stringify({ machines: options.machines ?? [] })
+          : JSON.stringify({ error: 'machines_error' }),
         { status, headers: { 'content-type': 'application/json' } },
       );
     }
@@ -342,20 +364,135 @@ describe('installLocalControlledNodeOnBind', () => {
     expect(runCommand).not.toHaveBeenCalled();
   });
 
-  it('skips re-install on non-forced rebind when valid public-identity matches server, but reinstalls on --force or mismatched server or symlink', async () => {
+  it('verifies ownership, hostServerId linkage, and requested capabilities via /api/machines before idempotent skip', async () => {
     const tempRoot = await makeTempDir();
     const identityPath = join(tempRoot, 'public-identity.json');
     await writeFile(identityPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://app.example.test' }));
+    const warnings: string[] = [];
 
-    const { fetchImpl } = makeMintAndScriptFetch();
-    const runCommand = vi.fn(async () => {});
-    const commonDeps = {
+    const makeDeps = (
+      machinesOpts: { machines?: Array<Record<string, unknown>>; machinesStatus?: number } = {},
+      runCommand = vi.fn(async () => {}),
+    ) => ({
       platform: 'linux' as const,
       arch: 'x64',
       env: {},
       tempRoot,
       identityPaths: [identityPath],
-      fetchImpl,
+      fetchImpl: makeMintAndScriptFetch(machinesOpts).fetchImpl,
+      runCommand,
+      isRoot: () => true,
+      isInteractiveTty: () => false,
+      isScoped: () => false,
+      log: () => {},
+      warn: (msg: string) => warnings.push(msg),
+    });
+
+    // 1. Owned, hostServerId matches target daemon, headless Linux without --with-remote-desktop -> skips as already_registered
+    const run1 = vi.fn(async () => {});
+    const linkedOk = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }] }, run1),
+    );
+    expect(linkedOk).toEqual({ status: 'already_registered', nodeId: '1234567890' });
+    expect(run1).not.toHaveBeenCalled();
+
+    // 2. Owned and linked to srv_host_1, BUT headless Linux when --with-remote-desktop requested -> does NOT skip, installs with RD env
+    const run2 = vi.fn(async () => {});
+    const headlessUpgrade = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true, withRemoteDesktop: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: [] }] }, run2),
+    );
+    expect(headlessUpgrade).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
+    expect(run2).toHaveBeenCalledTimes(1);
+
+    // 3. Linked + Linux RD capability already present + --with-remote-desktop -> skips as already_registered
+    const run3 = vi.fn(async () => {});
+    const rdAlreadyPresent = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true, withRemoteDesktop: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_host_1', accessRole: 'owner', capabilities: LINUX_RD_CAPS }] }, run3),
+    );
+    expect(rdAlreadyPresent).toEqual({ status: 'already_registered', nodeId: '1234567890' });
+    expect(run3).not.toHaveBeenCalled();
+
+    // 4. Same server, standalone unlinked node (no hostServerId) -> MUST NOT skip, proceeds to link to srv_host_1
+    const run4 = vi.fn(async () => {});
+    const unlinkedNode = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', accessRole: 'owner', capabilities: [] }] }, run4),
+    );
+    expect(unlinkedNode).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
+    expect(run4).toHaveBeenCalledTimes(1);
+
+    // 5. Same server, node missing from this account's /api/machines (belongs to another account) -> warns safely, never overwrites or claims linked
+    const run5 = vi.fn(async () => {});
+    const foreignNode = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      makeDeps({ machines: [] }, run5),
+    );
+    expect(foreignNode).toEqual({ status: 'failed', reason: 'node_not_owned_or_missing' });
+    expect(run5).not.toHaveBeenCalled();
+
+    // 6. Same server, shared non-owner access -> ownership_conflict, never overwrites or claims linked
+    const run6 = vi.fn(async () => {});
+    const sharedNode = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'operator', capabilities: [] }] }, run6),
+    );
+    expect(sharedNode).toEqual({ status: 'failed', reason: 'ownership_conflict' });
+    expect(run6).not.toHaveBeenCalled();
+
+    // 7. Same server, owned by user, linked to DIFFERENT daemon: !force warns without overwriting, --force re-links
+    const run7 = vi.fn(async () => {});
+    const differentHost = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'owner', capabilities: [] }] }, run7),
+    );
+    expect(differentHost).toEqual({ status: 'failed', reason: 'host_server_mismatch' });
+    expect(run7).not.toHaveBeenCalled();
+
+    const run8 = vi.fn(async () => {});
+    const forcedRelink = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true, force: true },
+      makeDeps({ machines: [{ nodeId: '1234567890', hostServerId: 'srv_other', accessRole: 'owner', capabilities: [] }] }, run8),
+    );
+    expect(forcedRelink).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
+    expect(run8).toHaveBeenCalledTimes(1);
+
+    // 8. /api/machines HTTP error -> cannot confirm association, warns accurately
+    const run9 = vi.fn(async () => {});
+    const machinesErr = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      makeDeps({ machinesStatus: 503 }, run9),
+    );
+    expect(machinesErr).toEqual({ status: 'failed', reason: 'machines_http_503' });
+    expect(run9).not.toHaveBeenCalled();
+
+    // 9. Symlinked identity is ignored safely
+    const targetFile = join(tempRoot, 'real.json');
+    await writeFile(targetFile, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://app.example.test' }));
+    const linkPath = join(tempRoot, 'link-identity.json');
+    await symlink(targetFile, linkPath);
+    const run10 = vi.fn(async () => {});
+    const symlinked = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 'srv_host_1', isRebind: true },
+      { ...makeDeps({}, run10), identityPaths: [linkPath] },
+    );
+    expect(symlinked).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
+    expect(run10).toHaveBeenCalledTimes(1);
+    expect(warnings.some((w) => w.includes('not owned by this account'))).toBe(true);
+  });
+
+  it('cancels streaming download immediately past 256 KiB and enforces deadline across delayed body chunks', async () => {
+    const tempRoot = await makeTempDir();
+    const runCommand = vi.fn(async () => {});
+    const baseDeps = {
+      platform: 'linux' as const,
+      arch: 'x64',
+      env: {},
+      tempRoot,
+      identityPaths: [join(tempRoot, 'none.json')],
+      httpTimeoutMs: 40,
       runCommand,
       isRoot: () => true,
       isInteractiveTty: () => false,
@@ -364,30 +501,91 @@ describe('installLocalControlledNodeOnBind', () => {
       warn: () => {},
     };
 
-    const idempotent = await installLocalControlledNodeOnBind(
-      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 's1', isRebind: true },
-      commonDeps,
+    // 1. Streaming chunk overflow cancels reader before reading remaining chunks
+    let pulls = 0;
+    let cancelled = false;
+    const scriptSha = sha256Hex('#!/bin/sh\n');
+    const streamingOverflowFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'u1' }), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        return new Response(JSON.stringify({ installCode: INSTALL_CODE, installScriptSha256: scriptSha }), { status: 200 });
+      }
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulls += 1;
+            if (pulls === 1) {
+              controller.enqueue(Buffer.from('#!/bin/sh\n' + 'a'.repeat(200 * 1024)));
+            } else if (pulls === 2) {
+              controller.enqueue(Buffer.from('b'.repeat(100 * 1024)));
+            } else {
+              controller.enqueue(Buffer.from('should-never-reach'));
+              controller.close();
+            }
+          },
+          cancel() {
+            cancelled = true;
+          },
+        },
+        new CountQueuingStrategy({ highWaterMark: 0 }),
+      );
+      return new Response(stream, { status: 200 });
+    });
+
+    const overflowRes = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 's1', isRebind: false },
+      { ...baseDeps, fetchImpl: streamingOverflowFetch as unknown as typeof fetch },
     );
-    expect(idempotent).toEqual({ status: 'already_registered', nodeId: '1234567890' });
+    expect(overflowRes).toMatchObject({ status: 'failed', reason: 'invalid_script_size' });
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThanOrEqual(2);
+
+    // 2. Slow/hung body after immediate 200 headers aborts at httpTimeoutMs (40ms)
+    let slowCancelled = false;
+    const slowBodyFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'u1' }), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        return new Response(JSON.stringify({ installCode: INSTALL_CODE, installScriptSha256: scriptSha }), { status: 200 });
+      }
+      const hungStream = new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {
+            // Never resolves — must abort via end-to-end deadline covering body consumption.
+          });
+        },
+        cancel() {
+          slowCancelled = true;
+        },
+      });
+      return new Response(hungStream, { status: 200 });
+    });
+
+    const startedAt = Date.now();
+    const timeoutRes = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 's1', isRebind: false },
+      { ...baseDeps, fetchImpl: slowBodyFetch as unknown as typeof fetch },
+    );
+    expect(timeoutRes).toMatchObject({ status: 'failed', reason: 'script_download_timeout' });
+    expect(slowCancelled).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(1500);
+
+    // 3. Slow /api/auth/user/me body also aborts cleanly within httpTimeoutMs
+    const slowMeFetch = vi.fn(async () => {
+      const hungMe = new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => {});
+        },
+      });
+      return new Response(hungMe, { status: 200 });
+    });
+    const slowMeRes = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 's1', isRebind: false },
+      { ...baseDeps, fetchImpl: slowMeFetch as unknown as typeof fetch },
+    );
+    expect(slowMeRes).toEqual({ status: 'failed', reason: 'user_me_timeout' });
     expect(runCommand).not.toHaveBeenCalled();
-
-    const forced = await installLocalControlledNodeOnBind(
-      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 's1', isRebind: true, force: true },
-      commonDeps,
-    );
-    expect(forced).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
-    expect(runCommand).toHaveBeenCalledTimes(1);
-
-    // Symlinked identity must be ignored and re-installed cleanly.
-    const targetFile = join(tempRoot, 'real.json');
-    await writeFile(targetFile, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://app.example.test' }));
-    const linkPath = join(tempRoot, 'link-identity.json');
-    await symlink(targetFile, linkPath);
-    const symlinked = await installLocalControlledNodeOnBind(
-      { workerUrl: 'https://app.example.test', apiKey: 'k', serverId: 's1', isRebind: true },
-      { ...commonDeps, identityPaths: [linkPath] },
-    );
-    expect(symlinked).toEqual({ status: 'installed', os: 'linux', arch: 'x64' });
   });
 
   it('rejects non-HTTPS non-loopback URLs, redirects, SHA-256 mismatches, oversized scripts, and bad envelopes without running commands', async () => {
@@ -450,6 +648,64 @@ describe('installLocalControlledNodeOnBind', () => {
 
     expect(runCommand).not.toHaveBeenCalled();
     expect(warnings.join('\n')).not.toContain('super-secret-key');
+  });
+
+  it('does not re-run installer on macOS after interactive sudo cancel/failure, and propagates non-zero PowerShell exit in -ImcodesNonInteractive', async () => {
+    // 1. macOS interactive sudo ran and failed (or user hit Ctrl+C) -> stops immediately without falling through to sudo -n or osascript
+    for (const err of [
+      Object.assign(new Error('command exited with code 1'), { exitCode: 1 }),
+      Object.assign(new Error('command exited with code null'), { exitCode: null, signal: 'SIGINT' }),
+    ]) {
+      const calls: Array<{ file: string; args: readonly string[] }> = [];
+      const outcome = await runBindControlledNodeScript({
+        platform: 'darwin',
+        scriptPath: '/tmp/install.sh',
+        withRemoteDesktop: false,
+        isRoot: false,
+        isInteractiveTty: true,
+        env: {},
+        runCommand: async (file, args) => {
+          calls.push({ file, args });
+          throw err;
+        },
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.file).toBe('/usr/bin/sudo');
+      expect(outcome).toBe((err as { signal?: string }).signal === 'SIGINT' ? 'declined' : 'failed');
+    }
+
+    // 2. macOS falls back to osascript ONLY when /usr/bin/sudo itself is missing (ENOENT before execution)
+    const enoentCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const fallbackOutcome = await runBindControlledNodeScript({
+      platform: 'darwin',
+      scriptPath: '/tmp/install.sh',
+      withRemoteDesktop: false,
+      isRoot: false,
+      isInteractiveTty: true,
+      env: {},
+      runCommand: async (file, args) => {
+        enoentCalls.push({ file, args });
+        if (file === '/usr/bin/sudo') {
+          throw Object.assign(new Error('spawn sudo ENOENT'), { code: 'ENOENT' });
+        }
+      },
+    });
+    expect(fallbackOutcome).toBe('ok');
+    expect(enoentCalls.map((c) => c.file)).toEqual(['/usr/bin/sudo', '/usr/bin/sudo', '/usr/bin/osascript']);
+
+    // 3. Rendered PowerShell installer script propagates failures under -ImcodesNonInteractive while keeping last-line contract
+    const { body: winPs } = renderControlledNodeInstallScript({
+      serverUrl: 'https://app.example.test',
+      installCode: INSTALL_CODE,
+      os: 'win',
+      arch: 'x64',
+      windowsAuthenticodeSignerSha256: 'a'.repeat(64),
+    });
+    expect(winPs.trimEnd().split('\n').at(-1)?.trim()).toBe('Invoke-ImcodesInstall');
+    expect(winPs).toContain('function Exit-ImcodesFailure');
+    expect(winPs).toContain('if ($script:ImcodesNonInteractive) {\n    exit $Code\n  }');
+    expect(winPs).toContain('Exit-ImcodesFailure -Code $LASTEXITCODE');
+    expect(winPs).toContain("Write-Host 'IM.codes: administrator rights are required.' -ForegroundColor Red\n      exit 1");
   });
 
   it('gracefully warns with manual fallback when elevation is declined or executable is not built, without failing bindFlow', async () => {

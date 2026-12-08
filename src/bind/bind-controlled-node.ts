@@ -20,6 +20,7 @@ import {
   parseControlledNodePublicIdentity,
   type ControlledNodePublicIdentity,
 } from '../../shared/controlled-node-identity.js';
+import { resolveRemoteDesktopSessionProfile } from '../../shared/remote-desktop-platform.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
 import { isScopedImcodesHome, resolveImcodesHome } from '../util/windows-daemon-lock.js';
 
@@ -27,6 +28,7 @@ const EXPECTED_USER_ID_HEADER = 'X-IMCodes-Expected-User-Id';
 const INSTALL_CODE_RE = /^[0-9A-HJKMNPQRSTVWXYZ]{12}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const MAX_PUBLIC_IDENTITY_BYTES = 4096;
+const MAX_API_JSON_BYTES = 1024 * 1024;
 const MAX_SCRIPT_BYTES = 256 * 1024;
 const HTTP_TIMEOUT_MS = 15_000;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
@@ -68,6 +70,7 @@ export interface InstallLocalControlledNodeDeps {
   env?: NodeJS.ProcessEnv;
   tempRoot?: string;
   identityPaths?: readonly string[];
+  httpTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   runCommand?: BindControlledNodeCommandRunner;
   isRoot?: () => boolean;
@@ -75,6 +78,23 @@ export interface InstallLocalControlledNodeDeps {
   isScoped?: () => boolean;
   log?: (line: string) => void;
   warn?: (line: string) => void;
+}
+
+interface MachineListRecord {
+  nodeId?: unknown;
+  hostServerId?: unknown;
+  accessRole?: unknown;
+  capabilities?: unknown;
+}
+
+class BoundedResponseError extends Error {
+  constructor(
+    readonly code: 'http_error' | 'redirected' | 'untrusted_response_origin' | 'payload_too_large' | 'timeout' | 'fetch_error' | 'invalid_json',
+    readonly httpStatus?: number,
+    readonly bodyBytes?: Buffer,
+  ) {
+    super(code);
+  }
 }
 
 /** Resolve the canonical controlled-node edge target for this host, or null if unsupported. */
@@ -159,6 +179,136 @@ function validateTrustedServerOrigin(rawUrl: string): string | null {
   }
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new BoundedResponseError('timeout'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new BoundedResponseError('timeout'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(signal.aborted ? new BoundedResponseError('timeout') : err);
+      },
+    );
+  });
+}
+
+async function readResponseBytesBounded(
+  res: Response,
+  ctrl: AbortController,
+  maxBytes: number,
+): Promise<Buffer> {
+  const contentLengthHeader = res.headers?.get?.('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      ctrl.abort();
+      throw new BoundedResponseError('payload_too_large');
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const step = await raceWithAbort(reader.read(), ctrl.signal);
+        if (step.done) break;
+        const chunk = step.value;
+        if (!chunk || chunk.byteLength === 0) continue;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          ctrl.abort();
+          throw new BoundedResponseError('payload_too_large');
+        }
+        chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      }
+      return Buffer.concat(chunks, totalBytes);
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+  }
+
+  const rawBuf = Buffer.from(await raceWithAbort(res.arrayBuffer(), ctrl.signal));
+  if (rawBuf.byteLength > maxBytes) {
+    ctrl.abort();
+    throw new BoundedResponseError('payload_too_large');
+  }
+  return rawBuf;
+}
+
+/** Execute an HTTP request with an end-to-end deadline covering both headers and bounded body read. */
+async function fetchBoundedBytes(
+  fetchImpl: typeof fetch,
+  expectedOrigin: string,
+  url: string,
+  init: RequestInit,
+  options: { timeoutMs: number; maxBytes: number; allowErrorBody?: boolean },
+): Promise<Buffer> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs);
+  try {
+    const res = await raceWithAbort(
+      fetchImpl(url, { ...init, redirect: 'error', signal: ctrl.signal }),
+      ctrl.signal,
+    );
+    if (res.redirected) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new BoundedResponseError('redirected', res.status);
+    }
+    const responseOrigin = res.url ? validateTrustedServerOrigin(res.url) : expectedOrigin;
+    if (!responseOrigin || responseOrigin !== expectedOrigin) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new BoundedResponseError('untrusted_response_origin', res.status);
+    }
+    const body = await readResponseBytesBounded(res, ctrl, options.maxBytes);
+    if (!res.ok) {
+      throw new BoundedResponseError(
+        'http_error',
+        res.status,
+        options.allowErrorBody ? body : undefined,
+      );
+    }
+    return body;
+  } catch (err) {
+    if (err instanceof BoundedResponseError) throw err;
+    if (ctrl.signal.aborted) throw new BoundedResponseError('timeout');
+    throw new BoundedResponseError('fetch_error');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBoundedJson<T>(
+  fetchImpl: typeof fetch,
+  expectedOrigin: string,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  allowErrorBody = false,
+): Promise<T> {
+  const bytes = await fetchBoundedBytes(fetchImpl, expectedOrigin, url, init, {
+    timeoutMs,
+    maxBytes: MAX_API_JSON_BYTES,
+    allowErrorBody,
+  });
+  try {
+    return JSON.parse(bytes.toString('utf8')) as T;
+  } catch {
+    throw new BoundedResponseError('invalid_json');
+  }
+}
+
 function windowsPowerShellExe(env: NodeJS.ProcessEnv = process.env): string {
   const sysRoot = env.SystemRoot && env.SystemRoot.trim() ? env.SystemRoot.trim() : 'C:\\Windows';
   return pathWin32.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -177,10 +327,10 @@ const defaultRunCommand: BindControlledNodeCommandRunner = (file, args, options)
         clearTimeout(timer);
         reject(err);
       });
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         clearTimeout(timer);
         if (code === 0) resolve();
-        else reject(Object.assign(new Error(`command exited with code ${code ?? 'null'}`), { exitCode: code }));
+        else reject(Object.assign(new Error(`command exited with code ${code ?? 'null'}`), { exitCode: code, signal }));
       });
     });
   }
@@ -199,9 +349,14 @@ const defaultRunCommand: BindControlledNodeCommandRunner = (file, args, options)
 
 function isElevationDeclinedError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  const err = error as { message?: unknown; stderr?: unknown; status?: unknown };
+  const err = error as { message?: unknown; stderr?: unknown; exitCode?: unknown; status?: unknown; signal?: unknown };
+  if (err.signal === 'SIGINT' || err.exitCode === 130 || err.status === 130) return true;
   const text = `${String(err.message ?? '')} ${String(err.stderr ?? '')}`;
-  return /1223|canceled by the user|cancelled by the user|\(-128\)|User canceled/i.test(text);
+  return /1223|canceled by the user|cancelled by the user|\(-128\)|User canceled|incorrect password attempt/i.test(text);
+}
+
+function isCommandNotFoundError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { code?: unknown }).code === 'ENOENT');
 }
 
 /** Execute a verified controlled-node install script with platform-appropriate privilege escalation. */
@@ -229,8 +384,8 @@ export async function runBindControlledNodeScript(input: {
           { timeoutMs: INSTALL_TIMEOUT_MS, interactive: isInteractiveTty },
         );
         return 'ok';
-      } catch {
-        return 'failed';
+      } catch (error) {
+        return isElevationDeclinedError(error) ? 'declined' : 'failed';
       }
     }
     // Wait for elevated child completion via RunAs -PassThru -Wait instead of returning detached.
@@ -279,8 +434,8 @@ export async function runBindControlledNodeScript(input: {
         extraEnv: directEnv,
       });
       return 'ok';
-    } catch {
-      return 'failed';
+    } catch (error) {
+      return isElevationDeclinedError(error) ? 'declined' : 'failed';
     }
   }
 
@@ -292,10 +447,10 @@ export async function runBindControlledNodeScript(input: {
       });
       return 'ok';
     } catch (error) {
-      if (platform !== 'darwin') {
+      // Only fall back to osascript when /usr/bin/sudo itself does not exist (never executed).
+      if (!(platform === 'darwin' && isCommandNotFoundError(error))) {
         return isElevationDeclinedError(error) ? 'declined' : 'failed';
       }
-      // On macOS, fall through to GUI administrator prompt if sudo failed or was unavailable.
     }
   }
 
@@ -305,8 +460,8 @@ export async function runBindControlledNodeScript(input: {
     try {
       await runCommand(SUDO, buildPosixSudoArgs(true), { timeoutMs: INSTALL_TIMEOUT_MS });
       return 'ok';
-    } catch {
-      return 'failed';
+    } catch (error) {
+      return isElevationDeclinedError(error) ? 'declined' : 'failed';
     }
   }
 
@@ -331,18 +486,10 @@ export async function runBindControlledNodeScript(input: {
   return 'admin_required';
 }
 
-async function fetchWithTimeout(
-  fetchImpl: typeof fetch,
-  url: string,
-  init: RequestInit,
-): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), HTTP_TIMEOUT_MS);
-  try {
-    return await fetchImpl(url, { ...init, redirect: 'error', signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+function hasRemoteDesktopCapability(capabilities: unknown): boolean {
+  if (!Array.isArray(capabilities)) return false;
+  const list = capabilities.filter((item): item is string => typeof item === 'string');
+  return resolveRemoteDesktopSessionProfile(list) !== null;
 }
 
 /**
@@ -356,6 +503,7 @@ export async function installLocalControlledNodeOnBind(
   const platform = deps.platform ?? process.platform;
   const arch = deps.arch ?? process.arch;
   const env = deps.env ?? process.env;
+  const httpTimeoutMs = deps.httpTimeoutMs ?? HTTP_TIMEOUT_MS;
   const fetchImpl = deps.fetchImpl ?? fetch;
   const runCommand = deps.runCommand ?? defaultRunCommand;
   const isRoot = deps.isRoot ?? (() => typeof process.getuid === 'function' && process.getuid() === 0);
@@ -389,67 +537,114 @@ export async function installLocalControlledNodeOnBind(
     return { status: 'failed', reason: 'invalid_server_url_protocol' };
   }
 
-  const identityPaths = deps.identityPaths ?? defaultControlledNodeIdentityPaths(platform, env);
-  const existingIdentity = readControlledNodePublicIdentity(identityPaths);
-  if (input.isRebind && !input.force && existingIdentity && existingIdentity.serverUrl === origin) {
-    log(`Local controlled node ${existingIdentity.nodeId} is already registered for ${origin} (pass --force to reinstall/re-link).`);
-    return { status: 'already_registered', nodeId: existingIdentity.nodeId };
-  }
-
-  log(`Setting up local controlled node (${target.os}/${target.arch})...`);
-
   let userId = '';
   try {
-    const meRes = await fetchWithTimeout(fetchImpl, `${origin}/api/auth/user/me`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${input.apiKey}` },
-    });
-    if (!meRes.ok) {
-      warn(`Warning: failed to verify user identity for controlled-node setup (HTTP ${meRes.status}). You can install it later from ${origin}.`);
-      return { status: 'failed', reason: `user_me_http_${meRes.status}` };
-    }
-    const meJson = await meRes.json().catch(() => null) as { id?: unknown } | null;
+    const meJson = await fetchBoundedJson<{ id?: unknown }>(
+      fetchImpl,
+      origin,
+      `${origin}/api/auth/user/me`,
+      { method: 'GET', headers: { Authorization: `Bearer ${input.apiKey}` } },
+      httpTimeoutMs,
+    );
     userId = typeof meJson?.id === 'string' ? meJson.id.trim() : '';
     if (!userId) {
       warn(`Warning: controlled-node setup could not determine account ID. You can install it later from ${origin}.`);
       return { status: 'failed', reason: 'user_me_missing_id' };
     }
-  } catch {
-    warn(`Warning: network error while preparing controlled-node setup. You can install it later from ${origin}.`);
-    return { status: 'failed', reason: 'user_me_fetch_error' };
+  } catch (error) {
+    const reason = error instanceof BoundedResponseError
+      ? (error.code === 'http_error' ? `user_me_http_${error.httpStatus}` : `user_me_${error.code}`)
+      : 'user_me_fetch_error';
+    warn(`Warning: failed to verify account identity for controlled-node setup (${reason}). You can install it later from ${origin}.`);
+    return { status: 'failed', reason };
   }
+
+  const identityPaths = deps.identityPaths ?? defaultControlledNodeIdentityPaths(platform, env);
+  const existingIdentity = readControlledNodePublicIdentity(identityPaths);
+  if (existingIdentity && existingIdentity.serverUrl === origin) {
+    let machinesPayload: { machines?: unknown };
+    try {
+      machinesPayload = await fetchBoundedJson<{ machines?: unknown }>(
+        fetchImpl,
+        origin,
+        `${origin}/api/machines`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${input.apiKey}`,
+            [EXPECTED_USER_ID_HEADER]: userId,
+          },
+        },
+        httpTimeoutMs,
+      );
+    } catch (error) {
+      const reason = error instanceof BoundedResponseError
+        ? (error.code === 'http_error' ? `machines_http_${error.httpStatus}` : `machines_${error.code}`)
+        : 'machines_fetch_error';
+      warn(`Warning: could not verify whether local controlled node ${existingIdentity.nodeId} belongs to this account (${reason}). Daemon bind remains active; verify ownership in ${origin}.`);
+      return { status: 'failed', reason };
+    }
+
+    const machines = Array.isArray(machinesPayload?.machines)
+      ? (machinesPayload.machines as MachineListRecord[])
+      : [];
+    const matched = machines.find((m) => typeof m?.nodeId === 'string' && m.nodeId.trim() === existingIdentity.nodeId);
+    if (!matched || matched.accessRole !== 'owner') {
+      const reason = matched ? 'ownership_conflict' : 'node_not_owned_or_missing';
+      warn(`Warning: local controlled node ${existingIdentity.nodeId} on ${origin} is not owned by this account (it may belong to another account or have been removed). Daemon bind remains active; inspect Managed Devices on ${origin} or remove the local node enrollment manually before re-enrolling.`);
+      return { status: 'failed', reason };
+    }
+
+    const linkedHost = typeof matched.hostServerId === 'string' && matched.hostServerId.trim()
+      ? matched.hostServerId.trim()
+      : null;
+    if (linkedHost && linkedHost !== input.serverId && !input.force) {
+      warn(`Warning: local controlled node ${existingIdentity.nodeId} is already linked to another daemon (${linkedHost}). Re-run with --force to re-link it to ${input.serverId}, or update the link in ${origin}.`);
+      return { status: 'failed', reason: 'host_server_mismatch' };
+    }
+
+    const rdSatisfied = platform === 'linux'
+      ? (!input.withRemoteDesktop || hasRemoteDesktopCapability(matched.capabilities))
+      : hasRemoteDesktopCapability(matched.capabilities);
+    if (linkedHost === input.serverId && !input.force && rdSatisfied) {
+      log(`Local controlled node ${existingIdentity.nodeId} is already registered and linked to this daemon on ${origin} (pass --force to reinstall/re-link).`);
+      return { status: 'already_registered', nodeId: existingIdentity.nodeId };
+    }
+  }
+
+  log(`Setting up local controlled node (${target.os}/${target.arch})...`);
 
   let installCode = '';
   let expectedSha256 = '';
   let installCommand: string | undefined;
   try {
-    const ticketRes = await fetchWithTimeout(fetchImpl, `${origin}/api/enroll/v2/ticket`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${input.apiKey}`,
-        [EXPECTED_USER_ID_HEADER]: userId,
-      },
-      body: JSON.stringify({
-        version: 2,
-        os: target.os,
-        arch: target.arch,
-        abiProfile: CONTROLLED_NODE_ABI_EDGE,
-        delivery: 'install_command',
-        hostServerId: input.serverId,
-      }),
-    });
-    if (!ticketRes.ok) {
-      const errBody = await ticketRes.json().catch(() => null) as { error?: unknown } | null;
-      const errCode = typeof errBody?.error === 'string' ? errBody.error : `http_${ticketRes.status}`;
-      warn(`Warning: controlled-node auto-install skipped (${errCode}). You can install it later from ${origin}.`);
-      return { status: 'failed', reason: errCode };
-    }
-    const minted = await ticketRes.json().catch(() => null) as {
+    const minted = await fetchBoundedJson<{
       installCode?: unknown;
       installScriptSha256?: unknown;
       installCommand?: unknown;
-    } | null;
+    }>(
+      fetchImpl,
+      origin,
+      `${origin}/api/enroll/v2/ticket`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${input.apiKey}`,
+          [EXPECTED_USER_ID_HEADER]: userId,
+        },
+        body: JSON.stringify({
+          version: 2,
+          os: target.os,
+          arch: target.arch,
+          abiProfile: CONTROLLED_NODE_ABI_EDGE,
+          delivery: 'install_command',
+          hostServerId: input.serverId,
+        }),
+      },
+      httpTimeoutMs,
+      true,
+    );
     installCode = typeof minted?.installCode === 'string' ? minted.installCode.trim() : '';
     expectedSha256 = typeof minted?.installScriptSha256 === 'string' ? minted.installScriptSha256.trim().toLowerCase() : '';
     installCommand = typeof minted?.installCommand === 'string' && minted.installCommand.trim()
@@ -459,9 +654,24 @@ export async function installLocalControlledNodeOnBind(
       warn(`Warning: server returned an incomplete controlled-node enrollment ticket. You can install it manually from ${origin}.`);
       return { status: 'failed', reason: 'invalid_ticket_response', ...(installCommand ? { installCommand } : {}) };
     }
-  } catch {
-    warn(`Warning: failed to mint controlled-node enrollment ticket. You can install it later from ${origin}.`);
-    return { status: 'failed', reason: 'ticket_fetch_error' };
+  } catch (error) {
+    let reason = 'ticket_fetch_error';
+    if (error instanceof BoundedResponseError) {
+      if (error.code === 'http_error') {
+        let serverError: string | null = null;
+        if (error.bodyBytes) {
+          try {
+            const parsed = JSON.parse(error.bodyBytes.toString('utf8')) as { error?: unknown } | null;
+            if (typeof parsed?.error === 'string' && parsed.error) serverError = parsed.error;
+          } catch { /* ignore */ }
+        }
+        reason = serverError ?? `http_${error.httpStatus}`;
+      } else {
+        reason = `ticket_${error.code}`;
+      }
+    }
+    warn(`Warning: controlled-node auto-install skipped (${reason}). You can install it later from ${origin}.`);
+    return { status: 'failed', reason };
   }
 
   let scriptBytes: Buffer;
@@ -472,13 +682,13 @@ export async function installLocalControlledNodeOnBind(
       warn(`Warning: refused untrusted controlled-node installer URL.${installCommand ? ` Manual fallback: ${installCommand}` : ''}`);
       return { status: 'failed', reason: 'untrusted_script_url', ...(installCommand ? { installCommand } : {}) };
     }
-    const dlRes = await fetchWithTimeout(fetchImpl, scriptUrl.toString(), { method: 'GET' });
-    const responseOrigin = dlRes.url ? validateTrustedServerOrigin(dlRes.url) : origin;
-    if (dlRes.redirected || !responseOrigin || responseOrigin !== origin || !dlRes.ok) {
-      warn(`Warning: controlled-node installer download failed (HTTP ${dlRes.status}).${installCommand ? ` Run manually: ${installCommand}` : ''}`);
-      return { status: 'failed', reason: 'script_download_failed', ...(installCommand ? { installCommand } : {}) };
-    }
-    const rawBuf = Buffer.from(await dlRes.arrayBuffer());
+    const rawBuf = await fetchBoundedBytes(
+      fetchImpl,
+      origin,
+      scriptUrl.toString(),
+      { method: 'GET' },
+      { timeoutMs: httpTimeoutMs, maxBytes: MAX_SCRIPT_BYTES },
+    );
     if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_SCRIPT_BYTES) {
       warn(`Warning: controlled-node installer script size is invalid (${rawBuf.byteLength} bytes).${installCommand ? ` Run manually: ${installCommand}` : ''}`);
       return { status: 'failed', reason: 'invalid_script_size', ...(installCommand ? { installCommand } : {}) };
@@ -498,9 +708,17 @@ export async function installLocalControlledNodeOnBind(
       return { status: 'failed', reason: 'invalid_script_envelope', ...(installCommand ? { installCommand } : {}) };
     }
     scriptBytes = rawBuf;
-  } catch {
-    warn(`Warning: failed to download controlled-node installer script.${installCommand ? ` Run manually: ${installCommand}` : ''}`);
-    return { status: 'failed', reason: 'script_fetch_error', ...(installCommand ? { installCommand } : {}) };
+  } catch (error) {
+    let reason = 'script_fetch_error';
+    if (error instanceof BoundedResponseError) {
+      if (error.code === 'payload_too_large') reason = 'invalid_script_size';
+      else if (error.code === 'timeout') reason = 'script_download_timeout';
+      else if (error.code === 'redirected' || error.code === 'untrusted_response_origin' || error.code === 'http_error') {
+        reason = 'script_download_failed';
+      }
+    }
+    warn(`Warning: failed to download controlled-node installer script (${reason}).${installCommand ? ` Run manually: ${installCommand}` : ''}`);
+    return { status: 'failed', reason, ...(installCommand ? { installCommand } : {}) };
   }
 
   const tempBase = deps.tempRoot ?? tmpdir();

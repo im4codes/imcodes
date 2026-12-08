@@ -533,7 +533,7 @@ function renderPowerShellScript(
     ? `@{ __TICKET_FIELD__ = $code; __ABI_FIELD__ = '${nonModernAbi}' }`
     : `@{ __TICKET_FIELD__ = $code }`;
   const responseAbiCheck = nonModernAbi
-    ? `\n    if ([string]$payload.__ABI_FIELD__ -cne '${nonModernAbi}') {\n      Write-Host 'IM.codes: server did not acknowledge the requested ABI; refusing to execute.' -ForegroundColor Red\n      return\n    }`
+    ? `\n    if ([string]$payload.__ABI_FIELD__ -cne '${nonModernAbi}') {\n      Write-Host 'IM.codes: server did not acknowledge the requested ABI; refusing to execute.' -ForegroundColor Red\n      Exit-ImcodesFailure\n      return\n    }`
     : '';
   const expectArch = arch === CONTROLLED_NODE_ARCH_ARM64 ? 'ARM64' : 'AMD64';
   const publisherTrustScript = buildWindowsReleasePublisherTrustScriptForVariable(
@@ -548,6 +548,12 @@ foreach ($requiredStoreName in @('TrustedPeople', 'TrustedPublisher')) {
 `;
   return String.raw`# IM.codes controlled-node installer.
 $script:ImcodesNonInteractive = ($args -contains '-ImcodesNonInteractive')
+function Exit-ImcodesFailure {
+  param([int]$Code = 1)
+  if ($script:ImcodesNonInteractive) {
+    exit $Code
+  }
+}
 function Invoke-ImcodesInstall {
   $ErrorActionPreference = 'Stop'
   $server = '__SERVER_URL__'
@@ -557,6 +563,10 @@ function Invoke-ImcodesInstall {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = New-Object Security.Principal.WindowsPrincipal($identity)
   if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($script:ImcodesNonInteractive) {
+      Write-Host 'IM.codes: administrator rights are required.' -ForegroundColor Red
+      exit 1
+    }
     Write-Host 'IM.codes: administrator rights are required; a prompt will appear.'
     $relaunch = "irm -MaximumRedirection 0 '$server/i/$code' | iex"
     try {
@@ -574,6 +584,7 @@ function Invoke-ImcodesInstall {
   if ($hostArch -ne $expectArch) {
     Write-Host "IM.codes: this command installs the $expectArch build, but this machine is $hostArch." -ForegroundColor Red
     Write-Host 'IM.codes: generate the matching command from the IM.codes web page.' -ForegroundColor Red
+    Exit-ImcodesFailure
     return
   }
 
@@ -591,33 +602,40 @@ function Invoke-ImcodesInstall {
     } catch {
       Write-Host 'IM.codes: download failed. The install command may have been revoked or used up.' -ForegroundColor Red
       Write-Host ("IM.codes: " + $_.Exception.Message) -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if (-not $payload -or -not $payload.artifactUrl -or -not $payload.sha256 -or -not $payload.enrollment) {
       Write-Host 'IM.codes: invalid enrollment payload from server.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }__RESPONSE_ABI_CHECK__
     $artifactUri = $null
     if (-not [Uri]::TryCreate([string]$payload.artifactUrl, [System.UriKind]::Absolute, [ref]$artifactUri)) {
       Write-Host 'IM.codes: invalid artifact URL from server.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     $expectedSha = ([string]$payload.sha256).ToLowerInvariant()
     if ($expectedSha -notmatch '^[0-9a-f]{64}$') {
       Write-Host 'IM.codes: invalid binary checksum from server.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if ($server.StartsWith('https://')) {
       if ($artifactUri.Scheme -cne 'https') {
         Write-Host 'IM.codes: refused non-HTTPS artifact URL.' -ForegroundColor Red
+        Exit-ImcodesFailure
         return
       }
     } elseif ($artifactUri.Scheme -cne 'https' -and $artifactUri.GetLeftPart([System.UriPartial]::Authority) -cne $server) {
       Write-Host 'IM.codes: refused mismatched artifact URL.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if ($artifactUri.Scheme -ceq 'https' -and $artifactUri.UserInfo) {
       Write-Host 'IM.codes: refused credential-bearing artifact URL.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     try {
@@ -649,15 +667,18 @@ function Invoke-ImcodesInstall {
     } catch {
       Write-Host 'IM.codes: binary download failed.' -ForegroundColor Red
       Write-Host ("IM.codes: " + $_.Exception.Message) -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     if (-not (Test-Path -LiteralPath $binary) -or (Get-Item -LiteralPath $binary).Length -eq 0) {
       Write-Host 'IM.codes: the downloaded file is empty.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     $actualSha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualSha -cne $expectedSha) {
       Write-Host 'IM.codes: downloaded binary checksum mismatch; refusing to execute.' -ForegroundColor Red
+      Exit-ImcodesFailure
       return
     }
     # Strip the Mark of the Web, or Windows treats the freshly downloaded
@@ -686,6 +707,10 @@ __PUBLISHER_TRUST_SCRIPT__
       $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__ --json
     } else {
       $enrollJson | & $binary __INSTALL_SUBCMD__ __ENROLL_STDIN_FLAG__
+    }
+    if ($LASTEXITCODE -ne 0) {
+      Exit-ImcodesFailure -Code $LASTEXITCODE
+      return
     }
   } finally {
     $OutputEncoding = $prevOutputEncoding
