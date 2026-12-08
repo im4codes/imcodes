@@ -51,7 +51,9 @@ async function ensureEdgeBinaryPath(): Promise<string> {
   const built = await buildEdgeArtifact({
     targetKey: hostKey,
     outDir: join(REPO_ROOT, 'dist-edge'),
-    smoke: hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT,
+    smoke:
+      (hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT)
+      || (hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY),
   });
   cachedEdgeBin = built.artifactPath;
   return built.artifactPath;

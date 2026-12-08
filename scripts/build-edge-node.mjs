@@ -13,6 +13,7 @@ const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, '..');
 
 const BUILD_VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
+const SHA1_RE = /^[a-f0-9]{40}$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 export const EDGE_TARGETS = {
@@ -270,15 +271,18 @@ function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha25
   );
 }
 
-function signAndVerifyMacosExecutable(binPath, signingIdentity) {
+function signAndVerifyMacosExecutable(binPath, signingIdentity, { smoke = false } = {}) {
   if (process.platform !== 'darwin') {
     throw new Error('macOS code signing requires a macOS host');
   }
   const identity = String(signingIdentity ?? '').trim();
   if (!identity) {
+    if (!smoke) {
+      throw new Error('Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY');
+    }
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', binPath], { stdio: 'inherit' });
   } else {
-    if (!/^[a-f0-9]{40}$/i.test(identity)) {
+    if (!SHA1_RE.test(identity)) {
       throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
     }
     runCodesignWithTimestampRetry('/usr/bin/codesign', [
@@ -322,6 +326,14 @@ export async function buildEdgeArtifact({
       );
     }
   }
+  if (spec.os === 'mac' && !smoke) {
+    const macIdentity = String(macosSigningIdentity ?? '').trim();
+    if (!SHA1_RE.test(macIdentity)) {
+      throw new Error(
+        'Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY (pass --smoke only for non-release local smoke artifacts)',
+      );
+    }
+  }
 
   const installed = installedRustTargets();
   for (const requiredTriple of spec.rustTriples) {
@@ -357,7 +369,7 @@ export async function buildEdgeArtifact({
     if (!archSet.has('arm64') || !archSet.has('x86_64')) {
       throw new Error(`macOS binary must be Universal 2 (arm64 + x86_64), got: ${archsOut}`);
     }
-    signAndVerifyMacosExecutable(destPath, macosSigningIdentity);
+    signAndVerifyMacosExecutable(destPath, macosSigningIdentity, { smoke });
   } else {
     const triple = spec.rustTriples[0];
     const encodedRustflags = buildEncodedRustflagsForTriple(triple, {

@@ -484,7 +484,12 @@ imcodes_install() {
 
   chmod 700 "$imcodes_binary"
   echo "IM.codes: installing..."
-__INSTALL_EXECUTION_LINE__
+  imcodes_rc=0
+__INSTALL_EXECUTION_LINE__ || imcodes_rc=$?
+  if [ "$imcodes_rc" -ne 0 ]; then
+    echo "IM.codes: installer exited with code $imcodes_rc." >&2
+    return "$imcodes_rc"
+  fi
 }
 
 imcodes_install

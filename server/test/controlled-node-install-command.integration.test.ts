@@ -676,7 +676,7 @@ describe('the copied one-liner pins its own transport', () => {
 });
 
 describe('generated installer runs against a loopback HTTP origin', () => {
-  const PAYLOAD = '#!/bin/sh\necho "ARGS=$*"\necho "RD_ENV=${IMCODES_INSTALL_REMOTE_DESKTOP:-unset}"\necho "STDIN=$(cat)"\necho INSTALLED-OK\n';
+  const PAYLOAD = '#!/bin/sh\necho "ARGS=$*"\necho "RD_ENV=${IMCODES_INSTALL_REMOTE_DESKTOP:-unset}"\necho "STDIN=$(cat)"\nif [ -n "${IMCODES_TEST_FAKE_EXIT_CODE:-}" ]; then exit "$IMCODES_TEST_FAKE_EXIT_CODE"; fi\necho INSTALLED-OK\n';
   let server: Server;
   let origin: string;
   let dir: string;
@@ -985,6 +985,57 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     const run = await runScript(broken);
     expect(run.stdout).not.toContain('INSTALLED-OK');
     expect(run.code).not.toBe(0);
+  }, 40_000);
+
+  it('prints an explicit stderr error and preserves exit code when the installed binary exits non-zero', async () => {
+    const linuxHeadless = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+    });
+    const linuxRes = await runScript(linuxHeadless.body, {}, '', { IMCODES_TEST_FAKE_EXIT_CODE: '42' });
+    expect(linuxRes.code).toBe(42);
+    expect(linuxRes.stderr).toContain('IM.codes: installer exited with code 42.');
+    expect(linuxRes.stdout).not.toContain('INSTALLED-OK');
+
+    const linuxRd = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'linux',
+      arch: 'x64',
+      withRemoteDesktop: true,
+    });
+    const linuxRdRes = await runScript(linuxRd.body, {}, '', { IMCODES_TEST_FAKE_EXIT_CODE: '17' });
+    expect(linuxRdRes.code).toBe(17);
+    expect(linuxRdRes.stderr).toContain('IM.codes: installer exited with code 17.');
+    expect(linuxRdRes.stdout).not.toContain('INSTALLED-OK');
+
+    const macosScript = renderControlledNodeInstallScript({
+      serverUrl: origin,
+      installCode: freshCode(),
+      os: 'mac',
+      arch: 'universal',
+    });
+    const macosPath = join(dir, 'installer-macos.sh');
+    const macosPrelude = `id() { echo 0; }\nuname() { case "$1" in -m) echo 'arm64';; *) echo Darwin;; esac; }\n`;
+    await writeFile(macosPath, macosPrelude + macosScript.body);
+    const macosRes = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
+      execFile('sh', [macosPath], {
+        timeout: 20_000,
+        encoding: 'utf8',
+        env: { ...process.env, IMCODES_TEST_FAKE_EXIT_CODE: '137' },
+      }, (error, stdout, stderr) => {
+        resolve({
+          stdout: String(stdout),
+          stderr: String(stderr),
+          code: error ? Number((error as NodeJS.ErrnoException & { code?: number }).code ?? 1) : 0,
+        });
+      });
+    });
+    expect(macosRes.code).toBe(137);
+    expect(macosRes.stderr).toContain('IM.codes: installer exited with code 137.');
+    expect(macosRes.stdout).not.toContain('INSTALLED-OK');
   }, 40_000);
 });
 

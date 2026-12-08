@@ -1417,4 +1417,54 @@ exit 0
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('signs, notarizes, verifies, and cleans up imcodes-edge-macos in CI and build-edge-node workflows', () => {
+    const ciWorkflow = readFileSync('.github/workflows/ci.yml', 'utf8');
+    const ciEdgeStart = ciWorkflow.indexOf('  controlled-node-edge-executables:');
+    expect(ciEdgeStart).toBeGreaterThanOrEqual(0);
+    const ciEdgeSection = ciWorkflow.slice(ciEdgeStart, ciWorkflow.indexOf('\n  controlled-node-release-manifest:', ciEdgeStart));
+
+    const buildEdgeWorkflow = readFileSync('.github/workflows/build-edge-node.yml', 'utf8');
+    const buildEdgeStart = buildEdgeWorkflow.indexOf('  build-edge:');
+    expect(buildEdgeStart).toBeGreaterThanOrEqual(0);
+    const buildEdgeSection = buildEdgeWorkflow.slice(buildEdgeStart);
+
+    for (const [label, section] of [
+      ['ci.yml#controlled-node-edge-executables', ciEdgeSection],
+      ['build-edge-node.yml#build-edge', buildEdgeSection],
+    ] as const) {
+      const importIdentity = section.indexOf('node scripts/macos-release-signing.mjs import');
+      const notaryKey = section.indexOf('IMCODES_MACOS_NOTARY_KEY_BASE64');
+      const buildEdge = section.indexOf('node scripts/build-edge-node.mjs --target "${{ matrix.target }}" --out-dir dist-node-exe');
+      const codesignVerify = section.indexOf('codesign --verify --strict --verbose=2 dist-node-exe/imcodes-edge-macos');
+      const runsVersion = section.indexOf('./dist-node-exe/imcodes-edge-macos --version');
+      const notarize = section.indexOf('node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-edge-macos');
+      const cleanupEdge = section.indexOf('node scripts/macos-release-signing.mjs cleanup');
+
+      expect([importIdentity, notaryKey, buildEdge, codesignVerify, runsVersion, notarize, cleanupEdge].every((at) => at >= 0), label).toBe(true);
+      expect(importIdentity, label).toBeLessThan(buildEdge);
+      expect(notaryKey, label).toBeLessThan(buildEdge);
+      expect(buildEdge, label).toBeLessThan(codesignVerify);
+      expect(codesignVerify, label).toBeLessThan(runsVersion);
+      expect(runsVersion, label).toBeLessThan(notarize);
+      expect(notarize, label).toBeLessThan(cleanupEdge);
+      expect(section, label).toContain("if: always() && runner.os == 'macOS'");
+      expect(section, label).not.toContain('dist-node-exe/imcodes-macos-notary.p8');
+    }
+
+    expect(buildEdgeWorkflow).toContain('build_flags: --target macos --smoke');
+
+    const buildEdgeScript = readFileSync('scripts/build-edge-node.mjs', 'utf8');
+    expect(buildEdgeScript).toContain("if (spec.os === 'mac' && !smoke)");
+    expect(buildEdgeScript).toContain('Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY');
+    expect(buildEdgeScript).toMatch(/'--options',\s*'runtime'/);
+    expect(buildEdgeScript).toContain("'--timestamp'");
+    expect(buildEdgeScript).toContain("'--sign', '-'");
+    expect(buildEdgeScript).toContain("'--verify', '--strict'");
+
+    const edgeIntegration = readFileSync('test/node/edge-node.integration.test.ts', 'utf8');
+    expect(edgeIntegration).toContain("hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY");
+    const portForwardInterop = readFileSync('test/node/port-forward-edge-interop.integration.test.ts', 'utf8');
+    expect(portForwardInterop).toContain("hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY");
+  });
 });

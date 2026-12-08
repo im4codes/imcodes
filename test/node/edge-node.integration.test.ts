@@ -57,7 +57,9 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     manifestPath = `${binaryPath}.manifest.json`;
 
     if (!existsSync(binaryPath) || !existsSync(manifestPath)) {
-      const smoke = hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT;
+      const smoke =
+        (hostKey === 'win-x64' && !process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT)
+        || (hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY);
       const built = await buildEdgeArtifact({ targetKey: hostKey, outDir: distDir, smoke });
       binaryPath = built.artifactPath;
       manifestPath = built.manifestPath;
@@ -115,6 +117,24 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         windowsCertThumbprint: undefined,
       }),
     ).rejects.toThrow(/IMCODES_WINDOWS_SIGNING_CERT/);
+
+    await expect(
+      buildEdgeArtifact({
+        targetKey: 'macos',
+        outDir: join(workDir, 'unsigned-macos'),
+        smoke: false,
+        macosSigningIdentity: undefined,
+      }),
+    ).rejects.toThrow(/IMCODES_MACOS_SIGNING_IDENTITY/);
+
+    await expect(
+      buildEdgeArtifact({
+        targetKey: 'macos',
+        outDir: join(workDir, 'bad-macos-identity'),
+        smoke: false,
+        macosSigningIdentity: 'Developer ID Application: Example',
+      }),
+    ).rejects.toThrow(/40-hex IMCODES_MACOS_SIGNING_IDENTITY/);
     await expect(
       buildEdgeArtifact({
         targetKey: detectHostTargetKey(),
