@@ -982,6 +982,50 @@ describe('VoiceInput', () => {
       vi.useRealTimers();
     }
   });
+
+  it('VoiceOverlay + VoiceInput: non-Pro natural stopped end skips extra stop/commit continuation and keeps baseline Send flow', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+    });
+    speechApi.stop.mockClear();
+
+    try {
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const { VoiceOverlay } = await import('../../src/components/VoiceOverlay.js');
+
+      const view = render(h(VoiceOverlay, { open: true, initialText: '', onSend, onClose }));
+      await vi.advanceTimersByTimeAsync(150);
+      listeners.listeningState?.({ status: 'started' });
+      listeners.partialResults?.({ matches: ['non-pro natural dictation'], isFinal: false });
+
+      // Move cursor to index 0 right before spontaneous stop; on baseline (no Pro plugin),
+      // VoiceOverlay must NOT schedule a deferred commitAndStop(true) / stopListening() pass.
+      const ta = document.querySelector('.voice-overlay-text') as HTMLTextAreaElement;
+      ta.focus();
+      ta.setSelectionRange(0, 0);
+
+      listeners.listeningState?.({ status: 'stopped' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // VoiceInput.stopListening runs once internally from listeningState=stopped; VoiceOverlay triggers no extra stop/commit
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+      expect(ta.selectionStart).toBe(0);
+
+      // Immediate Send delivers dictated text cleanly with no extra wait
+      fireEvent.click(document.querySelector('.voice-overlay-send') as HTMLElement);
+      expect(onSend).toHaveBeenCalledWith('non-pro natural dictation');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      view.unmount();
+    } finally {
+      cleanup();
+      await VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });
 
 

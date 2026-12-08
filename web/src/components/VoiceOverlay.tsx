@@ -891,7 +891,7 @@ export function VoiceOverlay({
         ) {
           if (notepadRef.current) {
             scheduleNotepadRestart();
-          } else if (wasActiveBeforeStop && !voiceSendPendingRef.current) {
+          } else if (wasActiveBeforeStop && !voiceSendPendingRef.current && hasNativeProPlugin()) {
             const autoStopToken = token;
             const polishTokenAtStop = voicePolishTokenRef.current;
             const openSeqAtStop = openSeqRef.current;
@@ -900,6 +900,7 @@ export function VoiceOverlay({
             void Promise.resolve().then(async () => {
               if (
                 !openRef.current
+                || !hasNativeProPlugin()
                 || openSeqRef.current !== openSeqAtStop
                 || sessionTokenRef.current !== autoStopToken
                 || voicePolishTokenRef.current !== polishTokenAtStop
