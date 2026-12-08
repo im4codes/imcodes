@@ -262,6 +262,8 @@ export function VoiceOverlay({
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heldRef = useRef(false);
   const micGesturePrimedRef = useRef(false);
+  const activePrimeTokenRef = useRef<number | null>(null);
+  const primeSeqRef = useRef(0);
   const primeCleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressMicClickRef = useRef(false);
   const lastMicTapRef = useRef<number | null>(null);
@@ -476,8 +478,10 @@ export function VoiceOverlay({
     primeCleanupTimerRef.current = null;
   }, []);
 
-  const cancelMicGesturePrime = useCallback(() => {
+  const cancelMicGesturePrime = useCallback((expectedToken?: number) => {
+    if (expectedToken !== undefined && activePrimeTokenRef.current !== expectedToken) return;
     clearPrimeCleanupTimer();
+    activePrimeTokenRef.current = null;
     if (!micGesturePrimedRef.current) return;
     micGesturePrimedRef.current = false;
     VoiceInput.cancelVoiceGesturePrime();
@@ -493,6 +497,8 @@ export function VoiceOverlay({
     if (!open) {
       openRef.current = false;
       openSeqRef.current++;
+      primeSeqRef.current++;
+      activePrimeTokenRef.current = null;
       voicePolishTokenRef.current++;
       polishRequestCacheRef.current = null;
       lastAppliedPolishValueRef.current = null;
@@ -506,6 +512,9 @@ export function VoiceOverlay({
     }
     openRef.current = true;
     openSeqRef.current++;
+    primeSeqRef.current++;
+    activePrimeTokenRef.current = null;
+    micGesturePrimedRef.current = false;
     voicePolishTokenRef.current++;
     polishRequestCacheRef.current = null;
     lastAppliedPolishValueRef.current = null;
@@ -613,6 +622,7 @@ export function VoiceOverlay({
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
       cancelMicGesturePrime();
+      primeSeqRef.current++;
       heldRef.current = false;
       lastMicTapRef.current = null;
       micPointerRef.current = null;
@@ -815,16 +825,17 @@ export function VoiceOverlay({
     pendingResumeAfterStopRef.current = false;
     clearPrimeCleanupTimer();
     if (!openRef.current || startingTokenRef.current !== null) {
-      cancelMicGesturePrime();
+      if (openRef.current) cancelMicGesturePrime();
       return;
     }
     const ta = taRef.current;
     if (!ta) {
-      cancelMicGesturePrime();
+      if (openRef.current) cancelMicGesturePrime();
       return;
     }
     voicePolishTokenRef.current++;
     micGesturePrimedRef.current = false;
+    activePrimeTokenRef.current = null;
     const token = ++sessionTokenRef.current;
     if (sessionErrorTokenRef.current !== null) {
       sessionErrorTokenRef.current = null;
@@ -1081,19 +1092,22 @@ export function VoiceOverlay({
     pendingResumeAfterStopRef.current = false;
     lastMicTapRef.current = null;
     voicePolishTokenRef.current++;
+    const retryOpenSeq = openSeqRef.current;
     try {
       clearRestartTimer();
       restartPausedRef.current = false;
       shortSegmentsRef.current = 0;
       if (listeningRef.current || startingTokenRef.current !== null || pendingFlushRef.current) {
-        if (!await commitAndStop(true) || !openRef.current) return;
+        if (!await commitAndStop(true) || !openRef.current || openSeqRef.current !== retryOpenSeq) return;
       }
-      if (!openRef.current) return;
+      if (!openRef.current || openSeqRef.current !== retryOpenSeq) return;
       const ta = taRef.current;
       const pos = ta ? (ta.selectionStart ?? ta.value.length) : 0;
       await startSession(pos);
     } finally {
-      voiceRetryPendingRef.current = false;
+      if (openSeqRef.current === retryOpenSeq) {
+        voiceRetryPendingRef.current = false;
+      }
     }
   }, [clearRestartTimer, commitAndStop, startSession]);
 
@@ -1140,14 +1154,15 @@ export function VoiceOverlay({
               pendingResumeWaiterRef.current = null;
             }
           }
-          if (!committed || !pendingResumeAfterStopRef.current || !openRef.current || openSeqRef.current !== resumeOpenSeq) {
+          if (!openRef.current || openSeqRef.current !== resumeOpenSeq) {
+            return;
+          }
+          if (!committed || !pendingResumeAfterStopRef.current) {
             pendingResumeAfterStopRef.current = false;
-            cancelMicGesturePrime();
             return;
           }
           pendingResumeAfterStopRef.current = false;
           if (listeningRef.current || startingTokenRef.current !== null) {
-            cancelMicGesturePrime();
             return;
           }
           const ta = taRef.current;
@@ -1340,6 +1355,7 @@ export function VoiceOverlay({
     holdTimerRef.current = null;
     if (heldRef.current) {
       cancelMicGesturePrime();
+      primeSeqRef.current++;
       heldRef.current = false;
       suppressMicClickRef.current = true;
       lastMicTapRef.current = null;
@@ -1360,9 +1376,10 @@ export function VoiceOverlay({
       // boundary so short-tap reactivation adopts the live session instead of aborting
       // and restarting it 1ms later. Cancel after a short grace window if click never arrives.
       clearPrimeCleanupTimer();
+      const primeTokenForTimer = activePrimeTokenRef.current;
       primeCleanupTimerRef.current = setTimeout(() => {
         primeCleanupTimerRef.current = null;
-        cancelMicGesturePrime();
+        cancelMicGesturePrime(primeTokenForTimer ?? undefined);
       }, MIC_PRIME_CLICK_WAIT_MS);
     } else {
       cancelMicGesturePrime();
@@ -1503,6 +1520,7 @@ export function VoiceOverlay({
     micPointerRef.current = null;
     micStartRef.current = null;
     cancelMicGesturePrime();
+    primeSeqRef.current++;
     voicePolishTokenRef.current++;
     polishRequestCacheRef.current = null;
     lastAppliedPolishValueRef.current = null;
@@ -1527,6 +1545,7 @@ export function VoiceOverlay({
     if (programmaticWriteRef.current) return;
     lastMicTapRef.current = null;
     cancelMicGesturePrime();
+    primeSeqRef.current++;
     voicePolishTokenRef.current++;
     lastAppliedPolishValueRef.current = null;
     // User typed/pasted/deleted — commit current voice segment and stop
@@ -1858,10 +1877,12 @@ export function VoiceOverlay({
               && Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')
               && Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')
               && VoiceInput.needsPointerDownGesturePrime()) {
-              micGesturePrimedRef.current = VoiceInput.primeVoiceGesture({
+              const primed = VoiceInput.primeVoiceGesture({
                 deferAudioPause: true,
                 projectKey: projectKey ?? null,
               });
+              micGesturePrimedRef.current = primed;
+              activePrimeTokenRef.current = primed ? ++primeSeqRef.current : null;
             }
             holdTimerRef.current = setTimeout(() => {
               holdTimerRef.current = null;

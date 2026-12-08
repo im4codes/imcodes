@@ -3890,6 +3890,84 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('serializes subsequent start behind an in-flight recovery stop when a primed capture is cancelled mid-recovery', async () => {
+    try {
+      vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const recoveryStopDef = deferred<void>();
+      let recoveryStopCompleted = false;
+      speechApi.start
+        .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
+        .mockImplementationOnce(async () => {
+          expect(recoveryStopCompleted).toBe(true);
+          listeners.listeningState?.({ status: 'started' });
+          return {};
+        });
+      speechApi.stop.mockImplementationOnce(() => recoveryStopDef.promise.then(() => {
+        recoveryStopCompleted = true;
+      }));
+
+      // Prime hits already-running and awaits deferred recovery stop()
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(speechApi.stop).toHaveBeenCalledTimes(1));
+
+      // Cancel prime while recovery stop() is still unresolved, then immediately start a fresh session
+      VoiceInput.cancelVoiceGesturePrime();
+      const nextStart = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
+      await new Promise((r) => setTimeout(r, 20));
+      // Must NOT overlap a new start() before recovery stop() finishes
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      recoveryStopDef.resolve();
+      await expect(nextStart).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      expect(VoiceInput.isListening()).toBe(true);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('recovers transient already-running on builtin->system fallback SpeechRecognition.start()', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine crashed'));
+      let fallbackBusy = true;
+      speechApi.start.mockImplementation(async () => {
+        if (fallbackBusy) {
+          throw new Error('Speech recognition is already running.');
+        }
+        listeners.listeningState?.({ status: 'started' });
+        return {};
+      });
+      speechApi.stop.mockImplementation(async () => {
+        setTimeout(() => {
+          fallbackBusy = false;
+          listeners.listeningState?.({ status: 'stopped' });
+        }, 15);
+      });
+
+      const onError = vi.fn();
+      const startPromise = VoiceInput.startListening(vi.fn(), undefined, onError);
+      await vi.advanceTimersByTimeAsync(120);
+      await expect(startPromise).resolves.toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('reactivates remote voice in VoiceOverlay on short pointerDown->pointerUp->click after stopping without cancelling the primed PCM capture', async () => {
     const remoteClient = await import('../../src/remote-voice-client.js');
     const { VoiceOverlay } = await import('../../src/components/VoiceOverlay.js');

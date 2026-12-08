@@ -12,6 +12,9 @@ const { voiceApi, awake } = vi.hoisted(() => ({
     startListening: vi.fn(),
     stopListening: vi.fn(),
     onAudioLevel: vi.fn(),
+    needsPointerDownGesturePrime: vi.fn(() => false),
+    primeVoiceGesture: vi.fn(() => false),
+    cancelVoiceGesturePrime: vi.fn(),
     activeService: null as { kind: string; label?: string } | null,
   },
   awake: { hold: vi.fn(), release: vi.fn() },
@@ -28,6 +31,9 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
   onAudioLevel: (...args: unknown[]) => voiceApi.onAudioLevel(...args),
   startListening: (...args: unknown[]) => voiceApi.startListening(...args),
   stopListening: (...args: unknown[]) => voiceApi.stopListening(...args),
+  needsPointerDownGesturePrime: () => voiceApi.needsPointerDownGesturePrime(),
+  primeVoiceGesture: (...args: unknown[]) => voiceApi.primeVoiceGesture(...args),
+  cancelVoiceGesturePrime: () => voiceApi.cancelVoiceGesturePrime(),
   getActiveVoiceService: () => voiceApi.activeService,
 }));
 
@@ -86,6 +92,9 @@ beforeEach(() => {
   });
   voiceApi.stopListening.mockReset().mockResolvedValue(undefined);
   voiceApi.onAudioLevel.mockReset();
+  voiceApi.needsPointerDownGesturePrime.mockReset().mockReturnValue(false);
+  voiceApi.primeVoiceGesture.mockReset().mockReturnValue(false);
+  voiceApi.cancelVoiceGesturePrime.mockReset();
   awake.hold.mockReset();
   awake.release.mockReset();
 });
@@ -1238,6 +1247,76 @@ describe('VoiceOverlay mobile microphone gestures', () => {
       expect(onSendClosed).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('ignores stale pendingFlush resume waiters from a closed opening so they cannot cancel or mutate a new opening gesture prime', async () => {
+    let releaseOldDrain!: () => void;
+    let rejectOldDrain!: (err: Error) => void;
+    for (const outcome of ['resolve', 'reject'] as const) {
+      voiceApi.startListening.mockClear();
+      voiceApi.stopListening.mockReset().mockResolvedValue(undefined);
+      voiceApi.cancelVoiceGesturePrime.mockClear();
+      voiceApi.primeVoiceGesture.mockClear();
+      voiceApi.needsPointerDownGesturePrime.mockReturnValue(true);
+      voiceApi.primeVoiceGesture.mockReturnValue(true);
+
+      const view = render(
+        <VoiceOverlay open initialText="" onSend={vi.fn(() => 'accepted' as const)} onClose={vi.fn()} />,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(1);
+
+      const mic = () => document.querySelector('.voice-overlay-mic') as HTMLButtonElement;
+      voiceApi.stopListening.mockImplementationOnce(() => new Promise<void>((res, rej) => {
+        releaseOldDrain = res;
+        rejectOldDrain = rej;
+      }));
+
+      // Tap #1 starts drain; tap #2 queues pendingFlush resume waiter for opening #1
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(400);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Close and reopen before the old drain settles
+      view.rerender(
+        <VoiceOverlay open={false} initialText="" autoStartListening={false} onSend={vi.fn(() => 'accepted' as const)} onClose={vi.fn()} />,
+      );
+      view.rerender(
+        <VoiceOverlay open initialText="" autoStartListening={false} onSend={vi.fn(() => 'accepted' as const)} onClose={vi.fn()} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      voiceApi.cancelVoiceGesturePrime.mockClear();
+
+      // Opening #2 primes on pointerDown
+      const dispatchPointer = (type: string, pointerId: number) => {
+        const el = mic();
+        const eventName = ('on' + type.toLowerCase()) in el ? type.toLowerCase() : type;
+        const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 40, clientY: 40 });
+        Object.defineProperty(ev, 'pointerId', { value: pointerId });
+        fireEvent(el, ev);
+      };
+      dispatchPointer('PointerDown', 11);
+      expect(voiceApi.primeVoiceGesture).toHaveBeenCalledTimes(1);
+
+      // Now old opening #1 drain settles while opening #2's prime is waiting for click
+      if (outcome === 'reject') {
+        rejectOldDrain(new Error('old drain failed'));
+      } else {
+        releaseOldDrain();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceApi.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+
+      // Opening #2 short-tap click adopts the preserved prime without cancelling it
+      dispatchPointer('PointerUp', 11);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceApi.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+      expect(voiceApi.startListening).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('.voice-overlay-mic-active')).not.toBeNull();
+      view.unmount();
     }
   });
 });

@@ -414,6 +414,8 @@ interface NativeSession {
   deferAudioPause: boolean;
   captureStarted: boolean;
   startInvoked: boolean;
+  nativeInvoked?: boolean;
+  inFlightRecoveryStop?: Promise<void> | null;
   accountKey: string | null;
   scopeEpoch: number;
   startedHotwordsKey?: string;
@@ -2462,6 +2464,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         ...(ownerHotwords && ownerHotwords.length > 0 ? { hotwords: ownerHotwords } : {}),
       };
       session.startInvoked = true;
+      session.nativeInvoked = true;
       session.owner.unstartedBufferedPcm = undefined;
       session.startedHotwordsKey = serializeHotwordsTerms(canPassHotwords ? ownerHotwords : undefined);
       const startCall = withTimeout(
@@ -2502,19 +2505,111 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
     };
     const isAlreadyRunningError = (err: unknown): boolean =>
       /already\s*running/i.test(err instanceof Error ? err.message : String(err ?? ''));
-    try {
-      const start = awaitSessionStartCall(recognition, initialStartOpts, initialPermCheckPromise, primedListeners !== null);
-      if (primedListeners) {
-        const verifyListeners = primedListeners.then((registered) => {
-          if (!registered) throw new SilentSpeculativeAbortError();
-        }).catch((err) => {
-          void stopRecognitionOnceIfOwned(session, recognition);
-          throw err;
-        });
-        await Promise.all([start, verifyListeners]);
-      } else {
-        await start;
+    const runStartWithAlreadyRunningRecovery = async (
+      target: NativeSpeechRecognition,
+      opts: Record<string, unknown>,
+      permCheckPromise: Promise<boolean> | null,
+      initialPrimedListeners: Promise<boolean> | null,
+    ): Promise<void> => {
+      const retryWithoutPrompt = initialPrimedListeners !== null && supportsNativeSpeechStartWithoutPrompt(target);
+      try {
+        const start = awaitSessionStartCall(target, opts, permCheckPromise, initialPrimedListeners !== null);
+        if (initialPrimedListeners) {
+          const verifyListeners = initialPrimedListeners.then((registered) => {
+            if (!registered) throw new SilentSpeculativeAbortError();
+          }).catch((err) => {
+            void stopRecognitionOnceIfOwned(session, target);
+            throw err;
+          });
+          await Promise.all([start, verifyListeners]);
+        } else {
+          await start;
+        }
+        return;
+      } catch (firstErr) {
+        if (firstErr instanceof SilentSpeculativeAbortError) {
+          throw firstErr;
+        }
+        if (!isSessionStarting()) {
+          throw new SilentSpeculativeAbortError();
+        }
+        if (!isAlreadyRunningError(firstErr)) {
+          throw firstErr;
+        }
+        if (initialPrimedListeners) {
+          await initialPrimedListeners.catch(() => false);
+        }
+        let lastErr: unknown = firstErr;
+        for (const settleDelayMs of [40, 80, 120]) {
+          listenersArmed = false;
+          await cleanupSessionListeners(session);
+          session.startInvoked = false;
+          session.captureStarted = false;
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          session.nativeInvoked = true;
+          const recoveryStop = withTimeout(
+            Promise.resolve(target.stop()),
+            NATIVE_PREWARM_CALL_TIMEOUT_MS,
+            'Timed out stopping busy speech recognizer',
+          ).catch(() => {});
+          session.inFlightRecoveryStop = recoveryStop;
+          try {
+            await recoveryStop;
+          } finally {
+            if (session.inFlightRecoveryStop === recoveryStop) {
+              session.inFlightRecoveryStop = null;
+            }
+          }
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (session.abortPendingStart === finish) {
+                session.abortPendingStart = null;
+              }
+              resolve();
+            };
+            const timer = setTimeout(finish, settleDelayMs);
+            session.abortPendingStart = finish;
+            if (!isSessionStarting()) finish();
+          });
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          listenersArmed = true;
+          const reattached = await attachSessionListeners(target, session, () => listenersArmed);
+          if (!reattached || !isSessionStarting() || _nativeSession !== session) {
+            throw new SilentSpeculativeAbortError();
+          }
+          try {
+            await awaitSessionStartCall(target, opts, null, retryWithoutPrompt);
+            return;
+          } catch (retryErr) {
+            if (retryErr instanceof SilentSpeculativeAbortError) {
+              throw retryErr;
+            }
+            if (!isSessionStarting()) {
+              throw new SilentSpeculativeAbortError();
+            }
+            lastErr = retryErr;
+            if (!isAlreadyRunningError(retryErr)) {
+              throw retryErr;
+            }
+          }
+        }
+        throw lastErr;
       }
+    };
+
+    try {
+      await runStartWithAlreadyRunningRecovery(recognition, initialStartOpts, initialPermCheckPromise, primedListeners);
     } catch (startErr) {
       if (startErr instanceof SilentSpeculativeAbortError) {
         throw startErr;
@@ -2526,131 +2621,75 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         retireNativeSessionOwnerIfNotStopping(session);
         return false;
       }
-      let activeStartErr: unknown = startErr;
-      let recoveredAlreadyRunning = false;
-      if (isAlreadyRunningError(startErr)) {
-        if (primedListeners) {
-          await primedListeners.catch(() => false);
-        }
-        const retryWithoutPrompt = primedListeners !== null && supportsNativeSpeechStartWithoutPrompt(recognition);
-        for (const settleDelayMs of [40, 80, 120]) {
-          listenersArmed = false;
-          await cleanupSessionListeners(session);
-          session.startInvoked = false;
-          session.captureStarted = false;
-          if (!isSessionStarting()) {
-            throw new SilentSpeculativeAbortError();
-          }
-          await withTimeout(
-            Promise.resolve(recognition.stop()),
-            NATIVE_PREWARM_CALL_TIMEOUT_MS,
-            'Timed out stopping busy speech recognizer',
-          ).catch(() => {});
-          if (!isSessionStarting()) {
-            throw new SilentSpeculativeAbortError();
-          }
-          await new Promise<void>((resolve) => setTimeout(resolve, settleDelayMs));
-          if (!isSessionStarting()) {
-            throw new SilentSpeculativeAbortError();
-          }
-          listenersArmed = true;
-          const reattached = await attachSessionListeners(recognition, session, () => listenersArmed);
-          if (!reattached || !isSessionStarting() || _nativeSession !== session) {
-            throw new SilentSpeculativeAbortError();
-          }
-          try {
-            await awaitSessionStartCall(recognition, initialStartOpts, null, retryWithoutPrompt);
-            recoveredAlreadyRunning = true;
-            break;
-          } catch (retryErr) {
-            if (retryErr instanceof SilentSpeculativeAbortError) {
-              throw retryErr;
-            }
-            if (!isSessionStarting()) {
-              session.retired = true;
-              await cleanupSessionListeners(session);
-              if (_nativeSession === session) _nativeSession = null;
-              retireNativeSessionOwnerIfNotStopping(session);
-              return false;
-            }
-            activeStartErr = retryErr;
-            if (!isAlreadyRunningError(retryErr)) {
-              break;
-            }
-          }
-        }
-      }
-      if (!recoveredAlreadyRunning) {
-        clearPrewarmCaches();
-        const timedOutPrimary = activeStartErr instanceof VoiceTimeoutError;
-        const stopPrimaryPromise = timedOutPrimary
-          ? stopRecognitionOnceIfOwned(session, recognition)
-          : null;
-        const startMsg = activeStartErr instanceof Error ? activeStartErr.message : String(activeStartErr ?? '');
-        if (!/permission|denied|not allowed/i.test(startMsg)) {
-          let fallbackResult = await resolveUsableFallbackRecognizerDetailed(
+      clearPrewarmCaches();
+      const timedOutPrimary = startErr instanceof VoiceTimeoutError;
+      const stopPrimaryPromise = timedOutPrimary
+        ? stopRecognitionOnceIfOwned(session, recognition)
+        : null;
+      const startMsg = startErr instanceof Error ? startErr.message : String(startErr ?? '');
+      if (!/permission|denied|not allowed/i.test(startMsg)) {
+        let fallbackResult = await resolveUsableFallbackRecognizerDetailed(
+          recognition,
+          () => !session.primed && isSessionStarting(),
+        );
+        if (!fallbackResult.recognizer && fallbackResult.skippedPermissionPrompt && !session.primed && isSessionStarting()) {
+          fallbackResult = await resolveUsableFallbackRecognizerDetailed(
             recognition,
             () => !session.primed && isSessionStarting(),
           );
-          if (!fallbackResult.recognizer && fallbackResult.skippedPermissionPrompt && !session.primed && isSessionStarting()) {
-            fallbackResult = await resolveUsableFallbackRecognizerDetailed(
-              recognition,
-              () => !session.primed && isSessionStarting(),
-            );
+        }
+        const fallback = fallbackResult.recognizer;
+        if (fallback && isSessionStarting()) {
+          console.warn('[voice] custom offline speech start failed, falling back to platform recognizer:', startMsg);
+          await withTimeout(
+            stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
+            NATIVE_PREWARM_CALL_TIMEOUT_MS,
+            'Timed out stopping failed recognizer before fallback',
+          ).catch(() => {});
+          if (!isSessionStarting()) {
+            await cleanupSessionListeners(session);
+            if (_nativeSession === session) _nativeSession = null;
+            retireNativeSessionOwnerIfNotStopping(session);
+            return false;
           }
-          const fallback = fallbackResult.recognizer;
-          if (fallback && isSessionStarting()) {
-            console.warn('[voice] custom offline speech start failed, falling back to platform recognizer:', startMsg);
+          listenersArmed = false;
+          await cleanupSessionListeners(session);
+          session.startInvoked = false;
+          recognition = fallback;
+          session.recognition = fallback;
+          session.isFallback = true;
+          setActiveVoiceService(buildLocalActiveService({ recognizer: fallback, isFallback: true }));
+          const fallbackPermCheckPromise = startSilentNativePermCheck(recognition);
+          listenersArmed = true;
+          const fallbackAttached = await attachSessionListeners(recognition, session, () => listenersArmed);
+          if (!fallbackAttached || !isSessionStarting() || _nativeSession !== session) {
+            await cleanupSessionListeners(session);
+            if (_nativeSession === session) _nativeSession = null;
+            retireNativeSessionOwnerIfNotStopping(session);
+            return false;
+          }
+          const fallbackLocale = locale ?? pickWebAutoLocale();
+          const fallbackOpts = {
+            ...startOpts,
+            ...(fallbackLocale ? { language: fallbackLocale } : {}),
+          };
+          await runStartWithAlreadyRunningRecovery(recognition, fallbackOpts, fallbackPermCheckPromise, null);
+        } else {
+          if (session.primed) {
             await withTimeout(
               stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
               NATIVE_PREWARM_CALL_TIMEOUT_MS,
-              'Timed out stopping failed recognizer before fallback',
+              'Timed out stopping failed recognizer',
             ).catch(() => {});
-            if (!isSessionStarting()) {
-              await cleanupSessionListeners(session);
-              if (_nativeSession === session) _nativeSession = null;
-              retireNativeSessionOwnerIfNotStopping(session);
-              return false;
-            }
-            listenersArmed = false;
-            await cleanupSessionListeners(session);
-            session.startInvoked = false;
-            recognition = fallback;
-            session.recognition = fallback;
-            session.isFallback = true;
-            setActiveVoiceService(buildLocalActiveService({ recognizer: fallback, isFallback: true }));
-            const fallbackPermCheckPromise = startSilentNativePermCheck(recognition);
-            listenersArmed = true;
-            const fallbackAttached = await attachSessionListeners(recognition, session, () => listenersArmed);
-            if (!fallbackAttached || !isSessionStarting() || _nativeSession !== session) {
-              await cleanupSessionListeners(session);
-              if (_nativeSession === session) _nativeSession = null;
-              retireNativeSessionOwnerIfNotStopping(session);
-              return false;
-            }
-            const fallbackLocale = locale ?? pickWebAutoLocale();
-            const fallbackOpts = {
-              ...startOpts,
-              ...(fallbackLocale ? { language: fallbackLocale } : {}),
-            };
-            await awaitSessionStartCall(recognition, fallbackOpts, fallbackPermCheckPromise);
-          } else {
-            if (session.primed) {
-              await withTimeout(
-                stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
-                NATIVE_PREWARM_CALL_TIMEOUT_MS,
-                'Timed out stopping failed recognizer',
-              ).catch(() => {});
-              throw new SilentSpeculativeAbortError();
-            }
-            if (fallbackResult.error) {
-              throw new Error(fallbackResult.error);
-            }
-            throw activeStartErr;
+            throw new SilentSpeculativeAbortError();
           }
-        } else {
-          throw activeStartErr;
+          if (fallbackResult.error) {
+            throw new Error(fallbackResult.error);
+          }
+          throw startErr;
         }
+      } else {
+        throw startErr;
       }
     }
 
@@ -3250,9 +3289,9 @@ function cancelNativeGesturePrime(): void {
   if (pendingEntry?.session === session) {
     _pendingStart = null;
   }
-  // If native resources/start were never invoked (still queued behind predecessor stop),
-  // unbind synchronously without spawning a new _pendingStop that could cycle with queued primes.
-  if (!session.startInvoked && session.handles.length === 0) {
+  // Only unbind synchronously without _pendingStop if the primed session never touched native
+  // (no start/recovery-stop invoked and no native listener handles attached).
+  if (!session.startInvoked && !session.nativeInvoked && !session.inFlightRecoveryStop && session.handles.length === 0) {
     session.aborted = true;
     session.retired = true;
     session.abortPendingStart?.();
@@ -3443,7 +3482,7 @@ function shouldStopNativeSessionOnAbort(session: NativeSession | null, hasActive
     return (!session.primed || session.startInvoked || session.stopStarted)
       && (hasActiveCaptureOrStart || session.stopStarted);
   }
-  return !session.stopStarted && (!session.primed || session.startInvoked) && hasActiveCaptureOrStart;
+  return !session.stopStarted && !session.inFlightRecoveryStop && (!session.primed || session.startInvoked) && hasActiveCaptureOrStart;
 }
 
 function dispatchNativeAbortStop(session: NativeSession): Promise<void> {
@@ -3470,12 +3509,15 @@ function beginNativeSessionAbort(
   shouldStopNative: boolean,
 ): Promise<void> {
   const priorPendingStop = _pendingStop;
+  const recoveryStopWait = session?.inFlightRecoveryStop
+    ? session.inFlightRecoveryStop.catch(() => {})
+    : Promise.resolve();
   const owner = session?.owner ?? _activeOwner;
   if (session) {
     session.aborted = true;
     session.retired = true;
     session.abortPendingStart?.();
-    if (shouldStopNative) {
+    if (shouldStopNative || session.inFlightRecoveryStop) {
       session.stopStarted = true;
     }
     if (_nativeSession === session) {
@@ -3498,6 +3540,7 @@ function beginNativeSessionAbort(
   const cleanupAndStop = Promise.all([
     detachPromise,
     stopCallPromise,
+    recoveryStopWait,
     priorStopWait,
     startWait,
   ]).then(() => {});
@@ -5205,7 +5248,9 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       // already cancelled the pending start and there is no recorded audio to drain, so
       // bound cleanup strictly to NATIVE_UNSTARTED_STOP_DRAIN_MS instead of stalling 20s.
       const nativeCancelCalls: Array<Promise<unknown>> = [];
-      if (session && session.startInvoked) {
+      if (session?.inFlightRecoveryStop) {
+        nativeCancelCalls.push(session.inFlightRecoveryStop.catch(() => {}));
+      } else if (session && session.startInvoked) {
         nativeCancelCalls.push(
           Promise.resolve(session.recognition.stop()).catch((err) => {
             console.warn('[voice] unstarted native stop failed:', err);
