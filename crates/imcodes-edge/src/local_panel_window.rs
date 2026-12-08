@@ -2761,7 +2761,7 @@ fn is_linux_panel_browser_executable_name(name: &str) -> bool {
     )
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn parse_proc_cmdline_bytes(raw: &[u8]) -> Vec<String> {
     raw.split(|&b| b == 0)
         .filter(|slice| !slice.is_empty())
@@ -2819,7 +2819,7 @@ pub fn match_linux_window_process_argv(
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub fn find_linux_window_pids_in_proc(
     proc_root: &Path,
     profile: Option<&Path>,
@@ -6686,6 +6686,126 @@ mod tests {
         let _ = fs::remove_dir_all(&lock_dir);
     }
 
+    #[test]
+    fn match_linux_window_process_argv_enforces_exact_profile_and_identity_cross_platform() {
+        let profile = PathBuf::from("/home/alice.smith/dir (1)+[test]/.imcodes/local-panel-browser");
+        let other_prefix_profile =
+            PathBuf::from("/home/alice.smith/dir (1)+[test]/.imcodes/local-panel-browser-2");
+        let browser_exe = Path::new("/opt/google/chrome/chrome");
+        let bash_exe = Path::new("/bin/bash");
+        let python_exe = Path::new("/usr/bin/python3");
+        let native_exe = PathBuf::from(format!("/opt/imcodes/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"));
+
+        // 1. Non-browser shell mentioning exact `--user-data-dir=<profile>` MUST NOT match.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    format!("pgrep -f -- --user-data-dir={}", profile.display()),
+                ],
+                Some(bash_exe),
+                Some(&profile),
+            ),
+            None
+        );
+        // 2. Python runner with spoofed argv[0]="chrome" still resolves exe_path -> python3 and MUST NOT match.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/opt/google/chrome/chrome".into(),
+                    format!("--user-data-dir={}", profile.display()),
+                ],
+                Some(python_exe),
+                Some(&profile),
+            ),
+            None
+        );
+        // 3. Browser with prefix-similar OTHER profile MUST NOT match.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/opt/google/chrome/chrome".into(),
+                    format!("--app={}", local_panel_url()),
+                    format!("--user-data-dir={}", other_prefix_profile.display()),
+                ],
+                Some(browser_exe),
+                Some(&profile),
+            ),
+            None
+        );
+        // 4. Browser renderer subprocess (--type=renderer) MUST NOT match main window.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/opt/google/chrome/chrome".into(),
+                    "--type=renderer".into(),
+                    format!("--user-data-dir={}", profile.display()),
+                ],
+                Some(browser_exe),
+                Some(&profile),
+            ),
+            None
+        );
+        // 5. Shell wrapper launching native executable string MUST NOT match NativeHost.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/bin/bash".into(),
+                    "-c".into(),
+                    format!("/opt/imcodes/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}"),
+                ],
+                Some(bash_exe),
+                Some(&profile),
+            ),
+            None
+        );
+        // 6. Genuine native host executable matches NativeHost (both explicit exe and argv[0] fallback).
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[format!("/opt/imcodes/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}")],
+                Some(&native_exe),
+                Some(&profile),
+            ),
+            Some(LinuxWindowMatchKind::NativeHost)
+        );
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[format!("/opt/imcodes/{AIDESK_LOCAL_UI_EXECUTABLE_NAME}")],
+                None,
+                Some(Path::new("/nonexistent/profile")),
+            ),
+            Some(LinuxWindowMatchKind::NativeHost)
+        );
+        // 7. Genuine browser main window with exact profile containing spaces and regex metacharacters.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/opt/google/chrome/chrome".into(),
+                    format!("--app={}", local_panel_url()),
+                    format!("--user-data-dir={}", profile.display()),
+                ],
+                Some(browser_exe),
+                Some(&profile),
+            ),
+            Some(LinuxWindowMatchKind::BrowserProfile)
+        );
+        // 8. Split two-arg `--user-data-dir` `<profile>` form on Chromium also matches.
+        assert_eq!(
+            match_linux_window_process_argv(
+                &[
+                    "/usr/bin/chromium".into(),
+                    "--user-data-dir".into(),
+                    profile.to_string_lossy().into_owned(),
+                ],
+                None,
+                Some(&profile),
+            ),
+            Some(LinuxWindowMatchKind::BrowserProfile)
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn linux_window_process_proc_matching_enforces_exact_profile_argv_and_browser_identity() {
         let dir = std::env::temp_dir().join(format!("imcodes_proc_match_{}", Uuid::new_v4()));
