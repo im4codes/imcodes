@@ -256,7 +256,7 @@ describe('FileBrowser table view: quick name filter', () => {
     fireEvent.click(header(container, 'size'));
     fireEvent.input(filterInput(container), { target: { value: 'alpha' } });
     await waitFor(() => expect(rowNames(container)).toEqual(['alpha.txt']));
-    fireEvent.click(container.querySelector('button[title="Go up"]') as HTMLButtonElement);
+    fireEvent.click(container.querySelector('button[title="file_browser.go_up"]') as HTMLButtonElement);
     expect(filterInput(container).value).toBe('');
     // The new directory is listed with no filter and the remembered sort.
     expect(calls[calls.length - 1]!.options).toMatchObject({ query: { sort: { key: 'size', direction: 'desc' } } });
@@ -325,7 +325,7 @@ describe('FileBrowser table view: a listing the machine cut', () => {
     await waitFor(() => expect(rowNames(container)).toEqual(['alpha.txt']));
     expect(calls).toHaveLength(1);
     // A directory first listed WITH a filter holds only the matches.
-    fireEvent.click(container.querySelector('button[title="Go up"]') as HTMLButtonElement);
+    fireEvent.click(container.querySelector('button[title="file_browser.go_up"]') as HTMLButtonElement);
     const afterUp = calls.length;
     respond(calls[afterUp - 1]!.requestId, FILES, {}, '/');
     fireEvent.input(filterInput(container), { target: { value: 'notes' } });

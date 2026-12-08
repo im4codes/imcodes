@@ -597,7 +597,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
           <span style={{ flex: 1, fontSize: 11, color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {preview ? preview.previewUrl : `:${portText}${pathText !== '/' ? pathText : ''}`}
           </span>
-          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title="Expand toolbar">▾</button>
+          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title={t('remote_desktop.expand_toolbar')}>▾</button>
         </div>
       )}
 
@@ -606,7 +606,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
           <button
             onClick={() => setCollapsed(true)}
             style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'rgba(15,23,42,0.7)', border: '1px solid #334155', borderRadius: 4, color: '#94a3b8', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
-            title="Collapse toolbar"
+            title={t('remote_desktop.collapse_toolbar')}
           >▴</button>
         )}
         {preview ? (

@@ -307,9 +307,9 @@ describe('previously uncovered component surfaces', () => {
     const onStop = vi.fn();
     render(<MobileControls sessions={['one', 'two', 'three']} activeSession="two" onSessionChange={onSessionChange} onSend={onSend} onStop={onStop} />);
     fireEvent.click(screen.getByTitle('one'));
-    fireEvent.input(screen.getByPlaceholderText('Send message…'), { target: { value: ' hello ' } });
-    fireEvent.keyDown(screen.getByPlaceholderText('Send message…'), { key: 'Enter' });
-    fireEvent.click(screen.getByTitle('Stop'));
+    fireEvent.input(screen.getByPlaceholderText('session.send_message_placeholder'), { target: { value: ' hello ' } });
+    fireEvent.keyDown(screen.getByPlaceholderText('session.send_message_placeholder'), { key: 'Enter' });
+    fireEvent.click(screen.getByTitle('session.stop_plain'));
     expect(onSessionChange).toHaveBeenCalledWith('one');
     expect(onSend).toHaveBeenCalledWith('hello');
     expect(onStop).toHaveBeenCalled();

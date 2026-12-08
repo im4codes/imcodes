@@ -1499,4 +1499,29 @@ describe('generic i18n coverage guard', () => {
       expect(String(readPath(messages, 'controlled_nodes.link_copied'))).toContain('{{name}}');
     }
   });
+
+  it('keeps web i18n hardcoded-cleanup keys present with full parity and interpolation across all 7 locales', () => {
+    const keys = [
+      'common.send',
+      'session.stop_plain',
+      'session.send_message_placeholder',
+      'session.composer_resize_top_edge_aria',
+      'session.message_input_aria',
+      'session.create_failed',
+      'p2p.discussions.scroll_bottom',
+      'file_browser.go_up',
+      'remote_desktop.expand_toolbar',
+      'remote_desktop.collapse_toolbar',
+      'openspec.changes_title',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'session.create_failed')), `${locale}:session.create_failed`).toContain('{{error}}');
+    }
+  });
 });

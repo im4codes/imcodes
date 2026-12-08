@@ -547,7 +547,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
           )}
         </div>
         {showScrollBtn && (
-          <button class="subcard-scroll-bottom" onClick={(e) => { e.stopPropagation(); scrollToBottom(); }} title="Scroll to bottom">↓</button>
+          <button class="subcard-scroll-bottom" onClick={(e) => { e.stopPropagation(); scrollToBottom(); }} title={t('p2p.discussions.scroll_bottom')}>↓</button>
         )}
       </div>
 

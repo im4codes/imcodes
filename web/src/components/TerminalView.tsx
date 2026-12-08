@@ -919,7 +919,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
 
       {/* Scroll to bottom button */}
       {scrolledUp && (
-        <button class="term-scroll-bottom" onClick={scrollToBottom} title="Scroll to bottom">
+        <button class="term-scroll-bottom" onClick={scrollToBottom} title={t('p2p.discussions.scroll_bottom')}>
           ↓
         </button>
       )}
