@@ -106,7 +106,7 @@ exit 99
         });
         return {
           status: result.status,
-          trace: readFileSync(traceFile, 'utf8').trim().split('\n'),
+          trace: readSource(traceFile).trim().split('\n'),
           nodeJoined: mkdtempSync !== undefined && (() => {
             try { readFileSync(nodeJoinedFlag); return true; } catch { return false; }
           })(),

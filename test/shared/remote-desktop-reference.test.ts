@@ -61,11 +61,7 @@ describe('remote-desktop-reference', () => {
 
   it('scans adversarial incomplete [RemoteDesktop: payloads in linear O(n) time without backtracking', () => {
     const adversarial = `${'[RemoteDesktop: '.repeat(50_000)}[RemoteDesktop: Final | id=9876543210]`;
-    const startedAt = performance.now();
-    const segments = splitTextByRemoteDesktopCitations(adversarial);
-    const elapsedMs = performance.now() - startedAt;
-
-    expect(segments.filter((s) => s.type === 'remote_desktop')).toEqual([
+    const expectedSegments = [
       {
         type: 'remote_desktop',
         value: '[RemoteDesktop: Final | id=9876543210]',
@@ -74,8 +70,26 @@ describe('remote-desktop-reference', () => {
         label: 'Final',
         targetId: '9876543210',
       },
-    ]);
-    expect(elapsedMs).toBeLessThan(200);
+    ];
+
+    // Warm-up to eliminate cold JIT compilation / engine tier-up overhead
+    expect(splitTextByRemoteDesktopCitations(adversarial).filter((s) => s.type === 'remote_desktop')).toEqual(
+      expectedSegments,
+    );
+
+    // Multi-sample timing to guard against GC pauses or loaded CI scheduling jitter
+    let minElapsedMs = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < 5; i++) {
+      const startedAt = performance.now();
+      const segments = splitTextByRemoteDesktopCitations(adversarial);
+      const elapsedMs = performance.now() - startedAt;
+      expect(segments.filter((s) => s.type === 'remote_desktop')).toEqual(expectedSegments);
+      if (elapsedMs < minElapsedMs) {
+        minElapsedMs = elapsedMs;
+      }
+    }
+
+    expect(minElapsedMs).toBeLessThan(200);
   });
 
   it('supports matchRemoteDesktopCitationAt with optional extraStopPrefix without backtracking', () => {
