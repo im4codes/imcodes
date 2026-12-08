@@ -111,7 +111,11 @@ async fn install_remote_desktop_on_install_with<F, Fut>(
     install_fn: F,
 ) -> Result<bool, String>
 where
-    F: FnOnce(ControlledNodeCredential) -> Fut,
+    F: FnOnce(
+        ControlledNodeCredential,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::time::Instant,
+    ) -> Fut,
     Fut: std::future::Future<Output = remote_desktop::artifact::WorkerInstallOutcome>,
 {
     if !should_install_remote_desktop_on_install(
@@ -135,7 +139,11 @@ where
             eprintln!("{status_msg}");
         }
     }
-    let timeout_res = tokio::time::timeout(timeout, install_fn(cred)).await;
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deadline = std::time::Instant::now() + timeout;
+    let cancel_on_drop = remote_desktop::artifact::CancelOnDrop(cancel_flag.clone());
+    let timeout_res = tokio::time::timeout(timeout, install_fn(cred, cancel_flag, deadline)).await;
+    drop(cancel_on_drop);
     match timeout_res {
         Ok(outcome) if outcome.install_error_code.is_none() => Ok(true),
         Ok(outcome) => {
@@ -191,12 +199,13 @@ async fn install_remote_desktop_on_install(
         no_rd_flag,
         env_opt_in,
         std::time::Duration::from_secs(120),
-        move |c| async move {
-            remote_desktop::artifact::install_or_refresh_platform_worker_cancellable(
+        move |c, cancel_flag, deadline| async move {
+            remote_desktop::artifact::install_or_refresh_platform_worker_with_deadline(
                 &state_dir,
                 &c,
                 None,
-                &|| false,
+                cancel_flag,
+                deadline,
             )
             .await
         },
@@ -1558,6 +1567,10 @@ mod tests {
         let payload = sample_payload();
         let svc_calls = AtomicUsize::new(0);
         let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        let staging_dir = dir.join(".staging-unpack");
+        let unpack_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let unpack_done_clone = unpack_done.clone();
+        let staging_clone = staging_dir.clone();
         let start = std::time::Instant::now();
 
         let out = execute_install_with(
@@ -1576,7 +1589,7 @@ mod tests {
             &|_| Ok(()),
             &|| Ok(()),
             &|| {},
-            |cred| async {
+            |cred| async move {
                 install_remote_desktop_on_install_with(
                     cred,
                     "en-US",
@@ -1589,20 +1602,45 @@ mod tests {
                     false,
                     false,
                     std::time::Duration::from_millis(80),
-                    |_c| async {
-                        let _ = tokio::task::spawn_blocking(|| {
-                            remote_desktop::artifact::run_bounded_command_with_timeout(
-                                std::ffi::OsStr::new("sh"),
-                                &[
-                                    std::ffi::OsStr::new("-c"),
-                                    std::ffi::OsStr::new("sleep 30"),
-                                ],
-                                None,
-                                std::time::Duration::from_millis(250),
-                                4096,
-                            )
-                        })
-                        .await;
+                    move |_c, cancel_flag, deadline| async move {
+                        let cancel_ctx = remote_desktop::artifact::WorkerInstallCancelContext::new(
+                            cancel_flag,
+                            Some(deadline),
+                        );
+                        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+                        let entered_for_blocking = entered.clone();
+                        let stage_for_blocking = staging_clone;
+                        let done_for_blocking = unpack_done_clone;
+                        let join_res = tokio::task::spawn_blocking(move || {
+                            {
+                                std::fs::create_dir_all(&stage_for_blocking).unwrap();
+                                let _guard = remote_desktop::artifact::StagingDirGuard::new(
+                                    stage_for_blocking.clone(),
+                                );
+                                std::fs::write(
+                                    stage_for_blocking.join("payload.bin"),
+                                    b"partial",
+                                )
+                                .unwrap();
+                                entered_for_blocking.notify_one();
+                                let cmd_res =
+                                    remote_desktop::artifact::run_bounded_command_with_timeout_cancellable(
+                                        std::ffi::OsStr::new("sh"),
+                                        &[
+                                            std::ffi::OsStr::new("-c"),
+                                            std::ffi::OsStr::new("exec sleep 30"),
+                                        ],
+                                        None,
+                                        std::time::Duration::from_secs(30),
+                                        4096,
+                                        Some(&cancel_ctx),
+                                    );
+                                assert!(cmd_res.is_err());
+                            }
+                            done_for_blocking.notify_one();
+                        });
+                        entered.notified().await;
+                        let _ = join_res.await;
                         remote_desktop::artifact::WorkerInstallOutcome {
                             updated: false,
                             installed_version: None,
@@ -1641,6 +1679,9 @@ mod tests {
                 remote_desktop_installed: false,
             }
         );
+        unpack_done.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!staging_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

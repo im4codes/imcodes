@@ -386,14 +386,14 @@ const WINDOWS_VD_UNZIP_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(target_os = "windows")]
 const WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
-struct StagingDirGuard(Option<PathBuf>);
+pub(crate) struct StagingDirGuard(Option<PathBuf>);
 
 impl StagingDirGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -406,22 +406,83 @@ impl Drop for StagingDirGuard {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkerInstallCancelContext {
+    pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) deadline: Option<std::time::Instant>,
+}
+
+impl WorkerInstallCancelContext {
+    pub(crate) fn new(
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self { cancelled, deadline }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn never() -> Self {
+        Self {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        self.deadline
+            .map(|d| std::time::Instant::now() >= d)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn remaining_timeout(&self, cap: Duration) -> Option<Duration> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        match self.deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    None
+                } else {
+                    Some(rem.min(cap))
+                }
+            }
+            None => Some(cap),
+        }
+    }
+}
+
+pub(crate) struct CancelOnDrop(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn run_codesign_step(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
     timeout: Duration,
     step_name: &str,
+    cancel: &WorkerInstallCancelContext,
 ) -> Result<String, String> {
-    let out = run_bounded_command_with_timeout(
+    let out = run_bounded_command_with_timeout_cancellable(
         program,
         args,
         None,
         timeout,
         MACOS_CODESIGN_MAX_OUTPUT_BYTES,
+        Some(cancel),
     )
     .map_err(|e| match e {
-        BoundedCommandError::Timeout => format!("codesign_{step_name}_timeout"),
+        BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
+            format!("codesign_{step_name}_timeout")
+        }
         BoundedCommandError::OutputExceeded => format!("codesign_{step_name}_output_exceeded"),
         BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err) => {
             format!("codesign_{step_name}_exec:{err}")
@@ -444,6 +505,7 @@ fn verify_macos_component_with_program(
     expected_team_id: &str,
     expected_designated_requirement: &str,
     timeout: Duration,
+    cancel: &WorkerInstallCancelContext,
 ) -> Result<(), String> {
     let _ = run_codesign_step(
         program,
@@ -454,6 +516,7 @@ fn verify_macos_component_with_program(
         ],
         timeout,
         "verify",
+        cancel,
     )?;
     let req_text = run_codesign_step(
         program,
@@ -464,6 +527,7 @@ fn verify_macos_component_with_program(
         ],
         timeout,
         "req",
+        cancel,
     )?;
     if !req_text.contains(expected_designated_requirement) {
         return Err("codesign_designated_requirement_mismatch".to_string());
@@ -473,12 +537,43 @@ fn verify_macos_component_with_program(
         &[std::ffi::OsStr::new("-dvv"), path.as_os_str()],
         timeout,
         "dv",
+        cancel,
     )?;
     let expected_team_line = format!("TeamIdentifier={expected_team_id}");
     if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
         return Err("codesign_team_id_mismatch".to_string());
     }
     Ok(())
+}
+
+struct BoundedMacosCodeSignVerifier {
+    cancel: WorkerInstallCancelContext,
+}
+
+impl MacosCodeSignVerifier for BoundedMacosCodeSignVerifier {
+    fn verify_component(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            verify_macos_component_with_program(
+                std::ffi::OsStr::new("/usr/bin/codesign"),
+                path,
+                expected_team_id,
+                expected_designated_requirement,
+                MACOS_CODESIGN_CMD_TIMEOUT,
+                &self.cancel,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (&self.cancel, path, expected_team_id, expected_designated_requirement);
+            Err("macos_codesign_requires_macos".to_string())
+        }
+    }
 }
 
 pub struct RealMacosCodeSignVerifier;
@@ -498,6 +593,7 @@ impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
                 expected_team_id,
                 expected_designated_requirement,
                 MACOS_CODESIGN_CMD_TIMEOUT,
+                &WorkerInstallCancelContext::never(),
             )
         }
         #[cfg(not(target_os = "macos"))]
@@ -508,12 +604,16 @@ impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
     }
 }
 
-pub fn parse_and_extract_macos_component_set(
+fn parse_and_extract_macos_component_set_staged(
     archive_bytes: &[u8],
     expected_arch: Option<&str>,
     dest_dir: &Path,
     verifier: &dyn MacosCodeSignVerifier,
-) -> Result<(MacosWorkerManifest, String), String> {
+    cancel: &WorkerInstallCancelContext,
+) -> Result<(MacosWorkerManifest, String, StagingDirGuard), String> {
+    if cancel.is_cancelled() {
+        return Err("macos_install_cancelled_or_timed_out".to_string());
+    }
     if archive_bytes.len() < REMOTE_DESKTOP_MACOS_COMPONENT_SET_PREFIX_BYTES
         || archive_bytes.len() > REMOTE_DESKTOP_MACOS_COMPONENT_SET_MAX_BYTES
     {
@@ -570,14 +670,21 @@ pub fn parse_and_extract_macos_component_set(
             return Err("macos_dest_parent_symlink_refused".to_string());
         }
     }
+    if cancel.is_cancelled() {
+        return Err("macos_install_cancelled_or_timed_out".to_string());
+    }
     fs::create_dir_all(dest_dir).map_err(|e| format!("macos_mkdir:{e}"))?;
     if is_symlink_path(dest_dir) {
         return Err("macos_dest_dir_symlink_refused".to_string());
     }
+    let stage_guard = StagingDirGuard::new(dest_dir.to_path_buf());
     set_unix_mode_if_non_symlink(dest_dir, 0o755);
 
     let mut offset = manifest_end;
     for (comp, ident) in ordered {
+        if cancel.is_cancelled() {
+            return Err("macos_install_cancelled_or_timed_out".to_string());
+        }
         let end = offset + comp.size;
         let slice = &archive_bytes[offset..end];
         let digest = sha256_hex(slice);
@@ -594,6 +701,9 @@ pub fn parse_and_extract_macos_component_set(
             &manifest.code_signature.team_id,
             &ident.designated_requirement,
         )?;
+        if cancel.is_cancelled() {
+            return Err("macos_install_cancelled_or_timed_out".to_string());
+        }
         offset = end;
     }
 
@@ -602,7 +712,27 @@ pub fn parse_and_extract_macos_component_set(
         return Err("macos_manifest_symlink_refused".to_string());
     }
     atomic_write_bytes_with_mode(&manifest_path, manifest_bytes, 0o644)?;
+    if cancel.is_cancelled() {
+        return Err("macos_install_cancelled_or_timed_out".to_string());
+    }
     let set_sha = sha256_hex(archive_bytes);
+    Ok((manifest, set_sha, stage_guard))
+}
+
+pub fn parse_and_extract_macos_component_set(
+    archive_bytes: &[u8],
+    expected_arch: Option<&str>,
+    dest_dir: &Path,
+    verifier: &dyn MacosCodeSignVerifier,
+) -> Result<(MacosWorkerManifest, String), String> {
+    let (manifest, set_sha, mut stage_guard) = parse_and_extract_macos_component_set_staged(
+        archive_bytes,
+        expected_arch,
+        dest_dir,
+        verifier,
+        &WorkerInstallCancelContext::never(),
+    )?;
+    stage_guard.disarm();
     Ok((manifest, set_sha))
 }
 
@@ -1108,19 +1238,53 @@ pub(crate) struct BoundedCommandOutput {
 pub(crate) enum BoundedCommandError {
     Spawn(std::io::Error),
     Timeout,
+    Cancelled,
     OutputExceeded,
     Wait(std::io::Error),
 }
 
-/// Runs a subprocess with a wall-clock deadline and bounded stdout/stderr pipes.
-pub(crate) fn run_bounded_command_with_timeout(
+fn recv_bounded_pipe_until(
+    rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    deadline: std::time::Instant,
+    cancel: Option<&WorkerInstallCancelContext>,
+) -> Result<(Vec<u8>, bool), BoundedCommandError> {
+    loop {
+        if cancel.is_some_and(WorkerInstallCancelContext::is_cancelled) {
+            return Err(BoundedCommandError::Cancelled);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(BoundedCommandError::Timeout);
+        }
+        let step = (deadline - now).min(std::time::Duration::from_millis(20));
+        match rx.recv_timeout(step) {
+            Ok(res) => return Ok(res),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(BoundedCommandError::Timeout);
+            }
+        }
+    }
+}
+
+/// Runs a subprocess with a wall-clock deadline, bounded pipes, and optional external cancel/deadline context.
+pub(crate) fn run_bounded_command_with_timeout_cancellable(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
     env_pair: Option<(&str, &str)>,
     timeout: std::time::Duration,
     max_output_bytes: usize,
+    cancel: Option<&WorkerInstallCancelContext>,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
     use std::process::{Command, Stdio};
+
+    let effective_timeout = match cancel {
+        Some(ctx) => match ctx.remaining_timeout(timeout) {
+            Some(rem) => rem,
+            None => return Err(BoundedCommandError::Cancelled),
+        },
+        None => timeout,
+    };
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -1162,8 +1326,12 @@ pub(crate) fn run_bounded_command_with_timeout(
         let _ = stderr_tx.send(res);
     });
 
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now() + effective_timeout;
     let status = loop {
+        if cancel.is_some_and(WorkerInstallCancelContext::is_cancelled) {
+            kill_bounded_child(&mut child, pid);
+            return Err(BoundedCommandError::Cancelled);
+        }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
@@ -1181,22 +1349,20 @@ pub(crate) fn run_bounded_command_with_timeout(
         }
     };
 
-    let (stdout, stdout_truncated) =
-        match stdout_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(res) => res,
-            Err(_) => {
-                kill_bounded_child(&mut child, pid);
-                return Err(BoundedCommandError::Timeout);
-            }
-        };
-    let (stderr, stderr_truncated) =
-        match stderr_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(res) => res,
-            Err(_) => {
-                kill_bounded_child(&mut child, pid);
-                return Err(BoundedCommandError::Timeout);
-            }
-        };
+    let (stdout, stdout_truncated) = match recv_bounded_pipe_until(stdout_rx, deadline, cancel) {
+        Ok(res) => res,
+        Err(err) => {
+            kill_bounded_child(&mut child, pid);
+            return Err(err);
+        }
+    };
+    let (stderr, stderr_truncated) = match recv_bounded_pipe_until(stderr_rx, deadline, cancel) {
+        Ok(res) => res,
+        Err(err) => {
+            kill_bounded_child(&mut child, pid);
+            return Err(err);
+        }
+    };
     #[cfg(unix)]
     kill_probe_process_group(pid);
 
@@ -1210,6 +1376,25 @@ pub(crate) fn run_bounded_command_with_timeout(
     })
 }
 
+/// Runs a subprocess with a wall-clock deadline and bounded stdout/stderr pipes.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn run_bounded_command_with_timeout(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    env_pair: Option<(&str, &str)>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    run_bounded_command_with_timeout_cancellable(
+        program,
+        args,
+        env_pair,
+        timeout,
+        max_output_bytes,
+        None,
+    )
+}
+
 #[cfg(unix)]
 fn run_bounded_lib_probe_with_timeout(
     program: &std::ffi::OsStr,
@@ -1221,7 +1406,9 @@ fn run_bounded_lib_probe_with_timeout(
     let out = run_bounded_command_with_timeout(program, args, env_pair, timeout, max_output_bytes)
         .map_err(|e| match e {
             BoundedCommandError::Spawn(err) => format!("lib_probe_spawn:{}:{err}", err.kind() as i32),
-            BoundedCommandError::Timeout => "lib_probe_timeout".to_string(),
+            BoundedCommandError::Timeout | BoundedCommandError::Cancelled => {
+                "lib_probe_timeout".to_string()
+            }
             BoundedCommandError::OutputExceeded => "lib_probe_output_exceeded".to_string(),
             BoundedCommandError::Wait(err) => format!("lib_probe_wait:{err}"),
         })?;
@@ -1838,6 +2025,27 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target(
     .await
 }
 
+pub async fn install_or_refresh_platform_worker_with_deadline(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+    external_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+) -> WorkerInstallOutcome {
+    install_or_refresh_platform_worker_core(
+        state_dir,
+        cred,
+        current_version,
+        runtime_os(),
+        runtime_arch(),
+        &|| false,
+        &RealLinuxSharedLibVerifier,
+        external_cancel,
+        Some(deadline),
+    )
+    .await
+}
+
 pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
     state_dir: &Path,
     cred: &ControlledNodeCredential,
@@ -1847,11 +2055,42 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     linux_verifier: &dyn LinuxSharedLibVerifier,
 ) -> WorkerInstallOutcome {
-    if is_cancelled() {
+    install_or_refresh_platform_worker_core(
+        state_dir,
+        cred,
+        current_version,
+        os,
+        arch,
+        is_cancelled,
+        linux_verifier,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_or_refresh_platform_worker_core(
+    state_dir: &Path,
+    cred: &ControlledNodeCredential,
+    current_version: Option<&str>,
+    os: &str,
+    arch: &str,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    linux_verifier: &dyn LinuxSharedLibVerifier,
+    external_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> WorkerInstallOutcome {
+    let cancel_ctx = WorkerInstallCancelContext::new(external_cancel.clone(), deadline);
+    let _cancel_on_drop = CancelOnDrop(external_cancel);
+    if is_cancelled() || cancel_ctx.is_cancelled() {
         return session_revoked_outcome(current_version, None, None);
     }
+    let http_timeout = cancel_ctx
+        .remaining_timeout(Duration::from_secs(120))
+        .unwrap_or(Duration::from_millis(1));
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(http_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {
@@ -1904,7 +2143,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
             let store_root = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join(format!("darwin-{arch}"));
-            if is_cancelled() {
+            if is_cancelled() || cancel_ctx.is_cancelled() {
                 return session_revoked_outcome(
                     current_version,
                     dl.version,
@@ -1923,27 +2162,26 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                     install_error_code: Some(crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
                 };
             }
-            let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
             let bytes = dl.bytes;
             let arch_owned = arch.to_string();
             let staging_for_blocking = staging_dir.clone();
+            let cancel_for_blocking = cancel_ctx.clone();
             let extract_res = tokio::task::spawn_blocking(move || {
-                let verifier = RealMacosCodeSignVerifier;
-                let res = parse_and_extract_macos_component_set(
+                let verifier = BoundedMacosCodeSignVerifier {
+                    cancel: cancel_for_blocking.clone(),
+                };
+                parse_and_extract_macos_component_set_staged(
                     &bytes,
                     Some(&arch_owned),
                     &staging_for_blocking,
                     &verifier,
-                );
-                if res.is_err() {
-                    let _ = fs::remove_dir_all(&staging_for_blocking);
-                }
-                res
+                    &cancel_for_blocking,
+                )
             })
             .await
             .map_err(|e| format!("macos_extract_task:{e}"))
             .and_then(|r| r);
-            let (manifest, set_sha) = match extract_res {
+            let (manifest, set_sha, mut staging_guard) = match extract_res {
                 Ok(res) => res,
                 Err(err) => {
                     return WorkerInstallOutcome {
@@ -1959,7 +2197,7 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                 }
             };
             let release_name = format!("sha256-{set_sha}");
-            if is_cancelled() {
+            if is_cancelled() || cancel_ctx.is_cancelled() {
                 return session_revoked_outcome(
                     current_version,
                     Some(manifest.worker_version),
@@ -2361,109 +2599,143 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
                 };
             }
             let stage_dir = std::env::temp_dir().join(format!("imcodes-win-rd-{}", Uuid::new_v4()));
-            if let Err(e) = fs::create_dir_all(stage_dir.join("virtual-display")) {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.worker_version),
-                    artifact_sha256: Some(exe_dl.sha256),
-                    reason: format!("win_stage_mkdir:{e}"),
-                    install_error_code: Some(
-                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                    ),
-                };
-            }
-            let mut stage_guard = StagingDirGuard::new(stage_dir.clone());
-            let stage_exe = stage_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
-            let stage_manifest = stage_dir.join(&manifest_file);
-            let stage_zip = stage_dir.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
-            if let Err(e) = atomic_write_bytes(&stage_exe, &exe_dl.bytes, true)
-                .and_then(|_| atomic_write_bytes(&stage_manifest, &m_dl.bytes, false))
-                .and_then(|_| atomic_write_bytes(&stage_zip, &vd_dl.bytes, false))
-            {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.worker_version),
-                    artifact_sha256: Some(exe_dl.sha256),
-                    reason: format!("win_stage_write:{e}"),
-                    install_error_code: Some(
-                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                    ),
-                };
-            }
             let stage_dir_for_blocking = stage_dir.clone();
-            let stage_zip_for_blocking = stage_zip.clone();
-            let win_stage_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                #[cfg(target_os = "windows")]
-                {
-                    let zip_s = stage_zip_for_blocking.to_string_lossy().replace('\'', "''");
-                    let vd_s = stage_dir_for_blocking
-                        .join("virtual-display")
-                        .to_string_lossy()
-                        .replace('\'', "''");
-                    let ps = format!(
-                        "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
-                    );
-                    let unzip_res = run_bounded_command_with_timeout(
-                        std::ffi::OsStr::new("powershell.exe"),
-                        &[
-                            std::ffi::OsStr::new("-NoProfile"),
-                            std::ffi::OsStr::new("-NonInteractive"),
-                            std::ffi::OsStr::new("-Command"),
-                            std::ffi::OsStr::new(&ps),
-                        ],
-                        None,
-                        WINDOWS_VD_UNZIP_TIMEOUT,
-                        WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES,
-                    );
-                    match unzip_res {
-                        Ok(out) if out.status.success() => {}
-                        Err(BoundedCommandError::Timeout) => {
-                            let _ = fs::remove_dir_all(&stage_dir_for_blocking);
-                            return Err("windows_vd_unzip_timeout".to_string());
-                        }
-                        Err(BoundedCommandError::OutputExceeded) => {
-                            let _ = fs::remove_dir_all(&stage_dir_for_blocking);
-                            return Err("windows_vd_unzip_output_exceeded".to_string());
-                        }
-                        _ => {
-                            let _ = fs::remove_dir_all(&stage_dir_for_blocking);
-                            return Err("windows_vd_unzip_failed".to_string());
+            let exe_bytes = exe_dl.bytes;
+            let manifest_bytes = m_dl.bytes;
+            let manifest_file_owned = manifest_file.clone();
+            let vd_bytes = vd_dl.bytes;
+            let cancel_for_blocking = cancel_ctx.clone();
+            let win_stage_res = tokio::task::spawn_blocking(
+                move || -> Result<StagingDirGuard, (String, &'static str)> {
+                    if cancel_for_blocking.is_cancelled() {
+                        return Err((
+                            "windows_install_cancelled_or_timed_out".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                    if let Err(e) = fs::create_dir_all(stage_dir_for_blocking.join("virtual-display")) {
+                        return Err((
+                            format!("win_stage_mkdir:{e}"),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ));
+                    }
+                    let stage_guard = StagingDirGuard::new(stage_dir_for_blocking.clone());
+                    let stage_exe = stage_dir_for_blocking.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+                    let stage_manifest = stage_dir_for_blocking.join(&manifest_file_owned);
+                    let stage_zip =
+                        stage_dir_for_blocking.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
+                    if let Err(e) = atomic_write_bytes(&stage_exe, &exe_bytes, true)
+                        .and_then(|_| atomic_write_bytes(&stage_manifest, &manifest_bytes, false))
+                        .and_then(|_| atomic_write_bytes(&stage_zip, &vd_bytes, false))
+                    {
+                        return Err((
+                            format!("win_stage_write:{e}"),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                        ));
+                    }
+                    if cancel_for_blocking.is_cancelled() {
+                        return Err((
+                            "windows_install_cancelled_or_timed_out".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let zip_s = stage_zip.to_string_lossy().replace('\'', "''");
+                        let vd_s = stage_dir_for_blocking
+                            .join("virtual-display")
+                            .to_string_lossy()
+                            .replace('\'', "''");
+                        let ps = format!(
+                            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
+                        );
+                        let unzip_res = run_bounded_command_with_timeout_cancellable(
+                            std::ffi::OsStr::new("powershell.exe"),
+                            &[
+                                std::ffi::OsStr::new("-NoProfile"),
+                                std::ffi::OsStr::new("-NonInteractive"),
+                                std::ffi::OsStr::new("-Command"),
+                                std::ffi::OsStr::new(&ps),
+                            ],
+                            None,
+                            WINDOWS_VD_UNZIP_TIMEOUT,
+                            WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES,
+                            Some(&cancel_for_blocking),
+                        );
+                        match unzip_res {
+                            Ok(out) if out.status.success() => {}
+                            Err(BoundedCommandError::Timeout | BoundedCommandError::Cancelled) => {
+                                return Err((
+                                    "windows_vd_unzip_timeout".to_string(),
+                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                                ));
+                            }
+                            Err(BoundedCommandError::OutputExceeded) => {
+                                return Err((
+                                    "windows_vd_unzip_output_exceeded".to_string(),
+                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                                ));
+                            }
+                            _ => {
+                                return Err((
+                                    "windows_vd_unzip_failed".to_string(),
+                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                                ));
+                            }
                         }
                     }
-                }
-                #[cfg(not(target_os = "windows"))]
-                let _ = &stage_zip_for_blocking;
-                let res = validate_windows_worker_dir(
-                    &stage_dir_for_blocking,
-                    &RealWindowsAuthenticodeVerifier,
-                )
-                .map(|_| ());
-                if res.is_err() {
-                    let _ = fs::remove_dir_all(&stage_dir_for_blocking);
-                }
-                res
-            })
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = &stage_zip;
+                    if cancel_for_blocking.is_cancelled() {
+                        return Err((
+                            "windows_install_cancelled_or_timed_out".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                    validate_windows_worker_dir(
+                        &stage_dir_for_blocking,
+                        &RealWindowsAuthenticodeVerifier,
+                    )
+                    .map_err(|e| {
+                        (
+                            e,
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        )
+                    })?;
+                    if cancel_for_blocking.is_cancelled() {
+                        return Err((
+                            "windows_install_cancelled_or_timed_out".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                    Ok(stage_guard)
+                },
+            )
             .await
-            .map_err(|e| format!("windows_stage_task:{e}"))
+            .map_err(|e| {
+                (
+                    format!("windows_stage_task:{e}"),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                )
+            })
             .and_then(|r| r);
-            if let Err(e) = win_stage_res {
-                return WorkerInstallOutcome {
-                    updated: false,
-                    installed_version: current_version.map(str::to_string),
-                    target_version: Some(manifest.worker_version),
-                    artifact_sha256: Some(exe_dl.sha256),
-                    reason: e,
-                    install_error_code: Some(
-                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                    ),
-                };
-            }
+            let mut stage_guard = match win_stage_res {
+                Ok(guard) => guard,
+                Err((reason, code)) => {
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_version.map(str::to_string),
+                        target_version: Some(manifest.worker_version),
+                        artifact_sha256: Some(exe_dl.sha256),
+                        reason,
+                        install_error_code: Some(code),
+                    };
+                }
+            };
             let dest_dir = state_dir
                 .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
                 .join("win32-x64");
-            if is_cancelled() {
+            if is_cancelled() || cancel_ctx.is_cancelled() {
                 return session_revoked_outcome(
                     current_version,
                     Some(manifest.worker_version),
@@ -3787,10 +4059,101 @@ mod tests {
             "TEAM123",
             "identifier \"dev.imcodes\"",
             Duration::from_millis(150),
+            &WorkerInstallCancelContext::never(),
         )
         .unwrap_err();
         assert_eq!(err, "codesign_verify_timeout");
         assert!(start.elapsed() < Duration::from_secs(3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_extract_blocking_timeout_transfers_no_ownership_and_cleans_after_safe_exit() {
+        struct BlockingFakeVerifier {
+            staging_dir: PathBuf,
+            entered: std::sync::Arc<tokio::sync::Notify>,
+            cancel: WorkerInstallCancelContext,
+        }
+
+        impl MacosCodeSignVerifier for BlockingFakeVerifier {
+            fn verify_component(
+                &self,
+                path: &Path,
+                _expected_team_id: &str,
+                _expected_designated_requirement: &str,
+            ) -> Result<(), String> {
+                assert!(self.staging_dir.is_dir());
+                assert!(path.is_file());
+                self.entered.notify_one();
+                let res = run_bounded_command_with_timeout_cancellable(
+                    std::ffi::OsStr::new("sh"),
+                    &[
+                        std::ffi::OsStr::new("-c"),
+                        std::ffi::OsStr::new("exec sleep 30"),
+                    ],
+                    None,
+                    Duration::from_secs(30),
+                    4096,
+                    Some(&self.cancel),
+                );
+                match res {
+                    Err(BoundedCommandError::Cancelled | BoundedCommandError::Timeout) => {
+                        Err("fake_codesign_cancelled_or_timed_out".to_string())
+                    }
+                    other => panic!("expected cancel/timeout, got {}", other.is_ok()),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_mac_blk_timeout_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let staging_dir = dir.join("releases").join(".staging-timeout");
+        let good_archive = build_macos_component_set(REMOTE_DESKTOP_MACOS_TEAM_ID);
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let done = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let staging_for_blocking = staging_dir.clone();
+        let entered_for_blocking = entered.clone();
+        let done_for_blocking = done.clone();
+        let cancel_ctx = WorkerInstallCancelContext::new(
+            cancel_flag.clone(),
+            Some(std::time::Instant::now() + Duration::from_secs(30)),
+        );
+        let handle = tokio::task::spawn_blocking(move || {
+            let verifier = BlockingFakeVerifier {
+                staging_dir: staging_for_blocking.clone(),
+                entered: entered_for_blocking,
+                cancel: cancel_ctx.clone(),
+            };
+            let res = parse_and_extract_macos_component_set_staged(
+                &good_archive,
+                Some("arm64"),
+                &staging_for_blocking,
+                &verifier,
+                &cancel_ctx,
+            );
+            done_for_blocking.notify_one();
+            res.map(|(m, sha, _guard)| (m, sha))
+        });
+
+        let start = std::time::Instant::now();
+        let timed_out = tokio::time::timeout(Duration::from_millis(120), async {
+            let _cancel_on_drop = CancelOnDrop(cancel_flag.clone());
+            entered.notified().await;
+            let _ = handle.await;
+        })
+        .await;
+        assert!(timed_out.is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+
+        // Wait for the blocking unpack task to unwind safely; it retains StagingDirGuard
+        // until exit so no premature deletion or post-exit recreation occurs.
+        done.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!staging_dir.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
