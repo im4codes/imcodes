@@ -1,9 +1,12 @@
 use crate::remote_desktop::{
-    constant_time_eq, is_valid_rd_capability, is_valid_rd_id, validate_daemon_command,
-    validate_daemon_message, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL,
-    REMOTE_DESKTOP_MSG_LEASE, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
-    REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL,
+    add_traffic_bytes, constant_time_eq, is_valid_rd_capability, is_valid_rd_id,
+    validate_daemon_command, validate_daemon_message, validate_worker_traffic,
+    LocalPanelConnection, LocalTrafficBytes, LocalTrafficHistory, LocalTrafficRecord,
+    REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_LEASE,
+    REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER, REMOTE_DESKTOP_MSG_PREPARE,
+    REMOTE_DESKTOP_MSG_STATUS, REMOTE_DESKTOP_MSG_STOP, REMOTE_DESKTOP_MSG_TERMINAL,
     REMOTE_DESKTOP_TERMINAL_PROTOCOL_ERROR, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+    REMOTE_DESKTOP_TRAFFIC_HISTORY_LIMIT, REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
     REMOTE_DESKTOP_WORKER_CRASH_TYPE, REMOTE_DESKTOP_WORKER_HELLO_TYPE,
     REMOTE_DESKTOP_WORKER_IPC_VERSION,
 };
@@ -1959,8 +1962,178 @@ pub struct WatchdogExpired {
     pub terminal: Value,
 }
 
+#[derive(Debug, Clone)]
+struct ConnectedLocalSession {
+    public_id: String,
+    label: String,
+    connected_at: u64,
+    mode: String,
+    peer_connected: bool,
+    transport_counters: HashMap<String, (u64, u64)>,
+}
+
+#[derive(Debug, Default)]
+struct LocalConnectionTracker {
+    connected: HashMap<String, ConnectedLocalSession>,
+    rows: Vec<LocalTrafficRecord>,
+    total_sent: u64,
+    total_received: u64,
+    next_anonymous_connection: u64,
+}
+
+impl LocalConnectionTracker {
+    fn observe_status(&mut self, session_id: &str, mode: &str, peer_connected: bool) {
+        if let Some(existing) = self.connected.get_mut(session_id) {
+            existing.mode = mode.to_string();
+            existing.peer_connected = peer_connected;
+            return;
+        }
+        if !peer_connected {
+            return;
+        }
+        self.next_anonymous_connection += 1;
+        let mut raw_id = [0u8; 18];
+        rand::thread_rng().fill_bytes(&mut raw_id);
+        let public_id = URL_SAFE_NO_PAD.encode(raw_id);
+        let label = format!("#{}", self.next_anonymous_connection);
+        let connected_at = crate::config::now_epoch_ms();
+        self.rows.insert(
+            0,
+            LocalTrafficRecord {
+                id: public_id.clone(),
+                label: label.clone(),
+                connected_at,
+                ended_at: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                measured: false,
+            },
+        );
+        while self.rows.len() > REMOTE_DESKTOP_TRAFFIC_HISTORY_LIMIT {
+            if let Some(idx) = self.rows.iter().rposition(|row| row.ended_at.is_some()) {
+                self.rows.remove(idx);
+            } else {
+                break;
+            }
+        }
+        self.connected.insert(
+            session_id.to_string(),
+            ConnectedLocalSession {
+                public_id,
+                label,
+                connected_at,
+                mode: mode.to_string(),
+                peer_connected: true,
+                transport_counters: HashMap::new(),
+            },
+        );
+    }
+
+    fn observe_traffic(
+        &mut self,
+        session_id: &str,
+        transport_id: &str,
+        bytes_sent: u64,
+        bytes_received: u64,
+    ) {
+        let Some(entry) = self.connected.get_mut(session_id) else {
+            return;
+        };
+        let (delta_sent, delta_received) = match entry.transport_counters.get(transport_id) {
+            Some(&(prev_sent, prev_received)) => (
+                if bytes_sent >= prev_sent {
+                    bytes_sent - prev_sent
+                } else {
+                    bytes_sent
+                },
+                if bytes_received >= prev_received {
+                    bytes_received - prev_received
+                } else {
+                    bytes_received
+                },
+            ),
+            None => (bytes_sent, bytes_received),
+        };
+        entry
+            .transport_counters
+            .insert(transport_id.to_string(), (bytes_sent, bytes_received));
+        self.total_sent = add_traffic_bytes(self.total_sent, delta_sent);
+        self.total_received = add_traffic_bytes(self.total_received, delta_received);
+        if let Some(row) = self.rows.iter_mut().find(|r| r.id == entry.public_id) {
+            row.bytes_sent = add_traffic_bytes(row.bytes_sent, delta_sent);
+            row.bytes_received = add_traffic_bytes(row.bytes_received, delta_received);
+            row.measured = true;
+        }
+    }
+
+    fn end_session(&mut self, session_id: &str) {
+        let Some(removed) = self.connected.remove(session_id) else {
+            return;
+        };
+        let ended_at = crate::config::now_epoch_ms();
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|r| r.id == removed.public_id && r.ended_at.is_none())
+        {
+            row.ended_at = Some(ended_at);
+        }
+    }
+
+    fn session_id_for_public_id(&self, public_id: &str) -> Option<String> {
+        self.connected.iter().find_map(|(sid, entry)| {
+            (entry.public_id == public_id).then(|| sid.clone())
+        })
+    }
+
+    fn active_connections_snapshot(&self) -> Vec<LocalPanelConnection> {
+        let mut active: Vec<&ConnectedLocalSession> = self
+            .connected
+            .values()
+            .filter(|entry| entry.peer_connected)
+            .collect();
+        active.sort_by(|left, right| {
+            left.connected_at
+                .cmp(&right.connected_at)
+                .then_with(|| left.label.cmp(&right.label))
+        });
+        active
+            .into_iter()
+            .map(|entry| {
+                let traffic = self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == entry.public_id && row.measured)
+                    .map(|row| LocalTrafficBytes {
+                        bytes_sent: row.bytes_sent,
+                        bytes_received: row.bytes_received,
+                    });
+                LocalPanelConnection {
+                    id: entry.public_id.clone(),
+                    label: entry.label.clone(),
+                    connected_at: entry.connected_at,
+                    mode: entry.mode.clone(),
+                    traffic,
+                }
+            })
+            .collect()
+    }
+
+    fn traffic_snapshot(&self) -> LocalTrafficHistory {
+        LocalTrafficHistory {
+            total: LocalTrafficBytes {
+                bytes_sent: self.total_sent,
+                bytes_received: self.total_received,
+            },
+            connections: self.rows.clone(),
+            persistence_error: None,
+        }
+    }
+}
+
 pub struct RemoteDesktopWorkerCore {
     sessions: HashMap<String, TrackedSession>,
+    local_tracker: LocalConnectionTracker,
     local_generation_seq: u64,
     prepare_ready_timeout: Duration,
     offer_answer_timeout: Duration,
@@ -1976,12 +2149,65 @@ impl RemoteDesktopWorkerCore {
     ) -> Self {
         Self {
             sessions: HashMap::new(),
+            local_tracker: LocalConnectionTracker::default(),
             local_generation_seq: 0,
             prepare_ready_timeout,
             offer_answer_timeout,
             disconnect_grace_timeout,
             disconnect_grace_deadline: None,
         }
+    }
+
+    pub fn active_connections_snapshot(&self) -> Vec<LocalPanelConnection> {
+        self.local_tracker.active_connections_snapshot()
+    }
+
+    pub fn traffic_snapshot(&self) -> LocalTrafficHistory {
+        self.local_tracker.traffic_snapshot()
+    }
+
+    pub fn find_stop_command_for_public_id(&self, public_id: &str) -> Option<(String, Value)> {
+        let sid = self.local_tracker.session_id_for_public_id(public_id)?;
+        let tracked = self.sessions.get(&sid)?;
+        let cmd = json!({
+            "type": REMOTE_DESKTOP_MSG_STOP,
+            "requestId": tracked.request_id,
+            "sessionId": tracked.session_id,
+            "capability": tracked.capability,
+        });
+        Some((sid, cmd))
+    }
+
+    pub fn all_stop_commands(&self) -> Vec<(String, Value)> {
+        self.sessions
+            .values()
+            .map(|tracked| {
+                (
+                    tracked.session_id.clone(),
+                    json!({
+                        "type": REMOTE_DESKTOP_MSG_STOP,
+                        "requestId": tracked.request_id,
+                        "sessionId": tracked.session_id,
+                        "capability": tracked.capability,
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    pub fn force_remove_session(&mut self, session_id: &str) -> Option<Value> {
+        self.local_tracker.end_session(session_id);
+        let removed = self.sessions.remove(session_id)?;
+        if self.sessions.is_empty() {
+            self.disconnect_grace_deadline = None;
+        }
+        Some(make_terminal_message(
+            &removed.request_id,
+            &removed.session_id,
+            &removed.capability,
+            crate::remote_desktop::REMOTE_DESKTOP_TERMINAL_STOPPED_BY_CONTROLLER,
+            None,
+        ))
     }
 
     #[allow(dead_code)]
@@ -2175,6 +2401,33 @@ impl RemoteDesktopWorkerCore {
             });
         }
 
+        if msg_type == REMOTE_DESKTOP_TRAFFIC_WORKER_MSG {
+            if let Ok(traffic) = validate_worker_traffic(&val) {
+                if let Some(tracked) = self.sessions.get(&traffic.session_id) {
+                    let gen_ok = expected_generation
+                        .is_none_or(|gen_id| tracked.connection_generation == gen_id);
+                    if gen_ok
+                        && constant_time_eq(
+                            tracked.capability.as_bytes(),
+                            traffic.capability.as_bytes(),
+                        )
+                        && constant_time_eq(
+                            tracked.request_id.as_bytes(),
+                            traffic.request_id.as_bytes(),
+                        )
+                    {
+                        self.local_tracker.observe_traffic(
+                            &traffic.session_id,
+                            &traffic.transport_id,
+                            traffic.bytes_sent,
+                            traffic.bytes_received,
+                        );
+                    }
+                }
+            }
+            return WorkerInboundOutcome::Ignore;
+        }
+
         if validate_daemon_message(&val).is_err() {
             return WorkerInboundOutcome::Ignore;
         }
@@ -2199,6 +2452,14 @@ impl RemoteDesktopWorkerCore {
         }
 
         match msg_type {
+            REMOTE_DESKTOP_MSG_STATUS => {
+                let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("view");
+                let peer_connected = val
+                    .get("peerConnected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.local_tracker.observe_status(sid, mode, peer_connected);
+            }
             REMOTE_DESKTOP_MSG_MODE_STATE => {
                 if tracked.stage == WatchdogStage::Preparing {
                     tracked.stage = WatchdogStage::Connected;
@@ -2211,6 +2472,7 @@ impl RemoteDesktopWorkerCore {
             }
             REMOTE_DESKTOP_MSG_TERMINAL => {
                 self.sessions.remove(sid);
+                self.local_tracker.end_session(sid);
             }
             _ => {}
         }
@@ -2229,6 +2491,7 @@ impl RemoteDesktopWorkerCore {
         let mut out = Vec::new();
         for sid in expired_ids {
             if let Some(t) = self.sessions.remove(&sid) {
+                self.local_tracker.end_session(&sid);
                 out.push(WatchdogExpired {
                     session_id: t.session_id.clone(),
                     worker_pid: t.worker_pid,
@@ -2269,6 +2532,9 @@ impl RemoteDesktopWorkerCore {
 
     pub fn fail_all_sessions(&mut self, reason: &str) -> Vec<Value> {
         let drained: Vec<TrackedSession> = self.sessions.drain().map(|(_, v)| v).collect();
+        for t in &drained {
+            self.local_tracker.end_session(&t.session_id);
+        }
         self.disconnect_grace_deadline = None;
         drained
             .into_iter()
@@ -2287,6 +2553,7 @@ impl RemoteDesktopWorkerCore {
         let mut out = Vec::with_capacity(matching_ids.len());
         for sid in matching_ids {
             if let Some(t) = self.sessions.remove(&sid) {
+                self.local_tracker.end_session(&sid);
                 out.push(make_terminal_message(
                     &t.request_id,
                     &t.session_id,

@@ -1,6 +1,31 @@
+use crate::remote_desktop::{LocalPanelConnection, LocalTrafficBytes, LocalTrafficHistory};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRemoteDesktopStatusSnapshot {
+    pub paused: bool,
+    pub connections: Vec<LocalPanelConnection>,
+    pub traffic: LocalTrafficHistory,
+}
+
+impl Default for LocalRemoteDesktopStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            connections: Vec::new(),
+            traffic: LocalTrafficHistory {
+                total: LocalTrafficBytes {
+                    bytes_sent: 0,
+                    bytes_received: 0,
+                },
+                connections: Vec::new(),
+                persistence_error: None,
+            },
+        }
+    }
+}
 
 /// Reserved extension bridge for optional Remote Desktop / interactive host capabilities.
 /// Headless builds wire `NoopRemoteDesktopBridge`, keeping proprietary RD implementations out
@@ -76,6 +101,22 @@ pub trait RemoteDesktopBridge: Send + Sync {
     }
 
     fn cancel_upgrade_shutdown(&self) {}
+
+    fn local_status_snapshot(&self) -> BoxFuture<'_, LocalRemoteDesktopStatusSnapshot> {
+        Box::pin(async { LocalRemoteDesktopStatusSnapshot::default() })
+    }
+
+    fn set_local_access_paused(&self, _paused: bool) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn stop_all_local_sessions(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn disconnect_local_session(&self, _public_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
 }
 
 /// Default headless implementation of `RemoteDesktopBridge`.

@@ -4,6 +4,7 @@ mod exec;
 mod extension;
 mod file_transfer;
 mod install_report;
+mod local_panel;
 mod port_forward;
 mod remote_desktop;
 mod service;
@@ -1309,11 +1310,32 @@ async fn main() {
         service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
     }
 
-    let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(EdgeRemoteDesktopBridge::new(
+    let bridge = Arc::new(EdgeRemoteDesktopBridge::new(
         cfg.clone(),
         Arc::new(tokio::sync::Mutex::new(cred.clone())),
     ));
-    match run_ws_loop(cfg, cred, bridge, shutdown_rx, shutdown_tx).await {
+    let dyn_bridge: Arc<dyn RemoteDesktopBridge> = bridge.clone();
+    let panel_callbacks: Arc<dyn local_panel::LocalPanelCallbacks> = Arc::new(
+        local_panel::EdgeLocalPanelCallbacks::new(cred.clone(), dyn_bridge.clone()),
+    );
+    let panel_addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_panel::LOCAL_PANEL_PORT));
+    let _local_panel_server = match local_panel::start_local_panel(
+        panel_addr,
+        panel_callbacks,
+        shutdown_rx.clone(),
+    )
+    .await
+    {
+        Ok(server) => {
+            eprintln!("imcodes-edge: local panel listening on {}", server.url());
+            Some(server)
+        }
+        Err(err) => {
+            eprintln!("imcodes-edge: warning: local panel unavailable on {panel_addr}: {err}");
+            None
+        }
+    };
+    match run_ws_loop(cfg, cred, dyn_bridge, shutdown_rx, shutdown_tx).await {
         ConnectionExitReason::Shutdown => {}
         ConnectionExitReason::PermanentClose { code, reason } => {
             eprintln!("imcodes-edge: permanent ws close {code}: {reason}");

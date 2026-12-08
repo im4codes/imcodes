@@ -51,6 +51,12 @@ pub const REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY: &str = "remote.desktop.ma
 pub const REMOTE_DESKTOP_CONFIGURING_CAPABILITY: &str = "remote.desktop.configuring.v1";
 pub const CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY: &str = "remote.desktop.worker.refresh.v1";
 pub const REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY: &str = "remote.desktop.auto_unlock.v1";
+pub const REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY: &str = "remote.desktop.access_paused.v1";
+pub const REMOTE_DESKTOP_ACCESS_STATE_FILE: &str = "remote-desktop-access.json";
+pub const REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG: &str = "local_access_state";
+pub const REMOTE_DESKTOP_TRAFFIC_WORKER_MSG: &str = "remote_desktop.traffic";
+pub const REMOTE_DESKTOP_TRAFFIC_HISTORY_LIMIT: usize = 200;
+pub const REMOTE_DESKTOP_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 pub const REMOTE_DESKTOP_MSG_PREPARE: &str = "remote_desktop.prepare";
 pub const REMOTE_DESKTOP_MSG_OFFER: &str = "remote_desktop.offer";
@@ -982,6 +988,107 @@ pub fn validate_daemon_message(value: &Value) -> Result<(), &'static str> {
         }
         _ => Err("unsupported_daemon_message"),
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrafficBytes {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrafficRecord {
+    pub id: String,
+    pub label: String,
+    pub connected_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub measured: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTrafficHistory {
+    pub total: LocalTrafficBytes,
+    pub connections: Vec<LocalTrafficRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<bool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPanelConnection {
+    pub id: String,
+    pub label: String,
+    pub connected_at: u64,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<LocalTrafficBytes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedWorkerTraffic {
+    pub request_id: String,
+    pub session_id: String,
+    pub capability: String,
+    pub transport_id: String,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+pub fn add_traffic_bytes(left: u64, right: u64) -> u64 {
+    left.saturating_add(right).min(REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+}
+
+/// Validates local worker traffic telemetry matching `shared/remote-desktop-traffic.ts`.
+pub fn validate_worker_traffic(value: &Value) -> Result<ValidatedWorkerTraffic, &'static str> {
+    let obj = value.as_object().ok_or("traffic_object")?;
+    if !has_exact_keys(
+        obj,
+        &[
+            "type",
+            "requestId",
+            "sessionId",
+            "capability",
+            "transportId",
+            "bytesSent",
+            "bytesReceived",
+        ],
+        &[],
+    ) || !has_session_correlation(obj)
+    {
+        return Err("traffic_shape");
+    }
+    if obj.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_TRAFFIC_WORKER_MSG) {
+        return Err("traffic_type");
+    }
+    let transport_id = obj
+        .get("transportId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or("traffic_transport_id")?;
+    let bytes_sent = obj
+        .get("bytesSent")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("traffic_bytes_sent")?;
+    let bytes_received = obj
+        .get("bytesReceived")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("traffic_bytes_received")?;
+    Ok(ValidatedWorkerTraffic {
+        request_id: obj["requestId"].as_str().unwrap_or("").to_string(),
+        session_id: obj["sessionId"].as_str().unwrap_or("").to_string(),
+        capability: obj["capability"].as_str().unwrap_or("").to_string(),
+        transport_id: transport_id.to_string(),
+        bytes_sent,
+        bytes_received,
+    })
 }
 
 #[cfg(test)]

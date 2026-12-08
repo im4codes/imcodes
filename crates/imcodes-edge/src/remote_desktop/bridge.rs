@@ -1,6 +1,6 @@
 use crate::config::{now_epoch_ms, EdgeConfig};
 use crate::enrollment::ControlledNodeCredential;
-use crate::extension::RemoteDesktopBridge;
+use crate::extension::{LocalRemoteDesktopStatusSnapshot, RemoteDesktopBridge};
 use crate::remote_desktop::artifact::{
     discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
     verify_worker_executable_for_launch, WorkerInstallCancelContext, WorkerInstallOutcome,
@@ -26,11 +26,14 @@ use crate::remote_desktop::{
     CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED,
     CONTROLLED_NODE_AUTO_UNLOCK_MSG, CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG,
     CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
-    REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+    REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY, REMOTE_DESKTOP_ACCESS_STATE_FILE,
+    REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+    REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
     REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
     REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED, REMOTE_DESKTOP_INSTALL_MSG_REQUEST,
     REMOTE_DESKTOP_INSTALL_MSG_STATE, REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
     REMOTE_DESKTOP_INSTALL_STATE_FAILED, REMOTE_DESKTOP_INSTALL_STATE_INSTALLED,
+    REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
     REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP,
     REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
     REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE, REMOTE_DESKTOP_PERMISSION_MSG_REQUEST,
@@ -39,9 +42,10 @@ use crate::remote_desktop::{
     REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, WORKER_REFRESH_PHASE_DEFERRED,
     WORKER_REFRESH_PHASE_FAILED, WORKER_REFRESH_PHASE_STARTED, WORKER_REFRESH_PHASE_SUCCEEDED,
 };
+use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -127,6 +131,8 @@ struct BridgeInner {
     cap_version_rx: watch::Receiver<u64>,
     fence_clear_tx: watch::Sender<u64>,
     fence_clear_rx: watch::Receiver<u64>,
+    access_paused: AtomicBool,
+    pause_mutation_lock: Mutex<()>,
 }
 
 impl EdgeRemoteDesktopBridge {
@@ -225,6 +231,7 @@ impl EdgeRemoteDesktopBridge {
     ) -> Self {
         let (cap_version_tx, cap_version_rx) = watch::channel(0u64);
         let (fence_clear_tx, fence_clear_rx) = watch::channel(0u64);
+        let initial_paused = load_access_paused(&cfg.state_dir);
         let bridge = Self {
             inner: Arc::new(BridgeInner {
                 cfg,
@@ -259,6 +266,8 @@ impl EdgeRemoteDesktopBridge {
                 cap_version_rx,
                 fence_clear_tx,
                 fence_clear_rx,
+                access_paused: AtomicBool::new(initial_paused),
+                pause_mutation_lock: Mutex::new(()),
             }),
         };
         bridge.spawn_watchdog_loop();
@@ -603,6 +612,184 @@ impl EdgeRemoteDesktopBridge {
             inner.upgrade_force_timeout = force;
         }
     }
+
+    #[allow(dead_code)]
+    pub fn is_paused(&self) -> bool {
+        self.inner.access_paused.load(Ordering::Acquire)
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> Result<(), String> {
+        let _guard = self.inner.pause_mutation_lock.lock().await;
+        if paused {
+            self.inner.access_paused.store(true, Ordering::Release);
+            let cmds = { self.inner.core.lock().await.all_stop_commands() };
+            stop_sessions_list(&self.inner, cmds).await;
+            send_worker_access_state(&self.inner, true).await;
+            persist_access_paused(&self.inner.cfg.state_dir, true)?;
+        } else {
+            persist_access_paused(&self.inner.cfg.state_dir, false)?;
+            self.inner.access_paused.store(false, Ordering::Release);
+            send_worker_access_state(&self.inner, false).await;
+        }
+        let next = *self.inner.cap_version_tx.borrow() + 1;
+        let _ = self.inner.cap_version_tx.send(next);
+        Ok(())
+    }
+
+    pub async fn stop_all(&self) -> Result<(), String> {
+        let cmds = { self.inner.core.lock().await.all_stop_commands() };
+        stop_sessions_list(&self.inner, cmds).await;
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, public_id: &str) -> Result<bool, String> {
+        let cmd = {
+            self.inner
+                .core
+                .lock()
+                .await
+                .find_stop_command_for_public_id(public_id)
+        };
+        let Some(pair) = cmd else {
+            return Ok(false);
+        };
+        stop_sessions_list(&self.inner, vec![pair]).await;
+        Ok(true)
+    }
+
+    pub async fn status_snapshot(&self) -> LocalRemoteDesktopStatusSnapshot {
+        let core = self.inner.core.lock().await;
+        LocalRemoteDesktopStatusSnapshot {
+            paused: self.inner.access_paused.load(Ordering::Acquire),
+            connections: core.active_connections_snapshot(),
+            traffic: core.traffic_snapshot(),
+        }
+    }
+}
+
+fn load_access_paused(state_dir: &Path) -> bool {
+    let path = state_dir.join(REMOTE_DESKTOP_ACCESS_STATE_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return true;
+        }
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return true;
+    };
+    if val.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return true;
+    }
+    val.get("paused").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn persist_access_paused(state_dir: &Path, paused: bool) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("access_state_mkdir_failed: {e}"))?;
+    let path = state_dir.join(REMOTE_DESKTOP_ACCESS_STATE_FILE);
+    let mut rand_suffix = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rand_suffix);
+    let temp = state_dir.join(format!(
+        "{REMOTE_DESKTOP_ACCESS_STATE_FILE}.tmp-{}-{}",
+        std::process::id(),
+        hex::encode(rand_suffix)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&temp)
+            .map_err(|e| format!("access_state_open_failed: {e}"))?;
+        let payload = serde_json::to_vec(&json!({ "version": 1, "paused": paused }))
+            .map_err(|e| format!("access_state_serialize_failed: {e}"))?;
+        file.write_all(&payload)
+            .map_err(|e| format!("access_state_write_failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("access_state_sync_failed: {e}"))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("access_state_chmod_failed: {e}"))?;
+        }
+        std::fs::rename(&temp, &path)
+            .map_err(|e| format!("access_state_rename_failed: {e}"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_res
+}
+
+async fn send_worker_access_state(inner: &BridgeInner, paused: bool) {
+    let handle_opt = {
+        let guard = inner.worker_handle.lock().await;
+        guard.as_ref().filter(|h| !h.is_closed()).cloned()
+    };
+    if let Some(handle) = handle_opt {
+        let _ = handle.send(json!({
+            "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+            "paused": paused,
+        }));
+    }
+}
+
+async fn stop_sessions_list(inner: &Arc<BridgeInner>, commands: Vec<(String, Value)>) {
+    if commands.is_empty() {
+        return;
+    }
+    let handle_opt = {
+        let guard = inner.worker_handle.lock().await;
+        guard.as_ref().filter(|h| !h.is_closed()).cloned()
+    };
+    let now = Instant::now();
+    let mut core = inner.core.lock().await;
+    for (sid, stop_cmd) in commands {
+        let conn_gen = handle_opt
+            .as_ref()
+            .map(|h| h.connection_generation)
+            .unwrap_or(0);
+        let worker_pid = handle_opt.as_ref().and_then(|h| h.worker_pid);
+        match (
+            &handle_opt,
+            core.track_command(&stop_cmd, conn_gen, worker_pid, now),
+        ) {
+            (Some(handle), Ok(outbound_cmd)) => {
+                if handle.send(outbound_cmd).is_err() {
+                    if let Some(term) = core.force_remove_session(&sid) {
+                        send_current_outbound(inner, term);
+                    }
+                }
+            }
+            _ => {
+                if let Some(term) = core.force_remove_session(&sid) {
+                    send_current_outbound(inner, term);
+                }
+            }
+        }
+    }
+    sync_fence_active_sessions(inner, &core);
 }
 
 fn is_origin_active(
@@ -1040,6 +1227,12 @@ async fn ensure_worker_started(
     };
 
     *inner.worker_nonce.lock().await = nonce;
+    if inner.access_paused.load(Ordering::Acquire) {
+        let _ = handle.send(json!({
+            "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+            "paused": true,
+        }));
+    }
     *inner.worker_handle.lock().await = Some(handle);
 
     let inner_ev = Arc::clone(inner);
@@ -1173,6 +1366,26 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                 ),
             );
         }
+        return;
+    }
+
+    if msg_type == REMOTE_DESKTOP_MSG_PREPARE && inner.access_paused.load(Ordering::Acquire) {
+        if item.has_prepare_reservation {
+            release_prepare_reservation(inner, &sid);
+        }
+        send_to_origin_if_active(
+            inner,
+            item.origin_epoch,
+            &item.origin_auth_rx,
+            &item.origin_out_tx,
+            make_terminal_message(
+                &rid,
+                &sid,
+                &cap,
+                REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                Some("access_paused"),
+            ),
+        );
         return;
     }
 
@@ -1917,11 +2130,27 @@ fn format_linux_desktop_provision_warning(
 
 impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
     fn capabilities(&self) -> Vec<String> {
+        let paused = self.inner.access_paused.load(Ordering::Acquire);
         let mut out = Vec::new();
         for c in self.inner.capabilities.lock().unwrap().iter() {
+            if paused
+                && c != REMOTE_DESKTOP_INSTALLABLE_CAPABILITY
+                && c != REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY
+                && c != REMOTE_DESKTOP_CONFIGURING_CAPABILITY
+            {
+                continue;
+            }
             if !out.contains(c) && out.len() < 24 {
                 out.push(c.clone());
             }
+        }
+        if paused
+            && !out
+                .iter()
+                .any(|c| c == REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY)
+            && out.len() < 24
+        {
+            out.push(REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string());
         }
         out
     }
@@ -2135,6 +2364,22 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         let rid = payload["requestId"].as_str().unwrap_or("").to_string();
         let cap = payload["capability"].as_str().unwrap_or("").to_string();
         let is_prepare = msg_type == REMOTE_DESKTOP_MSG_PREPARE;
+        if is_prepare && self.inner.access_paused.load(Ordering::Acquire) {
+            send_to_origin_if_active(
+                &self.inner,
+                origin_epoch,
+                auth_rx,
+                out_tx,
+                make_terminal_message(
+                    &rid,
+                    &sid,
+                    &cap,
+                    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+                    Some("access_paused"),
+                ),
+            );
+            return true;
+        }
         if is_prepare && !try_enter_prepare(&self.inner, &sid) {
             send_to_origin_if_active(
                 &self.inner,
@@ -2165,6 +2410,31 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             },
         );
         true
+    }
+
+    fn local_status_snapshot(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, LocalRemoteDesktopStatusSnapshot> {
+        Box::pin(async move { self.status_snapshot().await })
+    }
+
+    fn set_local_access_paused(
+        &self,
+        paused: bool,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.set_paused(paused).await })
+    }
+
+    fn stop_all_local_sessions(&self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.stop_all().await })
+    }
+
+    fn disconnect_local_session(
+        &self,
+        public_id: &str,
+    ) -> futures_util::future::BoxFuture<'_, Result<bool, String>> {
+        let public_id = public_id.to_string();
+        Box::pin(async move { self.disconnect(&public_id).await })
     }
 }
 
@@ -5028,6 +5298,256 @@ mod tests {
             release_sidecar_commit(&bridge.inner);
             let _ = auth_tx.send(true);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_access_state_persists_reloads_and_fails_closed_on_malformed_or_insecure_file() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-access-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let caps = Arc::new(StdMutex::new(vec![
+            "remote.desktop.windows.h264.v2".into(),
+            "remote.desktop.input.v1".into(),
+        ]));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            seen.clone(),
+            caps,
+            Arc::new(AtomicUsize::new(0)),
+        ));
+
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred.clone(),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert!(!bridge.is_paused());
+        assert!(bridge
+            .capabilities()
+            .contains(&"remote.desktop.windows.h264.v2".to_string()));
+
+        let mut cap_rx = bridge.capability_watch().unwrap();
+        bridge.set_paused(true).await.unwrap();
+        assert!(bridge.is_paused());
+        assert!(cap_rx.changed().await.is_ok());
+        assert_eq!(
+            bridge.capabilities(),
+            vec![REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY.to_string()]
+        );
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("s_blocked"), &out_tx, &auth_rx));
+        let term = out_rx.recv().await.unwrap();
+        assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(term["reason"], REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE);
+        assert_eq!(term["detail"], "access_paused");
+        assert!(seen.lock().unwrap().is_empty(), "worker must not start when paused");
+
+        // Reloading from disk preserves paused=true
+        let bridge_reloaded = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred.clone(),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert!(bridge_reloaded.is_paused());
+
+        // Resume restores worker capabilities
+        bridge_reloaded.set_paused(false).await.unwrap();
+        assert!(!bridge_reloaded.is_paused());
+        assert!(bridge_reloaded
+            .capabilities()
+            .contains(&"remote.desktop.windows.h264.v2".to_string()));
+
+        // Malformed file fails closed
+        let state_path = dir.join(REMOTE_DESKTOP_ACCESS_STATE_FILE);
+        fs::write(&state_path, b"{not json").unwrap();
+        let bridge_corrupt = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred.clone(),
+            true,
+            true,
+            launcher.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        assert!(bridge_corrupt.is_paused());
+
+        // World-readable file fails closed on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&state_path, br#"{"version":1,"paused":false}"#).unwrap();
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let bridge_insecure = EdgeRemoteDesktopBridge::with_test_launcher(
+                test_cfg(&dir),
+                cred,
+                true,
+                true,
+                launcher,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            );
+            assert!(bridge_insecure.is_paused());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_panel_disconnect_stop_all_traffic_and_ipc_access_state() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-local-ops-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let caps = Arc::new(StdMutex::new(vec!["remote.desktop.windows.h264.v2".into()]));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let launcher = Arc::new(
+            DuplexTestLauncher::new(seen, caps, Arc::new(AtomicUsize::new(0)))
+                .with_recorded_commands(recorded.clone()),
+        );
+
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred,
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("sess_live"), &out_tx, &auth_rx));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !bridge.inner.core.lock().await.active_session_ids().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Simulate worker status + local traffic telemetry frames
+        {
+            let mut core = bridge.inner.core.lock().await;
+            let status_line = json!({
+                "type": crate::remote_desktop::REMOTE_DESKTOP_MSG_STATUS,
+                "requestId": "req_1",
+                "sessionId": "sess_live",
+                "capability": sample_cap(),
+                "mode": "control",
+                "inputEpoch": 1,
+                "state": "direct",
+                "inputEnabled": true,
+                "peerConnected": true
+            })
+            .to_string();
+            assert!(matches!(
+                core.push_inbound_line(&status_line, None),
+                crate::remote_desktop::ipc::WorkerInboundOutcome::Forward(_)
+            ));
+            let traffic_line = json!({
+                "type": crate::remote_desktop::REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
+                "requestId": "req_1",
+                "sessionId": "sess_live",
+                "capability": sample_cap(),
+                "transportId": "peer_1",
+                "bytesSent": 1024,
+                "bytesReceived": 4096
+            })
+            .to_string();
+            assert!(matches!(
+                core.push_inbound_line(&traffic_line, None),
+                crate::remote_desktop::ipc::WorkerInboundOutcome::Ignore
+            ));
+        }
+
+        let snap = bridge.status_snapshot().await;
+        assert_eq!(snap.connections.len(), 1);
+        assert_ne!(snap.connections[0].id, "sess_live");
+        assert_eq!(snap.connections[0].label, "#1");
+        assert_eq!(snap.connections[0].mode, "control");
+        assert_eq!(snap.traffic.total.bytes_sent, 1024);
+        assert_eq!(snap.traffic.total.bytes_received, 4096);
+
+        assert!(!bridge.disconnect("missing_public_id").await.unwrap());
+        let pub_id = snap.connections[0].id.clone();
+        assert!(bridge.disconnect(&pub_id).await.unwrap());
+
+        // DuplexTestLauncher auto-emits TERMINAL on STOP
+        let term = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(msg) = out_rx.recv().await {
+                    if msg.get("type").and_then(|v| v.as_str()) == Some(REMOTE_DESKTOP_MSG_TERMINAL) {
+                        break msg;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(term["sessionId"], "sess_live");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bridge.status_snapshot().await.connections.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let snap_after = bridge.status_snapshot().await;
+        assert!(snap_after.connections.is_empty());
+        assert_eq!(snap_after.traffic.connections.len(), 1);
+        assert!(snap_after.traffic.connections[0].ended_at.is_some());
+
+        // Toggle pause forwards local_access_state to active worker over IPC
+        bridge.set_paused(true).await.unwrap();
+        bridge.set_paused(false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let recs = recorded.lock().unwrap().clone();
+                let has_paused = recs.iter().any(|v| {
+                    v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+                        && v.get("paused").and_then(|p| p.as_bool()) == Some(true)
+                });
+                let has_resumed = recs.iter().any(|v| {
+                    v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+                        && v.get("paused").and_then(|p| p.as_bool()) == Some(false)
+                });
+                if has_paused && has_resumed {
+                    break;
+                }
+                drop(recs);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
