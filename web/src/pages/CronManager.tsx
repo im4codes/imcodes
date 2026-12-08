@@ -16,6 +16,7 @@ import { formatLabel } from '../format-label.js';
 import { getAgentBadgeLabel } from '../agent-display.js';
 import { FloatingPanel } from '../components/FloatingPanel.js';
 import { ChatMarkdown } from '../components/ChatMarkdown.js';
+import { ConfirmButton } from '../components/ConfirmButton.js';
 import { useResourceEvent } from '../hooks/useResourceEvent.js';
 import {
   CRON_SCOPE_CHANGE_EVENT,
@@ -441,7 +442,10 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
   };
 
   const handleDelete = async (job: CronJob) => {
-    if (!window.confirm(t('cron.confirm_delete'))) return;
+    if (!canManageCronJob(job, serverId, projectName, {
+      readOnly,
+      allowCrossProjectOnCurrentServer: wholeServerSharedScope || effectiveShowAllServers,
+    })) return;
     try {
       await apiFetch(scopedUrl(`/api/cron/${job.id}`), { method: 'DELETE' });
       setJobs(prev => prev.filter(j => j.id !== job.id));
@@ -451,7 +455,10 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
   };
 
   const handleTriggerNow = async (job: CronJob) => {
-    if (!window.confirm(t('cron.confirm_trigger'))) return;
+    if (!canManageCronJob(job, serverId, projectName, {
+      readOnly,
+      allowCrossProjectOnCurrentServer: wholeServerSharedScope || effectiveShowAllServers,
+    })) return;
     try {
       await apiFetch(scopedUrl(`/api/cron/${job.id}/trigger`), { method: 'POST' });
       await loadJobs();
@@ -648,24 +655,38 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
                       {job.status === CRON_STATUS.ACTIVE ? t('cron.pause') : t('cron.resume')}
                     </button>
                   )}
-                  <button type="button" disabled={isReadOnly} onClick={() => handleTriggerNow(job)}
-                    class="cron-btn cron-btn--secondary cron-btn--icon"
+                  <ConfirmButton
+                    resetKey={job.id}
+                    disabled={isReadOnly}
+                    className="cron-btn cron-btn--secondary cron-btn--icon"
+                    confirmClassName="cron-btn cron-btn--secondary cron-btn--sm"
+                    label={<><CronActionSvg kind="play" />▶</>}
+                    confirmLabel={t('cron.confirm_trigger_short')}
                     title={t('cron.run_now')}
-                    aria-label={t('cron.run_now')}>
-                    <CronActionSvg kind="play" />▶
-                  </button>
+                    confirmTitle={t('cron.confirm_trigger')}
+                    ariaLabel={t('cron.run_now')}
+                    confirmAriaLabel={t('cron.confirm_trigger')}
+                    onConfirm={() => { void handleTriggerNow(job); }}
+                  />
                   <button type="button" disabled={isReadOnly} onClick={() => handleEdit(job)}
                     class="cron-btn cron-btn--secondary cron-btn--icon"
                     title={t('cron.edit')}
                     aria-label={t('cron.edit')}>
                     <CronActionSvg kind="edit" />✎
                   </button>
-                  <button type="button" disabled={isReadOnly} onClick={() => handleDelete(job)}
-                    class="cron-btn cron-btn--danger cron-btn--icon"
+                  <ConfirmButton
+                    resetKey={job.id}
+                    disabled={isReadOnly}
+                    className="cron-btn cron-btn--danger cron-btn--icon"
+                    confirmClassName="cron-btn cron-btn--danger cron-btn--sm"
+                    label={<><CronActionSvg kind="delete" />✕</>}
+                    confirmLabel={t('cron.confirm_delete_short')}
                     title={t('cron.delete_task')}
-                    aria-label={t('cron.delete_task')}>
-                    <CronActionSvg kind="delete" />✕
-                  </button>
+                    confirmTitle={t('cron.confirm_delete')}
+                    ariaLabel={t('cron.delete_task')}
+                    confirmAriaLabel={t('cron.confirm_delete')}
+                    onConfirm={() => { void handleDelete(job); }}
+                  />
                   <button type="button" onClick={() => openHistory(job.id)}
                     class="cron-btn cron-btn--secondary cron-btn--sm cron-btn--history">
                     {t('cron.history')}

@@ -1499,4 +1499,19 @@ describe('generic i18n coverage guard', () => {
       expect(String(readPath(messages, 'controlled_nodes.link_copied'))).toContain('{{name}}');
     }
   });
+
+  it('keeps cron ConfirmButton short confirmation keys present across all 7 locales', () => {
+    const keys = [
+      'cron.confirm_trigger_short',
+      'cron.confirm_delete_short',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+    }
+  });
 });

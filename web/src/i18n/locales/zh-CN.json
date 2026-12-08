@@ -3487,6 +3487,8 @@
     "exec_all": "全部",
     "view_discussion": "查看 团队 讨论 →",
     "confirm_trigger": "立即执行此任务？",
+    "confirm_trigger_short": "确认执行？",
+    "confirm_delete_short": "确认删除？",
     "status_manual_trigger": "手动触发",
     "go_to_session": "跳转到会话",
     "go_and_quote": "跳转并引用结果",

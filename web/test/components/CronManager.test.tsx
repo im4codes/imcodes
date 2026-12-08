@@ -78,10 +78,12 @@ const subSessions = [
 ];
 
 describe('CronManager shared scope permissions', () => {
+  let confirmSpy: ReturnType<typeof vi.spyOn>;
+
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    confirmSpy = vi.spyOn(window, 'confirm');
   });
 
   afterEach(() => {
@@ -147,6 +149,10 @@ describe('CronManager shared scope permissions', () => {
       }));
     });
 
+    const callsBeforeTrigger = apiFetchMock.mock.calls.length;
+    fireEvent.click(triggerBtn);
+    expect(apiFetchMock).toHaveBeenCalledTimes(callsBeforeTrigger);
+    expect(triggerBtn.getAttribute('data-armed')).toBe('true');
     fireEvent.click(triggerBtn);
     await waitFor(() => {
       expect(apiFetchMock).toHaveBeenCalledWith('/api/cron/job-b/trigger', expect.objectContaining({
@@ -165,12 +171,17 @@ describe('CronManager shared scope permissions', () => {
 
     fireEvent.click(within(panel).getByRole('button', { name: 'close-panel' }));
 
+    const callsBeforeDelete = apiFetchMock.mock.calls.length;
+    fireEvent.click(deleteBtn);
+    expect(apiFetchMock).toHaveBeenCalledTimes(callsBeforeDelete);
+    expect(deleteBtn.getAttribute('data-armed')).toBe('true');
     fireEvent.click(deleteBtn);
     await waitFor(() => {
       expect(apiFetchMock).toHaveBeenCalledWith('/api/cron/job-b', expect.objectContaining({
         method: 'DELETE',
       }));
     });
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(container.querySelector('button[title="cron.create"]')).not.toBeNull();
   });
 
