@@ -23,7 +23,7 @@ const {
   prefsStore,
   wsInstances,
   globalTaskSubscribers,
-  globalTaskState,
+  globalTaskStateRef,
   updateLiveActivitySpy,
 } = vi.hoisted(() => ({
   apiFetchMock: vi.fn(),
@@ -60,22 +60,24 @@ const {
     emitMessage: (msg: Record<string, unknown>) => void;
   }>,
   globalTaskSubscribers: new Set<(state: unknown) => void>(),
-  globalTaskState: {
-    connected: true,
-    connecting: false,
-    loading: false,
-    error: null as string | null,
-    snapshotSeq: 1,
-    tasks: [] as unknown[],
-    brains: [] as GlobalTaskBrainSummary[],
-    servers: [] as Array<{ id: string; name: string; online: boolean }>,
-    stats: null as unknown,
-    mutedServerIds: [] as string[],
-    mutedProjectKeys: [] as string[],
-    pinnedBrains: [] as unknown[],
-    recentBrains: [] as unknown[],
-    latestBrainTexts: {} as Record<string, unknown>,
-    lastSyncedAt: Date.now(),
+  globalTaskStateRef: {
+    current: {
+      connected: true,
+      connecting: false,
+      loading: false,
+      error: null as string | null,
+      snapshotSeq: 1,
+      tasks: [] as unknown[],
+      brains: [] as GlobalTaskBrainSummary[],
+      servers: [] as Array<{ id: string; name: string; online: boolean }>,
+      stats: null as unknown,
+      mutedServerIds: [] as string[],
+      mutedProjectKeys: [] as string[],
+      pinnedBrains: [] as unknown[],
+      recentBrains: [] as unknown[],
+      latestBrainTexts: {} as Record<string, unknown>,
+      lastSyncedAt: Date.now(),
+    },
   },
   updateLiveActivitySpy: vi.fn(async () => undefined),
 }));
@@ -203,7 +205,7 @@ vi.mock('../src/global-task-mode-store.js', async (importOriginal) => {
     setGlobalTaskModeAuthScope: vi.fn(),
     globalTaskModeStore: {
       acquire: vi.fn(() => () => undefined),
-      getState: vi.fn(() => globalTaskState),
+      getState: vi.fn(() => globalTaskStateRef.current),
       subscribe: vi.fn((fn: (state: unknown) => void) => {
         globalTaskSubscribers.add(fn);
         return () => { globalTaskSubscribers.delete(fn); };
@@ -406,13 +408,26 @@ describe('App Live Activity server switch regression', () => {
     updateLiveActivitySpy.mockClear();
     resetNativeProLiveActivitySyncForTesting();
     globalTaskSubscribers.clear();
-    globalTaskState.tasks = [];
-    globalTaskState.brains = [];
-    globalTaskState.servers = [
-      { id: 'srv-a', name: 'Alpha Box', online: true },
-      { id: 'srv-b', name: 'Beta Box', online: true },
-    ];
-    globalTaskState.latestBrainTexts = {};
+    globalTaskStateRef.current = {
+      connected: true,
+      connecting: false,
+      loading: false,
+      error: null,
+      snapshotSeq: 1,
+      tasks: [],
+      brains: [],
+      servers: [
+        { id: 'srv-a', name: 'Alpha Box', online: true },
+        { id: 'srv-b', name: 'Beta Box', online: true },
+      ],
+      stats: null,
+      mutedServerIds: [],
+      mutedProjectKeys: [],
+      pinnedBrains: [],
+      recentBrains: [],
+      latestBrainTexts: {},
+      lastSyncedAt: Date.now(),
+    };
 
     nativeState.isNative = true;
     nativeState.platform = 'ios';
@@ -609,19 +624,22 @@ describe('App Live Activity server switch regression', () => {
     expect('suppressCompletionAlert' in sameServerPayload).toBe(false);
   }, 20_000);
 
-  it('retains Server A running Brain from globalTaskSnapshot.brains when switching to idle Server B', async () => {
-    globalTaskState.brains = [
-      {
-        serverId: 'srv-a',
-        serverName: 'Alpha Box',
-        serverOnline: true,
-        sessionName: 'deck_alpha_brain',
-        projectName: 'Alpha',
-        label: 'Alpha Brain',
-        state: 'running',
-        agentType: 'claude-code-sdk',
-      },
-    ];
+  it('retains Server A running Brain from globalTaskSnapshot.brains when switching to idle Server B and does not suppress later real completion while on B', async () => {
+    globalTaskStateRef.current = {
+      ...globalTaskStateRef.current,
+      brains: [
+        {
+          serverId: 'srv-a',
+          serverName: 'Alpha Box',
+          serverOnline: true,
+          sessionName: 'deck_alpha_brain',
+          projectName: 'Alpha',
+          label: 'Alpha Brain',
+          state: 'running',
+          agentType: 'claude-code-sdk',
+        },
+      ],
+    };
     apiFetchMock.mockImplementation(async (path: string) => {
       if (path === '/api/auth/user/me') {
         return { id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true };
@@ -744,5 +762,91 @@ describe('App Live Activity server switch regression', () => {
       ],
     });
     expect('suppressCompletionAlert' in payload).toBe(false);
+
+    // Switch back to idle Server B after Beta Brain ends, keeping ONLY Alpha Brain across the equivalent switch,
+    // then let Alpha Brain genuinely become idle while still on Server B -> MUST NOT set suppressCompletionAlert!
+    updateLiveActivitySpy.mockClear();
+    act(() => {
+      wsB.emitMessage({ type: 'session_list', sessions: [] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({ runningCount: 1 });
+
+    // Switch A -> B via equivalent snapshot path cleanly: reset to A running Alpha Brain, switch to idle B (deduped), then idle Alpha Brain
+    updateLiveActivitySpy.mockClear();
+    const prevWsLenA = wsInstances.length;
+    fireEvent.click(screen.getByTitle('Alpha Box'));
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(prevWsLenA));
+    const wsA2 = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+    act(() => {
+      wsA2.emitMessage({
+        type: 'session_list',
+        sessions: [
+          {
+            name: 'deck_alpha_brain',
+            project: 'Alpha',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            state: 'running',
+            label: 'Alpha Brain',
+            projectDir: '/work/alpha',
+          },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+
+    const prevWsLenB2 = wsInstances.length;
+    fireEvent.click(screen.getByTitle('Beta Box'));
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(prevWsLenB2));
+    const wsB2 = wsInstances.filter((w) => w.serverId === 'srv-b').at(-1)!;
+    act(() => {
+      wsB2.emitMessage({ type: 'session_list', sessions: [] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    // Snapshot was identical across A -> B so no extra bridge push happened, yet tracker synced to srv-b.
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+
+    // Now Alpha Brain genuinely completes while user remains on Server B -> MUST NOT set suppressCompletionAlert!
+    act(() => {
+      globalTaskStateRef.current = {
+        ...globalTaskStateRef.current,
+        snapshotSeq: globalTaskStateRef.current.snapshotSeq + 1,
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Alpha Box',
+            serverOnline: true,
+            sessionName: 'deck_alpha_brain',
+            projectName: 'Alpha',
+            label: 'Alpha Brain',
+            state: 'idle',
+            agentType: 'claude-code-sdk',
+          },
+        ],
+      };
+      for (const fn of [...globalTaskSubscribers]) {
+        fn(globalTaskStateRef.current);
+      }
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    const realCompletionPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(realCompletionPayload).toMatchObject({
+      runningCount: 0,
+      waitingCount: 0,
+      activeItems: [],
+    });
+    expect('suppressCompletionAlert' in realCompletionPayload).toBe(false);
   }, 20_000);
 });

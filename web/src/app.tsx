@@ -15462,25 +15462,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || projection.activeItems[0]?.label
       || undefined;
     const activeItems = projection.activeItems;
+    const nextTrackerState: LiveActivitySwitchTrackerSnapshot = {
+      serverId: sid || null,
+      runningCount,
+      waitingCount,
+      activeItems,
+    };
     const suppressCompletionAlert = shouldSuppressLiveActivityCompletionAlert(
       lastNativeProLiveActivityStateRef.current,
-      {
-        serverId: sid || null,
-        runningCount,
-        waitingCount,
-        activeItems,
-      },
+      nextTrackerState,
     );
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', activeItems]);
-    if (snapshotKey === lastNativeProLiveActivityKeyRef.current) return;
+    if (snapshotKey === lastNativeProLiveActivityKeyRef.current) {
+      // Sync the confirmed hydrated server scope even when the deduplicated
+      // payload matches what native already holds, so a later completion on
+      // the new server is never misclassified as a server-switch drop.
+      lastNativeProLiveActivityStateRef.current = nextTrackerState;
+      return;
+    }
     const timer = setTimeout(() => {
       lastNativeProLiveActivityKeyRef.current = snapshotKey;
-      lastNativeProLiveActivityStateRef.current = {
-        serverId: sid || null,
-        runningCount,
-        waitingCount,
-        activeItems,
-      };
+      lastNativeProLiveActivityStateRef.current = nextTrackerState;
       void updateNativeProLiveActivity({
         runningCount,
         totalCount,
