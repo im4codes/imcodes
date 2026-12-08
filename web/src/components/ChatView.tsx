@@ -1328,6 +1328,20 @@ function normalizeTaskPairRound(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+function normalizeTaskPairComparableNote(payload: Record<string, unknown>): string {
+  const notice = typeof payload.noticeText === 'string' ? payload.noticeText.trim() : '';
+  if (notice) return notice;
+  const blocked = typeof payload.blockedNote === 'string' ? payload.blockedNote.trim() : '';
+  if (blocked) return blocked;
+  const audit = payload.auditDetails && typeof payload.auditDetails === 'object'
+    ? payload.auditDetails as Record<string, unknown>
+    : undefined;
+  const summary = typeof audit?.summary === 'string' ? audit.summary.trim() : '';
+  if (summary) return summary;
+  const reason = typeof audit?.reason === 'string' ? audit.reason.trim() : '';
+  return reason;
+}
+
 function isSameTaskPairOccurrence(
   existing: { sourceKind: 'structured' | 'text'; eventId: string; payload: Record<string, unknown> },
   candidate: { sourceKind: 'structured' | 'text'; eventId: string; payload: Record<string, unknown> },
@@ -1362,6 +1376,11 @@ function isSameTaskPairOccurrence(
   const effectA = typeof existing.payload.effect === 'string' ? existing.payload.effect.trim().toLowerCase() : '';
   const effectB = typeof existing.payload.effect === 'string' ? existing.payload.effect.trim().toLowerCase() : '';
   if (effectA && effectB && effectA !== effectB) return false;
+  const noteA = normalizeTaskPairComparableNote(existing.payload);
+  const noteB = normalizeTaskPairComparableNote(candidate.payload);
+  if (noteA && noteB && noteA !== noteB && !noteB.startsWith(noteA) && !noteA.startsWith(noteB)) {
+    return false;
+  }
   return true;
 }
 
@@ -1484,7 +1503,9 @@ function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
           continue;
         }
       } else {
-        // PAUSE / RESUME scheduling projections match only by exact eventId.
+        // Scheduling projections (PAUSE / RESUME) bound distinct occurrences so
+        // same-status events on opposite sides of a pause/resume never collapse.
+        currentStatusKey = undefined;
         const exactIdx = canonical.findIndex((existing) => existing.eventId === member.eventId);
         if (exactIdx >= 0) {
           const existing = canonical[exactIdx];
@@ -1495,13 +1516,28 @@ function deduplicateTaskPairViewItems(items: ViewItem[]): ViewItem[] {
             ...winner,
             eventIds: [...new Set([...existing.eventIds, ...member.eventIds])],
           };
+          currentRunStart = canonical.length;
           continue;
         }
+        canonical.push(member);
+        currentRunStart = canonical.length;
+        continue;
       }
       canonical.push(member);
     }
+    // Re-order retained canonical entries chronologically after in-place occurrence
+    // replacement so history timestamps stay monotonic and latest reflects newest winner.
+    if (canonical.length > 1) {
+      canonical.sort((a, b) => {
+        const aTs = typeof a.ts === 'number' && Number.isFinite(a.ts) ? a.ts : Number.NEGATIVE_INFINITY;
+        const bTs = typeof b.ts === 'number' && Number.isFinite(b.ts) ? b.ts : Number.NEGATIVE_INFINITY;
+        if (aTs !== bTs) return aTs - bTs;
+        return a.originalIndex - b.originalIndex;
+      });
+    }
     const latest = canonical[canonical.length - 1];
-    const allEventIds = [...new Set(canonical.flatMap((m) => m.eventIds))];
+    const priorEventIds = canonical.slice(0, -1).flatMap((m) => m.eventIds).filter((id) => !latest.eventIds.includes(id));
+    const allEventIds = [...new Set([...priorEventIds, ...latest.eventIds])];
     const mergedEntries: TaskPairMergedEventEntry[] = canonical.map((m) => ({
       eventId: m.eventId,
       payload: m.payload,

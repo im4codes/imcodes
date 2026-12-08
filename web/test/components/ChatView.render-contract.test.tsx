@@ -898,4 +898,55 @@ describe('ChatView render capability contract', () => {
     expect(updatedNode.classList.contains('is-expanded')).toBe(true);
     expect(updatedNode.querySelector('.task-pair-card-merge-badge')).toBeNull();
   });
+
+  it('keeps interleaved replay winners and scheduling boundaries (WORKING->PAUSE->RESUME->WORKING) strictly chronological with newest primary event and distinct action notes', () => {
+    // 1. Interleaved same-status replay: DISPATCH t=100, STARTED t=200, replay DISPATCH t=300
+    const replayEvents: TimelineEvent[] = [
+      { ...ev('task_pair.event'), eventId: 'ir-1', ts: 100, payload: { taskId: 'tsk_interleaved', title: 'Initial title', verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
+      { ...ev('task_pair.event'), eventId: 'ir-2', ts: 200, payload: { taskId: 'tsk_interleaved', title: 'Initial title', verb: 'STARTED', toStatus: 'working', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'ir-3', ts: 300, payload: { taskId: 'tsk_interleaved', title: 'Replayed latest title', verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
+    ] as unknown as TimelineEvent[];
+    const replayItems = __buildViewItemsForTests(replayEvents, true);
+    expect(replayItems).toHaveLength(1);
+    expect(replayItems[0].key).toBe('task-pair:tsk_interleaved');
+    expect(replayItems[0].event?.eventId).toBe('ir-3');
+    expect(replayItems[0].event?.ts).toBe(300);
+    expect(replayItems[0].event?.payload.title).toBe('Replayed latest title');
+    expect(replayItems[0].taskPairMergedEvents?.map((e) => [e.ts, e.payload.verb])).toEqual([
+      [200, 'STARTED'],
+      [300, 'DISPATCH'],
+    ]);
+
+    // 2. Scheduling occurrence boundary: WORKING -> PAUSE -> RESUME -> WORKING retains all 4 occurrences monotonically
+    const schedEvents: TimelineEvent[] = [
+      { ...ev('task_pair.event'), eventId: 'sc-1', ts: 100, payload: { taskId: 'tsk_sched_boundary', title: 'Before pause', verb: 'WORKING', toStatus: 'working', writer: 'deck_exec' } },
+      { ...ev('task_pair.event'), eventId: 'sc-2', ts: 200, payload: { taskId: 'tsk_sched_boundary', title: 'Paused', verb: 'PAUSE', fromStatus: 'working', toStatus: 'working', writer: 'daemon' } },
+      { ...ev('task_pair.event'), eventId: 'sc-3', ts: 250, payload: { taskId: 'tsk_sched_boundary', title: 'Resumed', verb: 'RESUME', fromStatus: 'working', toStatus: 'working', writer: 'daemon' } },
+      { ...ev('task_pair.event'), eventId: 'sc-4', ts: 300, payload: { taskId: 'tsk_sched_boundary', title: 'Resumed working latest', verb: 'WORKING', toStatus: 'working', writer: 'deck_exec' } },
+    ] as unknown as TimelineEvent[];
+    const schedItems = __buildViewItemsForTests(schedEvents, true);
+    expect(schedItems).toHaveLength(1);
+    expect(schedItems[0].key).toBe('task-pair:tsk_sched_boundary');
+    expect(schedItems[0].event?.eventId).toBe('sc-4');
+    expect(schedItems[0].event?.ts).toBe(300);
+    expect(schedItems[0].event?.payload.title).toBe('Resumed working latest');
+    expect(schedItems[0].taskPairMergedEvents?.map((e) => [e.ts, e.payload.verb])).toEqual([
+      [100, 'WORKING'],
+      [200, 'PAUSE'],
+      [250, 'RESUME'],
+      [300, 'WORKING'],
+    ]);
+
+    // 3. Distinct same-verb/writer notes inside one run remain separate chronological history entries
+    const noteEvents: TimelineEvent[] = [
+      { ...ev('task_pair.event'), eventId: 'nt-1', ts: 100, payload: { taskId: 'tsk_notes', title: 'Notes', verb: 'WORKING', toStatus: 'working', writer: 'deck_exec', noticeText: 'Completed step 1' } },
+      { ...ev('task_pair.event'), eventId: 'nt-2', ts: 200, payload: { taskId: 'tsk_notes', title: 'Notes', verb: 'WORKING', toStatus: 'working', writer: 'deck_exec', noticeText: 'Completed step 2' } },
+    ] as unknown as TimelineEvent[];
+    const noteItems = __buildViewItemsForTests(noteEvents, true);
+    expect(noteItems).toHaveLength(1);
+    expect(noteItems[0].taskPairMergedEvents?.map((e) => [e.ts, e.payload.noticeText])).toEqual([
+      [100, 'Completed step 1'],
+      [200, 'Completed step 2'],
+    ]);
+  });
 });
