@@ -1366,20 +1366,25 @@ void PeerSession::HandleControl(const std::string& channel,
     if (root.isMember(quality_key)) return;
   }
   uint64_t sequence = 0;
+  const bool is_unlock = kind == "unlock";
   const bool require_control = kind == "set_display_mode" ||
       kind == "set_display_scale" || kind == "copy_selection" ||
-      kind == "unlock" || kind == kPasteTextKind ||
-      kind == kSetClipboardSyncKind;
+      kind == kPasteTextKind || kind == kSetClipboardSyncKind;
   // A command that needs control but arrives without it is the one refusal the
   // controller cannot see any other way: the picture keeps updating and the
   // click simply vanishes. Answer it, but only for this session's own frames.
-  if (require_control && !InputReady() && root["sessionId"].isString() &&
+  // Unlock does not modify desktop layout or pointer geometry, so it only
+  // requires an active controller with open channels rather than FRAME_PRESENTED.
+  if (((require_control && !InputReady()) ||
+       (is_unlock && (!controlling() || !ChannelsReady()))) &&
+      root["sessionId"].isString() &&
       root["sessionId"].asString() == authority_.session_id) {
     SendControlRejected(kind.c_str(), kRejectNotPermitted);
     return;
   }
-  if (!ValidateInputBase(root, channel, require_control, &sequence,
-                         /*require_layout_match=*/kind != kSetAudioKind)) {
+  if (!ValidateInputBase(
+          root, channel, require_control, &sequence,
+          /*require_layout_match=*/kind != kSetAudioKind && !is_unlock)) {
     return;
   }
   bool acknowledge_layout = false;

@@ -7626,5 +7626,86 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         setSpy.mockRestore();
       }
     });
+
+    it('enables unlock button before first frame when unlockEnabled=true and disables it when control/channels are absent', async () => {
+      clientHooks.length = 0;
+      const manager = new RemoteDesktopConnectionManager();
+      const host = {
+        serverId: 'srv-unlock-1',
+        remoteDesktopHostId: 'host-unlock-1',
+        refName: 'host-unlock-1',
+        displayName: 'Unlock Host',
+        os: 'win',
+        online: true,
+        execEnabled: true,
+        accessRole: 'owner' as const,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      };
+      const panel = render(
+        <RemoteDesktopPanel
+          machine={host}
+          connectionManager={manager}
+          embedded
+          active
+          inputActive
+          onClose={vi.fn()}
+        />,
+      );
+      await act(async () => { await Promise.resolve(); });
+      const hook = clientHooks[clientHooks.length - 1]!;
+      await act(async () => {
+        hook.onSnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          inputEnabled: false,
+          unlockEnabled: true,
+          signInScreen: true,
+          unlockAvailable: true,
+          inputBlocked: 'awaiting_frame',
+          route: 'direct',
+          displays: [
+            {
+              id: 'display-primary', label: 'Display 1', primary: true, available: true,
+              width: 1920, height: 1080, dpiScale: 1, rotation: 0,
+            },
+          ],
+          selectedDisplayId: 'display-primary',
+          layoutRevision: 1,
+          stream: null,
+        });
+      });
+
+      const unlockBtn = panel.container.querySelector('.remote-desktop-unlock-trigger') as HTMLButtonElement;
+      expect(unlockBtn).not.toBeNull();
+      expect(unlockBtn.disabled).toBe(false);
+      expect(unlockBtn.title).toBe('remote_desktop.unlock_hint');
+
+      await act(async () => {
+        hook.onSnapshot({
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+          inputEpoch: 2,
+          inputEnabled: false,
+          unlockEnabled: false,
+          signInScreen: true,
+          unlockAvailable: true,
+          inputBlocked: 'no_control',
+          route: 'direct',
+          displays: [
+            {
+              id: 'display-primary', label: 'Display 1', primary: true, available: true,
+              width: 1920, height: 1080, dpiScale: 1, rotation: 0,
+            },
+          ],
+          selectedDisplayId: 'display-primary',
+          layoutRevision: 1,
+          stream: null,
+        });
+      });
+      expect(unlockBtn.disabled).toBe(true);
+      expect(unlockBtn.title).toBe('remote_desktop.input_blocked.no_control');
+      panel.unmount();
+    });
   });
 });

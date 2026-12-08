@@ -713,6 +713,7 @@ class WorkerRuntime {
                                     !session_transition_pending_ &&
                                     !input_desktop.empty() &&
                                     input_desktop == indicator_->BoundDesktop());
+        ProcessPendingUnlockOnSignaling(input_desktop);
         const bool expected_desktop =
             !session_transition_pending_ &&
             follow != DesktopFollowAction::kUnavailable;
@@ -1026,6 +1027,11 @@ class WorkerRuntime {
         cohort_state_.epoch++;
         cohort_state_.baseline_pid = sampled_dwm_pid;
       }
+      {
+        const std::wstring input_desktop = CurrentInputDesktopName();
+        UpdateSignInStateOnSignaling(input_desktop);
+        MaybeAutoUnlockOnSignaling(input_desktop);
+      }
       UpdateIndicatorOnSignaling();
       return true;
     }
@@ -1049,7 +1055,12 @@ class WorkerRuntime {
         break;
       case Signal::Kind::kMode:
         accepted = session->SetMode(signal.authority, signal.reason);
-        if (accepted) UpdateIndicatorOnSignaling();
+        if (accepted) {
+          const std::wstring input_desktop = CurrentInputDesktopName();
+          UpdateSignInStateOnSignaling(input_desktop);
+          MaybeAutoUnlockOnSignaling(input_desktop);
+          UpdateIndicatorOnSignaling();
+        }
         break;
       case Signal::Kind::kStop:
         session->Close("stopped_by_controller");
@@ -1130,9 +1141,11 @@ class WorkerRuntime {
       }
     }
     UpdateIndicatorOnSignaling();
+    if (!ControllerPresentOnSignaling()) pending_manual_unlock_until_ms_ = 0;
   }
 
   void StopAllOnSignaling(const char* reason, bool emit_terminal) {
+    pending_manual_unlock_until_ms_ = 0;
     for (auto& [id, session] : sessions_) {
       session->Close(reason, emit_terminal);
       if (audio_router_) audio_router_->UnregisterSession(id);
@@ -1217,6 +1230,7 @@ class WorkerRuntime {
       auto_unlock_attempts_ = 0;
       auto_unlock_raise_attempts_ = 0;
       secret_typed_this_lock_ = false;
+      pending_manual_unlock_until_ms_ = 0;
     }
     session_locked_ = locked;
     const bool sign_in_screen = locked || input_desktop == kSignInDesktop;
@@ -1263,18 +1277,43 @@ class WorkerRuntime {
    * only when the credential box is actually up.
    */
   bool RequestUnlockOnSignaling() {
-    if (!ShouldAcceptUnlockRequest(UnlockSecret::Configured(),
-                                   ControllerPresentOnSignaling(),
-                                   g_input_desktop_ready.load(),
-                                   session_locked_)) {
-      return false;
+    const bool secret_configured = UnlockSecret::Configured();
+    const bool controller_present = ControllerPresentOnSignaling();
+    const bool input_ready = g_input_desktop_ready.load();
+    if (ShouldAcceptUnlockRequest(secret_configured, controller_present,
+                                  input_ready, session_locked_)) {
+      pending_manual_unlock_until_ms_ = 0;
+      if (CurrentInputDesktopName() != kSignInDesktop) {
+        // No password box yet: wake the curtain and let the next tick type.
+        RaiseCredentialUiOnSignaling();
+        return true;
+      }
+      return TypeStoredSecretOnSignaling();
     }
-    if (CurrentInputDesktopName() != kSignInDesktop) {
-      // No password box yet: wake the curtain and let the next tick type.
-      RaiseCredentialUiOnSignaling();
+    if (ShouldQueuePendingUnlockRequest(secret_configured, controller_present,
+                                        session_locked_)) {
+      pending_manual_unlock_until_ms_ =
+          static_cast<int64_t>(GetTickCount64()) + kPendingUnlockWindowMs;
       return true;
     }
-    return TypeStoredSecretOnSignaling();
+    return false;
+  }
+
+  void ProcessPendingUnlockOnSignaling(const std::wstring& input_desktop) {
+    if (pending_manual_unlock_until_ms_ <= 0) return;
+    const PendingUnlockDecision decision = EvaluatePendingUnlock(
+        pending_manual_unlock_until_ms_,
+        static_cast<int64_t>(GetTickCount64()), UnlockSecret::Configured(),
+        ControllerPresentOnSignaling(), g_input_desktop_ready.load(),
+        session_locked_);
+    if (decision == PendingUnlockDecision::kWait) return;
+    pending_manual_unlock_until_ms_ = 0;
+    if (decision != PendingUnlockDecision::kExecute) return;
+    if (input_desktop != kSignInDesktop) {
+      RaiseCredentialUiOnSignaling();
+      return;
+    }
+    (void)TypeStoredSecretOnSignaling();
   }
 
   void RaiseCredentialUiOnSignaling() {
@@ -1420,6 +1459,7 @@ class WorkerRuntime {
   int auto_unlock_attempts_ = 0;
   bool secret_typed_this_lock_ = false;
   int64_t secret_typed_at_ms_ = 0;
+  int64_t pending_manual_unlock_until_ms_ = 0;
   int compositor_scan_ticks_ = 0;
   int topology_scan_ticks_ = 0;
   int topology_refresh_debounce_ticks_ = 0;

@@ -6,6 +6,7 @@ import { readSource } from '../helpers/read-source.js';
 const ROOT = resolve(__dirname, '..', '..');
 
 const SOURCE_PATHS = [
+  'native/macos-remote-desktop/macos_remote_desktop_worker_main.mm',
   'native/macos-remote-desktop/pinned_libwebrtc_transport_backend.cc',
   'native/linux-remote-desktop/linux_remote_desktop_session.cc',
   'shared/remote-desktop.ts',
@@ -1205,6 +1206,22 @@ const contracts: Contract[] = [
       {
         path: 'web/src/components/RemoteDesktopPanel.tsx',
         needle: 'clientRef.current?.requestUnlock()',
+      },
+      {
+        path: 'web/src/remote-desktop-client.ts',
+        needle: 'computeUnlockEnabled(',
+      },
+      {
+        path: 'native/windows-remote-desktop/peer_session.cc',
+        needle: 'const bool is_unlock = kind == "unlock";',
+      },
+      {
+        path: 'native/windows-remote-desktop/worker_policy.cc',
+        needle: 'ShouldQueuePendingUnlockRequest(',
+      },
+      {
+        path: 'native/macos-remote-desktop/macos_remote_desktop_worker_main.mm',
+        needle: 'cached_unlock_configured',
       },
     ],
   },

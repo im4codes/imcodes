@@ -737,6 +737,9 @@ class WorkerTransportSink final : public macos::MacosTransportCallbackSink {
   void SetUnlockRequester(std::function<bool(bool reveal)> requester) {
     unlock_requester_ = std::move(requester);
   }
+  void SetUnlockConfigured(bool configured) noexcept {
+    unlock_configured_ = configured;
+  }
   // A reply from the daemon. `secret` is revealed only for a requested unlock
   // and is wiped here after it has been typed.
   void OnUnlockReply(bool configured, std::string sign_in);
@@ -2248,6 +2251,11 @@ void WorkerTransportSink::HandleDataChannelMessage(
                                   *message.control.display_id);
       }
     } else if (kind == "unlock") {
+      if (authority->mode != imcodes::rd::kControlMode ||
+          session_->state() != rd::common::SessionState::kControlling) {
+        (void)SendControlRejected(kind, imcodes::rd::kRejectNotPermitted);
+        return;
+      }
       // Same bounds as Windows: only on the lock screen, only with a stored
       // secret, one attempt in flight, at most ten a minute.
       const std::int64_t now_ms = SampleNow().monotonic_ms;
@@ -2587,6 +2595,7 @@ class WorkerRouteTable final : public macos::HostCommandSessionSeam {
       out.push_back(route.get());
     return out;
   }
+  [[nodiscard]] WorkerRoute* spare() const noexcept { return spare_.get(); }
   [[nodiscard]] std::vector<macos::MacosRemoteDesktopSession*> sessions()
       const {
     std::vector<macos::MacosRemoteDesktopSession*> out;
@@ -3048,6 +3057,8 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
                                        kDaemonDisplayTimeoutMs);
   std::uint64_t display_nonce = 0;
 
+  std::optional<bool> cached_unlock_configured;
+  std::int64_t last_unlock_query_ms = -60'000;
   std::uint64_t unlock_request_id = 0;
   const auto send_unlock_request = [&](bool reveal) {
     std::string frame;
@@ -3250,6 +3261,9 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
                       route->disclosure.get());
     route->sink->BindVideo(route->media_binder->raw_video(), video_log);
     route->sink->SetUnlockRequester(send_unlock_request);
+    if (cached_unlock_configured.has_value()) {
+      route->sink->SetUnlockConfigured(*cached_unlock_configured);
+    }
     SessionSeamAdapter::ReadinessAttestor readiness_attestor;
     if (session_binding.session_type == macos::kSessionTypeLoginWindow) {
       if (!authenticated_peer.has_value()) {
@@ -3286,6 +3300,11 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
     route.negotiation_started_ms = SampleNow().monotonic_ms;
     if (privacy_shielded)
       route.session->SetPrivacyShield(true);
+    if (cached_unlock_configured.has_value()) {
+      route.sink->SetUnlockConfigured(*cached_unlock_configured);
+    }
+    last_unlock_query_ms = route.negotiation_started_ms;
+    (void)send_unlock_request(false);
   });
   // The first route is composed now, before anyone asks, exactly as the
   // single-viewer worker always was: the first viewer waits for nothing.
@@ -3336,7 +3355,6 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
   // that DID start but got stuck) while never arming for a worker nothing has
   // ever addressed.
   constexpr std::int64_t kConnectionEstablishTimeoutMs = 60'000;
-  std::int64_t last_unlock_query_ms = -60'000;
   // A lifted shield is proven by a real frame encoded after the lift; the
   // reply waits for it.
   struct PendingPrivacyRelease {
@@ -3560,6 +3578,10 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
           status = EX_PROTOCOL;
           running = false;
           break;
+        }
+        cached_unlock_configured = reply.configured;
+        if (WorkerRoute* spare = routes.spare(); spare != nullptr) {
+          spare->sink->SetUnlockConfigured(reply.configured);
         }
         // The stored sign-in goes to the one route that asked for it; the
         // others learn only whether one is configured.

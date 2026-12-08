@@ -4358,18 +4358,22 @@ export function RemoteDesktopPanel({
               onClick={() => setMobileInputMode('mouse')}
             >{t('remote_desktop.mouse_mode')}</button>
           </div>
-          {snapshot.signInScreen && (
-            <button
-              type="button"
-              class="remote-desktop-unlock-trigger"
-              disabled={!snapshot.inputEnabled || !snapshot.unlockAvailable}
-              title={inputBlockedHint()
-                ?? (snapshot.unlockAvailable
-                  ? t('remote_desktop.unlock_hint')
-                  : t('remote_desktop.unlock_unconfigured'))}
-              onClick={() => { clientRef.current?.requestUnlock(); }}
-            >{t('remote_desktop.unlock')}</button>
-          )}
+          {snapshot.signInScreen && (() => {
+            const unlockReady = snapshot.unlockEnabled ?? snapshot.inputEnabled;
+            return (
+              <button
+                type="button"
+                class="remote-desktop-unlock-trigger"
+                disabled={!unlockReady || !snapshot.unlockAvailable}
+                title={!unlockReady
+                  ? inputBlockedHint()
+                  : (snapshot.unlockAvailable
+                    ? t('remote_desktop.unlock_hint')
+                    : t('remote_desktop.unlock_unconfigured'))}
+                onClick={() => { clientRef.current?.requestUnlock(); }}
+              >{t('remote_desktop.unlock')}</button>
+            );
+          })()}
           <div class="remote-desktop-quick-input" ref={quickInputTriggerRef}>
             <button
               type="button"

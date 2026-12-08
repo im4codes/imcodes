@@ -138,6 +138,26 @@ bool ShouldAcceptUnlockRequest(bool secret_configured,
          session_locked;
 }
 
+bool ShouldQueuePendingUnlockRequest(bool secret_configured,
+                                     bool controller_present,
+                                     bool session_locked) {
+  return secret_configured && controller_present && session_locked;
+}
+
+PendingUnlockDecision EvaluatePendingUnlock(int64_t deadline_ms,
+                                            int64_t now_ms,
+                                            bool secret_configured,
+                                            bool controller_present,
+                                            bool input_ready,
+                                            bool session_locked) {
+  if (deadline_ms <= 0 || !secret_configured || !controller_present ||
+      !session_locked || now_ms > deadline_ms) {
+    return PendingUnlockDecision::kNone;
+  }
+  return input_ready ? PendingUnlockDecision::kExecute
+                     : PendingUnlockDecision::kWait;
+}
+
 bool ClipboardAllowedOnDesktop(const std::wstring& desktop) {
   return desktop == L"Default";
 }

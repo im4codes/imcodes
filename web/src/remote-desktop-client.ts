@@ -140,6 +140,8 @@ export interface RemoteDesktopSnapshot {
   mode: RemoteDesktopAccessMode;
   inputEpoch: number;
   inputEnabled: boolean;
+  /** True when control channels and active control authority allow sending unlock. */
+  unlockEnabled?: boolean;
   /** Capability advertised by the current worker; absent on older workers. */
   atomicButtonClick?: boolean;
   /** The worker honours viewer quality preferences (older workers do not). */
@@ -801,6 +803,7 @@ export class RemoteDesktopClient {
     mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
     inputEpoch: 0,
     inputEnabled: false,
+    unlockEnabled: false,
     displays: [],
     layoutRevision: 1,
     stream: null,
@@ -867,7 +870,7 @@ export class RemoteDesktopClient {
     this.publish({ modeError: undefined });
     if (mode === REMOTE_DESKTOP_ACCESS_MODE.VIEW) {
       this.releaseAll();
-      this.publish({ inputEnabled: false });
+      this.publish({ inputEnabled: false, unlockEnabled: false });
     }
     const sent = this.signaling.send({
       type: REMOTE_DESKTOP_MSG.MODE_SET,
@@ -1139,11 +1142,24 @@ export class RemoteDesktopClient {
    * so the operator keeps a way to say "try again" — and gets told when the
    * node refuses instead of watching another click disappear.
    */
+  private computeUnlockEnabled(
+    mode: RemoteDesktopAccessMode,
+    inputEpoch: number,
+    inputBlocked?: RemoteDesktopInputBlocked,
+  ): boolean {
+    return this.channelsReady
+      && mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL
+      && inputEpoch > 0
+      && inputBlocked !== REMOTE_DESKTOP_INPUT_BLOCKED.NO_CONTROL
+      && inputBlocked !== REMOTE_DESKTOP_INPUT_BLOCKED.CHANNELS;
+  }
+
   requestUnlock(): boolean {
-    if (!this.snapshot.inputEnabled || !this.snapshot.unlockAvailable) {
+    const unlockReady = this.snapshot.unlockEnabled ?? this.snapshot.inputEnabled;
+    if (!unlockReady || !this.snapshot.unlockAvailable) {
       this.publishControlRejection(
         REMOTE_DESKTOP_CONTROL_KIND.UNLOCK,
-        this.snapshot.inputEnabled
+        unlockReady
           ? REMOTE_DESKTOP_CONTROL_REJECTION.UNLOCK_UNAVAILABLE
           : REMOTE_DESKTOP_CONTROL_REJECTION.NOT_PERMITTED,
       );
@@ -1537,7 +1553,7 @@ export class RemoteDesktopClient {
       this.createDataChannels(peer);
       // Do not publish PREPARING/CONNECTING/RECONNECTING: the existing stream
       // and its last frame remain mounted until the replacement sends frames.
-      this.publish({ inputEnabled: false });
+      this.publish({ inputEnabled: false, unlockEnabled: false });
       this.requirePresentedFrameForCurrentTopology();
       const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true });
       if (this.stopped || this.peer !== peer || !this.authorityReady()) return;
@@ -1618,6 +1634,11 @@ export class RemoteDesktopClient {
         mode: message.mode,
         inputEpoch: message.inputEpoch,
         inputEnabled: preserveDirectControl ? this.snapshot.inputEnabled : false,
+        unlockEnabled: this.computeUnlockEnabled(
+          message.mode,
+          message.inputEpoch,
+          preserveDirectControl ? this.snapshot.inputBlocked : undefined,
+        ),
       });
       this.signalingStableState = null;
       if (isOpen(this.controlChannel)) {
@@ -1711,6 +1732,7 @@ export class RemoteDesktopClient {
         mode: message.mode,
         inputEpoch: message.inputEpoch,
         inputEnabled: false,
+        unlockEnabled: this.computeUnlockEnabled(message.mode, message.inputEpoch),
         modeError: undefined,
       });
       this.pendingModeRequest = null;
@@ -1737,6 +1759,11 @@ export class RemoteDesktopClient {
         inputEnabled: this.channelsReady
           && this.workerInputEnabled
           && message.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        unlockEnabled: this.computeUnlockEnabled(
+          message.mode,
+          message.inputEpoch,
+          message.inputBlocked,
+        ),
         atomicButtonClick: message.atomicButtonClick === true,
         qualityPreferenceSupported: message.qualityPreference === true,
         qualityUltraSupported: message.qualityUltra === true,
@@ -1792,6 +1819,7 @@ export class RemoteDesktopClient {
       mode: authority.mode,
       inputEpoch: authority.inputEpoch,
       inputEnabled: false,
+      unlockEnabled: false,
       audioStream: null,
     });
     const peer = (this.deps.createPeer ?? ((configuration) => new RTCPeerConnection(configuration)))({
@@ -2221,6 +2249,13 @@ export class RemoteDesktopClient {
         && this.presentedDisplayId === this.snapshot.selectedDisplayId
         && this.snapshot.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL
         && this.snapshot.inputEpoch > 0,
+      unlockEnabled: this.computeUnlockEnabled(
+        this.snapshot.mode,
+        this.snapshot.inputEpoch,
+        this.channelsReady && this.snapshot.inputBlocked === REMOTE_DESKTOP_INPUT_BLOCKED.CHANNELS
+          ? undefined
+          : this.snapshot.inputBlocked,
+      ),
     });
   }
 
@@ -2451,7 +2486,7 @@ export class RemoteDesktopClient {
       this.pendingIceRestart = true;
       this.releaseAll();
       this.workerInputEnabled = false;
-      this.publish({ state: REMOTE_DESKTOP_STATE.RECONNECTING, inputEnabled: false });
+      this.publish({ state: REMOTE_DESKTOP_STATE.RECONNECTING, inputEnabled: false, unlockEnabled: false });
       return;
     }
     if (this.stopped || this.peer !== peer || !this.authorityReady()
@@ -2477,6 +2512,7 @@ export class RemoteDesktopClient {
     this.publish({
       state: REMOTE_DESKTOP_STATE.RECONNECTING,
       inputEnabled: false,
+      unlockEnabled: false,
       reconnectCount: this.iceRestartCount,
     });
     try {
@@ -2595,7 +2631,7 @@ export class RemoteDesktopClient {
       ...(this.signalingStableState === null
         ? { state: REMOTE_DESKTOP_STATE.RECONNECTING }
         : {}),
-      ...(directPeerHealthy ? {} : { inputEnabled: false }),
+      ...(directPeerHealthy ? {} : { inputEnabled: false, unlockEnabled: false }),
       reconnectCount: this.signalingReconnectAttempts + 1,
     });
     this.scheduleSignalingReconnect();
@@ -2939,6 +2975,7 @@ export class RemoteDesktopClient {
       state: REMOTE_DESKTOP_STATE.FAILED,
       error: reason,
       inputEnabled: false,
+      unlockEnabled: false,
       ...(retryable === undefined ? {} : { retryable }),
     });
     this.teardown(reason);
@@ -2996,6 +3033,7 @@ export class RemoteDesktopClient {
         ? REMOTE_DESKTOP_STATE.STOPPED
         : REMOTE_DESKTOP_STATE.FAILED,
       inputEnabled: false,
+      unlockEnabled: false,
       stream: null,
       audioStream: null,
       audioEnabled: false,

@@ -145,6 +145,32 @@ bool ShouldAcceptUnlockRequest(bool secret_configured,
                                bool input_ready,
                                bool session_locked);
 
+inline constexpr int64_t kPendingUnlockWindowMs = 3000;
+
+enum class PendingUnlockDecision {
+  kNone,
+  kWait,
+  kExecute,
+};
+
+/**
+ * Whether an explicit unlock request arriving during a transient desktop
+ * switch (`!input_ready`) should be held briefly instead of rejected.
+ */
+bool ShouldQueuePendingUnlockRequest(bool secret_configured,
+                                     bool controller_present,
+                                     bool session_locked);
+
+/**
+ * Resolve a queued manual unlock request on a later maintenance tick.
+ */
+PendingUnlockDecision EvaluatePendingUnlock(int64_t deadline_ms,
+                                            int64_t now_ms,
+                                            bool secret_configured,
+                                            bool controller_present,
+                                            bool input_ready,
+                                            bool session_locked);
+
 // The clipboard belongs to the signed-in user's own desktop and must never be
 // readable while the sign-in/lock desktop is up, whatever launched the worker.
 bool ClipboardAllowedOnDesktop(const std::wstring& desktop);

@@ -189,6 +189,34 @@ TEST(WorkerPolicyTest, LetsAControllerRetryTheUnlockItAskedFor) {
   EXPECT_FALSE(ShouldAcceptUnlockRequest(true, true, true, false));
 }
 
+TEST(WorkerPolicyTest,
+     QueuesAndResolvesPendingManualUnlockAcrossTransientDesktopSwitch) {
+  EXPECT_TRUE(ShouldQueuePendingUnlockRequest(true, true, true));
+  EXPECT_FALSE(ShouldQueuePendingUnlockRequest(false, true, true));
+  EXPECT_FALSE(ShouldQueuePendingUnlockRequest(true, false, true));
+  EXPECT_FALSE(ShouldQueuePendingUnlockRequest(true, true, false));
+
+  constexpr int64_t kDeadline = 5'000;
+  EXPECT_EQ(
+      EvaluatePendingUnlock(kDeadline, 4'000, true, true, false, true),
+      PendingUnlockDecision::kWait);
+  EXPECT_EQ(
+      EvaluatePendingUnlock(kDeadline, 4'500, true, true, true, true),
+      PendingUnlockDecision::kExecute);
+  EXPECT_EQ(
+      EvaluatePendingUnlock(kDeadline, 5'001, true, true, true, true),
+      PendingUnlockDecision::kNone);
+  EXPECT_EQ(
+      EvaluatePendingUnlock(kDeadline, 4'500, true, true, true, false),
+      PendingUnlockDecision::kNone);
+  EXPECT_EQ(
+      EvaluatePendingUnlock(kDeadline, 4'500, true, false, true, true),
+      PendingUnlockDecision::kNone);
+  EXPECT_EQ(
+      EvaluatePendingUnlock(kDeadline, 4'500, false, true, true, true),
+      PendingUnlockDecision::kNone);
+}
+
 TEST(WorkerPolicyTest, KeepsTheClipboardOnTheSignedInDesktopOnly) {
   EXPECT_TRUE(ClipboardAllowedOnDesktop(L"Default"));
   EXPECT_FALSE(ClipboardAllowedOnDesktop(L"Winlogon"));

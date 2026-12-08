@@ -1484,6 +1484,109 @@ describe('RemoteDesktopClient', () => {
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
   });
 
+  it('allows unlock before FRAME_PRESENTED once control channels are open and enforces control/availability gates', async () => {
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    const client = new RemoteDesktopClient('controlled-win', { onSnapshot: vi.fn() }, {
+      fetchTicket: async () => 'ticket-unlock-fast',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: () => {
+        peer = new FakePeer();
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.start();
+    const start = JSON.parse(socket.sent[0]!) as { requestId: string };
+    const authority = {
+      requestId: start.requestId,
+      sessionId: 'session_12345678',
+      capability: 'a'.repeat(43),
+    };
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+      ...authority,
+      expiresAt: Date.now() + 60_000,
+      leaseExpiresAt: Date.now() + 15_000,
+      daemonGeneration: 7,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      iceServers: ['stun:stun.example.test:3478'],
+    });
+    await vi.waitFor(() => expect(peer).toBeDefined());
+    const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+    const keyboard = peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!;
+    const pointer = peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!;
+    control.open();
+    keyboard.open();
+    pointer.open();
+
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...authority,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      inputEnabled: false,
+      inputBlocked: 'awaiting_frame',
+      signInScreen: true,
+      unlockAvailable: true,
+    });
+    await vi.waitFor(() => expect(client.current().unlockEnabled).toBe(true));
+    expect(client.current().inputEnabled).toBe(false);
+
+    // Unlock must work immediately before FRAME_PRESENTED arrives.
+    expect(client.requestUnlock()).toBe(true);
+    expect(JSON.parse(control.sent[control.sent.length - 1]!)).toMatchObject({
+      type: REMOTE_DESKTOP_DATA_MSG.CONTROL,
+      kind: REMOTE_DESKTOP_CONTROL_KIND.UNLOCK,
+      sessionId: authority.sessionId,
+      inputEpoch: 1,
+    });
+
+    // If unlockAvailable is false while unlockEnabled is true, reject with UNLOCK_UNAVAILABLE.
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...authority,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      inputEnabled: false,
+      inputBlocked: 'awaiting_frame',
+      signInScreen: true,
+      unlockAvailable: false,
+    });
+    await vi.waitFor(() => expect(client.current().unlockAvailable).toBe(false));
+    expect(client.requestUnlock()).toBe(false);
+    expect(client.current().controlRejection).toMatchObject({
+      kind: REMOTE_DESKTOP_CONTROL_KIND.UNLOCK,
+      reason: REMOTE_DESKTOP_CONTROL_REJECTION.UNLOCK_UNAVAILABLE,
+    });
+
+    // Switching to VIEW mode must drop unlockEnabled and reject with NOT_PERMITTED.
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.MODE_STATE,
+      ...authority,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+      inputEpoch: 2,
+      reason: REMOTE_DESKTOP_MODE_REASON.USER_SELECTED,
+    });
+    await vi.waitFor(() => expect(client.current().mode).toBe(REMOTE_DESKTOP_ACCESS_MODE.VIEW));
+    expect(client.current().unlockEnabled).toBe(false);
+    expect(client.requestUnlock()).toBe(false);
+    expect(client.current().controlRejection).toMatchObject({
+      kind: REMOTE_DESKTOP_CONTROL_KIND.UNLOCK,
+      reason: REMOTE_DESKTOP_CONTROL_REJECTION.NOT_PERMITTED,
+    });
+    client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
   it('marks retry starts with a bounded reconnect attempt', async () => {
     let socket!: FakeSocket;
     const client = new RemoteDesktopClient('controlled-win', { onSnapshot: vi.fn() }, {
