@@ -621,25 +621,11 @@ impl EdgeRemoteDesktopBridge {
     pub async fn set_paused(&self, paused: bool) -> Result<(), String> {
         let _guard = self.inner.pause_mutation_lock.lock().await;
         if paused {
-            self.inner.access_paused.store(true, Ordering::SeqCst);
             pause_and_stop_all_locked(&self.inner).await;
             persist_access_paused(&self.inner.cfg.state_dir, true)?;
         } else {
             persist_access_paused(&self.inner.cfg.state_dir, false)?;
-            let handle_opt = {
-                let guard = self.inner.worker_handle.lock().await;
-                guard.as_ref().filter(|h| !h.is_closed()).cloned()
-            };
-            {
-                let _core = self.inner.core.lock().await;
-                self.inner.access_paused.store(false, Ordering::SeqCst);
-                if let Some(ref handle) = handle_opt {
-                    let _ = handle.send(json!({
-                        "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
-                        "paused": false,
-                    }));
-                }
-            }
+            resume_access_locked(&self.inner).await;
         }
         let next = *self.inner.cap_version_tx.borrow() + 1;
         let _ = self.inner.cap_version_tx.send(next);
@@ -786,10 +772,9 @@ fn stop_commands_in_core_locked(
 }
 
 async fn pause_and_stop_all_locked(inner: &Arc<BridgeInner>) {
-    let handle_opt = {
-        let guard = inner.worker_handle.lock().await;
-        guard.as_ref().filter(|h| !h.is_closed()).cloned()
-    };
+    // Consistent short-lock order: worker_handle -> core.
+    let wh = inner.worker_handle.lock().await;
+    let handle_opt = wh.as_ref().filter(|h| !h.is_closed()).cloned();
     let mut core = inner.core.lock().await;
     inner.access_paused.store(true, Ordering::SeqCst);
     let commands = core.all_stop_commands();
@@ -798,6 +783,20 @@ async fn pause_and_stop_all_locked(inner: &Arc<BridgeInner>) {
         let _ = handle.send(json!({
             "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
             "paused": true,
+        }));
+    }
+}
+
+async fn resume_access_locked(inner: &Arc<BridgeInner>) {
+    // Consistent short-lock order: worker_handle -> core.
+    let wh = inner.worker_handle.lock().await;
+    let handle_opt = wh.as_ref().filter(|h| !h.is_closed()).cloned();
+    let _core = inner.core.lock().await;
+    inner.access_paused.store(false, Ordering::SeqCst);
+    if let Some(ref handle) = handle_opt {
+        let _ = handle.send(json!({
+            "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
+            "paused": false,
         }));
     }
 }
@@ -1260,8 +1259,14 @@ async fn ensure_worker_started(
 
     *inner.worker_nonce.lock().await = nonce;
     {
+        // Hold worker_handle -> core across initial access_state publish + handle install
+        // so pause/resume transitions cannot split between reading access_paused and registering handle.
         let mut wh = inner.worker_handle.lock().await;
-        if inner.access_paused.load(Ordering::SeqCst) {
+        let paused_now = {
+            let _core = inner.core.lock().await;
+            inner.access_paused.load(Ordering::SeqCst)
+        };
+        if paused_now {
             let _ = handle.send(json!({
                 "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
                 "paused": true,
@@ -1487,12 +1492,10 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
 
     // Keep `core` locked across pause admission check, `track_command`, `worker_handle.send`,
     // and fence promotion so `set_paused(true)` and `PREPARE` admission are strictly linearized.
+    // Reservation release is handled once per failure arm in `match send_outcome` below.
     let send_outcome = {
         let mut core = inner.core.lock().await;
         if !is_teardown && inner.access_paused.load(Ordering::SeqCst) {
-            if item.has_prepare_reservation {
-                release_prepare_reservation(inner, &sid);
-            }
             Err(Err("access_paused"))
         } else {
             match core.track_command(&cmd, conn_gen, worker_pid, Instant::now()) {
@@ -5716,6 +5719,179 @@ mod tests {
                     .await
                     .active_session_ids()
                     .contains("sess_after_resume")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_resume_and_worker_install_converge_to_unpaused_worker_state_and_conserve_reservations() {
+        let dir = std::env::temp_dir().join(format!("imcodes-rd-resume-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let start_entered = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+
+        struct GateResumeLauncher {
+            inner: DuplexTestLauncher,
+            start_entered: Arc<tokio::sync::Notify>,
+            allow_finish: Arc<tokio::sync::Notify>,
+        }
+
+        impl WorkerLauncher for GateResumeLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let start_entered = self.start_entered.clone();
+                let allow_finish = self.allow_finish.clone();
+                let fut = self.inner.start_worker(connection_generation, event_tx);
+                Box::pin(async move {
+                    start_entered.notify_one();
+                    allow_finish.notified().await;
+                    fut.await
+                })
+            }
+
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(GateResumeLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(vec!["remote.desktop.windows.h264.v2".into()])),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_recorded_commands(recorded.clone()),
+            start_entered: start_entered.clone(),
+            allow_finish: allow_finish.clone(),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            cred,
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Queue TWO PREPARE items for the same session_id while worker startup is suspended:
+        // prepare_counts["sess_dup"] == 2 initially.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_dup"),
+            &out_tx,
+            &auth_rx,
+        ));
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_dup"),
+            &out_tx,
+            &auth_rx,
+        ));
+        start_entered.notified().await;
+        assert_eq!(
+            bridge.inner.fence.lock().unwrap().prepare_counts.get("sess_dup").copied(),
+            Some(2),
+            "both queued PREPAREs must hold independent reservations"
+        );
+
+        // Pause while slow worker start is in flight, then resume right around handle install.
+        bridge.set_paused(true).await.unwrap();
+        let bridge_resume = bridge.clone();
+        let resume_task = tokio::spawn(async move {
+            bridge_resume.set_paused(false).await.unwrap();
+        });
+        allow_finish.notify_one();
+        resume_task.await.unwrap();
+
+        // Wait for both queued items on sess_dup to finish processing.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let remaining = bridge
+                    .inner
+                    .fence
+                    .lock()
+                    .unwrap()
+                    .prepare_counts
+                    .get("sess_dup")
+                    .copied()
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Conservation check: neither item double-decremented nor leaked reservation.
+        assert!(bridge
+            .inner
+            .fence
+            .lock()
+            .unwrap()
+            .prepare_counts
+            .is_empty());
+
+        // Wait briefly for worker pipe reader to record all IPC frames, then check final
+        // local_access_state on the installed worker handle is consistent with !is_paused().
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let recs = recorded.lock().unwrap().clone();
+        let access_states: Vec<bool> = recs
+            .iter()
+            .filter(|v| {
+                v.get("type").and_then(|t| t.as_str()) == Some(REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG)
+            })
+            .filter_map(|v| v.get("paused").and_then(|p| p.as_bool()))
+            .collect();
+        if let Some(&last_state) = access_states.last() {
+            assert!(
+                !last_state,
+                "installed worker must never retain stale paused=true after concurrent resume: {access_states:?}"
+            );
+        }
+
+        // Clean drain of any terminal emitted before resume took effect
+        while out_rx.try_recv().is_ok() {}
+        assert!(!bridge.is_paused());
+
+        // Subsequent PREPARE succeeds cleanly
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sess_post_resume"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bridge
+                    .inner
+                    .core
+                    .lock()
+                    .await
+                    .active_session_ids()
+                    .contains("sess_post_resume")
                 {
                     break;
                 }

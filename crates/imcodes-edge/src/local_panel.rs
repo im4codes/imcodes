@@ -288,6 +288,52 @@ fn open_safe_contained_regular_file(
     None
 }
 
+fn read_single_bounded_log(
+    state_dir: &Path,
+    parts: &[&str],
+    max_bytes: usize,
+) -> Option<(String, bool, bool)> {
+    let (mut file, total_bytes) = open_safe_contained_regular_file(state_dir, parts)?;
+    if total_bytes == 0 {
+        return Some((String::new(), false, true));
+    }
+    let max_u64 = max_bytes as u64;
+    let truncated = total_bytes > max_u64;
+    let read_bytes = total_bytes.min(max_u64) as usize;
+    let start_offset = total_bytes.saturating_sub(read_bytes as u64);
+    file.seek(SeekFrom::Start(start_offset)).ok()?;
+    let mut buf = Vec::with_capacity(read_bytes);
+    let mut remaining = read_bytes;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(_) => break,
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let slice = if truncated {
+        // Conservatively drop any incomplete leading line (or partial record with no newline
+        // inside the window) so truncated prefixes cannot bypass line/key redaction.
+        match raw.find('\n') {
+            Some(pos) if pos + 1 < raw.len() => &raw[pos + 1..],
+            _ => return Some((String::new(), true, false)),
+        }
+    } else {
+        raw.as_ref()
+    };
+    Some((
+        redact_remote_desktop_local_secrets(slice, true),
+        truncated,
+        false,
+    ))
+}
+
 fn read_bounded_tail_log(state_dir: &Path) -> Result<LocalDaemonLogs, OpenError> {
     const CANDIDATES: &[(&[&str], &str)] = &[
         (&["logs", "edge-node.log"], "logs/edge-node.log"),
@@ -297,63 +343,69 @@ fn read_bounded_tail_log(state_dir: &Path) -> Result<LocalDaemonLogs, OpenError>
         (&["daemon.log"], "daemon.log"),
     ];
 
+    let mut first_empty_label: Option<String> = None;
+    let mut non_empty: Vec<(&str, String, bool)> = Vec::new();
     for (parts, label) in CANDIDATES {
-        let Some((mut file, total_bytes)) = open_safe_contained_regular_file(state_dir, parts) else {
+        let Some((text, truncated, is_empty_file)) =
+            read_single_bounded_log(state_dir, parts, DAEMON_LOGS_MAX_CHARS)
+        else {
             continue;
         };
-        if total_bytes == 0 {
-            return Ok(LocalDaemonLogs {
-                text: String::new(),
-                truncated: false,
-                source: Some((*label).to_string()),
-            });
-        }
-        let max_bytes = DAEMON_LOGS_MAX_CHARS as u64;
-        let truncated = total_bytes > max_bytes;
-        let read_bytes = total_bytes.min(max_bytes) as usize;
-        let start_offset = total_bytes.saturating_sub(read_bytes as u64);
-        if file.seek(SeekFrom::Start(start_offset)).is_err() {
+        if is_empty_file {
+            if first_empty_label.is_none() {
+                first_empty_label = Some((*label).to_string());
+            }
             continue;
         }
-        let mut buf = Vec::with_capacity(read_bytes);
-        let mut remaining = read_bytes;
-        let mut chunk = [0u8; 8192];
-        while remaining > 0 {
-            let to_read = remaining.min(chunk.len());
-            match file.read(&mut chunk[..to_read]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    remaining -= n;
-                }
-                Err(_) => break,
-            }
-        }
-        let raw = String::from_utf8_lossy(&buf);
-        let slice = if truncated {
-            if let Some(pos) = raw.find('\n') {
-                if pos + 1 < raw.len() {
-                    &raw[pos + 1..]
-                } else {
-                    raw.as_ref()
-                }
-            } else {
-                raw.as_ref()
-            }
-        } else {
-            raw.as_ref()
-        };
+        non_empty.push((*label, text, truncated));
+    }
+
+    if non_empty.is_empty() {
         return Ok(LocalDaemonLogs {
-            text: redact_remote_desktop_local_secrets(slice, true),
-            truncated,
-            source: Some((*label).to_string()),
+            text: String::new(),
+            truncated: false,
+            source: first_empty_label,
         });
     }
 
+    if non_empty.len() == 1 {
+        let (label, text, truncated) = non_empty.into_iter().next().unwrap();
+        let over_limit = text.chars().count() > DAEMON_LOGS_MAX_CHARS;
+        return Ok(LocalDaemonLogs {
+            text: truncate_tail_chars(&text, DAEMON_LOGS_MAX_CHARS),
+            truncated: truncated || over_limit,
+            source: Some(label.to_string()),
+        });
+    }
+
+    let mut sources = Vec::with_capacity(non_empty.len());
+    let mut combined = String::new();
+    let mut any_truncated = false;
+    for (idx, (label, text, truncated)) in non_empty.into_iter().enumerate() {
+        sources.push(label);
+        any_truncated |= truncated;
+        if idx > 0 {
+            combined.push('\n');
+        }
+        combined.push_str("=== ");
+        combined.push_str(label);
+        combined.push_str(" ===\n");
+        combined.push_str(&text);
+    }
+    let over_limit = combined.chars().count() > DAEMON_LOGS_MAX_CHARS;
+    let bounded = if over_limit {
+        let tail = truncate_tail_chars(&combined, DAEMON_LOGS_MAX_CHARS);
+        match tail.find('\n') {
+            Some(pos) if pos + 1 < tail.len() => tail[pos + 1..].to_string(),
+            _ => String::new(),
+        }
+    } else {
+        combined
+    };
     Ok(LocalDaemonLogs {
-        text: String::new(),
-        truncated: false,
-        source: None,
+        text: bounded,
+        truncated: any_truncated || over_limit,
+        source: Some(sources.join(", ")),
     })
 }
 
@@ -1966,7 +2018,7 @@ mod tests {
         assert!(norm_text.contains("/bind/[REDACTED]"));
         assert!(norm_text.contains("Bearer [REDACTED]"));
 
-        // Oversized log (>65536 bytes) returns bounded tail with truncated=true and clean line start
+        // Oversized log (>65536 bytes) with complete lines returns bounded tail with truncated=true and clean line start
         let mut large_log = "first-line-should-be-dropped-before-tail\n".to_string();
         large_log.push_str(&"A".repeat(DAEMON_LOGS_MAX_CHARS + 512));
         large_log.push_str("\ntail line password=secret_pw_99\n");
@@ -1984,6 +2036,52 @@ mod tests {
         assert!(!trunc_text.contains("secret_pw_99"));
         assert!(trunc_text.contains("tail line"));
         assert!(trunc_text.len() <= DAEMON_LOGS_MAX_CHARS);
+
+        // Truncated log without any newline boundary (so prefix could cut inside a secret key)
+        // must conservatively drop the incomplete record instead of returning raw partial bytes.
+        let mut single_line = "B".repeat(DAEMON_LOGS_MAX_CHARS + 256);
+        single_line.push_str("Bearer partial_unredacted_secret");
+        std::fs::write(&log_path, single_line.as_bytes()).unwrap();
+        let (code, _, single_line_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let single_json: Value = serde_json::from_str(&single_line_logs).unwrap();
+        assert_eq!(single_json["truncated"], true);
+        assert_eq!(single_json["text"], "");
+
+        // Empty stdout (edge-node.log) must not mask non-empty stderr (edge-node.err.log),
+        // and coexisting non-empty stdout + stderr logs are both surfaced cleanly.
+        let err_log_path = dir.join("edge-node.err.log");
+        std::fs::write(&log_path, b"").unwrap();
+        std::fs::write(&err_log_path, b"stderr diagnostic Bearer err_secret_1\n").unwrap();
+        let (code, _, err_only_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let err_only_json: Value = serde_json::from_str(&err_only_logs).unwrap();
+        assert_eq!(err_only_json["source"], "edge-node.err.log");
+        let err_only_text = err_only_json["text"].as_str().unwrap();
+        assert!(err_only_text.contains("stderr diagnostic"));
+        assert!(!err_only_text.contains("err_secret_1"));
+
+        std::fs::write(&log_path, b"stdout line token=stdout_tok_1\n").unwrap();
+        let (code, _, both_logs) = send_raw_http(
+            addr,
+            &format!("GET /api/daemon/logs HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let both_json: Value = serde_json::from_str(&both_logs).unwrap();
+        let both_text = both_json["text"].as_str().unwrap();
+        assert!(both_text.contains("stdout line"));
+        assert!(both_text.contains("stderr diagnostic"));
+        assert!(!both_text.contains("stdout_tok_1"));
+        assert!(!both_text.contains("err_secret_1"));
 
         // Pause via HTTP updates persisted EdgeRemoteDesktopBridge capabilities
         let pause_body = r#"{"action":"pause"}"#;
