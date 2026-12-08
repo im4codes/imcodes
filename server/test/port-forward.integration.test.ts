@@ -573,12 +573,18 @@ describe('PostgreSQL port-forward cross-layer multi-pod integration', () => {
     const { tunnel: t2 } = await open2.json() as { tunnel: { tunnelId: string } };
     targetCtlConnected = false;
     podTarget.onDaemonDisconnected(ctl1.serverId, 1);
-    await new Promise((r) => setTimeout(r, 120));
-    const t2Row = await db.queryOne<{ status: string }>(
-      `SELECT status FROM port_forward_tunnels WHERE tunnel_id = $1`,
-      [t2.tunnelId],
-    );
-    expect(t2Row?.status).toBe('closed');
+    const disconnectDeadline = Date.now() + 5_000;
+    let t2Status: string | undefined;
+    while (Date.now() < disconnectDeadline) {
+      const t2Row = await db.queryOne<{ status: string }>(
+        `SELECT status FROM port_forward_tunnels WHERE tunnel_id = $1`,
+        [t2.tunnelId],
+      );
+      t2Status = t2Row?.status;
+      if (t2Status === 'closed' && listenEngine.listTunnels().length === 0) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(t2Status).toBe('closed');
     expect(listenEngine.listTunnels()).toHaveLength(0);
   });
 });
