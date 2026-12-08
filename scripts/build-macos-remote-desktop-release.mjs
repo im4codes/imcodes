@@ -29,7 +29,7 @@ import {
   buildMacosRemoteDesktopManifest,
   verifyBuiltMacosRemoteDesktopComponent,
 } from './macos-remote-desktop-build.mjs';
-import { notarizeExecutable, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import { notarizeExecutableAsync, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import { isModuleEntry } from './module-entry.mjs';
 // From the packaging module, not the TypeScript originals: this runs as
 // `node scripts/build-macos-remote-desktop-release.mjs` on a build machine,
@@ -123,17 +123,19 @@ export function signComponent(component, executablePath, dependencies = {}) {
  * executable is packed for the trip and the ticket record still describes the
  * executable.
  */
-export function notarizeComponents(input, dependencies = {}) {
-  const notarize = dependencies.notarize ?? notarizeExecutable;
+export async function notarizeComponents(input, dependencies = {}) {
+  const notarize = dependencies.notarize ?? notarizeExecutableAsync;
   const { artifactRoot, components, notaryCredentials } = input;
-  const evidence = {};
-  for (const component of components) {
-    evidence[component.kind] = notarize({
-      artifactPath: join(artifactRoot, component.fileName),
-      ...notaryCredentials,
-    });
-  }
-  return evidence;
+  const entries = await Promise.all(
+    components.map(async (component) => [
+      component.kind,
+      await notarize({
+        artifactPath: join(artifactRoot, component.fileName),
+        ...notaryCredentials,
+      }),
+    ]),
+  );
+  return Object.fromEntries(entries);
 }
 
 /**
@@ -181,6 +183,13 @@ export async function verifyComponents(plan, artifactRoot, dependencies = {}) {
 }
 
 export async function buildMacosRemoteDesktopRelease(input, dependencies = {}) {
+  const phase = input.phase ?? 'all';
+  if (phase !== 'all' && phase !== 'prepare' && phase !== 'finalize') {
+    throw new Error(`unsupported macOS remote-desktop release phase: ${String(phase)}`);
+  }
+  const runPrepare = phase === 'all' || phase === 'prepare';
+  const runFinalize = phase === 'all' || phase === 'finalize';
+
   const plan = await buildMacosRemoteDesktopBuildPlan({
     arch: input.arch,
     teamId: input.teamId,
@@ -188,25 +197,32 @@ export async function buildMacosRemoteDesktopRelease(input, dependencies = {}) {
     workerVersion: input.workerVersion,
   });
   const artifactRoot = resolve(input.artifactRoot);
-  await mkdir(artifactRoot, { recursive: true });
 
-  // Awaited, even though the built-in implementation is synchronous: a hook
-  // that silently ignores a returned promise runs the next stage against files
-  // that do not exist yet, and the failure surfaces as a missing artifact
-  // several steps later.
-  await (dependencies.compile ?? compileComponents)({
-    sdkRoot: resolve(input.sdkRoot),
-    artifactRoot,
-    arch: input.arch,
-    jobs: input.jobs,
-    hostToolchainRoot: input.hostToolchainRoot,
-    fileNames: plan.components.map((component) => component.fileName),
-  });
+  if (runPrepare) {
+    await mkdir(artifactRoot, { recursive: true });
 
-  for (const component of plan.components) {
-    await (dependencies.sign ?? signComponent)(
-      component, join(artifactRoot, component.fileName), dependencies,
-    );
+    // Awaited, even though the built-in implementation is synchronous: a hook
+    // that silently ignores a returned promise runs the next stage against files
+    // that do not exist yet, and the failure surfaces as a missing artifact
+    // several steps later.
+    await (dependencies.compile ?? compileComponents)({
+      sdkRoot: resolve(input.sdkRoot),
+      artifactRoot,
+      arch: input.arch,
+      jobs: input.jobs,
+      hostToolchainRoot: input.hostToolchainRoot,
+      fileNames: plan.components.map((component) => component.fileName),
+    });
+
+    for (const component of plan.components) {
+      await (dependencies.sign ?? signComponent)(
+        component, join(artifactRoot, component.fileName), dependencies,
+      );
+    }
+
+    if (!runFinalize) {
+      return { plan, artifactRoot };
+    }
   }
 
   const evidence = await (dependencies.notarizeAll ?? notarizeComponents)({
@@ -268,13 +284,19 @@ async function main() {
     if (!key || argv[index + 1] === undefined) {
       throw new Error(
         'usage: build-macos-remote-desktop-release.mjs --arch <arm64|x64> --sdk-root DIR '
-        + '--artifact-root DIR --worker-version V [--host-toolchain-root DIR] [--jobs N]',
+        + '--artifact-root DIR --worker-version V [--host-toolchain-root DIR] [--jobs N] '
+        + '[--phase <all|prepare|finalize>]',
       );
     }
     options[key] = argv[index + 1];
   }
+  const phase = options.phase ?? 'all';
+  if (phase !== 'all' && phase !== 'prepare' && phase !== 'finalize') {
+    throw new Error(`unsupported --phase value: ${String(phase)}`);
+  }
   const teamId = requireEnv('IMCODES_MACOS_TEAM_ID');
   const signingIdentity = requireEnv('IMCODES_MACOS_SIGNING_IDENTITY');
+  const needsNotary = phase !== 'prepare';
   const result = await buildMacosRemoteDesktopRelease({
     arch: options.arch,
     sdkRoot: options['sdk-root'],
@@ -282,16 +304,19 @@ async function main() {
     workerVersion: options['worker-version'],
     hostToolchainRoot: options['host-toolchain-root'],
     jobs: options.jobs === undefined ? undefined : Number(options.jobs),
+    phase,
     teamId,
     signingIdentity,
     // The same three names `macos-release-signing.mjs` already requires, so one
     // set of secrets serves the app bundle and the components.
-    notaryCredentials: {
+    notaryCredentials: needsNotary ? {
       apiKeyPath: requireEnv('IMCODES_MACOS_NOTARY_KEY_PATH'),
       apiKeyId: requireEnv('IMCODES_MACOS_NOTARY_KEY_ID'),
       apiIssuer: requireEnv('IMCODES_MACOS_NOTARY_ISSUER'),
-    },
-    toolchain: JSON.parse(readFileSync(join(resolve(options['sdk-root']), 'sdk-build.json'), 'utf8')).toolchain,
+    } : undefined,
+    toolchain: needsNotary
+      ? JSON.parse(readFileSync(join(resolve(options['sdk-root']), 'sdk-build.json'), 'utf8')).toolchain
+      : undefined,
   });
   process.stdout.write(`${result.artifactRoot}\n`);
 }

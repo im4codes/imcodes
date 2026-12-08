@@ -164,6 +164,28 @@ export function assertSigningMaterialRemoved(input) {
   }
 }
 
+async function runAsync(tool, args, options = {}) {
+  // Imported lazily so tests that mock `node:child_process` with only sync
+  // exports (e.g. `{ execFileSync }`) can still load this module cleanly.
+  const { execFile } = await import('node:child_process');
+  return new Promise((resolve, reject) => {
+    execFile(
+      tool,
+      args,
+      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, ...options },
+      (error, stdout, stderr) => {
+        if (error) {
+          if (error.stdout === undefined) error.stdout = stdout ?? '';
+          if (error.stderr === undefined) error.stderr = stderr ?? '';
+          reject(error);
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
+      },
+    );
+  });
+}
+
 function run(tool, args, options = {}) {
   return execFileSync(tool, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options });
 }
@@ -291,13 +313,30 @@ export function buildUnstapledNotarizationRecord(input) {
  * upload and the zip is thrown away afterwards -- the artifact that ships is
  * the executable, whose notarization Apple now records against its own hash.
  */
-export function notarizeExecutable(input) {
-  const { artifactPath } = input;
+function assertExecutableNotStaplable(artifactPath) {
   if (macosArtifactSupportsStapling(artifactPath)) {
     throw new Error(`${artifactPath} is a staplable format; use notarizeAndStaple`);
   }
+}
+
+export function notarizeExecutable(input) {
+  const { artifactPath } = input;
+  assertExecutableNotStaplable(artifactPath);
   const submission = submitForNotarization(input);
   const ticketSha256 = createHash('sha256').update(readFileSync(artifactPath)).digest('hex');
+  return buildUnstapledNotarizationRecord({ submission, ticketSha256, artifactPath });
+}
+
+/**
+ * Non-blocking counterpart to `notarizeExecutable` so independent artifacts
+ * can submit and poll `xcrun notarytool submit --wait` concurrently.
+ */
+export async function notarizeExecutableAsync(input, dependencies = {}) {
+  const { artifactPath } = input;
+  assertExecutableNotStaplable(artifactPath);
+  const read = dependencies.readFile ?? ((path) => readFileSync(path));
+  const submission = await submitForNotarizationAsync(input, dependencies);
+  const ticketSha256 = createHash('sha256').update(await read(artifactPath)).digest('hex');
   return buildUnstapledNotarizationRecord({ submission, ticketSha256, artifactPath });
 }
 
@@ -452,14 +491,40 @@ export function runCodesignWithTimestampRetry(tool, args, options = {}, dependen
   throw lastError;
 }
 
-function submitForNotarization(input) {
+function prepareNotarizationSubmission(input) {
   const { artifactPath, apiKeyPath, apiKeyId, apiIssuer } = input;
   const direct = macosArtifactCanBeSubmittedDirectly(artifactPath);
   const uploadPath = direct ? artifactPath : `${artifactPath}.notarize.zip`;
+  const attempts = input.submissionAttempts ?? 3;
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new Error('submissionAttempts must be a positive integer');
+  }
+  return {
+    direct,
+    uploadPath,
+    attempts,
+    dittoArgs: ['-c', '-k', '--keepParent', artifactPath, uploadPath],
+    submitArgs: [
+      'notarytool', 'submit', uploadPath,
+      '--key', apiKeyPath,
+      '--key-id', apiKeyId,
+      '--issuer', apiIssuer,
+      '--wait',
+      '--output-format', 'json',
+    ],
+  };
+}
+
+function isRetryableNotarizationTransportError(error) {
+  return NOTARIZATION_TRANSPORT_FAILURE.test(errorText(error));
+}
+
+function submitForNotarization(input) {
+  const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
   try {
     if (!direct) {
       // `--keepParent` so the archive contains the bundle, not its contents.
-      run(MACOS_RELEASE_SIGNING_TOOLS.ditto, ['-c', '-k', '--keepParent', artifactPath, uploadPath]);
+      run(MACOS_RELEASE_SIGNING_TOOLS.ditto, dittoArgs);
     }
     // Retried, because the submission crosses the public internet and a single
     // TCP connect timeout otherwise destroys a release that has already spent
@@ -472,27 +537,41 @@ function submitForNotarization(input) {
     // turn a clear "Invalid" into a slow one. And `submit --wait` is safe to
     // repeat -- each attempt is an independent submission with its own id, so a
     // retry cannot corrupt a submission that did in fact arrive.
-    const attempts = input.submissionAttempts ?? 3;
     let lastError;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       try {
-        return parseNotarizationSubmission(run(MACOS_RELEASE_SIGNING_TOOLS.xcrun, [
-          'notarytool', 'submit', uploadPath,
-          '--key', apiKeyPath,
-          '--key-id', apiKeyId,
-          '--issuer', apiIssuer,
-          '--wait',
-          '--output-format', 'json',
-        ]));
+        return parseNotarizationSubmission(run(MACOS_RELEASE_SIGNING_TOOLS.xcrun, submitArgs));
       } catch (error) {
-        const text = `${error?.stderr ?? ''}${error?.stdout ?? ''}${error?.message ?? ''}`;
-        if (attempt === attempts || !NOTARIZATION_TRANSPORT_FAILURE.test(text)) throw error;
+        if (attempt === attempts || !isRetryableNotarizationTransportError(error)) throw error;
         lastError = error;
       }
     }
     throw lastError;
   } finally {
     if (!direct) rmSync(uploadPath, { force: true });
+  }
+}
+
+async function submitForNotarizationAsync(input, dependencies = {}) {
+  const execAsync = dependencies.runAsync ?? runAsync;
+  const remove = dependencies.rm ?? ((path) => rmSync(path, { force: true }));
+  const { direct, uploadPath, attempts, dittoArgs, submitArgs } = prepareNotarizationSubmission(input);
+  try {
+    if (!direct) {
+      await execAsync(MACOS_RELEASE_SIGNING_TOOLS.ditto, dittoArgs);
+    }
+    let lastError;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        return parseNotarizationSubmission(await execAsync(MACOS_RELEASE_SIGNING_TOOLS.xcrun, submitArgs));
+      } catch (error) {
+        if (attempt === attempts || !isRetryableNotarizationTransportError(error)) throw error;
+        lastError = error;
+      }
+    }
+    throw lastError;
+  } finally {
+    if (!direct) await remove(uploadPath);
   }
 }
 
@@ -665,7 +744,7 @@ async function main(argv) {
     // choice to each call site is how one of them silently stops stapling.
     const record = macosArtifactSupportsStapling(artifactPath)
       ? notarizeAndStaple({ artifactPath, ...credentials })
-      : notarizeExecutable({ artifactPath, ...credentials });
+      : await notarizeExecutableAsync({ artifactPath, ...credentials });
     process.stdout.write(`${JSON.stringify(record)}\n`);
     return;
   }

@@ -11,6 +11,7 @@ import {
   MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
+  notarizeExecutableAsync,
   parseNotarizationSubmission,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
@@ -591,5 +592,125 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
       const source = readSource(file);
       expect(source).toContain('runCodesignWithTimestampRetry');
     }
+  });
+});
+
+describe('notarizeExecutableAsync', () => {
+  it('zips, submits asynchronously, records ticketSha256, and deletes the temporary zip', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notarize-async-'));
+    try {
+      const binaryPath = join(dir, 'imcodes-remote-desktop-worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const calls: Array<{ tool: string; args: string[] }> = [];
+      const removed: string[] = [];
+      const record = await notarizeExecutableAsync(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+        },
+        {
+          runAsync: async (tool: string, args: string[]) => {
+            calls.push({ tool, args });
+            if (tool.endsWith('ditto')) return '';
+            return JSON.stringify({ id: 'sub-async-1', status: 'Accepted' });
+          },
+          rm: async (path: string) => {
+            removed.push(path);
+          },
+        },
+      );
+
+      expect(calls).toHaveLength(2);
+      expect(calls[0].args).toContain(`${binaryPath}.notarize.zip`);
+      expect(calls[1].args).toContain('submit');
+      expect(removed).toEqual([`${binaryPath}.notarize.zip`]);
+      expect(record).toMatchObject({
+        status: 'accepted',
+        submissionId: 'sub-async-1',
+        stapled: false,
+        stapleValidated: false,
+        unstapledReason: 'artifact_format_cannot_carry_a_ticket',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries transient transport failures and cleans up the zip on permanent rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notarize-retry-'));
+    try {
+      const binaryPath = join(dir, 'imcodes-remote-desktop-worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      let submitCalls = 0;
+      const removedRetry: string[] = [];
+      const accepted = await notarizeExecutableAsync(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+          submissionAttempts: 3,
+        },
+        {
+          runAsync: async (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            submitCalls += 1;
+            if (submitCalls === 1) {
+              const err = new Error('connect timeout') as Error & { stderr?: string };
+              err.stderr = 'HTTPClientError.connectTimeout';
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-async-2', status: 'Accepted' });
+          },
+          rm: async (path: string) => {
+            removedRetry.push(path);
+          },
+        },
+      );
+      expect(submitCalls).toBe(2);
+      expect(accepted.submissionId).toBe('sub-async-2');
+      expect(removedRetry).toEqual([`${binaryPath}.notarize.zip`]);
+
+      let failCalls = 0;
+      const removedFail: string[] = [];
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+            submissionAttempts: 3,
+          },
+          {
+            runAsync: async (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              failCalls += 1;
+              return JSON.stringify({ id: 'sub-bad', status: 'Invalid' });
+            },
+            rm: async (path: string) => {
+              removedFail.push(path);
+            },
+          },
+        ),
+      ).rejects.toThrow(/notarization was not accepted/u);
+      expect(failCalls).toBe(1);
+      expect(removedFail).toEqual([`${binaryPath}.notarize.zip`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses staplable bundle formats immediately', async () => {
+    await expect(
+      notarizeExecutableAsync({
+        artifactPath: '/build/aiDesk.app',
+        apiKeyPath: '/tmp/key.p8',
+        apiKeyId: 'KEY1234567',
+        apiIssuer: '00000000-0000-0000-0000-000000000000',
+      }),
+    ).rejects.toThrow(/use notarizeAndStaple/u);
   });
 });

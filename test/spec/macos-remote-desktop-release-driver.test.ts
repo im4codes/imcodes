@@ -347,7 +347,7 @@ describe('macOS remote-desktop release driver', () => {
       { kind: 'worker', fileName: 'imcodes-remote-desktop-worker' },
       { kind: 'disclosure', fileName: 'imcodes-remote-desktop-disclosure' },
     ];
-    notarizeComponents(
+    await notarizeComponents(
       { artifactRoot: '/release', components, notaryCredentials: {} },
       {
         notarize: ({ artifactPath }: { artifactPath: string }) => {
@@ -360,6 +360,126 @@ describe('macOS remote-desktop release driver', () => {
       '/release/imcodes-remote-desktop-worker',
       '/release/imcodes-remote-desktop-disclosure',
     ]);
+  });
+
+  it('notarizes all components concurrently rather than sequentially', async () => {
+    const plan = await buildMacosRemoteDesktopBuildPlan({
+      arch: 'arm64', teamId: TEAM_ID, signingIdentity: SIGNING_IDENTITY, workerVersion: WORKER_VERSION,
+    });
+    let active = 0;
+    let maxActive = 0;
+    const resolvers: Array<() => void> = [];
+
+    const pending = notarizeComponents(
+      { artifactRoot: '/release', components: plan.components, notaryCredentials: {} },
+      {
+        notarize: ({ artifactPath }: { artifactPath: string }) => new Promise((resolve) => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          resolvers.push(() => {
+            active -= 1;
+            resolve(unstapledRecord(Buffer.from(artifactPath)));
+          });
+        }),
+      },
+    );
+
+    await vi.waitFor(() => expect(resolvers).toHaveLength(plan.components.length));
+    expect(maxActive).toBe(plan.components.length);
+    for (const resolve of resolvers) resolve();
+    const evidence = await pending;
+    expect(Object.keys(evidence)).toEqual(MACOS_REMOTE_DESKTOP_BUILD_COMPONENT_ORDER);
+  });
+
+  it('splits prepare and finalize phases cleanly without leaving extra files in artifactRoot', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-macos-rd-phases-'));
+    roots.push(root);
+    const artifactRoot = join(root, 'darwin-arm64');
+    const built: Record<string, Buffer> = {};
+    const calls: string[] = [];
+
+    const compileHook = async ({ fileNames }: { fileNames: string[] }) => {
+      calls.push('compile');
+      for (const fileName of fileNames) {
+        const bytes = Buffer.from(`prepared ${fileName}`);
+        built[fileName] = bytes;
+        await writeFile(join(artifactRoot, fileName), bytes, { mode: 0o755 });
+      }
+    };
+    const signHook = (component: { fileName: string }) => { calls.push(`sign:${component.fileName}`); };
+    const notarizeHook = async ({ artifactPath }: { artifactPath: string }) => {
+      calls.push(`notarize:${artifactPath.split('/').at(-1)}`);
+      return unstapledRecord(built[artifactPath.split('/').at(-1) as string]);
+    };
+    const verifyHook = async () => {
+      calls.push('verifyAll');
+      return Object.fromEntries(Object.entries(built).map(([fileName, bytes]) => [
+        MACOS_REMOTE_DESKTOP_BUILD_COMPONENT_ORDER.find(
+          (kind) => fileName.includes(kind === 'launchAgent' ? 'launch-agent'
+            : kind === 'virtualDisplayHelper' ? 'virtual-display-helper' : kind),
+        ) as string,
+        { size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
+      ]));
+    };
+
+    const prepared = await buildMacosRemoteDesktopRelease({
+      arch: 'arm64',
+      sdkRoot: root,
+      artifactRoot,
+      workerVersion: WORKER_VERSION,
+      teamId: TEAM_ID,
+      signingIdentity: SIGNING_IDENTITY,
+      phase: 'prepare',
+    }, {
+      compile: compileHook,
+      sign: signHook,
+      notarize: notarizeHook,
+      verifyAll: verifyHook,
+    });
+
+    const expectedComponentFiles = prepared.plan.components.map((component) => component.fileName).sort();
+    expect(calls.filter((entry) => entry.startsWith('notarize:'))).toEqual([]);
+    expect(calls).not.toContain('verifyAll');
+    expect((await readdir(artifactRoot)).sort()).toEqual(expectedComponentFiles);
+
+    calls.length = 0;
+    const finalized = await buildMacosRemoteDesktopRelease({
+      arch: 'arm64',
+      sdkRoot: root,
+      artifactRoot,
+      workerVersion: WORKER_VERSION,
+      teamId: TEAM_ID,
+      signingIdentity: SIGNING_IDENTITY,
+      notaryCredentials: {},
+      toolchain: TOOLCHAIN,
+      phase: 'finalize',
+    }, {
+      compile: compileHook,
+      sign: signHook,
+      notarize: notarizeHook,
+      verifyAll: verifyHook,
+    });
+
+    expect(calls).not.toContain('compile');
+    expect(calls.filter((entry) => entry.startsWith('sign:'))).toEqual([]);
+    expect(calls.filter((entry) => entry.startsWith('notarize:'))).toHaveLength(4);
+    expect(calls).toContain('verifyAll');
+    expect((await readdir(artifactRoot)).sort()).toEqual(
+      [REMOTE_DESKTOP_MACOS_MANIFEST_FILENAME, ...expectedComponentFiles].sort(),
+    );
+    expect(validateRemoteDesktopWorkerReleaseManifest(finalized.manifest, {
+      os: 'darwin',
+      arch: 'arm64',
+    })).not.toBeNull();
+    await expect(buildMacosRemoteDesktopRelease({
+      arch: 'arm64',
+      sdkRoot: root,
+      artifactRoot,
+      workerVersion: WORKER_VERSION,
+      teamId: TEAM_ID,
+      signingIdentity: SIGNING_IDENTITY,
+      phase: 'bogus',
+    })).rejects.toThrow(/unsupported macOS remote-desktop release phase/u);
   });
 
   it('forwards --host-toolchain-root through compileComponents when provided', async () => {
