@@ -2318,6 +2318,7 @@ describe('App shell', () => {
 
     let view: ReturnType<typeof render> | null = null;
     try {
+      const { App } = await importApp();
       view = render(<App />);
       await waitFor(() => {
         expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('760px');
@@ -2329,6 +2330,7 @@ describe('App shell', () => {
       document.documentElement.scrollTop = 0;
       focusProbe.focus();
       fireEvent.focusIn(focusProbe);
+      expect(document.documentElement.classList.contains('input-focused')).toBe(true);
       expect(scrollToSpy).not.toHaveBeenCalled();
 
       // 2. When visual-viewport push left non-zero scroll offsets, focusin resets all of them to 0.
@@ -2336,11 +2338,15 @@ describe('App shell', () => {
       scrollYVal = 48;
       document.body.scrollTop = 48;
       document.documentElement.scrollTop = 48;
+      expect(window.scrollX).toBe(12);
+      expect(window.scrollY).toBe(48);
+      focusProbe.blur();
+      fireEvent.focusOut(focusProbe);
       focusProbe.focus();
       fireEvent.focusIn(focusProbe);
-      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
       expect(document.body.scrollTop).toBe(0);
       expect(document.documentElement.scrollTop).toBe(0);
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
     } finally {
       view?.unmount();
       focusProbe.remove();
