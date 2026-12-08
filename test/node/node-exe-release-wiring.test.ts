@@ -1449,6 +1449,11 @@ exit 0
       expect(runsVersion, label).toBeLessThan(notarize);
       expect(notarize, label).toBeLessThan(cleanupEdge);
       expect(section, label).toContain("if: always() && runner.os == 'macOS'");
+      expect(section, label).toContain("IMCODES_MACOS_NOTARY_KEY_PATH: ${{ env.IMCODES_MACOS_NOTARY_KEY_PATH || format('{0}/imcodes-macos-notary.p8', runner.temp) }}");
+      const exportNotaryPathAt = section.indexOf('echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"');
+      const decodeNotaryKeyAt = section.indexOf('base64 --decode > "$KEY_PATH"');
+      expect(exportNotaryPathAt, label).toBeGreaterThanOrEqual(0);
+      expect(decodeNotaryKeyAt, label).toBeGreaterThan(exportNotaryPathAt);
       expect(section, label).not.toContain('dist-node-exe/imcodes-macos-notary.p8');
     }
 

@@ -639,11 +639,16 @@ export function notarizeAndStaple(input) {
   return buildNotarizationRecord({ submission, ticketSha256, stapled: true, stapleValidated: true });
 }
 
+export function resolveCleanupExtraPaths({ runnerTemp, env = process.env } = {}) {
+  const defaultNotaryKeyPath = runnerTemp ? join(runnerTemp, 'imcodes-macos-notary.p8') : '';
+  return Array.from(new Set([env?.IMCODES_MACOS_NOTARY_KEY_PATH, defaultNotaryKeyPath].filter(Boolean)));
+}
+
 /** Delete the throwaway keychain and refuse to finish while anything remains. */
 export function removeSigningMaterial(input) {
-  const { keychainPath, extraPaths = [] } = input;
+  const { keychainPath, extraPaths = [], runCommand = run } = input;
   try {
-    run(MACOS_RELEASE_SIGNING_TOOLS.security, ['delete-keychain', keychainPath]);
+    runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['delete-keychain', keychainPath]);
   } catch {
     // Already gone, or never created: the assertion below is the real gate.
   }
@@ -667,7 +672,7 @@ export function removeSigningMaterial(input) {
   });
   assertSigningMaterialRemoved({
     keychainPath,
-    keychainListOutput: run(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
+    keychainListOutput: runCommand(MACOS_RELEASE_SIGNING_TOOLS.security, ['list-keychains', '-d', 'user']),
     remainingPaths: stillPresent,
   });
 }
@@ -772,7 +777,7 @@ async function main(argv) {
   if (mode === 'cleanup') {
     removeSigningMaterial({
       keychainPath,
-      extraPaths: [process.env.IMCODES_MACOS_NOTARY_KEY_PATH].filter(Boolean),
+      extraPaths: resolveCleanupExtraPaths({ runnerTemp, env: process.env }),
     });
     return;
   }

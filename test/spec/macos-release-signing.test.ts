@@ -13,6 +13,8 @@ import {
   macosArtifactSupportsStapling,
   notarizeExecutableAsync,
   parseNotarizationSubmission,
+  removeSigningMaterial,
+  resolveCleanupExtraPaths,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
 } from '../../scripts/macos-release-signing.mjs';
@@ -734,6 +736,26 @@ describe('notarizeExecutableAsync', () => {
           { runAsync: async () => '' },
         ),
       ).rejects.toThrow(/submissionAttempts must be a positive integer/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('removes partial $RUNNER_TEMP/imcodes-macos-notary.p8 during cleanup even when IMCODES_MACOS_NOTARY_KEY_PATH was never exported', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-cleanup-'));
+    try {
+      const partialKeyPath = join(dir, 'imcodes-macos-notary.p8');
+      writeFileSync(partialKeyPath, 'partial-notary-key');
+      const extraPaths = resolveCleanupExtraPaths({ runnerTemp: dir, env: {} });
+      expect(extraPaths).toContain(partialKeyPath);
+
+      removeSigningMaterial({
+        keychainPath: join(dir, 'imcodes-macos-release-signing.keychain-db'),
+        extraPaths,
+        runCommand: (_tool: string, args: string[]) =>
+          args[0] === 'list-keychains' ? '    "/Users/runner/Library/Keychains/login.keychain-db"\n' : '',
+      });
+      expect(existsSync(partialKeyPath)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

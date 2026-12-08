@@ -169,9 +169,9 @@ jobs:
             exit 1
           fi
           KEY_PATH="$RUNNER_TEMP/imcodes-macos-notary.p8"
+          echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
           printf '%s' "$IMCODES_MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
-          echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -232,6 +232,8 @@ jobs:
           retention-days: 30
       - name: Remove macOS release-signing material
         if: always() && runner.os == 'macOS'
+        env:
+          IMCODES_MACOS_NOTARY_KEY_PATH: ${{ env.IMCODES_MACOS_NOTARY_KEY_PATH || format('{0}/imcodes-macos-notary.p8', runner.temp) }}
         run: node scripts/macos-release-signing.mjs cleanup
       - name: Remove Windows release-signing material
         if: always() && runner.os == 'Windows'
