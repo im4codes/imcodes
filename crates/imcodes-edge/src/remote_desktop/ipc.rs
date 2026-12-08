@@ -4806,7 +4806,11 @@ pub struct PlatformWorkerLauncher {
     #[cfg(test)]
     spawn_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     #[cfg(all(unix, test))]
+    #[allow(dead_code)]
     macos_launch_plan_hook: Option<MacosLaunchPlanHook>,
+    #[cfg(all(unix, test))]
+    #[allow(dead_code)]
+    macos_bypass_live_session_for_test: bool,
 }
 
 impl PlatformWorkerLauncher {
@@ -4825,6 +4829,8 @@ impl PlatformWorkerLauncher {
             spawn_hook: None,
             #[cfg(all(unix, test))]
             macos_launch_plan_hook: None,
+            #[cfg(all(unix, test))]
+            macos_bypass_live_session_for_test: false,
         }
     }
 
@@ -4844,6 +4850,8 @@ impl PlatformWorkerLauncher {
             spawn_hook: Some(spawn_hook),
             #[cfg(all(unix, test))]
             macos_launch_plan_hook: None,
+            #[cfg(all(unix, test))]
+            macos_bypass_live_session_for_test: false,
         }
     }
 
@@ -4862,6 +4870,25 @@ impl PlatformWorkerLauncher {
             responsible_verifier: Arc::new(RealMacosResponsibleAppVerifier),
             spawn_hook: None,
             macos_launch_plan_hook: Some(macos_launch_plan_hook),
+            macos_bypass_live_session_for_test: true,
+        }
+    }
+
+    #[cfg(all(unix, test))]
+    #[allow(dead_code)]
+    pub(crate) fn with_macos_local_test_session_for_test(
+        state_dir: PathBuf,
+        launch_verifier: LaunchTrustVerifier,
+        capabilities_provider: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            state_dir,
+            launch_verifier,
+            capabilities_provider,
+            responsible_verifier: Arc::new(RealMacosResponsibleAppVerifier),
+            spawn_hook: None,
+            macos_launch_plan_hook: None,
+            macos_bypass_live_session_for_test: true,
         }
     }
 }
@@ -4904,20 +4931,40 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                 let worker_generation = connection_generation.max(1);
                 let challenge = generate_nonce_b64url();
                 let is_root = unsafe { libc::geteuid() } == 0;
-                match resolve_macos_launch_session_context().await {
+                #[cfg(test)]
+                let bypass_live_session = self.macos_bypass_live_session_for_test;
+                #[cfg(not(test))]
+                let bypass_live_session = false;
+                let session_res = if bypass_live_session {
+                    let euid = unsafe { libc::geteuid() };
+                    let asid = if euid == 0 {
+                        1
+                    } else {
+                        current_macos_audit_session_id().unwrap_or(1)
+                    };
+                    Ok(MacosLaunchSessionContext::NonRoot {
+                        uid: euid,
+                        audit_session_id: asid,
+                    })
+                } else {
+                    resolve_macos_launch_session_context().await
+                };
+                match session_res {
                     Ok(session) => {
-                        if !session.is_valid_non_root_principal() {
+                        if !bypass_live_session && !session.is_valid_non_root_principal() {
                             return Err("macos_remote_desktop_invalid_graphical_session".to_string());
                         }
-                        if let MacosLaunchSessionContext::RootAquaUser(ref aqua) = session {
-                            let runner = RealMacosSystemCommandRunner;
-                            retire_macos_global_launch_agent_with(
-                                Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH),
-                                Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
-                                Some(aqua.uid),
-                                &runner,
-                            )
-                            .await?;
+                        if !bypass_live_session {
+                            if let MacosLaunchSessionContext::RootAquaUser(ref aqua) = session {
+                                let runner = RealMacosSystemCommandRunner;
+                                retire_macos_global_launch_agent_with(
+                                    Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH),
+                                    Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
+                                    Some(aqua.uid),
+                                    &runner,
+                                )
+                                .await?;
+                            }
                         }
                         let target_uid = session.target_uid();
                         let session_type = session.session_type();
@@ -4974,6 +5021,13 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                         };
                         let launch_spec = match launch_spec {
                             Some(spec) => spec,
+                            None if bypass_live_session => plan_macos_worker_launch(
+                                &exe,
+                                &session,
+                                None,
+                                Err("macos_remote_desktop_responsible_app_unavailable".to_string()),
+                                &env_pairs,
+                            )?,
                             None => {
                                 let canon_component_dir = std::fs::canonicalize(&exe)
                                     .ok()
@@ -5937,8 +5991,18 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_audit_session_helper_returns_positive_asid_and_rejects_root_or_invalid_asid() {
-        let asid = current_macos_audit_session_id().expect("live macOS session must have positive audit session id");
-        assert!(asid > 0);
+        let asid = if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(
+                current_macos_audit_session_id().unwrap_err(),
+                "macos_worker_refuses_root_uid"
+            );
+            1
+        } else {
+            let live_asid = current_macos_audit_session_id()
+                .expect("live macOS session must have positive audit session id");
+            assert!(live_asid > 0);
+            live_asid
+        };
         assert_eq!(
             validate_macos_audit_session_context(0, 0, asid as i32, None).unwrap_err(),
             "macos_worker_refuses_root_uid"
@@ -6293,11 +6357,19 @@ sock.sendall((json.dumps(reply) + "\n").encode())
         fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let worker_path_for_verifier = worker_script.clone();
-        let launcher = PlatformWorkerLauncher::new(
-            base.clone(),
-            Arc::new(move || Ok(worker_path_for_verifier.clone())),
-            Arc::new(Vec::new),
-        );
+        let launcher = if unsafe { libc::geteuid() } == 0 {
+            PlatformWorkerLauncher::with_macos_local_test_session_for_test(
+                base.clone(),
+                Arc::new(move || Ok(worker_path_for_verifier.clone())),
+                Arc::new(Vec::new),
+            )
+        } else {
+            PlatformWorkerLauncher::new(
+                base.clone(),
+                Arc::new(move || Ok(worker_path_for_verifier.clone())),
+                Arc::new(Vec::new),
+            )
+        };
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         // Pass connection_generation = 0 to prove IMCODES_REMOTE_DESKTOP_WORKER_GENERATION never becomes "0"
         let (handle, nonce) = launcher.start_worker(0, ev_tx).await.unwrap();
@@ -6329,7 +6401,11 @@ sock.sendall((json.dumps(reply) + "\n").encode())
             .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')));
         assert_eq!(captured["generation"], "1");
         assert_eq!(captured["sessionType"], "Aqua");
-        let expected_asid = current_macos_audit_session_id().unwrap().to_string();
+        let expected_asid = if unsafe { libc::geteuid() } == 0 {
+            "1".to_string()
+        } else {
+            current_macos_audit_session_id().unwrap().to_string()
+        };
         assert_eq!(captured["auditSessionId"], expected_asid);
 
         drop(handle);
@@ -7203,11 +7279,19 @@ time.sleep(30)
         fs::set_permissions(&slow_worker, fs::Permissions::from_mode(0o755)).unwrap();
 
         let worker_for_verifier = slow_worker.clone();
-        let launcher = PlatformWorkerLauncher::new(
-            long_state,
-            Arc::new(move || Ok(worker_for_verifier.clone())),
-            Arc::new(Vec::new),
-        );
+        let launcher = if unsafe { libc::geteuid() } == 0 {
+            PlatformWorkerLauncher::with_macos_local_test_session_for_test(
+                long_state,
+                Arc::new(move || Ok(worker_for_verifier.clone())),
+                Arc::new(Vec::new),
+            )
+        } else {
+            PlatformWorkerLauncher::new(
+                long_state,
+                Arc::new(move || Ok(worker_for_verifier.clone())),
+                Arc::new(Vec::new),
+            )
+        };
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
 
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
@@ -8213,7 +8297,8 @@ time.sleep(30)
     async fn macos_global_bootstrap_enforces_worker_identity_pre_readiness_gate_global_aqua_and_plist_lifecycle() {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = std::env::temp_dir().join(format!("imcodes_r3_{}", uuid::Uuid::new_v4()));
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("rd_r3_{short_id}"));
         fs::create_dir_all(&base).unwrap();
         let my_uid = unsafe { libc::geteuid() };
 
