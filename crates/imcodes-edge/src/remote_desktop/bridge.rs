@@ -5,6 +5,9 @@ use crate::remote_desktop::artifact::{
     discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
     verify_worker_executable_for_launch, WorkerInstallOutcome,
 };
+use crate::remote_desktop::linux_desktop::{
+    ensure_linux_desktop_if_needed, LinuxDesktopProvisionResult,
+};
 #[cfg(not(target_os = "windows"))]
 use crate::remote_desktop::ipc::{
     clear_macos_unlock_secret, read_macos_unlock_secret, store_macos_unlock_secret,
@@ -1555,6 +1558,73 @@ async fn run_install_or_refresh_locked(
     origin_epoch: u64,
     origin_auth_rx: &watch::Receiver<bool>,
 ) -> WorkerInstallOutcome {
+    let state_dir = inner.cfg.state_dir.clone();
+    let feature_enabled = inner.feature_enabled;
+    let override_exe = inner.override_exe.clone();
+
+    run_install_or_refresh_locked_with(
+        inner,
+        origin_epoch,
+        origin_auth_rx,
+        cfg!(target_os = "linux"),
+        move |cred, current_ver, cancel_cb| {
+            let sd = state_dir.clone();
+            async move {
+                install_or_refresh_platform_worker_cancellable(
+                    &sd,
+                    &cred,
+                    current_ver.as_deref(),
+                    &|| cancel_cb(),
+                )
+                .await
+            }
+        },
+        move |worker_path| async move {
+            #[cfg(target_os = "linux")]
+            {
+                ensure_linux_desktop_if_needed(worker_path.as_deref()).await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = worker_path;
+                None
+            }
+        },
+        move || {
+            discover_installed_worker_state(&inner.cfg.state_dir, feature_enabled, override_exe.as_deref())
+                .executable_path
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_install_or_refresh_locked_with<
+    FInstall,
+    FutInstall,
+    FEnsureDesktop,
+    FutEnsureDesktop,
+    FDiscoverExe,
+>(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    is_linux: bool,
+    mut install_worker: FInstall,
+    mut ensure_linux_desktop: FEnsureDesktop,
+    discover_worker_exe: FDiscoverExe,
+) -> WorkerInstallOutcome
+where
+    FInstall: FnMut(
+        ControlledNodeCredential,
+        Option<String>,
+        Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> FutInstall,
+    FutInstall: std::future::Future<Output = WorkerInstallOutcome>,
+    FEnsureDesktop: FnMut(Option<PathBuf>) -> FutEnsureDesktop,
+    FutEnsureDesktop: std::future::Future<Output = Option<LinuxDesktopProvisionResult>>,
+    FDiscoverExe: Fn() -> Option<PathBuf>,
+{
     let current_ver = inner.installed_version.lock().await.clone();
     let cred = inner.cred.lock().await.clone();
 
@@ -1612,13 +1682,13 @@ async fn run_install_or_refresh_locked(
     let cancel_inner = Arc::clone(inner);
     let cancel_flag_cb = Arc::clone(&cancel_flag);
     let cancel_auth_rx = origin_auth_rx.clone();
-    let is_cancelled = move || {
+    let is_cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         cancel_flag_cb.load(Ordering::Acquire)
             || !is_origin_active(&cancel_inner, origin_epoch, &cancel_auth_rx)
-    };
+    });
 
     let mut revoke_watch = origin_auth_rx.clone();
-    let outcome = tokio::select! {
+    let mut outcome = tokio::select! {
         _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
             cancel_flag.store(true, Ordering::Release);
             WorkerInstallOutcome {
@@ -1630,13 +1700,83 @@ async fn run_install_or_refresh_locked(
                 install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
             }
         }
-        res = install_or_refresh_platform_worker_cancellable(
-            &inner.cfg.state_dir,
-            &cred,
-            current_ver.as_deref(),
-            &is_cancelled,
-        ) => res,
+        res = install_worker(cred.clone(), current_ver.clone(), Arc::clone(&is_cancelled)) => res,
     };
+
+    if is_linux && is_origin_active(inner, origin_epoch, origin_auth_rx) {
+        if outcome.reason == "linux_worker_missing_shared_libs" {
+            let prov_opt = tokio::select! {
+                _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
+                    cancel_flag.store(true, Ordering::Release);
+                    release_sidecar_commit(inner);
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_ver,
+                        target_version: outcome.target_version,
+                        artifact_sha256: outcome.artifact_sha256,
+                        reason: "session_revoked".to_string(),
+                        install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                    };
+                }
+                res = ensure_linux_desktop(None) => res,
+            };
+            match prov_opt {
+                Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                    eprintln!(
+                        "imcodes-edge: provisioned headless Linux desktop session for user {user}; retrying worker verification"
+                    );
+                    if is_origin_active(inner, origin_epoch, origin_auth_rx) {
+                        outcome = tokio::select! {
+                            _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
+                                cancel_flag.store(true, Ordering::Release);
+                                WorkerInstallOutcome {
+                                    updated: false,
+                                    installed_version: current_ver.clone(),
+                                    target_version: outcome.target_version,
+                                    artifact_sha256: outcome.artifact_sha256,
+                                    reason: "session_revoked".to_string(),
+                                    install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                                }
+                            }
+                            res = install_worker(cred, current_ver.clone(), Arc::clone(&is_cancelled)) => res,
+                        };
+                    }
+                }
+                Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                    log_linux_desktop_provision_warning(reason, detail.as_deref());
+                }
+                None => {}
+            }
+        } else if outcome.updated || outcome.reason == "worker_current" {
+            let exe_path = discover_worker_exe();
+            let prov_opt = tokio::select! {
+                _ = wait_for_origin_revoked(inner, origin_epoch, &mut revoke_watch) => {
+                    cancel_flag.store(true, Ordering::Release);
+                    release_sidecar_commit(inner);
+                    return WorkerInstallOutcome {
+                        updated: false,
+                        installed_version: current_ver,
+                        target_version: outcome.target_version,
+                        artifact_sha256: outcome.artifact_sha256,
+                        reason: "session_revoked".to_string(),
+                        install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED),
+                    };
+                }
+                res = ensure_linux_desktop(exe_path) => res,
+            };
+            match prov_opt {
+                Some(LinuxDesktopProvisionResult::Ok { user }) => {
+                    eprintln!(
+                        "imcodes-edge: provisioned headless Linux desktop session for user {user}"
+                    );
+                }
+                Some(LinuxDesktopProvisionResult::Err { reason, detail }) => {
+                    log_linux_desktop_provision_warning(reason, detail.as_deref());
+                }
+                None => {}
+            }
+        }
+    }
 
     if (outcome.updated || outcome.reason == "worker_current")
         && is_origin_active(inner, origin_epoch, origin_auth_rx)
@@ -1647,6 +1787,26 @@ async fn run_install_or_refresh_locked(
 
     release_sidecar_commit(inner);
     outcome
+}
+
+fn log_linux_desktop_provision_warning(
+    reason: crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure,
+    detail: Option<&str>,
+) {
+    match detail {
+        Some(d) if !d.is_empty() => {
+            eprintln!(
+                "imcodes-edge: warning: headless Linux desktop provisioning failed ({}): {d}",
+                reason.as_str()
+            );
+        }
+        _ => {
+            eprintln!(
+                "imcodes-edge: warning: headless Linux desktop provisioning unavailable ({})",
+                reason.as_str()
+            );
+        }
+    }
 }
 
 impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
@@ -4092,6 +4252,170 @@ mod tests {
         bridge.on_authenticated(out_tx3, auth_rx3);
         assert_eq!(bridge.node_authority_context().authoritative_host_id, "");
         assert_eq!(bridge.node_authority_context().daemon_generation, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn linux_desktop_provision_coordinates_with_worker_install_and_skips_when_feature_disabled() {
+        use crate::remote_desktop::linux_desktop::LinuxDesktopProvisionFailure;
+
+        let dir = std::env::temp_dir().join(format!("bridge_linux_desktop_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_headless = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+
+        let mk_launcher = || {
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+        };
+
+        // 1. Feature disabled (Linux Headless Edition): NEVER installs worker or desktop
+        let bridge_disabled = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg_headless.clone(),
+            Arc::clone(&cred),
+            false,
+            false,
+            mk_launcher(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge_disabled.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch_disabled = bridge_disabled.inner.auth_epoch.load(Ordering::Acquire);
+        let install_calls = Arc::new(StdMutex::new(0usize));
+        let prov_calls = Arc::new(StdMutex::new(0usize));
+        let ic = Arc::clone(&install_calls);
+        let pc = Arc::clone(&prov_calls);
+        let res_disabled = run_install_or_refresh_locked_with(
+            &bridge_disabled.inner,
+            epoch_disabled,
+            &auth_rx,
+            true,
+            move |_, _, _| {
+                *ic.lock().unwrap() += 1;
+                async {
+                    panic!("must not download worker when feature_enabled is false");
+                }
+            },
+            move |_| {
+                *pc.lock().unwrap() += 1;
+                async {
+                    panic!("must not provision desktop when feature_enabled is false");
+                }
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(res_disabled.reason, "feature_disabled");
+        assert_eq!(*install_calls.lock().unwrap(), 0);
+        assert_eq!(*prov_calls.lock().unwrap(), 0);
+
+        // 2. Headless Linux missing shared libs -> provisions desktop -> retries worker install and succeeds
+        let bridge_enabled = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg_headless,
+            cred,
+            true,
+            false,
+            mk_launcher(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge_enabled.on_authenticated(out_tx, auth_rx.clone());
+        let epoch_enabled = bridge_enabled.inner.auth_epoch.load(Ordering::Acquire);
+
+        let attempts = Arc::new(StdMutex::new(0usize));
+        let prov_count = Arc::new(StdMutex::new(0usize));
+        let a1 = Arc::clone(&attempts);
+        let p1 = Arc::clone(&prov_count);
+        let res_retry = run_install_or_refresh_locked_with(
+            &bridge_enabled.inner,
+            epoch_enabled,
+            &auth_rx,
+            true,
+            move |_, _, _| {
+                let mut g = a1.lock().unwrap();
+                *g += 1;
+                let attempt = *g;
+                async move {
+                    if attempt == 1 {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED),
+                        }
+                    } else {
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: Some("abc".to_string()),
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                }
+            },
+            move |exe| {
+                assert!(exe.is_none());
+                *p1.lock().unwrap() += 1;
+                async {
+                    Some(LinuxDesktopProvisionResult::Ok {
+                        user: "imcodes-desktop".to_string(),
+                    })
+                }
+            },
+            || None,
+        )
+        .await;
+        assert!(res_retry.updated);
+        assert_eq!(res_retry.reason, "updated");
+        assert_eq!(*attempts.lock().unwrap(), 2);
+        assert_eq!(*prov_count.lock().unwrap(), 1);
+
+        // 3. Worker install succeeds while display missing & sudo_required -> best-effort non-fatal
+        let prov_sudo = Arc::new(StdMutex::new(0usize));
+        let ps = Arc::clone(&prov_sudo);
+        let res_nonfatal = run_install_or_refresh_locked_with(
+            &bridge_enabled.inner,
+            epoch_enabled,
+            &auth_rx,
+            true,
+            |_, _, _| async {
+                WorkerInstallOutcome {
+                    updated: true,
+                    installed_version: Some("1.0.1".to_string()),
+                    target_version: Some("1.0.1".to_string()),
+                    artifact_sha256: Some("def".to_string()),
+                    reason: "updated".to_string(),
+                    install_error_code: None,
+                }
+            },
+            move |exe| {
+                assert_eq!(exe, Some(PathBuf::from("/tmp/fake-linux-worker")));
+                *ps.lock().unwrap() += 1;
+                async {
+                    Some(LinuxDesktopProvisionResult::Err {
+                        reason: LinuxDesktopProvisionFailure::SudoRequired,
+                        detail: Some("sudo apt-get install ...".to_string()),
+                    })
+                }
+            },
+            || Some(PathBuf::from("/tmp/fake-linux-worker")),
+        )
+        .await;
+        assert!(res_nonfatal.updated);
+        assert_eq!(res_nonfatal.reason, "updated");
+        assert_eq!(*prov_sudo.lock().unwrap(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

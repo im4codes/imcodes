@@ -1,6 +1,7 @@
 pub mod artifact;
 pub mod bridge;
 pub mod ipc;
+pub mod linux_desktop;
 pub(crate) mod windows_session;
 
 use serde_json::Value;
