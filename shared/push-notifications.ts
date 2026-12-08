@@ -441,17 +441,24 @@ export function classifyTaskPairNotificationType(
     return null;
   }
 
-  // Task paused (manual pause only; awaiting_brain_decision / NEEDS_DECISION are internal Brain states and never prompt the user):
-  if (v === 'PAUSE' || scheduling?.manual === true) {
+  // Explicit PAUSE event notifies (even when the pair is in rework or in_audit).
+  if (v === 'PAUSE') {
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
 
-  // Audit rework is an internal executor-auditor loop and must never fire user push notifications.
+  // Audit rework is an internal executor-auditor loop and must never fire user push notifications,
+  // even when carrying scheduling.manual=true from an active manual pause.
   if (v === 'REWORK' || s === 'rework') {
     return null;
   }
 
-  // Task audit & intermediate steps:
+  // Internal Brain-decision wait states never prompt the user, even if carrying scheduling.manual=true.
+  if (v === 'BLOCKED' || v === 'NEEDS_INPUT' || v === 'NEEDS_DECISION' || s === 'awaiting_brain_decision') {
+    return null;
+  }
+
+  // Task audit & intermediate steps (before legacy scheduling.manual fallback so in-flight
+  // READY_FOR_AUDIT / PASS events carrying scheduling.manual=true are never misclassified as PAUSE):
   if (
     v === 'READY_FOR_AUDIT' ||
     s === 'in_audit' ||
@@ -460,6 +467,11 @@ export function classifyTaskPairNotificationType(
   ) {
     if (s && fs && s === fs) return null;
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT;
+  }
+
+  // Legacy pure-scheduling manual pause projection (no verb/transition):
+  if (!v && scheduling?.manual === true && (!s || !fs || s === fs)) {
+    return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
 
   return null;

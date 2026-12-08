@@ -990,13 +990,44 @@ describe('push preferences and registration routes', () => {
       expect(classifyTaskPairNotificationType({ verb: 'PASS', toStatus: 'passed', fromStatus: 'in_audit' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
       expect(classifyTaskPairNotificationType({ verb: 'PASS', toStatus: 'passed', fromStatus: 'rework' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
 
-      // REWORK / status === 'rework' must never emit user-visible push notifications
+      // REWORK / status === 'rework' must never emit user-visible push notifications, even with manual pause metadata
       expect(classifyTaskPairNotificationType({ verb: 'REWORK', toStatus: 'rework', fromStatus: 'in_audit' })).toBeNull();
+      expect(classifyTaskPairNotificationType({
+        verb: 'REWORK',
+        effect: 'verdict',
+        toStatus: 'rework',
+        fromStatus: 'in_audit',
+        scheduling: { manual: true, epoch: 1 },
+      })).toBeNull();
+      expect(classifyTaskPairNotificationType({
+        toStatus: 'rework',
+        fromStatus: 'in_audit',
+        scheduling: { manual: true, epoch: 1 },
+      })).toBeNull();
       expect(classifyTaskPairNotificationType({ verb: 'rework', toStatus: 'rework' })).toBeNull();
       expect(classifyTaskPairNotificationType({ toStatus: 'rework' })).toBeNull();
       expect(classifyTaskPairNotificationType({ toStatus: 'rework', fromStatus: 'in_audit' })).toBeNull();
       expect(classifyTaskPairNotificationType('REWORK', 'rework')).toBeNull();
       expect(classifyTaskPairNotificationType(null, 'rework')).toBeNull();
+      expect(classifyTaskPairNotificationType({
+        verb: 'BLOCKED',
+        toStatus: 'awaiting_brain_decision',
+        fromStatus: 'working',
+        scheduling: { manual: true, epoch: 1 },
+      })).toBeNull();
+      expect(classifyTaskPairNotificationType({
+        verb: 'WORKING',
+        toStatus: 'working',
+        fromStatus: 'working',
+        scheduling: { manual: true, epoch: 1 },
+      })).toBeNull();
+      expect(classifyTaskPairNotificationType({
+        verb: 'PASS',
+        effect: 'verdict',
+        fromStatus: 'in_audit',
+        toStatus: 'passed',
+        scheduling: { manual: true, epoch: 1 },
+      })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT);
 
       // Manual PAUSE while in rework still emits task_pair_paused
       expect(classifyTaskPairNotificationType({
@@ -1210,8 +1241,32 @@ describe('push preferences and registration routes', () => {
           title: 'Fix Push Legacy',
           round: 1,
         });
+        // Counterexample: REWORK verdict arriving while pair has manual=true pause metadata must NOT push PAUSED,
+        // and must still trigger silent Live Activity synchronization.
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'auditor-session', {
+          taskId: 'tsk_rework_manual',
+          verb: 'REWORK',
+          effect: 'verdict',
+          fromStatus: 'in_audit',
+          toStatus: 'rework',
+          scheduling: { manual: true, epoch: 1 },
+          title: 'Manual Paused Rework',
+          round: 1,
+        });
         expect(fetchSpy).not.toHaveBeenCalled();
-        expect(liveActivitySpy).toHaveBeenCalledTimes(2);
+        expect(liveActivitySpy).toHaveBeenCalledTimes(3);
+
+        // Actual PAUSE while in rework MUST still notify as PAUSED
+        await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'brain-session', {
+          taskId: 'tsk_rework_manual',
+          verb: 'PAUSE',
+          effect: 'scheduled',
+          fromStatus: 'rework',
+          toStatus: 'rework',
+          scheduling: { manual: true, epoch: 2 },
+          title: 'Manual Paused Rework',
+          round: 1,
+        });
 
         await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', {
           taskId: 'tsk_rework_1',
@@ -1230,9 +1285,10 @@ describe('push preferences and registration routes', () => {
           round: 2,
         });
 
-        expect(fetchSpy).toHaveBeenCalledTimes(2);
-        expect(String(fetchSpy.mock.calls[0]![1]?.body ?? '')).toContain('任务审计中 (READY_FOR_AUDIT) · Fix Push');
-        expect(String(fetchSpy.mock.calls[1]![1]?.body ?? '')).toContain('任务审计通过 (PASS) · Fix Push');
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
+        expect(String(fetchSpy.mock.calls[0]![1]?.body ?? '')).toContain('任务暂停 (PAUSED) · Manual Paused Rework');
+        expect(String(fetchSpy.mock.calls[1]![1]?.body ?? '')).toContain('任务审计中 (READY_FOR_AUDIT) · Fix Push');
+        expect(String(fetchSpy.mock.calls[2]![1]?.body ?? '')).toContain('任务审计通过 (PASS) · Fix Push');
       } finally {
         liveActivitySpy.mockRestore();
         fetchSpy.mockRestore();
