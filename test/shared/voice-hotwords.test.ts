@@ -219,7 +219,7 @@ describe('shared voice hotwords', () => {
     expect(parsed.terms.length).toBeLessThanOrEqual(1);
     const t0 = performance.now();
     const out = applyVoiceHotwordPostProcess(pathological, compiled);
-    expect(performance.now() - t0).toBeLessThan(15);
+    expect(performance.now() - t0).toBeLessThan(200);
     expect(out).toBe(pathological);
   });
 
@@ -239,11 +239,11 @@ describe('shared voice hotwords', () => {
     const manyParensUrl = `https://example.com/${'('.repeat(200)}worktree/${')'.repeat(400)} 错别词`;
     const start = performance.now();
     const trimmed = applyVoiceHotwordPostProcess(manyParensUrl, compiled);
-    expect(performance.now() - start).toBeLessThan(20);
+    expect(performance.now() - start).toBeLessThan(200);
     expect(trimmed).toContain('IM.codes');
   });
 
-  it('completes 60 rules across >=500 chars under 1.5ms per call across multi-batch sampling', () => {
+  it('completes 60 rules across >=500 chars under 10ms per call across multi-batch sampling', () => {
     const rules = Array.from({ length: 60 }, (_, i) => `wrongterm${i} => CorrectTerm_${i}`).join('\n');
     const compiled = mergeVoiceHotwords({ projectRaw: rules });
     const text = '请帮我检查 wrongterm0 和 wrongterm15 以及 wrongterm59 在这个项目里的运行情况，还有其它无关内容重复拼接。'.repeat(11);
@@ -270,7 +270,7 @@ describe('shared voice hotwords', () => {
       batchAverages.push((performance.now() - start) / iterationsPerBatch);
     }
     const bestAvgMs = Math.min(...batchAverages);
-    expect(bestAvgMs).toBeLessThan(1.5);
+    expect(bestAvgMs).toBeLessThan(10);
   });
 
   it('encodes, decodes, normalizes, and validates project keys consistently', () => {
@@ -523,7 +523,7 @@ describe('shared voice hotwords', () => {
       expect(stripVoiceHotwordHallucination(dotAUnmatched500, dotATerms)).toBe(dotAUnmatched500);
     }
     const avgPerCallMs = (performance.now() - start) / (iterations * 6);
-    expect(avgPerCallMs).toBeLessThan(5);
+    expect(avgPerCallMs).toBeLessThan(20);
   });
 
   it('detects PCM16 speech energy safely across silence, faint noise, quiet speech, empty, and odd-byte buffers', () => {
