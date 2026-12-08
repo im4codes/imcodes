@@ -2225,4 +2225,35 @@ describe('remote desktop load-bearing mutation guards', () => {
     expect(sources['src/node/windows-user-session.ts']).not.toContain('execFileSync');
     expect(sources['src/node/remote-desktop-worker-host.ts']).not.toContain('allowWindowsNamedPipeClientsSync');
   });
+
+  it('keeps macOS unlock_state_ single-threaded inside the worker loop, never mutated from terminal callbacks', () => {
+    const worker = sources['native/macos-remote-desktop/macos_remote_desktop_worker_main.mm'];
+    const onTerminal = worker.slice(
+      worker.indexOf('void WorkerTransportSink::OnTerminal('),
+      worker.indexOf('void WorkerTransportSink::SignalTerminal('),
+    );
+    const signalTerminal = worker.slice(
+      worker.indexOf('void WorkerTransportSink::SignalTerminal('),
+      worker.indexOf('void WorkerTransportSink::OnSessionTerminal('),
+    );
+    const onSessionTerminal = worker.slice(
+      worker.indexOf('void WorkerTransportSink::OnSessionTerminal('),
+      worker.indexOf('WorkerTransportSink::WorkerTransportSink()'),
+    );
+    for (const slice of [onTerminal, signalTerminal, onSessionTerminal]) {
+      expect(slice).not.toContain('unlock_state_');
+      expect(slice).not.toContain('CancelPending');
+    }
+    const retireLoop = worker.slice(
+      worker.indexOf('const auto retire_ended_routes'),
+      worker.indexOf('for (WorkerRoute* route : routes.live())\n      route->sink->DrainEvents();'),
+    );
+    expect(retireLoop).toContain('route->sink->CancelPendingUnlock()');
+    const unlockReplyDispatch = worker.slice(
+      worker.indexOf('if (macos::ClassifyHostFrame(frame) == macos::HostFrameKind::kUnlockReply)'),
+      worker.indexOf('WipeString(&reply.sign_in_base64url);'),
+    );
+    expect(unlockReplyDispatch).toContain('if (route->sink->terminal())');
+    expect(unlockReplyDispatch).toContain('route->sink->CancelPendingUnlock()');
+  });
 });

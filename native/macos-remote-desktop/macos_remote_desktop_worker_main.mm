@@ -1356,7 +1356,6 @@ void WorkerTransportSink::SignalTerminal(std::string_view reason) {
 
 void WorkerTransportSink::OnSessionTerminal(
     const rd::common::TerminalError& error) {
-  unlock_state_.CancelPending();
   const char* reason = "worker_failed";
   switch (error.code) {
     case rd::common::TerminalErrorCode::kProtocolViolation:
@@ -1916,6 +1915,7 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
   const auto authority =
       emitter_ != nullptr ? emitter_->SnapshotAuthority() : std::nullopt;
   const bool has_control_authority =
+      !terminal() &&
       authority.has_value() &&
       authority->mode == imcodes::rd::kControlMode &&
       session_ != nullptr &&
@@ -1923,9 +1923,13 @@ void WorkerTransportSink::OnUnlockReply(std::uint64_t request_id,
   const int current_input_epoch =
       authority.has_value() ? authority->input_epoch : -1;
   const bool authority_alive =
+      !terminal() &&
       authority.has_value() &&
       now.unix_ms < authority->expires_at_ms &&
       now.unix_ms < authority->lease_expires_at_ms;
+  if (terminal()) {
+    unlock_state_.CancelPending();
+  }
   const bool on_lock_screen =
       std::strcmp(WorkerReadinessProbe::ProbeConsoleSessionState(),
                   macos::kNativeSessionStateLocked) == 0;
@@ -3432,6 +3436,7 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
       bool ended = false;
       for (WorkerRoute* route : routes.live()) {
         if (route->sink->terminal()) {
+          route->sink->CancelPendingUnlock();
           routes.Retire(route);
           ended = true;
         }
@@ -3627,6 +3632,10 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
         // configured without clearing an unrelated in-flight manual attempt.
         bool delivered = false;
         for (WorkerRoute* route : routes.live()) {
+          if (route->sink->terminal()) {
+            route->sink->CancelPendingUnlock();
+            continue;
+          }
           if (!delivered &&
               route->sink->pending_unlock_request_id() ==
                   std::optional<std::uint64_t>(reply.request_id)) {
