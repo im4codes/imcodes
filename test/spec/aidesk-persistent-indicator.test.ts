@@ -53,7 +53,9 @@ describe('aiDesk persistent local affordance', () => {
     const drawBlock = source.slice(source.indexOf('void X11DisclosureAdapter::DrawLocked()'), source.indexOf('void X11DisclosureAdapter::ResizeDisclosureLocked()'));
     const loopBlock = source.slice(source.indexOf('void X11DisclosureAdapter::RedrawLoop()'), source.indexOf('bool X11DisclosureAdapter::Show('));
     expect(main).toContain('adapters->disclosure().Show(0, 0)');
-    expect(source).toContain('kIdleDisclosureWidth = 54');
+    expect(source).toContain('kDisclosureHeight = 34');
+    expect(source).toContain('kDisclosureMargin = 0');
+    expect(source).toContain('screen_width - width - kDisclosureMargin');
     expect(source).toContain('(void)Show(0, 0)');
     expect(showBlock).not.toContain('collapsed_ = false');
     expect(source).toContain('kDisclosureViewingBackground');
