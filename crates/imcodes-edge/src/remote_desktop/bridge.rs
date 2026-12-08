@@ -4379,7 +4379,11 @@ mod tests {
             epoch_enabled,
             &auth_rx,
             true,
-            move |_, _, _| {
+            move |_, _, cancel_cb| {
+                assert!(
+                    !cancel_cb(),
+                    "cancel callback must remain false across initial attempt and desktop retry"
+                );
                 let mut g = a1.lock().unwrap();
                 *g += 1;
                 let attempt = *g;
@@ -4600,6 +4604,227 @@ mod tests {
             }
         }
         // Now sidecar lock MUST be cleanly re-acquirable.
+        assert!(try_acquire_sidecar_commit(&bridge.inner));
+        release_sidecar_commit(&bridge.inner);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_desktop_missing_libs_retry_preserves_cancel_cb_after_real_supervised_subprocess_and_skips_retry_on_revoke() {
+        use crate::remote_desktop::linux_desktop::{
+            ensure_linux_desktop_if_needed_with, pick_linux_desktop_user,
+            provision_linux_desktop_environment_with, run_supervised_tail_command,
+            LinuxPackageManager, OUTPUT_TAIL_BYTES,
+        };
+
+        let dir = std::env::temp_dir().join(format!("bridge_ld_retry_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            cfg,
+            cred,
+            true,
+            false,
+            Arc::new(DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            )),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+
+        // Part A: real two-stage supervised commands (sudo probe + script) succeed; retry worker sees !cancel_cb() and succeeds.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_a = Arc::clone(&attempts);
+        let res_ok = run_install_or_refresh_locked_with(
+            &bridge.inner,
+            epoch,
+            &auth_rx,
+            true,
+            move |_, _, cancel_cb| {
+                assert!(
+                    !cancel_cb(),
+                    "cancel_cb must stay uncancelled before attempt and on retry after desktop provisioning"
+                );
+                let idx = att_a.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if idx == 0 {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(
+                                REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    } else {
+                        assert!(!cancel_cb(), "cancel_cb became poisoned during retry");
+                        WorkerInstallOutcome {
+                            updated: true,
+                            installed_version: Some("1.0.0".to_string()),
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: Some("abc".to_string()),
+                            reason: "updated".to_string(),
+                            install_error_code: None,
+                        }
+                    }
+                }
+            },
+            move |exe, cancel_ctx| async move {
+                ensure_linux_desktop_if_needed_with(
+                    exe.as_deref(),
+                    || async { false },
+                    |_| true,
+                    move || {
+                        let elev_ctx = cancel_ctx.clone();
+                        provision_linux_desktop_environment_with(
+                            || true,
+                            || Some(LinuxPackageManager::Apt),
+                            move || async move {
+                                let out = run_supervised_tail_command(
+                                    std::ffi::OsString::from("sh"),
+                                    vec![
+                                        std::ffi::OsString::from("-c"),
+                                        std::ffi::OsString::from("true"),
+                                    ],
+                                    None,
+                                    Duration::from_secs(3),
+                                    0,
+                                    elev_ctx,
+                                )
+                                .await;
+                                out.code == 0
+                            },
+                            || Ok("alice:x:1000:1000::/home/alice:/bin/bash\n".to_string()),
+                            pick_linux_desktop_user,
+                            move |_script_path, _args| async move {
+                                run_supervised_tail_command(
+                                    std::ffi::OsString::from("sh"),
+                                    vec![
+                                        std::ffi::OsString::from("-c"),
+                                        std::ffi::OsString::from("echo desktop_done"),
+                                    ],
+                                    None,
+                                    Duration::from_secs(5),
+                                    OUTPUT_TAIL_BYTES,
+                                    cancel_ctx,
+                                )
+                                .await
+                            },
+                        )
+                    },
+                )
+                .await
+            },
+            || None,
+        )
+        .await;
+        assert!(res_ok.updated);
+        assert_eq!(res_ok.reason, "updated");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Part B: parent auth revocation during desktop provisioning skips retry stage completely and cleans temp dir before lock release.
+        let attempts_rev = Arc::new(AtomicUsize::new(0));
+        let att_b = Arc::clone(&attempts_rev);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let ent_b = Arc::clone(&entered);
+        let td_rev = Arc::new(StdMutex::new(None::<PathBuf>));
+        let td_b = Arc::clone(&td_rev);
+        let inner_rev = Arc::clone(&bridge.inner);
+        let auth_rx_rev = auth_rx.clone();
+        let task = tokio::spawn(async move {
+            run_install_or_refresh_locked_with(
+                &inner_rev,
+                epoch,
+                &auth_rx_rev,
+                true,
+                move |_, _, cancel_cb| {
+                    assert!(!cancel_cb());
+                    let idx = att_b.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(idx, 0, "retry phase 2 must never start after parent cancel");
+                    async {
+                        WorkerInstallOutcome {
+                            updated: false,
+                            installed_version: None,
+                            target_version: Some("1.0.0".to_string()),
+                            artifact_sha256: None,
+                            reason: "linux_worker_missing_shared_libs".to_string(),
+                            install_error_code: Some(
+                                REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                            ),
+                        }
+                    }
+                },
+                move |exe, cancel_ctx| {
+                    let ent = Arc::clone(&ent_b);
+                    let tdc = Arc::clone(&td_b);
+                    async move {
+                        ensure_linux_desktop_if_needed_with(
+                            exe.as_deref(),
+                            || async { false },
+                            |_| true,
+                            move || {
+                                provision_linux_desktop_environment_with(
+                                    || true,
+                                    || Some(LinuxPackageManager::Apt),
+                                    || async { true },
+                                    || {
+                                        Ok("alice:x:1000:1000::/home/alice:/bin/bash\n"
+                                            .to_string())
+                                    },
+                                    pick_linux_desktop_user,
+                                    move |script_path, _args| {
+                                        let td = script_path.parent().unwrap().to_path_buf();
+                                        *tdc.lock().unwrap() = Some(td.clone());
+                                        async move {
+                                            ent.notify_one();
+                                            run_supervised_tail_command(
+                                                std::ffi::OsString::from("sh"),
+                                                vec![
+                                                    std::ffi::OsString::from("-c"),
+                                                    std::ffi::OsString::from("sleep 10"),
+                                                ],
+                                                None,
+                                                Duration::from_secs(10),
+                                                OUTPUT_TAIL_BYTES,
+                                                cancel_ctx,
+                                            )
+                                            .await
+                                        }
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    }
+                },
+                || None,
+            )
+            .await
+        });
+
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!try_acquire_sidecar_commit(&bridge.inner));
+        let td_path = td_rev.lock().unwrap().clone().unwrap();
+        assert!(td_path.exists());
+
+        let _ = auth_tx.send(false);
+        let outcome = task.await.unwrap();
+        assert_eq!(outcome.reason, "session_revoked");
+        assert_eq!(attempts_rev.load(Ordering::SeqCst), 1);
+        assert!(!td_path.exists());
         assert!(try_acquire_sidecar_commit(&bridge.inner));
         release_sidecar_commit(&bridge.inner);
 

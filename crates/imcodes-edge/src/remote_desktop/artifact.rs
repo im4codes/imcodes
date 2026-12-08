@@ -409,6 +409,7 @@ impl Drop for StagingDirGuard {
 #[derive(Clone)]
 pub(crate) struct WorkerInstallCancelContext {
     pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    parent_cancelled: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) deadline: Option<std::time::Instant>,
 }
 
@@ -417,19 +418,46 @@ impl WorkerInstallCancelContext {
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: Option<std::time::Instant>,
     ) -> Self {
-        Self { cancelled, deadline }
+        Self {
+            cancelled,
+            parent_cancelled: Vec::new(),
+            deadline,
+        }
     }
 
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn never() -> Self {
-        Self {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            deadline: None,
-        }
+        Self::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    /// Creates a per-command child context with its own disarmable drop guard.
+    /// Dropping the child command early flips only the child flag (never mutating any parent
+    /// flag), while still observing every parent cancellation and the shared deadline.
+    pub(crate) fn child_scope(&self) -> (Self, ScopedCancelGuard) {
+        let local = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut parents = self.parent_cancelled.clone();
+        parents.push(std::sync::Arc::clone(&self.cancelled));
+        let child = Self {
+            cancelled: std::sync::Arc::clone(&local),
+            parent_cancelled: parents,
+            deadline: self.deadline,
+        };
+        (child, ScopedCancelGuard::new(local))
+    }
+
+    fn flag_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .parent_cancelled
+                .iter()
+                .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        if self.flag_cancelled() {
             return true;
         }
         self.deadline
@@ -438,7 +466,7 @@ impl WorkerInstallCancelContext {
     }
 
     pub(crate) fn remaining_timeout(&self, cap: Duration) -> Option<Duration> {
-        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        if self.flag_cancelled() {
             return None;
         }
         match self.deadline {
@@ -451,6 +479,26 @@ impl WorkerInstallCancelContext {
                 }
             }
             None => Some(cap),
+        }
+    }
+}
+
+pub(crate) struct ScopedCancelGuard(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+impl ScopedCancelGuard {
+    fn new(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ScopedCancelGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1341,19 +1389,64 @@ fn read_pipe_with_limit<R: std::io::Read>(reader: R, limit: PipeCaptureLimit) ->
 }
 
 #[cfg(unix)]
-fn kill_probe_process_group(pid: u32) {
-    unsafe {
-        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+fn kill_probe_process_group_result(pid: u32) -> Result<(), i32> {
+    let rc = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+    if errno == libc::ESRCH {
+        Ok(())
+    } else {
+        Err(errno)
     }
 }
 
-fn kill_bounded_child(child: &mut std::process::Child, pid: u32) {
-    #[cfg(unix)]
-    kill_probe_process_group(pid);
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.kill();
-    let _ = child.wait();
+fn kill_bounded_child_with<C, FKillPgid, FKillChild, FWaitChild>(
+    child: &mut C,
+    mut kill_pgid: FKillPgid,
+    mut kill_child: FKillChild,
+    mut wait_child: FWaitChild,
+) -> std::io::Result<()>
+where
+    FKillPgid: FnMut() -> Result<(), i32>,
+    FKillChild: FnMut(&mut C) -> std::io::Result<()>,
+    FWaitChild: FnMut(&mut C) -> std::io::Result<()>,
+{
+    let pgid_res = kill_pgid();
+    let child_kill_res = kill_child(child);
+    // Wait synchronously for the spawned child handle before releasing locks or temp files,
+    // including on EPERM (e.g. non-root caller waiting on a sudo-elevated child process).
+    wait_child(child)?;
+    if let Err(errno) = pgid_res {
+        #[cfg(unix)]
+        let is_eperm = errno == libc::EPERM;
+        #[cfg(not(unix))]
+        let is_eperm = false;
+        if !is_eperm && child_kill_res.is_err() {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+    }
+    Ok(())
+}
+
+fn kill_bounded_child(child: &mut std::process::Child, pid: u32) -> std::io::Result<()> {
+    kill_bounded_child_with(
+        child,
+        || {
+            #[cfg(unix)]
+            {
+                kill_probe_process_group_result(pid)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                Ok(())
+            }
+        },
+        |c| c.kill(),
+        |c| c.wait().map(|_| ()),
+    )
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -1496,7 +1589,9 @@ fn run_supervised_command_inner(
     let deadline = std::time::Instant::now() + effective_timeout;
     let status = loop {
         if cancel.is_some_and(WorkerInstallCancelContext::is_cancelled) {
-            kill_bounded_child(&mut child, pid);
+            if let Err(e) = kill_bounded_child(&mut child, pid) {
+                return Err(BoundedCommandError::Wait(e));
+            }
             return Err(BoundedCommandError::Cancelled);
         }
         match child.try_wait() {
@@ -1504,13 +1599,15 @@ fn run_supervised_command_inner(
             Ok(None) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    kill_bounded_child(&mut child, pid);
+                    if let Err(e) = kill_bounded_child(&mut child, pid) {
+                        return Err(BoundedCommandError::Wait(e));
+                    }
                     return Err(BoundedCommandError::Timeout);
                 }
                 std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
             }
             Err(e) => {
-                kill_bounded_child(&mut child, pid);
+                let _ = kill_bounded_child(&mut child, pid);
                 return Err(BoundedCommandError::Wait(e));
             }
         }
@@ -1519,19 +1616,23 @@ fn run_supervised_command_inner(
     let (stdout, stdout_truncated) = match recv_bounded_pipe_until(stdout_rx, deadline, cancel) {
         Ok(res) => res,
         Err(err) => {
-            kill_bounded_child(&mut child, pid);
+            if let Err(e) = kill_bounded_child(&mut child, pid) {
+                return Err(BoundedCommandError::Wait(e));
+            }
             return Err(err);
         }
     };
     let (stderr, stderr_truncated) = match recv_bounded_pipe_until(stderr_rx, deadline, cancel) {
         Ok(res) => res,
         Err(err) => {
-            kill_bounded_child(&mut child, pid);
+            if let Err(e) = kill_bounded_child(&mut child, pid) {
+                return Err(BoundedCommandError::Wait(e));
+            }
             return Err(err);
         }
     };
     #[cfg(unix)]
-    kill_probe_process_group(pid);
+    let _ = kill_probe_process_group_result(pid);
 
     if stdout_truncated || stderr_truncated {
         return Err(BoundedCommandError::OutputExceeded);
@@ -4687,5 +4788,62 @@ mod tests {
 
         server_task.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_install_cancel_context_child_scope_isolates_drop_from_parent_and_propagates_parent_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let parent_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let parent = WorkerInstallCancelContext::new(std::sync::Arc::clone(&parent_flag), None);
+
+        // 1. Disarming child scope keeps both child and parent uncancelled.
+        let (child1, mut guard1) = parent.child_scope();
+        assert!(!child1.is_cancelled());
+        guard1.disarm();
+        drop(guard1);
+        assert!(!parent.is_cancelled());
+
+        // 2. Dropping child2 WITHOUT disarming cancels only child2; parent stays false and child3 works.
+        let (child2, guard2) = parent.child_scope();
+        drop(guard2);
+        assert!(child2.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert!(!parent_flag.load(Ordering::Acquire));
+
+        let (child3, mut guard3) = parent.child_scope();
+        assert!(!child3.is_cancelled());
+
+        // 3. Flipping parent cancels child3 immediately.
+        parent_flag.store(true, Ordering::Release);
+        assert!(parent.is_cancelled());
+        assert!(child3.is_cancelled());
+        guard3.disarm();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_bounded_child_eperm_waits_for_elevated_child_exit_and_fails_on_wait_error() {
+        let mut waited = false;
+        let ok_after_wait = kill_bounded_child_with(
+            &mut waited,
+            || Err(libc::EPERM),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |w| {
+                *w = true;
+                Ok(())
+            },
+        );
+        assert!(ok_after_wait.is_ok());
+        assert!(waited);
+
+        let mut dummy = ();
+        let err_on_wait_fail = kill_bounded_child_with(
+            &mut dummy,
+            || Err(libc::EPERM),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        );
+        assert!(err_on_wait_fail.is_err());
     }
 }

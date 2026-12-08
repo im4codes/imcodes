@@ -11,7 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use crate::remote_desktop::artifact::{LinuxSharedLibVerifier, RealLinuxSharedLibVerifier};
 use crate::remote_desktop::artifact::{
-    run_tail_bounded_command_with_timeout_cancellable, BoundedCommandError, CancelOnDrop,
+    run_tail_bounded_command_with_timeout_cancellable, BoundedCommandError,
     WorkerInstallCancelContext,
 };
 #[cfg(unix)]
@@ -342,7 +342,7 @@ pub(crate) async fn check_linux_passwordless_sudo_cancellable(
     }
     #[cfg(unix)]
     {
-        let _cancel_on_drop = CancelOnDrop(cancel.cancelled.clone());
+        let (child_cancel, mut cancel_guard) = cancel.child_scope();
         let join_res = tokio::task::spawn_blocking(move || {
             run_tail_bounded_command_with_timeout_cancellable(
                 std::ffi::OsStr::new("sudo"),
@@ -350,10 +350,11 @@ pub(crate) async fn check_linux_passwordless_sudo_cancellable(
                 None,
                 Duration::from_secs(3),
                 0,
-                Some(&cancel),
+                Some(&child_cancel),
             )
         })
         .await;
+        cancel_guard.disarm();
         matches!(join_res, Ok(Ok(out)) if out.status.success())
     }
     #[cfg(not(unix))]
@@ -375,7 +376,7 @@ pub(crate) async fn run_supervised_tail_command(
     max_tail_bytes: usize,
     cancel: WorkerInstallCancelContext,
 ) -> ScriptExecOutput {
-    let _cancel_on_drop = CancelOnDrop(cancel.cancelled.clone());
+    let (child_cancel, mut cancel_guard) = cancel.child_scope();
     let join_res = tokio::task::spawn_blocking(move || {
         let arg_refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
         let env_ref = env_pair.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
@@ -385,10 +386,11 @@ pub(crate) async fn run_supervised_tail_command(
             env_ref,
             timeout,
             max_tail_bytes,
-            Some(&cancel),
+            Some(&child_cancel),
         )
     })
     .await;
+    cancel_guard.disarm();
 
     match join_res {
         Ok(Ok(out)) => {
@@ -1246,5 +1248,70 @@ zero_gid:x:1004:0:zg:/home/zg:/bin/bash
             }
         ));
         assert!(!sig_temp.lock().unwrap().as_ref().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sequential_supervised_stages_sharing_parent_cancel_context_keep_parent_uncancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let parent_flag = Arc::new(AtomicBool::new(false));
+        let parent_ctx = WorkerInstallCancelContext::new(Arc::clone(&parent_flag), None);
+
+        // Stage 1 completes normally -> parent cancel flag MUST remain false.
+        let stage1 = run_supervised_tail_command(
+            std::ffi::OsString::from("sh"),
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("echo stage1_ok"),
+            ],
+            None,
+            Duration::from_secs(5),
+            OUTPUT_TAIL_BYTES,
+            parent_ctx.clone(),
+        )
+        .await;
+        assert_eq!(stage1.code, 0);
+        assert_eq!(stage1.output, "stage1_ok\n");
+        assert!(!parent_flag.load(Ordering::Acquire));
+        assert!(!parent_ctx.is_cancelled());
+
+        // Stage 2 with the exact same parent context succeeds cleanly.
+        let stage2 = run_supervised_tail_command(
+            std::ffi::OsString::from("sh"),
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("echo stage2_ok"),
+            ],
+            None,
+            Duration::from_secs(5),
+            OUTPUT_TAIL_BYTES,
+            parent_ctx.clone(),
+        )
+        .await;
+        assert_eq!(stage2.code, 0);
+        assert_eq!(stage2.output, "stage2_ok\n");
+        assert!(!parent_flag.load(Ordering::Acquire));
+        assert!(!parent_ctx.is_cancelled());
+
+        // True parent cancellation blocks any subsequent stage from spawning.
+        parent_flag.store(true, Ordering::Release);
+        let marker =
+            std::env::temp_dir().join(format!("imcodes_ld_stage3_{}", Uuid::new_v4()));
+        let stage3 = run_supervised_tail_command(
+            std::ffi::OsString::from("sh"),
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from(format!("touch \"{}\"", marker.display())),
+            ],
+            None,
+            Duration::from_secs(5),
+            OUTPUT_TAIL_BYTES,
+            parent_ctx,
+        )
+        .await;
+        assert_ne!(stage3.code, 0);
+        assert!(stage3.output.contains("cancelled"));
+        assert!(!marker.exists(), "cancelled stage 3 must not execute command");
     }
 }
