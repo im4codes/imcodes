@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
