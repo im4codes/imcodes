@@ -1299,22 +1299,45 @@ export function GlobalTaskModeView({
     () => `${displayedTasks.map((task) => taskKey(task.serverId, task.taskId)).join('\n')}\u0001slot:${overviewSlotVisible ? '1' : '0'}`,
     [displayedTasks, overviewSlotVisible],
   );
+  const prevExternalDepsRef = useRef<{
+    displayedTasks: GlobalTaskSummaryRow[];
+    measurementSignature: string;
+    latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
+    locale: string;
+    expandedTaskKeys: Set<string>;
+  } | null>(null);
+  const externalMeasurementIdRef = useRef(0);
   const displayedTaskKeysRef = useRef<string[]>([]);
   displayedTaskKeysRef.current = displayedTasks.map((task) => taskKey(task.serverId, task.taskId));
   if (prevMeasurementSignatureRef.current !== measurementSignature) {
     prevMeasurementSignatureRef.current = measurementSignature;
     viewportGenerationRef.current += 1;
+    latestVisibleCardKeysRef.current = null;
+  }
+  const prevExt = prevExternalDepsRef.current;
+  if (
+    !prevExt
+    || prevExt.displayedTasks !== displayedTasks
+    || prevExt.measurementSignature !== measurementSignature
+    || prevExt.latestBrainTexts !== state.latestBrainTexts
+    || prevExt.locale !== locale
+    || prevExt.expandedTaskKeys !== expandedTaskKeys
+  ) {
+    prevExternalDepsRef.current = {
+      displayedTasks,
+      measurementSignature,
+      latestBrainTexts: state.latestBrainTexts,
+      locale,
+      expandedTaskKeys,
+    };
+    externalMeasurementIdRef.current += 1;
     overviewViewportGenerationRef.current += 1;
     overviewRequestGenerationRef.current += 1;
-    latestVisibleCardKeysRef.current = null;
     latestOverviewCardKeysRef.current = null;
     latestLiveOverviewKeyRef.current = '';
     ownBannerShiftRef.current = null;
   }
-
-  useLayoutEffect(() => {
-    ownBannerShiftRef.current = null;
-  }, [expandedTaskKeys]);
+  const externalMeasurementId = String(externalMeasurementIdRef.current);
 
   // Scope Pro summarization strictly to cards visible in the scroll viewport (hard-capped at MAX_NATIVE_PRO_ACTIVE_ITEMS).
   useLayoutEffect(() => {
@@ -1336,11 +1359,11 @@ export function GlobalTaskModeView({
           : { signature: measurementSignature, mode: 'unmeasured', visibleKeys: new Set<string>() }
       ));
       setOverviewViewportState((prev) => (
-        prev.signature === measurementSignature
+        prev.signature === externalMeasurementId
         && prev.mode === 'unmeasured'
         && prev.visibleKeys.size === 0
           ? prev
-          : { signature: measurementSignature, mode: 'unmeasured', visibleKeys: new Set<string>() }
+          : { signature: externalMeasurementId, mode: 'unmeasured', visibleKeys: new Set<string>() }
       ));
       return;
     }
@@ -1377,11 +1400,11 @@ export function GlobalTaskModeView({
           : { signature: measurementSignature, mode: 'fallback', visibleKeys: new Set<string>() }
       ));
       setOverviewViewportState((prev) => (
-        prev.signature === measurementSignature
+        prev.signature === externalMeasurementId
         && prev.mode === 'fallback'
         && prev.visibleKeys.size === 0
           ? prev
-          : { signature: measurementSignature, mode: 'fallback', visibleKeys: new Set<string>() }
+          : { signature: externalMeasurementId, mode: 'fallback', visibleKeys: new Set<string>() }
       ));
       return;
     }
@@ -1460,11 +1483,11 @@ export function GlobalTaskModeView({
         latestLiveOverviewKeyRef.current = '';
       }
       setOverviewViewportState((prev) => (
-        prev.signature === measurementSignature
+        prev.signature === externalMeasurementId
         && prev.mode === 'viewport'
         && setsEqual(prev.visibleKeys, nextKeys)
           ? prev
-          : { signature: measurementSignature, mode: 'viewport', visibleKeys: nextKeys }
+          : { signature: externalMeasurementId, mode: 'viewport', visibleKeys: nextKeys }
       ));
     };
 
@@ -1532,7 +1555,7 @@ export function GlobalTaskModeView({
       bodyEl.removeEventListener('scroll', onBodyScroll);
       observer.disconnect();
     };
-  }, [measurementSignature]);
+  }, [externalMeasurementId, measurementSignature]);
 
   useLayoutEffect(() => {
     const slotEl = overviewSlotRef.current;
@@ -1563,7 +1586,7 @@ export function GlobalTaskModeView({
     && summaryViewportState.mode !== 'unmeasured';
 
   const overviewViewportMeasured = displayedTasks.length > 0
-    && overviewViewportState.signature === measurementSignature
+    && overviewViewportState.signature === externalMeasurementId
     && overviewViewportState.mode !== 'unmeasured';
 
   const firstScreenSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(() => {

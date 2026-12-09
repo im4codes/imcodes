@@ -1837,24 +1837,26 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('L12: item');
       expect(overviewCallSizes).toEqual([8]);
 
-      // A genuine task content update below still refreshes overview cleanly and handles the reverse shrink (180 -> 36px) without oscillation
+      // A genuine task content update below must resample actual DOM currently visible cards (7, since card 7 is outside bodyRect under 180px banner)
+      // and handle the resulting reverse shrink (180 -> 36px) without bouncing back to 8!
       await act(async () => {
         globalTaskModeStore.setState({ tasks: makeTasks('phase-2') });
       });
       await waitFor(() => {
         expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Brief overview');
       });
-      expect(overviewCallSizes).toEqual([8, 8]);
+      expect(overviewCallSizes).toEqual([8, 7]);
 
       // Reverse IO callback pulling card 7 back into view due to banner shrinking 180 -> 36px must also not re-trigger
+      const latestObs = observers[observers.length - 1]!;
       await act(async () => {
-        activeObs.callback(
+        latestObs.callback(
           [{ target: card7, isIntersecting: true } as unknown as IntersectionObserverEntry],
           {} as IntersectionObserver,
         );
       });
       expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Brief overview');
-      expect(overviewCallSizes).toEqual([8, 8]);
+      expect(overviewCallSizes).toEqual([8, 7]);
 
       // Zero-visible clear via genuine user scroll down past all cards must stay cleared when collapse IO runs
       const bodyEl = document.querySelector('.global-task-mode-body') as HTMLDivElement;
@@ -1862,7 +1864,7 @@ describe('GlobalTaskModeView smart summaries', () => {
       bodyEl.scrollTop = 2000;
       await act(async () => {
         fireEvent.scroll(bodyEl);
-        activeObs.callback(
+        latestObs.callback(
           Array.from({ length: 10 }, (_, idx) => ({
             target: document.querySelector(`[data-testid="task-mode-card-tsk_osc_${idx}"]`)!,
             isIntersecting: false,
@@ -1876,15 +1878,15 @@ describe('GlobalTaskModeView smart summaries', () => {
 
       // Collapse (36 -> 0px) bringing a card into IO must NOT re-trigger overview without real scroll/external trigger
       await act(async () => {
-        activeObs.callback(
+        latestObs.callback(
           [{ target: card7, isIntersecting: true } as unknown as IntersectionObserverEntry],
           {} as IntersectionObserver,
         );
       });
       expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
-      expect(overviewCallSizes).toEqual([8, 8]);
+      expect(overviewCallSizes).toEqual([8, 7]);
 
-      // Genuine user scroll back up updates overview cleanly
+      // Genuine user scroll back up updates overview cleanly (body is at 0px -> 8 cards fit at scroll=0)
       scrollOffset = 0;
       bodyEl.scrollTop = 0;
       await act(async () => {
@@ -1893,6 +1895,7 @@ describe('GlobalTaskModeView smart summaries', () => {
       await waitFor(() => {
         expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Brief overview');
       });
+      expect(overviewCallSizes).toEqual([8, 7, 8]);
     } finally {
       rectSpy.mockRestore();
     }
