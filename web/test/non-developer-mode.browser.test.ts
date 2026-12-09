@@ -822,11 +822,13 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                   <div class="subsession-bar">
                     <button type="button" class="subsession-card has-seq mobile open focused subcard-running-pulse">
                       <sup class="subsession-card-seq">10</sup>
-                      <span class="subsession-card-icon">cc</span>
+                      <span class="subsession-card-pin">📌</span>
+                      <span class="subsession-card-icon">ag</span>
                       <span class="subsession-card-label">ArchitectureReview</span>
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">claude-sonnet-4-6</span>
                       <span class="subcard-running">●</span>
+                      <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:65%"></span></span>
                     </button>
                     <button type="button" class="subsession-card has-seq mobile">
@@ -835,6 +837,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                       <span class="subsession-card-label">CodexExecutor</span>
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">gpt-5.3-codex</span>
+                      <span class="subsession-card-custom-api">◉</span>
                       <span class="subsession-card-badge">…</span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:40%"></span></span>
                     </button>
@@ -845,13 +848,14 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">gemini-2.5-pro</span>
                       <span class="subsession-card-badge">⚠️</span>
+                      <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:85%"></span></span>
                     </button>
-                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">4</sup><span class="subsession-card-icon">cc</span><span class="subsession-card-label">SubFour</span><span class="subsession-card-model">haiku-4-5</span></button>
+                    <button type="button" class="subsession-card has-seq mobile incognito"><sup class="subsession-card-seq">4</sup><span class="subsession-card-icon">cc</span><span class="subsession-card-label">SubFour</span><span class="subsession-card-model">haiku-4-5</span></button>
                     <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">5</sup><span class="subsession-card-icon">cx</span><span class="subsession-card-label">SubFive</span><span class="subsession-card-model">o4-mini</span></button>
                     <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">6</sup><span class="subsession-card-icon">cc</span><span class="subsession-card-label">SubSix</span><span class="subsession-card-model">sonnet</span></button>
                     <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">7</sup><span class="subsession-card-icon">cx</span><span class="subsession-card-label">SubSeven</span><span class="subsession-card-model">gpt-5.3-codex</span></button>
-                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">8</sup><span class="subsession-card-icon">oc</span><span class="subsession-card-label">SubEight</span><span class="subsession-card-model">deepseek-r1</span></button>
+                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">8</sup><span class="subsession-card-icon">sh</span><span class="subsession-card-label">Sh1</span></button>
                   </div>
                 </div>
               </div>
@@ -894,11 +898,14 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               const parts = [
                 '.subsession-card-seq',
                 '.subsession-card-team',
+                '.subsession-card-pin',
                 '.subsession-card-icon',
                 '.subsession-card-label',
                 '.subsession-card-model',
                 '.subcard-running',
+                '.subsession-card-custom-api',
                 '.subsession-card-badge',
+                '.share-state-indicator',
                 '.subsession-card-ctx',
               ]
                 .map((sel) => {
@@ -922,10 +929,14 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               return {
                 idx,
                 isOpen: card.classList.contains('open'),
+                isIncognito: card.classList.contains('incognito'),
+                outlineStyle: cs.outlineStyle,
+                boxShadow: cs.boxShadow,
                 flexDirection: cs.flexDirection,
                 borderTopWidth: cs.borderTopWidth,
                 transform: cs.transform,
                 width: cr.width,
+                height: cr.height,
                 iconBottom: ir?.bottom ?? null,
                 labelTop: lr?.top ?? null,
                 labelBottom: lr?.bottom ?? null,
@@ -942,6 +953,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             return {
               vw,
               docOverflow: document.documentElement.scrollWidth > vw,
+              barHeight: barRect.height,
               barRadius: getComputedStyle(bar).borderRadius,
               barScrollable: bar.scrollWidth > bar.clientWidth,
               cardReports,
@@ -951,6 +963,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           const tag = `vp=${viewport.width} android=${cfg.androidNarrow}`;
           expect(report.docOverflow, tag).toBe(false);
           expect(report.barRadius, tag).toBe('14px');
+          expect(report.barHeight, `${tag} compressed bar height`).toBeLessThanOrEqual(50);
           if (viewport.width <= 430 && !cfg.androidNarrow) {
             expect(report.barScrollable, tag).toBe(true);
           }
@@ -958,14 +971,21 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           for (const c of report.cardReports) {
             expect(c.flexDirection, `${tag} card=${c.idx}`).toBe('column');
             expect(c.width, `${tag} card=${c.idx} compact width`).toBeLessThanOrEqual(cfg.androidNarrow ? 48 : 68);
+            expect(c.height, `${tag} card=${c.idx} compressed height`).toBeLessThanOrEqual(38);
             expect(c.borderTopWidth, `${tag} card=${c.idx}`).toBe('0px');
+            expect(c.boxShadow, `${tag} card=${c.idx} visible border ring`).not.toBe('none');
             expect(c.transform, `${tag} card=${c.idx}`).toBe('none');
+            if (c.isIncognito) {
+              expect(c.outlineStyle, `${tag} card=${c.idx} incognito outline`).toBe('dashed');
+            }
             expect(c.labelTop!, `${tag} card=${c.idx}`).toBeGreaterThanOrEqual(c.iconBottom! - 2);
-            expect(c.modelTop!, `${tag} card=${c.idx}`).toBeGreaterThanOrEqual(c.labelBottom! - 2);
             expect(c.labelWidth!, `${tag} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
-            expect(c.modelWidth!, `${tag} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
             expect(c.labelEllipsis, `${tag} card=${c.idx}`).toBe('ellipsis');
-            expect(c.modelEllipsis, `${tag} card=${c.idx}`).toBe('ellipsis');
+            if (c.modelTop !== null) {
+              expect(c.modelTop, `${tag} card=${c.idx}`).toBeGreaterThanOrEqual(c.labelBottom! - 2);
+              expect(c.modelWidth!, `${tag} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
+              expect(c.modelEllipsis, `${tag} card=${c.idx}`).toBe('ellipsis');
+            }
             expect(c.clippedTop, `${tag} card=${c.idx} clippedTop`).toBe(false);
             expect(c.clippedBottom, `${tag} card=${c.idx} clippedBottom`).toBe(false);
             expect(c.childOverlaps, `${tag} card=${c.idx} overlaps`).toEqual([]);

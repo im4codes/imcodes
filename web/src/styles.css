@@ -34416,10 +34416,10 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   color: #cbd5e1;
 }
 
-.layout .subsession-bar,
-.layout .subcard-bar-mobile .subsession-bar {
-  margin: 2px 12px calc(7px + env(safe-area-inset-bottom, 0px));
-  padding: 7px 8px;
+html .layout .subsession-bar,
+html .layout .subcard-bar-mobile .subsession-bar {
+  margin: 1px 12px calc(4px + env(safe-area-inset-bottom, 0px));
+  padding: 8px 8px 7px;
   gap: 6px;
   border: 0;
   border-top: 0;
@@ -34428,27 +34428,28 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   box-shadow: var(--nd-glass-edge);
 }
 
-.layout .subsession-card:not(.subsession-card-rail),
-.layout .subsession-card:not(.subsession-card-rail):hover,
-.layout .subsession-card:not(.subsession-card-rail).open,
-.layout .subsession-card:not(.subsession-card-rail).focused {
+html .layout .subsession-card:not(.subsession-card-rail),
+html .layout .subsession-card:not(.subsession-card-rail):hover,
+html .layout .subsession-card:not(.subsession-card-rail).open,
+html .layout .subsession-card:not(.subsession-card-rail).focused {
   width: var(--subsession-compact-card-width);
   min-width: var(--subsession-compact-card-width);
   flex: 0 0 auto;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  min-height: 54px;
-  padding: 6px 4px 16px;
+  gap: 0;
+  min-height: 31px;
+  padding: 7px 3px 6px;
   border: 0;
   border-top: 0;
-  border-radius: 10px;
+  border-radius: 9px;
   background: transparent;
-  box-shadow: none;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   color: #abb1ba;
   font-size: 11px;
   font-weight: 550;
+  overflow: visible;
   transform: none;
   box-sizing: border-box;
 }
@@ -34457,20 +34458,26 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   display: none;
 }
 
-.layout .subsession-card:not(.subsession-card-rail):hover {
+html .layout .subsession-card:not(.subsession-card-rail):hover {
   background: rgba(255, 255, 255, 0.06);
   color: #e2e8f0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
-.layout .subsession-card:not(.subsession-card-rail).open,
-.layout .subsession-card:not(.subsession-card-rail).focused {
+html .layout .subsession-card:not(.subsession-card-rail).open,
+html .layout .subsession-card:not(.subsession-card-rail).focused {
   background: var(--nd-pill-selected);
   color: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42), inset 0 0.6px 0 rgba(255, 255, 255, 0.22);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42), inset 0 0 0 1px rgba(255, 255, 255, 0.22);
 }
 
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-label,
-.layout .subsession-card:not(.subsession-card-rail).open .subsession-card-label {
+html .layout .subsession-card:not(.subsession-card-rail).incognito {
+  outline: 1px dashed rgba(167, 139, 250, 0.72);
+  outline-offset: -1px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-label,
+html .layout .subsession-card:not(.subsession-card-rail).open .subsession-card-label {
   display: block;
   width: 100%;
   max-width: 100%;
@@ -34479,18 +34486,37 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   white-space: nowrap;
   text-align: center;
   color: inherit;
-  font-size: 10px;
-  line-height: 1.15;
+  font-size: 9.5px;
+  line-height: 1.05;
 }
 
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-icon {
-  font-size: 12px;
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-icon {
+  position: absolute;
+  top: -6px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 3px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 7.5px;
   line-height: 1;
-  opacity: 0.9;
-  flex: 0 0 auto;
+  opacity: 0.95;
+  z-index: 3;
+  pointer-events: none;
 }
 
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-model {
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-pin {
+  position: absolute;
+  top: -6px;
+  left: -2px;
+  font-size: 8px;
+  line-height: 1;
+  z-index: 4;
+  pointer-events: none;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-model {
   display: block;
   width: 100%;
   max-width: 100%;
@@ -34499,57 +34525,105 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: center;
-  font-size: 8.5px;
-  line-height: 1.1;
+  font-size: 8px;
+  line-height: 1;
   color: #94a3b8;
 }
 
-.layout .subsession-card:not(.subsession-card-rail).open .subsession-card-model,
-.layout .subsession-card:not(.subsession-card-rail).focused .subsession-card-model {
+html .layout .subsession-card:not(.subsession-card-rail).open .subsession-card-model,
+html .layout .subsession-card:not(.subsession-card-rail).focused .subsession-card-model {
   color: #cbd5e1;
 }
 
-.layout .subsession-card:not(.subsession-card-rail) .subcard-running {
-  font-size: 7px;
-  line-height: 1;
-}
-
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-badge {
-  font-size: 9px;
-  line-height: 1;
-}
-
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-seq {
+html .layout .subsession-card:not(.subsession-card-rail) .subcard-running,
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-badge,
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api {
   position: absolute;
-  bottom: -3px;
-  left: -2px;
-  padding: 1px 4px;
-  border-radius: 999px;
-  font-size: 8.5px;
+  top: -6px;
+  right: -2px;
+  margin: 0;
+  font-size: 7.5px;
   line-height: 1;
-  background: rgba(15, 23, 42, 0.92);
+  z-index: 3;
+  pointer-events: none;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-badge {
+  font-size: 8.5px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subcard-running,
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subsession-card-badge,
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subsession-card-custom-api {
+  right: auto;
+  left: -2px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subcard-running,
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subsession-card-badge,
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subsession-card-custom-api {
+  top: 9px;
+  right: -5px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api:has(~ .subcard-running),
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api:has(~ .subsession-card-badge) {
+  top: 9px;
+  right: auto;
+  left: -5px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-seq {
+  position: absolute;
+  bottom: -6px;
+  left: -2px;
+  padding: 1px 3px;
+  border-radius: 999px;
+  font-size: 7.5px;
+  line-height: 1;
+  background: rgba(15, 23, 42, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.16);
   color: #cbd5e1;
+  z-index: 3;
 }
 
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-team {
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-team {
   position: absolute;
-  bottom: -3px;
+  bottom: -6px;
   right: -2px;
   border-radius: 999px;
-  padding: 1px 4px;
-  font-size: 8.5px;
+  padding: 1px 3px;
+  font-size: 7.5px;
   line-height: 1;
+  border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: none;
+  z-index: 3;
 }
 
-.layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx {
-  left: 6px;
-  right: 6px;
-  bottom: 11px;
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx {
+  left: 5px;
+  right: 5px;
+  bottom: -1px;
   height: 2px;
+  border: 0;
   background: rgba(255, 255, 255, 0.08);
   box-shadow: none;
+  z-index: 2;
+  pointer-events: none;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail).has-seq .subsession-card-ctx,
+html .layout .subsession-card:not(.subsession-card-rail):has(> .subsession-card-seq) .subsession-card-ctx {
+  left: 17px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail):has(> .subsession-card-team) .subsession-card-ctx {
+  right: 15px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx::before,
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx::after {
+  display: none;
 }
 
 .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx-fill {
