@@ -1031,6 +1031,7 @@ final class GlobalVoiceOverlayController {
   private let minPanelWidth: CGFloat = 364
   private let maxPanelWidth: CGFloat = 680
   private let basePanelHeight: CGFloat = 56
+  private let compactSingleLineTextHeight: CGFloat = 18
   private let maxTextHeight: CGFloat = 132
   private let textFont = NSFont.systemFont(ofSize: 12, weight: .regular)
   private let barCount = 16
@@ -1145,9 +1146,13 @@ final class GlobalVoiceOverlayController {
   }
 
   private func fitTailTextIfNeeded(_ text: String, maxWidth: CGFloat, maxHeight: CGFloat) -> (String, CGFloat) {
+    let singleLineHeight = ceil(("Ag中" as NSString).size(withAttributes: [.font: textFont]).height)
     let fullHeight = measureTextHeight(text, maxWidth: maxWidth)
+    if fullHeight <= singleLineHeight + 2 {
+      return (text, min(compactSingleLineTextHeight, max(16, fullHeight + 1)))
+    }
     if fullHeight <= maxHeight {
-      return (text, max(20, fullHeight + 4))
+      return (text, min(maxHeight, fullHeight + 4))
     }
     let chars = Array(text)
     var low = 0
@@ -1227,13 +1232,15 @@ final class GlobalVoiceOverlayController {
       )
     }
 
-    let rawTotalHeight = basePanelHeight + (hasText ? textHeight + 8 : 0)
+    let extraTextHeight = hasText ? max(0.0, textHeight - compactSingleLineTextHeight) : 0.0
+    let rawTotalHeight = basePanelHeight + extraTextHeight
     let totalHeight = min(max(basePanelHeight, rawTotalHeight), max(basePanelHeight, screenFrame.height - 56.0))
+    let clampedTextHeight = hasText ? min(textHeight, max(compactSingleLineTextHeight, totalHeight - 38.0)) : 0.0
     reposition(width: currentWidth, height: totalHeight, in: screenFrame)
 
-    let topRowY = totalHeight - 36
+    let topRowY = hasText ? (totalHeight - 28.0) : (totalHeight - 36.0)
     if hasLogo {
-      logoView.frame = NSRect(x: 14, y: topRowY - 3, width: 28, height: 28)
+      logoView.frame = NSRect(x: 14, y: hasText ? (topRowY - 5.0) : (topRowY - 3.0), width: 28, height: 28)
     }
     let barsWidth = CGFloat(barCount) * 5.5
     let barsStartX: CGFloat = currentWidth - 16 - barsWidth
@@ -1263,7 +1270,12 @@ final class GlobalVoiceOverlayController {
     if hasText {
       textLabel.stringValue = displayText
       textLabel.isHidden = false
-      textLabel.frame = NSRect(x: contentLeftX, y: 8, width: max(120.0, currentWidth - horizontalMargins), height: textHeight)
+      textLabel.frame = NSRect(
+        x: contentLeftX,
+        y: 8,
+        width: max(120.0, currentWidth - horizontalMargins),
+        height: clampedTextHeight
+      )
     } else {
       textLabel.stringValue = ""
       textLabel.isHidden = true

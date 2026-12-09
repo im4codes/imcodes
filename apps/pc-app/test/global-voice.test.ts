@@ -790,15 +790,40 @@ describe('createPcAppGlobalVoice', () => {
     expect(body).not.toContain('textLabel.maximumNumberOfLines = 2');
     expect(body).not.toContain('textLabel.lineBreakMode = .byTruncatingHead');
     expect(body).not.toContain('let textHeight: CGFloat = hasText ? 34 : 0');
+    expect(body).not.toContain('basePanelHeight + (hasText ? textHeight + 8 : 0)');
 
     expect(body).toContain('private let minPanelWidth: CGFloat = 364');
     expect(body).toContain('private let maxPanelWidth: CGFloat = 680');
+    expect(body).toContain('private let compactSingleLineTextHeight: CGFloat = 18');
     expect(body).toContain('textLabel.maximumNumberOfLines = 0');
     expect(body).toContain('textLabel.lineBreakMode = .byWordWrapping');
     expect(body).toContain('textLabel.usesSingleLineMode = false');
     expect(body).toContain('func measureTextHeight');
     expect(body).toContain('func fitTailTextIfNeeded');
+    expect(body).toContain('let extraTextHeight = hasText ? max(0.0, textHeight - compactSingleLineTextHeight) : 0.0');
+    expect(body).toContain('let topRowY = hasText ? (totalHeight - 28.0) : (totalHeight - 36.0)');
     expect(body).toContain('reposition(width: currentWidth, height: totalHeight, in: screenFrame)');
     expect(body).toContain('let barsStartX: CGFloat = currentWidth - 16 - barsWidth');
+
+    // Counterexample invariant check mirroring macOS show() height & non-overlapping header/text frames:
+    const computeMacShowFrames = (textHeight: number, hasText: boolean) => {
+      const basePanelHeight = 56;
+      const compactSingleLineTextHeight = 18;
+      const extraTextHeight = hasText ? Math.max(0, textHeight - compactSingleLineTextHeight) : 0;
+      const totalHeight = Math.max(basePanelHeight, basePanelHeight + extraTextHeight);
+      const clampedTextHeight = hasText ? Math.min(textHeight, Math.max(compactSingleLineTextHeight, totalHeight - 38)) : 0;
+      const topRowY = hasText ? totalHeight - 28 : totalHeight - 36;
+      const textMaxY = hasText ? 8 + clampedTextHeight : 0;
+      return { totalHeight, topRowY, textMaxY, titleMinY: topRowY + 1, barsMinY: topRowY };
+    };
+    const macEmpty = computeMacShowFrames(0, false);
+    const macShortSingleLine = computeMacShowFrames(17, true); // 1 single short word/line
+    const macWrappedTwoLines = computeMacShowFrames(34, true); // wrapped multi-line text
+    expect(macEmpty.totalHeight).toBe(56);
+    expect(macShortSingleLine.totalHeight).toBe(56); // stays compact 56pt without jumping!
+    expect(macShortSingleLine.textMaxY).toBeLessThanOrEqual(macShortSingleLine.barsMinY);
+    expect(macShortSingleLine.textMaxY).toBeLessThan(macShortSingleLine.titleMinY);
+    expect(macWrappedTwoLines.totalHeight).toBeGreaterThan(56);
+    expect(macWrappedTwoLines.textMaxY).toBeLessThanOrEqual(macWrappedTwoLines.barsMinY);
   });
 });
