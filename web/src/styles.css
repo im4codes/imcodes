@@ -29411,6 +29411,10 @@ html.native-mac-desktop .remote-desktop-window-blocked {
     padding: 9px 9px calc(4px + env(safe-area-inset-bottom, 0px));
   }
 
+  html[data-native-platform="android"] .subcard-bar-mobile:has(> .subcard-mobile-footer-status) .subsession-bar {
+    padding: 7px 9px 6px;
+  }
+
   html[data-native-platform="android"] .subsession-card:not(.subsession-card-rail) {
     min-height: 38px;
     gap: 1px;
@@ -34684,6 +34688,11 @@ html .layout .subcard-bar-mobile .subsession-bar {
   border-radius: 14px;
   background: var(--nd-glass);
   box-shadow: var(--nd-glass-edge);
+}
+
+html .layout .subcard-bar-mobile:has(> .subcard-mobile-footer-status) .subsession-bar {
+  margin-bottom: 4px;
+  padding: 7px 8px 6px;
 }
 
 html .layout .subsession-card:not(.subsession-card-rail),

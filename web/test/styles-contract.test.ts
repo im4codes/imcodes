@@ -2863,6 +2863,8 @@ describe('styles.css regression contracts', () => {
     expect(glassCss).toContain('.layout .controls-composer');
     expect(glassCss).toContain('.layout .controls-composer-voice-ready');
     expect(glassCss).toContain('.layout .subsession-bar');
+    expect(glassCss).toContain('.layout .subcard-bar-mobile:has(> .subcard-mobile-footer-status) .subsession-bar');
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="android"\]\s+\.subcard-bar-mobile:has\(>\s*\.subcard-mobile-footer-status\)\s+\.subsession-bar\s*\{[^}]*padding:\s*7px 9px 6px/);
     expect(glassCss).toContain('.layout .subsession-card');
     expect(glassCss).toContain('.layout .server-icon-bar');
     expect(glassCss).toContain('.layout .sidebar');

@@ -1320,4 +1320,115 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       await browser.close();
     }
   });
+
+  it('removes the double safe-area gap below mobile .subsession-bar when .subcard-mobile-footer-status is rendered while keeping seq badges clear and preserving footer safe-area clearance', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const buildHtml = (opts: { sab: number; android: boolean; withFooter: boolean; expanded: boolean }) => {
+      const resolvedCss = css.replace(/env\(safe-area-inset-bottom,\s*0px\)/g, `${opts.sab}px`);
+      return `<!doctype html>
+        <html style="--sab:${opts.sab}px;"${opts.android ? ' data-native-platform="android"' : ''}>
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>${resolvedCss}</style>
+          </head>
+          <body style="margin:0;background:#080b10;color:#f1f4f7;">
+            <div class="layout layout-mobile" data-non-developer-mode="true" style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
+              <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;">
+                <div class="subcard-bar subcard-bar-mobile${opts.expanded ? ' subcard-bar-mobile-expanded' : ''}">
+                  <div class="subcard-toolbar"><button type="button" class="subcard-toolbar-btn">▲</button></div>
+                  <div class="subsession-row-with-close">
+                    <button type="button" class="subsession-close-all-strip">×</button>
+                    ${opts.expanded
+                      ? '<div class="subcard-scroll subcard-single"><div class="subcard" style="height:120px;"><div class="subcard-header">sub-1</div></div></div>'
+                      : `<div class="subsession-bar">
+                          <button type="button" class="subsession-card has-seq mobile open focused">
+                            <sup class="subsession-card-seq">10</sup>
+                            <span class="subsession-card-icon">ag</span>
+                            <span class="subsession-card-label">Worker1</span>
+                            <sub class="subsession-card-team">T</sub>
+                            <span class="subsession-card-model">opus</span>
+                            <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
+                          </button>
+                        </div>`}
+                  </div>
+                  ${opts.withFooter
+                    ? `<div class="subcard-mobile-footer-status" data-testid="mobile-subsession-footer-status">
+                        <span class="daemon-local-clock subcard-mobile-footer-clock">14:56:33</span>
+                        <span class="badge badge-online">● Online</span>
+                      </div>`
+                    : ''}
+                </div>
+              </main>
+            </div>
+          </body>
+        </html>`;
+    };
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const page = await browser.newPage({ ...devices['iPhone 13 mini'], viewport: { width: 390, height: 844 } });
+      try {
+        for (const scenario of [
+          { sab: 0, android: false, withFooter: true, expanded: false },
+          { sab: 34, android: false, withFooter: true, expanded: false },
+          { sab: 0, android: true, withFooter: true, expanded: false },
+          { sab: 34, android: true, withFooter: true, expanded: false },
+          { sab: 34, android: false, withFooter: true, expanded: true },
+          { sab: 34, android: false, withFooter: false, expanded: false },
+        ]) {
+          await page.setContent(buildHtml(scenario));
+          const geom = await page.evaluate((expanded) => {
+            const row = document.querySelector('.subsession-row-with-close') as HTMLElement;
+            const subBar = expanded ? null : (document.querySelector('.subsession-bar') as HTMLElement);
+            const footer = document.querySelector('[data-testid="mobile-subsession-footer-status"]') as HTMLElement | null;
+            const seqBadges = Array.from(document.querySelectorAll('.subsession-card-seq')).map((el) => el.getBoundingClientRect());
+            const footerChildren = footer ? Array.from(footer.children).map((el) => el.getBoundingClientRect()) : [];
+            const fr = footer?.getBoundingClientRect() ?? null;
+            const sbr = subBar?.getBoundingClientRect() ?? null;
+            const rr = row.getBoundingClientRect();
+            const contentTop = footerChildren.length > 0 ? Math.min(...footerChildren.map((r) => r.top)) : null;
+            const contentBottom = footerChildren.length > 0 ? Math.max(...footerChildren.map((r) => r.bottom)) : null;
+            return {
+              subBarMarginBottom: subBar ? getComputedStyle(subBar).marginBottom : null,
+              subBarBottom: sbr?.bottom ?? null,
+              rowBottom: rr.bottom,
+              seqMaxBottom: seqBadges.length > 0 ? Math.max(...seqBadges.map((r) => r.bottom)) : null,
+              footerTop: fr?.top ?? null,
+              footerContentTop: contentTop,
+              viewportBottomClearance: contentBottom !== null ? window.innerHeight - contentBottom : null,
+            };
+          }, scenario.expanded);
+
+          const tag = `sab=${scenario.sab} android=${scenario.android} footer=${scenario.withFooter} expanded=${scenario.expanded}`;
+          if (scenario.withFooter && !scenario.expanded) {
+            expect(geom.subBarMarginBottom, tag).toBe('4px');
+            const gap = geom.footerContentTop! - geom.subBarBottom!;
+            expect(gap, `${tag} compact gap`).toBeGreaterThanOrEqual(2);
+            expect(gap, `${tag} compact gap`).toBeLessThanOrEqual(10);
+            expect(geom.seqMaxBottom!, `${tag} seq unclipped by subsession-bar`).toBeLessThanOrEqual(geom.subBarBottom! + 0.5);
+            expect(geom.seqMaxBottom!, `${tag} seq above footer content`).toBeLessThanOrEqual(geom.footerContentTop!);
+            if (scenario.sab === 34) {
+              expect(geom.viewportBottomClearance!, `${tag} home indicator clearance`).toBeGreaterThanOrEqual(16);
+            }
+          } else if (scenario.withFooter && scenario.expanded) {
+            expect(geom.footerTop!, `${tag} footer below expanded cards`).toBeGreaterThanOrEqual(geom.rowBottom - 0.5);
+            expect(geom.viewportBottomClearance!, `${tag} expanded home indicator clearance`).toBeGreaterThanOrEqual(16);
+          } else {
+            expect(geom.subBarMarginBottom, `${tag} preserves safe-area when no footer`).toBe('38px');
+          }
+        }
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });
