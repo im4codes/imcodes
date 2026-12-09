@@ -99,6 +99,7 @@ export interface WatchSessionRow {
   previewText?: string;
   previewUpdatedAt?: number;
   isAiSummary?: boolean;
+  aiSummarySourceUpdatedAt?: number;
   queueEpoch?: string;
   queueAuthorityId?: string;
   transportPendingMessageVersion?: number;
@@ -129,6 +130,7 @@ export interface WatchGlobalTaskRow {
   checklist?: WatchGlobalTaskChecklist;
   liveSummary?: string;
   isAiSummary?: boolean;
+  aiSummarySourceUpdatedAt?: number;
   updatedAt?: number;
   isTerminal?: boolean;
   needsAttention?: boolean;
@@ -148,6 +150,7 @@ export interface WatchApplicationContext {
   servers: WatchServerRow[];
   sessions: WatchSessionRow[];
   tasks?: WatchGlobalTaskRow[];
+  aiSummaryEnabled?: boolean;
   apiKey: string | null;
 }
 
@@ -224,6 +227,7 @@ const WATCH_TASK_LIMIT = 20;
 const WATCH_AI_ENRICH_MAX_ITEMS = 10;
 const WATCH_AI_SOURCE_MAX_CHARS = 2_000;
 const WATCH_SUMMARY_COOLDOWN_MS = 30_000;
+const WATCH_AI_COOLDOWN_MAX_ENTRIES = 128;
 const WATCH_TASK_SUMMARY_MAX_CHARS = 280;
 const SESSION_SUMMARY_FALLBACK_MAX_CHARS = 160;
 const NOISE_PREFIXES = [
@@ -475,6 +479,7 @@ function buildComparableSnapshot(snapshot: WatchApplicationContext): string {
     servers: snapshot.servers,
     sessions: snapshot.sessions,
     ...(snapshot.tasks ? { tasks: snapshot.tasks } : {}),
+    aiSummaryEnabled: snapshot.aiSummaryEnabled,
     apiKey: snapshot.apiKey,
   });
 }
@@ -518,6 +523,7 @@ export class WatchProjectionStore {
   private generatedAt = 0;
   private currentServerId: string | null = null;
   private proUnlocked = false;
+  private proUnlockEpoch = 0;
   private locale = 'en';
   private servers: WatchServerRow[] = [];
   private globalTasks: GlobalTaskSummaryRow[] = [];
@@ -529,7 +535,7 @@ export class WatchProjectionStore {
   private openToolKeysBySession = new Map<string, Set<string>>();
   private pendingUserCancelStopBySession = new Set<string>();
   private activityGenerationBySession = new Map<string, string>();
-  private previewBySession = new Map<string, { previewText: string; previewUpdatedAt: number }>();
+  private previewBySession = new Map<string, { previewText: string; rawSourceText: string; previewUpdatedAt: number }>();
   private baseStateBySession = new Map<string, WatchSessionState>();
   private queueStateBySession = new Map<string, TransportQueueReducerState>();
   private queueWorkingBySession = new Set<string>();
@@ -589,6 +595,7 @@ export class WatchProjectionStore {
     this.proUnlocked = unlocked;
     this.locale = cleanLocale;
     if (!changed) return;
+    this.proUnlockEpoch += 1;
     if (!unlocked) {
       this.aiSummaryCooldownAt.clear();
     }
@@ -600,6 +607,7 @@ export class WatchProjectionStore {
   setLocale(locale: string): void {
     const cleanLocale = typeof locale === 'string' && locale.trim() ? locale.trim() : this.locale;
     if (cleanLocale === this.locale) return;
+    this.proUnlockEpoch += 1;
     this.locale = cleanLocale;
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
@@ -703,12 +711,16 @@ export class WatchProjectionStore {
       servers: cloneServerRows(this.servers),
       sessions: this.filterSnapshotSessions(this.buildSessions()),
       ...(tasks.length > 0 ? { tasks } : {}),
+      aiSummaryEnabled: this.proUnlocked,
       apiKey: this.resolveApiKey(),
     };
   }
 
   setApiKey(apiKey: string | null): void {
     this.apiKeyOverride = apiKey;
+    if (apiKey === null) {
+      this.aiSummaryCooldownAt.clear();
+    }
     this.maybePush();
   }
 
@@ -876,9 +888,14 @@ export class WatchProjectionStore {
     this.assistantTextBySession.set(sessionName, text);
 
     const row = this.sessionsByName.get(sessionName);
-    if (row && preview !== row.previewText) {
+    const existingPreview = this.previewBySession.get(sessionName);
+    if (row && (preview !== existingPreview?.previewText || text !== existingPreview?.rawSourceText)) {
       const ts = this.now();
-      this.previewBySession.set(sessionName, { previewText: preview, previewUpdatedAt: ts });
+      this.previewBySession.set(sessionName, {
+        previewText: preview,
+        rawSourceText: text,
+        previewUpdatedAt: ts,
+      });
       this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: ts });
       this.refreshSessionSummariesAndNotify();
       this.enqueueAiSummaryEnrichment();
@@ -912,8 +929,12 @@ export class WatchProjectionStore {
 
     const nextRow: WatchSessionRow = { ...row, state: 'idle' };
 
-    if (derivedPreview) {
-      const preview = { previewText: derivedPreview, previewUpdatedAt: timestamp };
+    if (derivedPreview && cachedText) {
+      const preview = {
+        previewText: derivedPreview,
+        rawSourceText: cachedText,
+        previewUpdatedAt: timestamp,
+      };
       this.previewBySession.set(sessionName, preview);
       nextRow.previewText = derivedPreview;
       nextRow.previewUpdatedAt = timestamp;
@@ -1346,9 +1367,8 @@ export class WatchProjectionStore {
     const preview = this.previewBySession.get(sessionName);
     const detail = this.liveActivityDetailBySession.get(sessionName);
     if (preview && (!detail || preview.previewUpdatedAt >= detail.updatedAt)) {
-      const rawSource = this.assistantTextBySession.get(sessionName) ?? preview.previewText;
       return {
-        rawSource,
+        rawSource: preview.rawSourceText,
         fallbackSource: preview.previewText,
         updatedAt: preview.previewUpdatedAt,
       };
@@ -1366,13 +1386,16 @@ export class WatchProjectionStore {
   private withSessionAiSummary(row: WatchSessionRow): WatchSessionRow {
     if (!row.previewText || this.incognitoSessions.has(row.sessionName)) return row;
     if (!this.proUnlocked || !this.isTaskSummarySupportedFn()) return row;
-    const rawSource = this.assistantTextBySession.get(row.sessionName) ?? row.previewText;
+    const preview = this.previewBySession.get(row.sessionName);
+    const rawSource = preview?.rawSourceText ?? row.previewText;
+    const sourceUpdatedAt = preview?.previewUpdatedAt ?? row.previewUpdatedAt;
     const cached = this.getCachedTaskSummaryFn(this.resolveSessionSummaryArgs(row, rawSource));
     if (!cached) return row;
     return {
       ...row,
       previewText: cached,
       isAiSummary: true,
+      ...(sourceUpdatedAt !== undefined ? { previewUpdatedAt: sourceUpdatedAt, aiSummarySourceUpdatedAt: sourceUpdatedAt } : {}),
     };
   }
 
@@ -1419,6 +1442,7 @@ export class WatchProjectionStore {
         ...(task.checklist ? { checklist: { ...task.checklist } } : {}),
         ...(liveSummary ? { liveSummary } : {}),
         ...(isAiSummary ? { isAiSummary: true } : {}),
+        ...(isAiSummary && task.updatedAt !== undefined ? { aiSummarySourceUpdatedAt: task.updatedAt } : {}),
         ...(task.updatedAt !== undefined ? { updatedAt: task.updatedAt } : {}),
         ...(task.isTerminal !== undefined ? { isTerminal: task.isTerminal } : {}),
         ...(task.needsAttention !== undefined ? { needsAttention: task.needsAttention } : {}),
@@ -1465,20 +1489,44 @@ export class WatchProjectionStore {
     }
   }
 
+  private pruneCooldowns(nowTs: number): void {
+    for (const [key, until] of this.aiSummaryCooldownAt.entries()) {
+      if (until <= nowTs) {
+        this.aiSummaryCooldownAt.delete(key);
+      }
+    }
+    while (this.aiSummaryCooldownAt.size > WATCH_AI_COOLDOWN_MAX_ENTRIES) {
+      const oldest = this.aiSummaryCooldownAt.keys().next().value;
+      if (oldest === undefined) break;
+      this.aiSummaryCooldownAt.delete(oldest);
+    }
+  }
+
+  private recordCooldown(fingerprint: string, nowTs: number): void {
+    this.aiSummaryCooldownAt.delete(fingerprint);
+    this.aiSummaryCooldownAt.set(fingerprint, nowTs + WATCH_SUMMARY_COOLDOWN_MS);
+    this.pruneCooldowns(nowTs);
+  }
+
   private enqueueAiSummaryEnrichment(): void {
     if (!this.proUnlocked || !this.isTaskSummarySupportedFn()) return;
+    const remainingBudget = WATCH_AI_ENRICH_MAX_ITEMS - this.aiSummaryInFlight.size;
+    if (remainingBudget <= 0) return;
+
+    const nowTs = this.now();
+    this.pruneCooldowns(nowTs);
 
     const candidates: Array<{ fingerprint: string; args: NativeProTaskSummaryArgs; affectsSessions: boolean }> = [];
     const seen = new Set<string>();
     const pushCandidate = (args: NativeProTaskSummaryArgs, affectsSessions: boolean): void => {
-      if (candidates.length >= WATCH_AI_ENRICH_MAX_ITEMS) return;
+      if (candidates.length >= remainingBudget) return;
       const fingerprint = buildTaskSummaryFingerprint(args);
       if (seen.has(fingerprint)) return;
       seen.add(fingerprint);
       if (this.getCachedTaskSummaryFn(args) !== null) return;
       if (this.aiSummaryInFlight.has(fingerprint)) return;
       const cooldownUntil = this.aiSummaryCooldownAt.get(fingerprint);
-      if (cooldownUntil !== undefined && this.now() < cooldownUntil) return;
+      if (cooldownUntil !== undefined && nowTs < cooldownUntil) return;
       candidates.push({ fingerprint, args, affectsSessions });
     };
 
@@ -1490,7 +1538,7 @@ export class WatchProjectionStore {
         return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
       });
     for (const task of sortedTasks) {
-      if (candidates.length >= WATCH_AI_ENRICH_MAX_ITEMS) break;
+      if (candidates.length >= remainingBudget) break;
       const rawSummary = this.resolveRawTaskSummarySource(task);
       if (!rawSummary) continue;
       pushCandidate(this.resolveTaskSummaryArgs(task, rawSummary), false);
@@ -1502,17 +1550,18 @@ export class WatchProjectionStore {
       return (b.previewUpdatedAt ?? 0) - (a.previewUpdatedAt ?? 0);
     });
     for (const row of sortedSessions) {
-      if (candidates.length >= WATCH_AI_ENRICH_MAX_ITEMS) break;
+      if (candidates.length >= remainingBudget) break;
       const source = this.resolveSessionSummarySource(row.sessionName);
       if (!source) continue;
       pushCandidate(this.resolveSessionSummaryArgs(row, source.rawSource), true);
     }
 
+    const epoch = this.proUnlockEpoch;
     for (const { fingerprint, args, affectsSessions } of candidates) {
       this.aiSummaryInFlight.add(fingerprint);
       void this.summarizeTaskSummaryFn(args)
         .then((res) => {
-          if (!this.proUnlocked) return;
+          if (!this.proUnlocked || epoch !== this.proUnlockEpoch) return;
           if (res.summarized && res.summary) {
             this.aiSummaryCooldownAt.delete(fingerprint);
             if (affectsSessions) {
@@ -1520,14 +1569,19 @@ export class WatchProjectionStore {
             }
             this.maybePush();
           } else {
-            this.aiSummaryCooldownAt.set(fingerprint, this.now() + WATCH_SUMMARY_COOLDOWN_MS);
+            this.recordCooldown(fingerprint, this.now());
           }
         })
         .catch(() => {
-          this.aiSummaryCooldownAt.set(fingerprint, this.now() + WATCH_SUMMARY_COOLDOWN_MS);
+          if (this.proUnlocked && epoch === this.proUnlockEpoch) {
+            this.recordCooldown(fingerprint, this.now());
+          }
         })
         .finally(() => {
           this.aiSummaryInFlight.delete(fingerprint);
+          if (this.proUnlocked && epoch === this.proUnlockEpoch) {
+            this.enqueueAiSummaryEnrichment();
+          }
         });
     }
   }

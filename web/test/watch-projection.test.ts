@@ -1618,9 +1618,10 @@ describe('watch projection store', () => {
       },
     });
 
-    // 1. Pro NOT unlocked: zero AI calls, isAiSummary omitted, bounded fallback in sessionSummaries, incognito excluded
+    // 1. Pro NOT unlocked: zero AI calls, isAiSummary omitted, aiSummaryEnabled=false, bounded fallback in sessionSummaries, incognito excluded
     expect(summarizeTaskSummary).not.toHaveBeenCalled();
     const nonProSnapshot = store.getSnapshot();
+    expect(nonProSnapshot.aiSummaryEnabled).toBe(false);
     expect(nonProSnapshot.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
     expect(nonProSnapshot.tasks?.[0]?.isAiSummary).toBeUndefined();
     expect((nonProSnapshot.tasks?.[0]?.liveSummary ?? '').length).toBeGreaterThan(0);
@@ -1653,22 +1654,138 @@ describe('watch projection store', () => {
       expect(snap.tasks?.[0]?.isAiSummary).toBe(true);
     });
     const proSnap = store.getSnapshot();
-    expect(proSnap.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.previewText).toContain('AI:watch-session:srv-1:deck_alpha_brain:');
+    expect(proSnap.aiSummaryEnabled).toBe(true);
+    const alphaProRow = proSnap.sessions.find((s) => s.sessionName === 'deck_alpha_brain');
+    expect(alphaProRow?.previewText).toContain('AI:watch-session:srv-1:deck_alpha_brain:');
+    expect(alphaProRow?.previewText).not.toContain('Streaming partial delta chunk');
+    expect(alphaProRow?.aiSummarySourceUpdatedAt).toBe(50_000);
     expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_1')?.liveSummary).toContain('AI:tsk_watch_1:');
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_1')?.aiSummarySourceUpdatedAt).toBe(50_000);
     expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_brain_fallback')?.liveSummary).toContain('AI:tsk_watch_brain_fallback:');
     expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_brain_fallback')?.isAiSummary).toBe(true);
-    expect(store.getSessionSummaries().get('deck_alpha_brain')).toMatchObject({
+    const alphaSummaryEntry = store.getSessionSummaries().get('deck_alpha_brain');
+    expect(alphaSummaryEntry).toMatchObject({
       isAi: true,
       text: expect.stringContaining('AI:watch-session:srv-1:deck_alpha_brain:'),
     });
+    expect(alphaSummaryEntry?.text).not.toContain('Streaming partial delta chunk');
 
-    // 4. Revoking Pro immediately drops isAiSummary without calling AI
+    // 4. Revoking Pro immediately drops isAiSummary and emits aiSummaryEnabled=false without calling AI
     const countAfterUnlock = summarizeTaskSummary.mock.calls.length;
     store.setProUnlocked(false, 'en');
     expect(summarizeTaskSummary).toHaveBeenCalledTimes(countAfterUnlock);
-    expect(store.getSnapshot().sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
-    expect(store.getSnapshot().tasks?.[0]?.isAiSummary).toBeUndefined();
+    const revokedSnap = store.getSnapshot();
+    expect(revokedSnap.aiSummaryEnabled).toBe(false);
+    expect(revokedSnap.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
+    expect(revokedSnap.tasks?.[0]?.isAiSummary).toBeUndefined();
     expect(store.getSessionSummaries().get('deck_alpha_brain')?.isAi).toBeUndefined();
     unsubSummaries();
+  });
+
+  it('caps global in-flight AI extraction concurrency at <= 10 across rapid updates, drains after settlement, and stops on lock', async () => {
+    const aiCache = new Map<string, string>();
+    const makeCacheKey = (args: { taskId: string; rawText: string; status?: string; round?: number; locale?: string }) =>
+      `${args.taskId}|${args.status ?? ''}|${args.round ?? ''}|${args.locale ?? ''}|${args.rawText}`;
+
+    let activeInFlight = 0;
+    let maxObservedInFlight = 0;
+    const pendingResolvers: Array<{ taskId: string; resolve: (res: { summary: string; summarized: boolean }) => void }> = [];
+
+    const summarizeTaskSummary = vi.fn((args: { taskId: string; rawText: string }) => {
+      activeInFlight += 1;
+      maxObservedInFlight = Math.max(maxObservedInFlight, activeInFlight);
+      return new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        pendingResolvers.push({
+          taskId: args.taskId,
+          resolve: (res) => {
+            activeInFlight -= 1;
+            resolve(res);
+          },
+        });
+      });
+    });
+
+    const store = createWatchProjectionStore({
+      now: () => 80_000,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+      summarizeTaskSummary: async (args) => {
+        const res = await summarizeTaskSummary(args);
+        if (res.summarized && res.summary) {
+          aiCache.set(makeCacheKey(args), res.summary);
+        }
+        return res;
+      },
+    });
+
+    const makeTasks = (count: number, suffix = '') =>
+      Array.from({ length: count }, (_, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_cd_brain',
+        brainLabel: 'Main',
+        taskId: `tsk_cap_${idx + 1}${suffix}`,
+        title: `Task ${idx + 1}`,
+        status: 'working' as const,
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: `Task ${idx + 1} raw summary${suffix}`,
+        createdAt: 1000,
+        updatedAt: 80_000 - idx,
+        isTerminal: false,
+        needsAttention: false,
+      }));
+
+    store.setProUnlocked(true, 'en');
+    store.setGlobalTasks(makeTasks(14));
+
+    // Only top 10 enter in-flight initially
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10);
+    expect(maxObservedInFlight).toBe(10);
+
+    // Repeated setGlobalTasks + streaming deltas while saturated must NOT exceed 10 concurrent calls
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'M3', baseUrl: 'https://m3.example' },
+      [{ name: 'deck_cd_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'working' }],
+      [],
+    );
+    store.setGlobalTasks(makeTasks(14));
+    store.handleTimelineEvent({
+      eventId: 'evt-stream-cap',
+      sessionId: 'deck_cd_brain',
+      ts: 80_100,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming chunk should not spawn extra extractions', streaming: true },
+    });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10);
+    expect(maxObservedInFlight).toBe(10);
+
+    // Complete 2 in-flight items -> frees 2 slots, drains 2 of the remaining 4 while staying <= 10 concurrent
+    pendingResolvers.shift()!.resolve({ summary: 'AI 1', summarized: true });
+    pendingResolvers.shift()!.resolve({ summary: 'AI 2', summarized: true });
+    await vi.waitFor(() => {
+      expect(summarizeTaskSummary).toHaveBeenCalledTimes(12);
+    });
+    expect(maxObservedInFlight).toBe(10);
+
+    // Lock Pro while remaining 10 are still in-flight, then resolve all -> ZERO new calls & ZERO AI flags!
+    store.setProUnlocked(false, 'en');
+    const callsAtLock = summarizeTaskSummary.mock.calls.length;
+    while (pendingResolvers.length > 0) {
+      pendingResolvers.shift()!.resolve({ summary: 'Late AI', summarized: true });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(callsAtLock);
+    const finalSnap = store.getSnapshot();
+    expect(finalSnap.aiSummaryEnabled).toBe(false);
+    expect(finalSnap.tasks?.every((t) => t.isAiSummary === undefined)).toBe(true);
   });
 });

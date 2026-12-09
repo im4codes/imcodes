@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   getNativeProStatus,
   hasNativeProPlugin,
@@ -8,12 +8,15 @@ import {
 
 /**
  * Tracks live native Pro entitlement state (`unlocked === true`).
- * Fails closed (`false`) whenever native Pro is unavailable, unverified, or not unlocked.
+ * Fails closed (`false`) whenever native Pro is unavailable, unverified, or not unlocked,
+ * and enforces latest-generation-wins precedence across concurrent status reads and events.
  */
 export function useNativeProUnlocked(explicitUnlocked?: boolean): boolean {
   const [detectedUnlocked, setDetectedUnlocked] = useState(false);
+  const generationRef = useRef(0);
 
   useEffect(() => {
+    const startGen = ++generationRef.current;
     if (explicitUnlocked !== undefined) return;
     if (!hasNativeProPlugin()) {
       setDetectedUnlocked(false);
@@ -22,18 +25,21 @@ export function useNativeProUnlocked(explicitUnlocked?: boolean): boolean {
 
     let cancelled = false;
     const refreshStatus = () => {
+      const requestGen = ++generationRef.current;
       void getNativeProStatus().then((status) => {
-        if (!cancelled) {
-          setDetectedUnlocked(status.unlocked === true);
-        }
+        if (cancelled || requestGen !== generationRef.current) return;
+        setDetectedUnlocked(status.unlocked === true);
       });
     };
 
-    refreshStatus();
+    if (startGen === generationRef.current) {
+      refreshStatus();
+    }
 
     const onEntitlementChanged = (event: Event) => {
       const detail = (event as CustomEvent<{ unlocked?: boolean; active?: boolean } | null | undefined>).detail;
       if (detail && (typeof detail.unlocked === 'boolean' || typeof detail.active === 'boolean')) {
+        generationRef.current += 1;
         setDetectedUnlocked(resolveProUnlockedFromPayload(detail));
         return;
       }
@@ -43,6 +49,7 @@ export function useNativeProUnlocked(explicitUnlocked?: boolean): boolean {
     window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
     return () => {
       cancelled = true;
+      generationRef.current += 1;
       window.removeEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
     };
   }, [explicitUnlocked]);

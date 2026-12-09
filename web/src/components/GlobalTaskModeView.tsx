@@ -605,6 +605,8 @@ export function GlobalTaskModeView({
   const { t, i18n } = useTranslation();
   const locale = i18n?.resolvedLanguage || i18n?.language || (typeof document !== 'undefined' ? document.documentElement?.lang : '') || 'en';
   const proUnlocked = useNativeProUnlocked(proUnlockedProp);
+  const proUnlockedRef = useRef(proUnlocked);
+  proUnlockedRef.current = proUnlocked;
 
   const [state, setState] = useState<GlobalTaskModeState>(() => globalTaskModeStore.getState());
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
@@ -1228,10 +1230,11 @@ export function GlobalTaskModeView({
         continue;
       }
       void summarizeTaskSummaryViaNativePro(args).then((res) => {
+        if (cancelled || !proUnlockedRef.current) return;
         if (activeSummaryKeysRef.current.has(key) && res.summarized && res.summary) {
           settledSummaryKeysRef.current.add(key);
         }
-        if (cancelled || !activeSummaryKeysRef.current.has(key) || !res.summarized || !res.summary) return;
+        if (!activeSummaryKeysRef.current.has(key) || !res.summarized || !res.summary) return;
         setProSummaries((prev) => upsertVisibleTaskSummary(prev, key, res.summary, activeSummaryKeysRef.current));
       });
     }
@@ -1280,9 +1283,10 @@ export function GlobalTaskModeView({
       return;
     }
     let cancelled = false;
+    const reqKey = liveOverviewKey;
     void summarizeLiveOverviewViaNativePro(liveOverviewItems, locale).then((res) => {
-      if (cancelled || !res.summarized || !res.summary) return;
-      setLiveOverview({ key: liveOverviewKey, summary: res.summary });
+      if (cancelled || !proUnlockedRef.current || !res.summarized || !res.summary) return;
+      setLiveOverview({ key: reqKey, summary: res.summary });
     });
     return () => {
       cancelled = true;

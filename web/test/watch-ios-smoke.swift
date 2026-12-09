@@ -210,10 +210,12 @@ struct WatchIOSSmoke {
               "updatedAt": 20000
             }
           ],
+          "aiSummaryEnabled": true,
           "apiKey": null
         }
         """.data(using: .utf8)!
         let aiContext = try decoder.decode(WatchApplicationContext.self, from: aiContextPayload)
+        assertCondition(aiContext.aiSummaryEnabled == true, "aiSummaryEnabled=true should decode")
         assertCondition(aiContext.sessions.count == 1 && aiContext.sessions[0].effectiveIsAiSummary, "AI session preview should decode isAiSummary=true")
         assertCondition(aiContext.tasks?.count == 1 && aiContext.tasks?[0].isAiSummary == true, "AI task should decode tasks and isAiSummary=true")
 
@@ -238,6 +240,7 @@ struct WatchIOSSmoke {
         """.data(using: .utf8)!
         let legacyContext = try decoder.decode(WatchApplicationContext.self, from: legacyContextPayload)
         assertCondition(legacyContext.tasks == nil, "legacy context omitting tasks should decode nil")
+        assertCondition(legacyContext.aiSummaryEnabled == nil, "legacy context omitting aiSummaryEnabled should decode nil")
         assertCondition(legacyContext.sessions[0].isAiSummary == nil && !legacyContext.sessions[0].effectiveIsAiSummary, "legacy session omitting isAiSummary should decode false/nil")
 
         let restSessionsSameTs = [
@@ -301,6 +304,79 @@ struct WatchIOSSmoke {
         ]
         let mergedNewRoundTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(restTasksNewRound, aiCandidates: aiContext.tasks ?? [])
         assertCondition(mergedNewRoundTasks[0].liveSummary == "Round 3 raw audit summary" && mergedNewRoundTasks[0].isAiSummary == nil, "changed status/round REST poll must clear stale AI task summary")
+
+        // Same status + round, progressive REST updates: anchored aiSummarySourceUpdatedAt (20000) prevents drift past tolerance
+        let restTasksWithinTolerance = [
+            WatchGlobalTaskRow(
+                taskId: "tsk_ai_1",
+                serverId: "srv-1",
+                title: "AI Task",
+                status: "working",
+                round: 2,
+                liveSummary: "Step 1 raw",
+                updatedAt: 21500
+            )
+        ]
+        let mergedAnchoredTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(restTasksWithinTolerance, aiCandidates: aiContext.tasks ?? [])
+        assertCondition(mergedAnchoredTasks[0].isAiSummary == true && mergedAnchoredTasks[0].aiSummarySourceUpdatedAt == 20000, "first REST within 2s preserves AI while pinning original aiSummarySourceUpdatedAt")
+        let restTasksDriftedForward = [
+            WatchGlobalTaskRow(
+                taskId: "tsk_ai_1",
+                serverId: "srv-1",
+                title: "AI Task",
+                status: "working",
+                round: 2,
+                liveSummary: "Step 2 newer raw summary",
+                updatedAt: 23000
+            )
+        ]
+        let mergedDriftedTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(restTasksDriftedForward, aiCandidates: mergedAnchoredTasks)
+        assertCondition(mergedDriftedTasks[0].liveSummary == "Step 2 newer raw summary" && mergedDriftedTasks[0].isAiSummary == nil, "consecutive REST updates past original source timestamp tolerance must clear stale AI even in same status/round")
+
+        // Missing nil/nil timestamps must NOT count as matching evidence
+        let nilTimestampAi = WatchGlobalTaskRow(taskId: "tsk_nil", serverId: "srv-1", title: "Nil", status: "working", round: 1, liveSummary: "AI nil", isAiSummary: true, updatedAt: nil)
+        let nilTimestampIncoming = WatchGlobalTaskRow(taskId: "tsk_nil", serverId: "srv-1", title: "Nil", status: "working", round: 1, liveSummary: "New raw", updatedAt: nil)
+        let mergedNilTasks = WatchGlobalTaskRow.mergePreservingAiSummaries([nilTimestampIncoming], aiCandidates: [nilTimestampAi])
+        assertCondition(mergedNilTasks[0].liveSummary == "New raw" && mergedNilTasks[0].isAiSummary == nil, "nil/nil timestamps must not preserve AI summary")
+
+        // Revocation (aiSummaryEnabled == false) strips AI summaries and restores raw fallback rows cleanly
+        let revokedContextPayload = """
+        {
+          "v": 1,
+          "snapshotStatus": "fresh",
+          "servers": [],
+          "aiSummaryEnabled": false,
+          "sessions": [
+            {
+              "serverId": "srv-1",
+              "sessionName": "deck_ai_main",
+              "title": "AI Main",
+              "state": "working",
+              "agentBadge": "cc",
+              "isSubSession": false,
+              "previewText": "Raw preview restored",
+              "previewUpdatedAt": 10000
+            }
+          ],
+          "tasks": [
+            {
+              "taskId": "tsk_ai_1",
+              "serverId": "srv-1",
+              "title": "AI Task",
+              "status": "working",
+              "round": 2,
+              "liveSummary": "Raw task restored",
+              "updatedAt": 20000
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let revokedContext = try decoder.decode(WatchApplicationContext.self, from: revokedContextPayload)
+        assertCondition(revokedContext.aiSummaryEnabled == false, "aiSummaryEnabled=false should decode cleanly")
+        let strippedSessions = WatchSessionRow.strippingAiSummaries(mergedSameSessions, fallbackRawRows: revokedContext.sessions)
+        assertCondition(strippedSessions[0].previewText == "Raw preview restored" && !strippedSessions[0].effectiveIsAiSummary, "revocation must clear AI session flag and restore raw preview")
+        let strippedTasks = WatchGlobalTaskRow.strippingAiSummaries(mergedAnchoredTasks, fallbackRawRows: revokedContext.tasks ?? [])
+        assertCondition(strippedTasks[0].liveSummary == "Raw task restored" && strippedTasks[0].isAiSummary == nil && strippedTasks[0].aiSummarySourceUpdatedAt == nil, "revocation must clear AI task flag/sourceTs and restore raw summary")
 
         print("watch-ios-smoke ok")
     }

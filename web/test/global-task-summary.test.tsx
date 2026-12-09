@@ -549,4 +549,68 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
     });
   });
+
+  it('ignores stale deferred getProStatus(true) after a newer unlocked=false entitlement event', async () => {
+    let resolveFirstRead: ((v: { unlocked: boolean; verified: boolean; isTrialEligible: boolean }) => void) | null = null;
+    const getProStatus = vi.fn(() => new Promise<{ unlocked: boolean; verified: boolean; isTrialEligible: boolean }>((resolve) => {
+      resolveFirstRead = resolve;
+    }));
+    const summarizeTaskSummary = vi.fn(async () => ({ summary: 'Stale AI', summarized: true }));
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Stale overview', summarized: true }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus, summarizeTaskSummary, summarizeLiveOverview } },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_race_1',
+          title: 'Race Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Plain cleaned status',
+          createdAt: 100,
+          updatedAt: 500,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    await waitFor(() => expect(resolveFirstRead).not.toBeNull());
+
+    // Newer explicit revocation event supersedes in-flight getProStatus()
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: false, active: false } }));
+    });
+
+    // Old getProStatus finally resolves true -> MUST be ignored!
+    await act(async () => {
+      resolveFirstRead!({ unlocked: true, verified: true, isTrialEligible: false });
+    });
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="task-mode-card-tsk_race_1"] .global-task-live-summary')?.textContent).toBe('Plain cleaned status');
+    });
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+    expect(summarizeLiveOverview).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+  });
 });

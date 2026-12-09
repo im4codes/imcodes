@@ -59,6 +59,7 @@ struct WatchSessionRow: Identifiable, Codable, Equatable {
     var previewText: String?
     var previewUpdatedAt: Double?
     var isAiSummary: Bool?
+    var aiSummarySourceUpdatedAt: Double?
     var recentText: [WatchRecentTextRow]?
     var queueEpoch: String?
     var queueAuthorityId: String?
@@ -81,6 +82,7 @@ struct WatchSessionRow: Identifiable, Codable, Equatable {
         case previewText
         case previewUpdatedAt
         case isAiSummary
+        case aiSummarySourceUpdatedAt
         case recentText
         case queueEpoch
         case queueAuthorityId
@@ -110,6 +112,7 @@ struct WatchSessionRow: Identifiable, Codable, Equatable {
         self.previewText = try container.decodeIfPresent(String.self, forKey: .previewText)
         self.previewUpdatedAt = try container.decodeIfPresent(Double.self, forKey: .previewUpdatedAt)
         self.isAiSummary = (try? container.decodeIfPresent(Bool.self, forKey: .isAiSummary)) ?? nil
+        self.aiSummarySourceUpdatedAt = (try? container.decodeIfPresent(Double.self, forKey: .aiSummarySourceUpdatedAt)) ?? nil
         self.recentText = try container.decodeIfPresent([WatchRecentTextRow].self, forKey: .recentText) ?? []
         self.queueEpoch = try container.decodeIfPresent(String.self, forKey: .queueEpoch)
         self.queueAuthorityId = try container.decodeIfPresent(String.self, forKey: .queueAuthorityId)
@@ -154,8 +157,8 @@ struct WatchSessionRow: Identifiable, Codable, Equatable {
         var bestById: [String: WatchSessionRow] = [:]
         for candidate in aiCandidates where candidate.effectiveIsAiSummary {
             if let existing = bestById[candidate.id] {
-                let candidateTs = candidate.effectivePreviewUpdatedAt ?? 0
-                let existingTs = existing.effectivePreviewUpdatedAt ?? 0
+                let candidateTs = candidate.aiSummarySourceUpdatedAt ?? candidate.effectivePreviewUpdatedAt ?? 0
+                let existingTs = existing.aiSummarySourceUpdatedAt ?? existing.effectivePreviewUpdatedAt ?? 0
                 if candidateTs >= existingTs {
                     bestById[candidate.id] = candidate
                 }
@@ -167,16 +170,20 @@ struct WatchSessionRow: Identifiable, Codable, Equatable {
 
         return incoming.map { row in
             if row.effectiveIsAiSummary {
-                return row
+                var normalized = row
+                if normalized.aiSummarySourceUpdatedAt == nil {
+                    normalized.aiSummarySourceUpdatedAt = row.effectivePreviewUpdatedAt
+                }
+                return normalized
             }
             guard let aiRow = bestById[row.id],
                   let aiText = aiRow.previewText?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !aiText.isEmpty,
-                  let aiTs = aiRow.effectivePreviewUpdatedAt else {
+                  let aiSourceTs = aiRow.aiSummarySourceUpdatedAt ?? aiRow.effectivePreviewUpdatedAt else {
                 return row
             }
             if let incomingTs = row.effectivePreviewUpdatedAt {
-                guard incomingTs <= aiTs + 2_000 else {
+                guard abs(incomingTs - aiSourceTs) <= 2_000 else {
                     return row
                 }
             } else {
@@ -187,8 +194,35 @@ struct WatchSessionRow: Identifiable, Codable, Equatable {
             }
             var copy = row
             copy.previewText = aiText
-            copy.previewUpdatedAt = aiTs
+            copy.previewUpdatedAt = aiSourceTs
             copy.isAiSummary = true
+            copy.aiSummarySourceUpdatedAt = aiSourceTs
+            return copy
+        }
+    }
+
+    static func strippingAiSummaries(
+        _ rows: [WatchSessionRow],
+        fallbackRawRows: [WatchSessionRow] = []
+    ) -> [WatchSessionRow] {
+        var rawById: [String: WatchSessionRow] = [:]
+        for raw in fallbackRawRows where !raw.effectiveIsAiSummary {
+            rawById[raw.id] = raw
+        }
+        return rows.map { row in
+            guard row.isAiSummary == true || row.aiSummarySourceUpdatedAt != nil else {
+                return row
+            }
+            var copy = row
+            copy.isAiSummary = nil
+            copy.aiSummarySourceUpdatedAt = nil
+            if let raw = rawById[row.id] {
+                copy.previewText = raw.previewText
+                copy.previewUpdatedAt = raw.previewUpdatedAt
+            } else {
+                copy.previewText = nil
+                copy.previewUpdatedAt = nil
+            }
             return copy
         }
     }
@@ -245,6 +279,7 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
     var checklist: WatchGlobalTaskChecklist?
     var liveSummary: String?
     var isAiSummary: Bool?
+    var aiSummarySourceUpdatedAt: Double?
     var updatedAt: Double?
     var isTerminal: Bool?
     var needsAttention: Bool?
@@ -253,7 +288,7 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case taskId, serverId, serverName, serverOnline, title, status, round, projectName
-        case brainSession, brainLabel, flags, checklist, liveSummary, isAiSummary, updatedAt, isTerminal, needsAttention
+        case brainSession, brainLabel, flags, checklist, liveSummary, isAiSummary, aiSummarySourceUpdatedAt, updatedAt, isTerminal, needsAttention
     }
 
     init(
@@ -271,6 +306,7 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
         checklist: WatchGlobalTaskChecklist? = nil,
         liveSummary: String? = nil,
         isAiSummary: Bool? = nil,
+        aiSummarySourceUpdatedAt: Double? = nil,
         updatedAt: Double? = nil,
         isTerminal: Bool? = nil,
         needsAttention: Bool? = nil
@@ -289,6 +325,7 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
         self.checklist = checklist
         self.liveSummary = liveSummary
         self.isAiSummary = isAiSummary
+        self.aiSummarySourceUpdatedAt = aiSummarySourceUpdatedAt
         self.updatedAt = updatedAt
         self.isTerminal = isTerminal
         self.needsAttention = needsAttention
@@ -317,6 +354,7 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
         self.checklist = (try? container.decodeIfPresent(WatchGlobalTaskChecklist.self, forKey: .checklist)) ?? nil
         self.liveSummary = (try? container.decodeIfPresent(String.self, forKey: .liveSummary)) ?? nil
         self.isAiSummary = (try? container.decodeIfPresent(Bool.self, forKey: .isAiSummary)) ?? nil
+        self.aiSummarySourceUpdatedAt = (try? container.decodeIfPresent(Double.self, forKey: .aiSummarySourceUpdatedAt)) ?? nil
         self.updatedAt = (try? container.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? nil
         self.isTerminal = (try? container.decodeIfPresent(Bool.self, forKey: .isTerminal)) ?? nil
         self.needsAttention = (try? container.decodeIfPresent(Bool.self, forKey: .needsAttention)) ?? nil
@@ -333,7 +371,9 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
                 continue
             }
             if let existing = bestById[candidate.id] {
-                if (candidate.updatedAt ?? 0) >= (existing.updatedAt ?? 0) {
+                let candTs = candidate.aiSummarySourceUpdatedAt ?? candidate.updatedAt ?? 0
+                let prevTs = existing.aiSummarySourceUpdatedAt ?? existing.updatedAt ?? 0
+                if candTs >= prevTs {
                     bestById[candidate.id] = candidate
                 }
             } else {
@@ -344,25 +384,50 @@ struct WatchGlobalTaskRow: Identifiable, Codable, Equatable {
 
         return incoming.map { row in
             if row.isAiSummary == true {
-                return row
+                var normalized = row
+                if normalized.aiSummarySourceUpdatedAt == nil {
+                    normalized.aiSummarySourceUpdatedAt = row.updatedAt
+                }
+                return normalized
             }
             guard let aiRow = bestById[row.id],
                   let aiSummary = aiRow.liveSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !aiSummary.isEmpty,
                   aiRow.status == row.status,
-                  aiRow.round == row.round else {
-                return row
-            }
-            if let aiTs = aiRow.updatedAt, let incomingTs = row.updatedAt {
-                guard incomingTs <= aiTs + 2_000 else {
-                    return row
-                }
-            } else if aiRow.updatedAt != nil || row.updatedAt != nil {
+                  aiRow.round == row.round,
+                  let aiSourceTs = aiRow.aiSummarySourceUpdatedAt ?? aiRow.updatedAt,
+                  let incomingTs = row.updatedAt,
+                  abs(incomingTs - aiSourceTs) <= 2_000 else {
                 return row
             }
             var copy = row
             copy.liveSummary = aiSummary
             copy.isAiSummary = true
+            copy.aiSummarySourceUpdatedAt = aiSourceTs
+            return copy
+        }
+    }
+
+    static func strippingAiSummaries(
+        _ rows: [WatchGlobalTaskRow],
+        fallbackRawRows: [WatchGlobalTaskRow] = []
+    ) -> [WatchGlobalTaskRow] {
+        var rawById: [String: WatchGlobalTaskRow] = [:]
+        for raw in fallbackRawRows where raw.isAiSummary != true {
+            rawById[raw.id] = raw
+        }
+        return rows.map { row in
+            guard row.isAiSummary == true || row.aiSummarySourceUpdatedAt != nil else {
+                return row
+            }
+            var copy = row
+            copy.isAiSummary = nil
+            copy.aiSummarySourceUpdatedAt = nil
+            if let raw = rawById[row.id] {
+                copy.liveSummary = raw.liveSummary
+            } else {
+                copy.liveSummary = nil
+            }
             return copy
         }
     }
@@ -553,11 +618,12 @@ struct WatchApplicationContext: Codable, Equatable {
     var servers: [WatchServerRow]
     var sessions: [WatchSessionRow]
     var tasks: [WatchGlobalTaskRow]?
+    var aiSummaryEnabled: Bool?
     var snapshotStatus: SnapshotStatus
     var apiKey: String?
 
     enum CodingKeys: String, CodingKey {
-        case v, generatedAt, currentServerId, servers, sessions, tasks, snapshotStatus, apiKey
+        case v, generatedAt, currentServerId, servers, sessions, tasks, aiSummaryEnabled, snapshotStatus, apiKey
     }
 
     init(
@@ -567,6 +633,7 @@ struct WatchApplicationContext: Codable, Equatable {
         servers: [WatchServerRow],
         sessions: [WatchSessionRow],
         tasks: [WatchGlobalTaskRow]? = nil,
+        aiSummaryEnabled: Bool? = nil,
         snapshotStatus: SnapshotStatus,
         apiKey: String?
     ) {
@@ -576,6 +643,7 @@ struct WatchApplicationContext: Codable, Equatable {
         self.servers = servers
         self.sessions = sessions
         self.tasks = tasks
+        self.aiSummaryEnabled = aiSummaryEnabled
         self.snapshotStatus = snapshotStatus
         self.apiKey = apiKey
     }
@@ -588,6 +656,7 @@ struct WatchApplicationContext: Codable, Equatable {
         self.servers = (try? container.decodeIfPresent([WatchServerRow].self, forKey: .servers)) ?? []
         self.sessions = (try? container.decodeIfPresent([WatchSessionRow].self, forKey: .sessions)) ?? []
         self.tasks = (try? container.decodeIfPresent([WatchGlobalTaskRow].self, forKey: .tasks)) ?? nil
+        self.aiSummaryEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .aiSummaryEnabled)) ?? nil
         self.snapshotStatus = (try? container.decodeIfPresent(SnapshotStatus.self, forKey: .snapshotStatus)) ?? .stale
         self.apiKey = (try? container.decodeIfPresent(String.self, forKey: .apiKey)) ?? nil
     }
@@ -599,6 +668,7 @@ struct WatchApplicationContext: Codable, Equatable {
         servers: [],
         sessions: [],
         tasks: nil,
+        aiSummaryEnabled: nil,
         snapshotStatus: .stale,
         apiKey: nil
     )
