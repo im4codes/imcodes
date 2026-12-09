@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ 命令 · # 短语 · @ 文件/Agent · ; 别名 · ^ 受控节点 · % 任务 · & 云文档 · 可粘贴或拖入文件",
     "composer_target_label": "发送至",
     "composer_target_aria": "消息将发送至 {{name}}",
+    "send_message_placeholder": "发送消息…",
+    "composer_resize_top_edge_aria": "从顶部边缘调整消息输入框高度",
+    "message_input_aria": "消息输入框",
+    "create_failed": "创建会话失败：{{error}}",
     "actions": "会话操作",
     "new_btn": "新建会话",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "隐藏文件",
     "this_pc": "此电脑",
     "home": "主目录",
+    "go_up": "返回上级",
     "selected_count": "已选 {{count}} 项",
     "timeout": "请求超时",
     "timeout_detail": "无法读取目录。可能是由网络驱动器缓慢或不可用引起的。",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "变更",
+    "changes_title": "OpenSpec 变更",
     "empty": "暂无 OpenSpec 变更",
     "no_tasks": "无任务",
     "task_status_title": "已完成 {{checked}}/{{total}} 个任务",

@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ 명령 · # 문구 · @ 파일/에이전트 · ; 별칭 · ^ 노드 · % 작업 · & 클라우드 문서 · 파일 붙여넣기/드래그",
     "composer_target_label": "보낼 대상",
     "composer_target_aria": "메시지 대상: {{name}}",
+    "send_message_placeholder": "메시지 보내기…",
+    "composer_resize_top_edge_aria": "상단 가장자리에서 메시지 입력창 크기 조절",
+    "message_input_aria": "메시지 입력",
+    "create_failed": "세션 생성 실패: {{error}}",
     "actions": "세션 작업",
     "new_btn": "새 세션",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "숨김 파일",
     "this_pc": "내 PC",
     "home": "홈",
+    "go_up": "상위 폴더로 이동",
     "selected_count": "{{count}}개 선택됨",
     "timeout": "요청 시간 초과",
     "timeout_detail": "디렉토리를 읽을 수 없습니다. 느리거나 사용할 수 없는 네트워크 드라이브가 원인일 수 있습니다.",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "변경",
+    "changes_title": "OpenSpec 변경 사항",
     "empty": "OpenSpec 변경 사항이 없습니다",
     "no_tasks": "작업 없음",
     "task_status_title": "{{checked}}/{{total}} 작업 완료",

@@ -49,6 +49,9 @@ vi.mock('react-i18next', () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
       if (key === 'openspec.title') return 'OpenSpec';
       if (key === 'openspec.changes') return 'changes';
+      if (key === 'openspec.changes_title') return 'OpenSpec changes';
+      if (key === 'session.composer_resize_top_edge_aria') return 'Resize message input from top edge';
+      if (key === 'session.message_input_aria') return 'Message input';
       if (key === 'openspec.empty') return 'empty';
       if (key === 'openspec.no_tasks') return 'No tasks';
       if (key === 'openspec.task_status_title') return `${opts?.checked ?? 0}/${opts?.total ?? 0} tasks complete`;

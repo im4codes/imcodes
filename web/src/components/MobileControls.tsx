@@ -1,4 +1,5 @@
 import { useState, useRef } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
 import { triggerHaptic } from '../util/haptics.js';
 
 interface MobileControlsProps {
@@ -16,6 +17,7 @@ interface MobileControlsProps {
  * - Session indicator dots
  */
 export function MobileControls({ sessions, activeSession, onSessionChange, onSend, onStop }: MobileControlsProps) {
+  const { t } = useTranslation();
   const [input, setInput] = useState('');
   const touchStartX = useRef<number | null>(null);
   const currentIndex = sessions.indexOf(activeSession);
@@ -77,7 +79,7 @@ export function MobileControls({ sessions, activeSession, onSessionChange, onSen
           value={input}
           onInput={(e) => setInput((e.target as HTMLTextAreaElement).value)}
           onKeyDown={handleKeyDown}
-          placeholder="Send message…"
+          placeholder={t('session.send_message_placeholder')}
           rows={1}
         />
         <button
@@ -86,7 +88,7 @@ export function MobileControls({ sessions, activeSession, onSessionChange, onSen
             triggerHaptic('medium', 20);
             onStop();
           }}
-          title="Stop"
+          title={t('session.stop_plain')}
         >
           ■
         </button>
@@ -94,7 +96,7 @@ export function MobileControls({ sessions, activeSession, onSessionChange, onSen
           class="btn-mobile-send"
           onClick={handleSend}
           disabled={!input.trim()}
-          title="Send"
+          title={t('common.send')}
         >
           ▶
         </button>

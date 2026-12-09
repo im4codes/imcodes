@@ -4,6 +4,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { h } from 'preact';
 import { render, fireEvent } from '@testing-library/preact';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
 import { MobileControls } from '../../src/components/MobileControls.js';
 import * as haptics from '../../src/util/haptics.js';
 

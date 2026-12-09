@@ -13672,7 +13672,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 });
               }}
               disabled={disabled}
-              title="OpenSpec changes"
+              title={t('openspec.changes_title')}
               style={{ color: '#f97316', fontSize: 10, fontWeight: 600 }}
             >
               {t('openspec.title')}
@@ -15522,7 +15522,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 role="separator"
                 tabIndex={0}
                 aria-orientation="horizontal"
-                aria-label="Resize message input from top edge"
+                aria-label={t('session.composer_resize_top_edge_aria')}
                 aria-valuemin={COMPOSER_HEIGHT_MIN_PX}
                 aria-valuemax={COMPOSER_HEIGHT_MAX_PX}
                 aria-valuenow={sharedComposerHeight ?? undefined}
@@ -15539,7 +15539,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             contenteditable={inputDisabled || voiceHoldActive || (voiceHoldReady && !(composerFocused || composerFocusedRef.current)) ? 'false' : 'true'}
             role="textbox"
             aria-multiline="true"
-            aria-label="Message input"
+            aria-label={t('session.message_input_aria')}
             data-placeholder={placeholder}
             spellcheck={false}
             enterkeyhint={isMobileLayout ? 'send' : undefined}

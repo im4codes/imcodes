@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ команды · # фразы · @ файлы/агенты · ; псевдонимы · ^ узлы · % задачи · & облачные док. · вставка/перетаскивание файлов",
     "composer_target_label": "Отправка в",
     "composer_target_aria": "Получатель сообщения: {{name}}",
+    "send_message_placeholder": "Отправить сообщение…",
+    "composer_resize_top_edge_aria": "Изменить размер поля ввода сообщения за верхний край",
+    "message_input_aria": "Поле ввода сообщения",
+    "create_failed": "Не удалось создать сессию: {{error}}",
     "actions": "Действия с сессией",
     "new_btn": "Новая сессия",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "Скрытые",
     "this_pc": "Этот компьютер",
     "home": "Домой",
+    "go_up": "На уровень вверх",
     "selected_count": "Выбрано {{count}}",
     "timeout": "Превышено время ожидания",
     "timeout_detail": "Не удалось прочитать каталог. Возможно, это вызвано медленными или недоступными сетевыми дисками.",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "Изменения",
+    "changes_title": "Изменения OpenSpec",
     "empty": "Изменения OpenSpec не найдены",
     "no_tasks": "Нет задач",
     "task_status_title": "{{checked}}/{{total}} задач выполнено",

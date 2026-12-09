@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ comandos · # frases · @ archivos/agentes · ; alias · ^ nodos · % tareas · & docs en la nube · pega o arrastra archivos",
     "composer_target_label": "Enviando a",
     "composer_target_aria": "Destino del mensaje: {{name}}",
+    "send_message_placeholder": "Enviar mensaje…",
+    "composer_resize_top_edge_aria": "Redimensionar entrada de mensaje desde el borde superior",
+    "message_input_aria": "Entrada de mensaje",
+    "create_failed": "Error al crear la sesión: {{error}}",
     "actions": "Acciones de sesión",
     "new_btn": "Nueva sesión",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "Ocultos",
     "this_pc": "Este equipo",
     "home": "Inicio",
+    "go_up": "Subir un nivel",
     "selected_count": "{{count}} seleccionados",
     "timeout": "Tiempo de espera agotado",
     "timeout_detail": "No se pudo leer el directorio. Puede ser causado por unidades de red lentas o no disponibles.",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "Cambios",
+    "changes_title": "Cambios de OpenSpec",
     "empty": "No se encontraron cambios de OpenSpec",
     "no_tasks": "Sin tareas",
     "task_status_title": "{{checked}}/{{total}} tareas completadas",

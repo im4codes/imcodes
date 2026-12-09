@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ 指令 · # 短語 · @ 檔案/Agent · ; 別名 · ^ 受控節點 · % 任務 · & 雲端文件 · 可貼上或拖入檔案",
     "composer_target_label": "傳送至",
     "composer_target_aria": "訊息將傳送至 {{name}}",
+    "send_message_placeholder": "發送訊息…",
+    "composer_resize_top_edge_aria": "從頂部邊緣調整訊息輸入框高度",
+    "message_input_aria": "訊息輸入框",
+    "create_failed": "建立工作階段失敗：{{error}}",
     "actions": "Session 操作",
     "new_btn": "新建 Session",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "隱藏檔案",
     "this_pc": "本機",
     "home": "主目錄",
+    "go_up": "返回上層",
     "selected_count": "已選 {{count}} 項",
     "timeout": "請求逾時",
     "timeout_detail": "無法讀取目錄。可能是由網路磁碟緩慢或不可用所導致。",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "變更",
+    "changes_title": "OpenSpec 變更",
     "empty": "目前沒有 OpenSpec 變更",
     "no_tasks": "無任務",
     "task_status_title": "已完成 {{checked}}/{{total}} 個任務",

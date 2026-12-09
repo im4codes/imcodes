@@ -4079,7 +4079,7 @@ export function FileBrowser({
       )}
       <div class="fb-nav">
         <button class="fb-nav-btn" disabled={!canGoBack} onClick={goBack}>←</button>
-        <button class="fb-nav-btn" onClick={goUp} title="Go up">⬆</button>
+        <button class="fb-nav-btn" onClick={goUp} title={t('file_browser.go_up')}>⬆</button>
         {looksLikeWindows && !quickAccess && (
           <button
             class="fb-nav-btn"

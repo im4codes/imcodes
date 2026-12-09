@@ -9,6 +9,7 @@ import {
 } from '../session-state-updates.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
+import i18next from 'i18next';
 import {
   listSubSessions,
   createSubSession as apiCreate,
@@ -1149,7 +1150,7 @@ export function useSubSessions(
       const msg = err instanceof Error ? err.message : String(err);
       console.error('Sub-session create failed:', msg);
       if (!autoBootstrap) {
-        alert(`Failed to create session: ${msg}`);
+        alert(i18next.t('session.create_failed', { error: msg }));
       }
       if (rethrowRetryable) {
         const status = typeof (err as { status?: unknown })?.status === 'number'

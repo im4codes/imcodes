@@ -122,6 +122,9 @@ const messages: Record<string, string> = {
   'session.stop_plain': 'Stop',
   'session.clone.menu': 'Copy session',
   'session.unpin_to_stop': 'Unpin to stop',
+  'session.message_input_aria': 'Message input',
+  'session.composer_resize_top_edge_aria': 'Resize message input from top edge',
+  'openspec.changes_title': 'OpenSpec changes',
 };
 
 describe('share provenance permission matrix', () => {

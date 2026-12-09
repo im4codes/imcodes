@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ commands · # phrases · @ files/agents · ; aliases · ^ nodes · % tasks · & cloud docs · paste or drag files",
     "composer_target_label": "Sending to",
     "composer_target_aria": "Message target: {{name}}",
+    "send_message_placeholder": "Send message…",
+    "composer_resize_top_edge_aria": "Resize message input from top edge",
+    "message_input_aria": "Message input",
+    "create_failed": "Failed to create session: {{error}}",
     "actions": "Session actions",
     "new_btn": "New session",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "Hidden",
     "this_pc": "This PC",
     "home": "Home",
+    "go_up": "Go up",
     "selected_count": "{{count}} selected",
     "timeout": "Request timed out",
     "timeout_detail": "Could not read directory. This may be caused by slow or unavailable network drives.",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "Changes",
+    "changes_title": "OpenSpec changes",
     "empty": "No OpenSpec changes found",
     "no_tasks": "No tasks",
     "task_status_title": "{{checked}}/{{total}} tasks complete",

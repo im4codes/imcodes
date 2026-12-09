@@ -358,7 +358,7 @@ describe('FileBrowser nav quick search', () => {
     expect(offlineView.queryByText('beta.ts')).toBeNull();
 
     // Navigating (goUp) clears active search and restores directory browsing
-    fireEvent.click(offlineView.getByTitle('Go up'));
+    fireEvent.click(offlineView.getByTitle('file_browser.go_up'));
     expect(offlineInput.value).toBe('');
     cleanup();
 

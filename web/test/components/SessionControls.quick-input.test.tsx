@@ -12,6 +12,9 @@ vi.mock('react-i18next', () => ({
       if (key === 'quick_input.title') return 'Quick input';
       if (key === 'session.send_placeholder') return `Send to ${String(opts?.name ?? 'session')}…`;
       if (key === 'session.send_placeholder_desktop_upload') return String(opts?.placeholder ?? '');
+      if (key === 'openspec.changes_title') return 'OpenSpec changes';
+      if (key === 'session.composer_resize_top_edge_aria') return 'Resize message input from top edge';
+      if (key === 'session.message_input_aria') return 'Message input';
       if (key === 'session.send_placeholder_desktop_shortcuts') return `${String(opts?.placeholder ?? '')}\n/ ! @ ; ^ % shortcuts`;
       const parts = key.split('.');
       return parts[parts.length - 1];

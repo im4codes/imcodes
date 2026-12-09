@@ -808,6 +808,10 @@
     "send_placeholder_desktop_shortcuts": "{{placeholder}}\n/ コマンド · # フレーズ · @ ファイル/Agent · ; エイリアス · ^ ノード · % タスク · & クラウド文書 · ファイルを貼り付け/ドラッグ",
     "composer_target_label": "送信先",
     "composer_target_aria": "メッセージの送信先: {{name}}",
+    "send_message_placeholder": "メッセージを送信…",
+    "composer_resize_top_edge_aria": "上端からメッセージ入力欄のサイズを変更",
+    "message_input_aria": "メッセージ入力",
+    "create_failed": "セッションの作成に失敗しました: {{error}}",
     "actions": "セッション操作",
     "new_btn": "新規セッション",
     "clone": {
@@ -1442,6 +1446,7 @@
     "show_hidden": "隠しファイル",
     "this_pc": "PC",
     "home": "ホーム",
+    "go_up": "上の階層へ",
     "selected_count": "{{count}}件選択中",
     "timeout": "リクエストがタイムアウトしました",
     "timeout_detail": "ディレクトリを読み取れませんでした。ネットワークドライブの遅延や利用不可が原因の可能性があります。",
@@ -2170,6 +2175,7 @@
   "openspec": {
     "title": "OpenSpec",
     "changes": "変更",
+    "changes_title": "OpenSpec の変更",
     "empty": "OpenSpec の変更はありません",
     "no_tasks": "タスクなし",
     "task_status_title": "{{checked}}/{{total}} タスク完了",
