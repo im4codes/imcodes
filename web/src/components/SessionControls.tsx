@@ -288,6 +288,7 @@ export const COMPOSER_HEIGHT_STORAGE_KEY = 'imcodes_composer_height_v1';
 export const ATTACHMENT_BADGE_COLLAPSE_THRESHOLD = 3;
 export const ATTACHMENT_BADGE_COLLAPSED_VISIBLE_COUNT = 2;
 const VOICE_HOLD_TAP_GUARD_MS = 280;
+const VOICE_HOLD_EARLY_PRIME_DELAY_MS = 140;
 const VOICE_HOLD_UNFOCUSED_DELAY_MS = 350;
 const VOICE_HOLD_SLIDE_INTENT_MS = 180;
 const VOICE_HOLD_SLIDE_PROMOTE_PX = 24;
@@ -790,7 +791,11 @@ function prewarmVoiceInput(options?: { requestPermission?: boolean; forceRefresh
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, 'prewarm')) return;
   const fn = (VoiceInput as { prewarm?: (opts?: { requestPermission?: boolean; forceRefresh?: boolean }) => Promise<void> }).prewarm;
   if (typeof fn === 'function') {
-    void fn(options);
+    try {
+      void Promise.resolve(fn(options)).catch(() => {});
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -798,6 +803,12 @@ function readVoiceInputMethod<T extends (...args: never[]) => unknown>(key: stri
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, key)) return undefined;
   const candidate = (VoiceInput as Record<string, unknown>)[key];
   return typeof candidate === 'function' ? (candidate as T) : undefined;
+}
+
+function shouldPrimeVoiceInputEarlyHold(): boolean {
+  const fn = readVoiceInputMethod<() => boolean>('needsPointerDownGesturePrime');
+  if (fn) return fn();
+  return shouldPrimeVoiceInputOnPointerDown();
 }
 
 function shouldPrimeVoiceInputOnPointerDown(): boolean {
@@ -3696,6 +3707,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const voiceHoldFallbackReason = voiceHoldHudActive && activeOrHoldVoiceService?.isFallback
     ? formatRemoteVoiceFallbackReason(remoteVoiceFallbackNotice)
     : null;
+  const voiceHoldEarlyPrimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldSlideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -9646,6 +9658,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
 
   const clearVoiceHoldTimers = useCallback((preserveDrop = false) => {
+    if (voiceHoldEarlyPrimeTimerRef.current !== null) {
+      clearTimeout(voiceHoldEarlyPrimeTimerRef.current);
+      voiceHoldEarlyPrimeTimerRef.current = null;
+    }
     if (voiceHoldTimerRef.current !== null) {
       clearTimeout(voiceHoldTimerRef.current);
       voiceHoldTimerRef.current = null;
@@ -10735,15 +10751,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     applyComposerVoiceTouchLock(el, false);
     attachComposerVoiceWindowListeners();
     const prior = voiceHoldTxRef.current;
-    if ((!prior || prior.phase === 'draining' || prior.phase === 'dropping')
-      && shouldPrimeVoiceInputOnPointerDown()) {
+    const canPrimeForHold = (tx: typeof voiceHoldTxRef.current): boolean =>
+      !tx || tx.phase === 'draining' || tx.phase === 'dropping' || tx.phase === 'settled' || tx.phase === 'failed';
+    if (canPrimeForHold(prior) && shouldPrimeVoiceInputOnPointerDown()) {
       didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
         deferAudioPause: true,
         projectKey: resolvedVoiceHotwordProjectKey,
       });
     }
 
-    if (voiceHoldTimerRef.current !== null) clearTimeout(voiceHoldTimerRef.current);
+    clearVoiceHoldTimers(prior?.drainPromise != null);
+    if (!didPrimeVoiceGestureRef.current) {
+      voiceHoldEarlyPrimeTimerRef.current = setTimeout(() => {
+        voiceHoldEarlyPrimeTimerRef.current = null;
+        if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
+        if (!mountedRef.current || inputDisabledRef.current || voiceOpenRef.current) return;
+        if (didPrimeVoiceGestureRef.current) return;
+        if (!canPrimeForHold(voiceHoldTxRef.current)) return;
+        if (!shouldPrimeVoiceInputEarlyHold()) return;
+        didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
+          deferAudioPause: true,
+          projectKey: resolvedVoiceHotwordProjectKey,
+        });
+      }, VOICE_HOLD_EARLY_PRIME_DELAY_MS);
+    }
+
     voiceHoldTimerRef.current = setTimeout(() => {
       activateComposerVoiceHold(ptr, 0, el);
     }, VOICE_HOLD_UNFOCUSED_DELAY_MS);
@@ -10752,6 +10784,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     voiceOpen,
     activateComposerVoiceHold,
     attachComposerVoiceWindowListeners,
+    clearVoiceHoldTimers,
     flushDeferredPrimeCancel,
     resolvedVoiceHotwordProjectKey,
     retireOrphanedVoiceHold,

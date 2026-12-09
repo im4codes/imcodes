@@ -4244,4 +4244,107 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).webkitSpeechRecognition = origWebkitSpeech;
     }
   });
+
+  it('adopts silent @capgo system prime started before HUD and replays pre-HUD partial speech without restarting recognition', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    try {
+      VoiceInput.setVoiceRecognitionEngine('system');
+      (globalThis as any).Capacitor = {
+        isNativePlatform: () => true,
+        isPluginAvailable: () => true,
+        getPlatform: () => 'ios',
+      };
+      speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValue({ available: true });
+      speechApi.start.mockResolvedValue({});
+      speechApi.stop.mockResolvedValue({});
+
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // Simulate silent 140ms early capture before the 350ms HUD opens.
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+
+      listeners.listeningState?.({ status: 'started' });
+      listeners.partialResults?.({ matches: ['提前开口的话'], isFinal: false });
+
+      // Simulate 350ms HUD adopting the already-running prime via startListening().
+      const onResult = vi.fn();
+      const onListeningChange = vi.fn();
+      const started = await VoiceInput.startListening(onResult, onListeningChange, vi.fn());
+      expect(started).toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect(onListeningChange).toHaveBeenCalledWith(true);
+      expect(onResult).toHaveBeenCalledWith('提前开口的话', false);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('populates remote mic permission cache during prewarm({ requestPermission: false }) before first hold', async () => {
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    try {
+      const provider = {
+        deviceId: 'pc_test',
+        displayName: 'Work PC',
+        model: 'qwen3-1.7b',
+        modelLabel: 'Qwen3-ASR 1.7B',
+        ready: true,
+        busy: false,
+        shareScope: 'account' as const,
+        isOwnDevice: true,
+      };
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: provider.deviceId,
+        fetchedAt: Date.now(),
+        providers: [provider],
+      });
+      vi.stubGlobal('Capacitor', undefined);
+      const query = vi.fn(async () => ({ state: 'granted', onchange: null }));
+      const enumerateDevices = vi.fn(async () => []);
+      const getUserMedia = vi.fn();
+      vi.stubGlobal('navigator', {
+        permissions: { query },
+        mediaDevices: {
+          enumerateDevices,
+          getUserMedia,
+        },
+      });
+      vi.stubGlobal('AudioContext', class {});
+
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(query).toHaveBeenCalled();
+      expect(remoteClient.isRemoteMicPermissionKnownGranted()).toBe(true);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(true);
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      // Native remote provider with granted StreamingSpeech checkPermissions -> immediate prime ready without prompt.
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'startWithoutPrompt' },
+            { name: 'startRawPcmCapture' },
+            { name: 'stopRawPcmCapture' },
+          ],
+        }],
+        getPlatform: () => 'ios',
+      });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValue({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(true);
+    } finally {
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
 });

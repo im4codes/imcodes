@@ -1878,10 +1878,17 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
     clearPrewarmCaches();
     invalidateRemoteMicPermissionCache();
   }
-  if (hasOnlinePrimaryRemoteProvider() || !isNative() || getNativeRawPcmCapture() !== null || isStreamingSpeechAvailable()) {
-    void probeRemoteMicPermission({ forceRefresh });
+  const remoteProbePromise = (hasOnlinePrimaryRemoteProvider() || !isNative() || getNativeRawPcmCapture() !== null || isStreamingSpeechAvailable())
+    ? withTimeout(
+        probeRemoteMicPermission({ forceRefresh }),
+        NATIVE_PREWARM_CALL_TIMEOUT_MS,
+        'Remote mic permission probe timed out',
+      ).catch(() => {})
+    : Promise.resolve();
+  if (!isNative()) {
+    await remoteProbePromise;
+    return;
   }
-  if (!isNative()) return;
   const requestPermission = options?.requestPermission !== false;
   let recognition: NativeSpeechRecognition;
   try {
@@ -1996,7 +2003,7 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
   const entry = { promise: runPromise, requestPermission, recognition, epoch: startEpoch };
   _prewarmInFlight = entry;
   try {
-    await runPromise;
+    await Promise.all([runPromise, remoteProbePromise]);
   } finally {
     if (_prewarmInFlight === entry) {
       _prewarmInFlight = null;

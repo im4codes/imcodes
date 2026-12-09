@@ -22,6 +22,7 @@ const voiceMock = vi.hoisted(() => ({
   isNativeMicPermissionKnownGranted: vi.fn(() => true),
   ensureNativeMicPermissionForHold: vi.fn(async () => ({ granted: true, prompted: false })),
   needsPointerDownGesturePrime: vi.fn(() => false),
+  needsNonBlockingComposerPointerDownPrime: vi.fn<() => boolean>(() => voiceMock.needsPointerDownGesturePrime()),
   primeVoiceGesture: vi.fn(() => true),
   cancelVoiceGesturePrime: vi.fn(),
   canOpenNativeAppSettings: vi.fn(() => false),
@@ -68,6 +69,7 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
   isNativeMicPermissionKnownGranted: () => voiceMock.isNativeMicPermissionKnownGranted(),
   ensureNativeMicPermissionForHold: () => voiceMock.ensureNativeMicPermissionForHold(),
   needsPointerDownGesturePrime: () => voiceMock.needsPointerDownGesturePrime(),
+  needsNonBlockingComposerPointerDownPrime: () => voiceMock.needsNonBlockingComposerPointerDownPrime(),
   primeVoiceGesture: (opts?: unknown) => voiceMock.primeVoiceGesture(opts),
   cancelVoiceGesturePrime: () => voiceMock.cancelVoiceGesturePrime(),
   canOpenNativeAppSettings: () => voiceMock.canOpenNativeAppSettings(),
@@ -219,6 +221,9 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     voiceMock.isNativeMicPermissionKnownGranted.mockReset().mockReturnValue(true);
     voiceMock.ensureNativeMicPermissionForHold.mockReset().mockResolvedValue({ granted: true, prompted: false });
     voiceMock.needsPointerDownGesturePrime.mockReset().mockReturnValue(false);
+    voiceMock.needsNonBlockingComposerPointerDownPrime
+      .mockReset()
+      .mockImplementation(() => voiceMock.needsPointerDownGesturePrime());
     voiceMock.primeVoiceGesture.mockReset().mockReturnValue(true);
     voiceMock.cancelVoiceGesturePrime.mockReset();
     voiceMock.canOpenNativeAppSettings.mockReset().mockReturnValue(false);
@@ -6088,5 +6093,118 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       document.documentElement.getBoundingClientRect = origRootGetRect;
       applyUiScale(100);
     }
+  });
+
+  it('silently primes delayed-prime (@capgo/fallback) and late-warmed holds at 140ms before the 350ms HUD without lagging fast taps or flashing HUD on slow taps', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    expect(voiceMock.prewarm).toHaveBeenCalledWith({ requestPermission: false });
+
+    // Simulate granted @capgo/platformFallback: t=0 non-blocking prime is false, full prime capability is true.
+    voiceMock.needsNonBlockingComposerPointerDownPrime.mockReturnValue(false);
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+
+    // 1. Fast tap (100ms < 140ms) never triggers primeVoiceGesture, never shows HUD, and focuses cleanly.
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 301);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    dispatchPointer(input, 'pointerup', 180, 500, 301);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    fireEvent.blur(input);
+
+    // 2. Slow tap (220ms: after 140ms silent prime, before 350ms HUD) silently primes at 140ms,
+    // cancels cleanly at 220ms without showing Voice HUD, and focuses composer cleanly.
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 302);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(139);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1); // 140ms
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledWith(expect.objectContaining({ deferAudioPause: true }));
+    expect(voiceMock.startListening).not.toHaveBeenCalled();
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(80); // 220ms
+    dispatchPointer(input, 'pointerup', 180, 500, 302);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalledTimes(1);
+    expect(voiceMock.startListening).not.toHaveBeenCalled();
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    fireEvent.blur(input);
+
+    // 3. Early scroll abort (<140ms) cancels the 140ms early-prime timer so primeVoiceGesture never fires.
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 303);
+    await vi.advanceTimersByTimeAsync(80);
+    dispatchPointer(input, 'pointermove', 180, 555, 303);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    dispatchPointer(input, 'pointerup', 180, 555, 303);
+
+    // 4. Full hold past 350ms adopts the 140ms silent capture without cancelling and preserves opening speech.
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    voiceMock.startListening.mockImplementationOnce(async (onResult, onListeningChange) => {
+      voiceMock.partialHandler = onResult;
+      voiceMock.listeningHandler = onListeningChange ?? null;
+      onListeningChange?.(true);
+      onResult('提前录到的开头几个字', false);
+      return true;
+    });
+    dispatchPointer(input, 'pointerdown', 180, 500, 304);
+    await vi.advanceTimersByTimeAsync(140);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(210); // 350ms total -> HUD opens and adopts
+    expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    const hud = document.querySelector('.voice-hold-hud');
+    expect(hud).not.toBeNull();
+    expect(document.querySelector('.voice-hold-hud-transcript')?.textContent).toBe('提前录到的开头几个字');
+
+    dispatchPointer(input, 'pointerup', 180, 500, 304);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+      text: '提前录到的开头几个字',
+    }));
+
+    // 5. Cold cache at t=0 becomes warm before 140ms -> 140ms timer picks it up silently before 350ms HUD.
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(false);
+    dispatchPointer(input, 'pointerdown', 180, 500, 305);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(80);
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(60); // 140ms
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    dispatchPointer(input, 'pointerup', 180, 500, 305);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalledTimes(1);
   });
 });
