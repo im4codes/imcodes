@@ -46,7 +46,7 @@ import {
   type ActiveVoiceServiceInfo,
 } from '../voice-recognition-backend.js';
 import { VoiceOverlay } from './VoiceOverlay.js';
-import { hasNativeProPlugin, polishTranscriptViaNativePro } from '../pro-extension.js';
+import { hasNativeProPlugin, polishTranscriptViaNativePro, triggerNativeProHapticSignature } from '../pro-extension.js';
 import {
   encodeVoiceHotwordProjectKey,
   hasVoiceHotwordsSettingsHandler,
@@ -293,6 +293,10 @@ export const COMPOSER_HEIGHT_STORAGE_KEY = 'imcodes_composer_height_v1';
 export const ATTACHMENT_BADGE_COLLAPSE_THRESHOLD = 3;
 export const ATTACHMENT_BADGE_COLLAPSED_VISIBLE_COUNT = 2;
 const VOICE_HOLD_TAP_GUARD_MS = 280;
+const EMBEDDED_VOICE_LONG_PRESS_MS = 450;
+const EMBEDDED_VOICE_LONG_PRESS_MOVE_TOLERANCE_PX = 12;
+const EMBEDDED_VOICE_TOUCH_CONTEXTMENU_GUARD_MS = 1200;
+const AUTO_DICTATE_TOAST_MS = 1800;
 const VOICE_HOLD_EARLY_PRIME_DELAY_MS = 140;
 const VOICE_HOLD_EARLY_PRIME_RETRY_MS = 230;
 const VOICE_HOLD_UNFOCUSED_DELAY_MS = 350;
@@ -3335,6 +3339,7 @@ interface ComposerTrailingActionsSectionProps {
   inlineDesktopVoice: boolean;
   hasText: boolean;
   inlineVoiceActive: boolean;
+  autoDictate: boolean;
   composerFocusedRef: { current: boolean };
   subscribeFocus: (listener: (focused: boolean) => void) => () => void;
   embeddedVoiceButtonRef: { current: HTMLButtonElement | null };
@@ -3342,6 +3347,10 @@ interface ComposerTrailingActionsSectionProps {
   sendDisabled: boolean;
   hasVoiceNotepadDraft: boolean;
   onPointerDownVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerMoveVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerUpVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerCancelVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onContextMenuVoice: (e: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
   onClickVoice: () => void;
   onSend: () => void;
   embeddedAttachmentNode: ComponentChildren;
@@ -3353,6 +3362,7 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   inlineDesktopVoice,
   hasText,
   inlineVoiceActive,
+  autoDictate,
   composerFocusedRef,
   subscribeFocus,
   embeddedVoiceButtonRef,
@@ -3360,6 +3370,10 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   sendDisabled,
   hasVoiceNotepadDraft,
   onPointerDownVoice,
+  onPointerMoveVoice,
+  onPointerUpVoice,
+  onPointerCancelVoice,
+  onContextMenuVoice,
   onClickVoice,
   onSend,
   embeddedAttachmentNode,
@@ -3387,23 +3401,26 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
         <button
           ref={embeddedVoiceButtonRef}
           class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${voiceVisualMode === 'active' ? ' btn-voice-inline-active' : (voiceVisualMode === 'inline' ? ' btn-voice-inline-ready' : '')}`}
-          // Open on pointerdown (fires synchronously at touch-start) so the
-          // tap is never lost to the ~300ms click delay or to a re-render
-          // unmounting this conditionally-rendered button mid-gesture, and
-          // suppress the trailing synthetic click on the same tap.
+          // Prevent touch-start blur and support >=450ms long-press auto-dictation toggle;
+          // short tap activates on pointerup (or fallback click) and suppresses trailing click.
           onPointerDown={onPointerDownVoice}
+          onPointerMove={onPointerMoveVoice}
+          onPointerUp={onPointerUpVoice}
+          onPointerCancel={onPointerCancelVoice}
+          onContextMenu={onContextMenuVoice}
           onClick={onClickVoice}
           disabled={inputDisabled}
           aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
           data-voice-trigger="embedded"
           data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
           data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
+          data-auto-dictate={autoDictate ? 'true' : 'false'}
           data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
           data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
           title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : (inlineReady ? t('voice.inline_dictate_ready') : t('voice.voice_input')))}
           aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
         >
-          <VoiceMicIcon mode={voiceVisualMode} size={useCompactInlineVoiceButton ? 14 : 16} />
+          <VoiceMicIcon mode={voiceVisualMode} size={useCompactInlineVoiceButton ? 14 : 16} autoDictate={autoDictate} />
         </button>
       )}
       {embeddedAttachmentNode}
@@ -3437,6 +3454,7 @@ interface ComposerDesktopVoiceTriggerProps {
   inlineDesktopVoice: boolean;
   hasText: boolean;
   inlineVoiceActive: boolean;
+  autoDictate: boolean;
   composerFocusedRef: { current: boolean };
   subscribeFocus: (listener: (focused: boolean) => void) => () => void;
   desktopVoiceButtonRef: { current: HTMLButtonElement | null };
@@ -3444,6 +3462,7 @@ interface ComposerDesktopVoiceTriggerProps {
   inputDisabled: boolean;
   hasVoiceNotepadDraft: boolean;
   onActivate: () => void;
+  onToggleAutoDictate: () => void;
 }
 
 const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
@@ -3452,6 +3471,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   inlineDesktopVoice,
   hasText,
   inlineVoiceActive,
+  autoDictate,
   composerFocusedRef,
   subscribeFocus,
   desktopVoiceButtonRef,
@@ -3459,6 +3479,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   inputDisabled,
   hasVoiceNotepadDraft,
   onActivate,
+  onToggleAutoDictate,
 }: ComposerDesktopVoiceTriggerProps) {
   const { t } = useTranslation();
   const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
@@ -3494,16 +3515,23 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
       class={`btn btn-voice${voiceVisualMode === 'active' ? ' btn-voice-inline-active' : (voiceVisualMode === 'inline' ? ' btn-voice-inline-ready' : '')}`}
       onPointerDown={(e) => e.preventDefault()}
       onClick={onActivate}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (inputDisabled) return;
+        onToggleAutoDictate();
+      }}
       disabled={inputDisabled}
       aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
       data-voice-trigger="desktop"
       data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
+      data-auto-dictate={autoDictate ? 'true' : 'false'}
       data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
       data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
       title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : (inlineReady ? t('voice.inline_dictate_ready') : t('voice.voice_input')))}
       aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
     >
-      <VoiceMicIcon mode={voiceVisualMode} size={15} />
+      <VoiceMicIcon mode={voiceVisualMode} size={15} autoDictate={autoDictate} />
     </button>
   );
 });
@@ -3835,6 +3863,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const postVoiceHoldClickGuardUntilRef = useRef(0);
   const suppressNextVoiceButtonClickRef = useRef(false);
   const suppressNextVoiceButtonClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const embeddedVoicePressRef = useRef<{
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    timerId: ReturnType<typeof setTimeout> | null;
+    longPressed: boolean;
+    pointerType: string;
+  }>({
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    timerId: null,
+    longPressed: false,
+    pointerType: '',
+  });
+  const lastEmbeddedTouchPointerTsRef = useRef(0);
   const suppressAutoDictateUntilBlurRef = useRef(false);
   const voiceOpenRef = useRef(voiceOpen);
   voiceOpenRef.current = voiceOpen;
@@ -4771,6 +4815,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [sendWarning, setSendWarning] = useState<string | null>(null);
   const [appendSuccessNotice, setAppendSuccessNotice] = useState<string | null>(null);
   const [deliveryModeNotice, setDeliveryModeNotice] = useState<{ append: boolean; message: string } | null>(null);
+  const [autoDictateToast, setAutoDictateToast] = useState<{ enabled: boolean; message: string } | null>(null);
   const [supervisionModeNotice, setSupervisionModeNotice] = useState<string | null>(null);
   const [effortClampNotice, setEffortClampNotice] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachmentRecord[]>([]);
@@ -4780,6 +4825,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sendWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appendSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deliveryModeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoDictateToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const supervisionModeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const effortClampNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const effortClampAppliedRef = useRef<string | null>(null);
@@ -5091,6 +5137,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setDeliveryModeNotice(null);
     }, 2200);
   }, [t]);
+  const showAutoDictateToast = useCallback((enabled: boolean) => {
+    if (autoDictateToastTimerRef.current) clearTimeout(autoDictateToastTimerRef.current);
+    setAutoDictateToast({
+      enabled,
+      message: t(enabled ? 'voice.auto_dictate_enabled_toast' : 'voice.auto_dictate_disabled_toast'),
+    });
+    autoDictateToastTimerRef.current = setTimeout(() => {
+      autoDictateToastTimerRef.current = null;
+      setAutoDictateToast(null);
+    }, AUTO_DICTATE_TOAST_MS);
+  }, [t]);
   const showSupervisionModeNotice = useCallback((mode: SupervisionMode) => {
     if (supervisionModeNoticeTimerRef.current) clearTimeout(supervisionModeNoticeTimerRef.current);
     setSupervisionModeNotice(t('session.supervision.modeSaved', {
@@ -5173,6 +5230,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (sendWarningTimerRef.current) clearTimeout(sendWarningTimerRef.current);
     if (appendSuccessTimerRef.current) clearTimeout(appendSuccessTimerRef.current);
     if (deliveryModeNoticeTimerRef.current) clearTimeout(deliveryModeNoticeTimerRef.current);
+    if (autoDictateToastTimerRef.current) clearTimeout(autoDictateToastTimerRef.current);
     if (supervisionModeNoticeTimerRef.current) clearTimeout(supervisionModeNoticeTimerRef.current);
     if (effortClampNoticeTimerRef.current) clearTimeout(effortClampNoticeTimerRef.current);
   }, []);
@@ -5698,6 +5756,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
   const autoDictatePrefRef = useRef(autoDictatePref);
   autoDictatePrefRef.current = autoDictatePref;
+  const autoDictateEnabled = autoDictatePref.value === true;
   const [autoDictatePromptVisible, setAutoDictatePromptVisible] = useState(false);
 
   useEffect(() => {
@@ -9638,6 +9697,152 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     openStandardVoiceOverlay();
   }, [openStandardVoiceOverlay, startInlineVoice, stopInlineVoice]);
 
+  const clearEmbeddedVoicePress = useCallback((options?: { keepLongPressed?: boolean }) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.timerId !== null) {
+      clearTimeout(press.timerId);
+      press.timerId = null;
+    }
+    press.pointerId = null;
+    if (!options?.keepLongPressed) {
+      press.longPressed = false;
+      press.pointerType = '';
+    }
+  }, []);
+
+  const armSuppressNextVoiceButtonClick = useCallback(() => {
+    suppressNextVoiceButtonClickRef.current = true;
+    if (suppressNextVoiceButtonClickTimerRef.current !== null) {
+      clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
+    }
+    suppressNextVoiceButtonClickTimerRef.current = setTimeout(() => {
+      suppressNextVoiceButtonClickTimerRef.current = null;
+      suppressNextVoiceButtonClickRef.current = false;
+    }, 400);
+  }, []);
+
+  const handleToggleAutoDictateFromMic = useCallback(() => {
+    if (inputDisabledRef.current) return;
+    const next = !(autoDictatePrefRef.current.value === true);
+    setAutoDictatePromptVisible(false);
+    void autoDictatePrefRef.current.save(next);
+    if (!next) {
+      suppressAutoDictateUntilBlurRef.current = true;
+      if (inlineVoiceActiveRef.current) {
+        stopInlineVoice({ abort: false, restoreCaret: true });
+      }
+    } else {
+      suppressAutoDictateUntilBlurRef.current = false;
+    }
+    showAutoDictateToast(next);
+    if (hasNativeProPlugin()) {
+      void triggerNativeProHapticSignature('step');
+    } else {
+      triggerHaptic('light', 12);
+    }
+  }, [showAutoDictateToast, stopInlineVoice]);
+
+  const handleEmbeddedVoicePointerDown = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    if (inputDisabledRef.current) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    clearEmbeddedVoicePress();
+    if (suppressNextVoiceButtonClickTimerRef.current !== null) {
+      clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
+      suppressNextVoiceButtonClickTimerRef.current = null;
+    }
+    suppressNextVoiceButtonClickRef.current = false;
+
+    const press = embeddedVoicePressRef.current;
+    const pointerType = e.pointerType ?? '';
+    const pointerId = e.pointerId ?? null;
+    press.pointerId = pointerId;
+    press.startX = e.clientX ?? 0;
+    press.startY = e.clientY ?? 0;
+    press.longPressed = false;
+    press.pointerType = pointerType;
+    if (pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    } else {
+      lastEmbeddedTouchPointerTsRef.current = 0;
+    }
+    press.timerId = setTimeout(() => {
+      const current = embeddedVoicePressRef.current;
+      current.timerId = null;
+      if (current.pointerId !== pointerId || inputDisabledRef.current) return;
+      current.longPressed = true;
+      armSuppressNextVoiceButtonClick();
+      handleToggleAutoDictateFromMic();
+    }, EMBEDDED_VOICE_LONG_PRESS_MS);
+  }, [armSuppressNextVoiceButtonClick, clearEmbeddedVoicePress, handleToggleAutoDictateFromMic]);
+
+  const handleEmbeddedVoicePointerMove = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.timerId === null) return;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    const dx = (e.clientX ?? 0) - press.startX;
+    const dy = (e.clientY ?? 0) - press.startY;
+    if (Math.hypot(dx, dy) > EMBEDDED_VOICE_LONG_PRESS_MOVE_TOLERANCE_PX) {
+      clearEmbeddedVoicePress();
+    }
+  }, [clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoicePointerUp = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const press = embeddedVoicePressRef.current;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
+    const wasLongPressed = press.longPressed;
+    const hadActivePress = press.pointerId !== null || press.timerId !== null || wasLongPressed;
+    clearEmbeddedVoicePress();
+    if (wasLongPressed) {
+      armSuppressNextVoiceButtonClick();
+      return;
+    }
+    if (!hadActivePress || inputDisabledRef.current) return;
+    armSuppressNextVoiceButtonClick();
+    handleVoiceButtonActivate();
+  }, [armSuppressNextVoiceButtonClick, clearEmbeddedVoicePress, handleVoiceButtonActivate]);
+
+  const handleEmbeddedVoicePointerCancel = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    clearEmbeddedVoicePress();
+  }, [clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoiceClick = useCallback(() => {
+    clearEmbeddedVoicePress({ keepLongPressed: true });
+    if (suppressNextVoiceButtonClickRef.current || embeddedVoicePressRef.current.longPressed) {
+      suppressNextVoiceButtonClickRef.current = false;
+      embeddedVoicePressRef.current.longPressed = false;
+      embeddedVoicePressRef.current.pointerType = '';
+      if (suppressNextVoiceButtonClickTimerRef.current !== null) {
+        clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
+        suppressNextVoiceButtonClickTimerRef.current = null;
+      }
+      return;
+    }
+    handleVoiceButtonActivate();
+  }, [clearEmbeddedVoicePress, handleVoiceButtonActivate]);
+
+  const handleEmbeddedVoiceContextMenu = useCallback((e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (inputDisabledRef.current) return;
+    const press = embeddedVoicePressRef.current;
+    if (
+      press.longPressed
+      || press.pointerType === 'touch'
+      || (Date.now() - lastEmbeddedTouchPointerTsRef.current) < EMBEDDED_VOICE_TOUCH_CONTEXTMENU_GUARD_MS
+    ) {
+      return;
+    }
+    clearEmbeddedVoicePress();
+    handleToggleAutoDictateFromMic();
+  }, [clearEmbeddedVoicePress, handleToggleAutoDictateFromMic]);
+
   const keyboardActiveRef = useRef(keyboardActive);
   keyboardActiveRef.current = keyboardActive;
   const pendingDelegateTargetRef = useRef(pendingDelegateTarget);
@@ -11201,6 +11406,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         suppressNextVoiceButtonClickTimerRef.current = null;
       }
       suppressNextVoiceButtonClickRef.current = false;
+      clearEmbeddedVoicePress();
       suppressComposerClickFocusRef.current = false;
       postVoiceHoldClickGuardUntilRef.current = 0;
       disarmTouchTapCompatMouseShield();
@@ -12674,6 +12880,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const voiceAvailable = VoiceInput.isAvailable();
   const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
+  useEffect(() => {
+    if (inputDisabled || !showEmbeddedVoiceButton) {
+      clearEmbeddedVoicePress();
+    }
+  }, [clearEmbeddedVoicePress, inputDisabled, showEmbeddedVoiceButton]);
   const showEmbeddedMobileSendButton = isMobileLayout;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
@@ -13186,6 +13397,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <ComposerDeliveryModeIcon append={deliveryModeNotice.append} />
         </span>
         <span>{deliveryModeNotice.message}</span>
+      </div>,
+      document.body,
+    )}
+    {autoDictateToast && typeof document !== 'undefined' && createPortal(
+      <div
+        class={`queue-append-success-toast controls-auto-dictate-toast${autoDictateToast.enabled ? ' is-enabled' : ' is-disabled'}`}
+        data-testid="auto-dictate-toast"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="queue-append-success-toast-icon" aria-hidden="true">
+          {autoDictateToast.enabled ? 'A' : 'I'}
+        </span>
+        <span>{autoDictateToast.message}</span>
       </div>,
       document.body,
     )}
@@ -16057,36 +16282,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             inlineDesktopVoice={inlineDesktopVoice}
             hasText={hasText}
             inlineVoiceActive={inlineVoiceActive}
+            autoDictate={autoDictateEnabled}
             composerFocusedRef={composerFocusedRef}
             subscribeFocus={subscribeComposerFocus}
             embeddedVoiceButtonRef={embeddedVoiceButtonRef}
             inputDisabled={inputDisabled}
             sendDisabled={sendDisabled}
             hasVoiceNotepadDraft={hasVoiceNotepadDraft}
-            onPointerDownVoice={(e) => {
-              if (e.button !== undefined && e.button !== 0) return;
-              e.preventDefault();
-              suppressNextVoiceButtonClickRef.current = true;
-              if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-                clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-              }
-              suppressNextVoiceButtonClickTimerRef.current = setTimeout(() => {
-                suppressNextVoiceButtonClickTimerRef.current = null;
-                suppressNextVoiceButtonClickRef.current = false;
-              }, 400);
-              handleVoiceButtonActivate();
-            }}
-            onClickVoice={() => {
-              if (suppressNextVoiceButtonClickRef.current) {
-                suppressNextVoiceButtonClickRef.current = false;
-                if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-                  clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-                  suppressNextVoiceButtonClickTimerRef.current = null;
-                }
-                return;
-              }
-              handleVoiceButtonActivate();
-            }}
+            onPointerDownVoice={handleEmbeddedVoicePointerDown}
+            onPointerMoveVoice={handleEmbeddedVoicePointerMove}
+            onPointerUpVoice={handleEmbeddedVoicePointerUp}
+            onPointerCancelVoice={handleEmbeddedVoicePointerCancel}
+            onContextMenuVoice={handleEmbeddedVoiceContextMenu}
+            onClickVoice={handleEmbeddedVoiceClick}
             onSend={handleSend}
             embeddedAttachmentNode={showEmbeddedAttachmentButton ? (
               <ComposerUploadAction
@@ -16197,6 +16405,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           inlineDesktopVoice={inlineDesktopVoice}
           hasText={hasText}
           inlineVoiceActive={inlineVoiceActive}
+          autoDictate={autoDictateEnabled}
           composerFocusedRef={composerFocusedRef}
           subscribeFocus={subscribeComposerFocus}
           desktopVoiceButtonRef={desktopVoiceButtonRef}
@@ -16204,6 +16413,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           inputDisabled={inputDisabled}
           hasVoiceNotepadDraft={hasVoiceNotepadDraft}
           onActivate={() => handleVoiceButtonActivate()}
+          onToggleAutoDictate={handleToggleAutoDictateFromMic}
         />
         {showPcVoiceMicSelect && (() => {
           const resolvedAutoPhysical = pcVoiceDevices.find((d) => d.isDefault && d.isPhysical)

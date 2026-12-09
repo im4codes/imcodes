@@ -1904,7 +1904,9 @@
     "inline_dictate_ready": "直接在輸入框聽寫",
     "auto_dictate_prompt_title": "點擊輸入框時自動開始語音聽寫？",
     "auto_dictate_enable": "開啟",
-    "auto_dictate_decline": "不用了"
+    "auto_dictate_decline": "不用了",
+    "auto_dictate_enabled_toast": "自動聽寫已開啟",
+    "auto_dictate_disabled_toast": "自動聽寫已關閉"
   },
   "p2p": {
     "final_original_request_reminder": "在完成討論綜合後，務必直接落實並完整回應使用者的原始請求，不要只停留在討論總結。\n使用者的原始請求是：「{{request}}」",

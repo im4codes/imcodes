@@ -1904,7 +1904,9 @@
     "inline_dictate_ready": "直接在输入框听写",
     "auto_dictate_prompt_title": "点击输入框时自动开始语音听写？",
     "auto_dictate_enable": "开启",
-    "auto_dictate_decline": "不用了"
+    "auto_dictate_decline": "不用了",
+    "auto_dictate_enabled_toast": "自动听写已开启",
+    "auto_dictate_disabled_toast": "自动听写已关闭"
   },
   "p2p": {
     "final_original_request_reminder": "在完成讨论综合后，务必直接落实并完整回应用户的原始请求，不要只停留在讨论总结。\n用户的原始请求是：\"{{request}}\"",

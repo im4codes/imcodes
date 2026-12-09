@@ -15067,5 +15067,181 @@ afterEach(() => {
         viewNull.unmount();
       }
     });
+
+    it('renders A/I mic indicator across overlay/inline/active modes and toggles auto-dictate via mobile long-press and desktop right-click', async () => {
+      // 1. Mobile: undecided null -> long-press >= 450ms toggles ON (dismissing prompt), shows A glyph across overlay/inline/active, and suppresses VoiceOverlay/tap
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      getUserPrefMock.mockResolvedValue(null);
+      const mobView = render(
+        <SessionControls ws={makeWs() as any} serverId="srv-mic-toggle-mob" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const mobInput = screen.getByRole('textbox') as HTMLDivElement;
+      const getEmbeddedMic = () => document.querySelector('button[data-voice-trigger="embedded"]') as HTMLButtonElement;
+
+      // Off initially in overlay mode -> no A glyph
+      expect(getEmbeddedMic().getAttribute('data-auto-dictate')).toBe('false');
+      expect(getEmbeddedMic().querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
+      expect(getEmbeddedMic().querySelector('.voice-mic-auto-glyph')).toBeNull();
+
+      // Focusing reveals auto-dictate prompt AND switches icon to inline with I-beam (no A glyph)
+      fireEvent.click(mobInput);
+      expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
+      expect(getEmbeddedMic().querySelector('[data-voice-icon="inline"]')).toBeTruthy();
+      expect(getEmbeddedMic().querySelector('.voice-mic-auto-glyph')).toBeNull();
+
+      const dispatchMicPointer = (
+        target: Element,
+        type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+        opts: { pointerId?: number; button?: number; pointerType?: string; clientX?: number; clientY?: number } = {},
+      ) => {
+        const pascalMap = {
+          pointerdown: 'PointerDown',
+          pointermove: 'PointerMove',
+          pointerup: 'PointerUp',
+          pointercancel: 'PointerCancel',
+        } as const;
+        const eventName = `on${type}` in target ? type : pascalMap[type];
+        const ev = new MouseEvent(eventName, {
+          bubbles: true,
+          cancelable: true,
+          button: opts.button ?? 0,
+          clientX: opts.clientX ?? 20,
+          clientY: opts.clientY ?? 20,
+        });
+        Object.defineProperty(ev, 'pointerId', { value: opts.pointerId ?? 1 });
+        Object.defineProperty(ev, 'pointerType', { value: opts.pointerType ?? 'touch' });
+        fireEvent(target, ev);
+      };
+
+      vi.useFakeTimers();
+      try {
+        // Right-button pointerDown (button=2) does not arm touch long-press
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 1, button: 2, pointerType: 'mouse', clientX: 20, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(saveUserPrefMock).not.toHaveBeenCalled();
+
+        // Touch move > 12px cancels hold without toggling OR activating tap
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 2, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointermove', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(500);
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 2, button: 0, pointerType: 'touch', clientX: 40, clientY: 20 });
+        expect(saveUserPrefMock).not.toHaveBeenCalled();
+        expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+        expect(screen.queryByText('voice-overlay-send')).toBeNull();
+
+        // pointerCancel also cancels hold cleanly
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 3, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointercancel', { pointerId: 3, pointerType: 'touch' });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(saveUserPrefMock).not.toHaveBeenCalled();
+
+        // Genuine touch long-press (>= 450ms) turns auto-dictation ON, dismisses prompt, shows toast, suppresses trailing contextmenu/click/VoiceOverlay
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 4, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(440);
+        expect(saveUserPrefMock).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(20);
+        expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true);
+        expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+        expect(screen.getByTestId('auto-dictate-toast').textContent).toContain('auto_dictate_enabled_toast');
+        expect(getEmbeddedMic().getAttribute('data-auto-dictate')).toBe('true');
+        expect(getEmbeddedMic().querySelector('[data-voice-icon="inline"] .voice-mic-auto-glyph[data-voice-auto="true"]')).toBeTruthy();
+
+        // Synthetic touch contextmenu + pointerUp + trailing click must NOT double-toggle or open VoiceOverlay/startListening
+        const cmEvt = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+        fireEvent(getEmbeddedMic(), cmEvt);
+        expect(cmEvt.defaultPrevented).toBe(true);
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 4, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.click(getEmbeddedMic());
+        expect(saveUserPrefMock).toHaveBeenCalledTimes(1);
+        expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+        expect(screen.queryByText('voice-overlay-send')).toBeNull();
+
+        // Unfocused overlay mode keeps superscript A glyph when enabled
+        act(() => mobInput.blur());
+        expect(getEmbeddedMic().querySelector('[data-voice-icon="overlay"] .voice-mic-auto-glyph[data-voice-auto="true"]')).toBeTruthy();
+
+        // Short tap (pointerDown -> pointerUp -> click < 450ms) triggers inline/overlay voice once without toggling auto-dictate
+        fireEvent.click(mobInput);
+        expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+        expect(getEmbeddedMic().querySelector('[data-voice-icon="active"] .voice-mic-auto-glyph[data-voice-auto="true"]')).toBeTruthy();
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 14, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(120);
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 14, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.click(getEmbeddedMic());
+        expect(voiceOverlayMock.stopListening).toHaveBeenCalledTimes(1);
+        expect(saveUserPrefMock).toHaveBeenCalledTimes(1);
+
+        // Non-touch mouse right-click on embedded mic toggles when outside touch guard window
+        await vi.advanceTimersByTimeAsync(1300);
+        fireEvent.contextMenu(getEmbeddedMic(), { button: 2 });
+        expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false);
+        fireEvent.contextMenu(getEmbeddedMic(), { button: 2 });
+        expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true);
+
+        // Short tap restarts inline dictation, then long-press turns auto-dictate OFF AND stops active dictation cleanly
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 15, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 15, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.click(getEmbeddedMic());
+        expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2);
+        const saveCountBeforeDisable = saveUserPrefMock.mock.calls.length;
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 5, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(460);
+        expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false);
+        expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+        expect(screen.getByTestId('auto-dictate-toast').textContent).toContain('auto_dictate_disabled_toast');
+        expect(getEmbeddedMic().getAttribute('data-auto-dictate')).toBe('false');
+        expect(getEmbeddedMic().querySelector('.voice-mic-auto-glyph')).toBeNull();
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 5, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.click(getEmbeddedMic());
+
+        // Timer clears cleanly on unmount during active hold
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 6, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        mobView.unmount();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(saveUserPrefMock).toHaveBeenCalledTimes(saveCountBeforeDisable + 1);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // 2. Desktop: contextmenu right-click on desktop mic toggles ON/OFF and prevents native menu
+      __resetPrefCacheForTests();
+      saveUserPrefMock.mockClear();
+      voiceOverlayMock.startListening?.mockClear();
+      voiceOverlayMock.stopListening?.mockClear();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      getUserPrefMock.mockResolvedValue(false);
+      const deskView = render(
+        <SessionControls ws={makeWs() as any} serverId="srv-mic-toggle-desk" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const deskMic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+      expect(deskMic.getAttribute('data-auto-dictate')).toBe('false');
+      expect(deskMic.querySelector('.voice-mic-auto-glyph')).toBeNull();
+
+      const rightClick1 = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+      fireEvent(deskMic, rightClick1);
+      expect(rightClick1.defaultPrevented).toBe(true);
+      expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true);
+      expect(deskMic.getAttribute('data-auto-dictate')).toBe('true');
+      expect(deskMic.querySelector('.voice-mic-auto-glyph[data-voice-auto="true"]')).toBeTruthy();
+
+      const rightClick2 = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+      fireEvent(deskMic, rightClick2);
+      expect(rightClick2.defaultPrevented).toBe(true);
+      expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false);
+      expect(deskMic.getAttribute('data-auto-dictate')).toBe('false');
+      deskView.unmount();
+    });
   });
 });

@@ -695,6 +695,26 @@ html.native-ios-mac .chat-dl-btn {
   box-shadow: 0 0 16px rgb(245 158 11 / 65%), inset 0 0 12px rgb(217 119 6 / 45%);
 }
 
+.controls-auto-dictate-toast.is-disabled {
+  border-color: rgba(148, 163, 184, 0.45);
+  box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.12), 0 14px 48px rgba(0, 0, 0, 0.48);
+}
+
+.controls-auto-dictate-toast.is-disabled .queue-append-success-toast-icon {
+  background: linear-gradient(135deg, #cbd5e1, #94a3b8);
+  box-shadow: 0 0 12px rgba(148, 163, 184, 0.42);
+}
+
+html.pro-unlocked .controls-auto-dictate-toast.is-enabled {
+  border-color: rgba(245, 196, 81, 0.72);
+  box-shadow: 0 0 0 1px rgba(245, 196, 81, 0.14), 0 14px 48px rgba(0, 0, 0, 0.48), 0 0 32px rgba(245, 196, 81, 0.22);
+}
+
+html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-toast-icon {
+  background: linear-gradient(135deg, #fef3c7, #f5c451);
+  box-shadow: 0 0 16px rgba(245, 196, 81, 0.65), inset 0 0 12px rgba(217, 119, 6, 0.45);
+}
+
 @keyframes queue-append-success-in {
   from { opacity: 0; transform: translate(-50%, -42%) scale(.94); filter: blur(4px); }
   to { opacity: 1; transform: translate(-50%, -50%) scale(1); filter: blur(0); }
@@ -4259,6 +4279,19 @@ html.native-ios-mac .chat-dl-btn {
 }
 .btn-voice.btn-voice-embedded-compact.btn-voice-inline-active::before {
   border-radius: 999px;
+}
+.btn-voice-embedded {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.voice-mic-auto-glyph {
+  color: #38bdf8;
+  stroke: #38bdf8;
+}
+html.pro-unlocked .voice-mic-auto-glyph {
+  color: #f5c451;
+  stroke: #f5c451;
 }
 .controls-inline-voice-robot-host {
   display: inline-flex;

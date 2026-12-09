@@ -1904,7 +1904,9 @@
     "inline_dictate_ready": "Диктовать прямо в поле ввода",
     "auto_dictate_prompt_title": "Включать диктовку при нажатии на поле ввода?",
     "auto_dictate_enable": "Включить",
-    "auto_dictate_decline": "Нет, спасибо"
+    "auto_dictate_decline": "Нет, спасибо",
+    "auto_dictate_enabled_toast": "Автодиктовка включена",
+    "auto_dictate_disabled_toast": "Автодиктовка выключена"
   },
   "p2p": {
     "final_original_request_reminder": "Не ограничивайся только сводкой обсуждения. После синтеза обсуждения обязательно напрямую выполни и полностью ответь на исходный запрос пользователя.\nИсходный запрос пользователя: \"{{request}}\"",

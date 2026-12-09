@@ -1904,7 +1904,9 @@
     "inline_dictate_ready": "Dictate inline in message box",
     "auto_dictate_prompt_title": "Auto-dictate when tapping the input box?",
     "auto_dictate_enable": "Enable",
-    "auto_dictate_decline": "No thanks"
+    "auto_dictate_decline": "No thanks",
+    "auto_dictate_enabled_toast": "Auto-dictation enabled",
+    "auto_dictate_disabled_toast": "Auto-dictation disabled"
   },
   "p2p": {
     "final_original_request_reminder": "After synthesizing the discussion, directly address and fulfill the user's original request instead of stopping at a discussion summary.\nThe original user request is: \"{{request}}\"",

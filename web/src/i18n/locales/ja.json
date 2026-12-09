@@ -1904,7 +1904,9 @@
     "inline_dictate_ready": "入力欄に直接音声入力",
     "auto_dictate_prompt_title": "入力欄をタップしたときに自動音声入力を開始しますか？",
     "auto_dictate_enable": "有効にする",
-    "auto_dictate_decline": "不要"
+    "auto_dictate_decline": "不要",
+    "auto_dictate_enabled_toast": "自動音声入力がオンになりました",
+    "auto_dictate_disabled_toast": "自動音声入力がオフになりました"
   },
   "p2p": {
     "final_original_request_reminder": "議論の要約だけで終わらせず、議論を統合した後は必ず元のユーザー依頼に直接対応してください。\n元のユーザー依頼: \"{{request}}\"",

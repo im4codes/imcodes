@@ -54,21 +54,39 @@ export type VoiceMicVisualMode = 'overlay' | 'inline' | 'active';
 /**
  * 3-state microphone icon shared across mobile embedded and desktop toolbar voice triggers:
  * - `overlay`: standard mic (opens modal VoiceOverlay)
- * - `inline`: mic + text-cursor beam (dictates inline into the composer)
+ * - `inline`: mic + text-cursor beam (`I`) or auto-dictate `A`
  * - `active`: live waveform bars (inline dictation currently recording)
+ * When `autoDictate` is true, renders a crisp `A` indicator in all 3 modes.
  */
 export function VoiceMicIcon({
   mode,
   size = 15,
   class: className,
-}: ActionIconProps & { mode: VoiceMicVisualMode }) {
+  autoDictate = false,
+}: ActionIconProps & { mode: VoiceMicVisualMode; autoDictate?: boolean }) {
   const baseProps = baseActionIconProps(size, className);
+  const autoSuperscriptGlyph = autoDictate ? (
+    <g class="voice-mic-auto-glyph" data-voice-auto="true">
+      <path d="M16.8 9L19.4 2L22 9" stroke-width="1.85" />
+      <line x1="17.6" y1="6.7" x2="21.2" y2="6.7" stroke-width="1.7" />
+    </g>
+  ) : null;
+
   if (mode === 'active') {
     return (
       <svg {...baseProps} data-voice-icon="active">
         <rect x="4" y="8" width="2.4" height="8" rx="1.2" fill="currentColor" stroke="none" />
         <rect x="10.8" y="4" width="2.4" height="16" rx="1.2" fill="currentColor" stroke="none" />
-        <rect x="17.6" y="7" width="2.4" height="10" rx="1.2" fill="currentColor" stroke="none" />
+        <rect
+          x="17.6"
+          y={autoDictate ? '10.8' : '7'}
+          width="2.4"
+          height={autoDictate ? '7.2' : '10'}
+          rx="1.2"
+          fill="currentColor"
+          stroke="none"
+        />
+        {autoSuperscriptGlyph}
       </svg>
     );
   }
@@ -79,9 +97,18 @@ export function VoiceMicIcon({
         <path d="M2 10v1a4.5 4.5 0 0 0 9 0v-1" />
         <line x1="6.5" y1="15.5" x2="6.5" y2="20" />
         <line x1="4" y1="20" x2="9" y2="20" />
-        <line x1="17" y1="4" x2="17" y2="20" />
-        <line x1="14.75" y1="4" x2="19.25" y2="4" />
-        <line x1="14.75" y1="20" x2="19.25" y2="20" />
+        {autoDictate ? (
+          <g class="voice-mic-auto-glyph" data-voice-auto="true">
+            <path d="M14.2 19L17.6 6L21 19" stroke-width="2" />
+            <line x1="15.3" y1="14.8" x2="19.9" y2="14.8" stroke-width="1.9" />
+          </g>
+        ) : (
+          <>
+            <line x1="17" y1="4" x2="17" y2="20" />
+            <line x1="14.75" y1="4" x2="19.25" y2="4" />
+            <line x1="14.75" y1="20" x2="19.25" y2="20" />
+          </>
+        )}
       </svg>
     );
   }
@@ -91,6 +118,7 @@ export function VoiceMicIcon({
       <path d="M5 10v1a7 7 0 0 0 14 0v-1" />
       <line x1="12" y1="18" x2="12" y2="22" />
       <line x1="8" y1="22" x2="16" y2="22" />
+      {autoSuperscriptGlyph}
     </svg>
   );
 }

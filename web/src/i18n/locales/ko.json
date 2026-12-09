@@ -1904,7 +1904,9 @@
     "inline_dictate_ready": "입력창에 바로 받아쓰기",
     "auto_dictate_prompt_title": "입력창을 누를 때 자동으로 받아쓰기를 시작할까요?",
     "auto_dictate_enable": "켜기",
-    "auto_dictate_decline": "아니요"
+    "auto_dictate_decline": "아니요",
+    "auto_dictate_enabled_toast": "자동 받아쓰기가 켜졌습니다",
+    "auto_dictate_disabled_toast": "자동 받아쓰기가 꺼졌습니다"
   },
   "p2p": {
     "final_original_request_reminder": "토론 요약으로 끝내지 말고, 논의를 종합한 뒤에는 반드시 원래 사용자 요청을 직접 완전히 처리하세요.\n원래 사용자 요청: \"{{request}}\"",

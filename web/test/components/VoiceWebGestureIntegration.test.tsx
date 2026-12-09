@@ -203,6 +203,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
     inUserGesture = true;
     fireEvent.pointerDown(micBtn, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(micBtn, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     // Trailing synthetic click in same tap must be ignored (no double open/abort)
     fireEvent.click(micBtn);
@@ -419,6 +420,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     // Simulate synchronous onstart + interim result + onend happening inside rec.start() before VoiceOverlay useEffect runs
     inUserGesture = true;
     fireEvent.pointerDown(micBtn, { pointerId: 21, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(micBtn, { pointerId: 21, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     expect(instances).toHaveLength(1);
     const rec = instances[0];
@@ -530,6 +532,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     const micBtn = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
     inUserGesture = true;
     fireEvent.pointerDown(micBtn, { pointerId: 40, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(micBtn, { pointerId: 40, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     await vi.advanceTimersByTimeAsync(0);
 
@@ -578,6 +581,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     const micBtn = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
     inUserGesture = true;
     fireEvent.pointerDown(micBtn, { pointerId: 41, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(micBtn, { pointerId: 41, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     await vi.advanceTimersByTimeAsync(0);
 
@@ -631,6 +635,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     const micBtn = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
     inUserGesture = true;
     fireEvent.pointerDown(micBtn, { pointerId: 42, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(micBtn, { pointerId: 42, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     await vi.advanceTimersByTimeAsync(0);
 
@@ -1215,6 +1220,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
     inUserGesture = true;
     fireEvent.pointerDown(compactMic, { pointerId: 10, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(compactMic, { pointerId: 10, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(compactMic);
     await vi.advanceTimersByTimeAsync(0);
@@ -1255,6 +1261,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
     inUserGesture = true;
     fireEvent.pointerDown(compactMic, { pointerId: 12, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(compactMic, { pointerId: 12, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(compactMic);
     await vi.advanceTimersByTimeAsync(0);
@@ -1306,6 +1313,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
     inUserGesture = true;
     fireEvent.pointerDown(compactMic, { pointerId: 20, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(compactMic, { pointerId: 20, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(compactMic);
     await vi.advanceTimersByTimeAsync(0);
@@ -1555,6 +1563,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
     inUserGesture = true;
     fireEvent.pointerDown(compactMic, { pointerId: 30, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(compactMic, { pointerId: 30, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(compactMic);
     await vi.advanceTimersByTimeAsync(0);
@@ -1581,9 +1590,10 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     sel.addRange(startRange);
     fireEvent(document, new Event('selectionchange'));
 
-    // Tap 3: Restart immediately inside synchronous pointerdown BEFORE rec1.onend arrives
+    // Tap 3: Restart immediately inside synchronous tap release BEFORE rec1.onend arrives
     inUserGesture = true;
     fireEvent.pointerDown(compactMic, { pointerId: 32, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(compactMic, { pointerId: 32, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(compactMic);
     await vi.advanceTimersByTimeAsync(0);
@@ -1637,6 +1647,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
     inUserGesture = true;
     fireEvent.pointerDown(compactMic, { pointerId: 40, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(compactMic, { pointerId: 40, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(compactMic);
     await vi.advanceTimersByTimeAsync(0);
@@ -1879,6 +1890,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     const micBtn = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
     inUserGesture = true;
     fireEvent.pointerDown(micBtn, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.pointerUp(micBtn, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true });
     inUserGesture = false;
     fireEvent.click(micBtn);
     await vi.advanceTimersByTimeAsync(0);

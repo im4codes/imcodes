@@ -3023,4 +3023,13 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.chat-view::-webkit-scrollbar-thumb/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard:not\(\.subcard-open\):not\(\.subcard-focused\):not\(:hover\)/);
   });
+
+  it('styles auto-dictate mic A glyph in cyan by default and champagne gold under html.pro-unlocked without breaking touch-callout suppression', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(css).toMatch(/\.voice-mic-auto-glyph\s*\{[^}]*color:\s*#38bdf8;[^}]*stroke:\s*#38bdf8/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.voice-mic-auto-glyph\s*\{[^}]*color:\s*#f5c451;[^}]*stroke:\s*#f5c451/);
+    expect(css).toMatch(/\.btn-voice-embedded\s*\{[^}]*-webkit-touch-callout:\s*none;/);
+    expect(css).toMatch(/\.controls-auto-dictate-toast\.is-disabled/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.controls-auto-dictate-toast\.is-enabled/);
+  });
 });
