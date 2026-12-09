@@ -3450,4 +3450,208 @@ describe('update manager', () => {
       window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
     }
   });
+
+  it('recovers OTA_UPDATE_READY_EVENT when concurrent same-origin resume exits offline after next() succeeded', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://offline-conc.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+
+    let simNext: { id: string } | null = null;
+    let pausedInNext = false;
+    let releaseNext!: () => void;
+    getNextBundleMock.mockImplementation(async () => simNext);
+    nextBundleMock.mockImplementationOnce(async ({ id }: { id: string }) => {
+      pausedInNext = true;
+      await new Promise<void>((resolve) => {
+        releaseNext = resolve;
+      });
+      simNext = id === 'builtin' ? null : { id };
+    });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-offline-conc-18' });
+
+    let manifestFetchCount = 0;
+    let secondManifestStarted = false;
+    let rejectSecondManifest!: (err: Error) => void;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      manifestFetchCount += 1;
+      if (manifestFetchCount === 2) {
+        secondManifestStarted = true;
+        return new Promise((_, reject) => {
+          rejectSecondManifest = reject;
+        });
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 18,
+          sha256: 'f'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-06T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      OTA_UPDATE_READY_EVENT,
+      getPendingOtaUpdateReady,
+      applyPendingOtaUpdate,
+    } = await import('../src/update-manager.js');
+
+    const readyDetails: Array<{ version: number; origin: string } | null> = [];
+    const listener = (ev: Event) => {
+      readyDetails.push((ev as CustomEvent<{ version: number; origin: string } | null>).detail);
+    };
+    window.addEventListener(OTA_UPDATE_READY_EVENT, listener);
+
+    try {
+      const initPromise = initUpdateManager();
+      await waitFor(() => expect(pausedInNext).toBe(true));
+
+      const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+      resume({ isActive: true });
+      await waitFor(() => expect(secondManifestStarted).toBe(true));
+
+      releaseNext();
+      await initPromise;
+      expect(getPendingOtaUpdateReady()).toBeNull();
+      expect(readyDetails).toEqual([]);
+
+      // Resume B hits offline network error -> still recovers Ready for locally staged v18!
+      rejectSecondManifest(new Error('offline'));
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(18));
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(readyDetails).toEqual([
+        { version: 18, buildTime: '2026-12-06T00:00:00.000Z', origin: 'https://offline-conc.example.com' },
+      ]);
+      expect(await applyPendingOtaUpdate()).toBe(true);
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-offline-conc-18' });
+    } finally {
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
+    }
+  });
+
+  it('keeps ready invalidated and rejects applyPendingOtaUpdate when same-origin edition mismatches and native next cancel fails, while allowing subsequent valid cross-edition updates', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://same-ed.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+
+    let simNext: { id: string } | null = null;
+    let rejectBuiltinCancel = false;
+    getNextBundleMock.mockImplementation(async () => simNext);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      if (rejectBuiltinCancel && id === 'builtin') {
+        throw new Error('cancel failed');
+      }
+      simNext = id === 'builtin' ? null : { id };
+    });
+
+    let manifestEdition: 'public' | 'enterprise' = 'enterprise';
+    let manifestVersion = 8;
+    let manifestBuildTime = '2026-12-02T00:00:00.000Z';
+    let manifestSha = 'a'.repeat(64);
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-v8' });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: manifestVersion,
+          sha256: manifestSha,
+          url: '/api/updates/bundle.zip',
+          buildTime: manifestBuildTime,
+          edition: manifestEdition,
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      OTA_UPDATE_READY_EVENT,
+      getPendingOtaUpdateReady,
+      applyPendingOtaUpdate,
+    } = await import('../src/update-manager.js');
+
+    const readyEvents: Array<{ version: number; origin: string } | null> = [];
+    const listener = (ev: Event) => {
+      readyEvents.push((ev as CustomEvent<{ version: number; origin: string } | null>).detail);
+    };
+    window.addEventListener(OTA_UPDATE_READY_EVENT, listener);
+
+    try {
+      // 1. Stage enterprise v8 on https://same-ed.example.com
+      await initUpdateManager();
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(8));
+
+      // 2. Same origin switches manifest to stale public edition while native next() rejects rollback cancel!
+      manifestEdition = 'public';
+      manifestVersion = 5;
+      manifestBuildTime = '2026-11-29T00:00:00.000Z';
+      rejectBuiltinCancel = true;
+      const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+      resume({ isActive: true });
+
+      // Ready MUST clear to null and remain null; nextOwner + kill delay stay preserved
+      await waitFor(() => expect(getPendingOtaUpdateReady()).toBeNull());
+      expect(readyEvents.at(-1)).toBeNull();
+      expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-ent-v8');
+
+      // Even if checked again (stale public / offline), incompatible enterprise v8 MUST NOT re-publish Ready!
+      resume({ isActive: true });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(getPendingOtaUpdateReady()).toBeNull();
+      expect(readyEvents.at(-1)).toBeNull();
+
+      // Calling applyPendingOtaUpdate() when cancel still fails MUST NOT call CapacitorUpdater.set()
+      expect(await applyPendingOtaUpdate()).toBe(false);
+      expect(setBundleMock).not.toHaveBeenCalled();
+      expect(getPendingOtaUpdateReady()).toBeNull();
+      expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-ent-v8');
+
+      // 3. Server subsequently publishes valid newer cross-edition enterprise v20 -> downloads, stages, publishes Ready & promotes!
+      rejectBuiltinCancel = false;
+      manifestEdition = 'enterprise';
+      manifestVersion = 20;
+      manifestBuildTime = '2026-12-08T00:00:00.000Z';
+      manifestSha = 'c'.repeat(64);
+      downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-v20' });
+      resume({ isActive: true });
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(20));
+      expect(await applyPendingOtaUpdate()).toBe(true);
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v20' });
+    } finally {
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
+    }
+  });
 });

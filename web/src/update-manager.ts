@@ -59,6 +59,27 @@ let nextOtaOwnerMemory: ActiveOtaOwner | null | undefined = undefined;
 let updateCheckGeneration = 0;
 let otaCommitChain: Promise<void> = Promise.resolve();
 let pendingOtaUpdateReady: OtaUpdateReadyDetail | null = null;
+const knownTargetEditionByOrigin = new Map<string, EnterpriseEdition>();
+const failedRollbackCandidateKeys = new Set<string>();
+
+function incompatibleCandidateKey(origin: string, bundleId: string): string {
+  return `${origin}::${bundleId}`;
+}
+
+function clearFailedRollbackCandidatesForOriginEdition(
+  origin: string,
+  edition: EnterpriseEdition,
+): void {
+  const prefix = `${origin}::`;
+  for (const key of failedRollbackCandidateKeys) {
+    if (!key.startsWith(prefix)) continue;
+    const bundleId = key.slice(prefix.length);
+    const cachedMeta = bundleMetaMemoryCache.get(bundleId);
+    if (cachedMeta && cachedMeta.edition === edition) {
+      failedRollbackCandidateKeys.delete(key);
+    }
+  }
+}
 
 function isSameReadyIdentity(a: OtaUpdateReadyDetail | null, b: OtaUpdateReadyDetail | null): boolean {
   if (a === null && b === null) return true;
@@ -841,9 +862,10 @@ async function syncPendingOtaReadyStateInsideLock(
   params: {
     expectedOrigin: string;
     expectedGeneration: number;
+    expectedEdition?: EnterpriseEdition;
   },
 ): Promise<void> {
-  const { expectedOrigin, expectedGeneration } = params;
+  const { expectedOrigin, expectedGeneration, expectedEdition } = params;
   if (!expectedOrigin || !(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
     return;
   }
@@ -890,7 +912,15 @@ async function syncPendingOtaReadyStateInsideLock(
     return;
   }
 
-  if (evaluation.status === 'valid') {
+  const effectiveExpectedEdition = expectedEdition ?? knownTargetEditionByOrigin.get(expectedOrigin);
+  const blockedByFailedRollback = failedRollbackCandidateKeys.has(
+    incompatibleCandidateKey(expectedOrigin, candidateId),
+  );
+  if (
+    evaluation.status === 'valid'
+    && (!effectiveExpectedEdition || evaluation.meta.edition === effectiveExpectedEdition)
+    && !blockedByFailedRollback
+  ) {
     setPendingOtaUpdateReady({
       version: evaluation.version,
       ...(evaluation.meta.buildTime ? { buildTime: evaluation.meta.buildTime } : {}),
@@ -1215,6 +1245,21 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
 
     if (evaluation.status === 'invalid_stale') {
       await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner);
+      setPendingOtaUpdateReady(null);
+      return false;
+    }
+
+    const knownTargetEdition = currentOrigin ? knownTargetEditionByOrigin.get(currentOrigin) : undefined;
+    const editionMismatchWithKnownTarget = knownTargetEdition !== undefined
+      && evaluation.meta.edition !== knownTargetEdition;
+    const blockedByFailedRollback = Boolean(
+      currentOrigin && failedRollbackCandidateKeys.has(incompatibleCandidateKey(currentOrigin, candidateId)),
+    );
+    if (editionMismatchWithKnownTarget || blockedByFailedRollback) {
+      const cancelled = await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner);
+      if (!cancelled && currentOrigin) {
+        failedRollbackCandidateKeys.add(incompatibleCandidateKey(currentOrigin, candidateId));
+      }
       setPendingOtaUpdateReady(null);
       return false;
     }
@@ -1672,7 +1717,16 @@ async function rollbackMismatchedOtaOnServerSwitch(
       // Active bundle is already builtin or matches targetOrigin: cancel the queued next bundle
       // without calling reset(), so the live WebView does not reload mid-session. Preserve nextOwner
       // if native cancel fails so tracking of the still-queued bundle is never lost.
-      await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nextBundleToCancel, nextOwner);
+      const cancelled = await cancelNativePendingNext(
+        CapacitorUpdater,
+        Preferences,
+        fallbackNextId,
+        nextBundleToCancel,
+        nextOwner,
+      );
+      if (!cancelled) {
+        failedRollbackCandidateKeys.add(incompatibleCandidateKey(targetOrigin, nextBundleToCancel));
+      }
       return;
     }
 
@@ -1684,9 +1738,52 @@ async function rollbackMismatchedOtaOnServerSwitch(
     if (nextOwner && (nextOwner.origin !== targetOrigin || nextOwner.edition !== targetEdition) && (resetOk || nativeNoNext)) {
       await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwner.bundleId, Preferences);
     } else if (!resetOk && !nativeNoNext) {
+      if (nextBundleToCancel) {
+        failedRollbackCandidateKeys.add(incompatibleCandidateKey(targetOrigin, nextBundleToCancel));
+      }
       await armKillDelayBestEffort(CapacitorUpdater);
     }
   });
+}
+
+async function finalizeNonDownloadCheck(
+  CapacitorUpdater: any,
+  Preferences: {
+    get: (opts: { key: string }) => Promise<{ value: string | null }>;
+    set: (opts: { key: string; value: string }) => Promise<void>;
+  },
+  params: {
+    applyNow: boolean;
+    targetOrigin: string;
+    targetEdition: EnterpriseEdition;
+    expectedReadyEdition?: EnterpriseEdition;
+    generation: number;
+    knownActiveId?: string;
+  },
+): Promise<void> {
+  const {
+    applyNow,
+    targetOrigin,
+    targetEdition,
+    expectedReadyEdition,
+    generation,
+    knownActiveId,
+  } = params;
+  await rollbackMismatchedOtaOnServerSwitch(
+    CapacitorUpdater,
+    Preferences,
+    targetOrigin,
+    targetEdition,
+    generation,
+    knownActiveId,
+  );
+  if (!applyNow && (await isCurrentSelectionAndGeneration(targetOrigin, generation))) {
+    await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
+      expectedOrigin: targetOrigin,
+      expectedGeneration: generation,
+      expectedEdition: expectedReadyEdition,
+    }));
+  }
 }
 
 async function checkForUpdate(applyNow: boolean): Promise<void> {
@@ -1700,6 +1797,8 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const { CapacitorUpdater } = await import('@capgo/capacitor-updater');
   const { Preferences } = await import('@capacitor/preferences');
   const compiledEdition = resolveCompiledEnterpriseEdition();
+  const fallbackTargetEdition = knownTargetEditionByOrigin.get(normalizedServerOrigin) ?? compiledEdition;
+  const knownPreManifestEdition = knownTargetEditionByOrigin.get(normalizedServerOrigin);
 
   // Fetch manifest
   let rawManifestJson: unknown;
@@ -1708,35 +1807,69 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       cache: 'no-cache',
     });
     if (!res.ok) {
-      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
+      await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+        applyNow,
+        targetOrigin: normalizedServerOrigin,
+        targetEdition: fallbackTargetEdition,
+        expectedReadyEdition: knownPreManifestEdition,
+        generation,
+      });
       return;
     }
     rawManifestJson = await res.json();
   } catch {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: fallbackTargetEdition,
+      expectedReadyEdition: knownPreManifestEdition,
+      generation,
+    });
     return; // offline or server unreachable — silent
   }
 
   if (!isPlainObject(rawManifestJson)) {
     console.warn('[OTA] Skipping non-object OTA manifest');
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: fallbackTargetEdition,
+      expectedReadyEdition: knownPreManifestEdition,
+      generation,
+    });
     return;
   }
 
   const parsedRemoteEdition = parseOptionalStrictEdition(rawManifestJson);
   if (parsedRemoteEdition.status === 'invalid') {
     console.warn(`[OTA] Skipping invalid edition manifest (remote=${String(rawManifestJson.edition)})`);
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: fallbackTargetEdition,
+      expectedReadyEdition: knownPreManifestEdition,
+      generation,
+    });
     return;
   }
   const remoteEdition: EnterpriseEdition = parsedRemoteEdition.status === 'valid'
     ? parsedRemoteEdition.edition
     : 'public';
+  if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+    knownTargetEditionByOrigin.set(normalizedServerOrigin, remoteEdition);
+    clearFailedRollbackCandidatesForOriginEdition(normalizedServerOrigin, remoteEdition);
+  }
 
   const parsedVersionSource = parseOptionalStrictVersionSource(rawManifestJson);
   if (parsedVersionSource.status === 'invalid') {
     console.warn(`[OTA] Skipping invalid versionSource manifest (versionSource=${String(rawManifestJson.versionSource)})`);
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+    });
     return;
   }
   const remoteVersionSource: OtaVersionSource = parsedVersionSource.status === 'valid'
@@ -1748,7 +1881,13 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     : 0;
   if (manifestVersion <= 0) {
     console.warn(`[OTA] Skipping unversioned OTA manifest (version=${String(rawManifestJson.version ?? '')})`);
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+    });
     return;
   }
 
@@ -1756,7 +1895,13 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const manifestSha256 = normalizeManifestSha256(rawManifestJson.sha256);
   if (!manifestUrl || !manifestSha256) {
     console.warn('[OTA] Skipping OTA manifest with missing/invalid url or sha256');
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+    });
     return;
   }
   const manifestBuildTime = typeof rawManifestJson.buildTime === 'string' ? rawManifestJson.buildTime.trim() : undefined;
@@ -1837,13 +1982,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const effectiveInstalledVersion = Math.max(storedVersion, verifiedActiveVersion, verifiedNextVersion);
 
   if ((activeMatchesSameSequence || nextMatchesSameSequence) && manifestVersion <= effectiveInstalledVersion) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
-    if (!applyNow && (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
-      await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
-        expectedOrigin: normalizedServerOrigin,
-        expectedGeneration: generation,
-      }));
-    }
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+      knownActiveId: activeId,
+    });
     return;
   }
 
@@ -1852,13 +1998,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   });
   const rejectedVersion = parseRejectedOtaVersion(rejectedStr);
   if (manifestVersion <= rejectedVersion) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
-    if (!applyNow && (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
-      await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
-        expectedOrigin: normalizedServerOrigin,
-        expectedGeneration: generation,
-      }));
-    }
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+      knownActiveId: activeId,
+    });
     return;
   }
 
@@ -1890,13 +2037,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
 
   const remoteMs = manifestBuildTime ? Date.parse(manifestBuildTime) : Number.NaN;
   if (Number.isNaN(remoteMs) || (!Number.isNaN(baselineMs) && remoteMs <= baselineMs)) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
-    if (!applyNow && (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
-      await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
-        expectedOrigin: normalizedServerOrigin,
-        expectedGeneration: generation,
-      }));
-    }
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+      knownActiveId: activeId,
+    });
     return;
   }
 
@@ -2171,6 +2319,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
         try {
           setResetGuardState(bundle.id, 'none');
           await CapacitorUpdater.next({ id: bundle.id });
+          failedRollbackCandidateKeys.delete(incompatibleCandidateKey(normalizedServerOrigin, bundle.id));
         } catch (queueErr) {
           await revertNextOwner();
           if (!mayHaveExistingNativeQueue) {
@@ -2189,6 +2338,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
         // reconcileActiveOtaBundle() confirms prefsVersionKey and activeOwner.
         const oldBundleToDelete = hasNativePending ? nativeNextId : previousNextOwner?.bundleId;
         if (oldBundleToDelete && oldBundleToDelete !== 'builtin' && oldBundleToDelete !== bundle.id && oldBundleToDelete !== activeId) {
+          failedRollbackCandidateKeys.delete(incompatibleCandidateKey(normalizedServerOrigin, oldBundleToDelete));
           bundleMetaMemoryCache.delete(oldBundleToDelete);
           try {
             await CapacitorUpdater.delete?.({ id: oldBundleToDelete });
@@ -2209,10 +2359,24 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       }
     });
     if (rollbackAfterLock) {
-      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+      await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+        applyNow,
+        targetOrigin: normalizedServerOrigin,
+        targetEdition: remoteEdition,
+        expectedReadyEdition: remoteEdition,
+        generation,
+        knownActiveId: activeId,
+      });
     }
   } catch (err) {
     console.warn('[OTA] Download failed:', err);
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+    await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+      applyNow,
+      targetOrigin: normalizedServerOrigin,
+      targetEdition: remoteEdition,
+      expectedReadyEdition: remoteEdition,
+      generation,
+      knownActiveId: activeId,
+    });
   }
 }
