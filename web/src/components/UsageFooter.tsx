@@ -311,48 +311,49 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           )}
         </div>
       )}
-      {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
-        <div class="session-usage-codex-row">
-          {isCodexSession && wsClient && (
-            <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
-          )}
-          {isAgySession && wsClient && (
-            <AgyResetCredits wsClient={wsClient} connected={connected !== false} />
-          )}
-          {isCodexSession && wsClient && codexCreditsBalance != null && (
-            <CodexCreditBalance
-              wsClient={wsClient}
-              connected={connected !== false}
-              balance={codexCreditsBalance}
-              unlimited={codexCreditsUnlimited}
-            />
-          )}
-          {(providerQuotaText || showWeeklyAuthPrompt) && (
-            <div class="session-usage-codex-quota">
-              {providerQuotaText && (
-                <ProviderQuotaLine text={providerQuotaText} className={isGroupedQuota ? 'session-usage-codex-line-grouped' : ''} title={providerQuotaTitle} />
-              )}
-              {showWeeklyAuthPrompt && (
-                <button
-                  type="button"
-                  class="session-usage-codex-line session-usage-weekly-authorize"
-                  title={t('session.weekly_quota_authorize_hint')}
-                  onClick={() => {
-                    // Explicit consent before reading the local Claude token — not
-                    // a one-click toggle.
-                    if (typeof window !== 'undefined' && window.confirm(t('session.weekly_quota_confirm'))) {
-                      void weeklyQuotaPref.save(true);
-                    }
-                  }}
-                >
-                  {t('session.weekly_quota_authorize')}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-      <div class="session-usage-stats">
+      <div class="session-usage-meta">
+        {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
+          <div class="session-usage-codex-row">
+            {isCodexSession && wsClient && (
+              <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
+            )}
+            {isAgySession && wsClient && (
+              <AgyResetCredits wsClient={wsClient} connected={connected !== false} />
+            )}
+            {isCodexSession && wsClient && codexCreditsBalance != null && (
+              <CodexCreditBalance
+                wsClient={wsClient}
+                connected={connected !== false}
+                balance={codexCreditsBalance}
+                unlimited={codexCreditsUnlimited}
+              />
+            )}
+            {(providerQuotaText || showWeeklyAuthPrompt) && (
+              <div class="session-usage-codex-quota">
+                {providerQuotaText && (
+                  <ProviderQuotaLine text={providerQuotaText} className={isGroupedQuota ? 'session-usage-codex-line-grouped' : ''} title={providerQuotaTitle} />
+                )}
+                {showWeeklyAuthPrompt && (
+                  <button
+                    type="button"
+                    class="session-usage-codex-line session-usage-weekly-authorize"
+                    title={t('session.weekly_quota_authorize_hint')}
+                    onClick={() => {
+                      // Explicit consent before reading the local Claude token — not
+                      // a one-click toggle.
+                      if (typeof window !== 'undefined' && window.confirm(t('session.weekly_quota_confirm'))) {
+                        void weeklyQuotaPref.save(true);
+                      }
+                    }}
+                  >
+                    {t('session.weekly_quota_authorize')}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        <div class="session-usage-stats">
         {showLiveStatus && liveStatusText && liveStatusMode && (
           <span class={`session-live-status-inline ${liveStatusMode}`} title={liveStatusText} aria-label={liveStatusText}>
             <img
@@ -475,6 +476,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
             </span>
           )}
         </span>
+        </div>
       </div>
     </div>
   );

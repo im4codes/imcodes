@@ -120,6 +120,7 @@ describe('UsageFooter', () => {
 
     const footer = container.querySelector('.session-usage-footer') as HTMLDivElement;
     const ctxBar = container.querySelector('.session-ctx-bar');
+    const metaRow = container.querySelector('.session-usage-meta');
     const statsRow = container.querySelector('.session-usage-stats');
     const liveStatus = container.querySelector('.session-live-status-inline.running');
     const children = Array.from(footer.children);
@@ -128,7 +129,8 @@ describe('UsageFooter', () => {
     expect(liveStatus?.textContent).toContain('⚙️');
     expect(liveStatus?.textContent).toContain('Agent working...');
     expect(container.querySelector('.session-repo-branch-summary')).toBeNull();
-    expect(children.indexOf(ctxBar as Element)).toBeLessThan(children.indexOf(statsRow as Element));
+    expect(children.indexOf(ctxBar as Element)).toBeLessThan(children.indexOf(metaRow as Element));
+    expect(metaRow?.contains(statsRow)).toBe(true);
   });
 
   it('hides internal transport activity reasons from the user-facing working status', () => {
