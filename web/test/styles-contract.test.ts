@@ -2954,5 +2954,28 @@ describe('styles.css regression contracts', () => {
       const pageSrc = readFileSync(resolve(__dirname, rel), 'utf8');
       expect(pageSrc).not.toContain("background: '#0a0e1a'");
     }
+
+    // ControlledNodes, quick-menu light media override, Discussions progress, Repo pills, and Download transfer track use neutral obsidian-slate surfaces
+    expect(cssWithoutComments).toMatch(/\.controlled-nodes-auto-group-select\s*\{[^}]*background:\s*var\(--nd-bg,\s*#080b10\)/);
+    expect(cssWithoutComments).toMatch(/\.controlled-nodes-linux-edition-toggle\s*\{[^}]*background:\s*rgba\(12,\s*15,\s*21,\s*0\.82\)/);
+    expect(cssWithoutComments).toMatch(/\.controlled-nodes-muted\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.035\)/);
+    expect(cssWithoutComments).toMatch(/\.controlled-nodes-download-item\s*\{[^}]*rgba\(24,\s*28,\s*36,\s*0\.92\)/);
+    expect(cssWithoutComments).toMatch(/\.discussions-progress-badge\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.055\)/);
+    expect(cssWithoutComments).toMatch(/\.discussions-progress-badge-mode\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)/);
+    expect(cssWithoutComments).toMatch(/\.discussions-progress-node\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.05\)/);
+    expect(cssWithoutComments).toMatch(/\.discussions-nav\s*\{[^}]*background:\s*rgba\(14,\s*17,\s*22,\s*0\.94\)/);
+    const lightMediaQuickMenu = cssWithoutComments.slice(
+      cssWithoutComments.indexOf('.controlled-node-quick-menu-head {'),
+      cssWithoutComments.indexOf('/* ── Session Tree'),
+    );
+    expect(lightMediaQuickMenu).not.toMatch(/@media\s*\(\s*prefers-color-scheme:\s*light\s*\)\s*\{[^}]*rgba\(15,\s*23,\s*42/);
+    expect(lightMediaQuickMenu).not.toMatch(/@media\s*\(\s*prefers-color-scheme:\s*light\s*\)\s*\{[^}]*rgba\(8,\s*96,\s*122/);
+
+    // Counterexample guard: ChatView timeline message card selectors remain untouched (actor label & read-only TaskPairEventDecisions stay on baseline; panel decision overrides stay scoped)
+    expect(cssWithoutComments).toMatch(/\.chat-shared-actor-label,\s*\.controls-queued-item-actor\s*\{[^}]*color:\s*#67e8f9;[^}]*opacity:\s*0\.86/);
+    expect(cssWithoutComments).toMatch(/\.task-pair-decision textarea\s*\{[^}]*border:\s*1px solid #475569;[^}]*background:\s*#0f172a/);
+    expect(cssWithoutComments).toMatch(/\.task-pair-decision button\s*\{[^}]*border:\s*1px solid #475569;[^}]*background:\s*#1e293b/);
+    expect(cssWithoutComments).toMatch(/\.task-pair-decision article\s*\{[^}]*border-top:\s*1px solid #334155/);
+    expect(globalGlassSection).toContain(':is(.layout .task-pair-status-panel, .layout .supervision-task-console) .task-pair-decision button');
   });
 });

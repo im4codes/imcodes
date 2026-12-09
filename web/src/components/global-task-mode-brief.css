@@ -688,9 +688,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 5px;
-  background: rgba(30, 41, 59, 0.88);
+  background: rgba(255, 255, 255, 0.07);
   color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .global-task-audit-sev-pill.is-p0 {
