@@ -110,13 +110,14 @@ describe('push preferences and registration routes', () => {
       expect(json.enabledServerIds).toEqual(['srv-1', 'srv-2']);
     });
 
-    it('queries by specific token when token query param is provided and still returns enabledServerIds', async () => {
+    it('prioritizes user-global push_notification_types over token row even when token query param is provided', async () => {
       mockDb.queryOne
         .mockResolvedValueOnce({
-          notification_types: ['task_pair_audit'],
+          notification_types: ['task_complete', 'subsession'],
         })
         .mockResolvedValueOnce({
           push_enabled_server_ids: ['srv-token-shared'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         });
 
       const res = await app.request('/api/push/preferences?token=dev-token-abc', {
@@ -124,11 +125,29 @@ describe('push preferences and registration routes', () => {
       });
       expect(res.status).toBe(200);
       const json = await res.json();
-      expect(json.types).toEqual(['task_pair_audit']);
+      expect(json.types).toEqual(DEFAULT_PUSH_NOTIFICATION_TYPES);
       expect(json.enabledServerIds).toEqual(['srv-token-shared']);
+    });
+
+    it('falls back to newest token ORDER BY created_at DESC LIMIT 1 when users.push_notification_types is null', async () => {
+      mockDb.queryOne
+        .mockResolvedValueOnce({
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        })
+        .mockResolvedValueOnce({
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: null,
+        });
+
+      const res = await app.request('/api/push/preferences?token=stale-older-token', {
+        headers: { Authorization: 'Bearer valid-user-token' },
+      });
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.types).toEqual(DEFAULT_PUSH_NOTIFICATION_TYPES);
       expect(mockDb.queryOne).toHaveBeenCalledWith(
-        expect.stringContaining('WHERE user_id = $1 AND token = $2'),
-        ['user-123', 'dev-token-abc'],
+        expect.stringContaining('ORDER BY created_at DESC LIMIT 1'),
+        ['user-123'],
       );
     });
   });
@@ -196,8 +215,8 @@ describe('push preferences and registration routes', () => {
       );
     });
 
-    it('updates specific token when token is provided', async () => {
-      mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
+    it('updates users.push_notification_types and all push_tokens globally even when token is provided', async () => {
+      mockDb.execute.mockResolvedValue({ rowCount: 2 });
 
       const res = await app.request('/api/push/preferences', {
         method: 'POST',
@@ -211,10 +230,13 @@ describe('push preferences and registration routes', () => {
         }),
       });
       expect(res.status).toBe(200);
-      expect(mockDb.execute).toHaveBeenCalledTimes(1);
       expect(mockDb.execute).toHaveBeenCalledWith(
-        expect.stringContaining('WHERE user_id = $2 AND token = $3'),
-        [['task_pair_audit'], 'user-123', 'token-xyz'],
+        'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2',
+        [['task_pair_audit'], 'user-123'],
+      );
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        'UPDATE users SET push_notification_types = $1 WHERE id = $2',
+        [['task_pair_audit'], 'user-123'],
       );
     });
 
@@ -321,6 +343,30 @@ describe('push preferences and registration routes', () => {
       );
     });
 
+    it('re-registering without explicit notificationTypes syncs notification_types on conflict from users.push_notification_types', async () => {
+      mockDb.queryOne.mockResolvedValueOnce({
+        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      });
+      mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
+
+      const res = await app.request('/api/push/register', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer valid-user-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          token: 'ios-device-token-2',
+          platform: PUSH_PLATFORM_IOS,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        expect.stringContaining('DO UPDATE SET platform = excluded.platform, notification_types = excluded.notification_types'),
+        expect.arrayContaining(['user-123', 'ios-device-token-2', PUSH_PLATFORM_IOS, DEFAULT_PUSH_NOTIFICATION_TYPES]),
+      );
+    });
+
     it('defaults notificationTypes to DEFAULT_PUSH_NOTIFICATION_TYPES when omitted', async () => {
       mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
 
@@ -345,35 +391,62 @@ describe('push preferences and registration routes', () => {
   });
 
   describe('dispatchPush category filtering', () => {
-    it('filters out devices whose notification_types do not include payload.type', async () => {
+    it('enforces user-global preferences across all device tokens and prevents stale token overrides', async () => {
       const mockEnv = {
         DB: mockDb,
         JPUSH_APP_KEY: 'mock-key',
         JPUSH_MASTER_SECRET: 'mock-secret',
       } as any;
 
-      // Two devices: device A has default types (no audit); device B has audit enabled
-      mockDb.query.mockResolvedValueOnce([
-        {
-          token: 'dev-token-default',
-          platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
-        },
-        {
-          token: 'dev-token-audit',
-          platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: ['task_pair_audit'],
-        },
-      ]);
-      // Mock badge update
-      mockDb.query.mockResolvedValueOnce([{ badge_count: 5 }]);
-
-      // Mock global fetch for JPush
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(JSON.stringify({ sendno: '1', msg_id: '123' }), { status: 200 }),
       );
 
-      // Dispatch audit notification
+      // 1. User global setting excludes task_pair_audit; stale second token has task_pair_audit -> suppressed globally
+      mockDb.query.mockResolvedValueOnce([
+        {
+          token: 'dev-token-default',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+        },
+        {
+          token: 'dev-token-stale-audit',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          notification_types: ['task_pair_audit'],
+        },
+      ]);
+
+      await dispatchPush(
+        {
+          userId: 'user-123',
+          title: 'Audit event',
+          body: 'Task in audit',
+          type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
+        },
+        mockEnv,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2. When user global setting includes task_pair_audit, all active devices receive it regardless of stale token column
+      mockDb.query
+        .mockResolvedValueOnce([
+          {
+            token: 'dev-token-a',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          },
+          {
+            token: 'dev-token-b',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+            notification_types: ['task_pair_audit'],
+          },
+        ])
+        .mockResolvedValueOnce([{ badge_count: 5 }]);
+
       await dispatchPush(
         {
           userId: 'user-123',
@@ -384,11 +457,9 @@ describe('push preferences and registration routes', () => {
         mockEnv,
       );
 
-      // Only dev-token-audit should have received the push
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-      const call = fetchSpy.mock.calls[0];
-      const body = JSON.parse(call[1]!.body as string);
-      expect(body.audience.registration_id).toEqual(['dev-token-audit']);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const sentTokens = fetchSpy.mock.calls.map((c) => JSON.parse(c[1]!.body as string).audience.registration_id[0]);
+      expect(sentTokens).toEqual(['dev-token-a', 'dev-token-b']);
 
       fetchSpy.mockRestore();
     });
@@ -745,7 +816,7 @@ describe('push preferences and registration routes', () => {
       fetchSpy.mockRestore();
     });
 
-    it('filters mixed device tokens by remote_desktop preference even when server is muted, while keeping task_complete suppressed', async () => {
+    it('applies user-global remote_desktop preference across all tokens even when server is muted, while keeping task_complete suppressed', async () => {
       const mockEnv = {
         DB: mockDb,
         JPUSH_APP_KEY: 'mock-key',
@@ -756,18 +827,20 @@ describe('push preferences and registration routes', () => {
         new Response(JSON.stringify({ sendno: '1', msg_id: '123' }), { status: 200 }),
       );
 
-      // Mixed tokens on muted server: only token-a enables remote_desktop
+      // Global user preference (or newest token fallback when null) includes remote_desktop -> all tokens receive it
       mockDb.query
         .mockResolvedValueOnce([
           {
             token: 'token-a',
             platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            push_notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP],
             notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP],
             push_enabled_server_ids: ['other-srv'],
           },
           {
             token: 'token-b',
             platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            push_notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP],
             notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
             push_enabled_server_ids: ['other-srv'],
           },
@@ -779,22 +852,47 @@ describe('push preferences and registration routes', () => {
           userId: 'user-123',
           serverId: 'muted-srv-1',
           title: 'Remote unlock alert',
-          body: 'Only token A',
+          body: 'Global remote_desktop enabled',
           type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
           data: { serverId: 'muted-srv-1', type: 'auto_unlock_succeeded' },
         },
         mockEnv,
       );
 
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-      const sentBody = JSON.parse(fetchSpy.mock.calls[0][1]!.body as string);
-      expect(sentBody.audience.registration_id).toEqual(['token-a']);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const sentTokens = fetchSpy.mock.calls.map((c) => JSON.parse(c[1]!.body as string).audience.registration_id[0]);
+      expect(sentTokens).toEqual(['token-a', 'token-b']);
+
+      // When user-global preference omits remote_desktop, stale token cannot override even on muted server
+      mockDb.query.mockResolvedValueOnce([
+        {
+          token: 'token-a',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          push_notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
+          notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP],
+          push_enabled_server_ids: ['other-srv'],
+        },
+      ]);
+
+      await dispatchPush(
+        {
+          userId: 'user-123',
+          serverId: 'muted-srv-1',
+          title: 'Remote unlock alert',
+          body: 'Blocked globally',
+          type: PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+          data: { serverId: 'muted-srv-1', type: 'auto_unlock_succeeded' },
+        },
+        mockEnv,
+      );
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
 
       // Regular non-exempt notification on the exact same muted server stays suppressed
       mockDb.query.mockResolvedValueOnce([
         {
           token: 'token-a',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
           push_enabled_server_ids: ['other-srv'],
         },
@@ -812,7 +910,7 @@ describe('push preferences and registration routes', () => {
         mockEnv,
       );
 
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
       fetchSpy.mockRestore();
     });
   });
@@ -1626,6 +1724,78 @@ describe('push preferences and registration routes', () => {
         expect(notifyStreamSpy).toHaveBeenCalledTimes(1);
         expect(sseFrames).toHaveLength(1);
         expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+        // 4. Stale older push_tokens row with subsession NEVER bypasses user-global DEFAULT_PUSH_NOTIFICATION_TYPES OR legacy null + newest default token
+        notifySpy.mockClear();
+        notifyStreamSpy.mockClear();
+        sseFrames.length = 0;
+        fetchSpy.mockClear();
+
+        for (const scenario of [
+          {
+            userNotificationTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+            rows: [
+              {
+                user_status: 'active',
+                token: 'jpush-newest-default',
+                platform: PUSH_PLATFORM_ANDROID_JPUSH,
+                notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+                push_enabled_server_ids: ['srv-1'],
+                push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+              },
+              {
+                user_status: 'active',
+                token: 'jpush-stale-sub-on',
+                platform: PUSH_PLATFORM_ANDROID_JPUSH,
+                notification_types: enabledTypes,
+                push_enabled_server_ids: ['srv-1'],
+                push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+              },
+            ],
+          },
+          {
+            userNotificationTypes: null,
+            rows: [
+              {
+                user_status: 'active',
+                token: 'jpush-newest-default-null-user',
+                platform: PUSH_PLATFORM_ANDROID_JPUSH,
+                notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+                push_enabled_server_ids: ['srv-1'],
+                push_notification_types: null,
+              },
+              {
+                user_status: 'active',
+                token: 'jpush-stale-sub-on-null-user',
+                platform: PUSH_PLATFORM_ANDROID_JPUSH,
+                notification_types: enabledTypes,
+                push_enabled_server_ids: ['srv-1'],
+                push_notification_types: null,
+              },
+            ],
+          },
+        ]) {
+          for (const type of [
+            PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+            PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+            PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
+          ]) {
+            mockDb.query.mockResolvedValueOnce(scenario.rows);
+            await dispatchPush({
+              userId: 'user-sub-test',
+              serverId: 'srv-1',
+              title: 'Sub Should Mute',
+              body: `Blocked (${String(scenario.userNotificationTypes)})`,
+              type,
+              data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
+            }, mockEnv);
+          }
+        }
+
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(notifyStreamSpy).not.toHaveBeenCalled();
+        expect(sseFrames).toHaveLength(0);
+        expect(fetchSpy).not.toHaveBeenCalled();
       } finally {
         unsub();
         notifySpy.mockRestore();

@@ -443,7 +443,7 @@ pushRoutes.post('/register', async (c) => {
       await c.env.DB.execute(
         `INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (user_id, token) DO UPDATE SET platform = excluded.platform`,
+         ON CONFLICT (user_id, token) DO UPDATE SET platform = excluded.platform, notification_types = excluded.notification_types`,
         [userId, body.token, body.platform, seededTypes, Date.now()],
       );
     }
@@ -470,20 +470,10 @@ pushRoutes.post('/register', async (c) => {
 // GET /api/push/preferences — get notification types and allowed servers preferences
 pushRoutes.get('/preferences', async (c) => {
   const userId = c.get('userId' as never) as string;
-  const token = c.req.query('token');
-  let row: { notification_types?: string[] | null } | null = null;
-  if (token) {
-    row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
-      'SELECT notification_types FROM push_tokens WHERE user_id = $1 AND token = $2 LIMIT 1',
-      [userId, token],
-    );
-  }
-  if (!row) {
-    row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
-      'SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
-      [userId],
-    );
-  }
+  const row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
+    'SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+    [userId],
+  );
   const userRow = await c.env.DB.queryOne<{
     push_enabled_server_ids?: string[] | null;
     push_notification_types?: string[] | null;
@@ -491,13 +481,11 @@ pushRoutes.get('/preferences', async (c) => {
     'SELECT push_enabled_server_ids, push_notification_types FROM users WHERE id = $1 LIMIT 1',
     [userId],
   );
-  const types = (token && row && Array.isArray(row.notification_types))
-    ? row.notification_types
-    : Array.isArray(userRow?.push_notification_types)
-      ? userRow.push_notification_types
-      : (row && Array.isArray(row.notification_types))
-        ? row.notification_types
-        : DEFAULT_PUSH_NOTIFICATION_TYPES;
+  const types = Array.isArray(userRow?.push_notification_types)
+    ? userRow.push_notification_types
+    : (row && Array.isArray(row.notification_types))
+      ? row.notification_types
+      : DEFAULT_PUSH_NOTIFICATION_TYPES;
   const enabledServerIds = Array.isArray(userRow?.push_enabled_server_ids)
     ? sanitizePushEnabledServerIds(userRow.push_enabled_server_ids)
     : null;
@@ -540,63 +528,39 @@ pushRoutes.post('/preferences', async (c) => {
     try {
       const prevRow = await c.env.DB.queryOne<{
         push_notification_types?: string[] | null;
-        token_notification_types?: string[] | null;
+        newest_token_notification_types?: string[] | null;
         has_la_tokens?: boolean | number | null;
-        any_token_la_sub?: boolean | number | null;
-        any_token_sub?: boolean | number | null;
       }>(
         `SELECT u.push_notification_types,
-                pt.notification_types AS token_notification_types,
-                EXISTS(SELECT 1 FROM live_activity_tokens la WHERE la.user_id = u.id) AS has_la_tokens,
-                EXISTS(
-                  SELECT 1 FROM push_tokens pt_la
-                   WHERE pt_la.user_id = u.id
-                     AND $3 = ANY(pt_la.notification_types)
-                ) AS any_token_la_sub,
-                EXISTS(
-                  SELECT 1 FROM push_tokens pt_sub
-                   WHERE pt_sub.user_id = u.id
-                     AND $4 = ANY(pt_sub.notification_types)
-                ) AS any_token_sub
+                (
+                  SELECT pt.notification_types
+                    FROM push_tokens pt
+                   WHERE pt.user_id = u.id
+                   ORDER BY pt.created_at DESC NULLS LAST
+                   LIMIT 1
+                ) AS newest_token_notification_types,
+                EXISTS(SELECT 1 FROM live_activity_tokens la WHERE la.user_id = u.id) AS has_la_tokens
            FROM users u
-           LEFT JOIN push_tokens pt ON pt.user_id = u.id AND pt.token = $2
           WHERE u.id = $1
           LIMIT 1`,
-        [
-          userId,
-          typeof body.token === 'string' ? body.token : '',
-          PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
-          PUSH_NOTIFICATION_TYPE_SUBSESSION,
-        ],
+        [userId],
       );
       if (prevRow && typeof prevRow === 'object') {
         const hasLaTokens = prevRow.has_la_tokens === true || prevRow.has_la_tokens === 1;
         if (!hasLaTokens && prevRow.has_la_tokens !== undefined) {
           shouldRefreshLiveActivity = false;
         } else {
-          const userPrevTypes = Array.isArray(prevRow.push_notification_types)
+          const effectivePrevTypes = Array.isArray(prevRow.push_notification_types)
             ? prevRow.push_notification_types
-            : DEFAULT_PUSH_NOTIFICATION_TYPES;
+            : (Array.isArray(prevRow.newest_token_notification_types)
+                ? prevRow.newest_token_notification_types
+                : DEFAULT_PUSH_NOTIFICATION_TYPES);
           const nextLaSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
           const nextSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
-
-          if (body.token) {
-            const targetPrevTypes = Array.isArray(prevRow.token_notification_types)
-              ? prevRow.token_notification_types
-              : userPrevTypes;
-            const tokPrevLaSub = targetPrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
-            const tokPrevSub = targetPrevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
-            if (tokPrevLaSub === nextLaSub && tokPrevSub === nextSub) {
-              shouldRefreshLiveActivity = false;
-            }
-          } else {
-            const anyTokenPrevLaSub = prevRow.any_token_la_sub === true || prevRow.any_token_la_sub === 1;
-            const anyTokenPrevSub = prevRow.any_token_sub === true || prevRow.any_token_sub === 1;
-            const effectivePrevLaSub = userPrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION) || anyTokenPrevLaSub;
-            const effectivePrevSub = userPrevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION) || anyTokenPrevSub;
-            if (effectivePrevLaSub === nextLaSub && effectivePrevSub === nextSub) {
-              shouldRefreshLiveActivity = false;
-            }
+          const prevLaSub = effectivePrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
+          const prevSub = effectivePrevTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
+          if (prevLaSub === nextLaSub && prevSub === nextSub) {
+            shouldRefreshLiveActivity = false;
           }
         }
       }
@@ -606,18 +570,7 @@ pushRoutes.post('/preferences', async (c) => {
   }
 
   try {
-    if (sanitizedTypes !== undefined && body.token) {
-      await c.env.DB.execute(
-        'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2 AND token = $3',
-        [sanitizedTypes, userId, body.token],
-      );
-      if (sanitizedServerIds !== undefined) {
-        await c.env.DB.execute(
-          'UPDATE users SET push_enabled_server_ids = $1 WHERE id = $2',
-          [sanitizedServerIds, userId],
-        );
-      }
-    } else if (sanitizedTypes !== undefined && sanitizedServerIds !== undefined) {
+    if (sanitizedTypes !== undefined && sanitizedServerIds !== undefined) {
       await c.env.DB.execute(
         'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2',
         [sanitizedTypes, userId],
@@ -1226,7 +1179,8 @@ export async function dispatchPush(
               t.notification_types
          FROM users usr
          LEFT JOIN push_tokens t ON t.user_id = usr.id
-        WHERE usr.id = $1 AND usr.status = '${USER_STATUS.ACTIVE}'`,
+        WHERE usr.id = $1 AND usr.status = '${USER_STATUS.ACTIVE}'
+        ORDER BY t.created_at DESC NULLS LAST`,
       [payload.userId],
     );
   } catch (err) {
@@ -1250,21 +1204,16 @@ export async function dispatchPush(
   );
 
   const rawEnabledServerIds = rows[0].push_enabled_server_ids;
-  const userNotificationTypes: readonly string[] | null = tokens.length > 0
-    ? (Array.isArray(rows[0].push_notification_types) ? rows[0].push_notification_types : null)
-    : (Array.isArray(rows[0].push_notification_types) ? rows[0].push_notification_types : DEFAULT_PUSH_NOTIFICATION_TYPES);
+  const effectiveGlobalTypes: readonly string[] = Array.isArray(rows[0].push_notification_types)
+    ? rows[0].push_notification_types
+    : (tokens.length > 0 && Array.isArray(tokens[0].notification_types)
+        ? tokens[0].notification_types
+        : DEFAULT_PUSH_NOTIFICATION_TYPES);
 
-  const matchingTokens = tokens.filter((t) => {
-    const allowed = Array.isArray(t.notification_types)
-      ? t.notification_types
-      : (DEFAULT_PUSH_NOTIFICATION_TYPES as readonly string[]);
-    return isPushTypeAllowedForPayload(allowed, payload);
-  });
-
-  const desktopAllowed = userNotificationTypes !== null
-    ? isPushTypeAllowedForPayload(userNotificationTypes, payload)
-    : matchingTokens.length > 0;
-  const streamAllowed = desktopAllowed;
+  const globalAllowed = isPushTypeAllowedForPayload(effectiveGlobalTypes, payload);
+  const matchingTokens = globalAllowed ? tokens : [];
+  const desktopAllowed = globalAllowed;
+  const streamAllowed = globalAllowed;
 
   const hasLiveActivityTokens = Boolean(rows[0].has_live_activity_tokens);
   const wantsDesktop = desktopAllowed && !payload.suppressDesktopPush;
@@ -1338,7 +1287,7 @@ export async function dispatchPush(
 
   let suppressIosTokenPush = false;
   if (wantsLiveActivity) {
-    const tokenNotificationTypeLists = tokens.map((t) => t.notification_types ?? null);
+    const tokenNotificationTypeLists = [effectiveGlobalTypes];
     const alertAllowed = isPushTypeAllowedForUserAndTokens(
       rows[0].push_notification_types,
       tokenNotificationTypeLists,

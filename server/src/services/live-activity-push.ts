@@ -1047,7 +1047,7 @@ async function dispatchLiveActivityForUserSerialized(
               usr.push_notification_types,
               COALESCE(
                 (
-                  SELECT jsonb_agg(pt.notification_types)
+                  SELECT jsonb_agg(pt.notification_types ORDER BY pt.created_at DESC NULLS LAST)
                     FROM push_tokens pt
                    WHERE pt.user_id = usr.id
                 ),

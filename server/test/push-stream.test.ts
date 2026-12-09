@@ -287,14 +287,14 @@ describe('GET /api/push/stream and pushStreamHub', () => {
           platform: null,
           notification_types: null,
         }])
-        // 2) Negative badge control: iOS token enabled ONLY for task_complete, global allows task_pair_done, 0 SSE everywhere -> zero badge_count UPDATE
+        // 2) Negative badge control: global prefs exclude task_pair_done (even if stale token still has it), 0 SSE everywhere -> zero badge_count UPDATE
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-a'],
-          push_notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
+          push_notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
           token: 'ios-tok-only-a',
           platform: PUSH_PLATFORM_IOS,
-          notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
+          notification_types: [PUSH_NOTIFICATION_TYPE_TASK_COMPLETE, PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE],
         }])
         // 3) Oversized 9500-byte session.error without explicit eventId -> bounded ID + body delivered to Pod B
         .mockResolvedValueOnce([{

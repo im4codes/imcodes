@@ -952,6 +952,8 @@ export function SettingsPage({
     width: '18px',
     height: '18px',
     flexShrink: '0',
+    colorScheme: 'dark',
+    accentColor: '#38bdf8',
   };
 
   const checkboxTextWrapStyle: Record<string, string> = {

@@ -814,4 +814,40 @@ describe('SettingsPage push notification settings', () => {
       resetAndroidBackgroundPushStateForTesting();
     }
   });
+
+  it('applies dark color-scheme and sky accent styling to Settings checkboxes in TSX and CSS', async () => {
+    apiFetchMock.mockResolvedValue({
+      ok: true,
+      types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      defaultTypes: DEFAULT_PUSH_NOTIFICATION_TYPES,
+      enabledServerIds: null,
+    });
+
+    const { container } = render(
+      <SettingsPage
+        displayName="Ada"
+        username="ada"
+        hasPassword={true}
+        initialTab="notifications"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    const checkboxes = await waitFor(() => {
+      const list = Array.from(container.querySelectorAll<HTMLInputElement>('.settings-checkbox-row input[type="checkbox"]'));
+      expect(list.length).toBeGreaterThan(0);
+      return list;
+    });
+    for (const checkbox of checkboxes) {
+      expect(checkbox.style.colorScheme).toBe('dark');
+      expect(checkbox.style.accentColor).toBe('#38bdf8');
+    }
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    expect(css).toMatch(/\.settings-checkbox-row\s+input\[type="checkbox"\]\s*\{[^}]*color-scheme:\s*dark;[^}]*accent-color:\s*#38bdf8;/);
+  });
 });

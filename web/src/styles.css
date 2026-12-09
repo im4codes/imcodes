@@ -23882,6 +23882,11 @@ button.quick-agent-delegation-preset.active {
   min-width: 0;
 }
 
+.settings-checkbox-row input[type="checkbox"] {
+  color-scheme: dark;
+  accent-color: #38bdf8;
+}
+
 .settings-checkbox-row-security {
   background: rgba(239, 68, 68, 0.08);
   border: 1px solid rgba(239, 68, 68, 0.35);

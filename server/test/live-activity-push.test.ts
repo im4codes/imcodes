@@ -1778,9 +1778,10 @@ describe('Live Activity remote push & registration', () => {
       activeItems: [],
     });
 
-    // 5. Regular sub-session opted in via device token preference:
-    //    - subsession ALONE (without live_activity_subsession) MUST NOT start an empty hidden Live Activity (even on repeated dispatches)
-    //    - opting into BOTH subsession AND live_activity_subsession allows Push-to-Start in state-only path
+    // 5. Stale device token rows CANNOT override explicit users.push_notification_types:
+    //    - when users.push_notification_types omits subsession / live_activity_subsession, even a token listing both stays suppressed
+    //    - opting into subsession ALONE on users.push_notification_types does not start an empty hidden Live Activity
+    //    - explicit global opt-in on users.push_notification_types allows Push-to-Start + aps.alert
     resetLiveActivityPushForTesting();
     registerLiveActivityBridgeProvider({
       getUserServerSnapshots: () => [{
@@ -1791,22 +1792,6 @@ describe('Live Activity remote push & registration', () => {
       }],
       hasActiveMobileSocketForUser: () => false,
     });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      mockDb.query.mockResolvedValueOnce([{
-        user_status: 'active',
-        push_enabled_server_ids: ['srv-1'],
-        push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
-        push_token_notification_type_lists: [[...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION]],
-        token: VALID_TOKEN_160,
-        token_kind: 'push_to_start',
-        bundle_id: 'com.im.codes',
-        locale: 'en',
-      }]);
-      const hiddenOnlySkip = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-token-sub-only' });
-      expect(hiddenOnlySkip).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
-    }
-    expect(calls).toHaveLength(3);
-
     mockDb.query.mockResolvedValueOnce([{
       user_status: 'active',
       push_enabled_server_ids: ['srv-1'],
@@ -1821,6 +1806,39 @@ describe('Live Activity remote push & registration', () => {
       bundle_id: 'com.im.codes',
       locale: 'en',
     }]);
+    const staleTokenVetoed = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-stale-token-vetoed' });
+    expect(staleTokenVetoed).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      mockDb.query.mockResolvedValueOnce([{
+        user_status: 'active',
+        push_enabled_server_ids: ['srv-1'],
+        push_notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION],
+        push_token_notification_type_lists: [DEFAULT_PUSH_NOTIFICATION_TYPES],
+        token: VALID_TOKEN_160,
+        token_kind: 'push_to_start',
+        bundle_id: 'com.im.codes',
+        locale: 'en',
+      }]);
+      const hiddenOnlySkip = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-token-sub-only' });
+      expect(hiddenOnlySkip).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+    }
+    expect(calls).toHaveLength(3);
+
+    mockDb.query.mockResolvedValueOnce([{
+      user_status: 'active',
+      push_enabled_server_ids: ['srv-1'],
+      push_notification_types: [
+        ...DEFAULT_PUSH_NOTIFICATION_TYPES,
+        PUSH_NOTIFICATION_TYPE_SUBSESSION,
+        PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+      ],
+      push_token_notification_type_lists: [DEFAULT_PUSH_NOTIFICATION_TYPES],
+      token: VALID_TOKEN_160,
+      token_kind: 'push_to_start',
+      bundle_id: 'com.im.codes',
+      locale: 'en',
+    }]);
     const optedInStart = await dispatchLiveActivityForUser(mockDb as unknown as Database, env, { userId: 'user-token-optin' });
     expect(optedInStart).toEqual({ dispatched: 1, alertDelivered: true });
     expect(calls).toHaveLength(4);
@@ -1830,7 +1848,7 @@ describe('Live Activity remote push & registration', () => {
     });
   });
 
-  it('honors device token-only opt-in across POST /api/push/preferences -> dispatchPush -> Live Activity alert for subsession and non-subsession types, while keeping null-user/default-token silent', async () => {
+  it('enforces user-global preferences across POST /api/push/preferences (with token) -> dispatchPush -> Live Activity alert and suppresses stale token subsession leaks', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     const env = {
       DB: mockDb,
@@ -1845,43 +1863,48 @@ describe('Live Activity remote push & registration', () => {
       { status: 200 },
       { status: 200 },
       { status: 200 },
+      { status: 200 },
     ]);
 
     try {
-      // Step 1: Real POST /api/push/preferences token-only branch updates ONLY push_tokens, leaving users untouched
-      mockDb.execute.mockResolvedValueOnce({ changes: 1 });
-      const tokenOptInTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
+      resetLiveActivityPushForTesting();
+      // Step 1: POST /api/push/preferences with token STILL updates all user tokens + users.push_notification_types globally
+      mockDb.queryOne.mockResolvedValueOnce({ has_la_tokens: false });
+      mockDb.execute.mockResolvedValue({ changes: 1 });
+      const userGlobalSubOptIn = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
       const prefRes = await testApp.request('/api/push/preferences', {
         method: 'POST',
         headers: {
           Authorization: 'Bearer valid-user-token',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ token: 'tok-ios-sub-optin', types: tokenOptInTypes }),
+        body: JSON.stringify({ token: 'tok-ios-sub-optin', types: userGlobalSubOptIn }),
       });
       expect(prefRes.status).toBe(200);
-      expect(mockDb.execute).toHaveBeenCalledTimes(1);
       expect(mockDb.execute).toHaveBeenCalledWith(
-        'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2 AND token = $3',
-        [tokenOptInTypes, 'user-123', 'tok-ios-sub-optin'],
+        'UPDATE push_tokens SET notification_types = $1 WHERE user_id = $2',
+        [userGlobalSubOptIn, 'user-123'],
+      );
+      expect(mockDb.execute).toHaveBeenCalledWith(
+        'UPDATE users SET push_notification_types = $1 WHERE id = $2',
+        [userGlobalSubOptIn, 'user-123'],
       );
 
-      // Step 2: Real dispatchPush with user=DEFAULT (no 'subsession') + token=tokenOptInTypes + has_live_activity_tokens=true
-      // -> mobile push fires AND Live Activity update attaches aps.alert (no secondary user veto!)
+      // Step 2: Explicit global subsession opt-in fires mobile push + attaches Live Activity aps.alert even when a device token row is stale DEFAULT
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: userGlobalSubOptIn,
           has_live_activity_tokens: true,
           token: 'tok-ios-sub-optin',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: tokenOptInTypes,
+          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
         }])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
-          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          push_notification_types: userGlobalSubOptIn,
           token: VALID_TOKEN_64,
           token_kind: 'update',
           bundle_id: 'com.im.codes',
@@ -1889,10 +1912,10 @@ describe('Live Activity remote push & registration', () => {
         }])
         .mockResolvedValueOnce([{ badge_count: 1 }]);
       await dispatchPush({
-        userId: 'user-123',
+        userId: 'user-global-optin',
         serverId: 'srv-1',
         title: 'Sub Ready',
-        body: 'Opted in via token only',
+        body: 'Opted in globally',
         type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
         data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
       }, env);
@@ -1900,19 +1923,19 @@ describe('Live Activity remote push & registration', () => {
       expect(calls).toHaveLength(1);
       expect((calls[0]!.body.aps as Record<string, unknown>).alert).toMatchObject({
         title: 'Sub Ready',
-        body: 'Opted in via token only',
+        body: 'Opted in globally',
       });
 
-      // Step 3: Token-only opt-in for existing non-subsession type (task_pair_audit) also keeps LA alert instead of degrading to silent
+      // Step 3: Global unchecked subsession (DEFAULT_PUSH_NOTIFICATION_TYPES) blocks stale token with 'subsession': zero mobile push + silent Live Activity update (no aps.alert)
       mockDb.query
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
           push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
           has_live_activity_tokens: true,
-          token: 'tok-audit-optin',
+          token: 'tok-stale-sub-on',
           platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          notification_types: userGlobalSubOptIn,
         }])
         .mockResolvedValueOnce([{
           user_status: 'active',
@@ -1922,34 +1945,42 @@ describe('Live Activity remote push & registration', () => {
           token_kind: 'update',
           bundle_id: 'com.im.codes',
           locale: 'en',
-        }])
-        .mockResolvedValueOnce([{ badge_count: 2 }]);
+        }]);
       await dispatchPush({
-        userId: 'user-123',
+        userId: 'user-global-veto',
         serverId: 'srv-1',
-        title: 'Pair Audit',
-        body: 'Needs audit',
-        type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
-        data: { serverId: 'srv-1', session: 'deck_proj_brain', type: 'task_pair.event' },
+        title: 'Sub Leak Check',
+        body: 'Must stay silent',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
       }, env);
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(1); // unchanged
       expect(calls).toHaveLength(2);
-      expect((calls[1]!.body.aps as Record<string, unknown>).alert).toMatchObject({
-        title: 'Pair Audit',
-        body: 'Needs audit',
-      });
+      expect((calls[1]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
+      expect(calls[1]!.headers['apns-priority']).toBe('5');
 
-      // Step 4: User preference null + token DEFAULT (no 'subsession') keeps deck_sub_* suppressed (no mobile push, LA update stays silent)
+      // Step 4: Legacy null user + newest token DEFAULT + older stale token with 'subsession' keeps deck_sub_* suppressed
       mockDb.query
-        .mockResolvedValueOnce([{
-          user_status: 'active',
-          push_enabled_server_ids: ['srv-1'],
-          push_notification_types: null,
-          has_live_activity_tokens: true,
-          token: 'tok-default-only',
-          platform: PUSH_PLATFORM_ANDROID_JPUSH,
-          notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
-        }])
+        .mockResolvedValueOnce([
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: null,
+            has_live_activity_tokens: true,
+            token: 'tok-default-only',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          },
+          {
+            user_status: 'active',
+            push_enabled_server_ids: ['srv-1'],
+            push_notification_types: null,
+            has_live_activity_tokens: true,
+            token: 'tok-older-stale-sub',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            notification_types: userGlobalSubOptIn,
+          },
+        ])
         .mockResolvedValueOnce([{
           user_status: 'active',
           push_enabled_server_ids: ['srv-1'],
@@ -1960,19 +1991,20 @@ describe('Live Activity remote push & registration', () => {
           locale: 'en',
         }]);
       await dispatchPush({
-        userId: 'user-123',
+        userId: 'user-null-veto',
         serverId: 'srv-1',
         title: 'Sub Silent',
         body: 'Should stay silent',
         type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
         data: { serverId: 'srv-1', session: 'deck_sub_worker1', type: 'session.idle' },
       }, env);
-      expect(fetchSpy).toHaveBeenCalledTimes(2); // unchanged
+      expect(fetchSpy).toHaveBeenCalledTimes(1); // unchanged
       expect(calls).toHaveLength(3);
       expect((calls[2]!.body.aps as Record<string, unknown>).alert).toBeUndefined();
       expect(calls[2]!.headers['apns-priority']).toBe('5');
     } finally {
       fetchSpy.mockRestore();
+      resetLiveActivityPushForTesting();
     }
   });
 
@@ -2413,13 +2445,15 @@ describe('Live Activity remote push & registration', () => {
       await new Promise((r) => setTimeout(r, 30));
       expect(calls.length).toBe(callsBeforePrefGates);
 
-      //    5b. User has [subsession] and token has [live_activity_subsession, subsession]: global save dropping token LA MUST trigger silent 'end'
+      //    5b. Legacy null user whose newest token has [live_activity_subsession, subsession]: global save dropping LA MUST trigger silent 'end'
       mockDb.queryOne.mockResolvedValueOnce({
-        push_notification_types: [PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
-        token_notification_types: null,
+        push_notification_types: null,
+        newest_token_notification_types: [
+          PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+          PUSH_NOTIFICATION_TYPE_SUBSESSION,
+          PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        ],
         has_la_tokens: true,
-        any_token_la_sub: true,
-        any_token_sub: true,
       });
       mockDb.query.mockResolvedValueOnce([{
         user_status: 'active',
@@ -2445,8 +2479,7 @@ describe('Live Activity remote push & registration', () => {
       await vi.waitFor(() => expect(calls.length).toBe(callsBeforePrefGates + 1));
       expect((calls.at(-1)!.body.aps as Record<string, unknown>).event).toBe('end');
 
-      //    5c. Reverse merged case: user has [live_activity_subsession] and token has [subsession]:
-      //        global save keeping live_activity_subsession while overwriting token's subsession MUST trigger refresh!
+      //    5c. Global user dropping subsession while keeping live_activity_subsession MUST trigger refresh!
       resetLiveActivityPushForTesting();
       setLiveActivityDebounceMsForTesting(5);
       registerLiveActivityBridgeProvider({
@@ -2458,11 +2491,13 @@ describe('Live Activity remote push & registration', () => {
         hasActiveMobileSocketForUser: () => false,
       });
       mockDb.queryOne.mockResolvedValueOnce({
-        push_notification_types: [PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION, PUSH_NOTIFICATION_TYPE_TASK_COMPLETE],
-        token_notification_types: null,
+        push_notification_types: [
+          PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+          PUSH_NOTIFICATION_TYPE_SUBSESSION,
+          PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        ],
+        newest_token_notification_types: null,
         has_la_tokens: true,
-        any_token_la_sub: true,
-        any_token_sub: true,
       });
       mockDb.query.mockResolvedValueOnce([{
         user_status: 'active',

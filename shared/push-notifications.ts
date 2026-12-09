@@ -245,28 +245,24 @@ export function isPushTypeAllowedForPayload(
 }
 
 /**
- * Evaluate merged user + token notification preferences identically across
+ * Evaluate user-global notification preferences identically across
  * dispatchPush and Live Activity push filtering:
- * - When push_tokens exist, any matching token OR explicit user array permits the alert.
- * - When no push_tokens exist, userTypes (falling back to DEFAULT_PUSH_NOTIFICATION_TYPES) governs.
+ * - Explicit `userTypes` (`Array.isArray(userTypes)`) always governs globally across all devices.
+ * - Only legacy `userTypes == null` rows fall back to the newest token list
+ *   (`tokenTypeLists[0]`, when an array), or `DEFAULT_PUSH_NOTIFICATION_TYPES`.
  */
 export function isPushTypeAllowedForUserAndTokens(
   userTypes: readonly string[] | null | undefined,
   tokenTypeLists: ReadonlyArray<readonly string[] | null | undefined>,
   payload: PushTypeFilterPayload,
 ): boolean {
-  if (tokenTypeLists.length > 0) {
-    const tokenMatch = tokenTypeLists.some((list) => {
-      const allowed = Array.isArray(list) ? list : DEFAULT_PUSH_NOTIFICATION_TYPES;
-      return isPushTypeAllowedForPayload(allowed, payload);
-    });
-    if (tokenMatch) return true;
-    return Array.isArray(userTypes)
-      ? isPushTypeAllowedForPayload(userTypes, payload)
-      : false;
+  if (Array.isArray(userTypes)) {
+    return isPushTypeAllowedForPayload(userTypes, payload);
   }
-  const effectiveUserTypes = Array.isArray(userTypes) ? userTypes : DEFAULT_PUSH_NOTIFICATION_TYPES;
-  return isPushTypeAllowedForPayload(effectiveUserTypes, payload);
+  const effectiveTokenTypes = tokenTypeLists.length > 0 && Array.isArray(tokenTypeLists[0])
+    ? tokenTypeLists[0]
+    : DEFAULT_PUSH_NOTIFICATION_TYPES;
+  return isPushTypeAllowedForPayload(effectiveTokenTypes, payload);
 }
 
 /** APNs interactive notification category IDs and action identifiers for ask.question. */
