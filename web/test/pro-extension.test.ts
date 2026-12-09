@@ -2696,5 +2696,19 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     const timedOut = summarizeLiveOverviewViaNativePro([{ label: 'Hung', state: 'running' }], 'de');
     await vi.advanceTimersByTimeAsync(8000);
     await expect(timedOut).resolves.toEqual({ summary: '', summarized: false });
+    vi.useRealTimers();
+
+    // Optional maxSummaryCharacters hint forwards cleanly without changing fingerprint callers
+    await expect(
+      summarizeLiveOverviewViaNativePro([{ label: 'Expanded', state: 'running' }], 'en', { maxSummaryCharacters: 280 }),
+    ).resolves.toEqual({
+      summary: 'en: 1 active (r=0, ab=false)',
+      summarized: true,
+    });
+    expect(summarizeLiveOverview).toHaveBeenLastCalledWith({
+      items: [{ label: 'Expanded', state: 'running' }],
+      locale: 'en',
+      maxSummaryCharacters: 280,
+    });
   });
 });

@@ -180,6 +180,7 @@ export interface NativeProPluginContract {
   summarizeLiveOverview?: (args: {
     items: Array<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>;
     locale?: string;
+    maxSummaryCharacters?: number;
   }) => Promise<{ summary?: string; summarized?: boolean }>;
   updateLiveActivity?: (args: NativeProLiveActivitySnapshot) => Promise<void>;
   getLiveActivityPreferences?: () => Promise<{ mainSessionsOnly?: boolean }>;
@@ -423,6 +424,10 @@ export interface NativeProTaskSummaryResult {
 export interface NativeProTaskSummaryCallOptions {
   signal?: AbortSignal;
   shouldStart?: () => boolean;
+}
+
+export interface NativeProLiveOverviewCallOptions extends NativeProTaskSummaryCallOptions {
+  maxSummaryCharacters?: number;
 }
 
 interface TaskSummaryWaiter {
@@ -864,7 +869,7 @@ export function getCachedNativeProLiveOverview(
 export async function summarizeLiveOverviewViaNativePro(
   items: ReadonlyArray<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>,
   locale?: string,
-  options?: NativeProTaskSummaryCallOptions,
+  options?: NativeProLiveOverviewCallOptions,
 ): Promise<NativeProTaskSummaryResult> {
   if (!Array.isArray(items) || items.length === 0) {
     return { summary: '', summarized: false };
@@ -875,11 +880,17 @@ export async function summarizeLiveOverviewViaNativePro(
   }
   const scope = ensureLiveOverviewPluginScope(plugin);
   const cleanLocale = normalizeOptionalLocale(locale);
+  const maxSummaryChars = typeof options?.maxSummaryCharacters === 'number'
+    && Number.isFinite(options.maxSummaryCharacters)
+    && options.maxSummaryCharacters > 0
+    ? Math.floor(options.maxSummaryCharacters)
+    : undefined;
   const key = buildLiveOverviewFingerprint(items, cleanLocale);
   const overviewFn = plugin.summarizeLiveOverview.bind(plugin);
   return runCachedNativeProSummary(scope, key, '', () => overviewFn({
     items: [...items],
     ...(cleanLocale ? { locale: cleanLocale } : {}),
+    ...(maxSummaryChars !== undefined ? { maxSummaryCharacters: maxSummaryChars } : {}),
   }), options);
 }
 

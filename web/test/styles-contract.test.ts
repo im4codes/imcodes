@@ -2985,4 +2985,29 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)\s*\{[\s\S]*?\.session-usage-meta\s*>\s*\.session-usage-codex-row\s*\{[^}]*order:\s*2/);
     expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)\s*\{[\s\S]*?\.session-usage-meta\s*>\s*\.session-usage-stats\s*\{[^}]*order:\s*1/);
   });
+
+  it('allows Task Mode Pro overview slot and banner to auto-expand for multi-line content with :empty collapse and bounded scroll', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const slotRule = css.match(/\.global-task-overview-slot\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(slotRule).toContain('flex: 0 0 auto');
+    expect(slotRule).toContain('min-height: 0');
+    expect(slotRule).not.toMatch(/flex:\s*0\s+0\s+50px/);
+    expect(slotRule).not.toMatch(/\bheight:\s*50px/);
+    expect(css).toMatch(/\.global-task-overview-slot:empty\s*\{[^}]*margin:\s*0/);
+
+    const bannerRule = css.match(/\.global-task-overview-banner\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(bannerRule).toContain('height: auto');
+    expect(bannerRule).toContain('min-height: 36px');
+    expect(bannerRule).toContain('align-items: flex-start');
+    expect(bannerRule).not.toMatch(/\bheight:\s*100%/);
+    expect(bannerRule).not.toMatch(/align-items:\s*center/);
+
+    const textRule = css.match(/\.global-task-overview-banner-text\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(textRule).toContain('white-space: pre-wrap');
+    expect(textRule).toContain('overflow-wrap: anywhere');
+    expect(textRule).toContain('max-height: min(32vh, 220px)');
+    expect(textRule).toContain('overflow-y: auto');
+    expect(textRule).not.toContain('-webkit-line-clamp');
+    expect(textRule).not.toMatch(/overflow:\s*hidden/);
+  });
 });

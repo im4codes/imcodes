@@ -95,6 +95,8 @@ import { buildGlobalTaskGroupRows } from '../global-task-groups.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { useMachines } from '../hooks/useMachines.js';
 
+const LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS = 280;
+
 export type GlobalTaskStatusFilter = 'all' | 'attention' | 'working' | 'audit' | 'done';
 
 export interface GlobalTaskModeViewProps {
@@ -1449,8 +1451,13 @@ export function GlobalTaskModeView({
 
   // Schedule live overview BEFORE per-card summaries with synchronous validity gating so stale subsets never launch.
   useEffect(() => {
+    if (!proUnlocked || !isNativeProLiveOverviewSupported() || activeTasks.length === 0) {
+      latestLiveOverviewKeyRef.current = '';
+      setLiveOverview(null);
+      return;
+    }
     if (displayedTasks.length > 0 && !summaryViewportMeasured) return;
-    if (!proUnlocked || !isNativeProLiveOverviewSupported() || liveOverviewItems.length === 0 || !liveOverviewKey) {
+    if (liveOverviewItems.length === 0 || !liveOverviewKey) {
       latestLiveOverviewKeyRef.current = '';
       setLiveOverview(null);
       return;
@@ -1458,7 +1465,7 @@ export function GlobalTaskModeView({
     latestLiveOverviewKeyRef.current = liveOverviewKey;
     const cached = getCachedNativeProLiveOverview(liveOverviewItems, locale);
     if (cached) {
-      setLiveOverview({ key: liveOverviewKey, summary: cached });
+      setLiveOverview((prev) => (prev?.key === liveOverviewKey && prev.summary === cached ? prev : { key: liveOverviewKey, summary: cached }));
       return;
     }
     const abortController = new AbortController();
@@ -1466,6 +1473,7 @@ export function GlobalTaskModeView({
     const reqKey = liveOverviewKey;
     const reqGen = viewportGenerationRef.current;
     void summarizeLiveOverviewViaNativePro(liveOverviewItems, locale, {
+      maxSummaryCharacters: LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS,
       signal: abortController.signal,
       shouldStart: () => (
         !cancelled
@@ -1482,7 +1490,7 @@ export function GlobalTaskModeView({
       cancelled = true;
       abortController.abort();
     };
-  }, [displayedTasks.length, liveOverviewItems, liveOverviewKey, locale, proUnlocked, summaryViewportMeasured]);
+  }, [activeTasks.length, displayedTasks.length, liveOverviewItems, liveOverviewKey, locale, proUnlocked, summaryViewportMeasured]);
 
   const summaryRequests = useMemo(
     () => collectDisplayedTaskSummaryRequests(firstScreenSummaryTasks, locale, state.latestBrainTexts, mutedSet),
@@ -2881,13 +2889,14 @@ export function GlobalTaskModeView({
         </div>
       </header>
 
-      {/* Stable Fixed-Height Pro Overview Slot (outside observed scrollable body so banner height never shifts card visibility) */}
+      {/* Auto-expanding Pro Overview Slot (mounted outside scrollable body so content never gets clipped inside list) */}
       {overviewSlotVisible && (
         <div class="global-task-overview-slot" data-testid="task-mode-live-overview-slot">
-          {liveOverview && liveOverview.key === liveOverviewKey && liveOverview.summary && (
+          {liveOverview && liveOverview.summary && (liveOverviewItems.length > 0 || !summaryViewportMeasured) && (
             <section
               class="global-task-overview-banner"
               data-testid="task-mode-live-overview"
+              data-refreshing={liveOverviewKey && liveOverview.key !== liveOverviewKey ? 'true' : undefined}
               aria-label={t('taskMode.live_overview', 'Live overview')}
               title={liveOverview.summary}
             >

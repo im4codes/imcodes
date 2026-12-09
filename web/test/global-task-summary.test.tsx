@@ -1582,4 +1582,132 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(screen.queryByTestId('task-mode-pro-btn')).toBeNull();
     expect(screen.queryByTestId('task-mode-pro-guide')).toBeNull();
   });
+
+  it('keeps existing live overview visible in place while refreshing, ignores superseded responses, and clears immediately on revoke or 0 active tasks', async () => {
+    const overviewCalls: Array<{
+      items: Array<{ taskId?: string; detail?: string }>;
+      maxSummaryCharacters?: number;
+      resolve: (v: { summary?: string; summarized?: boolean }) => void;
+    }> = [];
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => ({ summary: rawText, summarized: true }));
+    const summarizeLiveOverview = vi.fn((args: { items: Array<{ taskId?: string; detail?: string }>; maxSummaryCharacters?: number }) => (
+      new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        overviewCalls.push({ items: args.items, maxSummaryCharacters: args.maxSummaryCharacters, resolve });
+      })
+    ));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const makeTask = (id: string, liveSummary: string, isTerminal = false) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: id,
+      title: `Task ${id}`,
+      status: isTerminal ? 'done' : 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary,
+      createdAt: 100,
+      updatedAt: 500,
+      isTerminal,
+      needsAttention: false,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [makeTask('tsk_ov_1', 'Initial active work')],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => expect(overviewCalls).toHaveLength(1));
+    expect(overviewCalls[0]!.maxSummaryCharacters).toBe(280);
+
+    await act(async () => {
+      overviewCalls[0]!.resolve({
+        summary: 'Line 1: initial overview\nLine 2: active details\nLine 3: extra context',
+        summarized: true,
+      });
+    });
+
+    const banner1 = await screen.findByTestId('task-mode-live-overview');
+    expect(banner1.textContent).toContain('Line 3: extra context');
+    expect(banner1.getAttribute('data-refreshing')).toBeNull();
+
+    // Update task below -> liveOverviewKey changes -> triggers call #2, MUST NOT blank existing banner while pending
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [makeTask('tsk_ov_1', 'Updated progress step 2')],
+      });
+    });
+    await waitFor(() => expect(overviewCalls).toHaveLength(2));
+    const bannerWhileRefreshing = screen.getByTestId('task-mode-live-overview');
+    expect(bannerWhileRefreshing.textContent).toContain('Line 1: initial overview');
+    expect(bannerWhileRefreshing.getAttribute('data-refreshing')).toBe('true');
+
+    // Supersede call #2 before it settles with call #3
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [makeTask('tsk_ov_1', 'Updated progress step 3')],
+      });
+    });
+    await waitFor(() => expect(overviewCalls).toHaveLength(3));
+
+    // Late resolution of superseded call #2 must NOT overwrite initial banner or clear refreshing state
+    await act(async () => {
+      overviewCalls[1]!.resolve({ summary: 'Superseded step 2 overview', summarized: true });
+    });
+    expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('Line 1: initial overview');
+    expect(screen.getByTestId('task-mode-live-overview').getAttribute('data-refreshing')).toBe('true');
+
+    // Resolution of latest call #3 swaps cleanly in place and clears data-refreshing
+    await act(async () => {
+      overviewCalls[2]!.resolve({ summary: 'Step 3 multi-line overview\nLine 2\nLine 3\nLine 4', summarized: true });
+    });
+    await waitFor(() => {
+      const updated = screen.getByTestId('task-mode-live-overview');
+      expect(updated.textContent).toContain('Step 3 multi-line overview');
+      expect(updated.getAttribute('data-refreshing')).toBeNull();
+    });
+
+    // Filtering/muting to 0 active tasks (only done tasks) clears overview immediately
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [makeTask('tsk_ov_1', 'All done', true)],
+      });
+    });
+    expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+
+    // Restore active task -> cached or fresh overview -> revoke Pro -> disappears immediately without leaking
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [makeTask('tsk_ov_1', 'Updated progress step 3', false)],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('Step 3 multi-line overview');
+    });
+    await act(async () => {
+      view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked={false} />);
+    });
+    expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+  });
 });

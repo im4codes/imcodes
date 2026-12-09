@@ -31122,20 +31122,25 @@ html.native-ios-mac .global-task-mode-entry-btn {
 }
 
 .global-task-overview-slot {
-  flex: 0 0 50px;
-  height: 50px;
+  flex: 0 0 auto;
+  min-height: 0;
   margin: 8px 10px 0;
   min-width: 0;
   max-width: calc(100% - 20px);
   box-sizing: border-box;
 }
 
+.global-task-overview-slot:empty {
+  margin: 0;
+}
+
 .global-task-overview-banner {
-  height: 100%;
+  height: auto;
+  min-height: 36px;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 6px 11px;
+  padding: 8px 11px;
   border-radius: 10px;
   border: 1px solid rgba(245, 196, 81, 0.36);
   background: linear-gradient(135deg, rgba(120, 83, 18, 0.24), rgba(14, 18, 24, 0.88));
@@ -31144,6 +31149,11 @@ html.native-ios-mac .global-task-mode-entry-btn {
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
+  transition: border-color 150ms ease;
+}
+
+.global-task-overview-banner[data-refreshing="true"] {
+  border-color: rgba(245, 196, 81, 0.5);
 }
 
 .global-task-overview-banner-icon {
@@ -31319,11 +31329,10 @@ html.native-ios-mac .global-task-mode-entry-btn {
   font-size: 12px;
   line-height: 1.4;
   color: #e2e8f0;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-  word-break: break-word;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: min(32vh, 220px);
+  overflow-y: auto;
 }
 
 .global-task-quickbar {
