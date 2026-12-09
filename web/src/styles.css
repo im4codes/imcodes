@@ -17360,6 +17360,7 @@ button.quick-agent-delegation-preset.active {
   box-shadow: 0 0 18px rgba(34, 211, 238, 0.3);
 }
 
+.cron-btn--secondary.is-armed,
 .cron-btn--secondary:hover:not(:disabled) {
   border-color: rgba(34, 211, 238, 0.42);
   background: rgba(15, 34, 58, 0.92);
@@ -17370,6 +17371,7 @@ button.quick-agent-delegation-preset.active {
   color: #fda4af;
 }
 
+.cron-btn--danger.is-armed,
 .cron-btn--danger:hover:not(:disabled) {
   border-color: rgba(248, 113, 113, 0.55);
   background: rgba(127, 29, 29, 0.36);

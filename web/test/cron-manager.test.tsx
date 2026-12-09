@@ -539,8 +539,8 @@ describe('CronManager', () => {
     expect(apiFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('pauses, resumes, triggers, deletes, and reloads current-context jobs', async () => {
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+  it('pauses, resumes, triggers, deletes, and reloads current-context jobs with two-step ConfirmButton', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const activeJob = cronJob({ id: 'active-job', name: 'Active job', status: 'active' });
     const pausedJob = cronJob({ id: 'paused-job', name: 'Paused job', status: 'paused' });
     apiFetch
@@ -578,11 +578,36 @@ describe('CronManager', () => {
       body: JSON.stringify({ status: 'active' }),
     })));
 
-    fireEvent.click(screen.getAllByText('▶')[0]);
+    const callsBeforeTrigger = apiFetch.mock.calls.length;
+    const triggerBtn = screen.getAllByText('▶')[0] as HTMLButtonElement;
+    expect(triggerBtn.className).toContain('cron-btn--icon');
+    fireEvent.click(triggerBtn);
+    expect(apiFetch).toHaveBeenCalledTimes(callsBeforeTrigger);
+    expect(triggerBtn.getAttribute('data-armed')).toBe('true');
+    expect(triggerBtn.className).toContain('cron-btn--sm');
+    expect(triggerBtn.className).not.toContain('cron-btn--icon');
+    expect(triggerBtn.getAttribute('title')).toBe('cron.confirm_trigger');
+    expect(triggerBtn.getAttribute('aria-label')).toBe('cron.confirm_trigger');
+    expect(screen.getByText('cron.confirm_trigger_short')).toBeDefined();
+
+    fireEvent.click(triggerBtn);
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith('/api/cron/active-job/trigger', expect.objectContaining({ method: 'POST' })));
 
-    fireEvent.click(screen.getAllByText('✕')[0]);
+    const callsBeforeDelete = apiFetch.mock.calls.length;
+    const deleteBtn = screen.getAllByText('✕')[0] as HTMLButtonElement;
+    expect(deleteBtn.className).toContain('cron-btn--icon');
+    fireEvent.click(deleteBtn);
+    expect(apiFetch).toHaveBeenCalledTimes(callsBeforeDelete);
+    expect(deleteBtn.getAttribute('data-armed')).toBe('true');
+    expect(deleteBtn.className).toContain('cron-btn--sm');
+    expect(deleteBtn.className).not.toContain('cron-btn--icon');
+    expect(deleteBtn.getAttribute('title')).toBe('cron.confirm_delete');
+    expect(deleteBtn.getAttribute('aria-label')).toBe('cron.confirm_delete');
+    expect(screen.getByText('cron.confirm_delete_short')).toBeDefined();
+
+    fireEvent.click(deleteBtn);
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith('/api/cron/active-job', expect.objectContaining({ method: 'DELETE' })));
+    expect(confirmSpy).not.toHaveBeenCalled();
   });
 
   it('hides the p2p action entry when creating cron jobs', async () => {
@@ -1034,6 +1059,78 @@ describe('CronManager', () => {
     fireEvent.click(historyButtons[0]);
     expect(await screen.findByText('Cross execution output')).toBeDefined();
     expect(screen.getAllByText('Bob Participant').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('disarms CronManager Trigger and Delete ConfirmButtons on Escape, outside click, resetKey change, and disabled state', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const firstJob = cronJob({ id: 'job-first', name: 'First Job', status: 'active' });
+    const secondJob = cronJob({ id: 'job-second', name: 'Second Job', status: 'active' });
+    let wsHandler: ((msg: any) => void) | null = null;
+    const mockWs = {
+      onMessage: vi.fn((fn: (msg: any) => void) => {
+        wsHandler = fn;
+        return () => { if (wsHandler === fn) wsHandler = null; };
+      }),
+    } as unknown as WsClient;
+
+    apiFetch
+      .mockResolvedValueOnce({ jobs: [firstJob] })
+      .mockResolvedValueOnce({ jobs: [secondJob] });
+
+    const { rerender } = render(
+      <CronManager
+        serverId="srv-current"
+        projectName="cd"
+        sessions={sessions}
+        subSessions={subSessions}
+        ws={mockWs}
+        onBack={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('First Job')).toBeDefined();
+    const callsInitial = apiFetch.mock.calls.length;
+
+    // 1. Escape disarms armed trigger button
+    const triggerBtn = screen.getByText('▶') as HTMLButtonElement;
+    fireEvent.click(triggerBtn);
+    expect(triggerBtn.getAttribute('data-armed')).toBe('true');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(triggerBtn.getAttribute('data-armed')).toBeNull();
+
+    // 2. Outside click disarms armed delete button
+    const deleteBtn = screen.getByText('✕') as HTMLButtonElement;
+    fireEvent.click(deleteBtn);
+    expect(deleteBtn.getAttribute('data-armed')).toBe('true');
+    fireEvent.click(document.body);
+    expect(deleteBtn.getAttribute('data-armed')).toBeNull();
+
+    // 3. Disarms when job list changes and resetKey shifts (job-first -> job-second)
+    fireEvent.click(deleteBtn);
+    expect(deleteBtn.getAttribute('data-armed')).toBe('true');
+    wsHandler?.({ type: RESOURCE_EVENT_MSG.CHANGED, topic: RESOURCE_TOPICS.cron, serverId: 'srv-current' });
+    expect(await screen.findByText('Second Job')).toBeDefined();
+    const newDeleteBtn = screen.getByText('✕') as HTMLButtonElement;
+    expect(newDeleteBtn.getAttribute('data-armed')).toBeNull();
+
+    // 4. Disarms when switching to readOnly
+    fireEvent.click(newDeleteBtn);
+    expect(newDeleteBtn.getAttribute('data-armed')).toBe('true');
+    rerender(
+      <CronManager
+        serverId="srv-current"
+        projectName="cd"
+        sessions={sessions}
+        subSessions={subSessions}
+        ws={mockWs}
+        readOnly
+        onBack={vi.fn()}
+      />,
+    );
+    expect(newDeleteBtn.disabled).toBe(true);
+    expect(newDeleteBtn.getAttribute('data-armed')).toBeNull();
+    expect(apiFetch).toHaveBeenCalledTimes(callsInitial + 1);
+    expect(confirmSpy).not.toHaveBeenCalled();
   });
 });
 

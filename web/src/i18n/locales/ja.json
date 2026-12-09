@@ -3493,6 +3493,8 @@
     "exec_all": "すべて",
     "view_discussion": "Team ディスカッションを見る →",
     "confirm_trigger": "このタスクを今すぐ実行しますか？",
+    "confirm_trigger_short": "実行？",
+    "confirm_delete_short": "削除？",
     "status_manual_trigger": "手動実行",
     "go_to_session": "セッションへ移動",
     "go_and_quote": "移動して結果を引用",

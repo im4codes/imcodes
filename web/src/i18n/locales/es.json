@@ -3493,6 +3493,8 @@
     "exec_all": "Todos",
     "view_discussion": "Ver discusión Team →",
     "confirm_trigger": "¿Ejecutar esta tarea ahora?",
+    "confirm_trigger_short": "¿Ejecutar?",
+    "confirm_delete_short": "¿Eliminar?",
     "status_manual_trigger": "Manual",
     "go_to_session": "Ir a sesión",
     "go_and_quote": "Ir y citar resultado",

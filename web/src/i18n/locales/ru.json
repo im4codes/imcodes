@@ -3493,6 +3493,8 @@
     "exec_all": "Все",
     "view_discussion": "Просмотр Team обсуждения →",
     "confirm_trigger": "Выполнить эту задачу сейчас?",
+    "confirm_trigger_short": "Запустить?",
+    "confirm_delete_short": "Удалить?",
     "status_manual_trigger": "Вручную",
     "go_to_session": "Перейти к сессии",
     "go_and_quote": "Перейти и процитировать",

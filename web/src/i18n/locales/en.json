@@ -3493,6 +3493,8 @@
     "exec_all": "All",
     "view_discussion": "View Team Discussion →",
     "confirm_trigger": "Run this task now?",
+    "confirm_trigger_short": "Run?",
+    "confirm_delete_short": "Delete?",
     "status_manual_trigger": "Manual",
     "go_to_session": "Go to session",
     "go_and_quote": "Go & quote result",

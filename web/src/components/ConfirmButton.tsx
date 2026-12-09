@@ -1,3 +1,4 @@
+import type { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 
 /** How long an armed button waits before giving up and disarming itself. */
@@ -32,9 +33,13 @@ export function ConfirmButton({
   resetKey,
   style,
   confirmStyle,
+  title,
+  confirmTitle,
+  ariaLabel,
+  confirmAriaLabel,
 }: {
-  label: string;
-  confirmLabel: string;
+  label: ComponentChildren;
+  confirmLabel: ComponentChildren;
   onConfirm: () => void;
   className?: string;
   confirmClassName?: string;
@@ -45,6 +50,10 @@ export function ConfirmButton({
   resetKey?: string | number;
   style?: preact.JSX.CSSProperties;
   confirmStyle?: preact.JSX.CSSProperties;
+  title?: string;
+  confirmTitle?: string;
+  ariaLabel?: string;
+  confirmAriaLabel?: string;
 }): preact.JSX.Element {
   const [armed, setArmed] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -106,6 +115,8 @@ export function ConfirmButton({
       data-testid={testId}
       data-armed={armed ? 'true' : undefined}
       style={armed ? (confirmStyle ?? style) : style}
+      title={armed ? (confirmTitle ?? title) : title}
+      aria-label={armed ? (confirmAriaLabel ?? ariaLabel) : ariaLabel}
       disabled={disabled}
       // Announced, not just recoloured: the change from "Remove" to "Sure?" is
       // the entire safeguard, and it must not be visual-only.
