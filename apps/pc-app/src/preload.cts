@@ -64,6 +64,13 @@ const LOCAL_NODE_CHANNELS = {
   changed: 'imcodes:pc-local-node:changed',
 } as const;
 
+const WEB_BUNDLE_CHANNELS = {
+  getStatus: 'imcodes:pc-web-bundle:get-status',
+  check: 'imcodes:pc-web-bundle:check',
+  applyAndReload: 'imcodes:pc-web-bundle:apply-and-reload',
+  event: 'imcodes:pc-web-bundle:event',
+} as const;
+
 const DEEP_LINK_CHANNELS = {
   consumeLaunchUrl: 'imcodes:pc-deep-link:consume-launch',
   setReady: 'imcodes:pc-deep-link:set-ready',
@@ -217,6 +224,23 @@ if (isHttpContext) {
     },
   });
 
+  const webBundleBridge = Object.freeze({
+    getStatus: () => ipcRenderer.invoke(WEB_BUNDLE_CHANNELS.getStatus),
+    check: () => ipcRenderer.invoke(WEB_BUNDLE_CHANNELS.check),
+    applyAndReload: (options?: { bypassActiveIfNoPending?: boolean }) =>
+      ipcRenderer.invoke(WEB_BUNDLE_CHANNELS.applyAndReload, options ?? {}),
+    subscribe: (listener: (status: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(WEB_BUNDLE_CHANNELS.event, handler);
+      return () => {
+        ipcRenderer.removeListener(WEB_BUNDLE_CHANNELS.event, handler);
+      };
+    },
+  });
+
   const deepLinkListeners = new Set<(rawUrl: string) => void>();
   const pendingAckSeqsByUrl = new Map<string, number[]>();
   let deepLinkIpcAttached = false;
@@ -313,6 +337,7 @@ if (isHttpContext) {
     auth: authBridge,
     localTunnel: localTunnelBridge,
     localNode: localNodeBridge,
+    webBundle: webBundleBridge,
     deepLink: deepLinkBridge,
   }));
 }

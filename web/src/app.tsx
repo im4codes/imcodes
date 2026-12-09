@@ -635,7 +635,13 @@ import {
   measureMobileKeyboardShrink,
   shouldResetMobileKeyboardOnWidthTransition,
 } from './mobile-keyboard.js';
-import { applyNativePlatformClasses, isNativeMacDesktop, shouldUseIosMacTextScale } from './native-platform.js';
+import {
+  applyNativePlatformClasses,
+  getPcAppBridge,
+  isNativeMacDesktop,
+  shouldUseIosMacTextScale,
+  type PcAppWebBundleStatus,
+} from './native-platform.js';
 import { useMacInputInset } from './mac-input-inset.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from './visual-viewport.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
@@ -696,6 +702,7 @@ import {
   isAppBuildMismatch,
   isChunkLoadFailure,
   lazyImportWithAppUpdateNotice,
+  resolvePcAppWebBundleUpdateCheck,
   type AppUpdateReason,
   type AppUpdateRequiredDetail,
 } from './app-update.js';
@@ -4501,6 +4508,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [appUpdateNotice, setAppUpdateNotice] = useState<AppUpdateNotice | null>(null);
   const appUpdateRequiredRef = useRef(false);
   const appBuildCheckRef = useRef<{ inFlight: Promise<boolean> | null }>({ inFlight: null });
+  const pcWebBundleStatusRef = useRef<PcAppWebBundleStatus | null>(null);
   const markAppUpdateRequired = useCallback((detail: AppUpdateRequiredDetail) => {
     appUpdateRequiredRef.current = true;
     setAppUpdateNotice((prev) => ({
@@ -4519,6 +4527,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // real socket reconnect or an explicit version-sensitive action may check.
     if (state.inFlight) return state.inFlight;
     const request = (async () => {
+      if (!options?.blocking) {
+        const pcWebBundle = getPcAppBridge()?.webBundle;
+        if (pcWebBundle) {
+          const resolution = await resolvePcAppWebBundleUpdateCheck(pcWebBundle, pcWebBundleStatusRef.current);
+          if (resolution.status) pcWebBundleStatusRef.current = resolution.status;
+          if (resolution.kind === 'ready' && resolution.status) {
+            markAppUpdateRequired({
+              reason: 'build_mismatch',
+              currentBuildId: resolution.status.buildTime ?? (
+                resolution.status.version !== null ? String(resolution.status.version) : undefined
+              ),
+              loadedBuildId: loadedWebBuildId,
+              blocking: false,
+            });
+            return true;
+          }
+          if (resolution.kind === 'pending') {
+            return false;
+          }
+        }
+      }
       const current = await fetchCurrentAppBuildInfo();
       if (!current || !isAppBuildMismatch(loadedWebBuildId, current.buildId)) return false;
       markAppUpdateRequired({
@@ -4565,8 +4594,43 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         at: Date.now(),
       }));
     } catch { /* ignore */ }
+    const pcWebBundle = getPcAppBridge()?.webBundle;
+    if (pcWebBundle?.applyAndReload) {
+      const bypassActiveIfNoPending = appUpdateNotice?.reason === 'chunk_load_failed';
+      void pcWebBundle.applyAndReload({ bypassActiveIfNoPending }).then((res) => {
+        if (!res?.ok) window.location.reload();
+      }).catch(() => {
+        window.location.reload();
+      });
+      return;
+    }
     window.location.reload();
-  }, [activeSession, appUpdateNotice?.featureLabel, selectedServerId, showTaskMode]);
+  }, [activeSession, appUpdateNotice?.featureLabel, appUpdateNotice?.reason, selectedServerId, showTaskMode]);
+  useEffect(() => {
+    const pcWebBundle = getPcAppBridge()?.webBundle;
+    if (!pcWebBundle) return;
+    let cancelled = false;
+    const handleStatus = (status: PcAppWebBundleStatus | null | undefined) => {
+      if (cancelled || !status) return;
+      pcWebBundleStatusRef.current = status;
+      if (status.state === 'downloaded') {
+        markAppUpdateRequired({
+          reason: 'build_mismatch',
+          currentBuildId: status.buildTime ?? (status.version !== null ? String(status.version) : undefined),
+          loadedBuildId: loadedWebBuildId,
+          blocking: false,
+        });
+      } else if (status.state === 'unavailable') {
+        void checkForAppUpdate();
+      }
+    };
+    void pcWebBundle.getStatus?.().then(handleStatus).catch(() => {});
+    const unsubscribe = pcWebBundle.subscribe?.(handleStatus);
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [checkForAppUpdate, loadedWebBuildId, markAppUpdateRequired]);
   const showSuccessToast = useCallback((title: string) => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, kind: 'success', title }]);

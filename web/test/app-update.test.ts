@@ -4,6 +4,7 @@ import {
   isAppBuildMismatch,
   isChunkLoadFailure,
   normalizeBuildId,
+  resolvePcAppWebBundleUpdateCheck,
 } from '../src/app-update.js';
 
 describe('app update detection', () => {
@@ -42,5 +43,49 @@ describe('app update detection', () => {
   it('treats unavailable build endpoint as non-blocking', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false });
     await expect(fetchCurrentAppBuildInfo(fetchMock as never)).resolves.toBeNull();
+  });
+
+  it('waits for PC App web-bundle download before prompting and falls back when unavailable', async () => {
+    const downloadedStatus = {
+      state: 'downloaded' as const,
+      origin: 'https://desk.im.codes',
+      version: 12,
+      activeVersion: 11,
+      pendingVersion: 12,
+      buildTime: '2026-12-09T12:00:00Z',
+      error: null,
+    };
+    const checkDownload = vi.fn(async () => downloadedStatus);
+    const downloadingBridge = {
+      getStatus: vi.fn(async () => ({ ...downloadedStatus, state: 'downloading' as const, pendingVersion: null })),
+      check: checkDownload,
+    };
+    const readyRes = await resolvePcAppWebBundleUpdateCheck(downloadingBridge, null);
+    expect(checkDownload).toHaveBeenCalledTimes(1);
+    expect(readyRes).toEqual({ kind: 'ready', status: downloadedStatus });
+
+    const unavailableStatus = {
+      state: 'unavailable' as const,
+      origin: 'http://localhost:3000',
+      version: null,
+      activeVersion: null,
+      pendingVersion: null,
+      buildTime: null,
+      error: null,
+    };
+    const devBridge = {
+      getStatus: vi.fn(async () => unavailableStatus),
+      check: vi.fn(async () => unavailableStatus),
+    };
+    const fallbackRes = await resolvePcAppWebBundleUpdateCheck(devBridge, unavailableStatus);
+    expect(devBridge.check).not.toHaveBeenCalled();
+    expect(fallbackRes).toEqual({ kind: 'fallback', status: unavailableStatus });
+
+    const stillDownloading = { ...downloadedStatus, state: 'downloading' as const, pendingVersion: null };
+    const pendingRes = await resolvePcAppWebBundleUpdateCheck(
+      { check: vi.fn(async () => stillDownloading) },
+      stillDownloading,
+    );
+    expect(pendingRes).toEqual({ kind: 'pending', status: stillDownloading });
   });
 });

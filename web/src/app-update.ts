@@ -1,3 +1,5 @@
+import type { PcAppWebBundleBridge, PcAppWebBundleStatus } from './native-platform.js';
+
 export const APP_UPDATE_REQUIRED_EVENT = 'imcodes:app-update-required';
 
 export type AppUpdateReason =
@@ -84,6 +86,35 @@ export async function fetchCurrentAppBuildInfo(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export interface PcWebBundleUpdateResolution {
+  kind: 'ready' | 'pending' | 'fallback';
+  status: PcAppWebBundleStatus | null;
+}
+
+/**
+ * Coordinates non-blocking PC App web-update prompts with background web-bundle staging:
+ * waits while checking/downloading, surfaces ready prompts once downloaded, and falls
+ * back to live `/api/app-build` checks when bundles are unavailable/up-to-date/error.
+ */
+export async function resolvePcAppWebBundleUpdateCheck(
+  webBundle: PcAppWebBundleBridge | null | undefined,
+  cachedStatus: PcAppWebBundleStatus | null,
+): Promise<PcWebBundleUpdateResolution> {
+  if (!webBundle) return { kind: 'fallback', status: null };
+  let status = cachedStatus ?? (await webBundle.getStatus?.().catch(() => null)) ?? null;
+  if (!status || status.state === 'idle' || status.state === 'checking' || status.state === 'downloading') {
+    const checked = await webBundle.check?.().catch(() => null);
+    if (checked) status = checked;
+  }
+  if (status?.state === 'downloaded') {
+    return { kind: 'ready', status };
+  }
+  if (status && (status.state === 'checking' || status.state === 'downloading')) {
+    return { kind: 'pending', status };
+  }
+  return { kind: 'fallback', status };
 }
 
 export function dispatchAppUpdateRequired(detail: AppUpdateRequiredDetail): void {

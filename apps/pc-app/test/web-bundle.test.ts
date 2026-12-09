@@ -1,0 +1,547 @@
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { deflateRawSync } from 'node:zlib';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
+import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
+import type { PcAppIpcMainLike } from '../src/voice-ipc.js';
+import {
+  PC_APP_WEB_BUNDLE_CHANNELS,
+  createPcAppWebBundleController,
+  extractZipSafely,
+} from '../src/web-bundle.js';
+
+interface ZipEntrySpec {
+  name: string;
+  data: Buffer | string;
+  method?: 0 | 8;
+  externalAttr?: number;
+  declaredUncompressedSize?: number;
+  isDir?: boolean;
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = CRC_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBuffer(entries: ZipEntrySpec[]): Buffer {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const raw = typeof entry.data === 'string' ? Buffer.from(entry.data, 'utf8') : entry.data;
+    const method = entry.isDir ? 0 : (entry.method ?? 8);
+    const compressed = method === 8 ? deflateRawSync(raw) : raw;
+    const crc = entry.isDir ? 0 : crc32(raw);
+    const uncompressedLen = entry.declaredUncompressedSize ?? (entry.isDir ? 0 : raw.length);
+    const compressedLen = entry.isDir ? 0 : compressed.length;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compressedLen, 18);
+    lfh.writeUInt32LE(uncompressedLen, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+
+    localParts.push(lfh, nameBuf, compressed);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(0x031e, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compressedLen, 20);
+    cdh.writeUInt32LE(uncompressedLen, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE((entry.externalAttr ?? ((entry.isDir ? 0o040755 : 0o100644) << 16)) >>> 0, 38);
+    cdh.writeUInt32LE(offset, 42);
+
+    cdParts.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + compressed.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function createBundleFetchMock(routes: Record<string, () => Response | Promise<Response>>): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? (typeof input === 'object' && 'method' in input ? input.method : 'GET')).toUpperCase();
+    const key = `${method} ${url}`;
+    const handler = routes[key] ?? routes[url];
+    if (!handler) {
+      return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+    }
+    return handler();
+  }) as typeof fetch;
+}
+
+describe('PC App pre-downloaded web bundle manager & protocol serving', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-web-bundle-'));
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('extracts store and deflate zip entries safely and enforces security guards', () => {
+    const validZip = buildZipBuffer([
+      { name: './', data: '', isDir: true },
+      { name: 'index.html', data: '<!doctype html><html><body>v1</body></html>', method: 8 },
+      { name: 'assets/app.js', data: 'console.log("ok");', method: 0 },
+      { name: 'assets/logo.png', data: Buffer.from([137, 80, 78, 71]), method: 8 },
+    ]);
+    const outDir = path.join(tempDir, 'ok');
+    extractZipSafely(validZip, outDir);
+    expect(existsSync(path.join(outDir, 'index.html'))).toBe(true);
+    expect(existsSync(path.join(outDir, 'assets', 'app.js'))).toBe(true);
+    expect(existsSync(path.join(outDir, 'assets', 'logo.png'))).toBe(true);
+
+    // Rejects Zip-Slip traversal
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([
+          { name: 'index.html', data: '<html>ok</html>' },
+          { name: '../evil.txt', data: 'pwned' },
+        ]),
+        path.join(tempDir, 'slip'),
+      ),
+    ).toThrow(/Unsafe zip path segment/);
+
+    // Rejects backslash traversal & absolute entries
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([{ name: '..\\evil.txt', data: 'pwned' }]),
+        path.join(tempDir, 'backslash'),
+      ),
+    ).toThrow(/Unsafe zip entry path/);
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([{ name: '/etc/passwd', data: 'x' }]),
+        path.join(tempDir, 'abs'),
+      ),
+    ).toThrow(/Absolute zip entry path/);
+
+    // Rejects symlink entry
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([
+          { name: 'index.html', data: '<html>ok</html>' },
+          { name: 'link', data: '/etc/passwd', externalAttr: (0o120777 << 16) >>> 0 },
+        ]),
+        path.join(tempDir, 'symlink'),
+      ),
+    ).toThrow(/symlink/i);
+
+    // Rejects missing index.html
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([{ name: 'assets/only.js', data: '1' }]),
+        path.join(tempDir, 'no-index'),
+      ),
+    ).toThrow(/missing index\.html/);
+
+    // Rejects case-insensitive duplicate collision
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([
+          { name: 'index.html', data: '<html>a</html>' },
+          { name: 'INDEX.HTML', data: '<html>b</html>' },
+        ]),
+        path.join(tempDir, 'dup'),
+      ),
+    ).toThrow(/Duplicate or colliding/);
+
+    // Rejects zip bomb lying about uncompressedSize
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([
+          { name: 'index.html', data: '<html>ok</html>', declaredUncompressedSize: 4 },
+        ]),
+        path.join(tempDir, 'mismatch-len'),
+      ),
+    ).toThrow(/size mismatch/i);
+  });
+
+  it('downloads pending bundle in background without mutating active, rejects bad sha256/cross-origin url, and isolates per origin', async () => {
+    const originA = 'https://alpha.im.codes';
+    const originB = 'https://beta.im.codes';
+    const zipV1 = buildZipBuffer([
+      { name: 'index.html', data: '<html>v1</html>' },
+      { name: 'assets/v1.js', data: 'window.__VER__=1;' },
+      { name: 'api/should-never-serve.json', data: '{"fake":true}' },
+    ]);
+    const zipV2 = buildZipBuffer([
+      { name: 'index.html', data: '<html>v2</html>' },
+      { name: 'assets/v2.js', data: 'window.__VER__=2;' },
+    ]);
+
+    let manifestA = {
+      version: 1,
+      versionSource: 'ci',
+      edition: 'public',
+      sha256: sha256Hex(zipV1),
+      url: '/api/updates/bundle.zip',
+      buildTime: '2026-12-09T10:00:00Z',
+    };
+    let currentZipA = zipV1;
+
+    const events: string[] = [];
+    let bundleDownloadCount = 0;
+    const fetchMock = createBundleFetchMock({
+      [`GET ${originA}/api/updates/manifest.json`]: () =>
+        new Response(JSON.stringify(manifestA), { status: 200 }),
+      [`GET ${originA}/api/updates/bundle.zip`]: () => {
+        bundleDownloadCount += 1;
+        return new Response(new Uint8Array(currentZipA), { status: 200 });
+      },
+      [`HEAD ${originA}/`]: () =>
+        new Response(null, {
+          status: 200,
+          headers: { 'Content-Security-Policy': "default-src 'self'; frame-src 'self'" },
+        }),
+      [`GET ${originB}/api/updates/manifest.json`]: () =>
+        new Response(JSON.stringify({ error: 'not_found' }), { status: 404 }),
+    });
+
+    const controller = createPcAppWebBundleController({
+      userDataDir: tempDir,
+      fetchImpl: fetchMock,
+      cooldownMs: 0,
+      sendToRenderer: (_ch, status) => events.push(`${status.origin}:${status.state}`),
+    });
+
+    // Stage v1 into pending; active stays null until promoted
+    const st1 = await controller.checkAndStageOrigin(originA);
+    expect(st1.state).toBe('downloaded');
+    expect(st1.version).toBe(1);
+    expect(controller.hasActiveBundle(originA)).toBe(false);
+    expect(controller.resolveBundleAsset(originA, '/')).toBeNull();
+
+    // Repeat check when pending already matches does not re-download
+    const st1Repeat = await controller.checkAndStageOrigin(originA);
+    expect(st1Repeat.state).toBe('downloaded');
+    expect(bundleDownloadCount).toBe(1);
+
+    // Promote v1 -> active
+    expect(controller.promotePendingForOrigin(originA)).toBe(true);
+    expect(controller.hasActiveBundle(originA)).toBe(true);
+    const rootAsset = controller.resolveBundleAsset(originA, '/');
+    expect(rootAsset?.isHtml).toBe(true);
+    expect(rootAsset?.cspHeader).toBe("default-src 'self'; frame-src 'self'");
+    expect(controller.resolveBundleAsset(originA, '/assets/v1.js')?.isImmutable).toBe(true);
+    // Server routes and missing paths must never resolve from local bundle
+    expect(controller.resolveBundleAsset(originA, '/api/should-never-serve.json')).toBeNull();
+    expect(controller.resolveBundleAsset(originA, '/open')).toBeNull();
+    expect(controller.resolveBundleAsset(originA, '/doc-share/123')).toBeNull();
+    expect(controller.resolveBundleAsset(originA, '/assets/missing.js')).toBeNull();
+
+    // Reject symlinks planted directly inside active dir
+    const originDir = path.join(tempDir, 'web-bundles', readdirSync(path.join(tempDir, 'web-bundles'))[0]!);
+    const activeDirName = JSON.parse(
+      readFileSync(path.join(originDir, 'state.json'), 'utf8'),
+    ).active.dirName;
+    symlinkSync('/etc/passwd', path.join(originDir, activeDirName, 'evil-link.txt'));
+    expect(controller.resolveBundleAsset(originA, '/evil-link.txt')).toBeNull();
+
+    // Cross-origin bundle URL in manifest is rejected (treated unavailable), active v1 stays intact
+    manifestA = { ...manifestA, version: 2, sha256: sha256Hex(zipV2), url: 'https://evil.example.com/bundle.zip' };
+    const stCross = await controller.checkAndStageOrigin(originA);
+    expect(stCross.state).toBe('unavailable');
+    expect(controller.resolveBundleAsset(originA, '/assets/v1.js')).not.toBeNull();
+
+    // SHA-256 mismatch leaves active v1 untouched and cleans temp zip
+    manifestA = {
+      ...manifestA,
+      version: 2,
+      sha256: 'f'.repeat(64),
+      url: '/api/updates/bundle.zip',
+    };
+    currentZipA = zipV2;
+    const stBadHash = await controller.checkAndStageOrigin(originA);
+    expect(stBadHash.state).toBe('error');
+    expect(stBadHash.error).toMatch(/SHA-256/i);
+    expect(readdirSync(originDir).some((f) => f.endsWith('.zip'))).toBe(false);
+    expect(controller.resolveBundleAsset(originA, '/assets/v1.js')).not.toBeNull();
+
+    // Valid v2 downloads into pending while active v1 stays intact mid-session
+    manifestA = { ...manifestA, sha256: sha256Hex(zipV2) };
+    const st2 = await controller.checkAndStageOrigin(originA);
+    expect(st2.state).toBe('downloaded');
+    expect(st2.pendingVersion).toBe(2);
+    expect(st2.activeVersion).toBe(1);
+    expect(controller.resolveBundleAsset(originA, '/assets/v1.js')).not.toBeNull();
+    expect(controller.resolveBundleAsset(originA, '/assets/v2.js')).toBeNull();
+
+    // Promote v2 -> active cleans old v1 dir and switches active files
+    expect(controller.promotePendingForOrigin(originA)).toBe(true);
+    expect(controller.resolveBundleAsset(originA, '/assets/v2.js')).not.toBeNull();
+    expect(controller.resolveBundleAsset(originA, '/assets/v1.js')).toBeNull();
+
+    // Server B without manifest returns unavailable and never shares originA cache
+    const stB = await controller.checkAndStageOrigin(originB);
+    expect(stB.state).toBe('unavailable');
+    expect(controller.hasActiveBundle(originB)).toBe(false);
+    expect(events.some((e) => e.startsWith(`${originA}:downloaded`))).toBe(true);
+  });
+
+  it('wires session.protocol.handle, reload promotion, Cmd+Shift+R force-reload bypass, and did-fail-load recovery in shell.ts', async () => {
+    const origin = 'https://desk.im.codes';
+    const zipV1 = buildZipBuffer([
+      { name: 'index.html', data: '<!doctype html><html><body>bundle-v1</body></html>' },
+      { name: 'assets/main.js', data: 'console.log("bundle-v1");' },
+    ]);
+    const zipV2 = buildZipBuffer([
+      { name: 'index.html', data: '<!doctype html><html><body>bundle-v2</body></html>' },
+      { name: 'assets/main.js', data: 'console.log("bundle-v2");' },
+    ]);
+
+    let manifest = {
+      version: 1,
+      versionSource: 'ci',
+      edition: 'public',
+      sha256: sha256Hex(zipV1),
+      url: '/api/updates/bundle.zip',
+      buildTime: '2026-12-09T11:00:00Z',
+    };
+    let zipPayload = zipV1;
+
+    const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
+    const sessionFetchCalls: Array<{ url: string; method: string; bypass: boolean }> = [];
+    const sessionFetchMock = vi.fn(async (input: Request | string, init?: { bypassCustomProtocolHandlers?: boolean }) => {
+      const req = typeof input === 'string' ? new Request(input) : input;
+      sessionFetchCalls.push({
+        url: req.url,
+        method: req.method,
+        bypass: Boolean(init?.bypassCustomProtocolHandlers),
+      });
+      return new Response('live-network', {
+        status: 200,
+        headers: { 'Set-Cookie': 'rcc_session=abc; HttpOnly' },
+      });
+    });
+
+    const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    const ipcMain: PcAppIpcMainLike = {
+      handle: (channel, listener) => {
+        ipcHandlers.set(channel, listener);
+      },
+      removeHandler: (channel) => {
+        ipcHandlers.delete(channel);
+      },
+    };
+
+    const webContentsEmitter = new EventEmitter();
+    let currentUrl = '';
+    const mainFrame = { url: origin, parent: null };
+    const reloadSpy = vi.fn();
+    const reloadIgnoringCacheSpy = vi.fn();
+    const sentEvents: Array<{ channel: string; payload: unknown }> = [];
+    const menuItems: Array<{ id?: string; click?: () => void }> = [];
+
+    const win: ShellWindowLike = {
+      isDestroyed: () => false,
+      on: vi.fn(),
+      loadURL: async (nextUrl: string) => {
+        currentUrl = nextUrl;
+      },
+      webContents: Object.assign(webContentsEmitter, {
+        getURL: () => currentUrl,
+        mainFrame,
+        setWindowOpenHandler: vi.fn(),
+        reload: reloadSpy,
+        reloadIgnoringCache: reloadIgnoringCacheSpy,
+        toggleDevTools: vi.fn(),
+        send: (channel: string, payload: unknown) => {
+          sentEvents.push({ channel, payload });
+        },
+        session: Object.assign(new EventEmitter(), {
+          setPermissionRequestHandler: vi.fn(),
+          setPermissionCheckHandler: vi.fn(),
+          protocol: {
+            handle: (scheme: string, handler: (req: Request) => Response | Promise<Response>) => {
+              protocolHandlers.set(scheme, handler);
+            },
+          },
+          fetch: sessionFetchMock,
+        }),
+      }),
+    };
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain,
+      webBundleDeps: {
+        cooldownMs: 0,
+        fetchImpl: createBundleFetchMock({
+          [`GET ${origin}/api/updates/manifest.json`]: () =>
+            new Response(JSON.stringify(manifest), { status: 200 }),
+          [`GET ${origin}/api/updates/bundle.zip`]: () =>
+            new Response(new Uint8Array(zipPayload), { status: 200 }),
+          [`HEAD ${origin}/`]: () =>
+            new Response(null, {
+              status: 200,
+              headers: { 'Content-Security-Policy': "default-src 'self'; frame-src 'self'" },
+            }),
+        }),
+      },
+      createMainWindow: () => win,
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: (template) => {
+        menuItems.length = 0;
+        const walk = (items: Array<{ id?: string; click?: () => void; submenu?: unknown[] }>) => {
+          for (const item of items) {
+            menuItems.push(item);
+            if (Array.isArray(item.submenu)) walk(item.submenu as typeof items);
+          }
+        };
+        walk(template as Array<{ id?: string; click?: () => void; submenu?: unknown[] }>);
+      },
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(() => undefined),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+      promptAddServer: vi.fn(async () => null),
+    });
+
+    await shell.addAndSelectServer(origin, 'Desk');
+    expect(protocolHandlers.has('https')).toBe(true);
+    expect(protocolHandlers.has('http')).toBe(true);
+
+    // First load triggers background stage of v1
+    webContentsEmitter.emit('did-finish-load');
+    await vi.waitFor(() => {
+      expect(shell.webBundle.getStatus(origin).state).toBe('downloaded');
+    });
+    expect(sentEvents.some((e) => e.channel === PC_APP_WEB_BUNDLE_CHANNELS.event)).toBe(true);
+
+    // Mid-session before reload: active is still null, so protocol handler passes through to network
+    const httpsHandler = protocolHandlers.get('https')!;
+    const liveHtmlRes = await httpsHandler(new Request(`${origin}/`));
+    expect(await liveHtmlRes.text()).toBe('live-network');
+    expect(sessionFetchCalls.at(-1)?.bypass).toBe(true);
+
+    // Triggering menu Reload promotes pending v1 -> active BEFORE reload()
+    const reloadItem = menuItems.find((m) => m.id === 'view:reload');
+    reloadItem?.click?.();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(shell.webBundle.hasActiveBundle(origin)).toBe(true);
+
+    // Now `/` and `/assets/main.js` serve directly from local disk with CSP + loopback frame-src!
+    const localHtmlRes = await httpsHandler(new Request(`${origin}/`));
+    expect(await localHtmlRes.text()).toContain('bundle-v1');
+    expect(localHtmlRes.headers.get('content-security-policy')).toContain('http://127.0.0.1:*');
+    const localJsRes = await httpsHandler(new Request(`${origin}/assets/main.js`));
+    expect(await localJsRes.text()).toContain('bundle-v1');
+    expect(localJsRes.headers.get('cache-control')).toContain('immutable');
+
+    // `/api/*`, POST, and other origins ALWAYS pass through via session.fetch with bypassCustomProtocolHandlers
+    await httpsHandler(new Request(`${origin}/api/auth/user/me`));
+    expect(sessionFetchCalls.at(-1)).toEqual({
+      url: `${origin}/api/auth/user/me`,
+      method: 'GET',
+      bypass: true,
+    });
+    await httpsHandler(new Request(`${origin}/`, { method: 'POST', body: 'x' }));
+    expect(sessionFetchCalls.at(-1)?.method).toBe('POST');
+    await httpsHandler(new Request('https://other.example.com/'));
+    expect(sessionFetchCalls.at(-1)?.url).toBe('https://other.example.com/');
+
+    // Force Reload (Cmd+Shift+R) bypasses local active bundle until next did-finish-load
+    const forceReloadItem = menuItems.find((m) => m.id === 'view:force-reload');
+    forceReloadItem?.click?.();
+    expect(reloadIgnoringCacheSpy).toHaveBeenCalledTimes(1);
+    const forcedRes = await httpsHandler(new Request(`${origin}/`));
+    expect(await forcedRes.text()).toBe('live-network');
+    webContentsEmitter.emit('did-finish-load');
+    const restoredRes = await httpsHandler(new Request(`${origin}/`));
+    expect(await restoredRes.text()).toContain('bundle-v1');
+
+    // Stage v2 in background, then apply via trusted IPC applyAndReload
+    manifest = { ...manifest, version: 2, sha256: sha256Hex(zipV2) };
+    zipPayload = zipV2;
+    await shell.webBundle.checkAndStageOrigin(origin, { force: true });
+    expect(shell.webBundle.getStatus(origin).pendingVersion).toBe(2);
+
+    const untrustedApply = await ipcHandlers.get(PC_APP_WEB_BUNDLE_CHANNELS.applyAndReload)?.({
+      sender: {},
+    });
+    expect(untrustedApply).toEqual({ ok: false });
+
+    const trustedApply = await ipcHandlers.get(PC_APP_WEB_BUNDLE_CHANNELS.applyAndReload)?.({
+      sender: win.webContents,
+      senderFrame: mainFrame,
+    });
+    expect(trustedApply).toEqual({ ok: true });
+    expect(reloadSpy).toHaveBeenCalledTimes(2);
+    const v2HtmlRes = await httpsHandler(new Request(`${origin}/`));
+    expect(await v2HtmlRes.text()).toContain('bundle-v2');
+
+    // ERR_ABORTED (-3) or subframe did-fail-load does NOT invalidate active bundle
+    webContentsEmitter.emit('did-fail-load', {}, -3, 'ERR_ABORTED', `${origin}/`, true);
+    webContentsEmitter.emit('did-fail-load', {}, -2, 'ERR_FAILED', `${origin}/sub`, false);
+    expect(shell.webBundle.hasActiveBundle(origin)).toBe(true);
+
+    // Main-frame load failure invalidates broken active bundle cleanly
+    webContentsEmitter.emit('did-fail-load', {}, -2, 'ERR_FAILED', `${origin}/`, true);
+    expect(shell.webBundle.hasActiveBundle(origin)).toBe(false);
+
+    await shell.dispose();
+  });
+});

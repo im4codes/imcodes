@@ -204,6 +204,32 @@ export interface PcAppDeepLinkBridge {
   subscribe?: (listener: (rawUrl: string) => void) => () => void;
 }
 
+export type PcAppWebBundleState =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'downloaded'
+  | 'up_to_date'
+  | 'unavailable'
+  | 'error';
+
+export interface PcAppWebBundleStatus {
+  state: PcAppWebBundleState;
+  origin: string | null;
+  version: number | null;
+  activeVersion: number | null;
+  pendingVersion: number | null;
+  buildTime: string | null;
+  error: string | null;
+}
+
+export interface PcAppWebBundleBridge {
+  getStatus?: () => Promise<PcAppWebBundleStatus>;
+  check?: () => Promise<PcAppWebBundleStatus>;
+  applyAndReload?: (options?: { bypassActiveIfNoPending?: boolean }) => Promise<{ ok: boolean }>;
+  subscribe?: (listener: (status: PcAppWebBundleStatus) => void) => () => void;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
@@ -214,6 +240,7 @@ export interface PcAppBridge {
   auth?: PcAppAuthBridge;
   localTunnel?: PcAppLocalTunnelBridge;
   localNode?: PcAppLocalNodeBridge;
+  webBundle?: PcAppWebBundleBridge;
   deepLink?: PcAppDeepLinkBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;

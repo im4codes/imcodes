@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   BindCoordinator,
@@ -74,6 +75,11 @@ import {
   type PcAppIpcMainLike,
   type PcAppVoiceControllerDeps,
 } from './voice-ipc.js';
+import {
+  createPcAppWebBundleController,
+  type PcAppWebBundleController,
+  type PcAppWebBundleControllerDeps,
+} from './web-bundle.js';
 
 export const DOCS_HELP_URL = 'https://docs.im.codes';
 
@@ -89,6 +95,16 @@ export interface ShellWindowLike extends TrustedWindowLike {
     session: SecuritySessionLike & {
       cookies?: CookiesChangeEventLike;
       clearStorageData?(options?: { origin?: string }): Promise<void>;
+      protocol?: {
+        handle(
+          scheme: string,
+          handler: (request: Request) => Response | Promise<Response>,
+        ): void;
+      };
+      fetch?(
+        input: Request | string,
+        init?: RequestInit & { bypassCustomProtocolHandlers?: boolean },
+      ): Promise<Response>;
       webRequest?: {
         onHeadersReceived(
           listener: (
@@ -202,6 +218,7 @@ export interface PcAppShellDeps {
       'arch' | 'env' | 'tempRoot' | 'identityPaths' | 'fetchImpl' | 'runCommand' | 'isRoot' | 'pollAttempts' | 'pollIntervalMs'
     >
   >;
+  webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
 }
 
@@ -216,6 +233,7 @@ export interface PcAppShellInstance {
   auth: PcAppAuthController;
   tcpTunnel: PcAppTcpTunnelController;
   localNode: PcAppLocalNodeController;
+  webBundle: PcAppWebBundleController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
@@ -246,6 +264,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const controller = new TrustedOriginController(store, () => mainWindow);
   let localNodeControllerRef: PcAppLocalNodeController | null = null;
   let deepLinkControllerRef: PcAppDeepLinkController | null = null;
+  let bypassLocalBundleOnce = false;
   const bind = new BindCoordinator({
     keptBindingStorePath: path.join(deps.userDataDir, 'kept-bindings.json'),
     ...(deps.bindDeps ?? {}),
@@ -296,6 +315,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const selectTrustedServer = async (origin: string): Promise<string> => {
+    bypassLocalBundleOnce = false;
+    webBundle.promotePendingForOrigin(origin);
     localNodeControllerRef?.invalidateOriginContext();
     try {
       return await controller.selectServer(origin);
@@ -540,11 +561,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onRemoveServer: (origin) => void handleRemoveServer(origin),
       onReload: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
+          const origin = controller.currentTrustedOrigin();
+          if (origin) {
+            webBundle.promotePendingForOrigin(origin);
+          }
           mainWindow.webContents.reload();
         }
       },
       onForceReload: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
+          bypassLocalBundleOnce = true;
           mainWindow.webContents.reloadIgnoringCache();
         }
       },
@@ -697,6 +723,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
   });
   const cspHookedSessions = new WeakSet<object>();
+  const protocolHookedSessions = new WeakSet<object>();
   const localNodeController = createPcAppLocalNodeController({
     platform: deps.platform,
     isTrustedSender: isTrustedMainWindowTopFrameSender,
@@ -739,6 +766,25 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
   });
   deepLinkControllerRef = deepLinkController;
+  const webBundle = createPcAppWebBundleController({
+    userDataDir: deps.userDataDir,
+    getCurrentOrigin: () => controller.currentTrustedOrigin(),
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    onApplyAndReload: (origin, options) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      const promoted = webBundle.promotePendingForOrigin(origin);
+      if (!promoted && options?.bypassActiveIfNoPending) {
+        bypassLocalBundleOnce = true;
+      }
+      mainWindow.webContents.reload();
+      return true;
+    },
+    ...(deps.webBundleDeps ?? {}),
+  });
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
@@ -748,6 +794,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     authController.registerIpc(deps.ipcMain);
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
+    webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -798,6 +845,71 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       externalDocsHosts: deps.externalDocsHosts,
       isAllowedSubframeUrl: (targetUrl) => tcpTunnelController.isAllowedLoopbackUrl(targetUrl),
     });
+
+    const ses = win.webContents.session;
+    const sesProtocol = ses.protocol;
+    const sesFetch = ses.fetch;
+    if (
+      sesProtocol
+      && typeof sesProtocol.handle === 'function'
+      && typeof sesFetch === 'function'
+      && !protocolHookedSessions.has(ses)
+    ) {
+      protocolHookedSessions.add(ses);
+      const handleProtocolRequest = async (request: Request): Promise<Response> => {
+        const bypass = () => sesFetch.call(ses, request, { bypassCustomProtocolHandlers: true });
+        if (bypassLocalBundleOnce) {
+          return bypass();
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return bypass();
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(request.url);
+        } catch {
+          return bypass();
+        }
+        const activeOrigin = controller.getActiveOrigin();
+        const trustedOrigins = store.trustedOrigins();
+        if (!activeOrigin || parsed.origin !== activeOrigin || !trustedOrigins.has(parsed.origin)) {
+          return bypass();
+        }
+        const asset = webBundle.resolveBundleAsset(parsed.origin, parsed.pathname);
+        if (!asset) {
+          return bypass();
+        }
+        try {
+          const data = await readFile(asset.filePath);
+          const headers: Record<string, string> = {
+            'Content-Type': asset.contentType,
+            'Content-Length': String(data.byteLength),
+          };
+          if (asset.isHtml) {
+            headers['Cache-Control'] = 'no-store';
+            headers['X-Frame-Options'] = 'DENY';
+            headers['X-Content-Type-Options'] = 'nosniff';
+            headers['Referrer-Policy'] = 'no-referrer';
+            headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()';
+            if (asset.cspHeader) {
+              headers['Content-Security-Policy'] = appendLoopbackFrameSrcToCsp(asset.cspHeader);
+            }
+          } else if (asset.isImmutable) {
+            headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+          } else {
+            headers['Cache-Control'] = 'no-cache';
+          }
+          return new Response(request.method === 'HEAD' ? null : new Uint8Array(data), {
+            status: 200,
+            headers,
+          });
+        } catch {
+          return bypass();
+        }
+      };
+      sesProtocol.handle('https', handleProtocolRequest);
+      sesProtocol.handle('http', handleProtocolRequest);
+    }
 
     if (win.webContents.session.webRequest && !cspHookedSessions.has(win.webContents.session)) {
       cspHookedSessions.add(win.webContents.session);
@@ -927,13 +1039,33 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     win.webContents.on('did-finish-load', () => {
+      bypassLocalBundleOnce = false;
       const origin = controller.currentTrustedOrigin();
       if (origin) {
         void syncLocaleFromOriginCookies(origin);
+        void webBundle.checkAndStageOrigin(origin);
       }
       deepLinkController.onDidFinishLoad(origin);
       localNodeController.notifyChanged();
     });
+
+    (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
+      'did-fail-load',
+      (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+        bypassLocalBundleOnce = false;
+        if (isMainFrame === false || errorCode === -3) return;
+        const activeOrigin = controller.getActiveOrigin();
+        if (!activeOrigin || !webBundle.hasActiveBundle(activeOrigin)) return;
+        if (typeof validatedURL === 'string' && validatedURL) {
+          try {
+            if (new URL(validatedURL).origin !== activeOrigin) return;
+          } catch {
+            return;
+          }
+        }
+        webBundle.invalidateActiveForOrigin(activeOrigin);
+      },
+    );
 
     win.webContents.on('focus', () => {
       if (win.isDestroyed()) return;
@@ -1016,6 +1148,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         authController.unregisterIpc(deps.ipcMain);
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
+        webBundle.unregisterIpc(deps.ipcMain);
       }
     })();
     return disposePromise;
@@ -1032,6 +1165,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     auth: authController,
     tcpTunnel: tcpTunnelController,
     localNode: localNodeController,
+    webBundle,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,
@@ -1044,7 +1178,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       deepLinkController.clearPending();
       await ensureWindow();
       const saved = store.addServer(rawUrl, label);
-      const origin = await controller.selectServer(saved.origin);
+      const origin = await selectTrustedServer(saved.origin);
       rebuildMenu();
       return origin;
     },
