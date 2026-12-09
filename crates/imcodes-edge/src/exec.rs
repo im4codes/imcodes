@@ -189,6 +189,17 @@ fn clamp_timeout_ms(raw: Option<&Value>) -> u64 {
     }
 }
 
+fn default_shell() -> &'static str {
+    #[cfg(windows)]
+    {
+        "powershell"
+    }
+    #[cfg(not(windows))]
+    {
+        "sh"
+    }
+}
+
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
     let mut cmd = match shell {
         "bash" => {
@@ -545,9 +556,10 @@ async fn execute_single_with_pipe_drain(
         return error_result(correlation_id, "cancelled", 0);
     }
     let started = Instant::now();
-    let shell = match cmd.get("shell").and_then(|v| v.as_str()) {
-        Some(s) => s,
-        None => return error_result(correlation_id, "missing_shell", 0),
+    let shell = match cmd.get("shell") {
+        None | Some(Value::Null) => default_shell(),
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return error_result(correlation_id, "invalid_shell", 0),
     };
     let command = match cmd.get("command").and_then(|v| v.as_str()) {
         Some(c) if c.len() <= REMOTE_EXEC_MAX_COMMAND_BYTES => c,
@@ -1078,5 +1090,95 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(worker.active_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn defaults_absent_or_null_shell_and_rejects_invalid_or_non_string_shells() {
+        let worker = MachineExecWorker::new();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Omitted shell defaults to OS default (`sh` on non-Windows, `powershell` on Windows)
+        let (tx_omitted, mut rx_omitted) = mpsc::unbounded_channel();
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-shell-omitted",
+                    "command": "echo ok-omitted",
+                    "timeoutMs": 5_000
+                }),
+                tx_omitted,
+                auth_rx.clone(),
+            )
+            .await;
+        let mut omitted_result = None;
+        while let Some(msg) = rx_omitted.recv().await {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-shell-omitted" {
+                omitted_result = Some(msg);
+                break;
+            }
+        }
+        let omitted_res = omitted_result.expect("omitted shell result");
+        assert_eq!(omitted_res["ok"], true);
+        assert_eq!(omitted_res["exitCode"], 0);
+
+        // 2. Explicit null shell also defaults cleanly
+        let (tx_null, mut rx_null) = mpsc::unbounded_channel();
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-shell-null",
+                    "shell": null,
+                    "command": "echo ok-null",
+                    "timeoutMs": 5_000
+                }),
+                tx_null,
+                auth_rx.clone(),
+            )
+            .await;
+        let mut null_result = None;
+        while let Some(msg) = rx_null.recv().await {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-shell-null" {
+                null_result = Some(msg);
+                break;
+            }
+        }
+        let null_res = null_result.expect("null shell result");
+        assert_eq!(null_res["ok"], true);
+        assert_eq!(null_res["exitCode"], 0);
+
+        // 3. Empty string "", unknown string "zsh", and non-string shell 123 fail closed
+        for (cid, shell_val, expected_err) in [
+            ("corr-shell-empty", json!(""), "invalid_shell:"),
+            ("corr-shell-unknown", json!("zsh"), "invalid_shell:zsh"),
+            ("corr-shell-num", json!(123), "invalid_shell"),
+        ] {
+            let (tx_bad, mut rx_bad) = mpsc::unbounded_channel();
+            worker
+                .dispatch(
+                    json!({
+                        "type": "machine.exec",
+                        "correlationId": cid,
+                        "shell": shell_val,
+                        "command": "echo nope",
+                        "timeoutMs": 5_000
+                    }),
+                    tx_bad,
+                    auth_rx.clone(),
+                )
+                .await;
+            let mut bad_result = None;
+            while let Some(msg) = rx_bad.recv().await {
+                if msg["type"] == "machine.exec_result" && msg["correlationId"] == cid {
+                    bad_result = Some(msg);
+                    break;
+                }
+            }
+            let bad_res = bad_result.expect("bad shell result");
+            assert_eq!(bad_res["ok"], false);
+            assert_eq!(bad_res["error"], expected_err);
+        }
+        worker.wait_until_idle_for_test().await;
     }
 }

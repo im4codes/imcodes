@@ -93,6 +93,7 @@ import {
   REMOTE_EXEC_MAX_ERROR_BYTES,
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   MACHINE_LIST_MAX_ITEMS,
+  defaultRemoteExecShellForOs,
   utf8ByteLength,
   type NodeRole,
   type EnrollmentOs,
@@ -4441,6 +4442,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const probe = await deps.machineDeps.execRemote({
               machine: profile.target,
               command: 'echo imcodes-verification',
+              shell: defaultRemoteExecShellForOs(target.os),
               timeoutMs: 10_000,
             });
             status = probe.outcome === REMOTE_EXEC_OUTCOMES[2] && probe.exitCode === 0

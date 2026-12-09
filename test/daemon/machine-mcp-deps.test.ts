@@ -1379,4 +1379,37 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     });
     expect(setMembership).toHaveBeenCalledTimes(1);
   });
+
+  it('defaults omitted shell from target OS (powershell on win, sh on mac/linux/unknown) and preserves explicit shell overrides', async () => {
+    const exec = vi.fn(async () => ({ outcome: 'completed' as const, ok: true, exitCode: 0, stdout: 'ok' }));
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [
+        m({ serverId: 'srv-win', nodeId: '1000000001', os: 'win' }),
+        m({ serverId: 'srv-mac', nodeId: '1000000002', os: 'mac' }),
+        m({ serverId: 'srv-lin', nodeId: '1000000003', os: 'linux' }),
+        m({ serverId: 'srv-unk', nodeId: '1000000004', os: undefined }),
+      ],
+      execRemote: exec as never,
+    });
+
+    await deps.execRemote({ machine: '1000000001', command: 'echo 1' });
+    expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-win', shell: 'powershell' }));
+
+    await deps.execRemote({ machine: '1000000002', command: 'echo 2' });
+    expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-mac', shell: 'sh' }));
+
+    await deps.execRemote({ machine: '1000000003', command: 'echo 3' });
+    expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-lin', shell: 'sh' }));
+
+    await deps.execRemote({ machine: '1000000004', command: 'echo 4' });
+    expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-unk', shell: 'sh' }));
+
+    // Explicit shell overrides remain untouched
+    await deps.execRemote({ machine: '1000000001', command: 'dir', shell: 'cmd' });
+    expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-win', shell: 'cmd' }));
+
+    await deps.execRemote({ machine: '1000000002', command: 'echo hi', shell: 'bash' });
+    expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-mac', shell: 'bash' }));
+  });
 });

@@ -22,7 +22,7 @@ import {
 } from '../../shared/shared-machine-authority.js';
 import type { RefreshSharedMachineAuthorityFn, RefreshSharedMachineAuthorityResult } from './shared-machine-authority.js';
 import { MACHINE_DENIAL_REASON, machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
-import { NODE_ROLE, type MachineExecHttpReason } from '../../shared/remote-exec.js';
+import { NODE_ROLE, defaultRemoteExecShellForOs, type MachineExecHttpReason } from '../../shared/remote-exec.js';
 import type { ComputerUseHttpReason } from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
@@ -582,6 +582,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           error: formatRemoteControlGuidanceMessage(`remote exec is disabled for "${machine}"`, { reason: 'exec_disabled' }),
         };
       }
+      const resolvedShell = shell ?? defaultRemoteExecShellForOs(target.os);
       const runExec = (authority: string | null) => exec({
         serverUrl: creds.serverUrl,
         sourceServerId: creds.serverId,
@@ -589,7 +590,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(authority ? { sharedMachineAuthority: authority } : {}),
         targetServerId: target.serverId,
         command,
-        ...(shell ? { shell } : {}),
+        shell: resolvedShell,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(signal ? { signal } : {}),
         ...(onOutput ? { onOutput } : {}),
