@@ -40,9 +40,11 @@ export interface ScheduleNativeProTrialOnboardingOptions {
   locale?: string | null;
   delayMs?: number;
   isDomBlocked?: () => boolean;
+  /** Synchronous latest-validity gate checked before status query and before markSeen/openTrialGuide. */
+  canProceed?: () => boolean;
   fetchProStatus: () => Promise<NativeProStatus>;
   onOpenTrialGuide: (locale?: string) => Promise<{ unlocked?: boolean; dismissed?: boolean }>;
-  onStatusResolved?: (status: NativeProStatus) => void;
+  onStatusResolved?: (status: NativeProStatus) => boolean | void;
   onUnlockedChange?: (unlocked: boolean) => void;
 }
 
@@ -136,20 +138,25 @@ export function scheduleNativeProTrialOnboarding(
   let timer: ReturnType<typeof setTimeout> | null = null;
   const delay = Math.max(0, options.delayMs ?? PRO_TRIAL_ONBOARDING_DELAY_MS);
   const checkDomBlocked = options.isDomBlocked ?? (() => isNativeProTrialDomBlocked());
+  const checkCanProceed = (): boolean => !cancelled && (options.canProceed ? options.canProceed() : true);
+  if (!checkCanProceed()) {
+    return () => {};
+  }
 
   const arm = () => {
     if (cancelled) return;
     timer = setTimeout(() => {
       timer = null;
-      if (cancelled || hasSeenNativeProTrialGuide(cleanUserId)) return;
+      if (!checkCanProceed() || hasSeenNativeProTrialGuide(cleanUserId)) return;
       if (checkDomBlocked()) {
         arm();
         return;
       }
       const myGen = ++generation;
       void options.fetchProStatus().then(async (status) => {
-        if (cancelled || myGen !== generation) return;
-        options.onStatusResolved?.(status);
+        if (myGen !== generation || !checkCanProceed()) return;
+        const resolvedAccepted = options.onStatusResolved?.(status);
+        if (resolvedAccepted === false || myGen !== generation || !checkCanProceed()) return;
         if (hasSeenNativeProTrialGuide(cleanUserId)) return;
         if (checkDomBlocked()) {
           arm();
@@ -205,74 +212,128 @@ export function useNativeProTrialOnboarding(
     verified: false,
   }));
   const [manualSuppressVersion, setManualSuppressVersion] = useState(0);
-  const entitlementEpochRef = useRef(0);
-  const sessionsReadyRef = useRef(false);
-  sessionsReadyRef.current = options.sessionsLoaded && (options.mainSessionCount > 0 || options.subSessionCount > 0);
+  const [entitlementSeq, setEntitlementSeq] = useState(0);
 
   const cleanUserId = typeof options.userId === 'string' ? options.userId.trim() : '';
+  const latestGateRef = useRef({
+    userId: cleanUserId,
+    sessionsLoaded: options.sessionsLoaded,
+    mainSessionCount: options.mainSessionCount,
+    subSessionCount: options.subSessionCount,
+    hasBlockingUi: options.hasBlockingUi,
+  });
+  latestGateRef.current = {
+    userId: cleanUserId,
+    sessionsLoaded: options.sessionsLoaded,
+    mainSessionCount: options.mainSessionCount,
+    subSessionCount: options.subSessionCount,
+    hasBlockingUi: options.hasBlockingUi,
+  };
+
+  const latestStatusRef = useRef<NativeProStatus>(nativeProStatus);
+  const prevUserIdRef = useRef<string>(cleanUserId);
+  const invalidationEpochRef = useRef(0);
+  if (prevUserIdRef.current !== cleanUserId) {
+    prevUserIdRef.current = cleanUserId;
+    latestStatusRef.current = { unlocked: false, isTrialEligible: false, verified: false };
+    invalidationEpochRef.current += 1;
+  }
 
   useEffect(() => {
-    entitlementEpochRef.current += 1;
-    setNativeProStatus({ unlocked: false, isTrialEligible: false, verified: false });
+    invalidationEpochRef.current += 1;
+    const resetStatus: NativeProStatus = { unlocked: false, isTrialEligible: false, verified: false };
+    latestStatusRef.current = resetStatus;
+    setNativeProStatus(resetStatus);
     if (!hasNativeProPlugin() || !cleanUserId) return;
 
     const onEntitlementChanged = (ev: Event) => {
       const detail = (ev as CustomEvent<{ unlocked?: boolean; active?: boolean; trialEligible?: boolean; verified?: boolean }>).detail;
-      setNativeProStatus((prev) => {
-        const next = applyProEntitlementEvent(prev, detail);
-        if (next !== prev) entitlementEpochRef.current += 1;
-        return next;
-      });
+      const prev = latestStatusRef.current;
+      const next = applyProEntitlementEvent(prev, detail);
+      if (next !== prev) {
+        latestStatusRef.current = next;
+        // Synchronously invalidate any in-flight onboarding check upon unlock without waiting for passive cleanup.
+        // Harmless `{ unlocked: false }` updates do not bump invalidationEpochRef so normal onboarding is not lost.
+        if (next.unlocked) {
+          invalidationEpochRef.current += 1;
+        }
+        if (next.unlocked !== prev.unlocked) {
+          setEntitlementSeq((v) => v + 1);
+        }
+        setNativeProStatus(next);
+      }
     };
     const onProUiOpened = () => {
       markNativeProTrialGuideSeen(cleanUserId);
-      entitlementEpochRef.current += 1;
+      invalidationEpochRef.current += 1;
       setManualSuppressVersion((v) => v + 1);
-    };
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible' || !sessionsReadyRef.current) return;
-      const startEpoch = entitlementEpochRef.current;
-      void getNativeProStatus().then((status) => {
-        if (entitlementEpochRef.current !== startEpoch) return;
-        setNativeProStatus((prev) => (prev.unlocked && !status.unlocked ? prev : status));
-      }).catch(() => {});
     };
 
     window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
     window.addEventListener(PRO_UI_OPENED_EVENT, onProUiOpened);
-    document.addEventListener('visibilitychange', onVisible);
     return () => {
-      entitlementEpochRef.current += 1;
+      invalidationEpochRef.current += 1;
       window.removeEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
       window.removeEventListener(PRO_UI_OPENED_EVENT, onProUiOpened);
-      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [cleanUserId]);
 
   useEffect(() => {
-    const startEpoch = entitlementEpochRef.current;
+    const startEpoch = invalidationEpochRef.current;
+    const isStillValid = (): boolean => {
+      if (invalidationEpochRef.current !== startEpoch) return false;
+      if (latestStatusRef.current.unlocked) return false;
+      const gate = latestGateRef.current;
+      if (!hasNativeProPlugin()) return false;
+      if (!gate.userId || gate.userId !== cleanUserId) return false;
+      if (!gate.sessionsLoaded) return false;
+      if (gate.mainSessionCount <= 0 && gate.subSessionCount <= 0) return false;
+      if (gate.hasBlockingUi) return false;
+      if (hasSeenNativeProTrialGuide(cleanUserId)) return false;
+      return true;
+    };
+
     return scheduleNativeProTrialOnboarding({
       hasNativePro: hasNativeProPlugin(),
       userId: cleanUserId,
       sessionsLoaded: options.sessionsLoaded,
       mainSessionCount: options.mainSessionCount,
       subSessionCount: options.subSessionCount,
-      proUnlocked: nativeProStatus.unlocked,
+      proUnlocked: latestStatusRef.current.unlocked,
       hasBlockingUi: options.hasBlockingUi,
       locale: options.locale,
+      canProceed: isStillValid,
       fetchProStatus: getNativeProStatus,
       onOpenTrialGuide: openNativeProTrialGuide,
       onStatusResolved: (status) => {
-        if (entitlementEpochRef.current !== startEpoch) return;
-        setNativeProStatus((prev) => (prev.unlocked && !status.unlocked ? prev : status));
+        if (!isStillValid()) return false;
+        const prev = latestStatusRef.current;
+        const next = prev.unlocked && !status.unlocked ? prev : status;
+        latestStatusRef.current = next;
+        if (next.unlocked) {
+          invalidationEpochRef.current += 1;
+          if (next.unlocked !== prev.unlocked) {
+            setEntitlementSeq((v) => v + 1);
+          }
+        }
+        setNativeProStatus(next);
+        return !next.unlocked && next.verified;
       },
       onUnlockedChange: (unlocked) => {
-        entitlementEpochRef.current += 1;
-        setNativeProStatus((prev) => ({ ...prev, unlocked }));
+        const prev = latestStatusRef.current;
+        if (unlocked) {
+          invalidationEpochRef.current += 1;
+        }
+        latestStatusRef.current = { ...prev, unlocked };
+        if (unlocked !== prev.unlocked) {
+          setEntitlementSeq((v) => v + 1);
+        }
+        setNativeProStatus((curr) => ({ ...curr, unlocked }));
       },
     });
   }, [
     cleanUserId,
+    entitlementSeq,
     manualSuppressVersion,
     nativeProStatus.unlocked,
     options.hasBlockingUi,

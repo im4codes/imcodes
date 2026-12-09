@@ -132,14 +132,14 @@ export function applyProEntitlementEvent(
   if (!payload || typeof payload !== 'object') return prev;
   const hasExplicitBool = typeof payload.unlocked === 'boolean' || typeof payload.active === 'boolean';
   const hasTrialEligible = typeof payload.trialEligible === 'boolean';
-  if (!hasExplicitBool && !hasTrialEligible && payload.verified !== true) return prev;
+  if (!hasExplicitBool && !hasTrialEligible) return prev;
   const nextUnlocked = hasExplicitBool ? resolveProUnlockedFromPayload(payload) : prev.unlocked;
   return {
     ...prev,
     unlocked: nextUnlocked,
     ...(hasTrialEligible ? { isTrialEligible: payload.trialEligible } : {}),
-    // Never infer StoreKit verification solely from a false/unverified entitlement event.
-    verified: payload.verified === true ? true : prev.verified,
+    // Never infer StoreKit verification without an explicit boolean entitlement.
+    verified: hasExplicitBool && payload.verified === true ? true : prev.verified,
   };
 }
 
@@ -243,6 +243,11 @@ export async function getNativeProStatus(): Promise<NativeProStatus> {
   try {
     const res = await plugin.getProStatus();
     if (!res || typeof res !== 'object') {
+      return { unlocked: false, isTrialEligible: false, verified: false };
+    }
+    // Fail closed when neither unlocked nor active is an explicit boolean (e.g. `{ verified: true }`).
+    const hasExplicitBool = typeof res.unlocked === 'boolean' || typeof res.active === 'boolean';
+    if (!hasExplicitBool) {
       return { unlocked: false, isTrialEligible: false, verified: false };
     }
     const unlocked = resolveProUnlockedFromPayload(res);

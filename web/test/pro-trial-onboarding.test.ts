@@ -117,10 +117,14 @@ describe('pro-trial-onboarding gating, delayed status check, and DOM modal safet
     expect(getProStatus).not.toHaveBeenCalled();
     expect(openTrialGuide).not.toHaveBeenCalled();
 
-    // False entitlement event arrived while waiting -> still cannot promote verified or open unverified
+    // False or empty entitlement events while waiting must NOT skip/break normal onboarding or promote verified
     act(() => {
+      window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: {} }));
       window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: false } }));
+      // Visibility changes during the initial 6s settle window must NOT query getProStatus early
+      document.dispatchEvent(new Event('visibilitychange'));
     });
+    expect(getProStatus).not.toHaveBeenCalled();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
@@ -129,6 +133,51 @@ describe('pro-trial-onboarding gating, delayed status check, and DOM modal safet
     expect(getProStatus).toHaveBeenCalledTimes(1);
     expect(openTrialGuide).not.toHaveBeenCalled();
     expect(hasSeenNativeProTrialGuide('user-boot')).toBe(false);
+
+    // Missing unlocked/active boolean (`{ verified: true }` only) fails closed
+    getProStatus.mockResolvedValueOnce({ verified: true } as unknown as { unlocked: boolean; verified: boolean; isTrialEligible: boolean });
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-missing-bool',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'en',
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-missing-bool')).toBe(false);
+
+    // Harmless false/empty events during wait MUST preserve normal onboarding when status resolves verified non-Pro
+    getProStatus.mockResolvedValueOnce({ unlocked: false, verified: true, isTrialEligible: true });
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-false-event-ok',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'en',
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: false } }));
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: {} }));
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(getProStatus).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS - 2000);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).toHaveBeenCalledTimes(1);
+    expect(openTrialGuide).toHaveBeenLastCalledWith({ locale: 'en' });
 
     // Legacy plugin lacking getProStatus also fails closed
     vi.stubGlobal('Capacitor', {
@@ -149,11 +198,11 @@ describe('pro-trial-onboarding gating, delayed status check, and DOM modal safet
       await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
     });
     await flushMicrotasks();
-    expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(openTrialGuide).toHaveBeenCalledTimes(1);
     expect(hasSeenNativeProTrialGuide('user-legacy')).toBe(false);
   });
 
-  it('aborts pending getProStatus when proEntitlementChanged unlocked:true arrives or user logs out, and opens once per verified non-Pro user', async () => {
+  it('aborts pending getProStatus on same-tick unlocked:true without passive effect flush, and opens once per verified non-Pro user', async () => {
     let resolvePendingStatus: ((v: { unlocked: boolean; verified: boolean }) => void) | null = null;
     const getProStatus = vi.fn(() => new Promise<{ unlocked: boolean; verified: boolean }>((resolve) => {
       resolvePendingStatus = resolve;
@@ -183,17 +232,13 @@ describe('pro-trial-onboarding gating, delayed status check, and DOM modal safet
     expect(getProStatus).toHaveBeenCalledTimes(1);
     expect(resolvePendingStatus).toBeTruthy();
 
-    // Unlock event arrives WHILE getProStatus() is still in flight
-    act(() => {
-      window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: true } }));
-    });
-    expect(latestUnlocked).toBe(true);
-
-    // Late non-Pro resolution must NOT overwrite unlocked:true or open trial guide
+    // Same-tick race WITHOUT flushing Preact passive effects (`act`) between dispatchEvent and resolvePendingStatus
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: true } }));
     resolvePendingStatus!({ unlocked: false, verified: true });
     await flushMicrotasks();
     expect(latestUnlocked).toBe(true);
     expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-race-unlock')).toBe(false);
 
     // Pending status + logout race
     resolvePendingStatus = null;
@@ -315,7 +360,7 @@ describe('pro-trial-onboarding gating, delayed status check, and DOM modal safet
     markNativeProTrialGuideSeen('  ');
     expect(hasSeenNativeProTrialGuide(null)).toBe(false);
 
-    // Direct scheduler abort check
+    // Direct scheduler abort check + synchronous canProceed gate abort without cleanup
     const abortCancel = scheduleNativeProTrialOnboarding({
       hasNativePro: false,
       userId: 'u',
@@ -328,5 +373,34 @@ describe('pro-trial-onboarding gating, delayed status check, and DOM modal safet
       onOpenTrialGuide: openTrialGuide,
     });
     expect(() => abortCancel()).not.toThrow();
+
+    let stillValid = true;
+    let resolveGateStatus: ((v: { unlocked: boolean; isTrialEligible: boolean; verified: boolean }) => void) | null = null;
+    const gateFetchStatus = vi.fn(() => new Promise<{ unlocked: boolean; isTrialEligible: boolean; verified: boolean }>((r) => {
+      resolveGateStatus = r;
+    }));
+    const gateOpenGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
+    const cleanupGate = scheduleNativeProTrialOnboarding({
+      hasNativePro: true,
+      userId: 'user-sync-gate',
+      sessionsLoaded: true,
+      mainSessionCount: 1,
+      subSessionCount: 0,
+      proUnlocked: false,
+      hasBlockingUi: false,
+      canProceed: () => stillValid,
+      fetchProStatus: gateFetchStatus,
+      onOpenTrialGuide: gateOpenGuide,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    expect(gateFetchStatus).toHaveBeenCalledTimes(1);
+    stillValid = false;
+    resolveGateStatus!({ unlocked: false, isTrialEligible: true, verified: true });
+    await flushMicrotasks();
+    expect(gateOpenGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-sync-gate')).toBe(false);
+    cleanupGate();
   });
 });

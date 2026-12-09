@@ -2552,6 +2552,26 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       verified: false,
     });
 
+    // Verified without explicit unlocked/active boolean fails closed
+    getProStatus.mockResolvedValueOnce({
+      verified: true,
+      isTrialEligible: true,
+    } as unknown as { unlocked?: boolean; verified?: boolean; isTrialEligible?: boolean });
+    expect(await getNativeProStatus()).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
+
+    getProStatus.mockResolvedValueOnce({
+      unlocked: 'yes',
+      verified: true,
+    } as unknown as { unlocked?: boolean; verified?: boolean });
+    expect(await getNativeProStatus()).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
+
+    expect(
+      applyProEntitlementEvent(
+        { unlocked: false, isTrialEligible: false, verified: false },
+        { verified: true },
+      ),
+    ).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
+
     getProStatus.mockResolvedValueOnce({
       unlocked: false,
       isTrialEligible: true,
