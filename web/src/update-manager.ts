@@ -2095,7 +2095,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     );
     if (!provenanceSaved) {
       await deleteCandidateBundle();
-      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+      await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+        applyNow,
+        targetOrigin: normalizedServerOrigin,
+        targetEdition: remoteEdition,
+        expectedReadyEdition: remoteEdition,
+        generation,
+        knownActiveId: activeId,
+      });
       return;
     }
 

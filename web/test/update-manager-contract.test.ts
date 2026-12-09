@@ -3654,4 +3654,117 @@ describe('update manager', () => {
       window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
     }
   });
+
+  it('recovers Ready for staged candidate A when superseding candidate B fails provenance persistence for a higher version', async () => {
+    const storedByKey = new Map<string, string>();
+    let failNextCandidateProvenance = false;
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (failNextCandidateProvenance && key === 'deck_ota_bundle_meta:bundle-prov-fail-16') {
+        throw new Error('transient provenance write error');
+      }
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://prov-fail-conc.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+
+    let simNext: { id: string } | null = null;
+    let pausedInNext = false;
+    let releaseNext!: () => void;
+    getNextBundleMock.mockImplementation(async () => simNext);
+    nextBundleMock.mockImplementationOnce(async ({ id }: { id: string }) => {
+      pausedInNext = true;
+      await new Promise<void>((resolve) => {
+        releaseNext = resolve;
+      });
+      simNext = id === 'builtin' ? null : { id };
+    });
+    downloadMock
+      .mockResolvedValueOnce({ id: 'bundle-prov-ok-15' })
+      .mockResolvedValueOnce({ id: 'bundle-prov-fail-16' });
+
+    let manifestFetchCount = 0;
+    let secondManifestStarted = false;
+    let releaseSecondManifest!: () => void;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      manifestFetchCount += 1;
+      if (manifestFetchCount === 2) {
+        secondManifestStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseSecondManifest = resolve;
+        });
+        return {
+          ok: true,
+          json: async () => ({
+            version: 16,
+            sha256: 'b'.repeat(64),
+            url: '/api/updates/bundle.zip',
+            buildTime: '2026-12-07T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 15,
+          sha256: 'a'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-06T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      OTA_UPDATE_READY_EVENT,
+      getPendingOtaUpdateReady,
+      applyPendingOtaUpdate,
+    } = await import('../src/update-manager.js');
+
+    const readyDetails: Array<{ version: number; origin: string } | null> = [];
+    const listener = (ev: Event) => {
+      readyDetails.push((ev as CustomEvent<{ version: number; origin: string } | null>).detail);
+    };
+    window.addEventListener(OTA_UPDATE_READY_EVENT, listener);
+
+    try {
+      const initPromise = initUpdateManager();
+      await waitFor(() => expect(pausedInNext).toBe(true));
+
+      const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+      resume({ isActive: true });
+      await waitFor(() => expect(secondManifestStarted).toBe(true));
+
+      releaseNext();
+      await initPromise;
+      expect(getPendingOtaUpdateReady()).toBeNull();
+      expect(readyDetails).toEqual([]);
+
+      // Superseding check B fetches v16, fails provenance write, deletes orphan v16, AND restores Ready for v15!
+      failNextCandidateProvenance = true;
+      releaseSecondManifest();
+      await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-prov-fail-16' }));
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(15));
+      expect(readyDetails).toEqual([
+        { version: 15, buildTime: '2026-12-06T00:00:00.000Z', origin: 'https://prov-fail-conc.example.com' },
+      ]);
+      expect(await applyPendingOtaUpdate()).toBe(true);
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-prov-ok-15' });
+    } finally {
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
+    }
+  });
 });
