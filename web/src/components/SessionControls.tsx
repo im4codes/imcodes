@@ -3350,6 +3350,8 @@ interface ComposerTrailingActionsSectionProps {
   onPointerMoveVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
   onPointerUpVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
   onPointerCancelVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onPointerLeaveVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onLostPointerCaptureVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
   onContextMenuVoice: (e: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
   onClickVoice: () => void;
   onSend: () => void;
@@ -3373,6 +3375,8 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   onPointerMoveVoice,
   onPointerUpVoice,
   onPointerCancelVoice,
+  onPointerLeaveVoice,
+  onLostPointerCaptureVoice,
   onContextMenuVoice,
   onClickVoice,
   onSend,
@@ -3407,6 +3411,8 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
           onPointerMove={onPointerMoveVoice}
           onPointerUp={onPointerUpVoice}
           onPointerCancel={onPointerCancelVoice}
+          onPointerLeave={onPointerLeaveVoice}
+          onLostPointerCapture={onLostPointerCaptureVoice}
           onContextMenu={onContextMenuVoice}
           onClick={onClickVoice}
           disabled={inputDisabled}
@@ -3861,22 +3867,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const suppressComposerClickFocusRef = useRef(false);
   const suppressComposerClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const postVoiceHoldClickGuardUntilRef = useRef(0);
-  const suppressNextVoiceButtonClickRef = useRef(false);
-  const suppressNextVoiceButtonClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const embeddedVoicePressRef = useRef<{
+    status: 'idle' | 'active' | 'long_pressed' | 'cancelled';
     pointerId: number | null;
     startX: number;
     startY: number;
     timerId: ReturnType<typeof setTimeout> | null;
-    longPressed: boolean;
     pointerType: string;
+    suppressTrailingClick: boolean;
+    suppressTimerId: ReturnType<typeof setTimeout> | null;
   }>({
+    status: 'idle',
     pointerId: null,
     startX: 0,
     startY: 0,
     timerId: null,
-    longPressed: false,
     pointerType: '',
+    suppressTrailingClick: false,
+    suppressTimerId: null,
   });
   const lastEmbeddedTouchPointerTsRef = useRef(0);
   const suppressAutoDictateUntilBlurRef = useRef(false);
@@ -9697,29 +9705,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     openStandardVoiceOverlay();
   }, [openStandardVoiceOverlay, startInlineVoice, stopInlineVoice]);
 
-  const clearEmbeddedVoicePress = useCallback((options?: { keepLongPressed?: boolean }) => {
+  const cancelEmbeddedVoiceTimer = useCallback(() => {
     const press = embeddedVoicePressRef.current;
     if (press.timerId !== null) {
       clearTimeout(press.timerId);
       press.timerId = null;
     }
-    press.pointerId = null;
-    if (!options?.keepLongPressed) {
-      press.longPressed = false;
-      press.pointerType = '';
-    }
   }, []);
 
-  const armSuppressNextVoiceButtonClick = useCallback(() => {
-    suppressNextVoiceButtonClickRef.current = true;
-    if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-      clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
+  const clearEmbeddedVoiceClickSuppression = useCallback(() => {
+    const press = embeddedVoicePressRef.current;
+    if (press.suppressTimerId !== null) {
+      clearTimeout(press.suppressTimerId);
+      press.suppressTimerId = null;
     }
-    suppressNextVoiceButtonClickTimerRef.current = setTimeout(() => {
-      suppressNextVoiceButtonClickTimerRef.current = null;
-      suppressNextVoiceButtonClickRef.current = false;
+    press.suppressTrailingClick = false;
+  }, []);
+
+  const armEmbeddedVoiceClickSuppression = useCallback(() => {
+    const press = embeddedVoicePressRef.current;
+    press.suppressTrailingClick = true;
+    if (press.suppressTimerId !== null) {
+      clearTimeout(press.suppressTimerId);
+    }
+    press.suppressTimerId = setTimeout(() => {
+      press.suppressTimerId = null;
+      press.suppressTrailingClick = false;
     }, 400);
   }, []);
+
+  const clearEmbeddedVoicePress = useCallback((options?: { keepSuppression?: boolean }) => {
+    cancelEmbeddedVoiceTimer();
+    const press = embeddedVoicePressRef.current;
+    press.status = 'idle';
+    press.pointerId = null;
+    press.pointerType = '';
+    if (!options?.keepSuppression) {
+      clearEmbeddedVoiceClickSuppression();
+    }
+  }, [cancelEmbeddedVoiceTimer, clearEmbeddedVoiceClickSuppression]);
 
   const handleToggleAutoDictateFromMic = useCallback(() => {
     if (inputDisabledRef.current) return;
@@ -9742,90 +9766,141 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, [showAutoDictateToast, stopInlineVoice]);
 
+  const isClientPointOutsideButton = useCallback((el: HTMLButtonElement, clientX?: number, clientY?: number): boolean => {
+    if (typeof clientX !== 'number' || typeof clientY !== 'number') return false;
+    const rect = el.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
+  }, []);
+
   const handleEmbeddedVoicePointerDown = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
     if (inputDisabledRef.current) return;
     if (e.button !== undefined && e.button !== 0) return;
     e.preventDefault();
     clearEmbeddedVoicePress();
-    if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-      clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-      suppressNextVoiceButtonClickTimerRef.current = null;
-    }
-    suppressNextVoiceButtonClickRef.current = false;
 
     const press = embeddedVoicePressRef.current;
     const pointerType = e.pointerType ?? '';
     const pointerId = e.pointerId ?? null;
+    press.status = 'active';
     press.pointerId = pointerId;
     press.startX = e.clientX ?? 0;
     press.startY = e.clientY ?? 0;
-    press.longPressed = false;
     press.pointerType = pointerType;
     if (pointerType === 'touch') {
       lastEmbeddedTouchPointerTsRef.current = Date.now();
     } else {
       lastEmbeddedTouchPointerTsRef.current = 0;
     }
+    if (pointerId !== null && typeof e.currentTarget?.setPointerCapture === 'function') {
+      try {
+        e.currentTarget.setPointerCapture(pointerId);
+      } catch {
+        // Synthetic test events may lack an active browser pointerId.
+      }
+    }
     press.timerId = setTimeout(() => {
       const current = embeddedVoicePressRef.current;
       current.timerId = null;
-      if (current.pointerId !== pointerId || inputDisabledRef.current) return;
-      current.longPressed = true;
-      armSuppressNextVoiceButtonClick();
+      if (current.status !== 'active' || current.pointerId !== pointerId || inputDisabledRef.current) return;
+      current.status = 'long_pressed';
+      armEmbeddedVoiceClickSuppression();
       handleToggleAutoDictateFromMic();
     }, EMBEDDED_VOICE_LONG_PRESS_MS);
-  }, [armSuppressNextVoiceButtonClick, clearEmbeddedVoicePress, handleToggleAutoDictateFromMic]);
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress, handleToggleAutoDictateFromMic]);
 
   const handleEmbeddedVoicePointerMove = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
     const press = embeddedVoicePressRef.current;
-    if (press.timerId === null) return;
+    if (press.status !== 'active') return;
     if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
     const dx = (e.clientX ?? 0) - press.startX;
     const dy = (e.clientY ?? 0) - press.startY;
-    if (Math.hypot(dx, dy) > EMBEDDED_VOICE_LONG_PRESS_MOVE_TOLERANCE_PX) {
-      clearEmbeddedVoicePress();
+    const movedPastThreshold = Math.hypot(dx, dy) > EMBEDDED_VOICE_LONG_PRESS_MOVE_TOLERANCE_PX;
+    const leftBoundsOnPointer = (press.pointerType === 'mouse' || press.pointerType === 'pen')
+      && isClientPointOutsideButton(e.currentTarget, e.clientX, e.clientY);
+    if (movedPastThreshold || leftBoundsOnPointer) {
+      cancelEmbeddedVoiceTimer();
+      press.status = 'cancelled';
+      armEmbeddedVoiceClickSuppression();
     }
-  }, [clearEmbeddedVoicePress]);
+  }, [armEmbeddedVoiceClickSuppression, cancelEmbeddedVoiceTimer, isClientPointOutsideButton]);
 
   const handleEmbeddedVoicePointerUp = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
     if (e.button !== undefined && e.button !== 0) return;
     const press = embeddedVoicePressRef.current;
     if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerId !== null && typeof e.currentTarget?.hasPointerCapture === 'function') {
+      try {
+        if (e.currentTarget.hasPointerCapture(press.pointerId)) {
+          e.currentTarget.releasePointerCapture(press.pointerId);
+        }
+      } catch {
+        // Ignore synthetic events.
+      }
+    }
     if (press.pointerType === 'touch') {
       lastEmbeddedTouchPointerTsRef.current = Date.now();
     }
-    const wasLongPressed = press.longPressed;
-    const hadActivePress = press.pointerId !== null || press.timerId !== null || wasLongPressed;
-    clearEmbeddedVoicePress();
-    if (wasLongPressed) {
-      armSuppressNextVoiceButtonClick();
+    cancelEmbeddedVoiceTimer();
+    const prevStatus = press.status;
+    press.status = 'idle';
+    press.pointerId = null;
+    if (prevStatus === 'cancelled' || prevStatus === 'long_pressed') {
+      armEmbeddedVoiceClickSuppression();
       return;
     }
-    if (!hadActivePress || inputDisabledRef.current) return;
-    armSuppressNextVoiceButtonClick();
+    if (prevStatus !== 'active' || inputDisabledRef.current) return;
+    if (isClientPointOutsideButton(e.currentTarget, e.clientX, e.clientY)) {
+      armEmbeddedVoiceClickSuppression();
+      return;
+    }
+    armEmbeddedVoiceClickSuppression();
     handleVoiceButtonActivate();
-  }, [armSuppressNextVoiceButtonClick, clearEmbeddedVoicePress, handleVoiceButtonActivate]);
+  }, [armEmbeddedVoiceClickSuppression, cancelEmbeddedVoiceTimer, handleVoiceButtonActivate, isClientPointOutsideButton]);
 
   const handleEmbeddedVoicePointerCancel = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
     const press = embeddedVoicePressRef.current;
     if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
-    clearEmbeddedVoicePress();
-  }, [clearEmbeddedVoicePress]);
+    const hadGesture = press.status !== 'idle';
+    clearEmbeddedVoicePress({ keepSuppression: hadGesture });
+    if (hadGesture) {
+      armEmbeddedVoiceClickSuppression();
+    }
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoicePointerLeave = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.status !== 'active') return;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerId !== null && typeof e.currentTarget?.hasPointerCapture === 'function') {
+      try {
+        if (e.currentTarget.hasPointerCapture(press.pointerId)) return;
+      } catch {
+        // Ignore synthetic events.
+      }
+    }
+    clearEmbeddedVoicePress({ keepSuppression: true });
+    armEmbeddedVoiceClickSuppression();
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
+
+  const handleEmbeddedVoiceLostPointerCapture = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    const press = embeddedVoicePressRef.current;
+    if (press.status !== 'active') return;
+    if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    clearEmbeddedVoicePress({ keepSuppression: true });
+    armEmbeddedVoiceClickSuppression();
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
 
   const handleEmbeddedVoiceClick = useCallback(() => {
-    clearEmbeddedVoicePress({ keepLongPressed: true });
-    if (suppressNextVoiceButtonClickRef.current || embeddedVoicePressRef.current.longPressed) {
-      suppressNextVoiceButtonClickRef.current = false;
-      embeddedVoicePressRef.current.longPressed = false;
-      embeddedVoicePressRef.current.pointerType = '';
-      if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-        clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-        suppressNextVoiceButtonClickTimerRef.current = null;
-      }
+    cancelEmbeddedVoiceTimer();
+    const press = embeddedVoicePressRef.current;
+    if (press.suppressTrailingClick || press.status === 'cancelled' || press.status === 'long_pressed') {
+      clearEmbeddedVoicePress();
       return;
     }
+    clearEmbeddedVoicePress();
     handleVoiceButtonActivate();
-  }, [clearEmbeddedVoicePress, handleVoiceButtonActivate]);
+  }, [cancelEmbeddedVoiceTimer, clearEmbeddedVoicePress, handleVoiceButtonActivate]);
 
   const handleEmbeddedVoiceContextMenu = useCallback((e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
@@ -9833,7 +9908,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputDisabledRef.current) return;
     const press = embeddedVoicePressRef.current;
     if (
-      press.longPressed
+      press.status === 'long_pressed'
       || press.pointerType === 'touch'
       || (Date.now() - lastEmbeddedTouchPointerTsRef.current) < EMBEDDED_VOICE_TOUCH_CONTEXTMENU_GUARD_MS
     ) {
@@ -11401,11 +11476,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         clearTimeout(suppressComposerClickTimerRef.current);
         suppressComposerClickTimerRef.current = null;
       }
-      if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-        clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-        suppressNextVoiceButtonClickTimerRef.current = null;
-      }
-      suppressNextVoiceButtonClickRef.current = false;
       clearEmbeddedVoicePress();
       suppressComposerClickFocusRef.current = false;
       postVoiceHoldClickGuardUntilRef.current = 0;
@@ -16293,6 +16363,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onPointerMoveVoice={handleEmbeddedVoicePointerMove}
             onPointerUpVoice={handleEmbeddedVoicePointerUp}
             onPointerCancelVoice={handleEmbeddedVoicePointerCancel}
+            onPointerLeaveVoice={handleEmbeddedVoicePointerLeave}
+            onLostPointerCaptureVoice={handleEmbeddedVoiceLostPointerCapture}
             onContextMenuVoice={handleEmbeddedVoiceContextMenu}
             onClickVoice={handleEmbeddedVoiceClick}
             onSend={handleSend}

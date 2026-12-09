@@ -15097,7 +15097,7 @@ afterEach(() => {
 
       const dispatchMicPointer = (
         target: Element,
-        type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+        type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel' | 'pointerleave',
         opts: { pointerId?: number; button?: number; pointerType?: string; clientX?: number; clientY?: number } = {},
       ) => {
         const pascalMap = {
@@ -15105,10 +15105,11 @@ afterEach(() => {
           pointermove: 'PointerMove',
           pointerup: 'PointerUp',
           pointercancel: 'PointerCancel',
+          pointerleave: 'PointerLeave',
         } as const;
         const eventName = `on${type}` in target ? type : pascalMap[type];
         const ev = new MouseEvent(eventName, {
-          bubbles: true,
+          bubbles: type !== 'pointerleave',
           cancelable: true,
           button: opts.button ?? 0,
           clientX: opts.clientX ?? 20,
@@ -15126,20 +15127,42 @@ afterEach(() => {
         await vi.advanceTimersByTimeAsync(500);
         expect(saveUserPrefMock).not.toHaveBeenCalled();
 
-        // Touch move > 12px cancels hold without toggling OR activating tap
-        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 2, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
-        dispatchMicPointer(getEmbeddedMic(), 'pointermove', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20 });
+        // Exact Chromium counterexample: touch move > 12px -> hold 500ms -> pointerup -> compatibility click MUST NOT toggle OR activate voice
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 2, button: 0, pointerType: 'touch', clientX: 100, clientY: 100 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointermove', { pointerId: 2, pointerType: 'touch', clientX: 113, clientY: 100 });
         await vi.advanceTimersByTimeAsync(500);
-        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 2, button: 0, pointerType: 'touch', clientX: 40, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 2, button: 0, pointerType: 'touch', clientX: 113, clientY: 100 });
+        fireEvent.click(getEmbeddedMic(), { clientX: 113, clientY: 100 });
         expect(saveUserPrefMock).not.toHaveBeenCalled();
         expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
         expect(screen.queryByText('voice-overlay-send')).toBeNull();
 
-        // pointerCancel also cancels hold cleanly
+        // pointerCancel -> trailing compatibility click MUST NOT activate voice; subsequent fresh short tap MUST still work cleanly
         dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 3, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
         dispatchMicPointer(getEmbeddedMic(), 'pointercancel', { pointerId: 3, pointerType: 'touch' });
+        fireEvent.click(getEmbeddedMic());
         await vi.advanceTimersByTimeAsync(500);
         expect(saveUserPrefMock).not.toHaveBeenCalled();
+        expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+
+        // Mouse leaves button bounds (< 12px move near edge) and releases outside: waiting 500ms MUST NOT trigger long-press
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 31, button: 0, pointerType: 'mouse', clientX: 20, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointerleave', { pointerId: 31, pointerType: 'mouse', clientX: 25, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(saveUserPrefMock).not.toHaveBeenCalled();
+
+        // Fresh short tap right after cancelled/left presses activates voice cleanly once
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 32, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 32, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.click(getEmbeddedMic());
+        expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+        // Stop active voice before continuing long-press assertions
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 33, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 33, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.click(getEmbeddedMic());
+        expect(voiceOverlayMock.stopListening).toHaveBeenCalledTimes(1);
+        voiceOverlayMock.startListening?.mockClear();
+        voiceOverlayMock.stopListening?.mockClear();
 
         // Genuine touch long-press (>= 450ms) turns auto-dictation ON, dismisses prompt, shows toast, suppresses trailing contextmenu/click/VoiceOverlay
         dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 4, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
