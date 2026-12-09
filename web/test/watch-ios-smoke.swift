@@ -139,6 +139,27 @@ struct WatchIOSSmoke {
         let prepended = WatchConversationItem.merge(existing: merged, incoming: olderItems)
         assertCondition(prepended.map(\.eventId) == ["e0", "e1", "e2"], "older page merge should prepend in ts order")
 
+        // Preview truncation & paragraph chunking checks
+        let shortItem = WatchConversationItem(eventId: "short", sessionId: "deck_proj_brain", ts: 1, type: "assistant.text", text: "Short reply", isWarmCache: false)
+        let shortPreview = shortItem.timelinePreview()
+        assertCondition(!shortPreview.isTruncated && shortPreview.text == "Short reply", "short message must not truncate")
+
+        let manyLines = (1...15).map { "Line \($0)" }.joined(separator: "\n")
+        let lineBoundedItem = WatchConversationItem(eventId: "lines", sessionId: "deck_proj_brain", ts: 2, type: "assistant.text", text: manyLines, isWarmCache: false)
+        let linePreview = lineBoundedItem.timelinePreview()
+        assertCondition(linePreview.isTruncated && linePreview.text.hasSuffix("…"), "line-heavy message should collapse cleanly")
+        assertCondition(linePreview.text.split(separator: "\n").count <= WatchConversationItem.timelinePreviewMaxLines, "collapsed preview must respect max lines")
+
+        let longWords = String(repeating: "alpha beta gamma ", count: 60)
+        let longItem = WatchConversationItem(eventId: "long", sessionId: "deck_proj_brain", ts: 3, type: "assistant.text", text: longWords, isWarmCache: false)
+        let longPreview = longItem.timelinePreview()
+        assertCondition(longPreview.isTruncated && longPreview.totalCharacters == longWords.count, "long message preview should record total characters and truncate")
+        assertCondition(longPreview.text.count <= WatchConversationItem.timelinePreviewMaxChars + 1, "long message preview must respect char cap")
+
+        let cjkNoSpaces = String(repeating: "测试无空格长文本", count: 140)
+        let cjkChunks = WatchConversationItem.chunkTextForDisplay(cjkNoSpaces, maxChunkChars: 100)
+        assertCondition(cjkChunks.count > 1 && cjkChunks.allSatisfy { $0.count <= 100 } && cjkChunks.joined() == cjkNoSpaces, "CJK no-space text must split cleanly without data loss")
+
         print("watch-ios-smoke ok")
     }
 }

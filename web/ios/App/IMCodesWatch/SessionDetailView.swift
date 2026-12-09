@@ -22,35 +22,59 @@ struct SessionDetailView: View {
     @State private var isHoldingVoice = false
     @State private var voiceSwipeIntent: VoiceSwipeIntent = .none
     @State private var autoSendAfterVoice = false
-    @State private var voicePulse = false
     @State private var hasScrolledInitialLoad = false
     @State private var prevItemCount = 0
     @State private var prevLastItemId: String?
     @State private var isAtBottom = true
     @State private var unreadCount = 0
     @State private var scrollProxy: ScrollViewProxy?
+    @State private var expandedMessage: WatchConversationItem?
 
     private let quickReplies = ["Yes", "Continue", "Fix"]
     private let voiceSwipeThreshold: CGFloat = 28
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    header
-                    chatSection
-                    Divider()
-                    replyComposer
-                    quickReplySection
+            List {
+                header
+                    .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 4, trailing: 4))
+                    .listRowBackground(Color.clear)
 
-                    if let statusMessage {
-                        Text(statusMessage)
-                            .font(.system(size: 9))
-                            .foregroundStyle(statusMessage == "Sent" ? .green : .red)
+                chatSection
+
+                // Bottom sentinel — tracks whether user is near the bottom
+                Color.clear
+                    .frame(height: 1)
+                    .id("chatEnd")
+                    .onAppear {
+                        if !isAtBottom { isAtBottom = true }
+                        if unreadCount != 0 { unreadCount = 0 }
                     }
+                    .onDisappear {
+                        if isAtBottom { isAtBottom = false }
+                    }
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+
+                replyComposer
+                    .id("replyField")
+                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 4, trailing: 4))
+                    .listRowBackground(Color.clear)
+
+                quickReplySection
+                    .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 4, trailing: 4))
+                    .listRowBackground(Color.clear)
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.system(size: 9))
+                        .foregroundStyle(statusMessage == "Sent" ? .green : .red)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 4, trailing: 4))
+                        .listRowBackground(Color.clear)
                 }
-                .padding(.horizontal, 4)
             }
+            .listStyle(.plain)
+            .environment(\.defaultMinListRowHeight, 1)
             .onAppear {
                 scrollProxy = proxy
                 prevItemCount = historyState.items.count
@@ -154,7 +178,16 @@ struct SessionDetailView: View {
                 await sessionManager.loadHistoryIfNeeded(for: route)
             }
         }
+        .sheet(item: $expandedMessage) { item in
+            WatchFullTextSheet(
+                item: item,
+                isPlayingTTS: ttsPlayer.playingMessageId == item.id,
+                isLoadingTTS: ttsPlayer.isLoading && ttsPlayer.playingMessageId == item.id,
+                onToggleTTS: { toggleTTS(for: item) }
+            )
+        }
         .onChange(of: route) { _ in
+            expandedMessage = nil
             ttsPlayer.stop()
             cancelHoldVoiceInput(restoreDraft: isHoldingVoice)
             hasScrolledInitialLoad = false
@@ -180,15 +213,8 @@ struct SessionDetailView: View {
             if newState == .idle && isHoldingVoice {
                 isHoldingVoice = false
                 voiceSwipeIntent = .none
-                voicePulse = false
                 voiceSessionActive = false
                 autoSendAfterVoice = false
-            } else if voiceManager.isRecording && isHoldingVoice {
-                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                    voicePulse = true
-                }
-            } else {
-                voicePulse = false
             }
         }
         .onChange(of: voiceManager.transcriptUpdate) { update in
@@ -234,90 +260,28 @@ struct SessionDetailView: View {
         if historyState.isLoading && historyState.items.isEmpty {
             ProgressView()
                 .frame(maxWidth: .infinity, alignment: .center)
+                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+                .listRowBackground(Color.clear)
         } else if historyState.items.isEmpty {
             Text("No messages yet")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+                .listRowBackground(Color.clear)
         } else {
-            LazyVStack(alignment: .leading, spacing: 6) {
-                ForEach(historyState.items) { item in
-                    HStack {
-                        if item.isUser { Spacer(minLength: 20) }
-                        VStack(alignment: item.isUser ? .trailing : .leading, spacing: 2) {
-                            Text(item.text)
-                                .font(.system(size: 12))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .foregroundStyle(bubbleForeground(for: item))
-                                .background(bubbleBackground(for: item))
-                                .opacity(item.isPending ? 0.65 : 1.0)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(item.isFailed ? Color.red.opacity(0.85) : Color.clear, lineWidth: 1)
-                                )
-                            if item.isPending {
-                                HStack(spacing: 3) {
-                                    ProgressView()
-                                        .progressViewStyle(.circular)
-                                        .scaleEffect(0.45)
-                                        .frame(width: 10, height: 10)
-                                    Text("Sending")
-                                        .font(.system(size: 8))
-                                        .foregroundStyle(.secondary)
-                                }
-                            } else if item.isFailed {
-                                HStack(spacing: 3) {
-                                    Text("!")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 10, height: 10)
-                                        .background(Circle().fill(Color.red))
-                                    Text(item.failureReason ?? "Failed — tap Send to retry")
-                                        .font(.system(size: 8))
-                                        .foregroundStyle(.red)
-                                }
-                            } else if !item.isUser && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                let isPlayingItem = ttsPlayer.playingMessageId == item.id
-                                Button {
-                                    if isPlayingItem {
-                                        ttsPlayer.stop()
-                                    } else {
-                                        ttsPlayer.play(
-                                            messageId: item.id,
-                                            text: item.text,
-                                            baseUrl: sessionManager.currentBaseUrl(for: route.serverId),
-                                            apiKey: sessionManager.currentApiKey()
-                                        )
-                                    }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        if isPlayingItem && ttsPlayer.isLoading {
-                                            ProgressView()
-                                                .progressViewStyle(.circular)
-                                                .scaleEffect(0.45)
-                                                .frame(width: 10, height: 10)
-                                        } else {
-                                            Image(systemName: isPlayingItem ? "stop.fill" : "speaker.wave.2")
-                                                .font(.system(size: 9))
-                                        }
-                                        Text(isPlayingItem ? "Stop" : "Listen")
-                                            .font(.system(size: 8))
-                                    }
-                                    .foregroundStyle(isPlayingItem ? .cyan : .secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(isPlayingItem ? "Stop" : "Listen")
-                            }
-                        }
-                        if !item.isUser { Spacer(minLength: 20) }
-                    }
-                }
-
-                // Bottom sentinel — tracks whether user is near the bottom
-                Color.clear.frame(height: 1).id("chatEnd")
-                    .onAppear { isAtBottom = true; unreadCount = 0 }
-                    .onDisappear { isAtBottom = false }
+            ForEach(historyState.items) { item in
+                let isPlayingItem = ttsPlayer.playingMessageId == item.id
+                let isLoadingItem = isPlayingItem && ttsPlayer.isLoading
+                WatchChatMessageRow(
+                    item: item,
+                    isPlayingTTS: isPlayingItem,
+                    isLoadingTTS: isLoadingItem,
+                    onToggleTTS: { toggleTTS(for: item) },
+                    onShowFullText: { expandedMessage = item }
+                )
+                .equatable()
+                .listRowInsets(EdgeInsets(top: 3, leading: 4, bottom: 3, trailing: 4))
+                .listRowBackground(Color.clear)
             }
         }
 
@@ -325,6 +289,8 @@ struct SessionDetailView: View {
             Text(error)
                 .font(.system(size: 9))
                 .foregroundStyle(.red)
+                .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4))
+                .listRowBackground(Color.clear)
         }
     }
 
@@ -336,11 +302,17 @@ struct SessionDetailView: View {
 
             HStack(spacing: 6) {
                 ForEach(quickReplies, id: \.self) { reply in
-                    Button(reply) {
+                    Button {
                         Task { await sendReply(text: reply) }
+                    } label: {
+                        Text(reply)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.white.opacity(0.16)))
+                            .contentShape(Capsule())
                     }
-                    .font(.system(size: 10))
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(!canSend || isSending)
                 }
             }
@@ -352,7 +324,6 @@ struct SessionDetailView: View {
             if draft.isEmpty {
                 TextField("Reply…", text: $draft)
                     .font(.caption2)
-                    .id("replyField")
             } else {
                 HStack(alignment: .top, spacing: 4) {
                     Text(draft)
@@ -372,6 +343,7 @@ struct SessionDetailView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear draft")
@@ -379,20 +351,29 @@ struct SessionDetailView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
                 .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .id("replyField")
             }
 
             holdToTalkControl
 
             HStack(spacing: 8) {
-                Button(isSending ? "…" : "Send") {
+                let isSendDisabled = !canSend || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSending
+                Button {
                     if voiceManager.isRecording || voiceManager.state == .transcribing || isHoldingVoice {
                         cancelHoldVoiceInput(restoreDraft: false)
                     }
                     Task { await sendReply(text: draft) }
+                } label: {
+                    Text(isSending ? "…" : "Send")
+                        .font(.caption2)
+                        .fontWeight(.medium)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(isSendDisabled ? Color.white.opacity(0.08) : Color.accentColor.opacity(0.28)))
+                        .foregroundStyle(isSendDisabled ? Color.secondary : Color.accentColor)
+                        .contentShape(Capsule())
                 }
-                .font(.caption2)
-                .disabled(!canSend || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSending)
+                .buttonStyle(.plain)
+                .disabled(isSendDisabled)
 
                 Spacer()
 
@@ -401,7 +382,13 @@ struct SessionDetailView: View {
                 } label: {
                     Image(systemName: "iphone.and.arrow.right.outward")
                         .font(.caption2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open on iPhone")
             }
 
             if let voiceStatus = voiceManager.statusMessage, !voiceStatus.isEmpty {
@@ -466,9 +453,10 @@ struct SessionDetailView: View {
                     .scaleEffect(0.55)
                     .frame(width: 14, height: 14)
             } else {
-                Image(systemName: iconName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .opacity(isActiveHold && voiceSwipeIntent == .none ? (voicePulse ? 0.55 : 1.0) : 1.0)
+                VoiceRecordingPulseIcon(
+                    systemName: iconName,
+                    shouldPulse: isActiveHold && voiceSwipeIntent == .none
+                )
             }
             Text(labelText)
                 .font(.system(size: 11, weight: .medium))
@@ -524,11 +512,6 @@ struct SessionDetailView: View {
             }
             isHoldingVoice = true
             voiceSwipeIntent = .none
-            if voiceManager.state == .streaming || voiceManager.state == .recordingFile {
-                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                    voicePulse = true
-                }
-            }
         }
 
         let nextIntent = swipeIntent(for: value.translation)
@@ -550,7 +533,6 @@ struct SessionDetailView: View {
         let finalIntent = voiceSwipeIntent != .none ? voiceSwipeIntent : swipeIntent(for: value.translation)
         isHoldingVoice = false
         voiceSwipeIntent = .none
-        voicePulse = false
 
         switch finalIntent {
         case .cancel:
@@ -582,7 +564,6 @@ struct SessionDetailView: View {
         isHoldingVoice = false
         voiceSwipeIntent = .none
         autoSendAfterVoice = false
-        voicePulse = false
         if voiceManager.isRecording || voiceManager.state == .transcribing {
             voiceSessionActive = false
         }
@@ -614,20 +595,17 @@ struct SessionDetailView: View {
         sessionManager.historyState(for: route)
     }
 
-    // Pending/failed states tint the bubble so the user can see the status of
-    // each send at a glance on a tiny screen. Assistant messages always use the
-    // muted gray background.
-    private func bubbleBackground(for item: WatchConversationItem) -> Color {
-        if !item.isUser { return Color.gray.opacity(0.22) }
-        if item.isFailed { return Color.red.opacity(0.28) }
-        if item.isPending { return Color.green.opacity(0.45) }
-        return Color.green
-    }
-
-    private func bubbleForeground(for item: WatchConversationItem) -> Color {
-        if !item.isUser { return Color.primary }
-        if item.isFailed { return Color.white }
-        return Color.white
+    private func toggleTTS(for item: WatchConversationItem) {
+        if ttsPlayer.playingMessageId == item.id {
+            ttsPlayer.stop()
+        } else {
+            ttsPlayer.play(
+                messageId: item.id,
+                text: item.text,
+                baseUrl: sessionManager.currentBaseUrl(for: route.serverId),
+                apiKey: sessionManager.currentApiKey()
+            )
+        }
     }
 
     private var stateColor: Color {
@@ -693,6 +671,227 @@ struct SessionDetailView: View {
             WKInterfaceDevice.current().play(.failure)
             statusMessage = "Network error"
             sessionManager.markOptimisticSendFailed(for: sendRoute, commandId: commandId, reason: "Network error")
+        }
+    }
+}
+
+private struct WatchChatMessageRow: View, Equatable {
+    let item: WatchConversationItem
+    let isPlayingTTS: Bool
+    let isLoadingTTS: Bool
+    let onToggleTTS: () -> Void
+    let onShowFullText: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item
+            && lhs.isPlayingTTS == rhs.isPlayingTTS
+            && lhs.isLoadingTTS == rhs.isLoadingTTS
+    }
+
+    var body: some View {
+        let preview = item.timelinePreview()
+        let hasSpeechText = !item.isUser && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        HStack {
+            if item.isUser { Spacer(minLength: 20) }
+            VStack(alignment: item.isUser ? .trailing : .leading, spacing: 3) {
+                bubbleBody(previewText: preview.text)
+
+                if item.isPending {
+                    HStack(spacing: 3) {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .scaleEffect(0.45)
+                            .frame(width: 10, height: 10)
+                        Text("Sending")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if item.isFailed {
+                    HStack(spacing: 3) {
+                        Text("!")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 10, height: 10)
+                            .background(Circle().fill(Color.red))
+                        Text(item.failureReason ?? "Failed — tap Send to retry")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if preview.isTruncated || (!item.isPending && !item.isFailed && hasSpeechText) {
+                    HStack(spacing: 8) {
+                        if preview.isTruncated {
+                            Button {
+                                onShowFullText()
+                            } label: {
+                                Text("More (\(preview.totalCharacters))")
+                                    .font(.system(size: 8, weight: .medium))
+                                    .foregroundStyle(.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.14)))
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Show full message")
+                        }
+
+                        if !item.isPending && !item.isFailed && hasSpeechText {
+                            Button {
+                                onToggleTTS()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if isLoadingTTS {
+                                        ProgressView()
+                                            .progressViewStyle(.circular)
+                                            .scaleEffect(0.45)
+                                            .frame(width: 10, height: 10)
+                                    } else {
+                                        Image(systemName: isPlayingTTS ? "stop.fill" : "speaker.wave.2")
+                                            .font(.system(size: 9))
+                                    }
+                                    Text(isPlayingTTS ? "Stop" : "Listen")
+                                        .font(.system(size: 8))
+                                }
+                                .foregroundStyle(isPlayingTTS ? .cyan : .secondary)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isPlayingTTS ? "Stop" : "Listen")
+                        }
+                    }
+                }
+            }
+            if !item.isUser { Spacer(minLength: 20) }
+        }
+    }
+
+    @ViewBuilder
+    private func bubbleBody(previewText: String) -> some View {
+        let base = Text(previewText)
+            .font(.system(size: 12))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .foregroundStyle(bubbleForeground)
+            .background(bubbleBackground)
+            .opacity(item.isPending ? 0.65 : 1.0)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+        if item.isFailed {
+            base.overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.red.opacity(0.85), lineWidth: 1)
+            )
+        } else {
+            base
+        }
+    }
+
+    private var bubbleBackground: Color {
+        if !item.isUser { return Color.gray.opacity(0.22) }
+        if item.isFailed { return Color.red.opacity(0.28) }
+        if item.isPending { return Color.green.opacity(0.45) }
+        return Color.green
+    }
+
+    private var bubbleForeground: Color {
+        if !item.isUser { return Color.primary }
+        return Color.white
+    }
+}
+
+private struct WatchFullTextSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let item: WatchConversationItem
+    let isPlayingTTS: Bool
+    let isLoadingTTS: Bool
+    let onToggleTTS: () -> Void
+
+    var body: some View {
+        let chunks = item.fullTextChunks
+        let hasSpeechText = !item.isUser && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(item.isUser ? "You" : "Agent")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("\(item.text.count) chars")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if hasSpeechText {
+                            Button {
+                                onToggleTTS()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if isLoadingTTS {
+                                        ProgressView()
+                                            .progressViewStyle(.circular)
+                                            .scaleEffect(0.45)
+                                            .frame(width: 10, height: 10)
+                                    } else {
+                                        Image(systemName: isPlayingTTS ? "stop.fill" : "speaker.wave.2")
+                                            .font(.system(size: 9))
+                                    }
+                                    Text(isPlayingTTS ? "Stop" : "Listen")
+                                        .font(.system(size: 9))
+                                }
+                                .foregroundStyle(isPlayingTTS ? .cyan : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                        Text(chunk)
+                            .font(.system(size: 12))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .font(.caption2)
+                }
+            }
+        }
+    }
+}
+
+private struct VoiceRecordingPulseIcon: View {
+    let systemName: String
+    let shouldPulse: Bool
+    @State private var pulsing = false
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: 11, weight: .semibold))
+            .opacity(shouldPulse ? (pulsing ? 0.55 : 1.0) : 1.0)
+            .onAppear { syncPulse(shouldPulse) }
+            .onChange(of: shouldPulse) { syncPulse($0) }
+    }
+
+    private func syncPulse(_ active: Bool) {
+        if active {
+            withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulsing = false
+            }
         }
     }
 }

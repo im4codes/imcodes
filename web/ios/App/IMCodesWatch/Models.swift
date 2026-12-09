@@ -504,7 +504,17 @@ struct WatchNotificationPayload: Codable, Equatable {
     }
 }
 
+struct WatchMessagePreview: Equatable {
+    let text: String
+    let isTruncated: Bool
+    let totalCharacters: Int
+}
+
 struct WatchConversationItem: Identifiable, Equatable {
+    static let timelinePreviewMaxChars = 320
+    static let timelinePreviewMaxLines = 10
+    static let fullTextChunkMaxChars = 400
+
     let eventId: String
     let sessionId: String
     let ts: Double
@@ -523,6 +533,120 @@ struct WatchConversationItem: Identifiable, Equatable {
 
     var id: String { eventId }
     var isUser: Bool { type == "user.message" }
+
+    func timelinePreview(
+        maxChars: Int = WatchConversationItem.timelinePreviewMaxChars,
+        maxLines: Int = WatchConversationItem.timelinePreviewMaxLines
+    ) -> WatchMessagePreview {
+        let total = text.count
+        guard maxChars > 0, maxLines > 0 else {
+            return WatchMessagePreview(text: "", isTruncated: !text.isEmpty, totalCharacters: total)
+        }
+
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let truncatedByLines = lines.count > maxLines
+        let lineBounded = truncatedByLines ? lines.prefix(maxLines).joined(separator: "\n") : text
+
+        if !truncatedByLines && lineBounded.count <= maxChars {
+            return WatchMessagePreview(text: text, isTruncated: false, totalCharacters: total)
+        }
+
+        var snippet: String
+        if lineBounded.count > maxChars {
+            let cutoff = lineBounded.index(lineBounded.startIndex, offsetBy: maxChars)
+            let rawPrefix = lineBounded[..<cutoff]
+            let minBoundary = maxChars / 2
+            if let breakIdx = rawPrefix.lastIndex(where: { $0.isWhitespace || $0.isNewline }),
+               rawPrefix.distance(from: rawPrefix.startIndex, to: breakIdx) >= minBoundary {
+                snippet = String(rawPrefix[..<breakIdx])
+            } else {
+                snippet = String(rawPrefix)
+            }
+        } else {
+            snippet = lineBounded
+        }
+
+        while let last = snippet.last, last.isWhitespace || last.isNewline {
+            snippet.removeLast()
+        }
+        return WatchMessagePreview(text: "\(snippet)…", isTruncated: true, totalCharacters: total)
+    }
+
+    var fullTextChunks: [String] {
+        Self.chunkTextForDisplay(text, maxChunkChars: Self.fullTextChunkMaxChars)
+    }
+
+    static func chunkTextForDisplay(
+        _ text: String,
+        maxChunkChars: Int = WatchConversationItem.fullTextChunkMaxChars
+    ) -> [String] {
+        guard !text.isEmpty else { return [] }
+        let limit = max(1, maxChunkChars)
+        if text.count <= limit {
+            return [text]
+        }
+
+        var chunks: [String] = []
+        var buffer = ""
+
+        func flushBuffer() {
+            if !buffer.isEmpty {
+                chunks.append(buffer)
+                buffer = ""
+            }
+        }
+
+        func appendSplitLine(_ line: Substring) {
+            if line.count <= limit {
+                chunks.append(String(line))
+                return
+            }
+            var start = line.startIndex
+            while start < line.endIndex {
+                let remaining = line.distance(from: start, to: line.endIndex)
+                if remaining <= limit {
+                    chunks.append(String(line[start..<line.endIndex]))
+                    break
+                }
+                let maxEnd = line.index(start, offsetBy: limit)
+                let slice = line[start..<maxEnd]
+                var cut = maxEnd
+                let minBoundary = limit / 2
+                if let ws = slice.lastIndex(where: { $0.isWhitespace }),
+                   slice.distance(from: start, to: ws) > minBoundary {
+                    cut = ws
+                }
+                let piece = String(line[start..<cut])
+                if !piece.isEmpty {
+                    chunks.append(piece)
+                }
+                if cut < line.endIndex, line[cut].isWhitespace {
+                    let next = line.index(after: cut)
+                    start = next > start ? next : maxEnd
+                } else {
+                    start = cut > start ? cut : maxEnd
+                }
+            }
+        }
+
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for line in lines {
+            if line.count > limit {
+                flushBuffer()
+                appendSplitLine(line)
+            } else if buffer.isEmpty {
+                buffer = String(line)
+            } else if buffer.count + 1 + line.count <= limit {
+                buffer.append("\n")
+                buffer.append(contentsOf: line)
+            } else {
+                flushBuffer()
+                buffer = String(line)
+            }
+        }
+        flushBuffer()
+        return chunks
+    }
 
     static func fromRecentText(_ row: WatchRecentTextRow, sessionId: String) -> WatchConversationItem? {
         guard row.type == "user.message" || row.type == "assistant.text" else { return nil }

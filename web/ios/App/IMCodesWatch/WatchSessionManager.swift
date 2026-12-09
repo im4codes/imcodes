@@ -959,8 +959,11 @@ final class WatchSessionManager: NSObject, ObservableObject {
         }
 
         updateHistoryState(for: route) { state in
-            if beforeTs == nil { state.isLoading = true }
-            else { state.isLoadingOlder = true }
+            if beforeTs == nil {
+                if state.items.isEmpty { state.isLoading = true }
+            } else {
+                state.isLoadingOlder = true
+            }
             state.errorMessage = nil
         }
 
@@ -970,7 +973,7 @@ final class WatchSessionManager: NSObject, ObservableObject {
                 serverId: route.serverId,
                 sessionName: route.sessionName,
                 apiKey: apiKey,
-                limit: beforeTs == nil ? 30 : 15,
+                limit: beforeTs == nil ? 20 : 15,
                 beforeTs: beforeTs
             )
             let incoming = response.events.compactMap(WatchConversationItem.fromTimelineEvent)
@@ -983,7 +986,9 @@ final class WatchSessionManager: NSObject, ObservableObject {
                 state.isLoadingOlder = false
                 state.errorMessage = nil
             }
-            lastErrorMessage = nil
+            if lastErrorMessage != nil {
+                lastErrorMessage = nil
+            }
             resolvePendingRouteIfPossible()
         } catch let error as WatchRestClient.WatchRestError {
             updateHistoryState(for: route) { state in
@@ -1129,9 +1134,12 @@ final class WatchSessionManager: NSObject, ObservableObject {
     }
 
     private func updateHistoryState(for route: WatchRoute, mutate: (inout WatchHistoryViewState) -> Void) {
-        var state = historyByRoute[route.id] ?? seededHistoryState(for: route)
-        mutate(&state)
-        historyByRoute[route.id] = state
+        let current = historyByRoute[route.id] ?? seededHistoryState(for: route)
+        var next = current
+        mutate(&next)
+        if next != current {
+            historyByRoute[route.id] = next
+        }
     }
 
     private func resolvePendingRouteIfPossible() {
