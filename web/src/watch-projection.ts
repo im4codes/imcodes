@@ -535,7 +535,13 @@ export class WatchProjectionStore {
   private openToolKeysBySession = new Map<string, Set<string>>();
   private pendingUserCancelStopBySession = new Set<string>();
   private activityGenerationBySession = new Map<string, string>();
-  private previewBySession = new Map<string, { previewText: string; rawSourceText: string; previewUpdatedAt: number }>();
+  private previewBySession = new Map<string, {
+    previewText: string;
+    rawSourceText: string;
+    previewUpdatedAt: number;
+    sourceUpdatedAt: number;
+    fromFinalTimelineEvent?: boolean;
+  }>();
   private baseStateBySession = new Map<string, WatchSessionState>();
   private queueStateBySession = new Map<string, TransportQueueReducerState>();
   private queueWorkingBySession = new Set<string>();
@@ -904,13 +910,15 @@ export class WatchProjectionStore {
     return true;
   }
 
-  trackAssistantText(sessionName: string, text: string, timestamp = this.now()): boolean {
+  trackAssistantText(sessionName: string, text: string, eventTimestamp?: number): boolean {
     const preview = extractPreviewText(text);
     if (!preview) {
       this.assistantTextBySession.delete(sessionName);
       return false;
     }
-    this.assistantTextBySession.set(sessionName, { text, ts: timestamp });
+    const hasExplicitTs = eventTimestamp !== undefined;
+    const effectiveTs = eventTimestamp ?? this.now();
+    this.assistantTextBySession.set(sessionName, { text, ts: effectiveTs });
 
     const row = this.sessionsByName.get(sessionName);
     const existingPreview = this.previewBySession.get(sessionName);
@@ -919,15 +927,17 @@ export class WatchProjectionStore {
       && (
         preview !== existingPreview?.previewText
         || text !== existingPreview?.rawSourceText
-        || timestamp > (existingPreview?.previewUpdatedAt ?? -Infinity)
+        || effectiveTs > (existingPreview?.sourceUpdatedAt ?? -Infinity)
       )
     ) {
       this.previewBySession.set(sessionName, {
         previewText: preview,
         rawSourceText: text,
-        previewUpdatedAt: timestamp,
+        previewUpdatedAt: effectiveTs,
+        sourceUpdatedAt: effectiveTs,
+        ...(hasExplicitTs ? { fromFinalTimelineEvent: true } : {}),
       });
-      this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: timestamp });
+      this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: effectiveTs });
       this.refreshSessionSummariesAndNotify();
       this.enqueueAiSummaryEnrichment();
       this.maybePush();
@@ -966,16 +976,18 @@ export class WatchProjectionStore {
         existingPreview !== undefined
         && existingPreview.previewText === derivedPreview
         && existingPreview.rawSourceText === cached.text;
-      if (!sameSourceAlreadyCaptured) {
-        const sourceTs = cached.ts;
+      if (!(sameSourceAlreadyCaptured && existingPreview.fromFinalTimelineEvent)) {
+        const sourceTs = sameSourceAlreadyCaptured ? existingPreview.sourceUpdatedAt : cached.ts;
         const preview = {
           previewText: derivedPreview,
           rawSourceText: cached.text,
-          previewUpdatedAt: sourceTs,
+          previewUpdatedAt: timestamp,
+          sourceUpdatedAt: sourceTs,
+          ...(existingPreview?.fromFinalTimelineEvent ? { fromFinalTimelineEvent: true } : {}),
         };
         this.previewBySession.set(sessionName, preview);
         nextRow.previewText = derivedPreview;
-        nextRow.previewUpdatedAt = sourceTs;
+        nextRow.previewUpdatedAt = timestamp;
       }
     }
 
@@ -1427,14 +1439,14 @@ export class WatchProjectionStore {
     if (!this.proUnlocked || !this.isTaskSummarySupportedFn()) return row;
     const preview = this.previewBySession.get(row.sessionName);
     const rawSource = preview?.rawSourceText ?? row.previewText;
-    const sourceUpdatedAt = preview?.previewUpdatedAt ?? row.previewUpdatedAt;
+    const sourceUpdatedAt = preview?.sourceUpdatedAt ?? row.previewUpdatedAt;
     const cached = this.getCachedTaskSummaryFn(this.resolveSessionSummaryArgs(row, rawSource));
     if (!cached) return row;
     return {
       ...row,
       previewText: cached,
       isAiSummary: true,
-      ...(sourceUpdatedAt !== undefined ? { previewUpdatedAt: sourceUpdatedAt, aiSummarySourceUpdatedAt: sourceUpdatedAt } : {}),
+      ...(sourceUpdatedAt !== undefined ? { aiSummarySourceUpdatedAt: sourceUpdatedAt } : {}),
     };
   }
 

@@ -1870,9 +1870,13 @@ describe('watch projection store', () => {
     // Also test lock -> re-unlock while old slots still occupied: freeing old slots drains current unlocked generation
     store.setProUnlocked(false, 'zh-CN');
     store.setProUnlocked(true, 'ja');
-    while (pending.length > 0) {
-      const item = pending.shift()!;
-      item.resolve({ summary: `${item.locale ?? 'unknown'} summary`, summarized: true });
+    for (let round = 0; round < 5 && pending.length > 0; round += 1) {
+      while (pending.length > 0) {
+        const item = pending.shift()!;
+        item.resolve({ summary: `${item.locale ?? 'unknown'} summary`, summarized: true });
+      }
+      await Promise.resolve();
+      await Promise.resolve();
     }
     await vi.waitFor(() => {
       const snap = store.getSnapshot();
@@ -1937,7 +1941,7 @@ describe('watch projection store', () => {
     store.onSessionIdle('deck_lag_main', 99_000);
     const snapStreamIdle = store.getSnapshot();
     const streamIdleRow = snapStreamIdle.sessions.find((s) => s.sessionName === 'deck_lag_main');
-    expect(streamIdleRow?.previewUpdatedAt).toBe(60_000);
+    expect(streamIdleRow?.previewUpdatedAt).toBe(99_000);
     expect(streamIdleRow?.aiSummarySourceUpdatedAt).toBe(60_000);
   });
 
