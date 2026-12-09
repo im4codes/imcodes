@@ -34152,21 +34152,22 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   border-radius: 999px;
 }
 
-.layout .shortcut-btn:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision) {
+.layout .shortcut-btn:where(:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision):not(.shortcut-btn-nondev-mode.is-on):not(.shortcut-btn-execution-clones):not(.shortcut-btn-auto-active)) {
   background: rgba(255, 255, 255, 0.07);
   border-color: rgba(255, 255, 255, 0.14);
   color: #cbd5e1;
   box-shadow: none;
 }
 
-.layout .shortcut-btn:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision):hover:not(:disabled) {
+.layout .shortcut-btn:where(:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision):not(.shortcut-btn-nondev-mode.is-on):not(.shortcut-btn-execution-clones):not(.shortcut-btn-auto-active)):hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.14);
   border-color: rgba(255, 255, 255, 0.24);
   color: #ffffff;
   box-shadow: none;
 }
 
-.layout .shortcut-btn-nondev-mode.is-on {
+.layout .shortcut-btn-nondev-mode.is-on,
+.layout .shortcut-btn-nondev-mode.is-on:hover:not(:disabled) {
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.10));
   border-color: rgba(255, 255, 255, 0.30);
   color: #ffffff;

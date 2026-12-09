@@ -1023,12 +1023,13 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               <div class="session-usage-footer">
                 <div class="session-usage-stats">
                   <span data-testid="dev-ctx-cost">ctx 18% · $0.12</span>
-                  <button type="button" class="shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode${nonDevMode ? ' is-on' : ''}">N</button>
+                  <button type="button" data-testid="nondev-mode-toggle" class="shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode${nonDevMode ? ' is-on' : ''}">N</button>
                 </div>
               </div>
               <div class="controls-wrapper">
                 <div class="shortcuts-row">
-                  <button type="button" class="shortcut-btn shortcut-btn-tools">Tools</button>
+                  <button type="button" data-testid="tools-on-btn" class="shortcut-btn shortcut-btn-tools is-on">Tools</button>
+                  <button type="button" data-testid="clones-btn" class="shortcut-btn shortcut-btn-execution-clones">Clones</button>
                 </div>
                 <div class="controls">
                   <div class="controls-composer">
@@ -1109,6 +1110,21 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             subToolbarVisible: getComputedStyle(subToolbar).display !== 'none',
             statsVisible: getComputedStyle(stats).display !== 'none',
             chatBubbleBg: getComputedStyle(chatBubble).backgroundColor,
+            nonDevOffStyle: (() => {
+              const btn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
+              const cs = getComputedStyle(btn);
+              return { bgImage: cs.backgroundImage, color: cs.color, borderColor: cs.borderTopColor, boxShadow: cs.boxShadow };
+            })(),
+            toolsOnStyle: (() => {
+              const btn = document.querySelector('[data-testid="tools-on-btn"]') as HTMLElement;
+              const cs = getComputedStyle(btn);
+              return { bgColor: cs.backgroundColor, color: cs.color, borderColor: cs.borderTopColor };
+            })(),
+            clonesStyle: (() => {
+              const btn = document.querySelector('[data-testid="clones-btn"]') as HTMLElement;
+              const cs = getComputedStyle(btn);
+              return { color: cs.color, borderColor: cs.borderTopColor };
+            })(),
             scrollbarWidth: inputCs.scrollbarWidth,
             inputScrollable: input.scrollHeight > input.clientHeight,
             inputScrollTop: input.scrollTop,
@@ -1185,6 +1201,26 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
         }));
         expect(shrunk.resizingClass).toBe(false);
         expect(shrunk.height).toBeCloseTo(80, 1);
+
+        // Toggle .shortcut-btn-nondev-mode ON vs OFF and semantic active shortcuts retain highlight styles (not overridden by neutral shortcut selector)
+        expect(initial.nonDevOffStyle.bgImage).toBe('none');
+        expect(initial.nonDevOffStyle.color).toBe('rgb(203, 213, 225)');
+        expect(initial.nonDevOffStyle.borderColor).toBe('rgba(255, 255, 255, 0.14)');
+        expect(initial.nonDevOffStyle.boxShadow).toBe('none');
+        expect(initial.toolsOnStyle.color).toBe('rgb(134, 239, 172)');
+        expect(initial.toolsOnStyle.borderColor).toBe('rgba(52, 211, 153, 0.62)');
+        expect(initial.clonesStyle.color).toBe('rgb(221, 214, 254)');
+
+        await page.setContent(buildDesktopHtml(true));
+        const nonDevOnStyle = await page.evaluate(() => {
+          const btn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
+          const cs = getComputedStyle(btn);
+          return { bgImage: cs.backgroundImage, color: cs.color, borderColor: cs.borderTopColor, boxShadow: cs.boxShadow };
+        });
+        expect(nonDevOnStyle.bgImage).toContain('linear-gradient');
+        expect(nonDevOnStyle.color).toBe('rgb(255, 255, 255)');
+        expect(nonDevOnStyle.borderColor).toBe('rgba(255, 255, 255, 0.3)');
+        expect(nonDevOnStyle.boxShadow).not.toBe('none');
       } finally {
         await page.close();
       }
