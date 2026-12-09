@@ -23155,6 +23155,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.queryByTestId('sidebar-pro-settings-btn')).toBeNull();
       expect(screen.queryByTestId('mobile-pro-settings-btn')).toBeNull();
       expect(screen.queryByTestId('mobile-topbar-pro-btn')).toBeNull();
+      expect(view.container.querySelector('.sidebar-brand-group')?.textContent).toBe('IM.codes');
     } finally {
       view.unmount();
     }
@@ -23203,6 +23204,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         const sidebarProBtn = await screen.findByTestId('sidebar-pro-settings-btn');
         expect(sidebarProBtn.textContent?.trim()).toBe('Pro');
         expect(sidebarProBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
+        const sidebarBrandGroup = sidebarProBtn.closest('.sidebar-brand-group');
+        expect(sidebarBrandGroup).not.toBeNull();
+        expect(sidebarBrandGroup?.parentElement?.classList.contains('sidebar-header')).toBe(true);
+        expect(sidebarProBtn.previousElementSibling?.textContent?.trim()).toBe('IM.codes');
+        expect(sidebarBrandGroup?.nextElementSibling?.classList.contains('sidebar-header-actions')).toBe(true);
         fireEvent.click(sidebarProBtn);
         await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(1));
 
@@ -23226,6 +23232,13 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         const header = mobileProBtn.closest('.mobile-sidebar-header');
         expect(header).not.toBeNull();
         expect(header?.querySelectorAll('button')[0]).toBe(mobileProBtn);
+        const mobileBrandGroup = mobileProBtn.closest('.mobile-sidebar-brand-group');
+        expect(mobileBrandGroup).not.toBeNull();
+        expect(mobileBrandGroup?.parentElement).toBe(header);
+        expect(mobileProBtn.previousElementSibling?.textContent?.trim()).toBe('IM.codes');
+        expect(mobileBrandGroup?.nextElementSibling?.classList.contains('mobile-sidebar-actions')).toBe(true);
+        const css = readFileSync(process.cwd().split(/[\\/]/).pop() === 'web' ? 'src/styles.css' : 'web/src/styles.css', 'utf8');
+        expect(css).toContain('.mobile-sidebar-brand-group,\n.sidebar-brand-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; white-space: nowrap; }');
 
         const overlay = mobileProBtn.closest('.mobile-sidebar-overlay');
         const toggleBtn = view.container.querySelector('.mobile-sidebar-toggle') as HTMLButtonElement | null;

@@ -8985,6 +8985,8 @@ html.pro-unlocked .voice-mic-auto-glyph {
 .layout-mobile-expanded .mobile-sidebar-overlay.open .mobile-sidebar-panel { pointer-events: auto; }
 .layout-mobile-expanded:has(> .mobile-sidebar-overlay.open) > .main { margin-left: min(calc(340px / var(--imcodes-ui-zoom-shrink, 1)), calc(44vw / var(--imcodes-ui-zoom-shrink, 1))); min-width: 0; }
 .mobile-sidebar-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 12px 14px; padding-top: calc(12px + var(--sat, 0px)); border-bottom: 1px solid rgba(255,255,255,0.09); background: linear-gradient(180deg, rgba(255,255,255,0.06), rgba(255,255,255,0.02)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.08); flex-shrink: 0; }
+.mobile-sidebar-brand-group,
+.sidebar-brand-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; white-space: nowrap; }
 .mobile-sidebar-close { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; color: #94a3b8; font-size: 18px; cursor: pointer; padding: 4px; line-height: 1; }
 .mobile-sidebar-close:active { color: #f8fafc; border-color: rgba(255,255,255,0.26); background: rgba(255,255,255,0.14); }
 .mobile-sidebar-body { flex: 1; overflow-y: auto; min-height: 0; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; scroll-behavior: smooth; }

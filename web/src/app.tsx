@@ -16849,8 +16849,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       {/* Sidebar — server list (mobile only; desktop uses ServerIconBar) */}
       <aside class={`sidebar${!isMobile ? ' sidebar-desktop-hidden' : ''}`}>
         <div class="sidebar-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span>IM.codes</span>
-          <span style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+          <span class="sidebar-brand-group">
+            <span>IM.codes</span>
             {hasNativeProPlugin() && (
               <button
                 type="button"
@@ -16864,6 +16864,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <span>Pro</span>
               </button>
             )}
+          </span>
+          <span class="sidebar-header-actions" style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
             {isAdmin && (
               <button
                 onClick={() => setShowAdminPage(true)}
@@ -17823,8 +17825,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <div ref={sidebarOverlayRef} class={`mobile-sidebar-overlay${mobileSidebarOpen ? ' open' : ''}`} onPointerDown={(e) => { if (e.target === e.currentTarget) closeSidebar(); }}>
           <div ref={sidebarPanelRef} class="mobile-sidebar-panel">
             <div class="mobile-sidebar-header">
-              <span style={{ fontWeight: 700, fontSize: 14, color: '#e2e8f0' }}>IM.codes</span>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', minWidth: 0 }}>
+              <div class="mobile-sidebar-brand-group">
+                <span style={{ fontWeight: 700, fontSize: 14, color: '#e2e8f0' }}>IM.codes</span>
                 {hasNativeProPlugin() && (
                   <button
                     type="button"
@@ -17841,6 +17843,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     <span>Pro</span>
                   </button>
                 )}
+              </div>
+              <div class="mobile-sidebar-actions" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', minWidth: 0 }}>
                 <button
                   class="mobile-sidebar-hdr-btn"
                   onClick={() => { handleBackToDashboard(); closeSidebar(); }}
