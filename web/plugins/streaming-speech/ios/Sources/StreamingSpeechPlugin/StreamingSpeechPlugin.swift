@@ -1874,8 +1874,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             && audioSessionActive
             && session.category == .playAndRecord
             && (session.mode == .spokenAudio || session.mode == .default)
-            && session.categoryOptions.contains(desiredOptions)
-            && !session.categoryOptions.contains(.duckOthers)
+            && session.categoryOptions == desiredOptions
             && !session.categoryOptions.contains(.allowBluetooth)
         if !categoryMatches {
             do {
