@@ -1976,6 +1976,9 @@ describe('TaskPairEventChip status colours', () => {
       'task-pair-card-top-row', 'task-pair-chip-task',
     ]);
     expect(children[0]!.querySelector('.task-pair-card-kicker')).toBeTruthy();
+    expect(children[0]!.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    expect(children[0]!.querySelector('.task-pair-card-rework-badge')?.getAttribute('data-rework-count')).toBe('0');
+    expect(children[0]!.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(false);
     expect(children[0]!.querySelector('.task-pair-card-progression .task-pair-chip-status')).toBeTruthy();
     expect(children[0]!.querySelector('.task-pair-card-meta .task-pair-card-time')).toBeTruthy();
     expect(children[0]!.querySelector('.task-pair-card-meta .task-pair-card-chevron')).toBeTruthy();
@@ -1991,7 +1994,7 @@ describe('TaskPairEventChip status colours', () => {
     expect(metaRule).toContain('margin-left: auto;');
   });
 
-  it('renders merge count badge, deduplicates consecutive progression steps, and expands full merged history', () => {
+  it('renders R<n> rework badge on timeline cards, deduplicates consecutive progression steps, and expands full merged history', () => {
     const t0 = Date.UTC(2026, 0, 2, 3, 0, 0);
     const mergedEvents = [
       { eventId: 'ev-1', ts: t0, payload: { taskId: 'tsk_m1', title: 'Two-row merged task', verb: 'DISPATCH', toStatus: 'working', writer: 'daemon' } },
@@ -2009,7 +2012,13 @@ describe('TaskPairEventChip status colours', () => {
     );
     const card = container.querySelector('.task-pair-event-card')!;
     expect(card.getAttribute('data-merged-count')).toBe('4');
-    expect(card.querySelector('.task-pair-card-merge-badge')?.textContent).toBe('4');
+    expect(card.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    const reworkBadge = card.querySelector('.task-pair-card-rework-badge')!;
+    expect(reworkBadge.textContent).toBe('R0');
+    expect(reworkBadge.getAttribute('data-rework-count')).toBe('0');
+    expect(reworkBadge.classList.contains('is-reworked')).toBe(false);
+    expect(reworkBadge.getAttribute('aria-label')).toBe('taskPair.panel_rework_badge_label:{"count":0}');
+    expect(reworkBadge.getAttribute('title')).toBe('taskPair.panel_rework_badge_label:{"count":0}');
     const pastSteps = [...card.querySelectorAll('.task-pair-progression-step')].map((el) => el.textContent);
     expect(pastSteps).toEqual(['taskPair.status.working', 'taskPair.status.in_audit']);
     const latestStep = card.querySelectorAll('.task-pair-chip-status');
@@ -2030,6 +2039,131 @@ describe('TaskPairEventChip status colours', () => {
     // Raw tsk_... IDs remain redacted in history summary snippets too
     expect(card.querySelector('.task-pair-card-history-note')?.textContent).not.toContain('tsk_m1');
     expect(card.querySelector('.task-pair-card-history-note')?.textContent).toContain('Check Pair boundary');
+  });
+
+  it('matches TaskPairStatusPanel R<n> badge across single, merged, held/unusual rework, scheduling, NEXT_ROUND, and omits on aggregate cards', () => {
+    const t0 = Date.UTC(2026, 0, 2, 4, 0, 0);
+    // Single-event R1 (REWORK) and inferred R1 (WORKING with round=1, deliveryRound=1)
+    const singleRework = render(
+      <TaskPairEventChip
+        eventId="single-rw"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_srw', title: 'Single rework', verb: 'REWORK', toStatus: 'rework', round: 1, deliveryRound: 1, writer: 'aud' }}
+      />,
+    );
+    const srwBadge = singleRework.container.querySelector('.task-pair-card-rework-badge')!;
+    expect(srwBadge.textContent).toBe('R1');
+    expect(srwBadge.getAttribute('data-rework-count')).toBe('1');
+    expect(srwBadge.classList.contains('is-reworked')).toBe(true);
+
+    // Held / inconsistent / unusual REWORK events must stay R0
+    const heldChip = render(
+      <TaskPairEventChip
+        eventId="held-rw"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_held', title: 'Held verdict', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1, deliveryRound: 1 }}
+      />,
+    );
+    expect(heldChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    expect(heldChip.container.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(false);
+
+    // Merged R2 + trailing PAUSE/RESUME without round/deliveryRound preserves R2
+    const mergedReworkEvents = [
+      { eventId: 'mr-1', ts: t0, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', round: 1, deliveryRound: 1 } },
+      { eventId: 'mr-2', ts: t0 + 1_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'REWORK', effect: 'verdict', verdictJudgement: 'consistent', toStatus: 'rework', round: 1, deliveryRound: 1 } },
+      { eventId: 'mr-3', ts: t0 + 2_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'inconsistent', toStatus: 'in_audit', round: 2, deliveryRound: 1 } },
+      { eventId: 'mr-4', ts: t0 + 3_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'REWORK', effect: 'verdict', verdictJudgement: 'consistent', toStatus: 'rework', round: 2, deliveryRound: 1 } },
+      { eventId: 'mr-5', ts: t0 + 4_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'WORKING', toStatus: 'working', round: 2, deliveryRound: 1 } },
+      { eventId: 'mr-6', ts: t0 + 5_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'PAUSE', effect: 'scheduled' } },
+      { eventId: 'mr-7', ts: t0 + 6_000, payload: { taskId: 'tsk_mr2', title: 'Two reworks', verb: 'RESUME', effect: 'recorded' } },
+    ];
+    const mergedChip = render(
+      <TaskPairEventChip
+        eventId="mr-7"
+        timestamp={t0 + 6_000}
+        payload={mergedReworkEvents[6]!.payload}
+        mergedEvents={mergedReworkEvents}
+      />,
+    );
+    const mrBadge = mergedChip.container.querySelector('.task-pair-card-rework-badge')!;
+    expect(mrBadge.textContent).toBe('R2');
+    expect(mrBadge.getAttribute('data-rework-count')).toBe('2');
+    expect(mrBadge.classList.contains('is-reworked')).toBe(true);
+
+    // NEXT_ROUND clean (deliveryRound=2, round=1) -> R0; deliveryRound=2, round=2 -> R1
+    const nextRoundClean = render(
+      <TaskPairEventChip
+        eventId="nr-clean"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_nr0', title: 'Round 2 clean', verb: 'NEXT_ROUND', toStatus: 'working', round: 1, deliveryRound: 2 }}
+      />,
+    );
+    expect(nextRoundClean.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    const nextRoundReworked = render(
+      <TaskPairEventChip
+        eventId="nr-rw"
+        timestamp={t0}
+        payload={{ taskId: 'tsk_nr1', title: 'Round 2 after rework', verb: 'NEXT_ROUND', toStatus: 'working', round: 2, deliveryRound: 2 }}
+      />,
+    );
+    expect(nextRoundReworked.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+
+    // Aggregate cards omit .task-pair-card-rework-badge
+    const aggFlag = render(
+      <TaskPairEventChip
+        eventId="agg-flag"
+        timestamp={t0}
+        payload={{ taskId: '__task_pair_digest__', aggregate: true, verb: 'NOTICE', noticeText: 'Digest' }}
+      />,
+    );
+    expect(aggFlag.container.querySelector('.task-pair-card-rework-badge')).toBeNull();
+    const aggLegacy = render(
+      <TaskPairEventChip
+        eventId="agg-pairs"
+        timestamp={t0}
+        payload={{ taskId: 'pairs', verb: 'NOTICE', noticeText: 'Legacy pairs digest' }}
+      />,
+    );
+    expect(aggLegacy.container.querySelector('.task-pair-card-rework-badge')).toBeNull();
+
+    // Verify CSS pill rules for .task-pair-card-rework-badge match TaskPairStatusPanel styling
+    const reworkCss = /\.task-pair-card-rework-badge\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const reworkedCss = /\.task-pair-card-rework-badge\.is-reworked\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    expect(reworkCss).toContain('height: 16px;');
+    expect(reworkCss).toContain('white-space: nowrap;');
+    expect(reworkCss).toContain('flex: 0 0 auto;');
+    expect(reworkCss).toContain('font-variant-numeric: tabular-nums;');
+    expect(reworkedCss).toContain('#fde68a');
+    expect(css).not.toContain('.task-pair-card-merge-badge');
+
+    // Panel agreement on the exact same merged sequence (`tsk_mr2` -> R2)
+    try {
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+        authoritative: true,
+        serverId: 's-agree',
+        tasks: [
+          { taskId: 'tsk_mr2', title: 'Two reworks', status: 'working', updatedAt: t0 + 6_000, pair: { status: 'working', round: 2, deliveryRound: 1, executor: 'e', auditor: 'a' } },
+        ],
+      };
+      const panelEvents = mergedReworkEvents.map((entry, idx) => ({
+        eventId: entry.eventId,
+        sessionId: 's-agree',
+        ts: entry.ts,
+        seq: idx + 1,
+        epoch: 1,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: TASK_PAIR_TIMELINE_EVENT,
+        payload: entry.payload,
+      }));
+      const panelView = render(<TaskPairStatusPanel events={panelEvents} serverId="s-agree" />);
+      const panelBadge = panelView.container.querySelector('.task-pair-status-row[data-task-id="tsk_mr2"] .task-pair-status-sequence');
+      expect(panelBadge?.textContent).toBe(mrBadge.textContent);
+      expect(panelBadge?.classList.contains('is-reworked')).toBe(mrBadge.classList.contains('is-reworked'));
+    } finally {
+      delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
+      localStorage.clear();
+    }
   });
 
   it('collapses middle progression steps with an ellipsis when non-rework distinct steps exceed 3 while keeping full history', () => {

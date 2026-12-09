@@ -78,61 +78,15 @@ import {
   type PendingTaskPanelCollapseTarget,
 } from '../task-pair-panel-state.js';
 import { UI_SCALE_EVENT } from '../ui-scale.js';
+import {
+  isAppliedReworkTimelineEvent,
+  resolveTaskPairReworkCount,
+} from '../task-pair-rework.js';
+
+export { isAppliedReworkTimelineEvent, resolveTaskPairReworkCount };
 
 /** Kept for callers and tests: the server-wide flag's key (see task-pair-panel-state.ts). */
 export const collapsedStorageKey = serverWideStorageKey;
-
-/**
- * Resolve total rework count (`R<n>`) for a Task Pairs row by combining
- * timeline `REWORK` events with snapshot round/delivery metadata.
- */
-export function resolveTaskPairReworkCount(input: {
-  eventsCount: number;
-  status: string;
-  auditRound: number;
-  deliveryRound: number;
-}): number {
-  const eventsCount = Math.max(0, Number.isFinite(input.eventsCount) ? input.eventsCount : 0);
-  const auditRound = Math.max(0, Number.isFinite(input.auditRound) ? input.auditRound : 0);
-  const deliveryRound = Math.max(1, Number.isFinite(input.deliveryRound) ? input.deliveryRound : 1);
-  const completedDeliveryRounds = Math.max(0, deliveryRound - 1);
-  // Pre-audit / rework statuses in the current deliveryRound have not yet
-  // opened or passed an audit for this deliveryRound, so only prior
-  // deliveryRounds (deliveryRound - 1) count as completed clean audit passes.
-  const preAuditOrRework = input.status === 'queued'
-    || input.status === 'working'
-    || input.status === 'awaiting_audit'
-    || input.status === 'awaiting_brain_decision'
-    || input.status === 'rework';
-  const baselinePasses = preAuditOrRework ? completedDeliveryRounds : deliveryRound;
-  const inferred = Math.max(input.status === 'rework' ? 1 : 0, auditRound - baselinePasses);
-  return Math.max(eventsCount, inferred);
-}
-
-/**
- * Return true only when a `task_pair.event` `REWORK` timeline marker actually
- * took effect (an applied verdict or Brain reopen into `rework`), ignoring
- * rejected, held (`verdict_held`), or record-only markers while preserving
- * legacy test payloads that omit `effect` / `toStatus`.
- */
-export function isAppliedReworkTimelineEvent(eventPayload: Record<string, unknown>): boolean {
-  if (eventPayload.verb !== 'REWORK') return false;
-  const judgement = typeof eventPayload.verdictJudgement === 'string'
-    ? eventPayload.verdictJudgement.trim()
-    : '';
-  if (judgement === 'inconsistent' || judgement === 'missing_severity') return false;
-  const toStatus = typeof eventPayload.toStatus === 'string'
-    ? eventPayload.toStatus.trim()
-    : '';
-  if (toStatus && toStatus !== 'rework') return false;
-  const effect = typeof eventPayload.effect === 'string'
-    ? eventPayload.effect.trim().toLowerCase()
-    : '';
-  if (effect) {
-    return effect === 'verdict' || effect === 'reopened';
-  }
-  return eventPayload.unusual !== true;
-}
 
 type SnapshotScopeMeta = {
   authorityScopeKey?: string;

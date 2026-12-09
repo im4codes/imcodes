@@ -4,6 +4,7 @@ import {
   type TaskPairMergedEventEntry,
   type TaskPairProgressionStep,
 } from '../task-pair-progression.js';
+import { resolveTaskPairMergedReworkCount } from '../task-pair-rework.js';
 import { TaskPairEventDecisions } from './TaskPairEventDecisions.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel } from '@shared/task-pair-display.js';
 import { useTranslation } from 'react-i18next';
@@ -184,6 +185,8 @@ export function TaskPairEventChip({
     ? mergedEvents
     : [{ eventId, payload, ts: timestamp }];
   const mergedCount = mergedList.length;
+  const reworkCount = isAggregate ? 0 : resolveTaskPairMergedReworkCount(mergedList);
+  const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount });
   const progression = buildTaskPairProgression(mergedList, t);
   const renderStepBadges = (step: TaskPairProgressionStep, fallbackLabel = step.label) => {
     if (step.p0Count === undefined && step.p0Delta === undefined) return fallbackLabel;
@@ -493,13 +496,13 @@ export function TaskPairEventChip({
           <span class="task-pair-card-top-row">
             <span class="task-pair-card-heading">
               <span class="task-pair-card-kicker">{t('taskPair.card_kicker')}</span>
-              {mergedCount > 1 && (
+              {!isAggregate && (
                 <span
-                  class="task-pair-card-merge-badge"
-                  data-merge-count={mergedCount}
-                  aria-label={t('taskPair.card_merged_count', { count: mergedCount })}
-                  title={t('taskPair.card_merged_count', { count: mergedCount })}
-                >{mergedCount}</span>
+                  class={`task-pair-card-rework-badge${reworkCount > 0 ? ' is-reworked' : ''}`}
+                  data-rework-count={reworkCount}
+                  aria-label={reworkBadgeLabel}
+                  title={reworkBadgeLabel}
+                >{`R${reworkCount}`}</span>
               )}
             </span>
             <span class="task-pair-card-progression" data-progression-count={progression.rawCount}>

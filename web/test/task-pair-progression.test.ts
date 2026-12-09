@@ -5,6 +5,7 @@ import { buildPassDoneNoticeMessage } from '../../src/daemon/task-pairs/messages
 import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
 import type { TaskPairState } from '@shared/task-pair.js';
 import { buildTaskPairProgression, type TaskPairMergedEventEntry } from '../src/task-pair-progression.js';
+import { isAppliedReworkTimelineEvent, resolveTaskPairMergedReworkCount } from '../src/task-pair-rework.js';
 
 function makeTranslator(locale: Record<string, unknown>) {
   return (key: string, opts?: Record<string, unknown>): string => {
@@ -317,5 +318,32 @@ describe('buildTaskPairProgression', () => {
       { eventId: '2', payload: bodyNoisePass!.payload, ts: 1_700_000_000_200 },
     ], tEn);
     expect(noiseModel.latest).toMatchObject({ status: 'passed', p0Count: undefined, p0Delta: undefined });
+  });
+});
+
+describe('resolveTaskPairMergedReworkCount', () => {
+  it('ignores held/inconsistent/unusual REWORK events, deduplicates identical eventIds, and preserves round across PAUSE/RESUME and NEXT_ROUND', () => {
+    expect(isAppliedReworkTimelineEvent({ verb: 'rework', effect: 'verdict', toStatus: 'rework' })).toBe(true);
+    expect(resolveTaskPairMergedReworkCount([
+      entry('1', { verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', round: 1, deliveryRound: 1 }),
+      entry('2', { verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 }),
+      entry('3', { verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true }),
+    ])).toBe(0);
+
+    expect(resolveTaskPairMergedReworkCount([
+      entry('rw-1', { verb: 'REWORK', effect: 'verdict', toStatus: 'rework', round: 1, deliveryRound: 1 }),
+      entry('rw-1', { verb: 'REWORK', effect: 'verdict', toStatus: 'rework', round: 1, deliveryRound: 1 }),
+      entry('p-1', { verb: 'PAUSE', effect: 'scheduled' }),
+      entry('r-1', { verb: 'RESUME', effect: 'recorded' }),
+    ])).toBe(1);
+
+    expect(resolveTaskPairMergedReworkCount([
+      entry('nr-1', { verb: 'NEXT_ROUND', toStatus: 'working', round: 1, deliveryRound: 2 }),
+      entry('p-2', { verb: 'PAUSE', effect: 'scheduled' }),
+    ])).toBe(0);
+
+    expect(resolveTaskPairMergedReworkCount([
+      entry('nr-2', { verb: 'NEXT_ROUND', toStatus: 'working', round: 2, deliveryRound: 2 }),
+    ])).toBe(1);
   });
 });

@@ -557,7 +557,7 @@ for (const width of [390, 1280]) {
     const card = cards.first();
     await expect(card).toHaveAttribute('data-task-status', 'working');
     await expect(card).toHaveAttribute('data-merged-count', '5');
-    await expect(card.locator('.task-pair-card-merge-badge')).toHaveText('5');
+    await expect(card.locator('.task-pair-card-rework-badge')).toHaveText('R1');
     await expect(card.locator('.task-pair-progression-step')).toHaveCount(4);
     await expect(card.locator('.task-pair-chip-status')).toHaveText('执行中');
 

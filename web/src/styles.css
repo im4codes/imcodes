@@ -22789,7 +22789,30 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-top-row { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px 7px; flex-wrap: wrap; }
 .task-pair-card-heading { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; }
 .task-pair-card-kicker { color: var(--chrome-accent); font-size: 9px; font-weight: 800; letter-spacing: .12em; line-height: 1.2; text-transform: uppercase; white-space: nowrap; }
-.task-pair-card-merge-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px; border: 1px solid rgba(103, 232, 249, 0.48); border-radius: 999px; color: #cffafe; background: rgba(8, 145, 178, 0.34); font-size: 9px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.task-pair-card-rework-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(125, 211, 252, 0.42);
+  color: #bae6fd;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.task-pair-card-rework-badge.is-reworked {
+  background: rgba(120, 53, 15, 0.9);
+  border-color: rgba(251, 191, 36, 0.62);
+  color: #fde68a;
+}
 .task-pair-card-progression { display: inline-flex; flex: 1 1 auto; min-width: 0; max-width: 100%; align-items: center; gap: 3px 4px; flex-wrap: wrap; }
 .task-pair-card-progression-trail { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
 .task-pair-card-progression-entry { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; }

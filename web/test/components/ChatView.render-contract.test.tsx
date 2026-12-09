@@ -809,11 +809,17 @@ describe('ChatView render capability contract', () => {
 
     const alphaCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_alpha"]') as HTMLElement;
     const betaCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_beta"]') as HTMLElement;
+    const aggCard = view.container.querySelector('.task-pair-event-card[data-task-id="__task_pair_digest__"]') as HTMLElement;
     expect(alphaCard.getAttribute('data-task-status')).toBe('working');
     expect(alphaCard.getAttribute('data-merged-count')).toBe('5');
-    expect(alphaCard.querySelector('.task-pair-card-merge-badge')?.textContent).toBe('5');
+    expect(alphaCard.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(alphaCard.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    expect(alphaCard.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(true);
     expect(alphaCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('5');
     expect(betaCard.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(betaCard.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    expect(betaCard.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(false);
+    expect(aggCard.querySelector('.task-pair-card-rework-badge')).toBeNull();
 
     // Expand merged history on tap/click and collapse on second tap/click
     fireEvent.click(alphaCard.querySelector('.task-pair-card-toggle')!);
@@ -834,7 +840,8 @@ describe('ChatView render capability contract', () => {
       { ...ev('assistant.text'), eventId: 'e-dispatch-echo', ts: t0 + 5_000, payload: { text: `[IM.codes task tsk_rec "${title}"]\nDISPATCH executor=deck_exec.` } },
       { ...ev('task_pair.event'), eventId: 'e-started', ts: t0 + 10_000, payload: { taskId: 'tsk_rec', title, verb: 'STARTED', toStatus: 'working', writer: 'deck_exec' } },
       { ...ev('task_pair.event'), eventId: 'e-audit', ts: t0 + 20_000, payload: { taskId: 'tsk_rec', title, verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', writer: 'deck_exec' } },
-      { ...ev('task_pair.event'), eventId: 'e-rework', ts: t0 + 30_000, payload: { taskId: 'tsk_rec', title, verb: 'REWORK', toStatus: 'rework', writer: 'deck_aud', noticeText: 'Fix race' } },
+      { ...ev('assistant.text'), eventId: 'e-rework-echo', ts: t0 + 29_000, payload: { text: `[IM.codes task tsk_rec "${title}"]\nREWORK round=1` } },
+      { ...ev('task_pair.event'), eventId: 'e-rework', ts: t0 + 30_000, payload: { taskId: 'tsk_rec', title, verb: 'REWORK', toStatus: 'rework', round: 1, writer: 'deck_aud', noticeText: 'Fix race' } },
       { ...ev('assistant.text'), eventId: 'e-late-revisit', ts: t0 + 90_000, payload: { text: `[IM.codes task tsk_rec "${updatedTitle}"]\nWORKING status=working` } },
       { ...ev('task_pair.event'), eventId: 'e-isolated', ts: t0 + 95_000, payload: { taskId: 'tsk_other', title: updatedTitle, verb: 'WORKING', toStatus: 'working', writer: 'deck_other' } },
     ] as unknown as TimelineEvent[];
@@ -857,10 +864,13 @@ describe('ChatView render capability contract', () => {
     const otherCard = view.container.querySelector('.task-pair-event-card[data-task-id="tsk_other"]') as HTMLElement;
     expect(recCard.getAttribute('data-task-status')).toBe('working');
     expect(recCard.getAttribute('data-merged-count')).toBe('5');
-    expect(recCard.querySelector('.task-pair-card-merge-badge')?.textContent).toBe('5');
+    expect(recCard.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(recCard.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    expect(recCard.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(true);
     expect(recCard.querySelector('.task-pair-card-progression')?.getAttribute('data-progression-count')).toBe('4');
     expect(recCard.querySelector('.task-pair-chip-task strong')?.textContent).toBe(updatedTitle);
     expect(otherCard.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(otherCard.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
 
     fireEvent.click(recCard.querySelector('.task-pair-card-toggle')!);
     const historyStatuses = [...recCard.querySelectorAll('.task-pair-card-history-status')].map((el) => el.textContent);
@@ -897,6 +907,7 @@ describe('ChatView render capability contract', () => {
     expect(updatedNode).toBe(initialNode);
     expect(updatedNode.classList.contains('is-expanded')).toBe(true);
     expect(updatedNode.querySelector('.task-pair-card-merge-badge')).toBeNull();
+    expect(updatedNode.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
   });
 
   it('keeps interleaved replay winners and scheduling boundaries (WORKING->PAUSE->RESUME->WORKING) strictly chronological with newest primary event and distinct action notes', () => {
