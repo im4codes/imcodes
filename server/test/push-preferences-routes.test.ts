@@ -393,6 +393,43 @@ describe('push preferences and registration routes', () => {
       }
     });
 
+    it('never writes notification_types on register when user or legacy newest-token lookup fails', async () => {
+      // 1. users.push_notification_types lookup fails -> execute must NOT run
+      mockDb.queryOne.mockRejectedValueOnce(new Error('users lookup timeout'));
+      mockDb.execute.mockResolvedValue({ rowCount: 1 });
+      const resUserErr = await app.request('/api/push/register', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer valid-user-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          token: 'ios-device-token-err-1',
+          platform: PUSH_PLATFORM_IOS,
+        }),
+      });
+      expect(resUserErr.status).toBe(200);
+      expect(mockDb.execute).not.toHaveBeenCalled();
+
+      // 2. users.push_notification_types is null, newest push_tokens lookup fails -> execute must NOT run
+      mockDb.queryOne
+        .mockResolvedValueOnce({ push_notification_types: null })
+        .mockRejectedValueOnce(new Error('newest token lookup timeout'));
+      const resTokenErr = await app.request('/api/push/register', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer valid-user-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          token: 'ios-device-token-err-2',
+          platform: PUSH_PLATFORM_IOS,
+        }),
+      });
+      expect(resTokenErr.status).toBe(200);
+      expect(mockDb.execute).not.toHaveBeenCalled();
+    });
+
     it('defaults notificationTypes to DEFAULT_PUSH_NOTIFICATION_TYPES when omitted', async () => {
       mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
 

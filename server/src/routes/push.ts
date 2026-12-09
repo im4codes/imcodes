@@ -438,26 +438,16 @@ pushRoutes.post('/register', async (c) => {
         // best-effort sync
       }
     } else {
-      let userRow: { push_notification_types?: string[] | null } | null = null;
-      try {
-        userRow = await c.env.DB.queryOne<{ push_notification_types?: string[] | null }>(
-          'SELECT push_notification_types FROM users WHERE id = $1 LIMIT 1',
-          [userId],
-        );
-      } catch {
-        userRow = null;
-      }
-      let newestTokenRow: { notification_types?: string[] | null } | null = null;
-      if (!Array.isArray(userRow?.push_notification_types)) {
-        try {
-          newestTokenRow = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
+      const userRow = await c.env.DB.queryOne<{ push_notification_types?: string[] | null }>(
+        'SELECT push_notification_types FROM users WHERE id = $1 LIMIT 1',
+        [userId],
+      );
+      const newestTokenRow = !Array.isArray(userRow?.push_notification_types)
+        ? await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
             `SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY ${PUSH_TOKEN_LATEST_ORDER_SQL} LIMIT 1`,
             [userId],
-          );
-        } catch {
-          newestTokenRow = null;
-        }
-      }
+          )
+        : null;
       const seededTypes = resolveEffectiveUserPushTypes(
         userRow?.push_notification_types,
         newestTokenRow?.notification_types,
