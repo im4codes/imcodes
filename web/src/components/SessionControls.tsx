@@ -104,7 +104,11 @@ import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { insertMachineMarkerAtCaret, insertPlainTextAtCaret } from '../util/machine-insert.js';
 import { buildMachineSendExtra } from '../util/machine-send.js';
 import { buildPinnedMachineEntries, type PinnedMachineEntry } from '../util/machine-targets.js';
-import { matchInlineMachineTrigger, stripInlineMachineTrigger } from '../util/machine-trigger.js';
+import {
+  isInlineMachineQueryPaste,
+  matchInlineMachineTrigger,
+  stripInlineMachineTrigger,
+} from '../util/machine-trigger.js';
 import {
   MACHINE_IDENTITY_UNAVAILABLE,
   convertRemoteDesktopCitationsToComposerReferences,
@@ -12285,19 +12289,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     // `execCommand('insertText')` fires a native `input` event; flag it so
     // paste never opens the inline `;` alias picker or a closed `^` machine
-    // picker. When `^` is already open, allow pasting search terms to filter it
-    // (trimming accidental outer whitespace on single-token queries).
+    // picker. Only when `^` is already open outside IME composition and the
+    // pasted text is a single-token machine query fragment do we trim outer
+    // whitespace and allow `^` trigger updates; multi-word/multi-line prose,
+    // converted citations, and embedded `^` text keep raw bytes and dismiss.
     const wasMachinePickerOpen = machinePickerOpenRef.current;
     const trimmedPaste = text.trim();
-    const effectivePasteText = (
+    const allowMachineTriggerPaste = (
       wasMachinePickerOpen
-      && trimmedPaste.length > 0
-      && !/\s/u.test(trimmedPaste)
-      && !trimmedPaste.startsWith('^^(')
-    )
-      ? trimmedPaste
-      : text;
-    if (!wasMachinePickerOpen) {
+      && !imeComposingRef.current
+      && isInlineMachineQueryPaste(trimmedPaste)
+    );
+    const effectivePasteText = allowMachineTriggerPaste ? trimmedPaste : text;
+    if (!allowMachineTriggerPaste) {
       dismissInlineMachinePicker();
       machinePasteSuppressRef.current = true;
     } else {
@@ -12329,7 +12333,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         sel?.removeAllRanges();
         sel?.addRange(range);
       } catch { /* jsdom lacks Selection API */ }
-      syncInlineMachinePicker(next, wasMachinePickerOpen && !imeComposingRef.current);
+      syncInlineMachinePicker(next, allowMachineTriggerPaste);
     }
     queueMicrotask(() => {
       quickPhraseInputSuppressRef.current = false;

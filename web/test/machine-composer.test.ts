@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { matchInlineMachineTrigger, stripInlineMachineTrigger } from '../src/util/machine-trigger.js';
+import {
+  isInlineMachineQueryPaste,
+  matchInlineMachineTrigger,
+  stripInlineMachineTrigger,
+} from '../src/util/machine-trigger.js';
 import { buildMachineSendExtra } from '../src/util/machine-send.js';
 import { buildMachineComposerReference, insertMachineMarkerAtCaret, insertPlainTextAtCaret } from '../src/util/machine-insert.js';
 import { buildMachineSendExtra } from '../src/util/machine-send.js';
@@ -58,6 +62,24 @@ describe('matchInlineMachineTrigger (8.3)', () => {
     const maxQuery = 'x'.repeat(MACHINE_REF_NAME_MAX);
     expect(matchInlineMachineTrigger(`……${maxQuery}`)).toBe(maxQuery);
     expect(matchInlineMachineTrigger(`……${maxQuery}y`)).toBeNull();
+  });
+});
+
+describe('isInlineMachineQueryPaste', () => {
+  it('accepts single-token valid machine query fragments and rejects prose, markers, and embedded triggers', () => {
+    expect(isInlineMachineQueryPaste('8435862698')).toBe(true);
+    expect(isInlineMachineQueryPaste('offline')).toBe(true);
+    expect(isInlineMachineQueryPaste('vm_97.prod-1')).toBe(true);
+    expect(isInlineMachineQueryPaste('山东')).toBe(true);
+
+    expect(isInlineMachineQueryPaste('')).toBe(false);
+    expect(isInlineMachineQueryPaste('hello world')).toBe(false);
+    expect(isInlineMachineQueryPaste('hello ^offline')).toBe(false);
+    expect(isInlineMachineQueryPaste('hello\n^offline')).toBe(false);
+    expect(isInlineMachineQueryPaste('^offline')).toBe(false);
+    expect(isInlineMachineQueryPaste('……offline')).toBe(false);
+    expect(isInlineMachineQueryPaste('^^(1234567890)-(Foo)')).toBe(false);
+    expect(isInlineMachineQueryPaste('x'.repeat(MACHINE_REF_NAME_MAX + 1))).toBe(false);
   });
 });
 

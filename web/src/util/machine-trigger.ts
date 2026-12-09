@@ -17,6 +17,17 @@ const MACHINE_INLINE_PREFIX = '(?:\\^|\u2026\u2026)';
 const MACHINE_INLINE_TRIGGER_RE = new RegExp(`(?:^|\\s)${MACHINE_INLINE_PREFIX}(${NAME_CLASS}{0,${MACHINE_REF_NAME_MAX}})$`, 'u');
 // Same shape, for stripping the trailing trigger + query fragment on insert.
 const MACHINE_INLINE_STRIP_RE = new RegExp(`(^|\\s)${MACHINE_INLINE_PREFIX}${NAME_CLASS}{0,${MACHINE_REF_NAME_MAX}}$`, 'u');
+// Single-token query fragment valid for inline `^` paste filtering (no whitespace,
+// no converted `^^(...)` markers, no embedded `^` / `……` triggers).
+const MACHINE_INLINE_QUERY_PASTE_RE = new RegExp(`^${NAME_CLASS}{1,${MACHINE_REF_NAME_MAX}}$`, 'u');
+
+/**
+ * Return true when a trimmed pasted string is a valid single-token machine
+ * query fragment for filtering an already-open inline `^` picker.
+ */
+export function isInlineMachineQueryPaste(trimmedText: string): boolean {
+  return MACHINE_INLINE_QUERY_PASTE_RE.test(trimmedText);
+}
 
 /**
  * Return the query after a trailing inline `^` or `……` trigger (possibly empty),

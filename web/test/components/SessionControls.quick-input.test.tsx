@@ -998,4 +998,128 @@ describe('inline ^ controlled-node paste filtering', () => {
       (document as any).execCommand = origExecCommand;
     }
   });
+
+  it('dismisses open .controls-machine-picker and preserves raw bytes when pasting prose ending with ^query across both paths', () => {
+    const origExecCommand = (document as any).execCommand;
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    try {
+      // 1. execCommand('insertText') + input: multi-word & multi-line ending in ^offline must dismiss
+      const insertedPayloads: string[] = [];
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        insertedPayloads.push(value ?? '');
+        const active = document.querySelector('[role="textbox"]')!;
+        active.textContent = `${active.textContent ?? ''}${value ?? ''}`;
+        fireEvent.input(active);
+        return true;
+      });
+
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input1, makePasteEvent(' hello ^offline '));
+      expect(insertedPayloads.at(-1)).toBe(' hello ^offline ');
+      expect(input1.textContent).toBe('^ hello ^offline ');
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      input2.textContent = '^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input2, makePasteEvent('hello\n^offline'));
+      expect(insertedPayloads.at(-1)).toBe('hello\n^offline');
+      expect(input2.textContent).toBe('^hello\n^offline');
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 2. Fallback (!inserted) path: multi-word & multi-line ending in ^offline must dismiss
+      (document as any).execCommand = vi.fn(() => false);
+      const view3 = render(<SessionControls {...props} />);
+      const input3 = screen.getByRole('textbox');
+      input3.textContent = '^';
+      fireEvent.input(input3);
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input3, makePasteEvent(' hello ^offline '));
+      expect(input3.textContent).toBe('^ hello ^offline ');
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      const view4 = render(<SessionControls {...props} />);
+      const input4 = screen.getByRole('textbox');
+      input4.textContent = '^';
+      fireEvent.input(input4);
+      expect(view4.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input4, makePasteEvent('hello\n^offline'));
+      expect(view4.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('preserves raw paste bytes and suppresses machine trigger during active IME composition even when ^ picker is open', () => {
+    const origExecCommand = (document as any).execCommand;
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    try {
+      // 1. execCommand('insertText') + input while IME composing
+      const insertedPayloads: string[] = [];
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        insertedPayloads.push(value ?? '');
+        input1.textContent = `${input1.textContent ?? ''}${value ?? ''}`;
+        fireEvent.input(input1);
+        return true;
+      });
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.compositionStart(input1);
+      fireEvent.paste(input1, makePasteEvent(' offline '));
+      expect(insertedPayloads.at(-1)).toBe(' offline ');
+      expect(input1.textContent).toBe('^ offline ');
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 2. Fallback (!inserted) path while IME composing
+      (document as any).execCommand = vi.fn(() => false);
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      input2.textContent = '^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.compositionStart(input2);
+      fireEvent.paste(input2, makePasteEvent(' offline '));
+      expect(input2.textContent).toBe('^ offline ');
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
 });
