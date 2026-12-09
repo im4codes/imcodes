@@ -200,6 +200,14 @@ fn default_shell() -> &'static str {
     }
 }
 
+fn resolve_shell(cmd: &Value) -> Result<&str, &'static str> {
+    match cmd.get("shell") {
+        None | Some(Value::Null) => Ok(default_shell()),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err("invalid_shell"),
+    }
+}
+
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
     let mut cmd = match shell {
         "bash" => {
@@ -556,10 +564,9 @@ async fn execute_single_with_pipe_drain(
         return error_result(correlation_id, "cancelled", 0);
     }
     let started = Instant::now();
-    let shell = match cmd.get("shell") {
-        None | Some(Value::Null) => default_shell(),
-        Some(Value::String(s)) => s.as_str(),
-        Some(_) => return error_result(correlation_id, "invalid_shell", 0),
+    let shell = match resolve_shell(cmd) {
+        Ok(s) => s,
+        Err(e) => return error_result(correlation_id, e, 0),
     };
     let command = match cmd.get("command").and_then(|v| v.as_str()) {
         Some(c) if c.len() <= REMOTE_EXEC_MAX_COMMAND_BYTES => c,
@@ -755,7 +762,7 @@ mod tests {
                     "correlationId": "corr-1",
                     "shell": shell,
                     "command": cmd_str,
-                    "timeoutMs": 5000
+                    "timeoutMs": 30_000
                 }),
                 tx,
                 auth_rx,
@@ -772,8 +779,8 @@ mod tests {
             chunks.push(msg);
         }
         let res = final_msg.expect("result");
-        assert_eq!(res["ok"], true);
-        assert_eq!(res["exitCode"], 0);
+        assert_eq!(res["ok"], true, "exec_result failed: {res:?}");
+        assert_eq!(res["exitCode"], 0, "exec_result exitCode: {res:?}");
         assert!(res["stdout"].as_str().unwrap().contains("hello-edge-测试"));
         assert!(!chunks.is_empty());
         assert_eq!(chunks[0]["seq"], 0);
@@ -835,7 +842,7 @@ mod tests {
                         "correlationId": format!("busy-{i}"),
                         "shell": shell,
                         "command": cmd_str,
-                        "timeoutMs": 5000
+                        "timeoutMs": 15_000
                     }),
                     tx.clone(),
                     auth_rx.clone(),
@@ -849,7 +856,7 @@ mod tests {
                     "correlationId": "busy-11",
                     "shell": shell,
                     "command": cmd_str,
-                    "timeoutMs": 5000
+                    "timeoutMs": 15_000
                 }),
                 tx,
                 auth_rx,
@@ -1092,12 +1099,35 @@ mod tests {
         assert_eq!(worker.active_count().await, 0);
     }
 
+    #[test]
+    fn resolves_shell_and_validates_supported_shells_without_spawning() {
+        assert_eq!(resolve_shell(&json!({})), Ok(default_shell()));
+        assert_eq!(resolve_shell(&json!({ "shell": null })), Ok(default_shell()));
+        assert_eq!(resolve_shell(&json!({ "shell": "powershell" })), Ok("powershell"));
+        assert_eq!(resolve_shell(&json!({ "shell": "" })), Ok(""));
+        assert_eq!(resolve_shell(&json!({ "shell": "zsh" })), Ok("zsh"));
+        assert_eq!(resolve_shell(&json!({ "shell": 123 })), Err("invalid_shell"));
+        assert_eq!(resolve_shell(&json!({ "shell": true })), Err("invalid_shell"));
+        assert_eq!(resolve_shell(&json!({ "shell": ["sh"] })), Err("invalid_shell"));
+
+        assert!(build_shell_command(default_shell(), "echo ok", None).is_ok());
+        assert_eq!(
+            build_shell_command("", "echo ok", None).unwrap_err(),
+            "invalid_shell:"
+        );
+        assert_eq!(
+            build_shell_command("zsh", "echo ok", None).unwrap_err(),
+            "invalid_shell:zsh"
+        );
+    }
+
     #[tokio::test]
     async fn defaults_absent_or_null_shell_and_rejects_invalid_or_non_string_shells() {
         let worker = MachineExecWorker::new();
         let (_auth_tx, auth_rx) = watch::channel(true);
 
-        // 1. Omitted shell defaults to OS default (`sh` on non-Windows, `powershell` on Windows)
+        // 1. Omitted shell defaults to OS default (`sh` on non-Windows, `powershell` on Windows).
+        // Use a generous 60s timeout because cold-starting Windows PowerShell under parallel CI can exceed 5s.
         let (tx_omitted, mut rx_omitted) = mpsc::unbounded_channel();
         worker
             .dispatch(
@@ -1105,7 +1135,7 @@ mod tests {
                     "type": "machine.exec",
                     "correlationId": "corr-shell-omitted",
                     "command": "echo ok-omitted",
-                    "timeoutMs": 5_000
+                    "timeoutMs": 60_000
                 }),
                 tx_omitted,
                 auth_rx.clone(),
@@ -1119,8 +1149,8 @@ mod tests {
             }
         }
         let omitted_res = omitted_result.expect("omitted shell result");
-        assert_eq!(omitted_res["ok"], true);
-        assert_eq!(omitted_res["exitCode"], 0);
+        assert_eq!(omitted_res["ok"], true, "omitted shell failed: {omitted_res:?}");
+        assert_eq!(omitted_res["exitCode"], 0, "omitted shell exitCode: {omitted_res:?}");
 
         // 2. Explicit null shell also defaults cleanly
         let (tx_null, mut rx_null) = mpsc::unbounded_channel();
@@ -1131,7 +1161,7 @@ mod tests {
                     "correlationId": "corr-shell-null",
                     "shell": null,
                     "command": "echo ok-null",
-                    "timeoutMs": 5_000
+                    "timeoutMs": 60_000
                 }),
                 tx_null,
                 auth_rx.clone(),
@@ -1145,8 +1175,8 @@ mod tests {
             }
         }
         let null_res = null_result.expect("null shell result");
-        assert_eq!(null_res["ok"], true);
-        assert_eq!(null_res["exitCode"], 0);
+        assert_eq!(null_res["ok"], true, "null shell failed: {null_res:?}");
+        assert_eq!(null_res["exitCode"], 0, "null shell exitCode: {null_res:?}");
 
         // 3. Empty string "", unknown string "zsh", and non-string shell 123 fail closed
         for (cid, shell_val, expected_err) in [
@@ -1176,8 +1206,8 @@ mod tests {
                 }
             }
             let bad_res = bad_result.expect("bad shell result");
-            assert_eq!(bad_res["ok"], false);
-            assert_eq!(bad_res["error"], expected_err);
+            assert_eq!(bad_res["ok"], false, "unexpected ok for {cid}: {bad_res:?}");
+            assert_eq!(bad_res["error"], expected_err, "unexpected error for {cid}: {bad_res:?}");
         }
         worker.wait_until_idle_for_test().await;
     }
