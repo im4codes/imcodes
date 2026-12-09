@@ -981,15 +981,81 @@ describe('TerminalView desktop autoFocus guard', () => {
       window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
       expect(termInstance.write).toHaveBeenCalledTimes(1);
 
-      // While hidden, memory warning discards buffered chunks without writing to xterm
-      termInstance.write.mockClear();
+      // While hidden, memory warning discards buffered chunks without writing to xterm, blocks partial writes, and triggers snapshot on rapid (<3s) resume
+      let diffHandler: ((diff: TerminalDiff) => void) | null = null;
+      let controlHandler: ((msg: any) => void) | null = null;
+      const sendSnapshotRequest = vi.fn();
+      const wsRapid = {
+        sendInput: vi.fn(),
+        sendResize: vi.fn(),
+        sendSnapshotRequest,
+        onTerminalRaw: vi.fn((_session: string, handler: (data: Uint8Array) => void) => {
+          rawHandler = handler;
+          return vi.fn();
+        }),
+        onMessage: vi.fn((fn: (msg: any) => void) => {
+          controlHandler = fn;
+          return vi.fn();
+        }),
+      } as any;
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m4 = render(
+        <TerminalView
+          sessionName="sb-mem-rapid-resume"
+          ws={wsRapid}
+          connected
+          active
+          onDiff={(fn) => { diffHandler = fn; return vi.fn(); }}
+        />,
+      );
+      const term4 = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
+      term4.write.mockImplementation((_data: unknown, cb?: () => void) => cb?.());
+      term4.write.mockClear();
+      sendSnapshotRequest.mockClear();
+
       Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
       rawHandler!(new Uint8Array([68, 69]));
       window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
-      expect(termInstance.write).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(100);
-      expect(termInstance.write).not.toHaveBeenCalled();
+      expect(term4.write).not.toHaveBeenCalled();
 
+      // Partial raw bytes and partial diffs while waiting for full snapshot MUST be dropped
+      rawHandler!(new Uint8Array([70, 71]));
+      vi.advanceTimersByTime(100);
+      diffHandler!({ sessionName: 'sb-mem-rapid-resume', cols: 80, rows: 24, lines: [[0, 'partial']], fullFrame: false, seq: 1 } as any);
+      expect(term4.write).not.toHaveBeenCalled();
+
+      // Rapid resume (<3s = 200ms later) MUST immediately request snapshot without waiting for 3s threshold
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      vi.advanceTimersByTime(200);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(sendSnapshotRequest).toHaveBeenCalledTimes(1);
+
+      // Authoritative full frame restores terminal and re-enables live raw writes
+      diffHandler!({ sessionName: 'sb-mem-rapid-resume', cols: 80, rows: 24, lines: [[0, 'restored']], fullFrame: true, seq: 2 } as any);
+      expect(term4.write).toHaveBeenCalledTimes(1);
+      term4.write.mockClear();
+      rawHandler!(new Uint8Array([72, 73]));
+      vi.advanceTimersByTime(50);
+      expect(term4.write).toHaveBeenCalledTimes(1);
+
+      // Already-pending resync (from stream_reset) must survive hidden memory warning + rapid (<3s) resume
+      term4.write.mockClear();
+      sendSnapshotRequest.mockClear();
+      controlHandler!({ type: 'terminal.stream_reset', session: 'sb-mem-rapid-resume' });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      rawHandler!(new Uint8Array([74, 75]));
+      vi.advanceTimersByTime(100);
+      expect(term4.write).not.toHaveBeenCalled();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      vi.advanceTimersByTime(150);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(sendSnapshotRequest).toHaveBeenCalledTimes(1);
+
+      m4.unmount();
       m3.unmount();
     } finally {
       if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);

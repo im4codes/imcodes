@@ -1900,9 +1900,12 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   }, TIMELINE_SNAPSHOT_WRITE_DELAY_MS));
 }
 
-const compactionListeners = new Map<string, Set<() => void>>();
+const compactionListeners = new Map<string, Set<(compactedEvents: TimelineEvent[]) => void>>();
 
-function subscribeTimelineCompaction(cacheKey: string, listener: () => void): () => void {
+function subscribeTimelineCompaction(
+  cacheKey: string,
+  listener: (compactedEvents: TimelineEvent[]) => void,
+): () => void {
   let set = compactionListeners.get(cacheKey);
   if (!set) {
     set = new Set();
@@ -1917,10 +1920,10 @@ function subscribeTimelineCompaction(cacheKey: string, listener: () => void): ()
   };
 }
 
-function notifyTimelineCacheCompacted(cacheKey: string): void {
+function notifyTimelineCacheCompacted(cacheKey: string, compactedEvents: TimelineEvent[]): void {
   const listeners = compactionListeners.get(cacheKey);
   if (!listeners) return;
-  for (const listener of [...listeners]) listener();
+  for (const listener of [...listeners]) listener(compactedEvents);
 }
 
 function trimUnverifiedLiveIdsToRetained(cacheKey: string, retainedIds?: ReadonlySet<string>): void {
@@ -1945,7 +1948,7 @@ function trimUnverifiedLiveIdsToRetained(cacheKey: string, retainedIds?: Readonl
 
 function compactSubscribedTimelineCachesOnMemoryPressure(): void {
   const tailLimit = MAX_MOBILE_MEMORY_WARNING_TAIL;
-  const compactedKeys = new Set<string>();
+  const compactedEventsByKey = new Map<string, TimelineEvent[]>();
   for (const [key, cached] of eventsCache.entries()) {
     if (cached.length > tailLimit) {
       const trimmed = markTimelineHistoryReset(cached.slice(cached.length - tailLimit), true);
@@ -1953,15 +1956,18 @@ function compactSubscribedTimelineCachesOnMemoryPressure(): void {
       getTimelineStore(key).replace(trimmed, undefined, undefined, tailLimit);
       lastWrittenTimelineSnapshotTails.delete(key);
       trimUnverifiedLiveIdsToRetained(key, new Set(trimmed.map((e) => e.eventId)));
-      compactedKeys.add(key);
+      compactedEventsByKey.set(key, trimmed);
     } else {
       trimUnverifiedLiveIdsToRetained(key);
     }
   }
   for (const key of compactSubscribedTimelineStores(tailLimit)) {
+    const storeEvents = getTimelineStore(key).getSnapshot().events;
     lastWrittenTimelineSnapshotTails.delete(key);
-    trimUnverifiedLiveIdsToRetained(key);
-    compactedKeys.add(key);
+    trimUnverifiedLiveIdsToRetained(key, new Set(storeEvents.map((e) => e.eventId)));
+    if (!compactedEventsByKey.has(key)) {
+      compactedEventsByKey.set(key, storeEvents);
+    }
   }
   for (const key of [...unverifiedLiveEventIdsByCacheKey.keys()]) {
     if (!eventsCache.has(key) && !hasTimelineStoreSubscribers(key)) {
@@ -1977,8 +1983,8 @@ function compactSubscribedTimelineCachesOnMemoryPressure(): void {
       lastWrittenTimelineSnapshotTails.set(key, tail.slice(tail.length - tailLimit));
     }
   }
-  for (const key of compactedKeys) {
-    notifyTimelineCacheCompacted(key);
+  for (const [key, compactedEvents] of compactedEventsByKey) {
+    notifyTimelineCacheCompacted(key, compactedEvents);
   }
 }
 
@@ -3617,6 +3623,7 @@ export function useTimeline(
   const replayRequestIdRef = useRef<string | null>(null);
   const historyRequestIdRef = useRef<string | null>(null);
   const olderRequestIdRef = useRef<string | null>(null);
+  const staleOlderRequestIdsRef = useRef<Set<string>>(new Set());
   const olderCursorRef = useRef<TimelineCursor | null>(null);
   // Tracks the last newer cursor put on the wire.  A filtered summary page
   // can contain no events while still reporting hasMore; repeating its cursor
@@ -3775,6 +3782,7 @@ export function useTimeline(
     } else {
       // A fresh tail/bootstrap starts a new paging chain.
       newerCursorKeyRef.current = null;
+    staleOlderRequestIdsRef.current.clear();
     }
     // Keep every daemon history/page request on the shared 200-event wire
     // budget, even legacy callers that still pass MAX_MEMORY_EVENTS (300).
@@ -4018,7 +4026,20 @@ export function useTimeline(
       latest = nextEvents;
       if (timer === null) timer = setTimeout(apply, PASSIVE_TIMELINE_FLUSH_MS + Math.random() * PASSIVE_TIMELINE_JITTER_MS);
     });
-    const unsubscribeCompaction = subscribeTimelineCompaction(cacheKey, () => {
+    const unsubscribeCompaction = subscribeTimelineCompaction(cacheKey, (compactedEvents) => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      latest = null;
+      eventsRef.current = compactedEvents;
+      setEvents(compactedEvents);
+      if (olderRequestIdRef.current) {
+        staleOlderRequestIdsRef.current.add(olderRequestIdRef.current);
+        if (staleOlderRequestIdsRef.current.size > 16) {
+          const oldest = staleOlderRequestIdsRef.current.values().next().value;
+          if (oldest !== undefined) staleOlderRequestIdsRef.current.delete(oldest);
+        }
+        resetOlderState();
+        updateHistoryStep('older', 'done', 'older');
+      }
       olderCursorRef.current = null;
       setHasOlderHistory(true);
     });
@@ -4038,6 +4059,7 @@ export function useTimeline(
     // seed effect has no work to do (for example a cold cache or disabled
     // history branch).
     newerCursorKeyRef.current = null;
+    staleOlderRequestIdsRef.current.clear();
     if (!sessionId) {
       scopeGenerationRef.current += 1;
       setLoading(false);
@@ -5345,7 +5367,9 @@ export function useTimeline(
       response: null,
     });
     setLoadingOlder(true);
-    olderRequestIdRef.current = ws.sendTimelinePageRequest(sessionId, cursor, MAX_MEMORY_EVENTS);
+    const reqId = ws.sendTimelinePageRequest(sessionId, cursor, MAX_MEMORY_EVENTS);
+    if (reqId) staleOlderRequestIdsRef.current.delete(reqId);
+    olderRequestIdRef.current = reqId;
     // Timeout: if response never arrives (packet loss, disconnect), reset after 10s
     if (olderTimeoutRef.current) clearTimeout(olderTimeoutRef.current);
     olderTimeoutRef.current = setTimeout(resetOlderState, 10_000);
@@ -7205,6 +7229,14 @@ export function useTimeline(
         const shouldPreserveOlderAvailability = responseState === 'error'
           || responseState === 'deferred'
           || responseState === 'canceled';
+
+        // Ignore late older-pagination responses invalidated by RAM compaction so they
+        // cannot overwrite the compacted cursor/hasOlderHistory or fall through to forward sync.
+        if (msg.requestId && staleOlderRequestIdsRef.current.has(msg.requestId)) {
+          staleOlderRequestIdsRef.current.delete(msg.requestId);
+          if (acceptedEvents.length > 0) idbPutEvents(acceptedEvents);
+          return;
+        }
 
         // Handle backward pagination response
         if (msg.requestId && msg.requestId === olderRequestIdRef.current) {

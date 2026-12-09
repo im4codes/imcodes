@@ -131,6 +131,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
   const terminalWriteQueuedBytesRef = useRef(0);
   const terminalWriteInFlightRef = useRef(false);
   const rawResyncPendingRef = useRef(false);
+  const needsSnapshotOnResumeRef = useRef(false);
   const resyncWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resyncAttemptRef = useRef(0);
   const rawFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -255,6 +256,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
     terminalWriteQueueRef.current = [];
     terminalWriteQueuedBytesRef.current = 0;
     rawResyncPendingRef.current = false;
+    needsSnapshotOnResumeRef.current = false;
     clearResyncWatchdog();
   }, [clearRawFlushTimer, clearResyncWatchdog]);
 
@@ -303,6 +305,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       terminalWriteQueueRef.current = [];
       terminalWriteQueuedBytesRef.current = 0;
       rawResyncPendingRef.current = false;
+      needsSnapshotOnResumeRef.current = false;
       clearResyncWatchdog();
       // The authoritative frame replaces the bytes that triggered recovery;
       // preview diff suppression must not hide the first live partial frame
@@ -581,6 +584,16 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       // so we don't fit/scroll prematurely or clear hiddenAt before snapshot resync runs.
       if (document.visibilityState === 'hidden') return;
 
+      if (needsSnapshotOnResumeRef.current) {
+        needsSnapshotOnResumeRef.current = false;
+        hiddenAt = null;
+        blurredAt = null;
+        forcedResumeThisCycle = false;
+        doFitAndSnap();
+        beginResync(true);
+        return;
+      }
+
       const now = Date.now();
       const blurredFor = blurredAt === null ? null : Math.max(0, now - blurredAt);
       const hiddenFor = hiddenAt === null ? null : Math.max(0, now - hiddenAt);
@@ -610,6 +623,17 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         return;
       }
       if (document.visibilityState !== 'visible') return;
+
+      if (needsSnapshotOnResumeRef.current) {
+        needsSnapshotOnResumeRef.current = false;
+        hiddenAt = null;
+        blurredAt = null;
+        forcedResumeThisCycle = false;
+        if (!activeRef.current) return;
+        doFitAndSnap();
+        beginResync(true);
+        return;
+      }
 
       const now = Date.now();
       const hiddenFor = hiddenAt === null ? null : Math.max(0, now - hiddenAt);
@@ -642,11 +666,32 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
     };
 
     const onMemoryWarning = () => {
-      if (!activeRef.current || document.visibilityState === 'hidden') {
+      if (!activeRef.current) {
         discardPendingRaw();
-      } else {
-        flushPendingRaw();
+        return;
       }
+      if (document.visibilityState === 'hidden') {
+        const droppedBytes = pendingRawBytesRef.current > 0 || terminalWriteQueuedBytesRef.current > 0;
+        const hadPendingResync = rawResyncPendingRef.current;
+        clearRawFlushTimer();
+        pendingRawChunksRef.current = [];
+        pendingRawBytesRef.current = 0;
+        terminalWriteQueueRef.current = [];
+        terminalWriteQueuedBytesRef.current = 0;
+        clearResyncWatchdog();
+        if (droppedBytes || hadPendingResync) {
+          rawResyncPendingRef.current = true;
+          needsSnapshotOnResumeRef.current = true;
+        }
+        return;
+      }
+      if (rawResyncPendingRef.current) {
+        clearRawFlushTimer();
+        pendingRawChunksRef.current = [];
+        pendingRawBytesRef.current = 0;
+        return;
+      }
+      flushPendingRaw();
     };
 
     window.addEventListener('blur', onWindowBlur);

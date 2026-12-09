@@ -5330,7 +5330,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     document.documentElement.setAttribute('data-native-platform', 'ios');
     let hookResult: ReturnType<typeof useTimeline> | null = null;
     function Harness() {
-      hookResult = useTimeline('deck_compact_older', ws, { serverId: 'srv', isActiveSession: true, isVisible: true });
+      hookResult = useTimeline('deck_compact_older', ws, 'srv', { isActiveSession: true, isVisible: true });
       return null;
     }
 
@@ -5381,6 +5381,224 @@ describe('useTimeline window-isolated cache bounds', () => {
       expect(getRecentSpy).toHaveBeenCalled();
     } finally {
       view.unmount();
+      getRecentSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('invalidates in-flight older pagination across compaction so late empty or structured responses never strand removed history', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_inflight_older', 200));
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const sendTimelinePageRequest = vi.fn().mockReturnValue('req-older-inflight-1');
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-1'),
+      sendTimelinePageRequest,
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_inflight_older', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(hookResult?.events).toHaveLength(200));
+
+      // 1. Start older pagination BEFORE compaction (requests beforeTs=0)
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_inflight_older',
+        expect.objectContaining({ beforeTs: 0 }),
+        expect.any(Number),
+      );
+      expect(hookResult?.loadingOlder).toBe(true);
+
+      // 2. Memory warning compacts 0..199 -> 80..199 while req-older-inflight-1 is still in flight
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(hookResult?.events).toHaveLength(120);
+        expect(hookResult?.events[0]?.eventId).toBe('deck_inflight_older-80');
+        expect(hookResult?.loadingOlder).toBe(false);
+        expect(hookResult?.hasOlderHistory).toBe(true);
+      });
+
+      // 3. Late empty hasMore:false response for pre-trim req-older-inflight-1 must NOT set hasOlderHistory=false
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_inflight_older',
+            requestId: 'req-older-inflight-1',
+            epoch: 1,
+            events: [],
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(hookResult?.hasOlderHistory).toBe(true);
+      expect(hookResult?.events).toHaveLength(120);
+
+      // 4. Repeat with structured cursor older response arriving after a second trim:
+      //    persists to IDB without leaving a hole in RAM or skipping 0..79 on next loadOlderEvents()
+      await act(async () => {
+        __setTimelineCacheForTests('srv:deck_inflight_older', makeEvents('deck_inflight_older', 200));
+      });
+      await waitFor(() => expect(hookResult?.events).toHaveLength(200));
+      sendTimelinePageRequest.mockReturnValueOnce('req-older-inflight-2');
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => expect(hookResult?.events).toHaveLength(120));
+
+      const ancientEvent = {
+        eventId: 'deck_inflight_older-ancient-1',
+        sessionId: 'deck_inflight_older',
+        ts: -10,
+        epoch: 1,
+        seq: 0,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: 'ancient' },
+      };
+      putEventsSpy.mockClear();
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.PAGE,
+            sessionName: 'deck_inflight_older',
+            requestId: 'req-older-inflight-2',
+            epoch: 1,
+            events: [ancientEvent],
+            hasMore: true,
+            nextCursor: { direction: TIMELINE_CURSOR_DIRECTIONS.OLDER, beforeTs: -10 },
+          } as unknown as ServerMessage);
+        }
+      });
+      // Ancient disjoint row was saved to IDB, NOT merged around the 0..79 hole in RAM
+      expect(putEventsSpy).toHaveBeenCalledWith([expect.objectContaining({ eventId: 'deck_inflight_older-ancient-1' })]);
+      expect(hookResult?.events).toHaveLength(120);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_inflight_older-80');
+
+      // 5. Next loadOlderEvents() derives cursor from compacted oldest retained event (beforeTs=80)
+      sendTimelinePageRequest.mockClear();
+      sendTimelinePageRequest.mockReturnValueOnce('req-older-after-trim');
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_inflight_older',
+        expect.objectContaining({ beforeTs: 80 }),
+        expect.any(Number),
+      );
+
+      // Response for missing 0..79 merges cleanly back
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.PAGE,
+            sessionName: 'deck_inflight_older',
+            requestId: 'req-older-after-trim',
+            epoch: 1,
+            events: makeEvents('deck_inflight_older', 80),
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      await waitFor(() => {
+        expect(hookResult?.events).toHaveLength(200);
+        expect(hookResult?.events[0]?.eventId).toBe('deck_inflight_older-0');
+      });
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('compacts mounted passive summary useTimeline hooks synchronously without waiting for the passive flush timer', async () => {
+    vi.useFakeTimers();
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_passive_compact', 200));
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-passive'),
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    __setTimelineCacheForTests('srv:deck_passive_compact', makeEvents('deck_passive_compact', 200));
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function PassiveHarness() {
+      hookResult = useTimeline('deck_passive_compact', ws, 'srv', {
+        subscriptionMode: 'summary',
+        isActiveSession: false,
+        isVisible: false,
+      });
+      return null;
+    }
+
+    const view = render(h(PassiveHarness, null));
+    try {
+      expect(hookResult?.events).toHaveLength(200);
+
+      // Dispatch memory warning and assert BEFORE advancing the 500-750ms passive flush timer
+      act(() => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      expect(hookResult?.events).toHaveLength(120);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_passive_compact-80');
+
+      // Advancing past the old passive timer window must NOT restore dropped rows, and later merges still deliver cleanly
+      act(() => {
+        ingestTimelineEventForCache({
+          eventId: 'deck_passive_compact-200',
+          sessionId: 'deck_passive_compact',
+          ts: 200,
+          epoch: 1,
+          seq: 200,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'live-200' },
+        }, 'srv');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(hookResult?.events).toHaveLength(121);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_passive_compact-80');
+      expect(hookResult?.events[120]?.eventId).toBe('deck_passive_compact-200');
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
       getRecentSpy.mockRestore();
       if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
