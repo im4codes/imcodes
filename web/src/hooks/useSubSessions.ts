@@ -194,6 +194,7 @@ export function useSubSessions(
   connected: boolean,
   activeSession?: string | null,
   disableHttpLoad = false,
+  onCreateError?: (message: string) => void,
 ) {
   const [subSessions, setSubSessionsRaw] = useState<SubSession[]>([]);
   const [loadedServerId, setLoadedServerId] = useState<string | null>(null);
@@ -213,6 +214,8 @@ export function useSubSessions(
   rawSubSessionsSnapshotRef.current = subSessions;
   const disableHttpLoadRef = useRef(disableHttpLoad);
   disableHttpLoadRef.current = disableHttpLoad;
+  const onCreateErrorRef = useRef(onCreateError);
+  onCreateErrorRef.current = onCreateError;
   const prevDisableHttpLoadRef = useRef(disableHttpLoad);
   const prevScopeInputsRef = useRef<{ serverId: string | null; connected: boolean; disableHttpLoad: boolean }>({
     serverId,
@@ -1150,7 +1153,7 @@ export function useSubSessions(
       const msg = err instanceof Error ? err.message : String(err);
       console.error('Sub-session create failed:', msg);
       if (!autoBootstrap) {
-        alert(i18next.t('session.create_failed', { error: msg }));
+        onCreateErrorRef.current?.(i18next.t('session.create_failed', { error: msg }));
       }
       if (rethrowRetryable) {
         const status = typeof (err as { status?: unknown })?.status === 'number'

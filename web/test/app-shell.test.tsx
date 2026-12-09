@@ -142,6 +142,7 @@ const {
     authoritativeLoadedServerId: undefined as string | null | undefined,
     createMock: null as ((...args: any[]) => Promise<any>) | null,
     renameMock: null as ((id: string, label: string) => void) | null,
+    onCreateError: undefined as ((message: string) => void) | undefined,
     enableReactiveHydrateShared: false,
   },
   updateSubLocalMock: vi.fn(),
@@ -413,7 +414,8 @@ vi.mock('../src/ws-client.js', () => ({
 }));
 
 vi.mock('../src/hooks/useSubSessions.js', () => ({
-  useSubSessions: () => {
+  useSubSessions: (...args: any[]) => {
+    useSubSessionsState.onCreateError = args[5] as ((message: string) => void) | undefined;
     const [hydrated, setHydrated] = useState<{ serverId: string; list: any[] } | null>(null);
     const hydrateShared = useCallback((serverIdForShare: string, list: any[]) => {
       if (!useSubSessionsState.enableReactiveHydrateShared) return;
@@ -1796,6 +1798,7 @@ beforeEach(() => {
   useSubSessionsState.loadedServerId = 'srv-1';
   useSubSessionsState.authoritativeLoadedServerId = undefined;
   useSubSessionsState.createMock = null;
+  useSubSessionsState.onCreateError = undefined;
   useSubSessionsState.enableReactiveHydrateShared = false;
   updateSubLocalMock.mockReset();
   authExpiredState.handler = null;
@@ -24329,4 +24332,32 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
     }
   }, 20_000);
+
+  it('wires showErrorToast to useSubSessions and renders dismissible role="alert" error toast', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const alertSpy = vi.spyOn(globalThis, 'alert').mockImplementation(() => {});
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await waitFor(() => expect(typeof useSubSessionsState.onCreateError).toBe('function'));
+      await act(async () => {
+        useSubSessionsState.onCreateError?.('Failed to create session: boom');
+      });
+
+      const alertToast = await screen.findByRole('alert');
+      expect(alertToast.classList.contains('toast-error')).toBe(true);
+      expect(alertToast.textContent).toContain('Failed to create session: boom');
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      fireEvent.click(alertToast.querySelector('.toast-close') as HTMLButtonElement);
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    } finally {
+      alertSpy.mockRestore();
+      view.unmount();
+    }
+  }, 15000);
 });

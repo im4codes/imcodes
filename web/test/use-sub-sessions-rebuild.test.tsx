@@ -4,6 +4,7 @@
 import { useEffect, useRef } from 'preact/hooks';
 import { render, cleanup, waitFor, act } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import i18next from 'i18next';
 import { useSubSessions } from '../src/hooks/useSubSessions.js';
 
 const listSubSessions = vi.fn();
@@ -1047,5 +1048,74 @@ describe('useSubSessions rebuild gating', () => {
     });
     expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfig).toEqual({ customFlag: 'sync-v1004' });
     expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfigVersion).toBe(1004);
+  });
+
+  it('reports manual create failures via latest onCreateError without alert, suppresses autoBootstrap errors, and tolerates omitted callback', async () => {
+    const alertSpy = vi.spyOn(globalThis, 'alert').mockImplementation(() => {});
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const tSpy = vi.spyOn(i18next, 't').mockImplementation((key: string, opts?: unknown) => {
+      const error = (opts as { error?: string } | undefined)?.error ?? '';
+      return `${key}:${error}`;
+    });
+
+    try {
+      const ws = { subSessionRebuildAll: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      listSubSessions.mockResolvedValueOnce([]);
+
+      const firstOnError = vi.fn();
+      const secondOnError = vi.fn();
+      let latestState!: ReturnType<typeof useSubSessions>;
+
+      function Harness(props: { onCreateError?: (msg: string) => void }) {
+        latestState = useSubSessions('srv1', ws, true, 'deck_proj_brain', false, props.onCreateError);
+        return null;
+      }
+
+      const view = render(<Harness onCreateError={firstOnError} />);
+      await waitFor(() => expect(listSubSessions).toHaveBeenCalledTimes(1));
+
+      // 1. Manual create Error rejection invokes onCreateError and returns null without alert
+      createSubSessionMock.mockRejectedValueOnce(new Error('network down'));
+      let result: unknown;
+      await act(async () => {
+        result = await latestState.create('codex-sdk', undefined, '/tmp/proj');
+      });
+      expect(result).toBeNull();
+      expect(firstOnError).toHaveBeenCalledWith('session.create_failed:network down');
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // 2. Rerendering with a new onCreateError ref invokes the latest callback
+      view.rerender(<Harness onCreateError={secondOnError} />);
+      createSubSessionMock.mockRejectedValueOnce('raw-failure');
+      await act(async () => {
+        result = await latestState.create('codex-sdk', undefined, '/tmp/proj');
+      });
+      expect(result).toBeNull();
+      expect(firstOnError).toHaveBeenCalledTimes(1);
+      expect(secondOnError).toHaveBeenCalledWith('session.create_failed:raw-failure');
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // 3. autoBootstrap: true stays silent on error and rethrows retryable errors when requested
+      const retryableErr = Object.assign(new Error('server busy'), { status: 503 });
+      createSubSessionMock.mockRejectedValueOnce(retryableErr);
+      await expect(
+        latestState.create('shell', undefined, '/tmp/proj', undefined, { autoBootstrap: true, rethrowRetryable: true }),
+      ).rejects.toThrow('server busy');
+      expect(secondOnError).toHaveBeenCalledTimes(1);
+      expect(alertSpy).not.toHaveBeenCalled();
+
+      // 4. Omitted onCreateError (legacy 4/5-arg call) returns null safely without throwing or calling alert
+      view.rerender(<Harness onCreateError={undefined} />);
+      createSubSessionMock.mockRejectedValueOnce(new Error('silent-fail'));
+      await act(async () => {
+        result = await latestState.create('codex-sdk', undefined, '/tmp/proj');
+      });
+      expect(result).toBeNull();
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      tSpy.mockRestore();
+      alertSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

@@ -7353,6 +7353,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     connected,
     activeSession || canonicalSharedSessionName || null,
     Boolean(selectedShareTarget),
+    showErrorToast,
   );
   rawSubSessionsRef.current = rawSubSessions;
   useEffect(() => {
@@ -19414,6 +19415,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             <div
               key={t.id}
               class={`toast toast-${t.kind}`}
+              role={t.kind === 'error' ? 'alert' : undefined}
               onClick={() => {
                 if (t.openRepoLatest) {
                   const focus = {
